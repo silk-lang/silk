@@ -6778,6 +6778,8 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   assert.equal(cliOverridesSettings.status, 0, cliOverridesSettings.stderr)
   assert.equal(cliOverridesSettings.stdout.trim(), join(sharedHome, 'cache/v1'))
   yield* fs.remove(join(sharedHome, 'settings.toml'))
+  // Let `c/helper.c` settle past the 2-second mtime/ctime race guard so shared native publishing runs.
+  yield* Effect.sleep('2500 millis')
   // Building two separate projects both named `app` shares objects, native `.o`, and stdlib semantic caches
   // under `$SILK_HOME/cache/v1`, keeps their scopes isolated, and leaves no `build/cache` in either project.
   const builtA = yield* invoke(silk, ['run', '--stdlib', standardLibrary], projectA, sharedEnv)
@@ -6787,6 +6789,27 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const sharedV1 = join(sharedHome, 'cache/v1')
   assert.equal(yield* fs.exists(join(sharedV1, 'objects')), true)
   assert.equal(yield* fs.exists(join(sharedV1, 'native')), true)
+  const listNativeFiles = Effect.fnUntraced(function* () {
+    const out: string[] = []
+    const shards = yield* fs.readDirectory(join(sharedV1, 'native'))
+    for (const shard of shards) {
+      const shardPath = join(sharedV1, 'native', shard)
+      const files = yield* fs.readDirectory(shardPath)
+      for (const file of files) out.push(join(shardPath, file))
+    }
+    return out
+  })
+  const nativeAfterA = yield* listNativeFiles()
+  const nativeObjectsAfterA = nativeAfterA.filter((p) => p.endsWith('.o'))
+  const nativeManifestsAfterA = nativeAfterA.filter((p) => p.endsWith('.manifest'))
+  assert.equal(nativeObjectsAfterA.length, 1, `expected 1 shared native .o after project A, found ${nativeObjectsAfterA.join(', ')}`)
+  assert.equal(nativeManifestsAfterA.length, 1, `expected 1 shared native .manifest after project A, found ${nativeManifestsAfterA.join(', ')}`)
+  const nativeObjBytes = yield* fs.readFile(nativeObjectsAfterA[0])
+  assert.equal(
+    Buffer.from(nativeObjBytes).includes(Buffer.from(projectA)),
+    false,
+    'shared native .o must not embed checkout-absolute path',
+  )
   const semanticCompilers = (yield* fs.readDirectory(join(sharedV1, 'semantic'))).filter(
     (name) => name !== 'compilers' && !name.endsWith('.lock'),
   )
@@ -6820,6 +6843,13 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const builtB = yield* invoke(silk, ['run', '--stdlib', standardLibrary], projectB, sharedEnv)
   assert.equal(builtB.status, 27, builtB.stderr)
   assert.equal(yield* fs.exists(join(projectB, 'build/cache')), false)
+  const nativeAfterB = yield* listNativeFiles()
+  const nativeObjectsAfterB = nativeAfterB.filter((p) => p.endsWith('.o'))
+  assert.equal(
+    nativeObjectsAfterB.length,
+    1,
+    `expected project B to reuse project A's shared native .o, found ${nativeObjectsAfterB.join(', ')}`,
+  )
   const scopesAfterB = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterB.length, 2, `expected two isolated scopes for same-named apps, found ${scopesAfterB.join(', ')}`)
   // `silk hash` is invariant between shared and workspace cache modes.

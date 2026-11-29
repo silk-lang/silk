@@ -1,0 +1,733 @@
+//! Two-level shared native C/C++/ObjC caching: canonical root relativization, multi-entry
+//! manifests, immutable publish-if-absent objects, quote-include and `-I` shadowing invalidation,
+//! mid-compile source/timestamp race guards, and `-g`/untracked absolute fallback.
+
+import driver.CacheGc
+import driver.NativeCompile
+import driver.NativeCompile { NativeBuild, RootMapping }
+import driver.NativeLinkInput { InvalidNativeLinkInput, NativeLinkInput, SourceLanguage }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError, ProcessOutcome, ProcessRequest }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.testing.testing { AssertionError, Testing }
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  if text.length < prefix.length {
+    return false
+  }
+  return same(Slice.view<u8>(text, usize.ZERO, prefix.length), prefix)
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  return ()
+}
+
+effect fn cleanup(path: &Path) -> ()
+  ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+struct EmptyHostInput {}
+
+impl EmptyHostInput {
+  effect fn argumentCount(self: &mut Self) -> usize
+    ! HostInputError {
+    return usize.ZERO
+  }
+
+  effect fn argument(self: &mut Self, index: usize) -> Option<Bytes>
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    return Option<Bytes>.none()
+  }
+
+  effect fn workingDirectory(self: &mut Self) -> Bytes
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    return run Bytes.copy(b"/tmp")
+  }
+
+  effect fn variableNames(self: &mut Self) -> List<Bytes>
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    return List<Bytes>.make()
+  }
+
+  effect fn variable(self: &mut Self, name: &[u8]) -> Option<Bytes>
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    return Option<Bytes>.none()
+  }
+}
+
+impl HostInput for EmptyHostInput {
+  argumentCount: EmptyHostInput.argumentCount
+
+  argument: EmptyHostInput.argument
+
+  workingDirectory: EmptyHostInput.workingDirectory
+
+  variableNames: EmptyHostInput.variableNames
+
+  variable: EmptyHostInput.variable
+}
+
+struct FakeClang {
+  spawns: usize,
+  sawPrefixMap: bool,
+  sawDebugCompDir: bool,
+  deps: List<Bytes>,
+  payload: Bytes,
+  mutateSource: bool,
+}
+
+impl FakeClang {
+  effect fn execute(self: &mut Self, request: &ProcessRequest) -> ProcessOutcome
+    ! ProcessError | OutOfMemoryError
+    ? &mut Allocator {
+    self.spawns = self.spawns + usize.ONE
+    self.sawPrefixMap = false
+    self.sawDebugCompDir = false
+    let argsRaw = ChildProcess.arguments(request)
+    let mut args = List<Bytes>.make()
+    let mut start = usize.ZERO
+    let mut at = usize.ZERO
+    while at < argsRaw.length {
+      if argsRaw[at] == 0 {
+        run List<Bytes>.append(
+          &mut args,
+          run Bytes.copy(Slice.view<u8>(argsRaw, start, at - start)),
+        )
+        start = at + usize.ONE
+      }
+      at = at + usize.ONE
+    }
+    let slice = List<Bytes>.asSlice(&args)
+    let mut mfPath = Bytes.make()
+    let mut outPath = Bytes.make()
+    let mut srcPath = Bytes.make()
+    at = usize.ZERO
+    while at < slice.length {
+      let arg = slice[at].asSlice()
+      if startsWith(arg, b"-ffile-prefix-map=") {
+        self.sawPrefixMap = true
+      } else if same(arg, b"-fdebug-compilation-dir=.") {
+        self.sawDebugCompDir = true
+      } else if same(arg, b"-MF") && at + usize.ONE < slice.length {
+        mfPath = run Bytes.copy(slice[at + usize.ONE].asSlice())
+        at = at + usize.ONE
+      } else if same(arg, b"-o") && at + usize.ONE < slice.length {
+        outPath = run Bytes.copy(slice[at + usize.ONE].asSlice())
+        at = at + usize.ONE
+      } else if same(arg, b"-x") && at + 2 < slice.length {
+        srcPath = run Bytes.copy(slice[at + 2].asSlice())
+        at = at + 2
+      }
+      at = at + usize.ONE
+    }
+
+    let mut files = run OsFileSystem.make("/")
+    if self.mutateSource && Bytes.length(&srcPath) > usize.ZERO {
+      if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: sp
+      } = move run Effect.result(Path.fromBytes(srcPath.asSlice())) {
+        drop run Effect.result(
+          FileSystem.writeFile(&sp, b"int mutated_mid_compile(void) { return 999; }\n")
+            |> Effect.provideMut<FileSystem>(&mut files),
+        )
+      }
+    }
+    if Bytes.length(&outPath) > usize.ZERO {
+      if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: op
+      } = move run Effect.result(Path.fromBytes(outPath.asSlice())) {
+        drop run Effect.result(
+          FileSystem.writeFile(&op, self.payload.asSlice())
+            |> Effect.provideMut<FileSystem>(&mut files),
+        )
+      }
+    }
+    if Bytes.length(&mfPath) > usize.ZERO {
+      let mut rule = run Bytes.copy(outPath.asSlice())
+      run Bytes.append(&mut rule, b": ")
+      run Bytes.append(&mut rule, srcPath.asSlice())
+      let depSlice = List<Bytes>.asSlice(&self.deps)
+      let mut d = usize.ZERO
+      while d < depSlice.length {
+        run Bytes.append(&mut rule, b" ")
+        run Bytes.append(&mut rule, depSlice[d].asSlice())
+        d = d + usize.ONE
+      }
+      run Bytes.append(&mut rule, b"\n")
+      if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: mp
+      } = move run Effect.result(Path.fromBytes(mfPath.asSlice())) {
+        drop run Effect.result(
+          FileSystem.writeFile(&mp, rule.asSlice()) |> Effect.provideMut<FileSystem>(&mut files),
+        )
+      }
+    }
+    return ChildProcess.exited(0, Bytes.make(), Bytes.make())
+  }
+}
+
+impl ChildProcess for FakeClang {
+  execute: FakeClang.execute
+}
+
+effect fn makeSourceInput(file: &Path, includes: &[Path], flags: &[Bytes]) -> List<NativeLinkInput>
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut files = List<Path>.make()
+  run List<Path>.append(&mut files, run Path.fromBytes(Path.rawBytes(file)))
+  let mut inc = List<Path>.make()
+  let mut i = usize.ZERO
+  while i < includes.length {
+    run List<Path>.append(&mut inc, run Path.fromBytes(Path.rawBytes(&includes[i])))
+    i = i + usize.ONE
+  }
+  let mut fl = List<Bytes>.make()
+  let mut f = usize.ZERO
+  while f < flags.length {
+    run List<Bytes>.append(&mut fl, run Bytes.copy(flags[f].asSlice()))
+    f = f + usize.ONE
+  }
+  let mut inputs = List<NativeLinkInput>.make()
+  run List<NativeLinkInput>.append(
+    &mut inputs,
+    NativeLinkInput.Sources {
+      language: SourceLanguage.C,
+      files: move files,
+      flags: move fl,
+      include: move inc,
+      entry: run Bytes.copy(b"test: "),
+    },
+  )
+  return move inputs
+}
+
+effect fn makeRoots(pkgDir: &Path, archiveDir: &Path, stepsDir: &Path) -> List<RootMapping>
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut roots = List<RootMapping>.make()
+  run List<RootMapping>.append(
+    &mut roots,
+    RootMapping {
+      root: run Path.fromBytes(Path.rawBytes(pkgDir)),
+      token: run Bytes.copy(b"@pkg/demo@0.1.0"),
+    },
+  )
+  run List<RootMapping>.append(
+    &mut roots,
+    RootMapping {
+      root: run Path.fromBytes(Path.rawBytes(archiveDir)),
+      token: run Bytes.copy(b"@archive"),
+    },
+  )
+  run List<RootMapping>.append(
+    &mut roots,
+    RootMapping {
+      root: run Path.fromBytes(Path.rawBytes(stepsDir)),
+      token: run Bytes.copy(b"@steps"),
+    },
+  )
+  return move roots
+}
+
+effect fn linkedObjectPath(build: &NativeBuild) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match &build.* {
+    NativeBuild.Linked { inputs, .. } => {
+      let slice = List<NativeLinkInput>.asSlice(&inputs)
+      if slice.length == usize.ZERO {
+        return Option<Bytes>.none()
+      }
+      match &slice[usize.ZERO] {
+        NativeLinkInput.Object { path } => Option<Bytes>.some(run Bytes.copy(Path.rawBytes(&path)))
+        _ => Option<Bytes>.none()
+      }
+    }
+    NativeBuild.Failed { .. } => Option<Bytes>.none()
+  }
+}
+
+fn linkedTempCount(build: &NativeBuild) -> usize {
+  return match &build.* {
+    NativeBuild.Linked { temporary, .. } => List<Path>.length(&temporary)
+    NativeBuild.Failed { .. } => usize.ZERO
+  }
+}
+
+effect fn cleanTemps(build: &NativeBuild) -> ()
+  ? &mut FileSystem {
+  if let NativeBuild.Linked { temporary, .. } = &build.* {
+    let slice = List<Path>.asSlice(&temporary)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      drop run Effect.result(FileSystem.removeFile(&slice[i]))
+      i = i + usize.ONE
+    }
+  }
+}
+
+effect fn claims(root: &Path) -> ()
+  ! FileError
+    | ProcessError
+    | HostInputError
+    | InvalidNativeLinkInput
+    | OutOfMemoryError
+    | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator {
+  let cache = run Path.join(root, "cache-native")
+  let archiveDir = run Path.join(root, "archives")
+  let stepsDir = run Path.join(root, "steps")
+  let outsideDir = run Path.join(root, "outside")
+  let wt1 = run Path.join(root, "wt1")
+  let wt2 = run Path.join(root, "wt2")
+  let wt1C = run Path.join(&wt1, "c")
+  let wt1Inc = run Path.join(&wt1, "inc")
+  let wt2C = run Path.join(&wt2, "c")
+  let wt2Inc = run Path.join(&wt2, "inc")
+  let wt2Override = run Path.join(&wt2, "override")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  run FileSystem.createDirectoriesRecursively(&archiveDir)
+  run FileSystem.createDirectoriesRecursively(&stepsDir)
+  run FileSystem.createDirectoriesRecursively(&outsideDir)
+  run FileSystem.createDirectoriesRecursively(&wt1C)
+  run FileSystem.createDirectoriesRecursively(&wt1Inc)
+  run FileSystem.createDirectoriesRecursively(&wt2C)
+  run FileSystem.createDirectoriesRecursively(&wt2Inc)
+  run FileSystem.createDirectoriesRecursively(&wt2Override)
+
+  let src1 = run Path.join(&wt1C, "foo.c")
+  let src2 = run Path.join(&wt2C, "foo.c")
+  let hdr1 = run Path.join(&wt1Inc, "foo.h")
+  let hdr2 = run Path.join(&wt2Inc, "foo.h")
+  let archHdr = run Path.join(&archiveDir, "arch.h")
+  let stepHdr = run Path.join(&stepsDir, "gen.h")
+  let extHdr = run Path.join(&outsideDir, "ext.h")
+
+  let cBody = b"#include \"foo.h\"\nint val(void) { return FOO; }\n"
+  run FileSystem.writeFile(&src1, cBody)
+  run FileSystem.writeFile(&src2, cBody)
+  run FileSystem.writeFile(&hdr1, b"#define FOO 1\n")
+  run FileSystem.writeFile(&hdr2, b"#define FOO 1\n")
+  run FileSystem.writeFile(&archHdr, b"#define ARCH 1\n")
+  run FileSystem.writeFile(&stepHdr, b"#define STEP 1\n")
+  run FileSystem.writeFile(&extHdr, b"#define EXT 1\n")
+
+  let clang = run Path.make("/usr/bin/fake-clang")
+  let roots1 = run makeRoots(&wt1, &archiveDir, &stepsDir)
+  let roots2 = run makeRoots(&wt2, &archiveDir, &stepsDir)
+  let mut inc1 = List<Path>.make()
+  run List<Path>.append(&mut inc1, run Path.fromBytes(Path.rawBytes(&wt1Inc)))
+  let mut inc2 = List<Path>.make()
+  run List<Path>.append(&mut inc2, run Path.fromBytes(Path.rawBytes(&wt2Inc)))
+
+  let mut hostInput = EmptyHostInput {}
+  let mut fake = FakeClang {
+    spawns: usize.ZERO,
+    sawPrefixMap: false,
+    sawDebugCompDir: false,
+    deps: List<Bytes>.make(),
+    payload: run Bytes.copy(b"OBJ-V1"),
+    mutateSource: false,
+  }
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&hdr1)))
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&archHdr)))
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&stepHdr)))
+
+  let inputs1 = run makeSourceInput(&src1, List<Path>.asSlice(&inc1), &[])
+  let inputs2 = run makeSourceInput(&src2, List<Path>.asSlice(&inc2), &[])
+
+  // 1. Freshly written source (`ctime >= compileStart - 2`) skips publishing to shared cache and
+  //    returns a temporary `.partial.o` to link directly.
+  let freshBuild = run NativeCompile.compile(
+    List<NativeLinkInput>.asSlice(&inputs1),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  run Testing.expect(
+    fake.spawns == 1 && fake.sawPrefixMap && fake.sawDebugCompDir
+      && linkedTempCount(&freshBuild) == 1,
+    "fresh file within 2s slop compiles with -ffile-prefix-map/-fdebug-compilation-dir=. and skips publishing",
+  )
+  run cleanTemps(&freshBuild)
+
+  // Compute settled cutoff (`now + 60`) for deterministic zero-sleep publishing tests.
+  let settledCutoff = match run CacheGc.nowSeconds() {
+    Option<i64>.Some { value: now } => Option<i64>.some(now + 60)
+    Option<i64>.None => Option<i64>.some(2000000000)
+  }
+
+  // 2. Two checkouts with identical `foo.c`, `foo.h`, `@archive`, and `@steps` headers:
+  //    wt1 compiles and publishes; wt2 gets a 100% cache hit with 0 Clang spawns and identical `.o`.
+  let settled1 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs1),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let obj1 = match move run linkedObjectPath(&settled1) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  run Testing.expect(
+    fake.spawns == 2 && linkedTempCount(&settled1) == usize.ZERO
+      && Bytes.length(&obj1) > usize.ZERO,
+    "settled wt1 publishes immutable object into shared cache",
+  )
+
+  let hit2 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs2),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let obj2Hit = match move run linkedObjectPath(&hit2) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  run Testing.expect(
+    fake.spawns == 2 && same(obj1.asSlice(), obj2Hit.asSlice()),
+    "wt2 with identical source and @pkg/@archive/@steps headers hits wt1's object with 0 Clang spawns",
+  )
+
+  // 3. Two checkouts with identical `foo.c` and DIFFERENT `foo.h`:
+  //    wt2 misses, publishes a distinct immutable `.o` and merges a 2nd entry into the manifest;
+  //    switching back to wt1 still hits obj1 with 0 spawns, and wt2 hits obj2 with 0 spawns.
+  run FileSystem.writeFile(&hdr2, b"#define FOO 2\n")
+  fake.deps = List<Bytes>.make()
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&hdr2)))
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&archHdr)))
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&stepHdr)))
+  fake.payload = run Bytes.copy(b"OBJ-V2")
+
+  let miss2 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs2),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let obj2Diff = match move run linkedObjectPath(&miss2) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  run Testing.expect(
+    fake.spawns == 3 && !same(obj1.asSlice(), obj2Diff.asSlice()),
+    "different header in wt2 misses and publishes a distinct immutable object",
+  )
+
+  let rehit1 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs1),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let obj1Again = match move run linkedObjectPath(&rehit1) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  let rehit2 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs2),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let obj2Again = match move run linkedObjectPath(&rehit2) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  run Testing.expect(
+    fake.spawns == 3 && same(obj1Again.asSlice(), obj1.asSlice())
+      && same(obj2Again.asSlice(), obj2Diff.asSlice()),
+    "multi-entry manifest serves both wt1 and wt2 with 0 spawns and preserves both immutable objects",
+  )
+
+  // 4. Quote-include shadowing (`dirname(source)/foo.h`) and earlier `-I` shadowing invalidate hit.
+  let shadowBeside = run Path.join(&wt2C, "foo.h")
+  run FileSystem.writeFile(&shadowBeside, b"#define FOO 99\n")
+  let shadowRes = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs2),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop shadowRes
+  run Testing.expect(
+    fake.spawns == 4,
+    "quote-include shadowing file beside source invalidates cached entry",
+  )
+  run FileSystem.removeFile(&shadowBeside)
+
+  // Earlier `-I` shadowing: compile with [wt2Override, wt2Inc] while wt2Override is empty, then
+  // place `foo.h` in `wt2Override` and verify invalidation.
+  let mut inc2Two = List<Path>.make()
+  run List<Path>.append(&mut inc2Two, run Path.fromBytes(Path.rawBytes(&wt2Override)))
+  run List<Path>.append(&mut inc2Two, run Path.fromBytes(Path.rawBytes(&wt2Inc)))
+  let inputs2Two = run makeSourceInput(&src2, List<Path>.asSlice(&inc2Two), &[])
+  let twoMiss = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs2Two),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop twoMiss
+  run Testing.expect(fake.spawns == 5, "distinct -I list compiles once")
+  let shadowEarlierI = run Path.join(&wt2Override, "foo.h")
+  run FileSystem.writeFile(&shadowEarlierI, b"#define FOO 77\n")
+  let shadowIRes = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&inputs2Two),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop shadowIRes
+  run Testing.expect(
+    fake.spawns == 6,
+    "shadowing header in earlier -I directory invalidates cached entry",
+  )
+
+  // 5. Mid-compile source mutation fails post-compile digest check and skips publishing.
+  let raceSrc = run Path.join(&wt1C, "race.c")
+  run FileSystem.writeFile(&raceSrc, b"int original(void) { return 1; }\n")
+  let raceInputs = run makeSourceInput(&raceSrc, List<Path>.asSlice(&inc1), &[])
+  fake.deps = List<Bytes>.make()
+  fake.mutateSource = true
+  let raceBuild = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&raceInputs),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  fake.mutateSource = false
+  run Testing.expect(
+    fake.spawns == 7 && linkedTempCount(&raceBuild) == 1,
+    "source modified during compile skips shared cache publishing and links temporary .partial.o",
+  )
+  run cleanTemps(&raceBuild)
+
+  // 6. `-g` flag falls back to checkout-absolute manifest without `-ffile-prefix-map`.
+  let mut debugFlags = List<Bytes>.make()
+  run List<Bytes>.append(&mut debugFlags, run Bytes.copy(b"-g"))
+  let debugInputs1 = run makeSourceInput(
+    &src1,
+    List<Path>.asSlice(&inc1),
+    List<Bytes>.asSlice(&debugFlags),
+  )
+  let debugInputs2 = run makeSourceInput(
+    &src2,
+    List<Path>.asSlice(&inc2),
+    List<Bytes>.asSlice(&debugFlags),
+  )
+  fake.deps = List<Bytes>.make()
+  let dbg1 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&debugInputs1),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop dbg1
+  run Testing.expect(
+    fake.spawns == 8 && !fake.sawPrefixMap && !fake.sawDebugCompDir,
+    "-g flag disables -ffile-prefix-map and uses checkout-absolute manifest",
+  )
+  let dbg2 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&debugInputs2),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop dbg2
+  run Testing.expect(
+    fake.spawns == 9,
+    "-g checkout-absolute manifest is not shared across checkouts",
+  )
+
+  // 7. Untracked `-MMD` header outside known roots falls back to checkout-absolute manifest.
+  let untrackedSrc1 = run Path.join(&wt1C, "untracked.c")
+  let untrackedSrc2 = run Path.join(&wt2C, "untracked.c")
+  let untrackedBody = b"int ext_val(void) { return 5; }\n"
+  run FileSystem.writeFile(&untrackedSrc1, untrackedBody)
+  run FileSystem.writeFile(&untrackedSrc2, untrackedBody)
+  let utInputs1 = run makeSourceInput(&untrackedSrc1, List<Path>.asSlice(&inc1), &[])
+  let utInputs2 = run makeSourceInput(&untrackedSrc2, List<Path>.asSlice(&inc2), &[])
+  fake.deps = List<Bytes>.make()
+  run List<Bytes>.append(&mut fake.deps, run Bytes.copy(Path.rawBytes(&extHdr)))
+  let ut1 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&utInputs1),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop ut1
+  let ut1Again = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&utInputs1),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots1),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop ut1Again
+  let ut2 = run NativeCompile.compileWithPublishCutoff(
+    List<NativeLinkInput>.asSlice(&utInputs2),
+    &cache,
+    &clang,
+    b"clang-23-test",
+    &[],
+    true,
+    List<RootMapping>.asSlice(&roots2),
+    settledCutoff,
+  )
+    |> Effect.provideMut<ChildProcess>(&mut fake)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  drop ut2
+  run Testing.expect(
+    fake.spawns == 11,
+    "untracked external header hits in same checkout via absolute fallback without cross-checkout sharing",
+  )
+  return ()
+}
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    return "/private/tmp"
+  } else {
+    return "/tmp"
+  }
+}
+
+effect fn exercise() -> ()
+  ! FileError
+    | ProcessError
+    | HostInputError
+    | InvalidNativeLinkInput
+    | OutOfMemoryError
+    | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator {
+  let parent = run Path.make(temporaryParent())
+  let temp = run FileSystem.temporaryDirectory(&parent, "silk-native-compile-case-")
+  return run Effect.ensuring(claims(&temp.path), cleanup(&temp.path))
+}
+
+test effect fn sharedNativeTwoLevelCacheAndGuards() -> ()
+  ! FileError
+    | ProcessError
+    | HostInputError
+    | InvalidNativeLinkInput
+    | OutOfMemoryError
+    | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  return run exercise()
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
