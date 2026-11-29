@@ -6780,9 +6780,11 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   yield* fs.remove(join(sharedHome, 'settings.toml'))
   // Let `c/helper.c` settle past the 2-second mtime/ctime race guard so shared native publishing runs.
   yield* Effect.sleep('2500 millis')
-  // Building two separate projects both named `app` shares objects, native `.o`, and stdlib semantic caches
-  // under `$SILK_HOME/cache/v1`, keeps their scopes isolated, and leaves no `build/cache` in either project.
-  const builtA = yield* invoke(silk, ['run', '--stdlib', standardLibrary], projectA, sharedEnv)
+  // Building two separate projects both named `app` with `--debug false` (omitting `-g`, since
+  // dev `-g` intentionally keeps checkout-local native debug paths) shares objects, native `.o`,
+  // and stdlib semantic caches under `$SILK_HOME/cache/v1`, keeps their scopes isolated, and
+  // leaves no `build/cache` in either project.
+  const builtA = yield* invoke(silk, ['run', '--debug', 'false', '--stdlib', standardLibrary], projectA, sharedEnv)
   assert.equal(builtA.status, 23, builtA.stderr)
   assert.equal(yield* fs.exists(join(projectA, 'build/cache')), false)
   assert.equal(yield* fs.exists(join(projectA, `build/${hostTarget}/dev/units`)), false)
@@ -6835,12 +6837,12 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   assert.equal(checkedACopy.status, 0, checkedACopy.stderr)
   const scopesAfterACopy = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterACopy.length, 2, `expected cold sibling copy to persist its own scope, found ${scopesAfterACopy.join(', ')}`)
-  const directACopy = yield* invoke(silk, ['build', '--backend', 'direct', '--stdlib', standardLibrary], projectACopy, sharedEnv)
+  const directACopy = yield* invoke(silk, ['build', '--backend', 'direct', '--debug', 'false', '--stdlib', standardLibrary], projectACopy, sharedEnv)
   assert.equal(directACopy.status, 0, directACopy.stderr)
   yield* fs.remove(join(projectACopy, 'build'), { recursive: true, force: true })
   const cleanedACopy = yield* invoke(silk, ['clean'], projectACopy, sharedEnv)
   assert.equal(cleanedACopy.status, 0, cleanedACopy.stderr)
-  const builtB = yield* invoke(silk, ['run', '--stdlib', standardLibrary], projectB, sharedEnv)
+  const builtB = yield* invoke(silk, ['run', '--debug', 'false', '--stdlib', standardLibrary], projectB, sharedEnv)
   assert.equal(builtB.status, 27, builtB.stderr)
   assert.equal(yield* fs.exists(join(projectB, 'build/cache')), false)
   const nativeAfterB = yield* listNativeFiles()
