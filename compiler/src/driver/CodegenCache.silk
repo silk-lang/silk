@@ -23,6 +23,7 @@ import backend.Bitcode
 import backend.CodegenUnits { CodegenUnit }
 import driver.CacheGc
 import driver.CacheLayout
+import driver.DetachedWriter
 import driver.HostRename
 import semantic.ContentHash { ContentHash }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
@@ -322,14 +323,86 @@ fn objectKey(name: &[u8]) -> Option<u64> {
   return Option<u64>.some(key)
 }
 
-/// Lists `objects` in the shared `store` as what the build named `tag` uses, in place of what its
-/// last build listed, so that [`pruneShared`] in another build keeps them. Call it before looking
-/// for the objects: one listed first cannot be removed between the look and the link. A list that
-/// cannot be written is left as it was.
-pub effect fn claim(store: &Path, tag: &[u8], objects: &[Path]) -> ()
+// The persistent lock file serializing `claim` and `pruneShared` in a workspace object store.
+effect fn pruneLockPath(store: &Path) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  return run Path.joinBytes(store, b".prune.lock")
+}
+
+// Whether `text` starts with `prefix`.
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  if text.length < prefix.length {
+    return false
+  }
+  return same(Slice.view<u8>(text, usize.ZERO, prefix.length), prefix)
+}
+
+// Returns whether `outputBytes` is confirmed absent (`FileSystem.notFound`). Permission or I/O
+// errors return false so an unreadable path is never treated as an orphan.
+effect fn outputConfirmedNotFound(outputBytes: &[u8]) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if outputBytes.length == usize.ZERO {
+    return false
+  }
+  let outputPath = match move run Effect.result(Path.fromBytes(outputBytes)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  return match move run Effect.result(FileSystem.stat(&outputPath)) {
+    Result<FileInfo | DirectoryInfo, FileError>.Success { value } => {
+      drop value
+      false
+    }
+    Result<FileInfo | DirectoryInfo, FileError>.Failure { error } => {
+      let missing = error.reason.code == FileSystem.notFound().code
+      drop error
+      missing
+    }
+  }
+}
+
+// Parses the optional `#output <path>` header on line 1 of a `.uses` file; returns none for legacy
+// `.uses` files lacking the header.
+fn usesHeaderOutput(text: &[u8]) -> Option<&[u8]> {
+  let prefix = b"#output "
+  if !startsWith(text, prefix) {
+    return Option<&[u8]>.none()
+  }
+  let mut end = prefix.length
+  while end < text.length && text[end] != 10 {
+    end = end + usize.ONE
+  }
+  if end > prefix.length && text[end - usize.ONE] == 13 {
+    end = end - usize.ONE
+  }
+  return Option<&[u8]>.some(Slice.view<u8>(text, prefix.length, end - prefix.length))
+}
+
+/// Lists `objects` in the shared `store` as what the build writing `output` (named `tag`) uses,
+/// in place of what its last build listed, so that [`pruneShared`] in another build keeps them.
+/// Serialized with [`pruneShared`] via `<store>/.prune.lock`, and records `#output <output>` on
+/// line 1 so orphaned `.uses` files whose output binary was later deleted can be cleaned up safely
+/// once past the grace window. Call it before looking for the objects: one listed first cannot be
+/// removed between the look and the link. A list that cannot be written is left as it was.
+pub effect fn claim(store: &Path, tag: &[u8], output: &Path, objects: &[Path]) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let mut listed = Bytes.make()
+  run FileSystem.createDirectoriesRecursively(store)
+  let lockPath = run pruneLockPath(store)
+  let held = run DetachedWriter.hold(&lockPath)
+  let mut listed = run Bytes.copy(b"#output ")
+  run Bytes.append(&mut listed, Path.rawBytes(output))
+  run Bytes.append(&mut listed, b"\n")
   let mut at = usize.ZERO
   while at < objects.length {
     run Bytes.append(&mut listed, fileName(Path.rawBytes(&objects[at])))
@@ -346,20 +419,25 @@ pub effect fn claim(store: &Path, tag: &[u8], objects: &[Path]) -> ()
     ),
   )
   drop written
+  drop held
 }
 
 /// Removes from the shared `store` the objects that no build lists ([`claim`]), once they
 /// outnumber the listed ones, and the partial compiles the build named `tag` left behind. Waiting
 /// until then bounds the store at about twice what its builds use while keeping the objects of a
 /// build that an edit will bring back.
+///
+/// Serializes with concurrent [`claim`] and [`pruneShared`] calls through a non-blocking exclusive
+/// lock on `<store>/.prune.lock`, returning immediately when contended. Another output's `.uses`
+/// file carrying an `#output <path>` header is removed as an orphan only when `<path>` returns
+/// confirmed `NotFound` and the `.uses` file is older than `CacheGc.GRACE_WINDOW_SECONDS`; legacy
+/// `.uses` files without `#output ` are preserved.
 pub effect fn pruneShared(store: &Path, tag: &[u8]) -> ()
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let entries = match move run Effect.result(FileSystem.listDirectory(store)) {
-    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure {
-      error
-    } => match move error {
+  let lockPath = match move run Effect.result(pruneLockPath(store)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
       FileError failure => {
         drop failure
         return ()
@@ -369,10 +447,35 @@ pub effect fn pruneShared(store: &Path, tag: &[u8]) -> ()
       }
     }
   }
+  let held = match move run DetachedWriter.tryHold(&lockPath) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return ()
+    }
+  }
+  let entries = match move run Effect.result(FileSystem.listDirectory(store)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure {
+      error
+    } => match move error {
+      FileError failure => {
+        drop failure
+        drop held
+        return ()
+      }
+      OutOfMemoryError exhausted => {
+        drop held
+        fail move exhausted
+      }
+    }
+  }
   let found = List<DirectoryEntry>.asSlice(&entries)
   let mut own = run Bytes.copy(b".")
   run Bytes.append(&mut own, tag)
   run Bytes.append(&mut own, b".partial")
+  let mut ownUses = run Bytes.copy(tag)
+  run Bytes.append(&mut ownUses, usesSuffix())
+  let now = run CacheGc.nowSeconds()
   let mut live = List<u64>.make()
   let mut at = usize.ZERO
   while at < found.length {
@@ -381,27 +484,52 @@ pub effect fn pruneShared(store: &Path, tag: &[u8]) -> ()
       match move run Effect.result(FileSystem.readFile(&found[at].path)) {
         Result<Bytes, FileError | OutOfMemoryError>.Success { value } => {
           let text = Bytes.asSlice(&value)
-          let mut start = usize.ZERO
-          while start < text.length {
-            let mut end = start
-            while end < text.length && text[end] != 10 {
-              end = end + usize.ONE
+          let mut orphaned = false
+          if !same(fileName(path), Bytes.asSlice(&ownUses)) {
+            if let Option<&[u8]>.Some { value: outBytes } = usesHeaderOutput(text) {
+              if let Option<i64>.Some { value: nowSec } = now {
+                if nowSec > CacheGc.GRACE_WINDOW_SECONDS {
+                  if let Option<i64>.Some { value: modified } = run CacheGc.modifiedSeconds(
+                    &found[at].path,
+                  ) {
+                    if modified < nowSec - CacheGc.GRACE_WINDOW_SECONDS {
+                      if run outputConfirmedNotFound(outBytes) {
+                        orphaned = true
+                      }
+                    }
+                  }
+                }
+              }
             }
-            if let Option<u64>.Some { value: key } = objectKey(
-              Slice.view<u8>(text, start, end - start),
-            ) {
-              run List<u64>.append(&mut live, key)
+          }
+          if orphaned {
+            let removed = run Effect.result(FileSystem.removeFile(&found[at].path))
+            drop removed
+          } else {
+            let mut start = usize.ZERO
+            while start < text.length {
+              let mut end = start
+              while end < text.length && text[end] != 10 {
+                end = end + usize.ONE
+              }
+              if let Option<u64>.Some { value: key } = objectKey(
+                Slice.view<u8>(text, start, end - start),
+              ) {
+                run List<u64>.append(&mut live, key)
+              }
+              start = end + usize.ONE
             }
-            start = end + usize.ONE
           }
         }
         Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
           // A list that cannot be read may name any object: nothing is removed.
           FileError failure => {
             drop failure
+            drop held
             return ()
           }
           OutOfMemoryError exhausted => {
+            drop held
             fail move exhausted
           }
         }
@@ -432,6 +560,7 @@ pub effect fn pruneShared(store: &Path, tag: &[u8]) -> ()
     at = at + usize.ONE
   }
   if List<usize>.length(&stale) <= List<u64>.length(&live) {
+    drop held
     return ()
   }
   let removable = List<usize>.asSlice(&stale)
@@ -441,6 +570,7 @@ pub effect fn pruneShared(store: &Path, tag: &[u8]) -> ()
     drop removed
     at = at + usize.ONE
   }
+  drop held
 }
 
 /// One unit's compile: the bitcode file its fragments encode to, with the line tables `debug`
