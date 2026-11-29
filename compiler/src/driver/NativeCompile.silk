@@ -2,20 +2,30 @@
 //! compiles only the files whose inputs changed.
 //!
 //! # Details
-//! Each source file compiles to an object in the cache directory beside the build output
-//! ([`directoryFor`]), named by a digest of everything the compile reads besides headers: the
-//! Clang and its version, the target and profile flags, the language, include directories and
-//! flags of the entry, and the file's path and contents. Clang reports the package headers the
-//! file included (`-MMD`), and a record beside the object keeps each one's digest; the object is
-//! reused only while every recorded header still has its digest. System headers are left out:
-//! the Clang, target and platform supply in the name already decide them.
+//! In workspace mode each source file compiles to an object in the cache directory beside the build
+//! output ([`directoryFor`]), named by a digest of the Clang and its version, the target and
+//! profile flags, the language, include directories and flags of the entry, and the file's path and
+//! contents, with a companion `.headers` file recording each `-MMD` header digest.
 //!
-//! The build reads every source and header through its filesystem, so the record of what a build
-//! read (driver/BuildInputs) sees an edit to any of them, and a build that changes nothing never
-//! starts Clang.
+//! In shared mode (`sharedStore == true`) native objects use a two-level immutable layout under
+//! `<sharedRoot>/native/<xx>/`:
+//! - A **manifest** (`<manifestHash>.manifest`, serialized by `<manifestHash>.lock`) maps a
+//!   source + compile-flag key to up to 8 recent `(objectHash, normalized header list)` entries.
+//!   When no `-g`/`-g*` debug flag is present and the source, `-I` directories, and `-MMD` headers
+//!   all lie under canonical roots (`@pkg/<identity>`, `@archive`, `@steps`), paths are relativized
+//!   and Clang receives `-ffile-prefix-map=<canonicalRoot>=<token>` plus `-fdebug-compilation-dir=.`
+//!   so distinct checkouts share identical `.o` bytes; otherwise compilation falls back to a
+//!   checkout-absolute manifest key.
+//! - Each **object** (`<objectHash>.o`, keyed by `manifestHash` + sorted header digests) is
+//!   immutable and published via `HostRename.publishIfAbsent`.
+//! - Before publishing, the source file is re-read to confirm its digest has not changed during
+//!   compilation, and every source and `-MMD` header must have both `mtime` and change time
+//!   (`ctime` on POSIX, `ChangeTime` on Windows) strictly older than `compileStart - 2s`; otherwise
+//!   the build links its temporary `.partial.o` directly without publishing.
 
 import driver.CacheGc
 import driver.CacheLayout
+import driver.DetachedWriter
 import driver.HostRename
 import driver.NativeLinkInput as NativeLinkInputs {
   InvalidNativeLinkInput,
@@ -28,22 +38,60 @@ import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.collections.bytes { Bytes }
 import silk.system.child_process { ChildProcess, ProcessError }
 import silk.core.effect { Effect }
+import silk.system.file_time as FileTime { FileTimestamps }
 import silk.system.host_input { HostInput, HostInputError }
+import silk.system.host_path as HostPath
 import silk.system.filesystem { AtomicWriteError, DirectoryEntry, FileError, FileSystem, Path }
 import silk.collections.list { List }
 import silk.core.option { Option }
 import silk.core.result { Result }
 import silk.collections.slice { Slice }
+import silk.num.i64
 import silk.num.u64
+import silk.num.u8
 import silk.num.usize
+
+/// Maps one canonical root directory (such as a loaded package directory, `$SILK_HOME/archives`,
+/// or `<sharedRoot>/steps`) to its checkout-independent logical token (such as
+/// `@pkg/<identity>`, `@archive`, or `@steps`) for shared native C/C++/ObjC caching.
+pub struct RootMapping {
+  /// The host directory prefix to relativize.
+  pub root: Path,
+  /// The logical token replacing `root` in shared manifest keys, recorded header paths, and
+  /// Clang `-ffile-prefix-map` arguments.
+  pub token: Bytes,
+}
 
 /// The outcome of compiling a build's sources: the inputs to link, each `Sources` entry replaced
 /// by the objects of its files, or the failed compile's status. `diagnostics` holds what Clang
 /// wrote, warnings included. `headers` is the digest of every object's header record: an object's
-/// name does not change with its headers, so a link stamp names this too.
+/// name does not change with its headers, so a link stamp names this too. `temporary` lists any
+/// unpublished `.partial.o` files linked directly that the caller should remove once linking ends.
 pub union NativeBuild {
-  Linked { pub inputs: List<NativeLinkInput>, pub diagnostics: Bytes, pub headers: ContentHash },
+  Linked {
+    pub inputs: List<NativeLinkInput>,
+    pub diagnostics: Bytes,
+    pub headers: ContentHash,
+    pub temporary: List<Path>,
+  },
   Failed { pub diagnostics: Bytes },
+}
+
+const MAX_MANIFEST_ENTRIES: usize = 8
+
+struct CanonicalMapping {
+  prefix: Bytes,
+  token: Bytes,
+}
+
+struct RecordedHeader {
+  digest: Bytes,
+  path: Bytes,
+}
+
+struct ManifestEntry {
+  objectHash: Bytes,
+  headers: List<RecordedHeader>,
 }
 
 /// The object cache of the build that writes `output`: `<output>.native`.
@@ -67,6 +115,13 @@ fn same(left: &[u8], right: &[u8]) -> bool {
     at = at + usize.ONE
   }
   return true
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  if text.length < prefix.length {
+    return false
+  }
+  return same(Slice.view<u8>(text, usize.ZERO, prefix.length), prefix)
 }
 
 effect fn appendByte(output: &mut Bytes, byte: u8) -> ()
@@ -97,6 +152,69 @@ effect fn appendHex(output: &mut Bytes, value: u64) -> ()
   return ()
 }
 
+effect fn appendDecimal(output: &mut Bytes, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value == usize.ZERO {
+    return run appendByte(&mut output.*, 48)
+  }
+  let mut digits: [u8; 24] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  ]
+  let mut count = usize.ZERO
+  let mut n = value
+  while n > usize.ZERO {
+    digits[count] = u64.toU8(usize.toU64(n % 10)) + 48
+    n = n / 10
+    count = count + usize.ONE
+  }
+  while count > usize.ZERO {
+    count = count - usize.ONE
+    run appendByte(&mut output.*, digits[count])
+  }
+  return ()
+}
+
+fn parseDecimal(text: &[u8]) -> Option<usize> {
+  if text.length == usize.ZERO {
+    return Option<usize>.none()
+  }
+  let mut value = usize.ZERO
+  let mut at = usize.ZERO
+  while at < text.length {
+    let b = text[at]
+    if b < 48 || b > 57 {
+      return Option<usize>.none()
+    }
+    value = value * 10 + u8.toUsize(b - 48)
+    at = at + usize.ONE
+  }
+  return Option<usize>.some(value)
+}
+
 // The 32 hexadecimal digits that spell `digest`.
 effect fn hexOf(digest: ContentHash) -> Bytes
   ! OutOfMemoryError
@@ -120,10 +238,22 @@ fn languageName(language: SourceLanguage) -> &'static [u8] {
 // The last segment of `path`.
 fn lastSegment(path: &[u8]) -> &[u8] {
   let mut start = path.length
-  while start > usize.ZERO && path[start - usize.ONE] != 47 {
+  while start > usize.ZERO && path[start - usize.ONE] != 47 && path[start - usize.ONE] != 92 {
     start = start - usize.ONE
   }
   return Slice.view<u8>(path, start, path.length - start)
+}
+
+// Parent directory slice of a forward-slash normalized path (without trailing `/`), or empty if none.
+fn parentDirSlice(path: &[u8]) -> &[u8] {
+  let mut end = path.length
+  while end > usize.ZERO && path[end - usize.ONE] != 47 {
+    end = end - usize.ONE
+  }
+  if end <= usize.ONE {
+    return Slice.view<u8>(path, usize.ZERO, end)
+  }
+  return Slice.view<u8>(path, usize.ZERO, end - usize.ONE)
 }
 
 fn holdsStar(text: &[u8]) -> bool {
@@ -270,17 +400,207 @@ effect fn expand(file: &Path, entry: &Bytes, files: &mut List<Path>) -> ()
   return ()
 }
 
-// `path` as a host path, with the `.` and `..` components of an absolute spelling resolved.
+fn isAsciiLetter(b: u8) -> bool {
+  return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn toUpperAscii(b: u8) -> u8 {
+  if b >= 97 && b <= 122 {
+    return b - 32
+  }
+  return b
+}
+
+// Normalizes separators (`\` -> `/`), Windows drive prefix (`c:/...` -> `/C:/...`, `/c:/...` ->
+// `/C:/...`), and strips trailing `/` (unless root `/`).
+effect fn normalizeSlashesAndDrive(path: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  let mut start = usize.ZERO
+
+  // Normalize Windows `X:\...` or `X:/...` into Silk's `/X:/...` machine path form.
+  if path.length >= 2 && isAsciiLetter(path[0]) && path[1] == 58 {
+    run appendByte(&mut out, 47)
+    run appendByte(&mut out, toUpperAscii(path[0]))
+    run appendByte(&mut out, 58)
+    start = 2
+  } else if path.length >= 3 && (path[0] == 47 || path[0] == 92) && isAsciiLetter(path[1])
+    && path[2] == 58 {
+    run appendByte(&mut out, 47)
+    run appendByte(&mut out, toUpperAscii(path[1]))
+    run appendByte(&mut out, 58)
+    start = 3
+  }
+  let mut at = start
+  while at < path.length {
+    let b = if path[at] == 92 {
+      47
+    } else {
+      path[at]
+    }
+    run appendByte(&mut out, b)
+    at = at + usize.ONE
+  }
+  let slice = out.asSlice()
+  let mut trimmed = slice.length
+  while trimmed > usize.ONE && slice[trimmed - usize.ONE] == 47 {
+    // Keep `/c:/`? No, strip trailing slash so `/c:/foo` and `/c:` compare cleanly.
+    trimmed = trimmed - usize.ONE
+  }
+  if trimmed < slice.length {
+    return run Bytes.copy(Slice.view<u8>(slice, usize.ZERO, trimmed))
+  }
+  return move out
+}
+
+// `path` as a host path, with backslashes, Windows drive letters, and `.`/`..` components resolved.
 effect fn hostPath(path: &[u8]) -> Path
   ! FileError | OutOfMemoryError
   ? &mut Allocator {
-  if path.length > usize.ONE && path[0] == 47 {
+  let normalized = run normalizeSlashesAndDrive(path)
+  let raw = normalized.asSlice()
+  if raw.length > usize.ONE && raw[0] == 47 {
     return run Path.resolveBytes(
       &run Path.root(),
-      Slice.view<u8>(path, usize.ONE, path.length - usize.ONE),
+      Slice.view<u8>(raw, usize.ONE, raw.length - usize.ONE),
     )
   }
-  return run Path.fromBytes(path)
+  return run Path.fromBytes(raw)
+}
+
+// Canonical host path bytes with symlinks resolved (`HostPath.canonicalBytes`, resolving `/var` ->
+// `/private/var` on macOS and junctions/8.3 names on Windows), forward slashes, and normalized
+// Windows drive case. Falls back to lexical `hostPath` resolution when the path does not yet exist.
+effect fn canonicalPathBytes(path: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let normalized = run normalizeSlashesAndDrive(path)
+  if let Option<Bytes>.Some { value: canon } = move run HostPath.canonicalBytes(
+    normalized.asSlice(),
+  ) {
+    return run normalizeSlashesAndDrive(canon.asSlice())
+  }
+  return match move run Effect.result(hostPath(normalized.asSlice())) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => run normalizeSlashesAndDrive(
+      Path.rawBytes(&value),
+    )
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        move normalized
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+// Canonicalizes `roots` and sorts longest prefix first so nested workspace members match before
+// enclosing workspace roots.
+effect fn prepareMappings(roots: &[RootMapping]) -> List<CanonicalMapping>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut built = List<CanonicalMapping>.make()
+  let mut at = usize.ZERO
+  while at < roots.length {
+    let prefix = run canonicalPathBytes(Path.rawBytes(&roots[at].root))
+    if Bytes.length(&prefix) > usize.ZERO && Bytes.length(&roots[at].token) > usize.ZERO {
+      run List<CanonicalMapping>.append(
+        &mut built,
+        CanonicalMapping { prefix: move prefix, token: run Bytes.copy(roots[at].token.asSlice()) },
+      )
+    }
+    at = at + usize.ONE
+  }
+
+  // Selection sort descending by prefix length (tie-break lexicographically for determinism).
+  let mut sorted = List<CanonicalMapping>.make()
+  while List<CanonicalMapping>.length(&built) > usize.ZERO {
+    let remaining = List<CanonicalMapping>.asSlice(&built)
+    let mut best = usize.ZERO
+    let mut idx = usize.ONE
+    while idx < remaining.length {
+      let bestLen = Bytes.length(&remaining[best].prefix)
+      let curLen = Bytes.length(&remaining[idx].prefix)
+      if curLen > bestLen
+        || (curLen == bestLen
+          && before(remaining[idx].prefix.asSlice(), remaining[best].prefix.asSlice())) {
+        best = idx
+      }
+      idx = idx + usize.ONE
+    }
+    let picked = List<CanonicalMapping>.remove(&mut built, best)
+    run List<CanonicalMapping>.append(&mut sorted, move picked)
+  }
+  return move sorted
+}
+
+// Maps `canonical` into a logical token path (`<token>` or `<token>/<rel>`) when it lies under one
+// of `mappings`, or `None` when outside every known root.
+effect fn relativize(canonical: &[u8], mappings: &[CanonicalMapping]) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut at = usize.ZERO
+  while at < mappings.length {
+    let prefix = mappings[at].prefix.asSlice()
+    if same(canonical, prefix) {
+      return Option<Bytes>.some(run Bytes.copy(mappings[at].token.asSlice()))
+    }
+    if canonical.length > prefix.length && startsWith(canonical, prefix)
+      && canonical[prefix.length] == 47 {
+      let mut out = run Bytes.copy(mappings[at].token.asSlice())
+      run Bytes.append(
+        &mut out,
+        Slice.view<u8>(canonical, prefix.length, canonical.length - prefix.length),
+      )
+      return Option<Bytes>.some(move out)
+    }
+    at = at + usize.ONE
+  }
+  return Option<Bytes>.none()
+}
+
+// Resolves a recorded header path back to a canonical host path in the current checkout. Logical
+// `@...` paths map through `mappings`; absolute paths return as-is.
+effect fn resolveLogical(logical: &[u8], mappings: &[CanonicalMapping]) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if logical.length > usize.ZERO && logical[0] == 64 {
+    let mut at = usize.ZERO
+    while at < mappings.length {
+      let token = mappings[at].token.asSlice()
+      if same(logical, token) {
+        return Option<Bytes>.some(run Bytes.copy(mappings[at].prefix.asSlice()))
+      }
+      if logical.length > token.length && startsWith(logical, token)
+        && logical[token.length] == 47 {
+        let mut out = run Bytes.copy(mappings[at].prefix.asSlice())
+        run Bytes.append(
+          &mut out,
+          Slice.view<u8>(logical, token.length, logical.length - token.length),
+        )
+        return Option<Bytes>.some(move out)
+      }
+      at = at + usize.ONE
+    }
+    return Option<Bytes>.none()
+  }
+  return Option<Bytes>.some(run Bytes.copy(logical))
+}
+
+// Whether `flags` contains `-g` or any `-g*` debug info flag.
+fn hasDebugFlag(flags: &[Bytes]) -> bool {
+  let mut at = usize.ZERO
+  while at < flags.length {
+    let f = flags[at].asSlice()
+    if f.length >= 2 && f[0] == 45 && f[1] == 103 {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
 }
 
 // The bytes of the file at `path`, or none when it cannot be read.
@@ -325,8 +645,8 @@ effect fn digestOf(path: &[u8]) -> Bytes
   }
 }
 
-// Whether the header record `record` (lines of `<digest> <path>`) still holds: every header it
-// names has the digest it records.
+// Whether the workspace header record `record` (lines of `<digest> <path>`) still holds: every
+// header it names has the digest it records.
 effect fn headersUnchanged(record: &[u8]) -> bool
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
@@ -398,9 +718,702 @@ pub effect fn dependencies(rule: &[u8]) -> List<Bytes>
   return move found
 }
 
-// Compiles `source` (whose contents are `contents`) into `object` unless the cache holds it with
-// unchanged headers, and answers Clang's status: 0 when the object is ready.
-effect fn compileOne(
+// Parses a shared native `.manifest` file; malformed sections stop parsing cleanly.
+effect fn parseManifest(bytes: &[u8]) -> List<ManifestEntry>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut entries = List<ManifestEntry>.make()
+  let mut pos = usize.ZERO
+  let mut end = pos
+  while end < bytes.length && bytes[end] != 10 {
+    end = end + usize.ONE
+  }
+  if !same(Slice.view<u8>(bytes, pos, end - pos), b"silk-native-manifest-1") {
+    return move entries
+  }
+  pos = end + usize.ONE
+  while pos < bytes.length {
+    end = pos
+    while end < bytes.length && bytes[end] != 10 {
+      end = end + usize.ONE
+    }
+    let line = Slice.view<u8>(bytes, pos, end - pos)
+    pos = end + usize.ONE
+    if !startsWith(line, b"entry ") {
+      break
+    }
+    let rest = Slice.view<u8>(line, 6, line.length - 6)
+    let mut sp = usize.ZERO
+    while sp < rest.length && rest[sp] != 32 {
+      sp = sp + usize.ONE
+    }
+    if sp != 32 || sp + usize.ONE >= rest.length {
+      break
+    }
+    let objHash = run Bytes.copy(Slice.view<u8>(rest, usize.ZERO, 32))
+    let count = match parseDecimal(
+      Slice.view<u8>(rest, sp + usize.ONE, rest.length - sp - usize.ONE),
+    ) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => {
+        break
+      }
+    }
+    let mut headers = List<RecordedHeader>.make()
+    let mut h = usize.ZERO
+    let mut ok = true
+    while h < count {
+      if pos >= bytes.length {
+        ok = false
+        break
+      }
+      end = pos
+      while end < bytes.length && bytes[end] != 10 {
+        end = end + usize.ONE
+      }
+      let hline = Slice.view<u8>(bytes, pos, end - pos)
+      pos = end + usize.ONE
+      if hline.length < 34 || hline[32] != 32 {
+        ok = false
+        break
+      }
+      run List<RecordedHeader>.append(
+        &mut headers,
+        RecordedHeader {
+          digest: run Bytes.copy(Slice.view<u8>(hline, usize.ZERO, 32)),
+          path: run Bytes.copy(Slice.view<u8>(hline, 33, hline.length - 33)),
+        },
+      )
+      h = h + usize.ONE
+    }
+    if !ok {
+      break
+    }
+    run List<ManifestEntry>.append(
+      &mut entries,
+      ManifestEntry { objectHash: move objHash, headers: move headers },
+    )
+  }
+  return move entries
+}
+
+effect fn encodeManifest(entries: &[ManifestEntry]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"silk-native-manifest-1\n")
+  let mut at = usize.ZERO
+  while at < entries.length {
+    run Bytes.append(&mut out, b"entry ")
+    run Bytes.append(&mut out, entries[at].objectHash.asSlice())
+    run Bytes.append(&mut out, b" ")
+    let headers = List<RecordedHeader>.asSlice(&entries[at].headers)
+    run appendDecimal(&mut out, headers.length)
+    run Bytes.append(&mut out, b"\n")
+    let mut h = usize.ZERO
+    while h < headers.length {
+      run Bytes.append(&mut out, headers[h].digest.asSlice())
+      run Bytes.append(&mut out, b" ")
+      run Bytes.append(&mut out, headers[h].path.asSlice())
+      run Bytes.append(&mut out, b"\n")
+      h = h + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return move out
+}
+
+// Checks whether a candidate shadowing file `<dir>/<rel>` exists and differs from `actual`.
+effect fn shadowExists(dir: &[u8], rel: &[u8], actual: &[u8]) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if dir.length == usize.ZERO || rel.length == usize.ZERO {
+    return false
+  }
+  let mut cand = run Bytes.copy(dir)
+  if dir[dir.length - usize.ONE] != 47 {
+    run Bytes.append(&mut cand, b"/")
+  }
+  run Bytes.append(&mut cand, rel)
+  let candCanon = run canonicalPathBytes(cand.asSlice())
+  if same(candCanon.asSlice(), actual) {
+    return false
+  }
+  return match move run Effect.result(hostPath(cand.asSlice())) {
+    Result<Path, FileError | OutOfMemoryError>.Success {
+      value: path
+    } => match move run Effect.result(FileSystem.exists(&path)) {
+      Result<bool, FileError>.Success { value } => value
+      Result<bool, FileError>.Failure { error } => {
+        drop error
+        false
+      }
+    }
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+// Returns true if any higher-precedence search directory (`dirname(source)`, any recorded header's
+// directory, or any earlier `-I` directory `0..k-1`) contains a shadowing file that would change
+// how Clang resolves one of `resolvedHeaders`.
+effect fn headersShadowed(
+  sourceCanonical: &[u8],
+  includeCanonical: &[Bytes],
+  resolvedHeaders: &[Bytes],
+) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let sourceDir = parentDirSlice(sourceCanonical)
+  let mut headerDirs = List<Bytes>.make()
+  let mut i = usize.ZERO
+  while i < resolvedHeaders.length {
+    let dir = parentDirSlice(resolvedHeaders[i].asSlice())
+    if dir.length > usize.ZERO {
+      let existing = List<Bytes>.asSlice(&headerDirs)
+      let mut dup = false
+      let mut e = usize.ZERO
+      while e < existing.length {
+        if same(existing[e].asSlice(), dir) {
+          dup = true
+          break
+        }
+        e = e + usize.ONE
+      }
+      if !dup {
+        run List<Bytes>.append(&mut headerDirs, run Bytes.copy(dir))
+      }
+    }
+    i = i + usize.ONE
+  }
+  let hDirs = List<Bytes>.asSlice(&headerDirs)
+
+  i = usize.ZERO
+  while i < resolvedHeaders.length {
+    let actual = resolvedHeaders[i].asSlice()
+    let mut matchedInclude = usize.MAX
+    let mut k = usize.ZERO
+    while k < includeCanonical.length {
+      let inc = includeCanonical[k].asSlice()
+      if actual.length > inc.length && startsWith(actual, inc) && actual[inc.length] == 47 {
+        matchedInclude = k
+        break
+      }
+      k = k + usize.ONE
+    }
+    if matchedInclude != usize.MAX {
+      let incLen = Bytes.length(&includeCanonical[matchedInclude])
+      let rel = Slice.view<u8>(actual, incLen + usize.ONE, actual.length - incLen - usize.ONE)
+      if run shadowExists(sourceDir, rel, actual) {
+        return true
+      }
+      let mut d = usize.ZERO
+      while d < hDirs.length {
+        if run shadowExists(hDirs[d].asSlice(), rel, actual) {
+          return true
+        }
+        d = d + usize.ONE
+      }
+      let mut j = usize.ZERO
+      while j < matchedInclude {
+        if run shadowExists(includeCanonical[j].asSlice(), rel, actual) {
+          return true
+        }
+        j = j + usize.ONE
+      }
+    } else {
+      // Not under any `-I` dir: could be a quote-include from `sourceDir` or another header's dir.
+      // Check if `sourceDir` now contains a file shadowing a header originally resolved from a
+      // nested header's directory.
+      let mut d = usize.ZERO
+      while d < hDirs.length {
+        let dir = hDirs[d].asSlice()
+        if actual.length > dir.length && startsWith(actual, dir) && actual[dir.length] == 47 {
+          let rel = Slice.view<u8>(
+            actual,
+            dir.length + usize.ONE,
+            actual.length - dir.length - usize.ONE,
+          )
+          if run shadowExists(sourceDir, rel, actual) {
+            return true
+          }
+        }
+        d = d + usize.ONE
+      }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+// Probes `native/<xx>/<manifestHash>.manifest` for a matching entry whose object exists, all
+// recorded headers still match their digests, and no quote-include / earlier `-I` shadowing file
+// exists. On hit, touches both `.manifest` and `.o` and appends `objectHash` to `headerDigests`.
+effect fn probeManifest(
+  cache: &Path,
+  manifestHash: &[u8],
+  mappings: &[CanonicalMapping],
+  sourceCanonical: &[u8],
+  includeCanonical: &[Bytes],
+  headerDigests: &mut Stream,
+) -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut mName = run Bytes.copy(manifestHash)
+  run Bytes.append(&mut mName, b".manifest")
+  let manifestPath = run CacheLayout.shardedPath(cache, mName.asSlice())
+  let raw = match move run readOptional(&manifestPath) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => {
+      return Option<Path>.none()
+    }
+  }
+  let entries = run parseManifest(raw.asSlice())
+  let listed = List<ManifestEntry>.asSlice(&entries)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    let mut oName = run Bytes.copy(entry.objectHash.asSlice())
+    run Bytes.append(&mut oName, b".o")
+    let objPath = run CacheLayout.shardedPath(cache, oName.asSlice())
+    let exists = run FileSystem.exists(&objPath)
+    if !exists {
+      continue
+    }
+    let headers = List<RecordedHeader>.asSlice(&entry.headers)
+    let mut resolved = List<Bytes>.make()
+    let mut matched = true
+    let mut h = usize.ZERO
+    while h < headers.length {
+      let hostBytes = match move run resolveLogical(headers[h].path.asSlice(), mappings) {
+        Option<Bytes>.Some { value } => move value
+        Option<Bytes>.None => {
+          matched = false
+          break
+        }
+      }
+      let currentDigest = run digestOf(hostBytes.asSlice())
+      if !same(currentDigest.asSlice(), headers[h].digest.asSlice()) {
+        matched = false
+        break
+      }
+      run List<Bytes>.append(&mut resolved, move hostBytes)
+      h = h + usize.ONE
+    }
+    if !matched {
+      continue
+    }
+    if run headersShadowed(sourceCanonical, includeCanonical, List<Bytes>.asSlice(&resolved)) {
+      continue
+    }
+    run CacheGc.touchIfStale(&manifestPath)
+    run CacheGc.touchIfStale(&objPath)
+    ContentHash.append(&mut headerDigests.*, entry.objectHash.asSlice())
+    return Option<Path>.some(move objPath)
+  }
+  return Option<Path>.none()
+}
+
+// Verifies that `path` has both `mtime` and change time (`ctime` on POSIX / `ChangeTime` on
+// Windows) strictly older than `publishCutoff` (typically `compileStart - 2s`).
+effect fn fileSettledBefore(path: &Path, publishCutoff: i64) -> bool {
+  return match run FileTime.timestamps(path) {
+    Option<FileTimestamps>.Some { value } => value.modified.seconds < publishCutoff
+      && value.changed.seconds < publishCutoff
+    Option<FileTimestamps>.None => false
+  }
+}
+
+// Acquires `<manifestHash>.lock` via `DetachedWriter.hold`, merges `newEntry` at the front of
+// `<manifestHash>.manifest` (deduplicating by `objectHash`, capped at `MAX_MANIFEST_ENTRIES`),
+// and writes atomically.
+effect fn updateManifest(cache: &Path, manifestHash: &[u8], newEntry: ManifestEntry) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut mName = run Bytes.copy(manifestHash)
+  run Bytes.append(&mut mName, b".manifest")
+  let manifestPath = run CacheLayout.shardedPath(cache, mName.asSlice())
+  if let Option<Path>.Some { value: shardDir } = move run Path.parent(&manifestPath) {
+    run FileSystem.createDirectoriesRecursively(&shardDir)
+  }
+  let mut lName = run Bytes.copy(manifestHash)
+  run Bytes.append(&mut lName, b".lock")
+  let lockPath = run CacheLayout.shardedPath(cache, lName.asSlice())
+  let held = match move run DetachedWriter.hold(&lockPath) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return ()
+    }
+  }
+  let mut existing = match move run readOptional(&manifestPath) {
+    Option<Bytes>.Some { value } => run parseManifest(value.asSlice())
+    Option<Bytes>.None => List<ManifestEntry>.make()
+  }
+  let newHash = run Bytes.copy(newEntry.objectHash.asSlice())
+  let mut merged = List<ManifestEntry>.make()
+  run List<ManifestEntry>.append(&mut merged, move newEntry)
+  while List<ManifestEntry>.length(&existing) > usize.ZERO
+    && List<ManifestEntry>.length(&merged) < MAX_MANIFEST_ENTRIES {
+    let item = List<ManifestEntry>.remove(&mut existing, usize.ZERO)
+    if !same(item.objectHash.asSlice(), newHash.asSlice()) {
+      run List<ManifestEntry>.append(&mut merged, move item)
+    }
+  }
+  let encoded = run encodeManifest(List<ManifestEntry>.asSlice(&merged))
+  match move run Effect.result(
+    FileSystem.writeFileAtomic(
+      &manifestPath,
+      encoded.asSlice(),
+      FileSystem.replaceExisting(),
+      FileSystem.buffered(),
+    ),
+  ) {
+    Result<(), AtomicWriteError>.Success { .. } => {}
+    Result<(), AtomicWriteError>.Failure { error } => {
+      drop error
+    }
+  }
+  drop held
+}
+
+// Sorts `headers` lexicographically by `path` and removes duplicate paths.
+effect fn sortAndDedupeHeaders(headers: List<RecordedHeader>) -> List<RecordedHeader>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut input = move headers
+  let mut sorted = List<RecordedHeader>.make()
+  while List<RecordedHeader>.length(&input) > usize.ZERO {
+    let remaining = List<RecordedHeader>.asSlice(&input)
+    let mut best = usize.ZERO
+    let mut idx = usize.ONE
+    while idx < remaining.length {
+      if before(remaining[idx].path.asSlice(), remaining[best].path.asSlice()) {
+        best = idx
+      }
+      idx = idx + usize.ONE
+    }
+    let item = List<RecordedHeader>.remove(&mut input, best)
+    let count = List<RecordedHeader>.length(&sorted)
+    if count > usize.ZERO {
+      let last = &List<RecordedHeader>.asSlice(&sorted)[count - usize.ONE]
+      if same(item.path.asSlice(), last.path.asSlice()) {
+        continue
+      }
+    }
+    run List<RecordedHeader>.append(&mut sorted, move item)
+  }
+  return move sorted
+}
+
+// Shared-mode two-level compile: probes relative then absolute manifests; on miss compiles to
+// `<nonce>.partial.o`, revalidates source digest + mtime/ctime before publishing via
+// `HostRename.publishIfAbsent` and locked manifest merge, or links `<nonce>.partial.o` directly.
+effect fn compileOneShared(
+  cache: &Path,
+  clang: &Path,
+  base: &[Bytes],
+  language: SourceLanguage,
+  include: &[Path],
+  includeCanonical: &[Bytes],
+  flags: &[Bytes],
+  source: &Path,
+  sourceCanonical: &[u8],
+  sourceDigest: ContentHash,
+  relManifestHash: &Option<Bytes>,
+  absManifestHash: &[u8],
+  mappings: &[CanonicalMapping],
+  publishCutoffOverride: Option<i64>,
+  diagnostics: &mut Bytes,
+  headerDigests: &mut Stream,
+  temporary: &mut List<Path>,
+) -> Option<Path>
+  ! FileError | ProcessError | HostInputError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
+  // 1. Two-probe lookup: relative manifest first, then checkout-absolute fallback.
+  if let Option<Bytes>.Some { value: relHash } = &relManifestHash.* {
+    if let Option<Path>.Some { value: hit } = move run probeManifest(
+      cache,
+      relHash.asSlice(),
+      mappings,
+      sourceCanonical,
+      includeCanonical,
+      &mut headerDigests.*,
+    ) {
+      return Option<Path>.some(move hit)
+    }
+  }
+  if let Option<Path>.Some { value: hit } = move run probeManifest(
+    cache,
+    absManifestHash,
+    mappings,
+    sourceCanonical,
+    includeCanonical,
+    &mut headerDigests.*,
+  ) {
+    return Option<Path>.some(move hit)
+  }
+
+  // 2. Miss: record `compileStart`, compile into a `.partial.o` (ending in `.o`) inside the shard.
+  let publishCutoff: Option<i64> = match publishCutoffOverride {
+    Option<i64>.Some { value } => Option<i64>.some(value)
+    Option<i64>.None => match run CacheGc.nowSeconds() {
+      Option<i64>.Some { value: startSec } => Option<i64>.some(startSec - 2)
+      Option<i64>.None => Option<i64>.none()
+    }
+  }
+  let targetKey = match &relManifestHash.* {
+    Option<Bytes>.Some { value } => value.asSlice()
+    Option<Bytes>.None => absManifestHash
+  }
+  let nonce = run CacheGc.processNonce()
+  let mut partialName = run Bytes.copy(targetKey)
+  run Bytes.append(&mut partialName, b".")
+  run Bytes.append(&mut partialName, nonce.asSlice())
+  run Bytes.append(&mut partialName, b".partial.o")
+  let partial = run CacheLayout.shardedPath(cache, partialName.asSlice())
+  if let Option<Path>.Some { value: shardDir } = move run Path.parent(&partial) {
+    run FileSystem.createDirectoriesRecursively(&shardDir)
+  }
+  let mut ruleName = run Bytes.copy(targetKey)
+  run Bytes.append(&mut ruleName, b".")
+  run Bytes.append(&mut ruleName, nonce.asSlice())
+  run Bytes.append(&mut ruleName, b".d")
+  let rule = run CacheLayout.shardedPath(cache, ruleName.asSlice())
+
+  let mut request = run NativeToolchain.request(clang)
+  run ChildProcess.addArgument(&mut request, "-c")
+  run ChildProcess.addArgument(&mut request, "-Wno-unused-command-line-argument")
+  let mut at = usize.ZERO
+  while at < base.length {
+    run ChildProcess.addArgumentBytes(&mut request, Bytes.asSlice(&base[at]))
+    at = at + usize.ONE
+  }
+  if relManifestHash.isSome() {
+    // Emit checkout-independent `__FILE__` and compilation directory metadata.
+    let mut m = usize.ZERO
+    while m < mappings.length {
+      let hostPrefix = match move run Effect.result(Path.fromBytes(mappings[m].prefix.asSlice())) {
+        Result<Path, FileError | OutOfMemoryError>.Success {
+          value: p
+        } => match move run Effect.result(NativeToolchain.pathBytes(&p)) {
+          Result<Bytes, FileError | OutOfMemoryError>.Success { value: host } => move host
+          Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError failure => {
+              drop failure
+              run Bytes.copy(mappings[m].prefix.asSlice())
+            }
+            OutOfMemoryError exhausted => {
+              fail move exhausted
+            }
+          }
+        }
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError failure => {
+            drop failure
+            run Bytes.copy(mappings[m].prefix.asSlice())
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      let mut pmap = run Bytes.copy(b"-ffile-prefix-map=")
+      run Bytes.append(&mut pmap, hostPrefix.asSlice())
+      run Bytes.append(&mut pmap, b"=")
+      run Bytes.append(&mut pmap, mappings[m].token.asSlice())
+      run ChildProcess.addArgumentBytes(&mut request, pmap.asSlice())
+      m = m + usize.ONE
+    }
+    run ChildProcess.addArgument(&mut request, "-fdebug-compilation-dir=.")
+  }
+  at = usize.ZERO
+  while at < include.length {
+    run ChildProcess.addArgument(&mut request, "-I")
+    run NativeToolchain.addPathArgument(&mut request, &include[at])
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < flags.length {
+    run ChildProcess.addArgumentBytes(&mut request, Bytes.asSlice(&flags[at]))
+    at = at + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut request, "-MMD")
+  run ChildProcess.addArgument(&mut request, "-MF")
+  run NativeToolchain.addPathArgument(&mut request, &rule)
+  run ChildProcess.addArgument(&mut request, "-x")
+  run ChildProcess.addArgumentBytes(&mut request, languageName(language))
+  run NativeToolchain.addPathArgument(&mut request, source)
+  run ChildProcess.addArgument(&mut request, "-o")
+  run NativeToolchain.addPathArgument(&mut request, &partial)
+
+  let outcome = run ChildProcess.submit(&request)
+  run Bytes.append(&mut diagnostics.*, ChildProcess.errorBytes(&outcome))
+  let mut status: i32 = 1
+  if let Option<i32>.Some { value } = move ChildProcess.exitCode(&outcome) {
+    status = value
+  }
+  if status != 0 {
+    drop run Effect.result(FileSystem.removeFile(&partial))
+    drop run Effect.result(FileSystem.removeFile(&rule))
+    return Option<Path>.none()
+  }
+
+  let depBytes = match move run readOptional(&rule) {
+    Option<Bytes>.Some { value } => {
+      drop run Effect.result(FileSystem.removeFile(&rule))
+      move value
+    }
+    Option<Bytes>.None => {
+      drop run Effect.result(FileSystem.removeFile(&partial))
+      run Bytes.append(&mut diagnostics.*, b"silk: Clang wrote no dependency file for ")
+      run Bytes.append(&mut diagnostics.*, Path.rawBytes(source))
+      run Bytes.append(&mut diagnostics.*, b"\n")
+      return Option<Path>.none()
+    }
+  }
+  let depNames = run dependencies(depBytes.asSlice())
+  let deps = List<Bytes>.asSlice(&depNames)
+
+  // 3. Post-compile race guard:
+  //    (a) re-read source and confirm digest matches keyed sourceDigest;
+  //    (b) confirm source and every `-MMD` dep have both mtime and change time < compileStart - 2s.
+  let mut canPublish = false
+  if let Option<i64>.Some { value: cutoff } = publishCutoff {
+    let sourceStillMatches = match move run readOptional(source) {
+      Option<Bytes>.Some { value: reread } => {
+        let nowDigest = ContentHash.of(reread.asSlice())
+        nowDigest.high == sourceDigest.high && nowDigest.low == sourceDigest.low
+      }
+      Option<Bytes>.None => false
+    }
+    if sourceStillMatches && run fileSettledBefore(source, cutoff) {
+      canPublish = true
+      let mut d = usize.ZERO
+      while d < deps.length {
+        let depPath = match move run Effect.result(hostPath(deps[d].asSlice())) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError failure => {
+              drop failure
+              canPublish = false
+              break
+            }
+            OutOfMemoryError exhausted => {
+              fail move exhausted
+            }
+          }
+        }
+        if !run fileSettledBefore(&depPath, cutoff) {
+          canPublish = false
+          break
+        }
+        d = d + usize.ONE
+      }
+    }
+  }
+
+  if !canPublish {
+    // Link `<nonce>.partial.o` directly without publishing to shared cache; caller deletes it.
+    let partialBytes = run readOptional(&partial)
+    if let Option<Bytes>.Some { value } = &partialBytes {
+      let ph = run hexOf(ContentHash.of(value.asSlice()))
+      ContentHash.append(&mut headerDigests.*, ph.asSlice())
+    }
+    run List<Path>.append(&mut temporary.*, run Path.fromBytes(Path.rawBytes(&partial)))
+    return Option<Path>.some(move partial)
+  }
+
+  // 4. Build normalized header list and choose relative vs absolute manifest target.
+  let mut allRelative = relManifestHash.isSome()
+  let mut relHeaders = List<RecordedHeader>.make()
+  let mut absHeaders = List<RecordedHeader>.make()
+  let mut d = usize.ZERO
+  while d < deps.length {
+    let depCanon = run canonicalPathBytes(deps[d].asSlice())
+    let depDigest = run digestOf(depCanon.asSlice())
+    if allRelative {
+      if let Option<Bytes>.Some { value: tokenPath } = move run relativize(
+        depCanon.asSlice(),
+        mappings,
+      ) {
+        run List<RecordedHeader>.append(
+          &mut relHeaders,
+          RecordedHeader { digest: run Bytes.copy(depDigest.asSlice()), path: move tokenPath },
+        )
+      } else {
+        allRelative = false
+      }
+    }
+    run List<RecordedHeader>.append(
+      &mut absHeaders,
+      RecordedHeader { digest: move depDigest, path: move depCanon },
+    )
+    d = d + usize.ONE
+  }
+
+  let chosenManifestHash = if allRelative {
+    match &relManifestHash.* {
+      Option<Bytes>.Some { value } => value.asSlice()
+      Option<Bytes>.None => absManifestHash
+    }
+  } else {
+    absManifestHash
+  }
+  let chosenHeaders = run sortAndDedupeHeaders(
+    if allRelative {
+      move relHeaders
+    } else {
+      move absHeaders
+    },
+  )
+
+  let mut objStream = ContentHash.stream()
+  ContentHash.append(&mut objStream, b"silk-native-obj-1\n")
+  ContentHash.append(&mut objStream, chosenManifestHash)
+  ContentHash.append(&mut objStream, b"\n")
+  let sortedSlice = List<RecordedHeader>.asSlice(&chosenHeaders)
+  let mut s = usize.ZERO
+  while s < sortedSlice.length {
+    ContentHash.append(&mut objStream, sortedSlice[s].digest.asSlice())
+    ContentHash.append(&mut objStream, b" ")
+    ContentHash.append(&mut objStream, sortedSlice[s].path.asSlice())
+    ContentHash.append(&mut objStream, b"\n")
+    s = s + usize.ONE
+  }
+  let objectHash = run hexOf(ContentHash.finish(move objStream))
+  let mut oName = run Bytes.copy(objectHash.asSlice())
+  run Bytes.append(&mut oName, b".o")
+  let objectPath = run CacheLayout.shardedPath(cache, oName.asSlice())
+  if let Option<Path>.Some { value: objShardDir } = move run Path.parent(&objectPath) {
+    run FileSystem.createDirectoriesRecursively(&objShardDir)
+  }
+  if !run HostRename.publishIfAbsent(&partial, &objectPath) {
+    drop run Effect.result(FileSystem.removeFile(&partial))
+    run Bytes.append(&mut diagnostics.*, b"silk: cannot write ")
+    run Bytes.append(&mut diagnostics.*, Path.rawBytes(&objectPath))
+    run Bytes.append(&mut diagnostics.*, b"\n")
+    return Option<Path>.none()
+  }
+
+  let entry = ManifestEntry {
+    objectHash: run Bytes.copy(objectHash.asSlice()),
+    headers: move chosenHeaders,
+  }
+  run updateManifest(cache, chosenManifestHash, move entry)
+  ContentHash.append(&mut headerDigests.*, objectHash.asSlice())
+  return Option<Path>.some(move objectPath)
+}
+
+// Workspace-mode single-level compile: compiles `source` into `object` unless the cache holds it
+// with unchanged headers, and answers Clang's status: 0 when the object is ready.
+effect fn compileOneWorkspace(
   clang: &Path,
   base: &[Bytes],
   language: SourceLanguage,
@@ -409,7 +1422,6 @@ effect fn compileOne(
   source: &Path,
   object: &Path,
   record: &Path,
-  sharedStore: bool,
   diagnostics: &mut Bytes,
   headerDigests: &mut Stream,
 ) -> i32
@@ -430,13 +1442,6 @@ effect fn compileOne(
   let objectBytes = Path.rawBytes(object)
   let mut partialBytes = run Bytes.copy(objectBytes)
   let mut ruleBytes = run Bytes.copy(objectBytes)
-  if sharedStore {
-    let nonce = run CacheGc.processNonce()
-    run Bytes.append(&mut partialBytes, b".")
-    run Bytes.append(&mut partialBytes, nonce.asSlice())
-    run Bytes.append(&mut ruleBytes, b".")
-    run Bytes.append(&mut ruleBytes, nonce.asSlice())
-  }
   run Bytes.append(&mut partialBytes, b".partial")
   let partial = run Path.fromBytes(Bytes.asSlice(&partialBytes))
   run Bytes.append(&mut ruleBytes, b".d")
@@ -537,8 +1542,8 @@ effect fn compileOne(
 /// `clang` compiles with `identity` (its version output, and anything else that decides what it
 /// writes but that `base` does not spell, such as a platform supply's file digests) and `base`,
 /// the target and profile flags every native compile of the build shares. When `sharedStore` is
-/// true, objects are sharded under `<cache>/<xx>/` with per-process temporary names and
-/// single-build pruning is skipped so concurrent builds safely share `cache`.
+/// true, uses the two-level immutable `<manifestHash>.manifest` + `<objectHash>.o` layout under
+/// `<cache>/<xx>/`, relativizing paths through `roots` when no `-g`/`-g*` flag is present.
 pub effect fn compile(
   inputs: &[NativeLinkInput],
   cache: &Path,
@@ -546,24 +1551,64 @@ pub effect fn compile(
   identity: &[u8],
   base: &[Bytes],
   sharedStore: bool,
+  roots: &[RootMapping],
+) -> NativeBuild
+  ! FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
+  return run compileWithPublishCutoff(
+    inputs,
+    cache,
+    clang,
+    identity,
+    base,
+    sharedStore,
+    roots,
+    Option<i64>.none(),
+  )
+}
+
+/// As [`compile`], with an optional override for the `mtime`/`ctime` publish cutoff (seconds since
+/// epoch) used by unit tests to exercise settled publishing without wall-clock sleeps.
+pub effect fn compileWithPublishCutoff(
+  inputs: &[NativeLinkInput],
+  cache: &Path,
+  clang: &Path,
+  identity: &[u8],
+  base: &[Bytes],
+  sharedStore: bool,
+  roots: &[RootMapping],
+  publishCutoffOverride: Option<i64>,
 ) -> NativeBuild
   ! FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError
   ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
   run FileSystem.createDirectoriesRecursively(cache)
-  let mut shared = run Bytes.copy(b"silk-native-1\n")
-  run Bytes.append(&mut shared, Path.rawBytes(clang))
-  run Bytes.append(&mut shared, b"\n")
-  run Bytes.append(&mut shared, identity)
+  let mappings = if sharedStore {
+    run prepareMappings(roots)
+  } else {
+    List<CanonicalMapping>.make()
+  }
+  let mappingSlice = List<CanonicalMapping>.asSlice(&mappings)
+
+  let mut sharedAbs = run Bytes.copy(b"silk-native-2\n")
+  run Bytes.append(&mut sharedAbs, Path.rawBytes(clang))
+  run Bytes.append(&mut sharedAbs, b"\n")
+  run Bytes.append(&mut sharedAbs, identity)
+  let mut sharedRel = run Bytes.copy(b"silk-native-2-rel\n")
+  run Bytes.append(&mut sharedRel, identity)
   let mut at = usize.ZERO
   while at < base.length {
-    run Bytes.append(&mut shared, b"\n")
-    run Bytes.append(&mut shared, Bytes.asSlice(&base[at]))
+    run Bytes.append(&mut sharedAbs, b"\n")
+    run Bytes.append(&mut sharedAbs, Bytes.asSlice(&base[at]))
+    run Bytes.append(&mut sharedRel, b"\n")
+    run Bytes.append(&mut sharedRel, Bytes.asSlice(&base[at]))
     at = at + usize.ONE
   }
+
   let mut linked = List<NativeLinkInput>.make()
   let mut kept = List<Bytes>.make()
   let mut diagnostics = Bytes.make()
   let mut headerDigests = ContentHash.stream()
+  let mut temporary = List<Path>.make()
   at = usize.ZERO
   while at < inputs.length {
     match &inputs[at] {
@@ -576,24 +1621,51 @@ pub effect fn compile(
           file = file + usize.ONE
         }
 
-        // The entry's part of every object's name.
-        let mut keyed = run Bytes.copy(Bytes.asSlice(&shared))
-        run Bytes.append(&mut keyed, b"\n-x ")
-        run Bytes.append(&mut keyed, languageName(language))
         let directories = List<Path>.asSlice(&include)
+        let written = List<Bytes>.asSlice(&flags)
+        let debugRequested = hasDebugFlag(written) || hasDebugFlag(base)
+
+        let mut includeCanonical = List<Bytes>.make()
+        let mut includeRelAll = sharedStore && !debugRequested && mappingSlice.length > usize.ZERO
+        let mut keyedAbs = run Bytes.copy(Bytes.asSlice(&sharedAbs))
+        run Bytes.append(&mut keyedAbs, b"\n-x ")
+        run Bytes.append(&mut keyedAbs, languageName(language))
+        let mut keyedRel = run Bytes.copy(Bytes.asSlice(&sharedRel))
+        run Bytes.append(&mut keyedRel, b"\n-x ")
+        run Bytes.append(&mut keyedRel, languageName(language))
+
         let mut directory = usize.ZERO
         while directory < directories.length {
-          run Bytes.append(&mut keyed, b"\n-I ")
-          run Bytes.append(&mut keyed, Path.rawBytes(&directories[directory]))
+          let dirCanon = if sharedStore {
+            run canonicalPathBytes(Path.rawBytes(&directories[directory]))
+          } else {
+            run Bytes.copy(Path.rawBytes(&directories[directory]))
+          }
+          run Bytes.append(&mut keyedAbs, b"\n-I ")
+          run Bytes.append(&mut keyedAbs, dirCanon.asSlice())
+          if includeRelAll {
+            if let Option<Bytes>.Some { value: relDir } = move run relativize(
+              dirCanon.asSlice(),
+              mappingSlice,
+            ) {
+              run Bytes.append(&mut keyedRel, b"\n-I ")
+              run Bytes.append(&mut keyedRel, relDir.asSlice())
+            } else {
+              includeRelAll = false
+            }
+          }
+          run List<Bytes>.append(&mut includeCanonical, move dirCanon)
           directory = directory + usize.ONE
         }
-        let written = List<Bytes>.asSlice(&flags)
         let mut flag = usize.ZERO
         while flag < written.length {
-          run Bytes.append(&mut keyed, b"\n")
-          run Bytes.append(&mut keyed, Bytes.asSlice(&written[flag]))
+          run Bytes.append(&mut keyedAbs, b"\n")
+          run Bytes.append(&mut keyedAbs, Bytes.asSlice(&written[flag]))
+          run Bytes.append(&mut keyedRel, b"\n")
+          run Bytes.append(&mut keyedRel, Bytes.asSlice(&written[flag]))
           flag = flag + usize.ONE
         }
+
         let sources = List<Path>.asSlice(&expanded)
         let mut source = usize.ZERO
         while source < sources.length {
@@ -605,49 +1677,96 @@ pub effect fn compile(
               run refuse(&entry, Bytes.asSlice(&rule))
             }
           }
-          let mut stream = ContentHash.stream()
-          ContentHash.append(&mut stream, Bytes.asSlice(&keyed))
-          ContentHash.append(&mut stream, b"\n")
-          ContentHash.append(&mut stream, Path.rawBytes(&sources[source]))
-          ContentHash.append(&mut stream, b"\n")
-          ContentHash.append(&mut stream, Bytes.asSlice(&contents))
-          let name = run hexOf(ContentHash.finish(move stream))
-          let mut objectName = run Bytes.copy(Bytes.asSlice(&name))
-          run Bytes.append(&mut objectName, b".o")
-          let object = if sharedStore {
-            let sharded = run CacheLayout.shardedPath(cache, Bytes.asSlice(&objectName))
-            if let Option<Path>.Some { value: shardDir } = move run Path.parent(&sharded) {
-              run FileSystem.createDirectoriesRecursively(&shardDir)
+          let sourceDigest = ContentHash.of(Bytes.asSlice(&contents))
+          if sharedStore {
+            let srcCanon = run canonicalPathBytes(Path.rawBytes(&sources[source]))
+            let mut absStream = ContentHash.stream()
+            ContentHash.append(&mut absStream, Bytes.asSlice(&keyedAbs))
+            ContentHash.append(&mut absStream, b"\n")
+            ContentHash.append(&mut absStream, srcCanon.asSlice())
+            ContentHash.append(&mut absStream, b"\n")
+            ContentHash.append(&mut absStream, Bytes.asSlice(&contents))
+            let absManifestHash = run hexOf(ContentHash.finish(move absStream))
+
+            let mut relManifestHash = Option<Bytes>.none()
+            if includeRelAll {
+              if let Option<Bytes>.Some { value: relSrc } = move run relativize(
+                srcCanon.asSlice(),
+                mappingSlice,
+              ) {
+                let mut relStream = ContentHash.stream()
+                ContentHash.append(&mut relStream, Bytes.asSlice(&keyedRel))
+                ContentHash.append(&mut relStream, b"\n")
+                ContentHash.append(&mut relStream, relSrc.asSlice())
+                ContentHash.append(&mut relStream, b"\n")
+                ContentHash.append(&mut relStream, Bytes.asSlice(&contents))
+                relManifestHash = Option<Bytes>.some(run hexOf(ContentHash.finish(move relStream)))
+              }
             }
-            move sharded
+            let built = match move run compileOneShared(
+              cache,
+              clang,
+              base,
+              language,
+              directories,
+              List<Bytes>.asSlice(&includeCanonical),
+              written,
+              &sources[source],
+              srcCanon.asSlice(),
+              sourceDigest,
+              &relManifestHash,
+              absManifestHash.asSlice(),
+              mappingSlice,
+              publishCutoffOverride,
+              &mut diagnostics,
+              &mut headerDigests,
+              &mut temporary,
+            ) {
+              Option<Path>.Some { value } => move value
+              Option<Path>.None => {
+                // Clean up any temporary objects already produced by earlier sources in this build.
+                let tempSlice = List<Path>.asSlice(&temporary)
+                let mut t = usize.ZERO
+                while t < tempSlice.length {
+                  drop run Effect.result(FileSystem.removeFile(&tempSlice[t]))
+                  t = t + usize.ONE
+                }
+                return NativeBuild.Failed { diagnostics: move diagnostics }
+              }
+            }
+            run List<NativeLinkInput>.append(&mut linked, NativeLinkInputs.object(move built))
           } else {
-            run Path.joinBytes(cache, Bytes.asSlice(&objectName))
+            let mut stream = ContentHash.stream()
+            ContentHash.append(&mut stream, Bytes.asSlice(&keyedAbs))
+            ContentHash.append(&mut stream, b"\n")
+            ContentHash.append(&mut stream, Path.rawBytes(&sources[source]))
+            ContentHash.append(&mut stream, b"\n")
+            ContentHash.append(&mut stream, Bytes.asSlice(&contents))
+            let name = run hexOf(ContentHash.finish(move stream))
+            let mut objectName = run Bytes.copy(Bytes.asSlice(&name))
+            run Bytes.append(&mut objectName, b".o")
+            let object = run Path.joinBytes(cache, Bytes.asSlice(&objectName))
+            let mut recordName = run Bytes.copy(Bytes.asSlice(&name))
+            run Bytes.append(&mut recordName, b".headers")
+            let record = run Path.joinBytes(cache, Bytes.asSlice(&recordName))
+            let status = run compileOneWorkspace(
+              clang,
+              base,
+              language,
+              directories,
+              written,
+              &sources[source],
+              &object,
+              &record,
+              &mut diagnostics,
+              &mut headerDigests,
+            )
+            if status != 0 {
+              return NativeBuild.Failed { diagnostics: move diagnostics }
+            }
+            run List<Bytes>.append(&mut kept, move name)
+            run List<NativeLinkInput>.append(&mut linked, NativeLinkInputs.object(move object))
           }
-          let mut recordName = run Bytes.copy(Bytes.asSlice(&name))
-          run Bytes.append(&mut recordName, b".headers")
-          let record = if sharedStore {
-            run CacheLayout.shardedPath(cache, Bytes.asSlice(&recordName))
-          } else {
-            run Path.joinBytes(cache, Bytes.asSlice(&recordName))
-          }
-          let status = run compileOne(
-            clang,
-            base,
-            language,
-            List<Path>.asSlice(&include),
-            written,
-            &sources[source],
-            &object,
-            &record,
-            sharedStore,
-            &mut diagnostics,
-            &mut headerDigests,
-          )
-          if status != 0 {
-            return NativeBuild.Failed { diagnostics: move diagnostics }
-          }
-          run List<Bytes>.append(&mut kept, move name)
-          run List<NativeLinkInput>.append(&mut linked, NativeLinkInputs.object(move object))
           source = source + usize.ONE
         }
       }
@@ -664,6 +1783,7 @@ pub effect fn compile(
     inputs: move linked,
     diagnostics: move diagnostics,
     headers: ContentHash.finish(move headerDigests),
+    temporary: move temporary,
   }
 }
 
