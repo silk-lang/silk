@@ -2781,11 +2781,14 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
     '[package]\nname = "unclosed"\nversion = "0.1.0"\nsilk-version = "0.0.0"\n',
   )
   yield* fs.writeFileString(join(directory, 'unclosed/src/main.silk'), 'pub fn main() -> i32 {\n  return 0\n')
+  const unclosedEnv: NodeJS.ProcessEnv = { ...process.env, SILK_CLANG: clang, SILK_HOME: join(directory, 'unclosed-home') }
+  delete unclosedEnv.SILK_CACHE_DIR
+  delete unclosedEnv.SILK_CACHE_MODE
   const unclosed = yield* invoke(
     silk,
     ['build', '--stdlib', standardLibrary, '--progress', 'plain'],
     join(directory, 'unclosed'),
-    { ...process.env, SILK_CLANG: clang },
+    unclosedEnv,
   )
   assert.equal(unclosed.status, 1, unclosed.stderr)
   // The cache has its own row, before the check, even when it holds nothing yet.
@@ -2797,7 +2800,7 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
     silk,
     ['build', '--stdlib', standardLibrary, '--progress', 'plain'],
     join(directory, 'unclosed'),
-    { ...process.env, SILK_CLANG: clang },
+    unclosedEnv,
   )
   assert.equal(reopened.status, 1, reopened.stderr)
   assert.match(reopened.stderr, /^src\/main\.silk:3:1: error\[PAR0001\] Expected `\}`$/m)
