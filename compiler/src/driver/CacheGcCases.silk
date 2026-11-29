@@ -1,20 +1,44 @@
-//! Shared cache inspection, LRU/age eviction, concurrent grace-window protection, compiler-tag
-//! pruning, and full cleanup.
+//! Shared cache inspection, cross-platform timestamps, LRU/age eviction, concurrent grace-window
+//! protection, compiler-tag pruning, sweep throttling, step hit touching, and full cleanup.
 
 import driver.CacheGc
+import driver.CacheLayout { CacheMode, CachePolicy }
+import silk.build.fingerprint as Fingerprint
 import silk.collections.bytes { Bytes }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
+import silk.crypto.sha2 { Sha256 }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.i64
 import silk.num.usize
+import silk.system.file_time as FileTime
+import silk.system.file_time { FileMeta, FileTimestamps }
 import silk.system.filesystem { FileError, FileSystem, Path }
 import silk.system.filesystem_native { OsFileSystem }
 import silk.testing.testing { AssertionError, Testing }
 
 static if Intrinsic.targetOperatingSystem() == "linux"
   || Intrinsic.targetOperatingSystem() == "darwin" {
-  import silk.platform.native.file { NativeFile, Timestamp }
+  import silk.core.result { Result }
+  import silk.platform.native.file { NativeFile, NativeFileError, OPEN_READ_ONLY }
+} else {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    import silk.collections.list { List }
+    import silk.mem.pointer { Pointer }
+    import silk.platform.windows.host_path as WindowsHostPath
+
+    @foreign(noCapture: ("name", "security"))
+    unsafe extern "C" fn CreateFileW(
+      name: ?[*]const u16,
+      access: u32,
+      sharing: u32,
+      security: ?*mut u8,
+      creation: u32,
+      flags: u32,
+      template: ?*mut u8,
+    ) -> ?*mut u8
+    unsafe extern "C" fn CloseHandle(handle: ?*mut u8) -> i32
+  }
 }
 
 fn temporaryParent() -> string<'static> {
@@ -36,12 +60,7 @@ effect fn cleanup(path: &Path) -> ()
 }
 
 effect fn setAgeSeconds(path: &Path, now: i64, ageSeconds: i64) -> () {
-  static if Intrinsic.targetOperatingSystem() == "linux"
-    || Intrinsic.targetOperatingSystem() == "darwin" {
-    let target = now - ageSeconds
-    let ts = Timestamp { seconds: target, nanoseconds: 0 }
-    drop run Effect.result(NativeFile.setTimes(Path.rawBytes(path), ts, ts, true))
-  }
+  let _updated = run FileTime.setModifiedSeconds(path, now - ageSeconds)
 }
 
 effect fn writeBytes(path: &Path, count: usize, fill: u8) -> ()
@@ -59,6 +78,14 @@ effect fn writeBytes(path: &Path, count: usize, fill: u8) -> ()
 effect fn claims(root: &Path) -> ()
   ! AssertionError<'static> | FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
+  // Touch interval must stay strictly shorter than the grace window so active hits always refresh
+  // well before becoming eligible for eviction.
+  run Testing.expect(
+    CacheGc.TOUCH_INTERVAL_SECONDS == 900
+      && CacheGc.TOUCH_INTERVAL_SECONDS < CacheGc.GRACE_WINDOW_SECONDS,
+    "touch interval is 900s and strictly less than the 3600s grace window",
+  )
+
   // Populate sharded objects, native object + companion headers, and semantic compiler tags.
   let objOld = run Path.join(root, "objects/aa/aa000001.o")
   let objMid = run Path.join(root, "objects/bb/bb000002.o")
@@ -71,7 +98,7 @@ effect fn claims(root: &Path) -> ()
   run writeBytes(&natObj, 800, 68)
   run writeBytes(&natHeaders, 200, 69)
 
-  // Three 16-char semantic compiler tags; keeping 2 should prune the oldest (`2222222222222222`).
+  // Three 16-char semantic compiler tags; keeping 2 should prune the oldest (`0000000000000003`).
   let compList = run Path.join(root, "semantic/compilers")
   run FileSystem.writeFileWithParents(
     &compList,
@@ -92,61 +119,252 @@ effect fn claims(root: &Path) -> ()
     "inspect reports byte totals by cache category",
   )
 
-  static if Intrinsic.targetOperatingSystem() == "linux"
-    || Intrinsic.targetOperatingSystem() == "darwin" {
-    if let Option<i64>.Some { value: now } = run CacheGc.nowSeconds() {
-      // objOld: 40 days old; objMid: 5 days old; natObj+headers: 3 days old; objFresh: 10s old (in grace window).
-      run setAgeSeconds(&objOld, now, 40 * 86400)
-      run setAgeSeconds(&objMid, now, 5 * 86400)
-      run setAgeSeconds(&natObj, now, 3 * 86400)
-      run setAgeSeconds(&natHeaders, now, 3 * 86400)
-      run setAgeSeconds(&objFresh, now, 10)
-      run setAgeSeconds(&compNewFile, now, 10)
-      run setAgeSeconds(&compMidFile, now, 10)
-      run setAgeSeconds(&compOldFile, now, 5 * 86400)
+  // Cross-platform timestamp queries (`FileTime.meta`, `FileTime.timestamps`) and concurrent-open
+  // `touchIfStale` work on Linux, macOS, and Windows.
+  if let Option<i64>.Some { value: now } = run CacheGc.nowSeconds() {
+    let meta = run FileTime.meta(&objFresh)
+    let stamps = run FileTime.timestamps(&objFresh)
+    run Testing.expect(
+      match meta {
+        Option<FileMeta>.Some { value } => value.bytes == 1000 && value.modifiedSeconds > 0
+          && !value.isDirectory
+        Option<FileMeta>.None => false
+      },
+      "FileTime.meta returns size, mtime, and file kind in one call",
+    )
+    run Testing.expect(
+      match stamps {
+        Option<FileTimestamps>.Some { value } => value.modified.seconds > 0
+          && value.changed.seconds > 0
+        Option<FileTimestamps>.None => false
+      },
+      "FileTime.timestamps returns both mtime and ctime",
+    )
 
-      // 1. Automatic sweep with respectGrace=true, maxBytes=2200, maxAgeDays=30, keptCompilers=2:
-      //    - Prunes compiler 3 (beyond keptCompilers=2)
-      //    - Age-evicts objOld (>30 days)
-      //    - Size-evicts objMid (oldest remaining outside grace) so remaining <= 2200
-      //    - Preserves objFresh (inside 1-hour grace window) and natObj/natHeaders
-      let autoReport = run CacheGc.prune(root, 2200, 30, 2, true)
-      let hasOld = run FileSystem.exists(&objOld)
-      let hasMid = run FileSystem.exists(&objMid)
-      let hasFresh = run FileSystem.exists(&objFresh)
-      let hasNat = run FileSystem.exists(&natObj)
-      let hasNatHeaders = run FileSystem.exists(&natHeaders)
-      let hasCompOld = run FileSystem.exists(&compOldFile)
-      let hasCompNew = run FileSystem.exists(&compNewFile)
-      let hasCompMid = run FileSystem.exists(&compMidFile)
-      run Testing.expect(
-        !hasCompOld && hasCompNew && hasCompMid,
-        "prunes compiler directories beyond keptCompilers",
-      )
-      run Testing.expect(!hasOld && !hasMid, "evicts aged and oldest entries above maxBytes")
-      run Testing.expect(
-        hasFresh && hasNat && hasNatHeaders,
-        "preserves grace-window and remaining entries within budget",
-      )
-      run Testing.expect(
-        autoReport.removedFiles >= 2 && autoReport.removedDirectories >= 1,
-        "prune report counts removed files and directories",
-      )
+    // touchIfStale refreshes an entry >= 900s old even while a concurrent reader handle is open
+    // (on Windows with FILE_SHARE_READ only, proving FILE_WRITE_ATTRIBUTES avoids GENERIC_WRITE),
+    // and skips refreshing an entry < 900s old.
+    run setAgeSeconds(&objFresh, now, 1200)
+    static if Intrinsic.targetOperatingSystem() == "linux"
+      || Intrinsic.targetOperatingSystem() == "darwin" {
+      if let Result<i32, NativeFileError>.Success { value: fd } = move run Effect.result(
+        NativeFile.open(Path.rawBytes(&objFresh), OPEN_READ_ONLY, 0),
+      ) {
+        run CacheGc.touchIfStale(&objFresh)
+        drop run Effect.result(NativeFile.close(fd))
+      } else {
+        run Testing.expect(false, "could not open reader descriptor for touchIfStale test")
+      }
+    } else {
+      static if Intrinsic.targetOperatingSystem() == "windows" {
+        if let Option<List<u16>>.Some { value: wide } = move run WindowsHostPath.wide(&objFresh) {
+          let raw = unsafe CreateFileW(
+            Pointer.fromSlice(wide.asSlice()),
+            2147483648,
+            1,
+            Pointer.null<u8>(),
+            3,
+            128,
+            Pointer.null<u8>(),
+          )
+          run Testing.expect(
+            !Pointer.isNull(raw) && Pointer.address(raw) != usize.MAX,
+            "could not open Windows reader handle for touchIfStale test",
+          )
+          run CacheGc.touchIfStale(&objFresh)
+          let _closed = unsafe CloseHandle(raw)
+        } else {
+          run Testing.expect(false, "could not encode Windows path for touchIfStale test")
+        }
+      } else {
+        run CacheGc.touchIfStale(&objFresh)
+      }
+    }
+    let refreshed = match run CacheGc.modifiedSeconds(&objFresh) {
+      Option<i64>.Some { value } => value
+      Option<i64>.None => 0
+    }
+    run Testing.expect(
+      refreshed >= now - 5,
+      "touchIfStale refreshes a stale entry while another reader holds it open",
+    )
 
-      // 2. Manual prune with respectGrace=false and maxBytes=0 evicts everything including recent entries
-      //    and removes native companion .headers together with .o.
-      let manualReport = run CacheGc.prune(root, 0, 30, 2, false)
-      let hasFreshAfter = run FileSystem.exists(&objFresh)
-      let hasNatAfter = run FileSystem.exists(&natObj)
-      let hasNatHeadersAfter = run FileSystem.exists(&natHeaders)
-      run Testing.expect(
-        !hasFreshAfter && !hasNatAfter && !hasNatHeadersAfter && manualReport.freedBytes >= 2000,
-        "manual prune ignores the grace window and removes native .o/.headers pairs together",
-      )
+    let recentTarget = now - 300
+    let _setRecent = run FileTime.setModifiedSeconds(&objFresh, recentTarget)
+    run CacheGc.touchIfStale(&objFresh)
+    let afterRecent = match run CacheGc.modifiedSeconds(&objFresh) {
+      Option<i64>.Some { value } => value
+      Option<i64>.None => 0
+    }
+    run Testing.expect(afterRecent == recentTarget, "touchIfStale skips entries younger than 900s")
+
+    // objOld: 40 days old; objMid: 5 days old; natObj+headers: 3 days old; objFresh: 10s old (in grace window).
+    run setAgeSeconds(&objOld, now, 40 * 86400)
+    run setAgeSeconds(&objMid, now, 5 * 86400)
+    run setAgeSeconds(&natObj, now, 3 * 86400)
+    run setAgeSeconds(&natHeaders, now, 3 * 86400)
+    run setAgeSeconds(&objFresh, now, 10)
+    run setAgeSeconds(&compNewFile, now, 10)
+    run setAgeSeconds(&compMidFile, now, 10)
+    run setAgeSeconds(&compOldFile, now, 5 * 86400)
+
+    // 1. Automatic sweep with respectGrace=true, maxBytes=2200, maxAgeDays=30, keptCompilers=2:
+    //    - Prunes compiler 3 (beyond keptCompilers=2)
+    //    - Age-evicts objOld (>30 days)
+    //    - Size-evicts objMid (oldest remaining outside grace) so remaining <= 2200
+    //    - Preserves objFresh (inside 1-hour grace window) and natObj/natHeaders
+    let autoReport = run CacheGc.prune(root, 2200, 30, 2, true)
+    let hasOld = run FileSystem.exists(&objOld)
+    let hasMid = run FileSystem.exists(&objMid)
+    let hasFresh = run FileSystem.exists(&objFresh)
+    let hasNat = run FileSystem.exists(&natObj)
+    let hasNatHeaders = run FileSystem.exists(&natHeaders)
+    let hasCompOld = run FileSystem.exists(&compOldFile)
+    let hasCompNew = run FileSystem.exists(&compNewFile)
+    let hasCompMid = run FileSystem.exists(&compMidFile)
+    run Testing.expect(
+      !hasCompOld && hasCompNew && hasCompMid,
+      "prunes compiler directories beyond keptCompilers",
+    )
+    run Testing.expect(!hasOld && !hasMid, "evicts aged and oldest entries above maxBytes")
+    run Testing.expect(
+      hasFresh && hasNat && hasNatHeaders,
+      "preserves grace-window and remaining entries within budget",
+    )
+    run Testing.expect(
+      autoReport.removedFiles >= 2 && autoReport.removedDirectories >= 1,
+      "prune report counts removed files and directories",
+    )
+
+    // 2. Manual prune with respectGrace=false and maxBytes=0 evicts everything including recent entries
+    //    and removes native companion .headers together with .o.
+    let manualReport = run CacheGc.prune(root, 0, 30, 2, false)
+    let hasFreshAfter = run FileSystem.exists(&objFresh)
+    let hasNatAfter = run FileSystem.exists(&natObj)
+    let hasNatHeadersAfter = run FileSystem.exists(&natHeaders)
+    run Testing.expect(
+      !hasFreshAfter && !hasNatAfter && !hasNatHeadersAfter && manualReport.freedBytes >= 2000,
+      "manual prune ignores the grace window and removes native .o/.headers pairs together",
+    )
+
+    // 3. maybeSweep writes gc.stamp and skips consecutive sweeps within 24 hours.
+    let sweepFirst = run Path.join(root, "objects/ee/ee000005.o")
+    run writeBytes(&sweepFirst, 500, 73)
+    run setAgeSeconds(&sweepFirst, now, 40 * 86400)
+    let policy = CachePolicy {
+      mode: CacheMode.Shared,
+      sharedRoot: Option<Path>.some(run Path.fromBytes(Path.rawBytes(root))),
+      maxBytes: 1000000,
+      maxAgeDays: 30,
+      keptCompilers: 2,
+    }
+    run CacheGc.maybeSweep(&policy)
+    run Testing.expect(
+      !run FileSystem.exists(&sweepFirst),
+      "first maybeSweep evicts expired entry and records gc.stamp",
+    )
+    let sweepSecond = run Path.join(root, "objects/ff/ff000006.o")
+    run writeBytes(&sweepSecond, 500, 74)
+    run setAgeSeconds(&sweepSecond, now, 40 * 86400)
+    run CacheGc.maybeSweep(&policy)
+    run Testing.expect(
+      run FileSystem.exists(&sweepSecond),
+      "consecutive maybeSweep skips sweeping while gc.stamp is fresh",
+    )
+
+    // 4. Fingerprint.recorded refreshes individual `.inputs/<record>` files on a recalled hit.
+    static if Intrinsic.targetOperatingSystem() == "linux"
+      || Intrinsic.targetOperatingSystem() == "darwin" {
+      let existingInput = run Path.make("/usr/bin/env")
+      if let Option<FileTime.FileTimestamps>.Some { value: ts } = run FileTime.timestamps(
+        &existingInput,
+      ) {
+        if ts.modified.seconds < now - 3600 && ts.changed.seconds < now - 3600 {
+          let recordsDir = run Path.join(root, "steps/.inputs")
+          let mut h1 = Sha256.make()
+          run Fingerprint.recorded(&mut h1, &existingInput, false, &recordsDir)
+          let _d1 = h1.finish()
+          let entries = run FileSystem.listDirectory(&recordsDir)
+          let listed = entries.asSlice()
+          run Testing.expect(
+            listed.length == usize.ONE,
+            "Fingerprint.recorded writes one record file",
+          )
+          let recordPath = &listed[usize.ZERO].path
+
+          // Write a distinct 32-byte sentinel into the record file so any cache miss would
+          // overwrite it, proving the next calls took the `recalled` hit branch.
+          let sentinel: [u8; 32] = [
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+          ]
+          run FileSystem.writeFile(recordPath, &sentinel)
+
+          // Age record to 30 minutes ago (newer than existingInput, older than 900s touch interval).
+          run setAgeSeconds(recordPath, now, 1800)
+          let mut h2 = Sha256.make()
+          run Fingerprint.recorded(&mut h2, &existingInput, false, &recordsDir)
+          let _d2 = h2.finish()
+          let touchedRecord = match run FileTime.modifiedSeconds(recordPath) {
+            Option<i64>.Some { value } => value
+            Option<i64>.None => 0
+          }
+          let afterHit = run FileSystem.readFile(recordPath)
+          run Testing.expect(
+            touchedRecord >= now - 5 && afterHit.length() == 32 && afterHit.asSlice()[0] == 17,
+            "Fingerprint.recorded hit refreshes individual .inputs record mtime without rewriting",
+          )
+
+          // Within the 900s touch interval, a recalled hit leaves mtime untouched.
+          let recentRecord = now - 300
+          let _setRec = run FileTime.setModifiedSeconds(recordPath, recentRecord)
+          let mut h3 = Sha256.make()
+          run Fingerprint.recorded(&mut h3, &existingInput, false, &recordsDir)
+          let _d3 = h3.finish()
+          let keptRecord = match run FileTime.modifiedSeconds(recordPath) {
+            Option<i64>.Some { value } => value
+            Option<i64>.None => 0
+          }
+          run Testing.expect(
+            keptRecord == recentRecord,
+            "Fingerprint.recorded hit throttles .inputs record touches within 900s",
+          )
+        }
+      }
     }
   }
 
-  // 3. cleanAll removes the entire cache directory cleanly.
+  // 5. cleanAll removes the entire cache directory cleanly.
   run Testing.expect(run CacheGc.cleanAll(root), "cleanAll succeeds")
   run Testing.expect(!run FileSystem.exists(root), "cleanAll removes the cache root directory")
 }
