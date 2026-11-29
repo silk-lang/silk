@@ -6784,17 +6784,19 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const sharedV1 = join(sharedHome, 'cache/v1')
   assert.equal(yield* fs.exists(join(sharedV1, 'objects')), true)
   assert.equal(yield* fs.exists(join(sharedV1, 'native')), true)
-  const semanticCompilers = (yield* fs.readDirectory(join(sharedV1, 'semantic'))).filter((name) => name !== 'compilers')
+  const semanticCompilers = (yield* fs.readDirectory(join(sharedV1, 'semantic'))).filter(
+    (name) => name !== 'compilers' && !name.endsWith('.lock'),
+  )
   assert.equal(semanticCompilers.length, 1, `expected one compiler tag in shared semantic cache, found ${semanticCompilers.join(', ')}`)
   const compilerTag = semanticCompilers[0]
   const scopesDir = join(sharedV1, 'semantic', compilerTag, 'scopes')
-  const scopesAfterA = yield* fs.readDirectory(scopesDir)
+  const scopesAfterA = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterA.length, 1, `expected one scope after project A, found ${scopesAfterA.join(', ')}`)
   assert.equal(yield* fs.exists(join(sharedV1, 'semantic', compilerTag, 'deps/silk')), true)
   const builtB = yield* invoke(silk, ['run', '--stdlib', standardLibrary], projectB, sharedEnv)
   assert.equal(builtB.status, 27, builtB.stderr)
   assert.equal(yield* fs.exists(join(projectB, 'build/cache')), false)
-  const scopesAfterB = yield* fs.readDirectory(scopesDir)
+  const scopesAfterB = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterB.length, 2, `expected two isolated scopes for same-named apps, found ${scopesAfterB.join(', ')}`)
   // `silk hash` is invariant between shared and workspace cache modes.
   const hashShared = yield* invoke(silk, ['hash', '--stdlib', standardLibrary], projectA, sharedEnv)
@@ -6821,18 +6823,39 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const cleanedA = yield* invoke(silk, ['clean'], projectA, sharedEnv)
   assert.equal(cleanedA.status, 0, cleanedA.stderr)
   assert.equal(yield* fs.exists(join(projectA, 'build')), false)
-  const scopesAfterCleanA = yield* fs.readDirectory(scopesDir)
+  const scopesAfterCleanA = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterCleanA.length, 1, `expected only project B's scope after cleaning A, found ${scopesAfterCleanA.join(', ')}`)
   assert.equal(yield* fs.exists(join(sharedV1, 'objects')), true)
-  // `silk cache prune --max-size 0` evicts cached entries immediately.
-  const pruned = yield* invoke(silk, ['cache', 'prune', '--max-size', '0'], projectB, sharedEnv)
+  // `silk cache prune --max-size 0` respects the 1-hour grace window unless `--force` is passed.
+  const gracePruned = yield* invoke(silk, ['cache', 'prune', '--max-size', '0'], projectB, sharedEnv)
+  assert.equal(gracePruned.status, 0, gracePruned.stderr)
+  assert.match(gracePruned.stdout, /^Pruned 0 files, 0 directories /m)
+  // `--dry-run --force --max-size 0` previews evictions without deleting files.
+  const dryPruned = yield* invoke(
+    silk,
+    ['cache', 'prune', '--dry-run', '--force', '--max-size', '0'],
+    projectB,
+    sharedEnv,
+  )
+  assert.equal(dryPruned.status, 0, dryPruned.stderr)
+  assert.match(dryPruned.stdout, /^Would prune [1-9]\d* files, /m)
+  // `silk cache prune --force --max-size 0` bypasses the grace window and evicts immediately.
+  const pruned = yield* invoke(
+    silk,
+    ['cache', 'prune', '--force', '--max-size', '0'],
+    projectB,
+    sharedEnv,
+  )
   assert.equal(pruned.status, 0, pruned.stderr)
   assert.match(pruned.stdout, /^Pruned [1-9]\d* files, /m)
-  // `silk clean --cache` removes both project B's `build/` and the shared cache root.
+  // `silk clean --cache` removes project B's `build/` and clears the shared cache while keeping
+  // `<sharedRoot>/gc.lock` persistent.
   const cleanedAll = yield* invoke(silk, ['clean', '--cache'], projectB, sharedEnv)
   assert.equal(cleanedAll.status, 0, cleanedAll.stderr)
+  assert.match(cleanedAll.stdout, /^Cleared /m)
   assert.equal(yield* fs.exists(join(projectB, 'build')), false)
-  assert.equal(yield* fs.exists(sharedV1), false)
+  assert.equal(yield* fs.exists(join(sharedV1, 'gc.lock')), true)
+  assert.equal(yield* fs.exists(join(sharedV1, 'semantic', compilerTag)), false)
   // `--cache-mode workspace` still places caches inside `<project>/build/cache` when opted into.
   const workspaceBuild = yield* invoke(
     silk,
@@ -6842,7 +6865,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   )
   assert.equal(workspaceBuild.status, 23, workspaceBuild.stderr)
   assert.equal(yield* fs.exists(join(projectA, 'build/cache/app')), true)
-  assert.equal(yield* fs.exists(sharedV1), false)
+  assert.equal(yield* fs.exists(join(sharedV1, 'semantic', compilerTag)), false)
   // Task-only and test-only workspace members work under --package and --workspace; dual-root
   // packages build main.silk, check and test all roots without duplicate diagnostics or test runs,
   // and document lib.silk + exports; [package].main and [package].kind are rejected.

@@ -2,9 +2,13 @@
 //! protection, compiler-tag pruning, sweep throttling, step hit touching, and full cleanup.
 
 import driver.CacheGc
+import driver.CacheGc { PruneOptions, PruneReason }
 import driver.CacheLayout { CacheMode, CachePolicy }
+import driver.DetachedWriter
+import driver.HostRename
 import silk.build.fingerprint as Fingerprint
 import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
 import silk.crypto.sha2 { Sha256 }
@@ -23,7 +27,6 @@ static if Intrinsic.targetOperatingSystem() == "linux"
   import silk.platform.native.file { NativeFile, NativeFileError, OPEN_READ_ONLY }
 } else {
   static if Intrinsic.targetOperatingSystem() == "windows" {
-    import silk.collections.list { List }
     import silk.mem.pointer { Pointer }
     import silk.platform.windows.host_path as WindowsHostPath
 
@@ -206,14 +209,55 @@ effect fn claims(root: &Path) -> ()
     run setAgeSeconds(&objFresh, now, 10)
     run setAgeSeconds(&compNewFile, now, 10)
     run setAgeSeconds(&compMidFile, now, 10)
+    let compOldDir = run Path.join(root, "semantic/0000000000000003")
+    let compOldScopeDir = run Path.join(root, "semantic/0000000000000003/scopes/app-1")
     run setAgeSeconds(&compOldFile, now, 5 * 86400)
+    run setAgeSeconds(&compOldScopeDir, now, 5 * 86400)
+    run setAgeSeconds(&compOldDir, now, 5 * 86400)
+
+    // 0. HostRename.publishIfAbsent publishes atomically when absent and never overwrites existing.
+    let pubFrom1 = run Path.join(root, "pub-1.partial")
+    let pubFrom2 = run Path.join(root, "pub-2.partial")
+    let pubDest = run Path.join(root, "pub-dest.o")
+    run writeBytes(&pubFrom1, 16, 41)
+    run writeBytes(&pubFrom2, 16, 42)
+    run Testing.expect(
+      run HostRename.publishIfAbsent(&pubFrom1, &pubDest),
+      "publishIfAbsent publishes when destination is absent",
+    )
+    let pubFrom1Exists = run FileSystem.exists(&pubFrom1)
+    let pubDestExists = run FileSystem.exists(&pubDest)
+    run Testing.expect(
+      !pubFrom1Exists && pubDestExists,
+      "publishIfAbsent removes source and creates destination",
+    )
+    run Testing.expect(
+      run HostRename.publishIfAbsent(&pubFrom2, &pubDest),
+      "publishIfAbsent treats an existing destination as success",
+    )
+    let pubFrom2Exists = run FileSystem.exists(&pubFrom2)
+    let keptDest = run FileSystem.readFile(&pubDest)
+    run Testing.expect(
+      !pubFrom2Exists && keptDest.length() == 16 && keptDest.asSlice()[0] == 41,
+      "publishIfAbsent discards duplicate temp file without overwriting existing bytes",
+    )
+    drop run Effect.result(FileSystem.removeFile(&pubDest))
 
     // 1. Automatic sweep with respectGrace=true, maxBytes=2200, maxAgeDays=30, keptCompilers=2:
-    //    - Prunes compiler 3 (beyond keptCompilers=2)
+    //    - Prunes compiler 3 (beyond keptCompilers=2 and outside grace window)
     //    - Age-evicts objOld (>30 days)
     //    - Size-evicts objMid (oldest remaining outside grace) so remaining <= 2200
     //    - Preserves objFresh (inside 1-hour grace window) and natObj/natHeaders
-    let autoReport = run CacheGc.prune(root, 2200, 30, 2, true)
+    let autoOpts = PruneOptions {
+      maxBytes: 2200,
+      maxAgeDays: 30,
+      keptCompilers: 2,
+      respectGrace: true,
+      reapDeadScopes: true,
+      dryRun: false,
+      collectEntries: false,
+    }
+    let autoReport = run CacheGc.prune(root, &autoOpts)
     let hasOld = run FileSystem.exists(&objOld)
     let hasMid = run FileSystem.exists(&objMid)
     let hasFresh = run FileSystem.exists(&objFresh)
@@ -232,13 +276,22 @@ effect fn claims(root: &Path) -> ()
       "preserves grace-window and remaining entries within budget",
     )
     run Testing.expect(
-      autoReport.removedFiles >= 2 && autoReport.removedDirectories >= 1,
+      autoReport.removedFiles >= 2 && autoReport.removedDirectories >= 1 && !autoReport.busy,
       "prune report counts removed files and directories",
     )
 
-    // 2. Manual prune with respectGrace=false and maxBytes=0 evicts everything including recent entries
-    //    and removes native companion .headers together with .o.
-    let manualReport = run CacheGc.prune(root, 0, 30, 2, false)
+    // 2. Manual prune with respectGrace=false and maxBytes=0 evicts everything including recent
+    //    entries and removes native companion .headers together with .o.
+    let manualOpts = PruneOptions {
+      maxBytes: 0,
+      maxAgeDays: 30,
+      keptCompilers: 2,
+      respectGrace: false,
+      reapDeadScopes: true,
+      dryRun: false,
+      collectEntries: false,
+    }
+    let manualReport = run CacheGc.prune(root, &manualOpts)
     let hasFreshAfter = run FileSystem.exists(&objFresh)
     let hasNatAfter = run FileSystem.exists(&natObj)
     let hasNatHeadersAfter = run FileSystem.exists(&natHeaders)
@@ -247,16 +300,182 @@ effect fn claims(root: &Path) -> ()
       "manual prune ignores the grace window and removes native .o/.headers pairs together",
     )
 
-    // 3. maybeSweep writes gc.stamp and skips consecutive sweeps within 24 hours.
+    // 3. External leases, gc.lock contention, .trash crash recovery, ThinLTO, .origin dead scopes,
+    //    deps/ marker hygiene, and --dry-run.
+    let leasedScopeDir = run Path.join(root, "semantic/0000000000000001/scopes/leased-1")
+    let leasedScopeFile = run Path.join(&leasedScopeDir, "image")
+    let leasedScopeLock = run Path.join(root, "semantic/0000000000000001/scopes/leased-1.lock")
+    run writeBytes(&leasedScopeFile, 400, 80)
+    run setAgeSeconds(&leasedScopeFile, now, 5 * 86400)
+    run setAgeSeconds(&leasedScopeDir, now, 5 * 86400)
+
+    let deadScopeDir = run Path.join(root, "semantic/0000000000000001/scopes/dead-2")
+    let deadScopeFile = run Path.join(&deadScopeDir, "image")
+    let deadOriginFile = run Path.join(&deadScopeDir, ".origin")
+    let missingCheckout = run Path.join(root, "does-not-exist-checkout")
+    run writeBytes(&deadScopeFile, 300, 81)
+    run FileSystem.writeFile(&deadOriginFile, Path.rawBytes(&missingCheckout))
+    run setAgeSeconds(&deadScopeFile, now, 2 * 86400)
+    run setAgeSeconds(&deadOriginFile, now, 2 * 86400)
+    run setAgeSeconds(&deadScopeDir, now, 2 * 86400)
+
+    let legacyScopeDir = run Path.join(root, "semantic/0000000000000001/scopes/legacy-3")
+    let legacyScopeFile = run Path.join(&legacyScopeDir, "image")
+    run writeBytes(&legacyScopeFile, 300, 82)
+    run setAgeSeconds(&legacyScopeFile, now, 2 * 86400)
+    run setAgeSeconds(&legacyScopeDir, now, 2 * 86400)
+
+    let depsMarkerKeep = run Path.join(root, "semantic/0000000000000001/deps/app/built-semantic-1")
+    let depsMarkerDrop = run Path.join(
+      root,
+      "semantic/0000000000000001/deps/onlydead/built-semantic-1",
+    )
+    run FileSystem.writeFileWithParents(&depsMarkerKeep, b"dead-2 1\nlegacy-3 1\n")
+    run FileSystem.writeFileWithParents(&depsMarkerDrop, b"dead-2 1\n")
+
+    let thinOld = run Path.join(root, "thinlto/llvmcache-old")
+    let thinStamp = run Path.join(root, "thinlto/llvmcache.timestamp")
+    run writeBytes(&thinOld, 250, 83)
+    run writeBytes(&thinStamp, 16, 84)
+    run setAgeSeconds(&thinOld, now, 40 * 86400)
+    run setAgeSeconds(&thinStamp, now, 40 * 86400)
+
+    // Plant one crashed (unlocked) trash batch and one active (locked) trash batch.
+    let crashedTrashFile = run Path.join(root, ".trash/crashed-batch/stale.o")
+    let crashedTrashLock = run Path.join(root, ".trash/crashed-batch/.lock")
+    run writeBytes(&crashedTrashFile, 64, 85)
+    run writeBytes(&crashedTrashLock, 0, 0)
+    let activeTrashFile = run Path.join(root, ".trash/active-batch/live.o")
+    let activeTrashLock = run Path.join(root, ".trash/active-batch/.lock")
+    run writeBytes(&activeTrashFile, 64, 86)
+    let activeTrashHeld = run DetachedWriter.tryHold(&activeTrashLock)
+    run Testing.expect(activeTrashHeld.isSome(), "can lock active trash batch")
+
+    // Hold a shared lease on leased-1 so even --force (respectGrace=false) skips it.
+    let scopeLease = run DetachedWriter.holdShared(&leasedScopeLock)
+    run Testing.expect(scopeLease.isSome(), "holdShared acquires external scope lease")
+
+    // With gc.lock held exclusively, prune returns busy=true and mutates nothing.
+    let gcLockPath = run Path.join(root, "gc.lock")
+    let gcHeld = run DetachedWriter.tryHold(&gcLockPath)
+    run Testing.expect(gcHeld.isSome(), "can lock gc.lock")
+    let busyReport = run CacheGc.prune(root, &manualOpts)
+    run Testing.expect(
+      busyReport.busy && run FileSystem.exists(&deadScopeDir),
+      "prune skips immediately when gc.lock is contended",
+    )
+    drop gcHeld
+
+    // Dry-run reports dead-scope, expired (thinlto), and skipped-busy without deleting anything.
+    let dryOpts = PruneOptions {
+      maxBytes: 1000000,
+      maxAgeDays: 30,
+      keptCompilers: 2,
+      respectGrace: true,
+      reapDeadScopes: true,
+      dryRun: true,
+      collectEntries: true,
+    }
+    let dryReport = run CacheGc.prune(root, &dryOpts)
+    let deadStillThere = run FileSystem.exists(&deadScopeDir)
+    let thinStillThere = run FileSystem.exists(&thinOld)
+    let mut sawDeadReason = false
+    let mut sawExpiredReason = false
+    let dryEntries = dryReport.entries.asSlice()
+    let mut dei = usize.ZERO
+    while dei < dryEntries.length {
+      match dryEntries[dei].reason {
+        PruneReason.DeadScope => {
+          sawDeadReason = true
+        }
+        PruneReason.Expired => {
+          sawExpiredReason = true
+        }
+        _ => {}
+      }
+      dei = dei + usize.ONE
+    }
+    run Testing.expect(
+      dryReport.removedDirectories >= usize.ONE && dryReport.removedFiles >= usize.ONE
+        && deadStillThere
+        && thinStillThere
+        && sawDeadReason
+        && sawExpiredReason,
+      "dry-run reports dead-scope and expired candidates without mutating the filesystem",
+    )
+
+    // With reapDeadScopes=false, deadScopeDir is NOT reaped when within age/budget.
+    let noReapOpts = PruneOptions {
+      maxBytes: 1000000,
+      maxAgeDays: 30,
+      keptCompilers: 2,
+      respectGrace: true,
+      reapDeadScopes: false,
+      dryRun: false,
+      collectEntries: false,
+    }
+    drop run CacheGc.prune(root, &noReapOpts)
+    let deadPreserved = run FileSystem.exists(&deadScopeDir)
+    run Testing.expect(deadPreserved, "reapDeadScopes=false preserves scopes with missing .origin")
+    let thinOldAfter = run FileSystem.exists(&thinOld)
+    let thinStampAfter = run FileSystem.exists(&thinStamp)
+    run Testing.expect(
+      !thinOldAfter && thinStampAfter,
+      "thinlto collector evicts expired cache files while keeping llvmcache.timestamp",
+    )
+    let crashedAfter = run FileSystem.exists(&crashedTrashFile)
+    let activeAfter = run FileSystem.exists(&activeTrashFile)
+    run Testing.expect(
+      !crashedAfter && activeAfter,
+      "collector recovers unlocked crashed trash batches and preserves locked active batches",
+    )
+
+    // Force-prune with maxBytes=0 and reapDeadScopes=true:
+    // - Reaps dead-2 and evicts legacy-3
+    // - Skips leased-1 (keeping its bytes in remainingBytes)
+    // - Cleans up dead-2 from deps/ markers and deletes empty marker file
+    let forceOpts = PruneOptions {
+      maxBytes: 0,
+      maxAgeDays: 30,
+      keptCompilers: 2,
+      respectGrace: false,
+      reapDeadScopes: true,
+      dryRun: false,
+      collectEntries: true,
+    }
+    let forceReport = run CacheGc.prune(root, &forceOpts)
+    let deadAfterForce = run FileSystem.exists(&deadScopeDir)
+    let legacyAfterForce = run FileSystem.exists(&legacyScopeDir)
+    let leasedAfterForce = run FileSystem.exists(&leasedScopeDir)
+    run Testing.expect(
+      !deadAfterForce && !legacyAfterForce && leasedAfterForce
+        && forceReport.skippedBusy >= usize.ONE
+        && forceReport.remainingBytes >= 400,
+      "force prune skips leased scopes, keeps their bytes in remainingBytes, and evicts unleased ones",
+    )
+    let keepMarkerAfter = run FileSystem.exists(&depsMarkerKeep)
+    let dropMarkerAfter = run FileSystem.exists(&depsMarkerDrop)
+    run Testing.expect(
+      !keepMarkerAfter && !dropMarkerAfter,
+      "deps/ marker hygiene removes stale scope references and deletes empty marker files",
+    )
+
+    drop scopeLease
+    drop activeTrashHeld
+
+    // 4. maybeSweep writes gc.stamp and skips consecutive sweeps within 24 hours.
     let sweepFirst = run Path.join(root, "objects/ee/ee000005.o")
     run writeBytes(&sweepFirst, 500, 73)
     run setAgeSeconds(&sweepFirst, now, 40 * 86400)
     let policy = CachePolicy {
       mode: CacheMode.Shared,
       sharedRoot: Option<Path>.some(run Path.fromBytes(Path.rawBytes(root))),
+      silkHome: Option<Path>.none(),
       maxBytes: 1000000,
       maxAgeDays: 30,
       keptCompilers: 2,
+      reapDeadScopes: true,
+      warnings: List<Bytes>.make(),
     }
     run CacheGc.maybeSweep(&policy)
     run Testing.expect(
@@ -272,7 +491,41 @@ effect fn claims(root: &Path) -> ()
       "consecutive maybeSweep skips sweeping while gc.stamp is fresh",
     )
 
-    // 4. Fingerprint.recorded refreshes individual `.inputs/<record>` files on a recalled hit.
+    // 5. Workspace allowlist inspect + prune never touches binaries, link sidecars, or lock files.
+    let wsBuild = run Path.join(root, "ws-build")
+    let wsBinary = run Path.join(&wsBuild, "x86_64-unknown-linux-gnu/dev/app")
+    let wsSidecar = run Path.join(&wsBuild, "x86_64-unknown-linux-gnu/dev/app.elfstate")
+    let wsUnitObj = run Path.join(&wsBuild, "x86_64-unknown-linux-gnu/dev/units/aaaa0001.o")
+    let wsPruneLock = run Path.join(&wsBuild, "x86_64-unknown-linux-gnu/dev/units/.prune.lock")
+    let wsLinkStamp = run Path.join(&wsBuild, "x86_64-unknown-linux-gnu/dev/app.units/link")
+    run writeBytes(&wsBinary, 1000, 90)
+    run writeBytes(&wsSidecar, 200, 91)
+    run writeBytes(&wsUnitObj, 500, 92)
+    run writeBytes(&wsPruneLock, 0, 0)
+    run writeBytes(&wsLinkStamp, 32, 93)
+    run setAgeSeconds(&wsBinary, now, 40 * 86400)
+    run setAgeSeconds(&wsSidecar, now, 40 * 86400)
+    run setAgeSeconds(&wsUnitObj, now, 40 * 86400)
+    run setAgeSeconds(&wsLinkStamp, now, 40 * 86400)
+    let wsStats = run CacheGc.inspectWorkspace(&wsBuild)
+    run Testing.expect(
+      wsStats.objectsBytes >= 500 && wsStats.totalBytes < 1000,
+      "inspectWorkspace counts only allowlisted cache dirs and excludes binaries/sidecars",
+    )
+    let wsPrune = run CacheGc.pruneWorkspace(&wsBuild, &forceOpts)
+    let wsUnitAfter = run FileSystem.exists(&wsUnitObj)
+    let wsBinAfter = run FileSystem.exists(&wsBinary)
+    let wsSidecarAfter = run FileSystem.exists(&wsSidecar)
+    let wsLockAfter = run FileSystem.exists(&wsPruneLock)
+    let wsStampAfter = run FileSystem.exists(&wsLinkStamp)
+    run Testing.expect(
+      wsPrune.removedFiles >= usize.ONE && !wsUnitAfter && wsBinAfter && wsSidecarAfter
+        && wsLockAfter
+        && wsStampAfter,
+      "pruneWorkspace evicts allowlisted cache files without touching binaries, sidecars, locks, or link stamps",
+    )
+
+    // 6. Fingerprint.recorded refreshes individual `.inputs/<record>` files on a recalled hit.
     static if Intrinsic.targetOperatingSystem() == "linux"
       || Intrinsic.targetOperatingSystem() == "darwin" {
       let existingInput = run Path.make("/usr/bin/env")
@@ -364,9 +617,20 @@ effect fn claims(root: &Path) -> ()
     }
   }
 
-  // 5. cleanAll removes the entire cache directory cleanly.
-  run Testing.expect(run CacheGc.cleanAll(root), "cleanAll succeeds")
-  run Testing.expect(!run FileSystem.exists(root), "cleanAll removes the cache root directory")
+  // 7. cleanAll clears cache contents while keeping root and persistent gc.lock intact.
+  let cleanReport = run CacheGc.cleanAll(root)
+  let gcLockFinal = run Path.join(root, "gc.lock")
+  let finalStats = run CacheGc.inspect(root)
+  run Testing.expect(
+    cleanReport.cleared && !cleanReport.busy && cleanReport.skippedBusy == usize.ZERO,
+    "cleanAll clears cache cleanly",
+  )
+  let rootStillExists = run FileSystem.exists(root)
+  let gcLockStillExists = run FileSystem.exists(&gcLockFinal)
+  run Testing.expect(
+    rootStillExists && gcLockStillExists && finalStats.totalBytes == 0,
+    "cleanAll keeps root and persistent gc.lock while emptying cached contents",
+  )
 }
 
 effect fn exercise() -> ()
