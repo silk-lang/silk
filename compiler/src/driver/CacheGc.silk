@@ -1,5 +1,5 @@
-//! Shared cache access-time touching, disk usage inspection, and bounded LRU/age garbage
-//! collection.
+//! Shared and workspace cache access-time touching, disk usage inspection, and safe bounded
+//! LRU/age garbage collection.
 //!
 //! # When to use
 //! - Call [`processNonce`] to form collision-free temporary file names for concurrent builds
@@ -8,17 +8,20 @@
 //!   most once every 15 minutes without causing write amplification on edit-build loops.
 //! - Call [`maybeSweep`] after a shared-mode command finishes to run amortized, lock-guarded
 //!   eviction at most once per day.
-//! - Call [`inspect`], [`prune`], and [`cleanAll`] from `silk cache` and `silk clean --cache`.
+//! - Call [`inspect`], [`inspectWorkspace`], [`prune`], [`pruneWorkspace`], [`cleanAll`], and
+//!   [`removeProjectScopes`] from `silk cache` and `silk clean`.
 //!
 //! # Details
-//! Automatic eviction uses a non-blocking exclusive lock on `<sharedRoot>/gc.stamp`. If another
-//! process is already sweeping or the last sweep ran within 24 hours, [`maybeSweep`] returns
-//! immediately. To guarantee that concurrent builds never lose an entry they just checked, entries
-//! modified within the last hour (the grace window) and semantic scopes holding an active
-//! `DetachedWriter` lock are never evicted during automatic sweeps.
+//! Every shared-cache collector serializes on a persistent `<sharedRoot>/gc.lock` file that is
+//! never unlinked. Eviction holds an exclusive non-blocking lock on sibling external lease files
+//! (`semantic/<compiler>.lock`, `scopes/<scope>.lock`, `glibc-stubs/<hash>.lock`) across an atomic
+//! `HostRename.renameEntry` into a locked per-batch staging directory `<sharedRoot>/.trash/<batch>`
+//! and deletes the staged batch only after releasing `gc.lock`. Entries whose lease cannot be
+//! acquired or whose rename fails are skipped without ever falling back to in-place deletion.
 
 import driver.CacheLayout { CachePolicy }
 import driver.DetachedWriter
+import driver.HostRename
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -81,12 +84,84 @@ pub struct CacheStats {
   pub files: usize,
 }
 
-/// Summary of what a [`prune`] sweep removed and how many bytes remain.
+/// Size and entry counts of reusable cache directories inside a workspace `build/` output tree.
+pub struct WorkspaceCacheStats {
+  pub semanticBytes: u64,
+  pub objectsBytes: u64,
+  pub nativeBytes: u64,
+  pub stepsBytes: u64,
+  pub totalBytes: u64,
+  pub files: usize,
+}
+
+/// Why [`prune`] or [`pruneWorkspace`] selected or skipped an entry.
+pub enum PruneReason {
+  /// Semantic compiler directory beyond `keptCompilers`.
+  OldCompiler,
+  /// Semantic scope whose `.origin` checkout directory no longer exists.
+  DeadScope,
+  /// Entry older than `maxAgeDays`.
+  Expired,
+  /// Oldest surviving entry evicted to bring total size within `maxBytes`.
+  OverBudget,
+  /// Entry skipped because a live lease, writer lock, or host rename prevented safe eviction.
+  SkippedBusy,
+}
+
+/// Returns the CLI label for `reason`.
+pub fn reasonLabel(reason: PruneReason) -> &'static [u8] {
+  return match reason {
+    PruneReason.OldCompiler => b"old-compiler"
+    PruneReason.DeadScope => b"dead-scope"
+    PruneReason.Expired => b"expired"
+    PruneReason.OverBudget => b"over-budget"
+    PruneReason.SkippedBusy => b"skipped-busy"
+  }
+}
+
+/// One candidate entry recorded by [`prune`] or [`pruneWorkspace`] when verbose or dry-run output
+/// is requested.
+pub struct PruneEntry {
+  pub path: Path,
+  pub bytes: u64,
+  pub reason: PruneReason,
+  pub isDirectory: bool,
+}
+
+/// Controls how [`prune`] and [`pruneWorkspace`] select and remove cache entries.
+pub struct PruneOptions {
+  pub maxBytes: u64,
+  pub maxAgeDays: u64,
+  pub keptCompilers: usize,
+  pub respectGrace: bool,
+  pub reapDeadScopes: bool,
+  pub dryRun: bool,
+  pub collectEntries: bool,
+}
+
+/// Summary of what a [`prune`] or [`pruneWorkspace`] run removed (or would remove under `dryRun`).
 pub struct PruneReport {
   pub removedFiles: usize,
   pub removedDirectories: usize,
   pub freedBytes: u64,
   pub remainingBytes: u64,
+  pub skippedBusy: usize,
+  pub busy: bool,
+  pub entries: List<PruneEntry>,
+}
+
+/// Summary of a [`cleanAll`] run.
+pub struct CleanReport {
+  pub cleared: bool,
+  pub skippedBusy: usize,
+  pub busy: bool,
+}
+
+/// Summary of a [`removeProjectScopes`] run.
+pub struct RemoveScopesReport {
+  pub removed: usize,
+  pub skippedBusy: usize,
+  pub busy: bool,
 }
 
 struct NonceCounter {
@@ -95,9 +170,8 @@ struct NonceCounter {
 
 impl Copy for NonceCounter {}
 
-/// A process-unique lowercase hexadecimal tag for temporary files (`.partial`, `.d`) written into
-/// shared cache directories, preventing concurrent processes from clobbering each other's in-flight
-/// builds.
+/// A process-unique lowercase hexadecimal tag for temporary files (`.partial`, `.d`, `.trash`
+/// batches) written into shared cache directories.
 pub effect fn processNonce() -> Bytes
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -148,6 +222,17 @@ pub effect fn touchIfStale(path: &Path) -> () {
   return run FileTime.touchIfStale(path, TOUCH_INTERVAL_SECONDS)
 }
 
+/// Measures the total logical bytes inside `directory`, or zero if absent or unreadable.
+pub effect fn directoryBytes(directory: &Path) -> u64
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if !run pathExists(directory) {
+    return 0
+  }
+  let measured = run measurePath(directory, true)
+  return measured.bytes
+}
+
 /// Measures disk usage of each category under the shared cache root `root`.
 pub effect fn inspect(root: &Path) -> CacheStats
   ! OutOfMemoryError
@@ -173,6 +258,9 @@ pub effect fn inspect(root: &Path) -> CacheStats
       Option<string>.Some { value } => String.utf8Bytes(value)
       Option<string>.None => b""
     }
+    if same(name, b".trash") || same(name, b"gc.lock") {
+      continue
+    }
     let measured = run measurePath(&entry.path, entry.kind.code == FileSystem.directory().code)
     stats.files = stats.files + measured.files
     stats.totalBytes = stats.totalBytes + measured.bytes
@@ -195,6 +283,60 @@ pub effect fn inspect(root: &Path) -> CacheStats
   return move stats
 }
 
+/// Measures disk usage of reusable cache subdirectories inside a workspace build directory
+/// `output` (`cache`, `steps`, `units`, `*.units`, `*.native`), ignoring final binaries and
+/// incremental link sidecars.
+pub effect fn inspectWorkspace(output: &Path) -> WorkspaceCacheStats
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut stats = WorkspaceCacheStats {
+    semanticBytes: 0,
+    objectsBytes: 0,
+    nativeBytes: 0,
+    stepsBytes: 0,
+    totalBytes: 0,
+    files: usize.ZERO,
+  }
+  if let Option<Path>.Some { value: semanticDir } = move run joinOptional(output, b"cache") {
+    if run pathExists(&semanticDir) {
+      let measured = run measurePath(&semanticDir, true)
+      stats.semanticBytes = stats.semanticBytes + measured.bytes
+      stats.totalBytes = stats.totalBytes + measured.bytes
+      stats.files = stats.files + measured.files
+    }
+  }
+  if let Option<Path>.Some { value: stepsDir } = move run joinOptional(output, b"steps") {
+    if run pathExists(&stepsDir) {
+      let measured = run measurePath(&stepsDir, true)
+      stats.stepsBytes = stats.stepsBytes + measured.bytes
+      stats.totalBytes = stats.totalBytes + measured.bytes
+      stats.files = stats.files + measured.files
+    }
+  }
+  let mut unitDirs = List<Path>.make()
+  let mut nativeDirs = List<Path>.make()
+  run findWorkspaceAllowlistDirs(output, &mut unitDirs, &mut nativeDirs)
+  let units = unitDirs.asSlice()
+  let mut ui = usize.ZERO
+  while ui < units.length {
+    let measured = run measurePath(&units[ui], true)
+    stats.objectsBytes = stats.objectsBytes + measured.bytes
+    stats.totalBytes = stats.totalBytes + measured.bytes
+    stats.files = stats.files + measured.files
+    ui = ui + usize.ONE
+  }
+  let natives = nativeDirs.asSlice()
+  let mut ni = usize.ZERO
+  while ni < natives.length {
+    let measured = run measurePath(&natives[ni], true)
+    stats.nativeBytes = stats.nativeBytes + measured.bytes
+    stats.totalBytes = stats.totalBytes + measured.bytes
+    stats.files = stats.files + measured.files
+    ni = ni + usize.ONE
+  }
+  return move stats
+}
+
 /// Runs an amortized, non-blocking automatic sweep of the shared cache if `policy` is in shared
 /// mode and `gc.stamp` is older than 24 hours. Errors are swallowed so eviction never fails a
 /// user command.
@@ -213,14 +355,7 @@ pub effect fn maybeSweep(policy: &CachePolicy) -> ()
       return ()
     }
   }
-  let rootExists = match run Effect.result(FileSystem.exists(root)) {
-    Result<bool, FileError>.Success { value } => value
-    Result<bool, FileError>.Failure { error } => {
-      drop error
-      return ()
-    }
-  }
-  if !rootExists {
+  if !run pathExists(root) {
     return ()
   }
   let now = match run nowSeconds() {
@@ -240,8 +375,7 @@ pub effect fn maybeSweep(policy: &CachePolicy) -> ()
       return ()
     }
   }
-  let created = run Effect.result(FileSystem.createDirectoriesRecursively(root))
-  drop created
+  drop run Effect.result(FileSystem.createDirectoriesRecursively(root))
   let held = match move run DetachedWriter.tryHold(&lock) {
     Option<DetachedWriter.Held>.Some { value } => move value
     Option<DetachedWriter.Held>.None => {
@@ -274,39 +408,76 @@ pub effect fn maybeSweep(policy: &CachePolicy) -> ()
 
   // Aim for 80% of maxBytes during automatic sweeps to avoid thrashing on consecutive builds.
   let targetBytes = (policy.maxBytes / 5) * 4
-  drop run prune(root, targetBytes, policy.maxAgeDays, policy.keptCompilers, true)
+  let opts = PruneOptions {
+    maxBytes: targetBytes,
+    maxAgeDays: policy.maxAgeDays,
+    keptCompilers: policy.keptCompilers,
+    respectGrace: true,
+    reapDeadScopes: policy.reapDeadScopes,
+    dryRun: false,
+    collectEntries: false,
+  }
+  let mut stager = run makeTrashStager(root)
+  run recoverCrashedTrash(&mut stager)
+  drop run pruneLocked(root, &opts, &mut stager)
   drop held
+  run finishTrash(move stager)
 }
 
-/// Evicts expired and oldest entries in `root` to enforce `maxAgeDays`, `maxBytes`, and
-/// `keptCompilers`. When `respectGrace` is true, entries modified within the last hour are kept
-/// untouched to protect concurrent in-flight builds.
-pub effect fn prune(
-  root: &Path,
-  maxBytes: u64,
-  maxAgeDays: u64,
-  keptCompilers: usize,
-  respectGrace: bool,
-) -> PruneReport
+/// Evicts expired, dead-scope, old-compiler, and oldest entries in shared cache `root` according
+/// to `options`. Serializes with other collectors via `<root>/gc.lock` (except when `dryRun` is
+/// true, which performs a read-only scan without mutating disk).
+pub effect fn prune(root: &Path, options: &PruneOptions) -> PruneReport
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let mut report = PruneReport {
-    removedFiles: usize.ZERO,
-    removedDirectories: usize.ZERO,
-    freedBytes: 0,
-    remainingBytes: 0,
+  if !run pathExists(root) {
+    return emptyReport(false)
+  }
+  if options.dryRun {
+    let mut stager = run makeTrashStager(root)
+    return run pruneLocked(root, options, &mut stager)
+  }
+  let lock = match move run joinOptional(root, b"gc.lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return emptyReport(true)
+    }
+  }
+  let held = match move run DetachedWriter.tryHold(&lock) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return emptyReport(true)
+    }
+  }
+  let mut stager = run makeTrashStager(root)
+  run recoverCrashedTrash(&mut stager)
+  let report = run pruneLocked(root, options, &mut stager)
+  drop held
+  run finishTrash(move stager)
+  return move report
+}
+
+/// Prunes reusable cache subdirectories under a workspace build directory `output` strictly within
+/// the explicit allowlist (`cache`, `steps`, `units`, `*.units`, `*.native`), skipping lock files
+/// and link stamps and never touching binaries or `.machostate`/`.elfstate` sidecars.
+pub effect fn pruneWorkspace(output: &Path, options: &PruneOptions) -> PruneReport
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut report = emptyReport(false)
+  if !run pathExists(output) {
+    return move report
   }
   let now = match run nowSeconds() {
     Option<i64>.Some { value } => value
     Option<i64>.None => 0
   }
-  let graceCutoff = if respectGrace && now > GRACE_WINDOW_SECONDS {
+  let graceCutoff = if options.respectGrace && now > GRACE_WINDOW_SECONDS {
     now - GRACE_WINDOW_SECONDS
   } else {
     i64.MAX
   }
-  let ageCutoff = if maxAgeDays > 0 && now > 0 {
-    let span = u64.toI64(maxAgeDays * 86400)
+  let ageCutoff = if options.maxAgeDays > 0 && now > 0 {
+    let span = u64.toI64(options.maxAgeDays * 86400)
     if now > span {
       now - span
     } else {
@@ -316,32 +487,36 @@ pub effect fn prune(
     0
   }
 
-  // 1. Prune compiler directories past `keptCompilers` in `semantic/`.
-  if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
-    run pruneOldCompilers(&semanticRoot, keptCompilers, &mut report)
-  }
-
-  // 2. Collect evictable items across all shared cache categories.
   let mut items = List<Evictable>.make()
   let mut protectedBytes: u64 = 0
 
-  if let Option<Path>.Some { value: objectsRoot } = move run joinOptional(root, b"objects") {
-    run collectShardedFiles(&objectsRoot, false, graceCutoff, &mut items, &mut protectedBytes)
+  if let Option<Path>.Some { value: stepsRoot } = move run joinOptional(output, b"steps") {
+    if run pathExists(&stepsRoot) {
+      run collectStepEntries(&stepsRoot, graceCutoff, &mut items, &mut protectedBytes)
+    }
   }
-  if let Option<Path>.Some { value: nativeRoot } = move run joinOptional(root, b"native") {
-    run collectShardedFiles(&nativeRoot, true, graceCutoff, &mut items, &mut protectedBytes)
+  if let Option<Path>.Some { value: cacheRoot } = move run joinOptional(output, b"cache") {
+    if run pathExists(&cacheRoot) {
+      run collectWorkspaceSemanticEntries(&cacheRoot, graceCutoff, &mut items, &mut protectedBytes)
+    }
   }
-  if let Option<Path>.Some { value: stubsRoot } = move run joinOptional(root, b"glibc-stubs") {
-    run collectDirectories(&stubsRoot, b"start.o", graceCutoff, &mut items, &mut protectedBytes)
+  let mut unitDirs = List<Path>.make()
+  let mut nativeDirs = List<Path>.make()
+  run findWorkspaceAllowlistDirs(output, &mut unitDirs, &mut nativeDirs)
+  let units = unitDirs.asSlice()
+  let mut ui = usize.ZERO
+  while ui < units.length {
+    run collectWorkspaceFlatFiles(&units[ui], false, graceCutoff, &mut items, &mut protectedBytes)
+    ui = ui + usize.ONE
   }
-  if let Option<Path>.Some { value: stepsRoot } = move run joinOptional(root, b"steps") {
-    run collectStepEntries(&stepsRoot, graceCutoff, &mut items, &mut protectedBytes)
-  }
-  if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
-    run collectSemanticEntries(&semanticRoot, graceCutoff, &mut items, &mut protectedBytes)
+  let natives = nativeDirs.asSlice()
+  let mut ni = usize.ZERO
+  while ni < natives.length {
+    run collectWorkspaceFlatFiles(&natives[ni], true, graceCutoff, &mut items, &mut protectedBytes)
+    ni = ni + usize.ONE
   }
 
-  // 3. Remove entries older than `maxAgeDays` first (O(N) forward scan).
+  let mut stager = run makeTrashStager(output)
   let allItems = items.asSlice()
   let mut surviving = List<usize>.make()
   let mut remainingBytes = protectedBytes
@@ -349,7 +524,10 @@ pub effect fn prune(
   while idx < allItems.length {
     let item = &allItems[idx]
     if ageCutoff > 0 && item.mtime > 0 && item.mtime < ageCutoff {
-      run deleteItem(item, &mut report)
+      let ok = run evictEvictable(item, PruneReason.Expired, options, &mut stager, &mut report)
+      if !ok {
+        remainingBytes = remainingBytes + item.bytes
+      }
     } else {
       remainingBytes = remainingBytes + item.bytes
       run surviving.append(idx)
@@ -357,57 +535,162 @@ pub effect fn prune(
     idx = idx + usize.ONE
   }
 
-  // 4. If still over `maxBytes`, sort surviving indices by oldest mtime ascending and evict until
-  //    within budget.
-  if remainingBytes > maxBytes {
+  if remainingBytes > options.maxBytes {
     let order = run sortedIndicesByMtime(allItems, surviving.asSlice())
     let indices = order.asSlice()
     let mut at = usize.ZERO
-    while at < indices.length && remainingBytes > maxBytes {
+    while at < indices.length && remainingBytes > options.maxBytes {
       let item = &allItems[indices[at]]
-      run deleteItem(item, &mut report)
-      if remainingBytes >= item.bytes {
-        remainingBytes = remainingBytes - item.bytes
-      } else {
-        remainingBytes = 0
+      let ok = run evictEvictable(item, PruneReason.OverBudget, options, &mut stager, &mut report)
+      if ok {
+        if remainingBytes >= item.bytes {
+          remainingBytes = remainingBytes - item.bytes
+        } else {
+          remainingBytes = 0
+        }
       }
       at = at + usize.ONE
     }
   }
 
+  if !options.dryRun {
+    run finishTrash(move stager)
+  }
   report.remainingBytes = remainingBytes
   return move report
 }
 
-/// Settles any detached cache writers under `root` and removes the entire shared cache directory.
-pub effect fn cleanAll(root: &Path) -> bool
+/// Clears evictable contents inside the shared cache directory `root` while keeping `root` and
+/// `root/gc.lock` persistent. Active leased scopes and compiler directories are skipped rather
+/// than deleted underneath running builds or language servers.
+pub effect fn cleanAll(root: &Path) -> CleanReport
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
-    run settleAllScopes(&semanticRoot)
+  if !run pathExists(root) {
+    return CleanReport { cleared: true, skippedBusy: usize.ZERO, busy: false }
   }
-  let exists = match move run Effect.result(FileSystem.exists(root)) {
-    Result<bool, FileError>.Success { value } => value
-    Result<bool, FileError>.Failure { error } => {
-      drop error
-      false
+  let lock = match move run joinOptional(root, b"gc.lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return CleanReport { cleared: false, skippedBusy: usize.ZERO, busy: true }
     }
   }
-  if !exists {
-    return true
+  let held = match move run DetachedWriter.tryHold(&lock) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return CleanReport { cleared: false, skippedBusy: usize.ZERO, busy: true }
+    }
   }
-  return match move run Effect.result(FileSystem.removeDirectoryRecursively(root)) {
-    Result<(), FileError | OutOfMemoryError>.Success { .. } => true
-    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => {
-        drop failure
-        false
+  let mut stager = run makeTrashStager(root)
+  run recoverCrashedTrash(&mut stager)
+  let mut skipped = usize.ZERO
+
+  let top = run listEntries(root)
+  let entries = top.asSlice()
+  let mut at = usize.ZERO
+  while at < entries.length {
+    let entry = &entries[at]
+    at = at + usize.ONE
+    let name = match Path.name(&entry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => {
+        continue
       }
-      OutOfMemoryError exhausted => {
-        fail move exhausted
+    }
+    if same(name, b"gc.lock") || same(name, b".trash") {
+      continue
+    }
+    if same(name, b"semantic") && entry.kind.code == FileSystem.directory().code {
+      skipped = skipped + run cleanSemanticRoot(&entry.path, &mut stager)
+      continue
+    }
+    if same(name, b"glibc-stubs") && entry.kind.code == FileSystem.directory().code {
+      skipped = skipped + run cleanStubsRoot(&entry.path, &mut stager)
+      continue
+    }
+    if entry.kind.code == FileSystem.directory().code {
+      skipped = skipped + run cleanDirectoryChildren(&entry.path, &mut stager)
+    } else {
+      let removed = run evictFile(&entry.path, &Option<Path>.none(), &mut stager, false)
+      if removed == usize.ZERO {
+        skipped = skipped + usize.ONE
       }
     }
   }
+
+  drop held
+  run finishTrash(move stager)
+  return CleanReport { cleared: true, skippedBusy: skipped, busy: false }
+}
+
+/// Removes the named shared semantic scopes (`scopeNames`) across every compiler tag under
+/// `sharedRoot`, serializing on `gc.lock`, checking `<scope>.lock` + internal locks, staging via
+/// atomic rename into `.trash/<batch>`, and cleaning stale `deps/` markers.
+pub effect fn removeProjectScopes(sharedRoot: &Path, scopeNames: &[Bytes]) -> RemoveScopesReport
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if scopeNames.length == usize.ZERO || !run pathExists(sharedRoot) {
+    return RemoveScopesReport { removed: usize.ZERO, skippedBusy: usize.ZERO, busy: false }
+  }
+  let lock = match move run joinOptional(sharedRoot, b"gc.lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return RemoveScopesReport { removed: usize.ZERO, skippedBusy: usize.ZERO, busy: true }
+    }
+  }
+  let held = match move run DetachedWriter.tryHold(&lock) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return RemoveScopesReport { removed: usize.ZERO, skippedBusy: usize.ZERO, busy: true }
+    }
+  }
+  let mut stager = run makeTrashStager(sharedRoot)
+  run recoverCrashedTrash(&mut stager)
+  let mut removed = usize.ZERO
+  let mut skipped = usize.ZERO
+  if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(
+    sharedRoot,
+    b"semantic",
+  ) {
+    let compilers = run listEntries(&semanticRoot)
+    let compilerSlice = compilers.asSlice()
+    let mut ci = usize.ZERO
+    while ci < compilerSlice.length {
+      if compilerSlice[ci].kind.code == FileSystem.directory().code {
+        let mut compilerTouched = false
+        if let Option<Path>.Some { value: scopesDir } = move run joinOptional(
+          &compilerSlice[ci].path,
+          b"scopes",
+        ) {
+          let mut si = usize.ZERO
+          while si < scopeNames.length {
+            if let Option<Path>.Some { value: scopePath } = move run joinOptional(
+              &scopesDir,
+              scopeNames[si].asSlice(),
+            ) {
+              if run pathExists(&scopePath) {
+                run settleScope(&scopePath)
+                if run evictScopeDir(&scopePath, &mut stager, false) {
+                  removed = removed + usize.ONE
+                  compilerTouched = true
+                } else {
+                  skipped = skipped + usize.ONE
+                }
+              }
+            }
+            si = si + usize.ONE
+          }
+        }
+        if compilerTouched {
+          run pruneStaleDepsMarkers(&compilerSlice[ci].path)
+        }
+      }
+      ci = ci + usize.ONE
+    }
+  }
+  drop held
+  run finishTrash(move stager)
+  return RemoveScopesReport { removed: removed, skippedBusy: skipped, busy: false }
 }
 
 /// Waits for any detached cache writers active inside `scope` to finish.
@@ -426,32 +709,1600 @@ pub effect fn settleScope(scope: &Path) -> ()
   }
 }
 
-effect fn settleAllScopes(semanticRoot: &Path) -> ()
+fn emptyReport(busy: bool) -> PruneReport {
+  return PruneReport {
+    removedFiles: usize.ZERO,
+    removedDirectories: usize.ZERO,
+    freedBytes: 0,
+    remainingBytes: 0,
+    skippedBusy: usize.ZERO,
+    busy: busy,
+    entries: List<PruneEntry>.make(),
+  }
+}
+
+// --- Locked .trash/<batch>/ staging and crash recovery ---
+
+struct ClaimedTrash {
+  dir: Path,
+  lockFile: Path,
+  held: DetachedWriter.Held,
+}
+
+struct TrashStager {
+  trashRoot: Path,
+  own: Option<ClaimedTrash>,
+  recovered: List<ClaimedTrash>,
+  seq: u64,
+}
+
+effect fn makeTrashStager(root: &Path) -> TrashStager
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let trashRoot = match move run joinOptional(root, b".trash") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => run Path.root()
+  }
+  return TrashStager {
+    trashRoot: move trashRoot,
+    own: Option<ClaimedTrash>.none(),
+    recovered: List<ClaimedTrash>.make(),
+    seq: 0,
+  }
+}
+
+effect fn recoverCrashedTrash(stager: &mut TrashStager) -> ()
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let compilers = run listEntries(semanticRoot)
-  let listed = compilers.asSlice()
+  if !run pathExists(&stager.trashRoot) {
+    return ()
+  }
+  let entries = run listEntries(&stager.trashRoot)
+  let listed = entries.asSlice()
   let mut at = usize.ZERO
   while at < listed.length {
     if listed[at].kind.code == FileSystem.directory().code {
-      if let Option<Path>.Some { value: scopes } = move run joinOptional(
+      if let Option<Path>.Some { value: lockFile } = move run joinOptional(
         &listed[at].path,
-        b"scopes",
+        b".lock",
       ) {
-        let entries = run listEntries(&scopes)
-        let scopesList = entries.asSlice()
-        let mut s = usize.ZERO
-        while s < scopesList.length {
-          if scopesList[s].kind.code == FileSystem.directory().code {
-            run settleScope(&scopesList[s].path)
+        if let Option<DetachedWriter.Held>.Some { value: held } = move run DetachedWriter.tryHold(
+          &lockFile,
+        ) {
+          if let Result<Path, FileError | OutOfMemoryError>.Success {
+            value: dirCopy
+          } = move run Effect.result(Path.fromBytes(Path.rawBytes(&listed[at].path))) {
+            run stager.recovered.append(
+              ClaimedTrash { dir: move dirCopy, lockFile: move lockFile, held: move held },
+            )
           }
-          s = s + usize.ONE
         }
       }
     }
     at = at + usize.ONE
   }
 }
+
+effect fn ensureOwnTrash(stager: &mut TrashStager) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if stager.own.isSome() {
+    return true
+  }
+  let nonce = run processNonce()
+  let batchDir = match move run joinOptional(&stager.trashRoot, nonce.asSlice()) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  if let Result<(), FileError | OutOfMemoryError>.Failure { error } = move run Effect.result(
+    FileSystem.createDirectoriesRecursively(&batchDir),
+  ) {
+    match move error {
+      FileError failure => {
+        drop failure
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let lockFile = match move run joinOptional(&batchDir, b".lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  let held = match move run DetachedWriter.tryHold(&lockFile) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return false
+    }
+  }
+  stager.own = Option<ClaimedTrash>.some(
+    ClaimedTrash { dir: move batchDir, lockFile: move lockFile, held: move held },
+  )
+  return true
+}
+
+// Atomically moves `source` into the locked per-batch trash directory. Never falls back to
+// in-place deletion if the rename fails.
+effect fn stageEntry(stager: &mut TrashStager, source: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if !run ensureOwnTrash(&mut stager.*) {
+    return false
+  }
+  stager.seq = stager.seq + 1
+  let mut name = run Bytes.copy(b"e-")
+  run appendDecimal(&mut name, stager.seq)
+  let dest = match &stager.own {
+    Option<ClaimedTrash>.Some { value } => match move run joinOptional(&value.dir, name.asSlice()) {
+      Option<Path>.Some { value: joined } => move joined
+      Option<Path>.None => {
+        return false
+      }
+    }
+    Option<ClaimedTrash>.None => {
+      return false
+    }
+  }
+  return run HostRename.renameEntry(source, &dest)
+}
+
+effect fn purgeClaimedTrash(claimed: ClaimedTrash) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let ClaimedTrash { dir, lockFile, held } = move claimed
+  let entries = run listEntries(&dir)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let name = match Path.name(&listed[at].path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    if !same(name, b".lock") {
+      if listed[at].kind.code == FileSystem.directory().code {
+        drop run Effect.result(FileSystem.removeDirectoryRecursively(&listed[at].path))
+      } else {
+        drop run Effect.result(FileSystem.removeFile(&listed[at].path))
+      }
+    }
+    at = at + usize.ONE
+  }
+  drop held
+  drop run Effect.result(FileSystem.removeFile(&lockFile))
+  drop run Effect.result(FileSystem.removeDirectory(&dir))
+}
+
+effect fn finishTrash(stager: TrashStager) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let TrashStager { trashRoot, own, recovered, seq: _ } = move stager
+  let mut pending = move recovered
+  if let Option<ClaimedTrash>.Some { value } = move own {
+    run purgeClaimedTrash(move value)
+  }
+  while pending.length() > usize.ZERO {
+    let last = pending.length() - usize.ONE
+    let item = pending.remove(last)
+    run purgeClaimedTrash(move item)
+  }
+
+  // Best-effort remove `.trash` itself if empty (ignoring ENOTEMPTY when another collector's
+  // batch is still present).
+  drop run Effect.result(FileSystem.removeDirectory(&trashRoot))
+}
+
+// --- Core locked prune logic ---
+
+enum EvictKind {
+  File,
+  Directory,
+  SemanticScope,
+  GlibcStub,
+}
+
+struct Evictable {
+  path: Path,
+  companion: Option<Path>,
+  kind: EvictKind,
+  bytes: u64,
+  mtime: i64,
+  deadScope: bool,
+}
+
+effect fn pruneLocked(root: &Path, options: &PruneOptions, stager: &mut TrashStager) -> PruneReport
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut report = emptyReport(false)
+  let now = match run nowSeconds() {
+    Option<i64>.Some { value } => value
+    Option<i64>.None => 0
+  }
+  let graceCutoff = if options.respectGrace && now > GRACE_WINDOW_SECONDS {
+    now - GRACE_WINDOW_SECONDS
+  } else {
+    i64.MAX
+  }
+  let ageCutoff = if options.maxAgeDays > 0 && now > 0 {
+    let span = u64.toI64(options.maxAgeDays * 86400)
+    if now > span {
+      now - span
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+
+  let mut protectedBytes: u64 = 0
+
+  // 1. Prune compiler directories past `keptCompilers` in `semantic/`.
+  if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
+    run pruneOldCompilers(
+      &semanticRoot,
+      options,
+      graceCutoff,
+      &mut stager.*,
+      &mut protectedBytes,
+      &mut report,
+    )
+  }
+
+  // 2. Collect evictable items across all shared cache categories.
+  let mut items = List<Evictable>.make()
+
+  if let Option<Path>.Some { value: objectsRoot } = move run joinOptional(root, b"objects") {
+    run collectShardedFiles(&objectsRoot, false, graceCutoff, &mut items, &mut protectedBytes)
+  }
+  if let Option<Path>.Some { value: nativeRoot } = move run joinOptional(root, b"native") {
+    run collectShardedFiles(&nativeRoot, true, graceCutoff, &mut items, &mut protectedBytes)
+  }
+  if let Option<Path>.Some { value: stubsRoot } = move run joinOptional(root, b"glibc-stubs") {
+    run collectStubDirectories(&stubsRoot, graceCutoff, &mut items, &mut protectedBytes)
+  }
+  if let Option<Path>.Some { value: stepsRoot } = move run joinOptional(root, b"steps") {
+    run collectStepEntries(&stepsRoot, graceCutoff, &mut items, &mut protectedBytes)
+  }
+  if let Option<Path>.Some { value: thinLtoRoot } = move run joinOptional(root, b"thinlto") {
+    run collectThinLtoEntries(&thinLtoRoot, graceCutoff, &mut items, &mut protectedBytes)
+  }
+  if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
+    run collectSemanticEntries(
+      &semanticRoot,
+      graceCutoff,
+      options.reapDeadScopes,
+      &mut items,
+      &mut protectedBytes,
+    )
+  }
+
+  // 3. Remove dead scopes and entries older than `maxAgeDays` first (O(N) forward scan).
+  let allItems = items.asSlice()
+  let mut surviving = List<usize>.make()
+  let mut remainingBytes = protectedBytes
+  let mut scopesRemoved = false
+  let mut idx = usize.ZERO
+  while idx < allItems.length {
+    let item = &allItems[idx]
+    if item.deadScope {
+      let ok = run evictEvictable(item, PruneReason.DeadScope, options, &mut stager.*, &mut report)
+      if ok {
+        scopesRemoved = true
+      } else {
+        remainingBytes = remainingBytes + item.bytes
+      }
+    } else if ageCutoff > 0 && item.mtime > 0 && item.mtime < ageCutoff {
+      let ok = run evictEvictable(item, PruneReason.Expired, options, &mut stager.*, &mut report)
+      if ok {
+        if match item.kind {
+          EvictKind.SemanticScope => true
+          _ => false
+        } {
+          scopesRemoved = true
+        }
+      } else {
+        remainingBytes = remainingBytes + item.bytes
+      }
+    } else {
+      remainingBytes = remainingBytes + item.bytes
+      run surviving.append(idx)
+    }
+    idx = idx + usize.ONE
+  }
+
+  // 4. If still over `maxBytes`, sort surviving indices by oldest mtime ascending and evict until
+  //    within budget.
+  if remainingBytes > options.maxBytes {
+    let order = run sortedIndicesByMtime(allItems, surviving.asSlice())
+    let indices = order.asSlice()
+    let mut at = usize.ZERO
+    while at < indices.length && remainingBytes > options.maxBytes {
+      let item = &allItems[indices[at]]
+      let ok = run evictEvictable(item, PruneReason.OverBudget, options, &mut stager.*, &mut report)
+      if ok {
+        if match item.kind {
+          EvictKind.SemanticScope => true
+          _ => false
+        } {
+          scopesRemoved = true
+        }
+        if remainingBytes >= item.bytes {
+          remainingBytes = remainingBytes - item.bytes
+        } else {
+          remainingBytes = 0
+        }
+      }
+      at = at + usize.ONE
+    }
+  }
+
+  // 5. Prune stale scope references from `semantic/<compiler>/deps/*` markers.
+  if !options.dryRun && scopesRemoved {
+    if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
+      run pruneAllDepsMarkers(&semanticRoot)
+    }
+  }
+
+  report.remainingBytes = remainingBytes
+  return move report
+}
+
+effect fn recordEntry(
+  report: &mut PruneReport,
+  path: &Path,
+  bytes: u64,
+  reason: PruneReason,
+  isDirectory: bool,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if let Result<Path, FileError | OutOfMemoryError>.Success {
+    value: copied
+  } = move run Effect.result(Path.fromBytes(Path.rawBytes(path))) {
+    run report.entries.append(
+      PruneEntry { path: move copied, bytes: bytes, reason: reason, isDirectory: isDirectory },
+    )
+  }
+}
+
+effect fn evictEvictable(
+  item: &Evictable,
+  reason: PruneReason,
+  options: &PruneOptions,
+  stager: &mut TrashStager,
+  report: &mut PruneReport,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return match item.kind {
+    EvictKind.File => {
+      let removed = run evictFile(&item.path, &item.companion, &mut stager.*, options.dryRun)
+      if removed > usize.ZERO {
+        report.removedFiles = report.removedFiles + removed
+        report.freedBytes = report.freedBytes + item.bytes
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, reason, false)
+        }
+        true
+      } else {
+        report.skippedBusy = report.skippedBusy + usize.ONE
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, PruneReason.SkippedBusy, false)
+        }
+        false
+      }
+    }
+    EvictKind.Directory => {
+      let ok = if options.dryRun {
+        true
+      } else {
+        run stageEntry(&mut stager.*, &item.path)
+      }
+      if ok {
+        report.removedDirectories = report.removedDirectories + usize.ONE
+        report.freedBytes = report.freedBytes + item.bytes
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, reason, true)
+        }
+        true
+      } else {
+        report.skippedBusy = report.skippedBusy + usize.ONE
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, PruneReason.SkippedBusy, true)
+        }
+        false
+      }
+    }
+    EvictKind.SemanticScope => {
+      if run evictScopeDir(&item.path, &mut stager.*, options.dryRun) {
+        report.removedDirectories = report.removedDirectories + usize.ONE
+        report.freedBytes = report.freedBytes + item.bytes
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, reason, true)
+        }
+        true
+      } else {
+        report.skippedBusy = report.skippedBusy + usize.ONE
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, PruneReason.SkippedBusy, true)
+        }
+        false
+      }
+    }
+    EvictKind.GlibcStub => {
+      if run evictStubDir(&item.path, &mut stager.*, options.dryRun) {
+        report.removedDirectories = report.removedDirectories + usize.ONE
+        report.freedBytes = report.freedBytes + item.bytes
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, reason, true)
+        }
+        true
+      } else {
+        report.skippedBusy = report.skippedBusy + usize.ONE
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, PruneReason.SkippedBusy, true)
+        }
+        false
+      }
+    }
+  }
+}
+
+effect fn evictFile(
+  path: &Path,
+  companion: &Option<Path>,
+  stager: &mut TrashStager,
+  dryRun: bool,
+) -> usize
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if dryRun {
+    let mut count = usize.ONE
+    if let Option<Path>.Some { value: extra } = &companion.* {
+      if run pathExists(&extra) {
+        count = count + usize.ONE
+      }
+    }
+    return count
+  }
+  let mut removed = usize.ZERO
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    if run stageEntry(&mut stager.*, path) {
+      removed = usize.ONE
+    } else {
+      return usize.ZERO
+    }
+    if let Option<Path>.Some { value: extra } = &companion.* {
+      if run pathExists(&extra) {
+        if run stageEntry(&mut stager.*, &extra) {
+          removed = removed + usize.ONE
+        }
+      }
+    }
+  } else {
+    if let Result<(), FileError>.Success { .. } = move run Effect.result(
+      FileSystem.removeFile(path),
+    ) {
+      removed = usize.ONE
+    } else {
+      return usize.ZERO
+    }
+    if let Option<Path>.Some { value: extra } = &companion.* {
+      if let Result<(), FileError>.Success { .. } = move run Effect.result(
+        FileSystem.removeFile(&extra),
+      ) {
+        removed = removed + usize.ONE
+      }
+    }
+  }
+  return removed
+}
+
+effect fn lockPathFor(entry: &Path) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run Bytes.copy(Path.rawBytes(entry))
+  run Bytes.append(&mut text, b".lock")
+  return match move run Effect.result(Path.fromBytes(text.asSlice())) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+// Releases and removes a sibling external lease file after a successful atomic rename.
+// On POSIX, unlinks the lock file while still holding the lock (matching `matchesPath` retry);
+// on Windows, closes the handle first then performs a best-effort remove.
+effect fn releaseAndRemoveLock(lockFile: &Path, held: DetachedWriter.Held) -> ()
+  ? &mut FileSystem {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    drop held
+    drop run Effect.result(FileSystem.removeFile(lockFile))
+  } else {
+    drop run Effect.result(FileSystem.removeFile(lockFile))
+    drop held
+  }
+}
+
+// Tests whether an existing external lease file can be acquired exclusively without creating one.
+effect fn externalLeaseBusyReadOnly(lockFile: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if !run pathExists(lockFile) {
+    return false
+  }
+  let held = run DetachedWriter.tryHold(lockFile)
+  let busy = held.isNone()
+  drop held
+  return busy
+}
+
+effect fn evictCompilerDir(compilerDir: &Path, stager: &mut TrashStager, dryRun: bool) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let lockFile = match move run lockPathFor(compilerDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  if dryRun {
+    if run externalLeaseBusyReadOnly(&lockFile) {
+      return false
+    }
+    return !run compilerDirBusy(compilerDir)
+  }
+  let held = match move run DetachedWriter.tryHold(&lockFile) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return false
+    }
+  }
+  if run compilerDirBusy(compilerDir) {
+    drop held
+    return false
+  }
+  if !run stageEntry(&mut stager.*, compilerDir) {
+    drop held
+    return false
+  }
+  run releaseAndRemoveLock(&lockFile, move held)
+  return true
+}
+
+effect fn evictScopeDir(scopeDir: &Path, stager: &mut TrashStager, dryRun: bool) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let lockFile = match move run lockPathFor(scopeDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  if dryRun {
+    if run externalLeaseBusyReadOnly(&lockFile) {
+      return false
+    }
+    return !run scopeBusy(scopeDir)
+  }
+  let held = match move run DetachedWriter.tryHold(&lockFile) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return false
+    }
+  }
+  if run scopeBusy(scopeDir) {
+    drop held
+    return false
+  }
+  if !run stageEntry(&mut stager.*, scopeDir) {
+    drop held
+    return false
+  }
+  run releaseAndRemoveLock(&lockFile, move held)
+  return true
+}
+
+effect fn evictStubDir(stubDir: &Path, stager: &mut TrashStager, dryRun: bool) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let lockFile = match move run lockPathFor(stubDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  if dryRun {
+    return !run externalLeaseBusyReadOnly(&lockFile)
+  }
+  let held = match move run DetachedWriter.tryHold(&lockFile) {
+    Option<DetachedWriter.Held>.Some { value } => move value
+    Option<DetachedWriter.Held>.None => {
+      return false
+    }
+  }
+  if !run stageEntry(&mut stager.*, stubDir) {
+    drop held
+    return false
+  }
+  run releaseAndRemoveLock(&lockFile, move held)
+  return true
+}
+
+// --- cleanAll per-entry helpers ---
+
+effect fn cleanSemanticRoot(semanticRoot: &Path, stager: &mut TrashStager) -> usize
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut skipped = usize.ZERO
+  let entries = run listEntries(semanticRoot)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    let name = match Path.name(&entry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    if endsIn(name, b".lock") {
+      continue
+    }
+    if entry.kind.code == FileSystem.directory().code {
+      if let Option<Path>.Some { value: scopesDir } = move run joinOptional(
+        &entry.path,
+        b"scopes",
+      ) {
+        let scopes = run listEntries(&scopesDir)
+        let scopeSlice = scopes.asSlice()
+        let mut s = usize.ZERO
+        while s < scopeSlice.length {
+          if scopeSlice[s].kind.code == FileSystem.directory().code {
+            run settleScope(&scopeSlice[s].path)
+          }
+          s = s + usize.ONE
+        }
+      }
+      if !run evictCompilerDir(&entry.path, &mut stager.*, false) {
+        // Compiler dir is actively leased; evict individual unleased scopes inside it.
+        skipped = skipped + usize.ONE
+        if let Option<Path>.Some { value: scopesDir } = move run joinOptional(
+          &entry.path,
+          b"scopes",
+        ) {
+          let scopes = run listEntries(&scopesDir)
+          let scopeSlice = scopes.asSlice()
+          let mut s = usize.ZERO
+          while s < scopeSlice.length {
+            if scopeSlice[s].kind.code == FileSystem.directory().code {
+              if !run evictScopeDir(&scopeSlice[s].path, &mut stager.*, false) {
+                skipped = skipped + usize.ONE
+              }
+            }
+            s = s + usize.ONE
+          }
+        }
+      }
+    } else if same(name, b"compilers") {
+      // Remove `compilers` only if no compiler dirs remain; otherwise keep it consistent.
+      drop run Effect.result(FileSystem.removeFile(&entry.path))
+    } else {
+      let removed = run evictFile(&entry.path, &Option<Path>.none(), &mut stager.*, false)
+      if removed == usize.ZERO {
+        skipped = skipped + usize.ONE
+      }
+    }
+  }
+  return skipped
+}
+
+effect fn cleanStubsRoot(stubsRoot: &Path, stager: &mut TrashStager) -> usize
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut skipped = usize.ZERO
+  let entries = run listEntries(stubsRoot)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    if endsIn(Path.rawBytes(&entry.path), b".lock") {
+      continue
+    }
+    if entry.kind.code == FileSystem.directory().code {
+      if !run evictStubDir(&entry.path, &mut stager.*, false) {
+        skipped = skipped + usize.ONE
+      }
+    } else {
+      let removed = run evictFile(&entry.path, &Option<Path>.none(), &mut stager.*, false)
+      if removed == usize.ZERO {
+        skipped = skipped + usize.ONE
+      }
+    }
+  }
+  return skipped
+}
+
+effect fn cleanDirectoryChildren(directory: &Path, stager: &mut TrashStager) -> usize
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut skipped = usize.ZERO
+  let entries = run listEntries(directory)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    if entry.kind.code == FileSystem.directory().code {
+      if !run stageEntry(&mut stager.*, &entry.path) {
+        skipped = skipped + usize.ONE
+      }
+    } else {
+      let removed = run evictFile(&entry.path, &Option<Path>.none(), &mut stager.*, false)
+      if removed == usize.ZERO {
+        skipped = skipped + usize.ONE
+      }
+    }
+  }
+  return skipped
+}
+
+// --- Old compiler pruning ---
+
+effect fn pruneOldCompilers(
+  semanticRoot: &Path,
+  options: &PruneOptions,
+  graceCutoff: i64,
+  stager: &mut TrashStager,
+  protectedBytes: &mut u64,
+  report: &mut PruneReport,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let compilersPath = match move run joinOptional(semanticRoot, b"compilers") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return ()
+    }
+  }
+  let listed = match move run Effect.result(FileSystem.readFile(&compilersPath)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return ()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let mut keep = List<Bytes>.make()
+  let text = listed.asSlice()
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= text.length {
+    if at == text.length || text[at] == 10 {
+      let name = Slice.view<u8>(text, start, at - start)
+      if name.length == 16 && keep.length() < options.keptCompilers {
+        run keep.append(run Bytes.copy(name))
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  if keep.length() == usize.ZERO {
+    return ()
+  }
+  let keepSlice = keep.asSlice()
+  let present = run listEntries(semanticRoot)
+  let found = present.asSlice()
+  at = usize.ZERO
+  while at < found.length {
+    let entry = &found[at]
+    at = at + usize.ONE
+    if entry.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let name = match Path.name(&entry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => {
+        continue
+      }
+    }
+    if listedName(keepSlice, name) {
+      continue
+    }
+    let measured = run measurePath(&entry.path, true)
+    let mtime = run compilerNewestMtime(&entry.path)
+    if mtime > 0 && mtime >= graceCutoff {
+      protectedBytes.* = protectedBytes.* + measured.bytes
+      continue
+    }
+    if run evictCompilerDir(&entry.path, &mut stager.*, options.dryRun) {
+      report.removedDirectories = report.removedDirectories + usize.ONE
+      report.freedBytes = report.freedBytes + measured.bytes
+      if options.collectEntries {
+        run recordEntry(&mut report.*, &entry.path, measured.bytes, PruneReason.OldCompiler, true)
+      }
+    } else {
+      report.skippedBusy = report.skippedBusy + usize.ONE
+      protectedBytes.* = protectedBytes.* + measured.bytes
+      if options.collectEntries {
+        run recordEntry(&mut report.*, &entry.path, measured.bytes, PruneReason.SkippedBusy, true)
+      }
+    }
+  }
+}
+
+effect fn compilerNewestMtime(compilerDir: &Path) -> i64
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut newest: i64 = match run modifiedSeconds(compilerDir) {
+    Option<i64>.Some { value } => value
+    Option<i64>.None => 0
+  }
+  if let Option<Path>.Some { value: scopes } = move run joinOptional(compilerDir, b"scopes") {
+    let entries = run listEntries(&scopes)
+    let listed = entries.asSlice()
+    let mut at = usize.ZERO
+    while at < listed.length {
+      if listed[at].kind.code == FileSystem.directory().code {
+        let m = run newestMtime(&listed[at].path)
+        if m > newest {
+          newest = m
+        }
+      }
+      at = at + usize.ONE
+    }
+  }
+  return newest
+}
+
+effect fn compilerDirBusy(compilerDir: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let scopes = match move run joinOptional(compilerDir, b"scopes") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  let entries = run listEntries(&scopes)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if listed[at].kind.code == FileSystem.directory().code {
+      if let Option<Path>.Some { value: scopeLock } = move run lockPathFor(&listed[at].path) {
+        if run externalLeaseBusyReadOnly(&scopeLock) {
+          return true
+        }
+      }
+      if run scopeBusy(&listed[at].path) {
+        return true
+      }
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+effect fn scopeBusy(scope: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run listEntries(scope)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if endsIn(Path.rawBytes(&listed[at].path), b".lock") {
+      if run DetachedWriter.busy(&listed[at].path) {
+        return true
+      }
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// --- Category collectors ---
+
+effect fn collectShardedFiles(
+  root: &Path,
+  pairedHeaders: bool,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let shards = run listEntries(root)
+  let shardSlice = shards.asSlice()
+  let mut s = usize.ZERO
+  while s < shardSlice.length {
+    let shard = &shardSlice[s]
+    s = s + usize.ONE
+    if shard.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let files = run listEntries(&shard.path)
+    let fileSlice = files.asSlice()
+    let mut f = usize.ZERO
+    while f < fileSlice.length {
+      let entry = &fileSlice[f]
+      f = f + usize.ONE
+      if entry.kind.code == FileSystem.directory().code {
+        continue
+      }
+      let raw = Path.rawBytes(&entry.path)
+      if endsIn(raw, b".lock") {
+        continue
+      }
+      if pairedHeaders && endsIn(raw, b".headers") {
+        // Counted with its `.o` companion below.
+        continue
+      }
+      let mut bytes: u64 = 0
+      let mut mtime: i64 = 0
+      if let Option<FileMeta>.Some { value } = run fileMeta(&entry.path) {
+        bytes = value.bytes
+        mtime = value.modifiedSeconds
+      }
+      let mut companion = Option<Path>.none()
+      if pairedHeaders && endsIn(raw, b".o") {
+        let mut headerBytes = run Bytes.copy(Slice.view<u8>(raw, usize.ZERO, raw.length - 2))
+        run Bytes.append(&mut headerBytes, b".headers")
+        if let Result<Path, FileError | OutOfMemoryError>.Success {
+          value: headerPath
+        } = move run Effect.result(Path.fromBytes(headerBytes.asSlice())) {
+          bytes = bytes + run fileSize(&headerPath)
+          companion = Option<Path>.some(move headerPath)
+        }
+      }
+      if mtime > 0 && mtime >= graceCutoff {
+        protectedBytes.* = protectedBytes.* + bytes
+      } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: copied
+      } = move run Effect.result(Path.fromBytes(raw)) {
+        run items.append(
+          Evictable {
+            path: move copied,
+            companion: move companion,
+            kind: EvictKind.File,
+            bytes: bytes,
+            mtime: mtime,
+            deadScope: false,
+          },
+        )
+      }
+    }
+  }
+}
+
+effect fn collectThinLtoEntries(
+  thinLtoRoot: &Path,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run listEntries(thinLtoRoot)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    if entry.kind.code == FileSystem.directory().code {
+      continue
+    }
+    let name = match Path.name(&entry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    if same(name, b"llvmcache.timestamp") || endsIn(name, b".lock") {
+      continue
+    }
+    let mut bytes: u64 = 0
+    let mut mtime: i64 = 0
+    if let Option<FileMeta>.Some { value } = run fileMeta(&entry.path) {
+      bytes = value.bytes
+      mtime = value.modifiedSeconds
+    }
+    if mtime > 0 && mtime >= graceCutoff {
+      protectedBytes.* = protectedBytes.* + bytes
+    } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+      value: copied
+    } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
+      run items.append(
+        Evictable {
+          path: move copied,
+          companion: Option<Path>.none(),
+          kind: EvictKind.File,
+          bytes: bytes,
+          mtime: mtime,
+          deadScope: false,
+        },
+      )
+    }
+  }
+}
+
+effect fn collectStubDirectories(
+  root: &Path,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run listEntries(root)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    if entry.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let measured = run measurePath(&entry.path, true)
+    let mut mtime: i64 = 0
+    if let Option<Path>.Some { value: marker } = move run joinOptional(&entry.path, b"start.o") {
+      if let Option<i64>.Some { value } = run modifiedSeconds(&marker) {
+        mtime = value
+      }
+    }
+    if mtime == 0 {
+      if let Option<i64>.Some { value } = run modifiedSeconds(&entry.path) {
+        mtime = value
+      }
+    }
+    if mtime > 0 && mtime >= graceCutoff {
+      protectedBytes.* = protectedBytes.* + measured.bytes
+    } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+      value: copied
+    } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
+      run items.append(
+        Evictable {
+          path: move copied,
+          companion: Option<Path>.none(),
+          kind: EvictKind.GlibcStub,
+          bytes: measured.bytes,
+          mtime: mtime,
+          deadScope: false,
+        },
+      )
+    }
+  }
+}
+
+effect fn collectStepEntries(
+  stepsRoot: &Path,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run listEntries(stepsRoot)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    let name = match Path.name(&entry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => {
+        continue
+      }
+    }
+    if same(name, b".inputs") || same(name, b".graphs") {
+      let sub = run listEntries(&entry.path)
+      let subSlice = sub.asSlice()
+      let mut i = usize.ZERO
+      while i < subSlice.length {
+        let child = &subSlice[i]
+        i = i + usize.ONE
+        if endsIn(Path.rawBytes(&child.path), b".lock") {
+          continue
+        }
+        let isDir = child.kind.code == FileSystem.directory().code
+        let mut bytes: u64 = 0
+        let mut mtime: i64 = 0
+        if isDir {
+          let measured = run measurePath(&child.path, true)
+          bytes = measured.bytes
+          if let Option<i64>.Some { value } = run modifiedSeconds(&child.path) {
+            mtime = value
+          }
+        } else if let Option<FileMeta>.Some { value } = run fileMeta(&child.path) {
+          bytes = value.bytes
+          mtime = value.modifiedSeconds
+        }
+        if mtime > 0 && mtime >= graceCutoff {
+          protectedBytes.* = protectedBytes.* + bytes
+        } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+          value: copied
+        } = move run Effect.result(Path.fromBytes(Path.rawBytes(&child.path))) {
+          run items.append(
+            Evictable {
+              path: move copied,
+              companion: Option<Path>.none(),
+              kind: if isDir {
+                EvictKind.Directory
+              } else {
+                EvictKind.File
+              },
+              bytes: bytes,
+              mtime: mtime,
+              deadScope: false,
+            },
+          )
+        }
+      }
+      continue
+    }
+    if entry.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let measured = run measurePath(&entry.path, true)
+    let mut mtime: i64 = 0
+    if let Option<Path>.Some { value: marker } = move run joinOptional(&entry.path, b".complete") {
+      if let Option<i64>.Some { value } = run modifiedSeconds(&marker) {
+        mtime = value
+      }
+    }
+    if mtime == 0 {
+      if let Option<i64>.Some { value } = run modifiedSeconds(&entry.path) {
+        mtime = value
+      }
+    }
+    if mtime > 0 && mtime >= graceCutoff {
+      protectedBytes.* = protectedBytes.* + measured.bytes
+    } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+      value: copied
+    } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
+      run items.append(
+        Evictable {
+          path: move copied,
+          companion: Option<Path>.none(),
+          kind: EvictKind.Directory,
+          bytes: measured.bytes,
+          mtime: mtime,
+          deadScope: false,
+        },
+      )
+    }
+  }
+}
+
+// Returns true strictly when `path` is confirmed absent (`NotFound` / `ENOENT`). Permission and
+// other I/O errors return false so a transient or restricted mount never causes false reaping.
+effect fn pathConfirmedNotFound(path: &Path) -> bool
+  ? &mut FileSystem {
+  return match move run Effect.result(FileSystem.stat(path)) {
+    Result<FileInfo | DirectoryInfo, FileError>.Success { value } => {
+      drop value
+      false
+    }
+    Result<FileInfo | DirectoryInfo, FileError>.Failure { error } => error.reason.code
+      == FileSystem.notFound().code
+  }
+}
+
+effect fn scopeOriginDead(scopeDir: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let originFile = match move run joinOptional(scopeDir, b".origin") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return false
+    }
+  }
+  let bytes = match move run Effect.result(FileSystem.readFile(&originFile)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  if bytes.length() == usize.ZERO {
+    return false
+  }
+  let originPath = match move run Effect.result(Path.fromBytes(bytes.asSlice())) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  return run pathConfirmedNotFound(&originPath)
+}
+
+effect fn collectSemanticEntries(
+  semanticRoot: &Path,
+  graceCutoff: i64,
+  reapDeadScopes: bool,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let compilers = run listEntries(semanticRoot)
+  let compilerSlice = compilers.asSlice()
+  let mut c = usize.ZERO
+  while c < compilerSlice.length {
+    let comp = &compilerSlice[c]
+    c = c + usize.ONE
+    if comp.kind.code != FileSystem.directory().code {
+      continue
+    }
+    if let Option<Path>.Some { value: packs } = move run joinOptional(&comp.path, b"packs") {
+      run collectShardedFiles(&packs, false, graceCutoff, &mut items.*, &mut protectedBytes.*)
+    }
+    if let Option<Path>.Some { value: scopes } = move run joinOptional(&comp.path, b"scopes") {
+      let scopeEntries = run listEntries(&scopes)
+      let scopeSlice = scopeEntries.asSlice()
+      let mut s = usize.ZERO
+      while s < scopeSlice.length {
+        let entry = &scopeSlice[s]
+        s = s + usize.ONE
+        if entry.kind.code != FileSystem.directory().code {
+          continue
+        }
+        let measured = run measurePath(&entry.path, true)
+        let mtime = run newestMtime(&entry.path)
+        if mtime > 0 && mtime >= graceCutoff {
+          protectedBytes.* = protectedBytes.* + measured.bytes
+        } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+          value: copied
+        } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
+          let dead = if reapDeadScopes {
+            run scopeOriginDead(&entry.path)
+          } else {
+            false
+          }
+          run items.append(
+            Evictable {
+              path: move copied,
+              companion: Option<Path>.none(),
+              kind: EvictKind.SemanticScope,
+              bytes: measured.bytes,
+              mtime: mtime,
+              deadScope: dead,
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+// --- deps/ marker hygiene ---
+
+effect fn pruneAllDepsMarkers(semanticRoot: &Path) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let compilers = run listEntries(semanticRoot)
+  let compilerSlice = compilers.asSlice()
+  let mut c = usize.ZERO
+  while c < compilerSlice.length {
+    if compilerSlice[c].kind.code == FileSystem.directory().code {
+      run pruneStaleDepsMarkers(&compilerSlice[c].path)
+    }
+    c = c + usize.ONE
+  }
+}
+
+effect fn pruneStaleDepsMarkers(compilerDir: &Path) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let depsRoot = match move run joinOptional(compilerDir, b"deps") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return ()
+    }
+  }
+  let scopesRoot = match move run joinOptional(compilerDir, b"scopes") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return ()
+    }
+  }
+  if !run pathExists(&depsRoot) {
+    return ()
+  }
+  let pkgs = run listEntries(&depsRoot)
+  let pkgSlice = pkgs.asSlice()
+  let mut p = usize.ZERO
+  while p < pkgSlice.length {
+    if pkgSlice[p].kind.code == FileSystem.directory().code {
+      let markers = run listEntries(&pkgSlice[p].path)
+      let markerSlice = markers.asSlice()
+      let mut m = usize.ZERO
+      while m < markerSlice.length {
+        if markerSlice[m].kind.code != FileSystem.directory().code {
+          run pruneOneDepsMarker(&markerSlice[m].path, &scopesRoot)
+        }
+        m = m + usize.ONE
+      }
+    }
+    p = p + usize.ONE
+  }
+}
+
+effect fn pruneOneDepsMarker(markerPath: &Path, scopesRoot: &Path) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let content = match move run Effect.result(FileSystem.readFile(markerPath)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return ()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let bytes = content.asSlice()
+  let mut kept = Bytes.make()
+  let mut changed = false
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= bytes.length {
+    if at == bytes.length || bytes[at] == 10 {
+      if at > start {
+        let line = Slice.view<u8>(bytes, start, at - start)
+        let mut space = usize.ZERO
+        while space < line.length && line[space] != 32 {
+          space = space + usize.ONE
+        }
+        let scopeName = Slice.view<u8>(line, usize.ZERO, space)
+        let mut alive = false
+        if scopeName.length > usize.ZERO {
+          if let Option<Path>.Some { value: scopeDir } = move run joinOptional(
+            scopesRoot,
+            scopeName,
+          ) {
+            alive = run pathExists(&scopeDir)
+          }
+        }
+        if alive {
+          run Bytes.append(&mut kept, line)
+          run Bytes.append(&mut kept, b"\n")
+        } else {
+          changed = true
+        }
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  if !changed {
+    return ()
+  }
+  if kept.length() == usize.ZERO {
+    drop run Effect.result(FileSystem.removeFile(markerPath))
+    return ()
+  }
+  drop run Effect.result(
+    FileSystem.writeFileAtomic(
+      markerPath,
+      kept.asSlice(),
+      FileSystem.replaceExisting(),
+      FileSystem.buffered(),
+    ),
+  )
+}
+
+// --- Workspace allowlist helpers ---
+
+// Scans `<output>/<target>/<mode>/` for cache subdirectories strictly matching `units`, `*.units`,
+// or `*.native` so workspace `silk cache info` / `prune` never touches binaries or link sidecars.
+effect fn findWorkspaceAllowlistDirs(
+  output: &Path,
+  unitDirs: &mut List<Path>,
+  nativeDirs: &mut List<Path>,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let targets = run listEntries(output)
+  let targetSlice = targets.asSlice()
+  let mut t = usize.ZERO
+  while t < targetSlice.length {
+    let targetEntry = &targetSlice[t]
+    t = t + usize.ONE
+    if targetEntry.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let tName = match Path.name(&targetEntry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    if same(tName, b"cache") || same(tName, b"steps") || same(tName, b".trash") {
+      continue
+    }
+    let modes = run listEntries(&targetEntry.path)
+    let modeSlice = modes.asSlice()
+    let mut m = usize.ZERO
+    while m < modeSlice.length {
+      let modeEntry = &modeSlice[m]
+      m = m + usize.ONE
+      if modeEntry.kind.code != FileSystem.directory().code {
+        continue
+      }
+      let children = run listEntries(&modeEntry.path)
+      let childSlice = children.asSlice()
+      let mut c = usize.ZERO
+      while c < childSlice.length {
+        let child = &childSlice[c]
+        c = c + usize.ONE
+        if child.kind.code != FileSystem.directory().code {
+          continue
+        }
+        let cName = match Path.name(&child.path) {
+          Option<string>.Some { value } => String.utf8Bytes(value)
+          Option<string>.None => b""
+        }
+        if same(cName, b"units") || endsIn(cName, b".units") {
+          if let Result<Path, FileError | OutOfMemoryError>.Success {
+            value: copied
+          } = move run Effect.result(Path.fromBytes(Path.rawBytes(&child.path))) {
+            run unitDirs.append(move copied)
+          }
+        } else if endsIn(cName, b".native") {
+          if let Result<Path, FileError | OutOfMemoryError>.Success {
+            value: copied
+          } = move run Effect.result(Path.fromBytes(Path.rawBytes(&child.path))) {
+            run nativeDirs.append(move copied)
+          }
+        }
+      }
+    }
+  }
+}
+
+effect fn collectWorkspaceSemanticEntries(
+  cacheRoot: &Path,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let pkgs = run listEntries(cacheRoot)
+  let pkgSlice = pkgs.asSlice()
+  let mut p = usize.ZERO
+  while p < pkgSlice.length {
+    if pkgSlice[p].kind.code == FileSystem.directory().code {
+      let comps = run listEntries(&pkgSlice[p].path)
+      let compSlice = comps.asSlice()
+      let mut c = usize.ZERO
+      while c < compSlice.length {
+        let entry = &compSlice[c]
+        c = c + usize.ONE
+        if entry.kind.code != FileSystem.directory().code {
+          continue
+        }
+        let measured = run measurePath(&entry.path, true)
+        if run scopeBusy(&entry.path) {
+          protectedBytes.* = protectedBytes.* + measured.bytes
+          continue
+        }
+        let mtime = run newestMtime(&entry.path)
+        if mtime > 0 && mtime >= graceCutoff {
+          protectedBytes.* = protectedBytes.* + measured.bytes
+        } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+          value: copied
+        } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
+          run items.append(
+            Evictable {
+              path: move copied,
+              companion: Option<Path>.none(),
+              kind: EvictKind.Directory,
+              bytes: measured.bytes,
+              mtime: mtime,
+              deadScope: false,
+            },
+          )
+        }
+      }
+    }
+    p = p + usize.ONE
+  }
+}
+
+effect fn collectWorkspaceFlatFiles(
+  directory: &Path,
+  pairedHeaders: bool,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run listEntries(directory)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    if entry.kind.code == FileSystem.directory().code {
+      continue
+    }
+    let name = match Path.name(&entry.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    if endsIn(name, b".lock") || same(name, b".prune.lock") || same(name, b"link")
+      || same(name, b"optimize")
+      || endsIn(name, b".uses") {
+      continue
+    }
+    let raw = Path.rawBytes(&entry.path)
+    if pairedHeaders && endsIn(raw, b".headers") {
+      continue
+    }
+    let mut bytes: u64 = 0
+    let mut mtime: i64 = 0
+    if let Option<FileMeta>.Some { value } = run fileMeta(&entry.path) {
+      bytes = value.bytes
+      mtime = value.modifiedSeconds
+    }
+    let mut companion = Option<Path>.none()
+    if pairedHeaders && endsIn(raw, b".o") {
+      let mut headerBytes = run Bytes.copy(Slice.view<u8>(raw, usize.ZERO, raw.length - 2))
+      run Bytes.append(&mut headerBytes, b".headers")
+      if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: headerPath
+      } = move run Effect.result(Path.fromBytes(headerBytes.asSlice())) {
+        bytes = bytes + run fileSize(&headerPath)
+        companion = Option<Path>.some(move headerPath)
+      }
+    }
+    if mtime > 0 && mtime >= graceCutoff {
+      protectedBytes.* = protectedBytes.* + bytes
+    } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+      value: copied
+    } = move run Effect.result(Path.fromBytes(raw)) {
+      run items.append(
+        Evictable {
+          path: move copied,
+          companion: move companion,
+          kind: EvictKind.File,
+          bytes: bytes,
+          mtime: mtime,
+          deadScope: false,
+        },
+      )
+    }
+  }
+}
+
+// --- Shared measurement, sorting, and path helpers ---
 
 struct Measured {
   bytes: u64,
@@ -511,419 +2362,6 @@ effect fn fileSize(path: &Path) -> u64
   return match run fileMeta(path) {
     Option<FileMeta>.Some { value } => value.bytes
     Option<FileMeta>.None => 0
-  }
-}
-
-struct Evictable {
-  path: Path,
-  companion: Option<Path>,
-  isDirectory: bool,
-  bytes: u64,
-  mtime: i64,
-}
-
-effect fn deleteItem(item: &Evictable, report: &mut PruneReport) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  if item.isDirectory {
-    if let Result<(), FileError | OutOfMemoryError>.Success { .. } = move run Effect.result(
-      FileSystem.removeDirectoryRecursively(&item.path),
-    ) {
-      report.removedDirectories = report.removedDirectories + usize.ONE
-      report.freedBytes = report.freedBytes + item.bytes
-    }
-    return ()
-  }
-  if let Result<(), FileError>.Success { .. } = move run Effect.result(
-    FileSystem.removeFile(&item.path),
-  ) {
-    report.removedFiles = report.removedFiles + usize.ONE
-    report.freedBytes = report.freedBytes + item.bytes
-  }
-  if let Option<Path>.Some { value: extra } = &item.companion {
-    if let Result<(), FileError>.Success { .. } = move run Effect.result(
-      FileSystem.removeFile(&extra),
-    ) {
-      report.removedFiles = report.removedFiles + usize.ONE
-    }
-  }
-}
-
-effect fn pruneOldCompilers(
-  semanticRoot: &Path,
-  keptCompilers: usize,
-  report: &mut PruneReport,
-) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let compilersPath = match move run joinOptional(semanticRoot, b"compilers") {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
-      return ()
-    }
-  }
-  let listed = match move run Effect.result(FileSystem.readFile(&compilersPath)) {
-    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => {
-        drop failure
-        return ()
-      }
-      OutOfMemoryError exhausted => {
-        fail move exhausted
-      }
-    }
-  }
-  let mut keep = List<Bytes>.make()
-  let text = listed.asSlice()
-  let mut start = usize.ZERO
-  let mut at = usize.ZERO
-  while at <= text.length {
-    if at == text.length || text[at] == 10 {
-      let name = Slice.view<u8>(text, start, at - start)
-      if name.length == 16 && keep.length() < keptCompilers {
-        run keep.append(run Bytes.copy(name))
-      }
-      start = at + usize.ONE
-    }
-    at = at + usize.ONE
-  }
-  if keep.length() == usize.ZERO {
-    return ()
-  }
-  let keepSlice = keep.asSlice()
-  let present = run listEntries(semanticRoot)
-  let found = present.asSlice()
-  at = usize.ZERO
-  while at < found.length {
-    let entry = &found[at]
-    at = at + usize.ONE
-    if entry.kind.code != FileSystem.directory().code {
-      continue
-    }
-    let name = match Path.name(&entry.path) {
-      Option<string>.Some { value } => String.utf8Bytes(value)
-      Option<string>.None => {
-        continue
-      }
-    }
-    if listedName(keepSlice, name) {
-      continue
-    }
-    if run compilerDirBusy(&entry.path) {
-      continue
-    }
-    let measured = run measurePath(&entry.path, true)
-    if let Result<(), FileError | OutOfMemoryError>.Success { .. } = move run Effect.result(
-      FileSystem.removeDirectoryRecursively(&entry.path),
-    ) {
-      report.removedDirectories = report.removedDirectories + usize.ONE
-      report.freedBytes = report.freedBytes + measured.bytes
-    }
-  }
-}
-
-effect fn compilerDirBusy(compilerDir: &Path) -> bool
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let scopes = match move run joinOptional(compilerDir, b"scopes") {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
-      return false
-    }
-  }
-  let entries = run listEntries(&scopes)
-  let listed = entries.asSlice()
-  let mut at = usize.ZERO
-  while at < listed.length {
-    if listed[at].kind.code == FileSystem.directory().code && run scopeBusy(&listed[at].path) {
-      return true
-    }
-    at = at + usize.ONE
-  }
-  return false
-}
-
-effect fn scopeBusy(scope: &Path) -> bool
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let entries = run listEntries(scope)
-  let listed = entries.asSlice()
-  let mut at = usize.ZERO
-  while at < listed.length {
-    if endsIn(Path.rawBytes(&listed[at].path), b".lock") {
-      if run DetachedWriter.busy(&listed[at].path) {
-        return true
-      }
-    }
-    at = at + usize.ONE
-  }
-  return false
-}
-
-effect fn collectShardedFiles(
-  root: &Path,
-  pairedHeaders: bool,
-  graceCutoff: i64,
-  items: &mut List<Evictable>,
-  protectedBytes: &mut u64,
-) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let shards = run listEntries(root)
-  let shardSlice = shards.asSlice()
-  let mut s = usize.ZERO
-  while s < shardSlice.length {
-    let shard = &shardSlice[s]
-    s = s + usize.ONE
-    if shard.kind.code != FileSystem.directory().code {
-      continue
-    }
-    let files = run listEntries(&shard.path)
-    let fileSlice = files.asSlice()
-    let mut f = usize.ZERO
-    while f < fileSlice.length {
-      let entry = &fileSlice[f]
-      f = f + usize.ONE
-      if entry.kind.code == FileSystem.directory().code {
-        continue
-      }
-      let raw = Path.rawBytes(&entry.path)
-      if pairedHeaders && endsIn(raw, b".headers") {
-        // Counted with its `.o` companion below.
-        continue
-      }
-      let mut bytes: u64 = 0
-      let mut mtime: i64 = 0
-      if let Option<FileMeta>.Some { value } = run fileMeta(&entry.path) {
-        bytes = value.bytes
-        mtime = value.modifiedSeconds
-      }
-      let mut companion = Option<Path>.none()
-      if pairedHeaders && endsIn(raw, b".o") {
-        let mut headerBytes = run Bytes.copy(Slice.view<u8>(raw, usize.ZERO, raw.length - 2))
-        run Bytes.append(&mut headerBytes, b".headers")
-        if let Result<Path, FileError | OutOfMemoryError>.Success {
-          value: headerPath
-        } = move run Effect.result(Path.fromBytes(headerBytes.asSlice())) {
-          bytes = bytes + run fileSize(&headerPath)
-          companion = Option<Path>.some(move headerPath)
-        }
-      }
-      if mtime > 0 && mtime >= graceCutoff {
-        protectedBytes.* = protectedBytes.* + bytes
-      } else {
-        if let Result<Path, FileError | OutOfMemoryError>.Success {
-          value: copied
-        } = move run Effect.result(Path.fromBytes(raw)) {
-          run items.append(
-            Evictable {
-              path: move copied,
-              companion: move companion,
-              isDirectory: false,
-              bytes: bytes,
-              mtime: mtime,
-            },
-          )
-        }
-      }
-    }
-  }
-}
-
-effect fn collectDirectories(
-  root: &Path,
-  sentinel: &[u8],
-  graceCutoff: i64,
-  items: &mut List<Evictable>,
-  protectedBytes: &mut u64,
-) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let entries = run listEntries(root)
-  let listed = entries.asSlice()
-  let mut at = usize.ZERO
-  while at < listed.length {
-    let entry = &listed[at]
-    at = at + usize.ONE
-    if entry.kind.code != FileSystem.directory().code {
-      continue
-    }
-    let measured = run measurePath(&entry.path, true)
-    let mut mtime: i64 = 0
-    if let Option<Path>.Some { value: marker } = move run joinOptional(&entry.path, sentinel) {
-      if let Option<i64>.Some { value } = run modifiedSeconds(&marker) {
-        mtime = value
-      }
-    }
-    if mtime == 0 {
-      if let Option<i64>.Some { value } = run modifiedSeconds(&entry.path) {
-        mtime = value
-      }
-    }
-    if mtime > 0 && mtime >= graceCutoff {
-      protectedBytes.* = protectedBytes.* + measured.bytes
-    } else if let Result<Path, FileError | OutOfMemoryError>.Success {
-      value: copied
-    } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
-      run items.append(
-        Evictable {
-          path: move copied,
-          companion: Option<Path>.none(),
-          isDirectory: true,
-          bytes: measured.bytes,
-          mtime: mtime,
-        },
-      )
-    }
-  }
-}
-
-effect fn collectStepEntries(
-  stepsRoot: &Path,
-  graceCutoff: i64,
-  items: &mut List<Evictable>,
-  protectedBytes: &mut u64,
-) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let entries = run listEntries(stepsRoot)
-  let listed = entries.asSlice()
-  let mut at = usize.ZERO
-  while at < listed.length {
-    let entry = &listed[at]
-    at = at + usize.ONE
-    let name = match Path.name(&entry.path) {
-      Option<string>.Some { value } => String.utf8Bytes(value)
-      Option<string>.None => {
-        continue
-      }
-    }
-    if same(name, b".inputs") || same(name, b".graphs") {
-      // Collect individual files inside `.inputs` / `.graphs`.
-      let sub = run listEntries(&entry.path)
-      let subSlice = sub.asSlice()
-      let mut i = usize.ZERO
-      while i < subSlice.length {
-        let child = &subSlice[i]
-        i = i + usize.ONE
-        let isDir = child.kind.code == FileSystem.directory().code
-        let mut bytes: u64 = 0
-        let mut mtime: i64 = 0
-        if isDir {
-          let measured = run measurePath(&child.path, true)
-          bytes = measured.bytes
-          if let Option<i64>.Some { value } = run modifiedSeconds(&child.path) {
-            mtime = value
-          }
-        } else if let Option<FileMeta>.Some { value } = run fileMeta(&child.path) {
-          bytes = value.bytes
-          mtime = value.modifiedSeconds
-        }
-        if mtime > 0 && mtime >= graceCutoff {
-          protectedBytes.* = protectedBytes.* + bytes
-        } else if let Result<Path, FileError | OutOfMemoryError>.Success {
-          value: copied
-        } = move run Effect.result(Path.fromBytes(Path.rawBytes(&child.path))) {
-          run items.append(
-            Evictable {
-              path: move copied,
-              companion: Option<Path>.none(),
-              isDirectory: isDir,
-              bytes: bytes,
-              mtime: mtime,
-            },
-          )
-        }
-      }
-      continue
-    }
-    if entry.kind.code != FileSystem.directory().code {
-      continue
-    }
-    let measured = run measurePath(&entry.path, true)
-    let mut mtime: i64 = 0
-    if let Option<Path>.Some { value: marker } = move run joinOptional(&entry.path, b".complete") {
-      if let Option<i64>.Some { value } = run modifiedSeconds(&marker) {
-        mtime = value
-      }
-    }
-    if mtime == 0 {
-      if let Option<i64>.Some { value } = run modifiedSeconds(&entry.path) {
-        mtime = value
-      }
-    }
-    if mtime > 0 && mtime >= graceCutoff {
-      protectedBytes.* = protectedBytes.* + measured.bytes
-    } else if let Result<Path, FileError | OutOfMemoryError>.Success {
-      value: copied
-    } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
-      run items.append(
-        Evictable {
-          path: move copied,
-          companion: Option<Path>.none(),
-          isDirectory: true,
-          bytes: measured.bytes,
-          mtime: mtime,
-        },
-      )
-    }
-  }
-}
-
-effect fn collectSemanticEntries(
-  semanticRoot: &Path,
-  graceCutoff: i64,
-  items: &mut List<Evictable>,
-  protectedBytes: &mut u64,
-) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let compilers = run listEntries(semanticRoot)
-  let compilerSlice = compilers.asSlice()
-  let mut c = usize.ZERO
-  while c < compilerSlice.length {
-    let comp = &compilerSlice[c]
-    c = c + usize.ONE
-    if comp.kind.code != FileSystem.directory().code {
-      continue
-    }
-    if let Option<Path>.Some { value: packs } = move run joinOptional(&comp.path, b"packs") {
-      run collectShardedFiles(&packs, false, graceCutoff, &mut items.*, &mut protectedBytes.*)
-    }
-    if let Option<Path>.Some { value: scopes } = move run joinOptional(&comp.path, b"scopes") {
-      let scopeEntries = run listEntries(&scopes)
-      let scopeSlice = scopeEntries.asSlice()
-      let mut s = usize.ZERO
-      while s < scopeSlice.length {
-        let entry = &scopeSlice[s]
-        s = s + usize.ONE
-        if entry.kind.code != FileSystem.directory().code {
-          continue
-        }
-        let measured = run measurePath(&entry.path, true)
-        if run scopeBusy(&entry.path) {
-          protectedBytes.* = protectedBytes.* + measured.bytes
-          continue
-        }
-        let mtime = run newestMtime(&entry.path)
-        if mtime > 0 && mtime >= graceCutoff {
-          protectedBytes.* = protectedBytes.* + measured.bytes
-        } else if let Result<Path, FileError | OutOfMemoryError>.Success {
-          value: copied
-        } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
-          run items.append(
-            Evictable {
-              path: move copied,
-              companion: Option<Path>.none(),
-              isDirectory: true,
-              bytes: measured.bytes,
-              mtime: mtime,
-            },
-          )
-        }
-      }
-    }
   }
 }
 
@@ -1006,6 +2444,17 @@ effect fn sortedIndicesByMtime(items: &[Evictable], selected: &[usize]) -> List<
     width = width * 2
   }
   return move order
+}
+
+effect fn pathExists(path: &Path) -> bool
+  ? &mut FileSystem {
+  return match move run Effect.result(FileSystem.exists(path)) {
+    Result<bool, FileError>.Success { value } => value
+    Result<bool, FileError>.Failure { error } => {
+      drop error
+      false
+    }
+  }
 }
 
 effect fn listEntries(directory: &Path) -> List<DirectoryEntry>

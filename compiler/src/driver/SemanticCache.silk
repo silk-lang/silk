@@ -106,6 +106,11 @@ pub struct CacheFile {
   // Whether the store borrowed a sibling program's build record, whose packs lie beside the
   // sibling's file (`withSiblingBuild`): the ones the build keeps are written beside this file.
   borrowed: bool,
+  // External shared leases held in shared mode (`scopes/<scope>.lock` and `semantic/<compiler>.lock`)
+  // so collectors cannot rename or delete this scope or compiler directory while the build, LSP,
+  // or a forked detached writer uses it.
+  scopeLease: Option<Held>,
+  compilerLease: Option<Held>,
 }
 
 fn hexDigit(value: u64) -> u8 {
@@ -268,6 +273,11 @@ effect fn claim(cache: &Path, shared: bool, keptLimit: usize) -> ()
       }
     }
   }
+  if shared {
+    // Shared-cache compiler cleanup is owned exclusively by CacheGc under `gc.lock` and
+    // `<compiler>.lock`, never by concurrent builds running `claim`.
+    return ()
+  }
   let present = run entries(&container)
   let found = List<DirectoryEntry>.asSlice(&present)
   at = usize.ZERO
@@ -289,6 +299,82 @@ effect fn claim(cache: &Path, shared: bool, keptLimit: usize) -> ()
       drop run Effect.result(FileSystem.removeFile(&entry.path))
     }
   }
+}
+
+/// Records the owning checkout's `packageDirectory` in `<scopeDir>/.origin` atomically so
+/// `CacheGc` can later reap scopes whose checkouts no longer exist. Best effort: errors are
+/// ignored, and an existing matching `.origin` file is left untouched.
+pub effect fn recordScopeOrigin(scopeDir: &Path, packageDirectory: &Path) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let originPath = match move run Effect.result(Path.joinBytes(scopeDir, b".origin")) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return ()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let expected = Path.rawBytes(packageDirectory)
+  if let Result<Bytes, FileError | OutOfMemoryError>.Success {
+    value: existing
+  } = move run Effect.result(FileSystem.readFile(&originPath)) {
+    if same(existing.asSlice(), expected) {
+      return ()
+    }
+  }
+  drop run Effect.result(FileSystem.createDirectoriesRecursively(scopeDir))
+  drop run Effect.result(
+    FileSystem.writeFileAtomic(
+      &originPath,
+      expected,
+      FileSystem.replaceExisting(),
+      FileSystem.buffered(),
+    ),
+  )
+}
+
+struct SharedLeasePaths {
+  compilerLock: Path,
+  scopeLock: Path,
+}
+
+// Sibling lease lock paths for a shared scope `<root>/semantic/<compiler>/scopes/<scope>`:
+// returns `(<root>/semantic/<compiler>.lock, <root>/semantic/<compiler>/scopes/<scope>.lock)`.
+effect fn sharedLeasePaths(scopeDir: &Path) -> Option<SharedLeasePaths>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let scopes = match move run Path.parent(scopeDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<SharedLeasePaths>.none()
+    }
+  }
+  let compilerDir = match move run Path.parent(&scopes) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<SharedLeasePaths>.none()
+    }
+  }
+  let scopeLock = match move run suffixed(Path.rawBytes(scopeDir), b".lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<SharedLeasePaths>.none()
+    }
+  }
+  let compilerLock = match move run suffixed(Path.rawBytes(&compilerDir), b".lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<SharedLeasePaths>.none()
+    }
+  }
+  return Option<SharedLeasePaths>.some(
+    SharedLeasePaths { compilerLock: move compilerLock, scopeLock: move scopeLock },
+  )
 }
 
 fn listedName(names: &[Bytes], name: &[u8]) -> bool {
@@ -894,6 +980,28 @@ pub effect fn openPrefetched(
   ! Cycle | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator | &mut Types {
   let shared = sharedPacks.isSome()
+  let mut compilerLease = Option<Held>.none()
+  let mut scopeLease = Option<Held>.none()
+  if shared {
+    static if Intrinsic.targetOperatingSystem() == "linux"
+      || Intrinsic.targetOperatingSystem() == "darwin"
+      || Intrinsic.targetOperatingSystem() == "windows" {
+      let leasePaths = match move run sharedLeasePaths(cache) {
+        Option<SharedLeasePaths>.Some { value } => move value
+        Option<SharedLeasePaths>.None => {
+          return Option<CacheFile>.none()
+        }
+      }
+      compilerLease = run DetachedWriter.holdShared(&leasePaths.compilerLock)
+      if compilerLease.isNone() {
+        return Option<CacheFile>.none()
+      }
+      scopeLease = run DetachedWriter.holdShared(&leasePaths.scopeLock)
+      if scopeLease.isNone() {
+        return Option<CacheFile>.none()
+      }
+    }
+  }
   run claim(cache, shared, keptCompilers)
   let stamp = run CacheStamp.stamp(&store.*, compiler)
   let identity = run Semantic.stampIdentity(&store.*)
@@ -1019,9 +1127,7 @@ pub effect fn openPrefetched(
           // A file read beside a build's write serves a check only when it holds a check's walks.
           // One that holds none, as after a first build, is read again once the write is done.
           if !unsettled || recordsEscapeWalks(&whole) {
-            if shared {
-              run CacheGc.touchIfStale(&path)
-            }
+            run CacheGc.touchIfStale(&path)
             let mut offered = move bodies
             let mut borrowed = false
             let mut image = move whole
@@ -1058,6 +1164,8 @@ pub effect fn openPrefetched(
                 own: true,
                 unsettled: unsettled,
                 borrowed: borrowed,
+                scopeLease: move scopeLease,
+                compilerLease: move compilerLease,
               },
             )
           }
@@ -1082,9 +1190,7 @@ pub effect fn openPrefetched(
     &path,
     Bytes.asSlice(&stamp),
   ) {
-    if shared {
-      run CacheGc.touchIfStale(&path)
-    }
+    run CacheGc.touchIfStale(&path)
     let mut image = move read
     if building {
       let held = move image
@@ -1150,6 +1256,8 @@ pub effect fn openPrefetched(
       own: own,
       unsettled: false,
       borrowed: borrowed,
+      scopeLease: move scopeLease,
+      compilerLease: move compilerLease,
     },
   )
 }
