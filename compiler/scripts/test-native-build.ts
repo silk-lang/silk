@@ -6793,6 +6793,27 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const scopesAfterA = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterA.length, 1, `expected one scope after project A, found ${scopesAfterA.join(', ')}`)
   assert.equal(yield* fs.exists(join(sharedV1, 'semantic', compilerTag, 'deps/silk')), true)
+  assert.equal(yield* fs.exists(join(sharedV1, 'semantic', compilerTag, 'deps/app')), true)
+  const appMarkersAfterA = yield* fs.readDirectory(join(sharedV1, 'semantic', compilerTag, 'deps/app'))
+  assert.equal(
+    appMarkersAfterA.some((name) => name.startsWith('check-')),
+    true,
+    `expected check- marker under deps/app, found ${appMarkersAfterA.join(', ')}`,
+  )
+  // A cold checkout of project A (`projectACopy`) seeds its check cache from project A, persists
+  // its own scope image on first check, and shares packs cleanly across `--backend direct`.
+  const projectACopy = join(sharedCacheRoot, 'project-a-copy')
+  yield* fs.copy(projectA, projectACopy)
+  yield* fs.remove(join(projectACopy, 'build'), { recursive: true, force: true })
+  const checkedACopy = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], projectACopy, sharedEnv)
+  assert.equal(checkedACopy.status, 0, checkedACopy.stderr)
+  const scopesAfterACopy = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
+  assert.equal(scopesAfterACopy.length, 2, `expected cold sibling copy to persist its own scope, found ${scopesAfterACopy.join(', ')}`)
+  const directACopy = yield* invoke(silk, ['build', '--backend', 'direct', '--stdlib', standardLibrary], projectACopy, sharedEnv)
+  assert.equal(directACopy.status, 0, directACopy.stderr)
+  yield* fs.remove(join(projectACopy, 'build'), { recursive: true, force: true })
+  const cleanedACopy = yield* invoke(silk, ['clean'], projectACopy, sharedEnv)
+  assert.equal(cleanedACopy.status, 0, cleanedACopy.stderr)
   const builtB = yield* invoke(silk, ['run', '--stdlib', standardLibrary], projectB, sharedEnv)
   assert.equal(builtB.status, 27, builtB.stderr)
   assert.equal(yield* fs.exists(join(projectB, 'build/cache')), false)

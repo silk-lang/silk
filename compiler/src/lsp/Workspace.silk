@@ -67,6 +67,7 @@ import Stream { Stream }
 import semantic.DeclarationId { DeclarationId }
 import semantic.InitialProfile { InitialProfile, Problem as InitialProfileProblem }
 import semantic.ModuleId { InvalidModulePath, ModuleId }
+import semantic.PackageGraph { PackageGraph }
 import semantic.Query { Cycle }
 import semantic.Rejection as Rejections { Rejection, RejectionCode }
 import hir.Unused as UnusedBindings { Unused as UnusedBinding }
@@ -192,10 +193,13 @@ struct Package {
   // The closed modules whose last published diagnostics were not empty.
   shown: List<ModuleId>,
 
-  // The package's semantic cache file, read when the package opened, and how many module checks
-  // the store had run when it last wrote the file.
+  // The package's semantic cache file, read when the package opened, how many module checks the
+  // store had run when it last wrote the file, whether a cold checkout seeded from a sibling still
+  // needs its own initial save, and the loaded package marker directories for `rememberCheck`.
   cache: Option<CacheFile>,
   saved: usize,
+  needsInitialSave: bool,
+  loadedCaches: List<Path>,
 
   // What the modules the package's imports can name declare, for import fixes.
   exports: Exports,
@@ -625,7 +629,8 @@ impl Workspace {
 
         // The package's first full check is written to its cache once it finishes, so the next
         // session starts warm; later edits are written when the server shuts down.
-        if packages[at].saved == usize.ZERO && !preparingOne(&packages[at])
+        if (packages[at].saved == usize.ZERO || packages[at].needsInitialSave)
+          && !preparingOne(&packages[at])
           && List<ModuleId>.length(&packages[at].queue) == usize.ZERO {
           run persist(&mut packages[at])
         }
@@ -1935,20 +1940,24 @@ effect fn step(package: &mut Package) -> ()
   return ()
 }
 
-// Writes the package's semantic cache when the store ran a module check since it was last written.
-// A store that fails to give its image keeps the file as it was.
+// Writes the package's semantic cache when the store ran a module check since it was last written,
+// or when a cold checkout seeded from a sibling still needs its initial own scope image. A store
+// that fails to give its image keeps the file as it was.
 effect fn persist(package: &mut Package) -> ()
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
   let ran = Semantic.moduleCheckRuns(&package.store)
-  if ran == package.saved {
+  if ran == package.saved && !package.needsInitialSave {
     return ()
   }
   package.saved = ran
   if let Option<CacheFile>.Some { value: file } = &package.cache {
     let attempted = run Effect.result(SemanticCache.save(&mut package.store, &file))
     match move attempted {
-      Result<(), Cycle | OutOfMemoryError>.Success { .. } => ()
+      Result<(), Cycle | OutOfMemoryError>.Success { .. } => {
+        package.needsInitialSave = false
+        run SemanticCache.rememberCheck(&file, List<Path>.asSlice(&package.loadedCaches))
+      }
       Result<(), Cycle | OutOfMemoryError>.Failure { error } => match move error {
         OutOfMemoryError exhausted => {
           fail move exhausted
@@ -2614,6 +2623,8 @@ effect fn openPackage(
       // The cache `silk check` keeps for this target and profile: module checks whose sources
       // still read the same start out current instead of waiting their turn in the queue.
       let mut cache = Option<CacheFile>.none()
+      let mut loadedCaches = List<Path>.make()
+      let mut needsInitialSave = false
       if let Option<Bytes>.Some { value: compiler } = move run CacheStamp.compiler() {
         let sharedPacksDir = run CacheLayout.semanticPacksDir(cachePolicy)
         let sharedPacks = match &sharedPacksDir {
@@ -2627,18 +2638,31 @@ effect fn openPackage(
           &packageDirectory,
           cacheVariant,
         ) {
-          cache = run SemanticCache.open(
+          let dependencies = run workspaceDependencyCaches(cachePolicy, &found.output, &sources)
+          loadedCaches = run workspacePackageCaches(
+            cachePolicy,
+            &found.output,
+            found.name.asSlice(),
+            &sources,
+          )
+          cache = run SemanticCache.openPrefetched(
             &mut store,
             &request,
             &cacheDirectory,
             Bytes.asSlice(&compiler),
             true,
             false,
+            Option<SemanticCache.Prefetch>.none(),
+            List<Path>.asSlice(&dependencies),
+            List<Path>.asSlice(&loadedCaches),
             sharedPacks,
             cachePolicy.keptCompilers,
           )
-          if CacheLayout.isShared(cachePolicy) && cache.isSome() {
-            run SemanticCache.recordScopeOrigin(&cacheDirectory, &packageDirectory)
+          if let Option<CacheFile>.Some { value: openedFile } = &cache {
+            needsInitialSave = !openedFile.own
+            if CacheLayout.isShared(cachePolicy) {
+              run SemanticCache.recordScopeOrigin(&cacheDirectory, &packageDirectory)
+            }
           }
         }
       }
@@ -2659,6 +2683,8 @@ effect fn openPackage(
           shown: List<ModuleId>.make(),
           cache: move cache,
           saved: usize.ZERO,
+          needsInitialSave: needsInitialSave,
+          loadedCaches: move loadedCaches,
           exports: AutoImports.make(),
         },
       )
@@ -2683,6 +2709,8 @@ effect fn openPackage(
           shown: List<ModuleId>.make(),
           cache: Option<CacheFile>.none(),
           saved: usize.ZERO,
+          needsInitialSave: false,
+          loadedCaches: List<Path>.make(),
           exports: AutoImports.make(),
         },
       )
@@ -2697,6 +2725,127 @@ effect fn openPackage(
       return Option<Package>.none()
     }
   }
+}
+
+fn workspaceIdentityMatchesName(identity: &[u8], name: &[u8]) -> bool {
+  if identity.length <= name.length {
+    return false
+  }
+  if identity[name.length] != 64 {
+    return false
+  }
+  return same(Slice.view<u8>(identity, usize.ZERO, name.length), name)
+}
+
+// Direct dependency cache directories for an LSP-opened package.
+effect fn workspaceDependencyCaches(
+  cachePolicy: &CachePolicy,
+  output: &Path,
+  sources: &ModuleSources,
+) -> List<Path>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let graph = run Sources.packageGraph(sources)
+  let names = run PackageGraph.directDependencies(&graph, Sources.entry(sources))
+  let listed = List<Bytes>.asSlice(&names)
+  let mut directories = List<Path>.make()
+  if CacheLayout.isShared(cachePolicy) {
+    let packageCount = Sources.packageCount(sources)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let name = Bytes.asSlice(&listed[at])
+      let mut pkg = usize.ZERO
+      while pkg < packageCount {
+        let identity = Sources.packageIdentityAt(sources, pkg)
+        if same(identity, name) || workspaceIdentityMatchesName(identity, name) {
+          let dir = Sources.packageDirectoryAt(sources, pkg)
+          if let Option<Path>.Some { value } = move run CacheLayout.semanticScopeDir(
+            cachePolicy,
+            dir,
+            name,
+            dir,
+            b"",
+          ) {
+            run List<Path>.append(&mut directories, move value)
+          }
+          break
+        }
+        pkg = pkg + usize.ONE
+      }
+      at = at + usize.ONE
+    }
+    return move directories
+  }
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if let Option<Path>.Some { value } = move run SemanticCache.directory(
+      output,
+      Bytes.asSlice(&listed[at]),
+    ) {
+      run List<Path>.append(&mut directories, move value)
+    }
+    at = at + usize.ONE
+  }
+  return move directories
+}
+
+// Loaded package marker directories for an LSP-opened package: root package first in shared mode,
+// then `silk` and loaded dependency packages.
+effect fn workspacePackageCaches(
+  cachePolicy: &CachePolicy,
+  output: &Path,
+  rootName: &[u8],
+  sources: &ModuleSources,
+) -> List<Path>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let graph = run Sources.packageGraph(sources)
+  let names = run PackageGraph.dependencyPackages(&graph)
+  let listed = List<Bytes>.asSlice(&names)
+  let mut directories = List<Path>.make()
+  if CacheLayout.isShared(cachePolicy) {
+    if rootName.length > usize.ZERO {
+      if let Option<Path>.Some { value } = move run CacheLayout.semanticDepsDir(
+        cachePolicy,
+        rootName,
+      ) {
+        run List<Path>.append(&mut directories, move value)
+      }
+    }
+    if !same(rootName, b"silk") {
+      if let Option<Path>.Some { value } = move run CacheLayout.semanticDepsDir(
+        cachePolicy,
+        b"silk",
+      ) {
+        run List<Path>.append(&mut directories, move value)
+      }
+    }
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let depName = Bytes.asSlice(&listed[at])
+      if !same(depName, rootName) && !same(depName, b"silk") {
+        if let Option<Path>.Some { value } = move run CacheLayout.semanticDepsDir(
+          cachePolicy,
+          depName,
+        ) {
+          run List<Path>.append(&mut directories, move value)
+        }
+      }
+      at = at + usize.ONE
+    }
+    return move directories
+  }
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if let Option<Path>.Some { value } = move run SemanticCache.directory(
+      output,
+      Bytes.asSlice(&listed[at]),
+    ) {
+      run List<Path>.append(&mut directories, move value)
+    }
+    at = at + usize.ONE
+  }
+  return move directories
 }
 
 // Whether `path` is a `silk/` module of the standard library `sources` reads.
