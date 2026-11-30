@@ -1,0 +1,558 @@
+//! The `lsp-plans` group: how `silk lsp` takes a package's compilations from its saved requests,
+//! and when it runs the package's custom Plan command to refresh them.
+//!
+//! Saved requests own parameter values and generated and native inputs: the server never evaluates
+//! the package's plan while reading them, selects only the plan's set, writes the compilation
+//! database of the selected requests, and follows a watched request file and the configured
+//! compilation. A custom Plan command is project code, so the server asks before it runs one and
+//! runs it with the developer's permissions once allowed; the answer lives in `SILK_HOME`, keyed by
+//! the repository's common Git directory, so a linked worktree of the same repository is not asked
+//! again.
+
+import ProcessBench { ProcessBench, decimalText, replaced }
+import cli.Lsp
+import cli.LspSession { LspSession, Message }
+import cli.LspSession as Wire
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_path as HostPath
+import silk.text.string { String }
+
+const PACKAGE: string<
+  'static
+> = "[package]\nname = \"request-fixture\"\nsilk-version = \"0.0.0\"\nversion = \"0.1.0\"\nsource = \".\"\n[workspace]\nmembers = []\n"
+
+const MAIN: string<
+  'static
+> = "import dep.value { answer }\nstatic if answer == 42 { pub fn main() -> i32 { return 0 } } else { pub fn main() -> i32 { return \"wrong\" } }\n"
+
+const TASKS_HEAD: string<
+  'static
+> = "import silk.cli.command { Command, CommandLine }\nimport silk.cli.task { Task, TaskSet }\nimport silk.mem.allocator { Allocator, OutOfMemoryError }\nimport silk.system.filesystem { FileSystem, FileError, Path }\nimport silk.system.host_input { HostInput }\nunion Tasks { "
+
+const TASKS_MIDDLE: string<
+  'static
+> = " }\nimpl CommandLine for Tasks { static fn command() -> Command<Self> { return Command<Self>.make(\"editor\", \"Editor plan\") } }\nimpl TaskSet for Tasks {\n  effect fn perform(self: Self) -> () ! FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {\n    drop self\n    run FileSystem.writeFileWithParents(&run Path.make(\""
+
+const TASKS_TAIL: string<
+  'static
+> = "\"), b\"entered\")\n  }\n}\npub effect fn main() -> i32 ? &mut HostInput { return run Task.main<Tasks>() }\n"
+
+const SAVED: string<
+  'static
+> = "{\"capabilities\":{},\"initializationOptions\":{\"workspaceTrusted\":true,\"refreshPlan\":true}}"
+
+/// Runs the group's claims in `bench`.
+///
+/// # Errors
+/// `FileError` when a fixture cannot be written. `OutOfMemoryError`.
+pub effect fn check(bench: &mut ProcessBench) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  run bench.copy("@repo/compiler/fixtures/compilation-request", "planned")
+  run bench.write("planned/silk.toml", PACKAGE)
+  run bench.write("planned/build.silk", "this is not a build plan\n")
+  run bench.write("planned/main.silk", MAIN)
+  let planned = run bench.at("planned")
+  let root = Path.rawBytes(&planned)
+  let stdlib = Path.rawBytes(&bench.stdlib)
+  let template = run bench.read("planned/request.toml")
+  let mut saved = run replaced(template.asSlice(), b"/REQUEST_ROOT", root)
+  saved = run replaced(saved.asSlice(), b"/STDLIB_ROOT", stdlib)
+  saved = run replacedOnce(saved.asSlice(), b"flags = []", b"flags = [\"-DREQUEST_FLAG=1\"]")
+  saved = run replacedOnce(saved.asSlice(), b"optimization = \"none\"", b"optimization = \"speed\"")
+  saved = run replacedOnce(saved.asSlice(), b"debug = false", b"debug = true")
+  saved = run replacedOnce(
+    saved.asSlice(),
+    b"cpu-features = []",
+    b"cpu = \"x86-64-v3\"\ncpu-features = []",
+  )
+  let a = run replacedOnce(saved.asSlice(), b"name = \"request-fixture\"", b"name = \"a\"")
+  let named = run replacedOnce(saved.asSlice(), b"name = \"request-fixture\"", b"name = \"b\"")
+  let b = run replacedOnce(named.asSlice(), b"decimal = \"42\"", b"decimal = \"24\"")
+  let a24 = run replacedOnce(a.asSlice(), b"decimal = \"42\"", b"decimal = \"24\"")
+  run bench.writeBytes("planned/build/requests/a.toml", a.asSlice())
+  run bench.writeBytes("planned/build/requests/b.toml", b.asSlice())
+  run bench.writeBytes("planned/build/requests/0-unplanned.toml", b.asSlice())
+  run bench.write(
+    "planned/build/requests/plan.json",
+    "{\"version\":1,\"files\":[\"a.toml\",\"b.toml\"]}",
+  )
+  let source = run Lsp.uri(&bench.*, "planned/main.silk")
+  run requests(&mut bench.*, source.view(), a.asSlice(), a24.asSlice())
+  run plans(&mut bench.*, source.view())
+}
+
+effect fn replacedOnce(text: &[u8], from: &[u8], to: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut at = usize.ZERO
+  while at + from.length <= text.length {
+    if Slice.view<u8>(text, at, from.length) == from {
+      let mut result = run Bytes.copy(Slice.view<u8>(text, 0, at))
+      run result.append(to)
+      run result.append(Slice.view<u8>(text, at + from.length, text.length - at - from.length))
+      return move result
+    }
+    at = at + 1
+  }
+  return run Bytes.copy(text)
+}
+
+// The source of a tasks program with the one variant `variant`, whose task writes `entered` to
+// the absolute path `witness`.
+effect fn tasks(variant: string, witness: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run Bytes.copy(String.utf8Bytes(TASKS_HEAD))
+  run text.append(String.utf8Bytes(variant))
+  run text.append(String.utf8Bytes(TASKS_MIDDLE))
+  run text.append(witness)
+  run text.append(String.utf8Bytes(TASKS_TAIL))
+  return move text
+}
+
+// The messages among `messages` whose method is `method`.
+fn count(messages: &[Message], method: string) -> usize {
+  let mut found = usize.ZERO
+  let mut at = usize.ZERO
+  while at < messages.length {
+    if messages[at].method() == method {
+      found = found + 1
+    }
+    at = at + 1
+  }
+  return found
+}
+
+// Sends `workspace/didChangeConfiguration` with the JSON `settings`.
+effect fn configure(session: &mut LspSession, settings: string) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut params = run Bytes.copy(b"{\"settings\":")
+  run params.append(String.utf8Bytes(settings))
+  run params.append(b"}")
+  drop run session.notify("workspace/didChangeConfiguration", params.asSlice())
+}
+
+// Asks for the outline of `uri` with the JSON `id`, and answers the messages before the answer.
+effect fn outlined(
+  bench: &mut ProcessBench,
+  session: &mut LspSession,
+  id: string,
+  uri: string,
+) -> List<Message>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  drop run session.call(
+    id,
+    "textDocument/documentSymbol",
+    (run Wire.filled("{\"textDocument\":{\"uri\":$}}", &[uri])).asSlice(),
+  )
+  let mut before = List<Message>.make()
+  drop run Lsp.got(&mut bench.*, run session.until(id, &mut before), "documentSymbol is answered")
+  return move before
+}
+
+// Records a failure of `claim` unless the diagnostics of `uri` at version 1, among `read` or
+// after them, hold the code `code`, or none when `code` is empty.
+effect fn diagnosed(
+  bench: &mut ProcessBench,
+  session: &mut LspSession,
+  uri: string,
+  read: &[Message],
+  code: string,
+  claim: string,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let message = run Lsp.got(&mut bench.*, run session.diagnostics(uri, 1, read), claim)
+  let codes = run Wire.codes(&message)
+  let held = String.fromUtf8(codes.asSlice()) |> Lsp.orEmpty()
+  let holds = if String.byteLength(code) == 0 {
+    String.byteLength(held) == 0
+  } else {
+    String.contains(held, code)
+  }
+  run Lsp.claim(&mut bench.*, holds, claim, &message)
+}
+
+// The saved requests: the plan's set, the selected compilation, a watched request file and a
+// manifest that is malformed or gone.
+effect fn requests(bench: &mut ProcessBench, saved: string, a: &[u8], a24: &[u8]) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut session = match move run Lsp.open(
+    &mut bench.*,
+    "requests",
+    &["SILK_HOME", "@root/silk-home"],
+    false,
+  ) {
+    Option<LspSession>.Some { value } => move value
+    Option<LspSession>.None => {
+      return ()
+    }
+  }
+  let s = &mut session
+  drop run Lsp.ask(
+    &mut bench.*,
+    &mut s.*,
+    "1",
+    "initialize",
+    b"{\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}},\"initializationOptions\":{\"compilation\":\"b\",\"workspaceTrusted\":false}}",
+  )
+  drop run s.notify("initialized", b"{}")
+  let registration = run Lsp.got(
+    &mut bench.*,
+    run s.receive(),
+    "the server registers its file watches",
+  )
+  run Lsp.claim(
+    &mut bench.*,
+    registration.method() == "client/registerCapability",
+    "the server registers its file watches when the client can watch",
+    &registration,
+  )
+  let id = run idText(&registration)
+  drop run s.respond(String.fromUtf8(id.asSlice()) |> Lsp.orEmpty(), b"null")
+  drop run s.notify("textDocument/didOpen", (run Lsp.opened(saved, "silk", "1", MAIN)).asSlice())
+  run diagnosed(
+    &mut bench.*,
+    &mut s.*,
+    saved,
+    &[],
+    "SEM0129",
+    "the configured compilation b is checked",
+  )
+
+  // The compilation database holds only the plan's requests, with their flags and profile.
+  let database = run bench.read("planned/build/compile_commands.json")
+  let native = run bench.at("planned/native.c")
+  run bench.expect(
+    run commands(database.asSlice(), Path.rawBytes(&native)),
+    "the compilation database holds the plan's two requests with their flags and profile",
+  )
+  run configure(&mut s.*, "{\"silk\":{\"compilation\":\"a\"}}")
+  run diagnosed(&mut bench.*, &mut s.*, saved, &[], "", "a configured compilation a is checked")
+  run bench.writeBytes("planned/build/requests/a.toml", a24)
+  let request = run Lsp.uri(&bench.*, "planned/build/requests/a.toml")
+  drop run s.notify(
+    "workspace/didChangeWatchedFiles",
+    (run Wire.filled("{\"changes\":[{\"uri\":$,\"type\":2}]}", &[request.view()])).asSlice(),
+  )
+  run diagnosed(
+    &mut bench.*,
+    &mut s.*,
+    saved,
+    &[],
+    "SEM0129",
+    "a changed watched request is read again",
+  )
+
+  // With no explicit selection, the plan's first compilation is used, not the earlier file.
+  run bench.writeBytes("planned/build/requests/a.toml", a)
+  run configure(&mut s.*, "{}")
+  run diagnosed(
+    &mut bench.*,
+    &mut s.*,
+    saved,
+    &[],
+    "",
+    "the plan's first compilation is the default",
+  )
+
+  // Editing a malformed manifest does not invalidate a complete saved request; the server notes
+  // once that the requests may be stale.
+  run bench.write("planned/silk.toml", "[package\n")
+  run configure(&mut s.*, "{\"silk\":{\"compilation\":\"a\"}}")
+  let malformed = run outlined(&mut bench.*, &mut s.*, "80", saved)
+  run bench.expect(
+    count(malformed.asSlice(), "window/showMessage") == 1,
+    "a malformed manifest shows one note that the saved requests may be stale",
+  )
+  run diagnosed(
+    &mut bench.*,
+    &mut s.*,
+    saved,
+    malformed.asSlice(),
+    "",
+    "a malformed manifest keeps the saved request",
+  )
+  run bench.remove("planned/silk.toml")
+  run configure(&mut s.*, "{\"silk\":{\"compilation\":\"a\"}}")
+  run diagnosed(
+    &mut bench.*,
+    &mut s.*,
+    saved,
+    &[],
+    "",
+    "a removed manifest keeps the saved request",
+  )
+  run bench.write("planned/silk.toml", PACKAGE)
+  run Lsp.shutdown(&mut bench.*, move session, "2")
+}
+
+// Whether the compilation database `text` lists exactly two commands, each compiling `native`
+// with `-DREQUEST_FLAG=1`, `-O2`, `-g` and `-march=x86-64-v3`.
+effect fn commands(text: &[u8], native: &[u8]) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let document = match move run Effect.result(Json.parse(text)) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError _ => {
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  if Json.item(&document, 1).isNone() || Json.item(&document, 2).isSome() {
+    return false
+  }
+  let file = String.fromUtf8(native) |> Lsp.orEmpty()
+  let flags = ["-DREQUEST_FLAG=1", "-O2", "-g", "-march=x86-64-v3"]
+  let mut at = usize.ZERO
+  while at < 2 {
+    let command = Json.item(&document, at)
+    at = at + 1
+    if !Lsp.textIs(Json.asString(Json.fieldAt(command, "file")), file) {
+      return false
+    }
+    let arguments = Json.fieldAt(command, "arguments")
+    let mut flag = usize.ZERO
+    while flag < flags.length {
+      let mut found = false
+      let mut index = usize.ZERO
+      while let Option<&Value>.Some { value } = Lsp.itemOf(arguments, index) {
+        found = found || Lsp.textIs(Json.asString(Option<&Value>.some(value)), flags[flag])
+        index = index + 1
+      }
+      if !found {
+        return false
+      }
+      flag = flag + 1
+    }
+  }
+  return true
+}
+
+// The JSON text of `message`'s `id`: a quoted string or a number.
+effect fn idText(message: &Message) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let id = message.field("id")
+  if let Option<string>.Some { value } = Json.asString(id) {
+    let mut text = Bytes.make()
+    run Wire.quoted(&mut text, value)
+    return move text
+  }
+  return match Json.asI64(id) {
+    Option<i64>.Some { value } => run decimalText(value)
+    Option<i64>.None => run Bytes.copy(b"null")
+  }
+}
+
+// A custom Plan command runs only once the developer allows it, and the answer is kept per
+// repository.
+effect fn plans(bench: &mut ProcessBench, saved: string) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  // The plan's witness sits outside the request directory, which a failed plan restores.
+  let entered = run bench.at("planned/build/steps/plan-entered")
+  run FileSystem.createDirectoriesRecursively(&run bench.at("planned/.git"))
+  run bench.remove("planned/build.silk")
+  run bench.writeBytes("planned/tasks.silk", (run tasks("Plan", Path.rawBytes(&entered))).asSlice())
+  let mut session = match move run Lsp.open(
+    &mut bench.*,
+    "declined",
+    &["SILK_HOME", "@root/silk-home"],
+    false,
+  ) {
+    Option<LspSession>.Some { value } => move value
+    Option<LspSession>.None => {
+      return ()
+    }
+  }
+  let s = &mut session
+  drop run Lsp.ask(
+    &mut bench.*,
+    &mut s.*,
+    "1",
+    "initialize",
+    b"{\"capabilities\":{},\"initializationOptions\":{\"workspaceTrusted\":false}}",
+  )
+  drop run s.notify("initialized", b"{}")
+  drop run s.notify("textDocument/didOpen", (run Lsp.opened(saved, "silk", "1", MAIN)).asSlice())
+  run configure(&mut s.*, "{\"workspaceTrusted\":true,\"refreshPlan\":true}")
+  let asking = run outlined(&mut bench.*, &mut s.*, "81", saved)
+  let held = asking.asSlice()
+  run bench.expect(
+    count(held, "window/showMessageRequest") == 1,
+    "the server asks once before it runs a Plan command",
+  )
+  let mut at = usize.ZERO
+  while at < held.length {
+    if held[at].method() == "window/showMessageRequest" {
+      run Lsp.claim(
+        &mut bench.*,
+        Lsp.textIs(Json.asString(held[at].field("id")), "silk-plan-0")
+          && run Wire.equals(
+            Json.fieldAt(held[at].field("params"), "actions"),
+            b"[{\"title\":\"Allow\"},{\"title\":\"Not now\"}]",
+          ),
+        "the question offers Allow and Not now",
+        &held[at],
+      )
+    }
+    at = at + 1
+  }
+  run bench.expect(!run FileSystem.exists(&entered), "nothing runs before the developer answers")
+  run bench.expect(
+    count(held, "window/showMessage") == 1,
+    "a changed tasks program shows one note that the saved requests are outdated",
+  )
+  run diagnosed(
+    &mut bench.*,
+    &mut s.*,
+    saved,
+    held,
+    "",
+    "the saved requests stay in use while the question is open",
+  )
+
+  // Not now keeps the saved requests, records nothing and is not asked again in the session.
+  drop run s.respond("\"silk-plan-0\"", b"{\"title\":\"Not now\"}")
+  run configure(&mut s.*, "{\"workspaceTrusted\":true,\"refreshPlan\":true}")
+  let declined = run outlined(&mut bench.*, &mut s.*, "82", saved)
+  run bench.expect(
+    count(declined.asSlice(), "window/showMessageRequest") == 0,
+    "Not now is not asked again in the session",
+  )
+  run bench.expect(
+    count(declined.asSlice(), "window/showMessage") == 0,
+    "the outdated note is shown once per session",
+  )
+  run bench.expect(!run FileSystem.exists(&entered), "Not now runs nothing")
+  let recorded = run bench.exists("silk-home/editor-plans")
+  run bench.expect(!recorded, "Not now records nothing")
+  run Lsp.shutdown(&mut bench.*, move session, "2")
+
+  // A new session asks again; Allow records the repository and runs the plan.
+  let mut allowing = match move run Lsp.open(
+    &mut bench.*,
+    "allowing",
+    &["SILK_HOME", "@root/silk-home"],
+    false,
+  ) {
+    Option<LspSession>.Some { value } => move value
+    Option<LspSession>.None => {
+      return ()
+    }
+  }
+  let w = &mut allowing
+  drop run Lsp.ask(&mut bench.*, &mut w.*, "1", "initialize", String.utf8Bytes(SAVED))
+  drop run w.notify("initialized", b"{}")
+  drop run w.notify("textDocument/didOpen", (run Lsp.opened(saved, "silk", "1", MAIN)).asSlice())
+  let reasked = run outlined(&mut bench.*, &mut w.*, "3", saved)
+  run bench.expect(
+    count(reasked.asSlice(), "window/showMessageRequest") == 1,
+    "a new session asks again",
+  )
+  drop run w.respond("\"silk-plan-0\"", b"{\"title\":\"Allow\"}")
+  let allowed = run outlined(&mut bench.*, &mut w.*, "4", saved)
+  run bench.expect(
+    count(allowed.asSlice(), "window/showMessageRequest") == 0,
+    "an allowed repository is not asked again",
+  )
+  let records = run bench.names("silk-home/editor-plans")
+  run bench.expect(records.length() == 1, "Allow records one repository")
+  if records.length() == 1 {
+    let mut place = run String.copy("silk-home/editor-plans/")
+    run place.append(records.asSlice()[0].view())
+    let record = run bench.read(place.view())
+    let git = run bench.at("planned/.git")
+    let real = run HostPath.canonicalBytes(Path.rawBytes(&git))
+    let mut wanted = run Bytes.copy(b"git:")
+    match move real {
+      Option<Bytes>.Some { value } => run wanted.append(value.asSlice())
+      Option<Bytes>.None => run wanted.append(Path.rawBytes(&git))
+    }
+    run wanted.append(b"\n")
+    run bench.expect(
+      record.asSlice() == wanted.asSlice(),
+      "the record names the repository's common Git directory",
+    )
+  }
+  run bench.expect(run FileSystem.exists(&entered), "the allowed Plan command ran")
+  run diagnosed(
+    &mut bench.*,
+    &mut w.*,
+    saved,
+    allowed.asSlice(),
+    "",
+    "the plan's requests are checked after it runs",
+  )
+
+  // A linked worktree of the same repository shares the authorization.
+  run bench.copy("planned", "planned-worktree")
+  run bench.remove("planned-worktree/.git")
+  run bench.remove("planned-worktree/build/steps")
+  run bench.write("planned/.git/worktrees/copy/commondir", "../..\n")
+  let mut link = run Bytes.copy(b"gitdir: ")
+  run link.append(Path.rawBytes(&run bench.at("planned/.git/worktrees/copy")))
+  run link.append(b"\n")
+  run bench.writeBytes("planned-worktree/.git", link.asSlice())
+  let worktreeEntered = run bench.at("planned-worktree/build/steps/plan-entered")
+  run bench.writeBytes(
+    "planned-worktree/tasks.silk",
+    (run tasks("Plan", Path.rawBytes(&worktreeEntered))).asSlice(),
+  )
+  let worktree = run Lsp.uri(&bench.*, "planned-worktree/main.silk")
+  drop run w.notify(
+    "textDocument/didOpen",
+    (run Lsp.opened(worktree.view(), "silk", "1", MAIN)).asSlice(),
+  )
+  let shared = run outlined(&mut bench.*, &mut w.*, "5", worktree.view())
+  run bench.expect(
+    count(shared.asSlice(), "window/showMessageRequest") == 0,
+    "a linked worktree is not asked again",
+  )
+  run bench.expect(
+    run FileSystem.exists(&worktreeEntered),
+    "the worktree runs its Plan command without a new question",
+  )
+  let kept = run bench.names("silk-home/editor-plans")
+  run bench.expect(kept.length() == 1, "the worktree adds no record")
+
+  // Turning refresh off prevents any run on the next settings change.
+  run FileSystem.removeFile(&entered)
+  run configure(&mut w.*, "{\"workspaceTrusted\":true,\"refreshPlan\":false}")
+  run diagnosed(&mut bench.*, &mut w.*, saved, &[], "", "the saved requests stay without a refresh")
+  run bench.expect(!run FileSystem.exists(&entered), "refresh off runs no plan")
+
+  // Without a Plan variant nothing is asked and the tasks program is not even built. The built-in
+  // plan replaces the requests above, so this runs last.
+  run bench.remove("planned/build/steps")
+  run bench.writeBytes("planned/tasks.silk", (run tasks("Lint", Path.rawBytes(&entered))).asSlice())
+  run configure(&mut w.*, "{\"workspaceTrusted\":true,\"refreshPlan\":true}")
+  let builtIn = run outlined(&mut bench.*, &mut w.*, "7", saved)
+  run bench.expect(
+    count(builtIn.asSlice(), "window/showMessageRequest") == 0,
+    "a tasks program without a Plan variant asks nothing",
+  )
+  let built = run bench.exists("planned/build/steps/tasks")
+  run bench.expect(!built, "the built-in plan never builds the tasks program")
+  run bench.expect(!run FileSystem.exists(&entered), "the built-in plan runs no task")
+  run Lsp.shutdown(&mut bench.*, move allowing, "6")
+}
