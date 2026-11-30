@@ -1,4 +1,5 @@
 // A Scoop manifest for the exact Windows ZIP being published. No placeholders or skipped hashes.
+import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { basename, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -6,7 +7,6 @@ import * as Data from 'effect/Data'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import { isVersion } from './SemVer.mjs'
-import { hash } from './SourceSnapshot.mjs'
 
 export class ScoopManifestError extends Data.TaggedError('ScoopManifestError') {}
 
@@ -16,7 +16,7 @@ export const write = Effect.fn('ScoopManifest.write')(function* (version, archiv
   if (basename(archive) !== `${top}.zip`)
     return yield* new ScoopManifestError({ message: 'The ZIP filename must match the release version and Windows target' })
   const fs = yield* FileSystem.FileSystem
-  const digest = hash(yield* fs.readFile(archive))
+  const digest = createHash('sha256').update(yield* fs.readFile(archive)).digest('hex')
   const manifest = {
     version,
     description: 'The Silk compiler and toolchain manager',

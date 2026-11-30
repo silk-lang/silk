@@ -172,7 +172,7 @@ EOF
   fi
   # Retain actual Silk output and the helpers its unoptimized object requires. This inventory
   # distinguishes emitted dependencies from the broader handwritten compiler-rt risk fixture.
-  if node compiler/scripts/CompilationBuild.ts --compiler "$compiler" --manifest "$package/silk.toml" \
+  if "${SILK_SEED:?}" task --manifest-path ci/silk.toml --stdlib stdlib --progress never compile --compiler "$compiler" --manifest "$package/silk.toml" \
       --output "$out/$program.ll" --emit llvm-ir --target x86_64-pc-windows-msvc \
       --stdlib "$PWD/stdlib" --optimization "$optimization" --debug false > "$out/$program-ir.log" 2>&1 \
       && "$SILK_TEST_CLANG" --target=x86_64-pc-windows-msvc -O0 -c "$out/$program.ll" -o "$out/$program.obj" \
@@ -182,7 +182,7 @@ EOF
     cat "$out/$program-ir.log"
     failed=1
   fi
-  if node compiler/scripts/CompilationBuild.ts --compiler "$compiler" --manifest "$package/silk.toml" \
+  if "${SILK_SEED:?}" task --manifest-path ci/silk.toml --stdlib stdlib --progress never compile --compiler "$compiler" --manifest "$package/silk.toml" \
       --output "$out/$program.exe" --target x86_64-pc-windows-msvc \
       --stdlib "$PWD/stdlib" --optimization "$optimization" --debug false > "$out/$program-build.log" 2>&1; then
     if llvm-readobj --file-headers --coff-imports "$out/$program.exe" > "$out/$program-pe.txt" \

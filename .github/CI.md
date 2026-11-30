@@ -57,7 +57,7 @@ gh api -X POST repos/silk-lang/silk/actions/runs/<run id>/cancel
 ## Release archives
 
 Every release archive is built on Linux. Selfhost invokes `release-cross.yml` with N1 and the
-immutable source snapshot. Its `cross` matrix runs `.github/scripts/release-build.sh` with N1, one
+immutable source snapshot. Its `cross` matrix runs the ci package's `release build` task with N1, one
 job per target (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), with no SDK or sysroot: Linux and macOS links use
 Silk's own glibc and libSystem stubs, Windows links its own import libraries. On publishing runs
@@ -65,8 +65,8 @@ the `compiler-profile` job trains a profile first and every compiler but Windows
 it; pull requests build without a profile. The job packs `silk-<version>-<target>.tar.gz` (a ZIP
 for Windows) with `ReleaseArchive.ts`.
 
-Each target's runner then only verifies, with `.github/scripts/release-check.sh`
-(`windows-release.ps1` on Windows): the archive's compiler emits its own IR, which must be the IR
+Each target's runner then only verifies, with the ci package's `release check` task, which the
+pinned seed for that runner runs: the archive's compiler emits its own IR, which must be the IR
 N1 emitted on Linux. Apple Silicon and Windows also rebuild the silk tool, which must be the
 archive's bytes: that one link proves the link is deterministic and takes nothing from the host. A
 difference is a determinism bug in the compiler or its link: fix it, never compare around it. The

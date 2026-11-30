@@ -1,4 +1,5 @@
 // GitHub transport and durable orchestration only. Silk owns all version/change semantics.
+import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,10 +9,10 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Schema from 'effect/Schema'
 import * as Console from 'effect/Console'
 import * as NativeProcess from './NativeProcess.ts'
-import { hash, verifySnapshot } from './SourceSnapshot.mjs'
 
 export class CompilerReleaseError extends Data.TaggedError('CompilerReleaseError') {}
 const invalid = (message) => Effect.fail(new CompilerReleaseError({ reason: 'Conflict', message }))
+const hash = (text) => createHash('sha256').update(text).digest('hex')
 export const managedBranch = 'release/compiler-stable'
 export const managedMarker = '<!-- silk-managed-stable-release -->'
 // GitHub rejects a release body over 125000 characters with HTTP 422. Prerelease notes collect every
@@ -314,23 +315,6 @@ export const assetIdentity = (name, bytes) => {
   return Buffer.from(bytes).toString('base64')
 }
 
-/** A projected build reports its projected version; an unprojected one the version its manifest names. */
-export const verifyBuild = Effect.fn('CompilerRelease.verifyBuild')(
-  function* (compiler, directory) {
-    const fs = yield* FileSystem.FileSystem
-    const receipt = yield* verifySnapshot({ directory })
-    let version = receipt.projection?.version
-    if (!version) {
-      const manifest = yield* fs.readFileString(join(directory, 'compiler/silk.toml'))
-      const section = /^\[package\][ \t]*\r?\n([\s\S]*?)(?=^\[|$(?![\s\S]))/m.exec(manifest)
-      version = section && /^version[ \t]*=[ \t]*(['"])([^'"\r\n]+)\1/m.exec(section[1])?.[2]
-      if (!version) return yield* invalid('compiler/silk.toml names no package version')
-    }
-    if ((yield* command(compiler, ['--version'])) !== `silk v${version}`)
-      return yield* invalid('Compiler version differs from its native snapshot')
-  },
-)
-
 export const publish = Effect.fn('CompilerRelease.publish')(function* ({
   repository,
   snapshot,
@@ -435,7 +419,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const [operation, ...args] = process.argv.slice(2)
   const repository = process.env.GITHUB_REPOSITORY
   const program = Effect.gen(function* () {
-    if (operation !== 'verify-build' && !repository)
+    if (!repository)
       return yield* invalid('GITHUB_REPOSITORY is required')
     if (operation === 'plan') {
       const result = yield* plan({ repository, commit: args[0], mode: args[1], event: args[2] })
@@ -448,8 +432,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     } else if (operation === 'maintain') yield* maintain({ repository, tool: args[0] })
     else if (operation === 'publish')
       yield* publish({ repository, snapshot: args[0], directory: args[1], files: args.slice(2) })
-    else if (operation === 'verify-build') yield* verifyBuild(args[0], args[1])
-    else return yield* invalid('Expected plan, maintain, publish, or verify-build')
+    else return yield* invalid('Expected plan, maintain, or publish')
   })
   await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(NodeServices.layer)))
 }

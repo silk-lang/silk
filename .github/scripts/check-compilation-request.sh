@@ -7,7 +7,8 @@ output=$(mktemp -d)
 trap 'rm -rf "$output"' EXIT
 "$compiler" request-schema > "$output/request.schema.json"
 cmp "$repository/stdlib/silk/build/request.schema.json" "$output/request.schema.json"
-node "$repository/compiler/scripts/CompilationBuild.ts" --compiler "$compiler" \
+"${SILK_SEED:?}" task --manifest-path "$repository/ci/silk.toml" --stdlib "$repository/stdlib" --progress never \
+  compile --compiler "$compiler" \
   --manifest "$repository/compiler/silk.toml" --output "$output/compiler.ll" \
   --emit llvm-ir --stdlib "$repository/stdlib"
 mv "$output/compiler.ll" "$output/expected.ll"

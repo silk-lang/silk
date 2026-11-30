@@ -60,8 +60,13 @@ try {
     `[package]\nname = "native-https-test"\nsilk-version = "0.0.0"\nversion = "0.0.0"\nsource = "."\n[dependencies]\nchangeset = { path = ${JSON.stringify(join(root, 'changes'))} }\n`,
   )
   const executable = join(directory, 'https-test')
-  const build = await run(process.execPath, [
-    join(root, 'compiler/scripts/CompilationBuild.ts'),
+  // The pinned seed runs the ci package's compile task, so the compiler under test builds only
+  // the program.
+  const seed = process.env.SILK_SEED
+  assert.ok(seed, 'SILK_SEED must name the pinned seed')
+  const build = await run(seed, [
+    'task', '--manifest-path', join(root, 'ci/silk.toml'), '--stdlib', join(root, 'stdlib'),
+    '--progress', 'never', 'compile',
     '--compiler', compiler,
     '--manifest', join(directory, 'silk.toml'),
     '--output', executable,

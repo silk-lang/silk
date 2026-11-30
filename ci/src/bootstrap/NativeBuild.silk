@@ -1,0 +1,805 @@
+//! One generation of the native compiler chain: a verified producer compiler, such as the pinned
+//! seed, builds the next generation, such as N1, from an exact snapshot, and only the new
+//! generation builds and runs the smoke program `trivial-features`.
+//!
+//! The build writes `build-receipt.json` in its fresh output directory and prints it: the target,
+//! the producer's and the output's SHA-256, the verified Clang, the snapshot's digests and files,
+//! the smoke program, and each stage's command, exit, outputs, wall time and peak memory. Each
+//! stage's standard output and standard error are also kept as `<stage>-stdout.bin` and
+//! `<stage>-stderr.bin`. A failed build still writes its receipt, with the first failed stage, and
+//! prints each failed stage's last 120 lines of standard error.
+
+import bootstrap.Compilation { Compilation }
+import bootstrap.Digest
+import bootstrap.Document
+import bootstrap.FileMode { FileMode }
+import bootstrap.HostName
+import bootstrap.Place
+import bootstrap.Problem { Problem, Reason }
+import bootstrap.Receipt { Entry, Provenance, Receipt }
+import bootstrap.Record { Record }
+import bootstrap.ReleaseIdentity
+import bootstrap.Snapshot { Snapshot }
+import bootstrap.Stage { Output, Stage }
+import silk.cli.command { Command, CommandLine, Opt }
+import silk.cli.task { TaskError, fileAction }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError, ProcessOutcome, ProcessRequest }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { String }
+
+/// The variables a compiler stage keeps from the task's environment: standard process
+/// necessities only. Compiler and tool overrides come from verified inputs.
+const KEPT: [string<'static>; 9] = [
+  "PATH",
+  "SDKROOT",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+]
+
+/// The `native-build` task's options.
+pub struct Options {
+  /// The compiler that builds the next generation.
+  pub producer: String,
+  /// The producer's verified SHA-256.
+  pub producerSha256: String,
+  /// The producer's generation, such as `seed`.
+  pub producerGeneration: String,
+  /// The new generation, such as `N1`.
+  pub generation: String,
+  /// The Clang every stage links with.
+  pub clang: String,
+  /// The snapshot directory to build from.
+  pub snapshot: String,
+  /// The new output directory.
+  pub output: String,
+  /// The smoke program's source; the repository's `trivial-features` when empty.
+  pub corpusSource: String,
+}
+
+impl CommandLine for Options {
+  static fn command() -> Command<Options> {
+    return Command<Options>.make(
+      "native-build",
+      "Build the next compiler generation from an exact snapshot with a verified producer, smoke it, and write build-receipt.json",
+    )
+      |> Command.option(
+        "producer",
+        Opt.about("The producer compiler, with no write permission bits") |> Opt.required,
+      )
+      |> Command.option(
+        "producerSha256",
+        Opt.about("The producer's verified SHA-256") |> Opt.required,
+      )
+      |> Command.option(
+        "producerGeneration",
+        Opt.about("The producer's generation, such as seed") |> Opt.required,
+      )
+      |> Command.option("generation", Opt.about("The new generation, such as N1") |> Opt.required)
+      |> Command.option("clang", Opt.about("The Clang every stage links with") |> Opt.required)
+      |> Command.option("snapshot", Opt.about("The snapshot directory") |> Opt.required)
+      |> Command.option("output", Opt.about("The new output directory") |> Opt.required)
+      |> Command.option(
+        "corpusSource",
+        Opt.about("The smoke program; corpus/native/trivial-features/main.silk when empty")
+          |> Opt.default(""),
+      )
+  }
+}
+
+/// The verified Clang: the path the caller named, the file it resolves to, its SHA-256 and its
+/// `--version` text.
+pub struct Linker {
+  /// The path the caller named.
+  pub requested: Bytes,
+  /// The regular file it resolves to.
+  pub path: Bytes,
+  /// The file's SHA-256.
+  pub sha256: Bytes,
+  /// Its `--version` output, trimmed.
+  pub version: Bytes,
+}
+
+/// The smoke program and the program the new generation built from it.
+pub struct Smoke {
+  /// The source file it was read from.
+  pub corpusSource: Bytes,
+  /// The source's SHA-256.
+  pub sourceSha256: Bytes,
+}
+
+/// A build in progress, and its receipt.
+pub struct NativeBuild {
+  /// The host target.
+  pub target: Bytes,
+  /// The producer's path.
+  pub producer: Bytes,
+  /// The producer's generation.
+  pub producerGeneration: Bytes,
+  /// The producer's SHA-256, once checked.
+  pub producerSha256: Option<Bytes>,
+  /// The verified Clang, once checked.
+  pub linker: Option<Linker>,
+  /// The snapshot directory.
+  pub snapshot: Bytes,
+  /// The snapshot's receipt, once verified.
+  pub inputs: Option<Receipt>,
+  /// The new generation.
+  pub generation: Bytes,
+  /// The new generation's path.
+  pub output: Bytes,
+  /// The new generation's SHA-256, once built.
+  pub outputSha256: Option<Bytes>,
+  /// The smoke program, once read.
+  pub smoke: Option<Smoke>,
+  /// The SHA-256 of the program the new generation built from the smoke program, once built.
+  pub smokeOutput: Option<Bytes>,
+  /// Every stage that ran, in order.
+  pub stages: List<Stage>,
+  /// The part of the build that runs now, which a failure names.
+  pub phase: Bytes,
+  /// The first failure: its phase and message.
+  pub failure: Option<Problem>,
+  /// The phase that failed.
+  pub failedPhase: Bytes,
+}
+
+/// Runs the `native-build` task.
+///
+/// # Errors
+///
+/// `Problem` with [`Reason.StageFailed`] naming the failed stage when the build fails, after its
+/// receipt is written; `Problem` with [`Reason.Usage`] or [`Reason.Placement`] for options the
+/// build refuses before it starts; the errors of the file system and the task runtime.
+pub effect fn perform(options: Options) -> ()
+  ! Problem | TaskError | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  let producer = run Place.user(options.producer.view())
+  let clang = run Place.user(options.clang.view())
+  let snapshot = run Place.user(options.snapshot.view())
+  let output = run Place.user(options.output.view())
+  let corpusSource = if options.corpusSource.view() == "" {
+    run Place.below(&run Place.repository(), b"corpus/native/trivial-features/main.silk")
+  } else {
+    run Place.user(options.corpusSource.view())
+  }
+  let realSnapshot = run Place.physical(&snapshot)
+  let realOutput = run Place.physical(&output)
+  let realProducer = run Place.physical(&producer)
+  if Place.overlap(realSnapshot.asSlice(), realOutput.asSlice())
+    || Place.within(realOutput.asSlice(), realProducer.asSlice()) {
+    fail run Problem.of(
+      Reason.Placement,
+      &[b"output directory must be separate from the immutable inputs"],
+    )
+  }
+  let expected = options.producerSha256.ownedUtf8Bytes()
+  if !Document.isHex(expected, 64) {
+    fail run Problem.of(Reason.Usage, &[b"producer SHA-256 must be 64 lowercase hex digits"])
+  }
+  let generation = options.generation.ownedUtf8Bytes()
+  if !label(generation) || generation == options.producerGeneration.ownedUtf8Bytes() {
+    fail run Problem.of(Reason.Usage, &[b"generation names must be distinct path-safe labels"])
+  }
+
+  // Exclusive creation never removes, overwrites or reuses an earlier generation.
+  if run FileSystem.exists(&output) {
+    fail run Problem.of(
+      Reason.Placement,
+      &[b"output directory must be new: ", realOutput.asSlice()],
+    )
+  }
+  run FileSystem.createDirectory(&output)
+  let outputPath = run Place.below(&output, generation)
+  let mut build = NativeBuild {
+    target: run Bytes.copy(String.utf8Bytes(hostTarget())),
+    producer: run HostName.toBytes(&producer),
+    producerGeneration: run Bytes.copy(options.producerGeneration.ownedUtf8Bytes()),
+    producerSha256: Option<Bytes>.none(),
+    linker: Option<Linker>.none(),
+    snapshot: run HostName.toBytes(&snapshot),
+    inputs: Option<Receipt>.none(),
+    generation: run Bytes.copy(generation),
+    output: run HostName.toBytes(&outputPath),
+    outputSha256: Option<Bytes>.none(),
+    smoke: Option<Smoke>.none(),
+    smokeOutput: Option<Bytes>.none(),
+    stages: List<Stage>.make(),
+    phase: run Bytes.copy(b"inputs"),
+    failure: Option<Problem>.none(),
+    failedPhase: Bytes.make(),
+  }
+  let attempt = run Effect.result(
+    work(&mut build, &producer, expected, &clang, &snapshot, &output, &outputPath, &corpusSource),
+  )
+  match move attempt {
+    Result<(), Problem | FileError | HostInputError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), Problem | FileError | HostInputError | OutOfMemoryError>.Failure {
+      error
+    } => match move error {
+      Problem problem => {
+        build.failedPhase = run Bytes.copy(build.phase.asSlice())
+        build.failure = Option<Problem>.some(move problem)
+      }
+      FileError failed => {
+        build.failedPhase = run Bytes.copy(build.phase.asSlice())
+        let mut message = run Bytes.copy(b"a file operation failed: ")
+        run message.append(fileAction(FileSystem.operationCode(move failed.operation)))
+        build.failure = Option<Problem>.some(
+          run Problem.of(Reason.StageFailed, &[message.asSlice()]),
+        )
+      }
+      HostInputError failed => {
+        fail move failed
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let text = run build.encode()
+  run FileSystem.createFile(&run Place.below(&output, b"build-receipt.json"), text.asSlice())
+  run Place.say(Slice.view<u8>(text.asSlice(), usize.ZERO, text.length() - usize.ONE))
+  if let Option<Problem>.Some { value } = &build.failure {
+    // A failed build shows each failed stage's own diagnostics in the job log, not only in the
+    // uploaded receipts.
+    let stages = build.stages.asSlice()
+    let mut at = usize.ZERO
+    while at < stages.length {
+      if !stages[at].succeeded() {
+        let mut header = run Bytes.copy(b"--- ")
+        run header.append(stages[at].name.asSlice())
+        run header.append(b" stderr (last 120 lines) ---")
+        run Place.complain(header.asSlice())
+        run Place.complain(stages[at].tail(120))
+      }
+      at = at + usize.ONE
+    }
+    fail run Problem.of(
+      Reason.StageFailed,
+      &[build.failedPhase.asSlice(), b": ", value.message.ownedUtf8Bytes()],
+    )
+  }
+}
+
+// The target this task runs on, as a target triple.
+fn hostTarget() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    return "x86_64-pc-windows-msvc"
+  } else {
+    static if Intrinsic.targetOperatingSystem() == "darwin" {
+      static if Intrinsic.targetArchitecture() == "x86_64" {
+        return "x86_64-apple-darwin"
+      } else {
+        return "aarch64-apple-darwin"
+      }
+    } else {
+      static if Intrinsic.targetArchitecture() == "x86_64" {
+        return "x86_64-unknown-linux-gnu"
+      } else {
+        return "aarch64-unknown-linux-gnu"
+      }
+    }
+  }
+}
+
+// Whether `name` is a nonempty label of ASCII letters, digits and hyphens.
+fn label(name: &[u8]) -> bool {
+  if name.length == usize.ZERO {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < name.length {
+    let byte = name[at]
+    if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+      || byte == 45) {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+// The SHA-256 of the regular executable at `path`, which must have no write permission bit when
+// `immutable`.
+effect fn executableSha256(path: &Path, immutable: bool) -> Bytes
+  ! Problem | FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  let mode = run FileMode.of(path)
+  if !mode.executable() {
+    fail run Problem.of(
+      Reason.IdentityMismatch,
+      &[
+        b"expected a regular executable, without symlinks: ",
+        (run HostName.toBytes(path)).asSlice(),
+      ],
+    )
+  }
+  if immutable && mode.writable() {
+    fail run Problem.of(
+      Reason.IdentityMismatch,
+      &[
+        b"producer compiler must have no write permission bits: ",
+        (run HostName.toBytes(path)).asSlice(),
+      ],
+    )
+  }
+  return run Digest.ofFile(path)
+}
+
+// A request with the standard environment, `SILK_CLANG` naming the verified Clang, and
+// `SILK_RECEIPTS` asking every compiler stage for its borrow-check receipt lines.
+effect fn request(
+  program: &Path,
+  arguments: &[&[u8]],
+  directory: &Path,
+  clang: &[u8],
+) -> ProcessRequest
+  ! FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator {
+  let mut made = run Stage.request(program, arguments, directory)
+  run prepared(&mut made, clang)
+  return move made
+}
+
+// Adds the standard environment to `request`.
+effect fn prepared(request: &mut ProcessRequest, clang: &[u8]) -> ()
+  ! HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator {
+  run Stage.keep(&mut request.*, &KEPT)
+  run ChildProcess.setVariableBytes(&mut request.*, b"SILK_CLANG", clang)
+  run ChildProcess.setVariable(&mut request.*, "SILK_RECEIPTS", "1")
+}
+
+// Reads the verified Clang's identity.
+effect fn inspectClang(clang: &Path) -> Linker
+  ! Problem | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  let real = run FileMode.canonical(clang)
+  let path = run HostName.fromBytes(real.asSlice())
+  let mode = run FileMode.of(&path)
+  if !mode.executable() {
+    fail run Problem.of(
+      Reason.IdentityMismatch,
+      &[b"verified clang target must be a regular executable"],
+    )
+  }
+  let sha256 = run Digest.ofFile(&path)
+  let directory = match move run Path.parent(&path) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => run Path.fromBytes(Path.rawBytes(&path))
+  }
+  let asked = run request(&path, &[b"--version"], &directory, real.asSlice())
+  let submitted = run Effect.result(ChildProcess.submit(&asked))
+  let outcome = match move submitted {
+    Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Success { value } => move value
+    Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      ProcessError failed => {
+        drop failed
+        fail run Problem.of(Reason.StageFailed, &[b"cannot read verified clang version"])
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let succeeded = match ChildProcess.exitCode(&outcome) {
+    Option<i32>.Some { value } => value == 0
+    Option<i32>.None => false
+  }
+  if !succeeded {
+    fail run Problem.of(Reason.StageFailed, &[b"cannot read verified clang version"])
+  }
+  let version = run Bytes.copy(trimmed(ChildProcess.outputBytes(&outcome)))
+  if (run Digest.ofFile(&path)).asSlice() != sha256.asSlice()
+    || (run FileMode.canonical(clang)).asSlice() != real.asSlice() {
+    fail run Problem.of(Reason.ChangedInput, &[b"clang changed while reading its identity"])
+  }
+  return Linker {
+    requested: run HostName.toBytes(clang),
+    path: move real,
+    sha256: move sha256,
+    version: move version,
+  }
+}
+
+// `text` without white space at either end.
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  let mut end = text.length
+  while start < end
+    && (text[start] == 32 || text[start] == 10 || text[start] == 13 || text[start] == 9) {
+    start = start + usize.ONE
+  }
+  while end > start
+    && (text[end - usize.ONE] == 32 || text[end - usize.ONE] == 10 || text[end - usize.ONE] == 13
+      || text[end - usize.ONE] == 9) {
+    end = end - usize.ONE
+  }
+  return Slice.view<u8>(text, start, end - start)
+}
+
+// The version the snapshot's compiler must report: the projected release's, or the version the
+// compiler manifest names.
+effect fn expectedVersion(snapshot: &Path, inputs: &Receipt) -> Bytes
+  ! Problem | FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  if let Option<Provenance>.Some { value } = &inputs.projection {
+    return run Bytes.copy(value.version.asSlice())
+  }
+  let manifest = run FileSystem.readFile(&run Place.below(snapshot, b"compiler/silk.toml"))
+  return match ReleaseIdentity.manifestVersion(manifest.asSlice()) {
+    Option<&[u8]>.Some { value } => run Bytes.copy(value)
+    Option<&[u8]>.None => {
+      fail run Problem.of(Reason.InvalidRecord, &[b"compiler/silk.toml names no package version"])
+    }
+  }
+}
+
+// The build itself; a failure leaves the receipt's facts so far in `build`.
+effect fn work(
+  build: &mut NativeBuild,
+  producer: &Path,
+  producerSha256: &[u8],
+  clang: &Path,
+  snapshot: &Path,
+  output: &Path,
+  outputPath: &Path,
+  corpusSource: &Path,
+) -> ()
+  ! Problem | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  let generation = run Bytes.copy(build.generation.asSlice())
+  let producerName = run Bytes.copy(build.producerGeneration.asSlice())
+  let actual = run executableSha256(producer, true)
+  build.producerSha256 = Option<Bytes>.some(run Bytes.copy(actual.asSlice()))
+  if actual.asSlice() != producerSha256 {
+    fail run Problem.of(
+      Reason.IdentityMismatch,
+      &[producerName.asSlice(), b" SHA-256 differs from its verified identity"],
+    )
+  }
+  let manifest = run Snapshot.verify(snapshot, Option<&[u8]>.none())
+  let manifestText = run manifest.encode()
+  let expected = run expectedVersion(snapshot, &manifest)
+  build.inputs = Option<Receipt>.some(move manifest)
+  build.phase = run Bytes.copy(b"linker-preflight")
+  let linker = run inspectClang(clang)
+  let clangPath = run Bytes.copy(linker.path.asSlice())
+  build.linker = Option<Linker>.some(move linker)
+  build.phase = run Bytes.copy(b"inputs")
+  let source = run FileSystem.readFile(corpusSource)
+  let sourceSha256 = run Digest.sha256(source.asSlice())
+  build.smoke = Option<Smoke>.some(
+    Smoke {
+      corpusSource: run HostName.toBytes(corpusSource),
+      sourceSha256: run Bytes.copy(sourceSha256.asSlice()),
+    },
+  )
+  if ReleaseIdentity.occurrences(source.asSlice(), b"/*@splice ") > usize.ZERO {
+    fail run Problem.of(
+      Reason.InvalidRecord,
+      &[b"expected the smoke program to be plain source without splices"],
+    )
+  }
+  let stdlib = run Place.below(snapshot, b"stdlib")
+  let stdlibName = run HostName.toBytes(&stdlib)
+
+  build.phase = run Bytes.copy(b"native-build")
+  let evidence = Output.Files { directory: run Path.fromBytes(Path.rawBytes(output)) }
+  let compilation = run Compilation.release(
+    &run Place.below(snapshot, b"compiler/silk.toml"),
+    outputPath,
+    &stdlib,
+    Option<&[u8]>.none(),
+    b"final",
+  )
+  let mut requests = run compilation.prepare(producer)
+  run prepared(&mut requests.resolve, clangPath.asSlice())
+  run prepared(&mut requests.compile, clangPath.asSlice())
+  let resolved = run Stage.measure(b"native-build-resolve", &requests.resolve, &evidence)
+  let resolvedOk = resolved.succeeded()
+  run build.stages.append(move resolved)
+  if !resolvedOk {
+    fail run Problem.of(Reason.StageFailed, &[b"native-build definition resolution failed"])
+  }
+  let compiled = run Stage.measure(b"native-build", &requests.compile, &evidence)
+  let compiledOk = compiled.succeeded()
+  run build.stages.append(move compiled)
+  if !compiledOk {
+    fail run Problem.of(Reason.StageFailed, &[producerName.asSlice(), b" native build failed"])
+  }
+  let outputSha256 = run executableSha256(outputPath, false)
+  build.outputSha256 = Option<Bytes>.some(run Bytes.copy(outputSha256.asSlice()))
+  let producerMode = run FileMode.of(producer)
+  let outputMode = run FileMode.of(outputPath)
+  if !HostName.windows() && producerMode.device == outputMode.device
+    && producerMode.inode == outputMode.inode {
+    fail run Problem.of(
+      Reason.IdentityMismatch,
+      &[generation.asSlice(), b" must be newly produced, not a hard link"],
+    )
+  }
+  run FileMode.set(outputPath, outputMode.permissions & 3949)
+
+  // The compiler reports the version its snapshot names.
+  build.phase = run Bytes.copy(b"version")
+  let reported = run Stage.measure(
+    b"version",
+    &run request(outputPath, &[b"--version"], output, clangPath.asSlice()),
+    &evidence,
+  )
+  let mut wanted = run Bytes.copy(b"silk v")
+  run wanted.append(expected.asSlice())
+  let versionOk = reported.succeeded() && trimmed(reported.stdout.asSlice()) == wanted.asSlice()
+  run build.stages.append(move reported)
+  if !versionOk {
+    fail run Problem.of(
+      Reason.StageFailed,
+      &[generation.asSlice(), b" does not report ", wanted.asSlice()],
+    )
+  }
+
+  build.phase = run Bytes.copy(b"smoke-build")
+  let smokeDirectory = run Place.below(output, b"smoke")
+  run FileSystem.createDirectory(&smokeDirectory)
+  let smokeSource = run Place.below(&smokeDirectory, b"main.silk")
+  let smokeBinary = run Place.below(&smokeDirectory, b"program")
+  run FileSystem.createFile(&smokeSource, source.asSlice())
+  run FileSystem.createFile(
+    &run Place.below(&smokeDirectory, b"silk.toml"),
+    b"[package]\nname = \"trivial-features\"\nsilk-version = \"0.0.0\"\nversion = \"0.1.0\"\nsource = \".\"\n",
+  )
+  let smokeSourceName = run HostName.toBytes(&smokeSource)
+  let smokeBinaryName = run HostName.toBytes(&smokeBinary)
+  let smokeBuilt = run Stage.measure(
+    b"smoke-build",
+    &run request(
+      outputPath,
+      &[
+        b"build",
+        smokeSourceName.asSlice(),
+        b"-o",
+        smokeBinaryName.asSlice(),
+        b"--stdlib",
+        stdlibName.asSlice(),
+        b"--optimization",
+        b"speed",
+        b"--debug",
+        b"false",
+      ],
+      &smokeDirectory,
+      clangPath.asSlice(),
+    ),
+    &evidence,
+  )
+  let smokeBuiltOk = smokeBuilt.succeeded()
+  run build.stages.append(move smokeBuilt)
+  if !smokeBuiltOk {
+    fail run Problem.of(Reason.StageFailed, &[generation.asSlice(), b" smoke compilation failed"])
+  }
+  let smokeSha256 = run executableSha256(&smokeBinary, false)
+  build.smokeOutput = Option<Bytes>.some(run Bytes.copy(smokeSha256.asSlice()))
+
+  build.phase = run Bytes.copy(b"smoke-run")
+  let ran = run Stage.measure(
+    b"smoke-run",
+    &run request(&smokeBinary, &[], &smokeDirectory, clangPath.asSlice()),
+    &evidence,
+  )
+  let ranOk = ran.error.isNone() && ran.signal.isNone()
+    && (ran.exitCode |> Option<i32>.unwrapOr(-1)) == 42
+    && ran.stdout.length() == usize.ZERO
+  run build.stages.append(move ran)
+  if !ranOk {
+    fail run Problem.of(Reason.StageFailed, &[b"trivial-features exit/stdout mismatch"])
+  }
+
+  // Nothing the build consumed changed while it ran.
+  build.phase = run Bytes.copy(b"inputs")
+  if (run executableSha256(producer, true)).asSlice() != producerSha256
+    || (run executableSha256(outputPath, true)).asSlice() != outputSha256.asSlice()
+    || (run Digest.ofFile(&smokeSource)).asSlice() != sourceSha256.asSlice()
+    || (run Digest.ofFile(&smokeBinary)).asSlice() != smokeSha256.asSlice() {
+    fail run Problem.of(
+      Reason.ChangedInput,
+      &[b"an input or output changed during native build/smoke"],
+    )
+  }
+  drop run Snapshot.verify(snapshot, Option<&[u8]>.some(manifestText.asSlice()))
+  let current = run inspectClang(clang)
+  if let Option<Linker>.Some { value } = &build.linker {
+    if current.path.asSlice() != value.path.asSlice()
+      || current.sha256.asSlice() != value.sha256.asSlice()
+      || current.version.asSlice() != value.version.asSlice() {
+      fail run Problem.of(
+        Reason.ChangedInput,
+        &[b"verified clang changed during native build/smoke"],
+      )
+    }
+  }
+}
+
+impl NativeBuild {
+  /// The receipt's JSON text, with a final line feed.
+  ///
+  /// # Errors
+  ///
+  /// `OutOfMemoryError`.
+  pub effect fn encode(self: &Self) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut record = Record.make()
+    run record.raw(b"{")
+    run record.field(b"schemaVersion")
+    run record.decimal(2)
+    run record.field(b"status")
+    if self.failure.isNone() {
+      run record.string(b"passed")
+    } else {
+      run record.string(b"failed")
+    }
+    run record.field(b"failure")
+    match &self.failure {
+      Option<Problem>.Some { value } => {
+        run record.raw(b"{")
+        run record.field(b"stage")
+        run record.string(self.failedPhase.asSlice())
+        run record.field(b"message")
+        run record.string(value.message.ownedUtf8Bytes())
+        run record.raw(b"}")
+      }
+      Option<Problem>.None => run record.raw(b"null")
+    }
+    run record.field(b"target")
+    run record.string(self.target.asSlice())
+    run record.field(b"profile")
+    run record.raw(b"{\"optimization\":\"speed\",\"debug\":false,\"profileGuided\":false}")
+    run record.field(b"producer")
+    run record.raw(b"{")
+    run record.field(b"generation")
+    run record.string(self.producerGeneration.asSlice())
+    run record.field(b"path")
+    run record.string(self.producer.asSlice())
+    run record.field(b"sha256")
+    run optionalText(&mut record, &self.producerSha256)
+    run record.raw(b"}")
+    run record.field(b"linker")
+    match &self.linker {
+      Option<Linker>.Some { value } => {
+        run record.raw(b"{")
+        run record.field(b"requestedPath")
+        run record.string(value.requested.asSlice())
+        run record.field(b"path")
+        run record.string(value.path.asSlice())
+        run record.field(b"sha256")
+        run record.string(value.sha256.asSlice())
+        run record.field(b"version")
+        run record.string(value.version.asSlice())
+        run record.field(b"environmentPolicy")
+        run record.string(b"standard-host-with-verified-clang")
+        run record.raw(b"}")
+      }
+      Option<Linker>.None => run record.raw(b"null")
+    }
+    run record.field(b"output")
+    run record.raw(b"{")
+    run record.field(b"generation")
+    run record.string(self.generation.asSlice())
+    run record.field(b"path")
+    run record.string(self.output.asSlice())
+    run record.field(b"sha256")
+    run optionalText(&mut record, &self.outputSha256)
+    run record.raw(b"}")
+    run record.field(b"inputs")
+    match &self.inputs {
+      Option<Receipt>.Some { value } => {
+        run record.raw(b"{")
+        run record.field(b"directory")
+        run record.string(self.snapshot.asSlice())
+        run record.field(b"sourceCommit")
+        run record.string(value.sourceCommit.asSlice())
+        run record.field(b"normalizedDigest")
+        run record.string(value.normalizedDigest.asSlice())
+        run record.field(b"archiveSha256")
+        run record.string(value.archiveSha256.asSlice())
+        run record.field(b"projection")
+        match &value.projection {
+          Option<Provenance>.Some { value: provenance } => run Receipt.writeProvenance(
+            &mut record,
+            &provenance,
+          )
+          Option<Provenance>.None => run record.raw(b"null")
+        }
+        run record.field(b"compiler")
+        run writeScope(&mut record, value.compilerDigest.asSlice(), value.files.asSlice(), false)
+        run record.field(b"stdlib")
+        run writeScope(&mut record, value.stdlibDigest.asSlice(), value.files.asSlice(), true)
+        run record.raw(b"}")
+      }
+      Option<Receipt>.None => run record.raw(b"null")
+    }
+    run record.field(b"smoke")
+    match &self.smoke {
+      Option<Smoke>.Some { value } => {
+        run record.raw(b"{")
+        run record.field(b"name")
+        run record.string(b"trivial-features")
+        run record.field(b"corpusSource")
+        run record.string(value.corpusSource.asSlice())
+        run record.field(b"sourceSha256")
+        run record.string(value.sourceSha256.asSlice())
+        run record.field(b"expectedExitCode")
+        run record.decimal(42)
+        run record.field(b"expectedStdout")
+        run record.string(b"")
+        if let Option<Bytes>.Some { value: built } = &self.smokeOutput {
+          run record.field(b"outputSha256")
+          run record.string(built.asSlice())
+        }
+        run record.raw(b"}")
+      }
+      Option<Smoke>.None => run record.raw(b"null")
+    }
+    run record.field(b"stages")
+    run record.raw(b"[")
+    let stages = self.stages.asSlice()
+    let mut at = usize.ZERO
+    while at < stages.length {
+      run record.item()
+      run stages[at].write(&mut record)
+      at = at + usize.ONE
+    }
+    run record.raw(b"]}\n")
+    return move record.bytes
+  }
+}
+
+// Writes `text`, or `null`.
+effect fn optionalText(record: &mut Record, text: &Option<Bytes>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match &text.* {
+    Option<Bytes>.Some { value } => run record.string(value.asSlice())
+    Option<Bytes>.None => run record.raw(b"null")
+  }
+}
+
+// Writes `{sha256, files}` for the compiler's inputs, or with `stdlib` the standard library's.
+effect fn writeScope(record: &mut Record, digest: &[u8], files: &[Entry], stdlib: bool) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut chosen = List<Entry>.make()
+  let mut at = usize.ZERO
+  while at < files.length {
+    let path = files[at].path.asSlice()
+    let inScope = if stdlib {
+      Document.startsWith(path, b"stdlib/")
+    } else {
+      Receipt.isCompilerInput(path)
+    }
+    if inScope {
+      run chosen.append(run files[at].copy())
+    }
+    at = at + usize.ONE
+  }
+  run record.raw(b"{")
+  run record.field(b"sha256")
+  run record.string(digest)
+  run record.field(b"files")
+  run Receipt.writeFiles(&mut record, chosen.asSlice())
+  return run record.raw(b"}")
+}
