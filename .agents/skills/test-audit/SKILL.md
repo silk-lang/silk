@@ -127,7 +127,7 @@ for `ci` tasks. From the repository root:
 
 ```sh
 silk test compiler/src/semantic/SemanticStaticCases.silk -o /tmp/selfhost-tests --stdlib stdlib --no-cache > /tmp/selfhost-tests.log
-"$SILK_SEED" task --manifest-path ci/silk.toml --stdlib stdlib test-times /tmp/selfhost-tests.log
+"$SILK_SEED" task --manifest-path ci/silk.toml --stdlib stdlib test-times /tmp/selfhost-tests.log [more logs]
 ```
 
 Check the test command's exit status before reading the timing result. Local timings are
