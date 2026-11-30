@@ -33,9 +33,11 @@ Run them from this directory.
   only the routes of the tool. It prints one line for each route and trip it takes, with whether
   it passed and how long it took. `--only <name>,<name>` takes only the routes and trips named.
   `--sample` takes every route, every trip of the dependency commands and of the check server, and
-  the first trip of `silk init` and of the build commands, which is the one that takes the most
-  ways of its machine. No trip installs or upgrades a toolchain: the routes do that, and every
-  route is in the sample.
+  the first trip of `silk init` and of the build commands, which takes at least as many distinct
+  ways of its machine as any other trip of it. No trip installs or upgrades a toolchain: the
+  routes do that, and every route is in the sample. A drive fails when it takes no route and no
+  trip, and a drive with `--toolchain` fails when it takes no trip of a machine that `--only`
+  names a trip of, or of any machine when `--only` names nothing.
 
 ## What a run does not take
 
