@@ -1,0 +1,672 @@
+//! Checks the compiler built for `wasm32-wasip1` as the docs site's playground runs it, in the
+//! pinned Wasmtime that `scripts/setup-wasi-tools.sh` installs:
+//!
+//! - Its language server answers an editor's session on one thread that reads standard input
+//!   between its checks: it publishes the diagnostics of an opened document, answers a hover and
+//!   a completion, each asked only after the answer before it, and exits with status 0 after
+//!   `shutdown` and `exit`.
+//! - It builds a small program with the direct backend, whose manifest pins the compiler's
+//!   release as the playground's does, and the program runs and prints. The language server never
+//!   reaches the backend, so this is what catches a compiler that only fails when it is itself a
+//!   32-bit program.
+//!
+//! The check is one cached build step, keyed on the compiler module, the standard library, the
+//! Wasmtime binary and the release, so a rerun with none of them changed reuses its verdict.
+
+import checks.Host { Host }
+import checks.Invocation { Invocation }
+import silk.build.graph { Build, BuildError }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+import silk.platform.native.clock { NativeClock }
+import silk.system.child_process { ChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput }
+import silk.system.subprocess {
+  ExitStatus,
+  ExitWatch,
+  PipeTransfer,
+  SpawnOptions,
+  Stdio,
+  Subprocess,
+  SubprocessError
+}
+import silk.text.string { String }
+
+/// The output of the check's step: one line naming what passed.
+pub const VERDICT: string<'static> = "verdict.txt"
+
+// How long the language server session may take once the compiler module is compiled.
+const SESSION_MILLISECONDS: i64 = 60000
+
+// The document the session opens: `tw` on line 7 is an unknown name (SEM0006) where a completion
+// offers `twice`, and line 6 calls `twice`, which a hover describes.
+const DOCUMENT: string<
+  'static
+> = "fn twice(value: i32) -> i32 {\n  return value * 2\n}\n\npub fn main() -> i32 {\n  let total = twice(21)\n  return tw\n}\n"
+
+// `DOCUMENT` as the body of a JSON string.
+const DOCUMENT_JSON: string<
+  'static
+> = "fn twice(value: i32) -> i32 {\\n  return value * 2\\n}\\n\\npub fn main() -> i32 {\\n  let total = twice(21)\\n  return tw\\n}\\n"
+
+const PROGRAM: string<'static> = """import silk.core.effect { Effect }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StdoutWriter }
+import silk.text.format { Format }
+
+fn sum(values: &[i32]) -> i32 {
+  let mut total = 0
+  let mut index: usize = 0
+  while index < values.length {
+    total = total + values[index]
+    index = index + 1
+  }
+  return total
+}
+
+pub effect fn main() -> ()
+  ! WriterError {
+  let mut stdout = StdoutWriter.make()
+  let total = sum(&[1, 2, 3, 4])
+  run Format.format("Hello from the playground, {}!\\n", &.(total))
+    |> Effect.provideMut<Writer>(&mut stdout)
+}
+"""
+
+/// The playground compiler check as a build step.
+pub struct Playground {
+  /// The programs and directories of the check; its compiler is the `wasm32-wasip1` module.
+  pub host: Host,
+  /// The standard library the compiler builds against, as an absolute path.
+  pub stdlib: String,
+  /// The pinned Wasmtime, as an absolute path.
+  pub wasmtime: String,
+  /// The compiler's release, which the program's manifest pins without its build metadata.
+  pub version: String,
+}
+
+impl Playground {
+  /// Checks the playground compiler `compiler` against the standard library `stdlib`, with the
+  /// Wasmtime in the WASI tools directory `tools`, all written relative to the directory the task
+  /// was typed in, for the release `version`; prints the verdict.
+  ///
+  /// # Errors
+  ///
+  /// [`TaskError`] when the language server session or the build fails.
+  pub effect fn check(compiler: &[u8], stdlib: &[u8], tools: &[u8], version: &[u8]) -> ()
+    ! BuildError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    if stdlib.length == 0 {
+      run Task.abort("pass --stdlib, the standard library the playground compiler builds against")
+    }
+    let host = run Host.locate(compiler, b"", false)
+    let base = run Task.invocationDirectory()
+    let library = run absolute(&base, stdlib)
+    let directory = run absolute(&base, tools)
+    let wasmtime = run Path.join(&directory, "wasmtime")
+    if !run FileSystem.exists(&wasmtime) {
+      run Task.abort(
+        "the WASI tools have no wasmtime; install them with scripts/setup-wasi-tools.sh",
+      )
+    }
+    let step = run Step.register(
+      Playground {
+        host: move host,
+        stdlib: run text(&library),
+        wasmtime: run text(&wasmtime),
+        version: run String.copy(String.fromUtf8(version) |> Result.unwrapOr("0.0.0")),
+      },
+    )
+    let build = run (run Build.make()).addStep(move step, VERDICT)
+    let built = run build.compile()
+    let mut out = StdoutWriter.make()
+    let artifacts = built.artifacts.asSlice()
+    let mut at = usize.ZERO
+    while at < artifacts.length {
+      let verdict = run FileSystem.readFile(&artifacts[at].path)
+      run Writer.writeAll(verdict.asSlice()) |> Effect.provideMut<Writer>(&mut out)
+      at = at + 1
+    }
+  }
+
+  // Compiles the compiler module once, runs the session and the build in a scratch directory, and
+  // answers the verdict.
+  effect fn judge(self: &Self) -> String
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let scratch = run self.host.scratch("silk-playground-")
+    let work = run text(&scratch.path)
+    let mut compiled = run String.copy(work.view())
+    run compiled.append("/silkc.cwasm")
+    let mut compile = run Invocation.make(&self.host, self.wasmtime.view(), work.view())
+    run compile.add(&["compile", self.host.compiler.view(), "-o", compiled.view()])
+    drop run compile.succeed("compiling the compiler module")
+    run self.session(work.view(), compiled.view())
+    run self.build(work.view(), compiled.view())
+    run FileSystem.releaseIgnored(move scratch)
+    return run String.copy(
+      "playground compiler: language server session and direct-backend build passed\n",
+    )
+  }
+
+  // The language server session over the compiler's standard streams.
+  effect fn session(self: &Self, work: string, compiled: string) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut root = run String.copy(work)
+    run root.append("/demo")
+    run FileSystem.createDirectoriesRecursively(&run Path.make(root.view()))
+    run FileSystem.writeFile(
+      &run Path.make((run joined(root.view(), "/silk.toml")).view()),
+      b"[package]\nname = \"demo\"\nsilk-version = \"0.0.0\"\nversion = \"0.0.0\"\n",
+    )
+    run FileSystem.createDirectoriesRecursively(
+      &run Path.make((run joined(root.view(), "/src")).view()),
+    )
+    let main = run joined(root.view(), "/src/main.silk")
+    run FileSystem.writeFile(&run Path.make(main.view()), String.utf8Bytes(DOCUMENT))
+    let uri = run joined("file://", main.view())
+    let mut invocation = run Invocation.make(&self.host, self.wasmtime.view(), work)
+    run invocation.add(
+      &[
+        "run",
+        "--allow-precompiled",
+        "--dir",
+        "/::/",
+        compiled,
+        "lsp",
+        "--stdlib",
+        self.stdlib.view(),
+      ],
+    )
+    let mut request = run ChildProcess.requestWithin(
+      &run Path.make(invocation.program.view()),
+      &run Path.make(work),
+    )
+    let arguments = invocation.arguments.asSlice()
+    let mut at = usize.ZERO
+    while at < arguments.length {
+      run ChildProcess.addArgument(&mut request, arguments[at].view())
+      at = at + 1
+    }
+    let environment = invocation.environment.asSlice()
+    at = usize.ZERO
+    while at < environment.length {
+      let entry = environment[at].ownedUtf8Bytes()
+      let mut length = usize.ZERO
+      while length < entry.length && entry[length] != '=' {
+        length = length + 1
+      }
+      if length < entry.length {
+        run ChildProcess.setVariableBytes(
+          &mut request,
+          Slice.view<u8>(entry, 0, length),
+          Slice.view<u8>(entry, length + 1, entry.length - length - 1),
+        )
+      }
+      at = at + 1
+    }
+    let mut options = SpawnOptions.make()
+    run options.setStdio(0, Stdio.pipe())
+    run options.setStdio(1, Stdio.pipe())
+    run options.setStdio(2, Stdio.inherit(2))
+    let mut child = match move run Effect.result(Subprocess.spawn(&request, &options)) {
+      Result<Subprocess, SubprocessError | OutOfMemoryError>.Success { value } => move value
+      Result<Subprocess, SubprocessError | OutOfMemoryError>.Failure { error } => match move error {
+        SubprocessError { .. } => {
+          fail TaskError {
+            message: run String.copy("the language server could not start"),
+            status: 1,
+          }
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let input = child.takePipe(0) |> Option<i32>.unwrapOr(-1)
+    let output = child.takePipe(1) |> Option<i32>.unwrapOr(-1)
+    let watch = match move run Effect.result(ExitWatch.open(child.pid())) {
+      Result<ExitWatch, SubprocessError>.Success { value } => move value
+      Result<ExitWatch, SubprocessError>.Failure { .. } => {
+        drop run Effect.result(Subprocess.kill(child.pid(), 9))
+        fail TaskError {
+          message: run String.copy("the language server cannot be watched"),
+          status: 1,
+        }
+      }
+    }
+    let mut conversation = Conversation {
+      input: input,
+      uri: move uri,
+      pending: Bytes.make(),
+      hover: Bytes.make(),
+      completion: Bytes.make(),
+      diagnosed: false,
+    }
+    run conversation.send(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"file://",
+      root.view(),
+      "\",\"capabilities\":{}}}",
+    )
+    let started = run NativeClock.now()
+    let mut ended = false
+    let mut buffer: [u8; 65536] = [0; 65536]
+    while !ended {
+      let now = run NativeClock.now()
+      if (now.since(started).toMilliseconds() |> Option<i64>.unwrapOr(0)) > SESSION_MILLISECONDS {
+        drop run Effect.result(Subprocess.kill(child.pid(), 9))
+        drop run Effect.result(watch.collect())
+        fail TaskError {
+          message: run String.copy("the language server session did not finish within 60 seconds"),
+          status: 1,
+        }
+      }
+      drop Subprocess.waitReadable(output, 100)
+      while true {
+        match move run Effect.result(Subprocess.readPipe(output, &mut buffer)) {
+          Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+            PipeTransfer.Bytes { count } => {
+              if count == usize.ZERO {
+                ended = true
+                break
+              }
+              run conversation.pending.append(Slice.view<u8>(&buffer, usize.ZERO, count))
+            }
+            PipeTransfer.Ended => {
+              ended = true
+              break
+            }
+            PipeTransfer.WouldBlock => {
+              break
+            }
+          }
+          Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+            ended = true
+            break
+          }
+        }
+      }
+      run conversation.answer()
+    }
+    Subprocess.closeDescriptor(input)
+    Subprocess.closeDescriptor(output)
+    let status = match move run Effect.result(watch.collect()) {
+      Result<ExitStatus, SubprocessError>.Success { value } => value
+      Result<ExitStatus, SubprocessError>.Failure { .. } => ExitStatus {
+        signaled: true,
+        code: 0,
+        signal: 0,
+      }
+    }
+    if status.signaled || status.code != 0 {
+      run refuse("the language server exits with status 0 after shutdown", b"")
+    }
+    if !conversation.diagnosed {
+      run refuse("the language server publishes SEM0006 for the unknown name", b"")
+    }
+    if !contains(conversation.hover.asSlice(), b"fn twice(value: i32) -> i32") {
+      run refuse("the hover describes `twice`", conversation.hover.asSlice())
+    }
+    if !run offers(conversation.completion.asSlice(), "twice") {
+      run refuse("the completion offers `twice`", conversation.completion.asSlice())
+    }
+  }
+
+  // Builds `PROGRAM` with the compiler and the direct backend, runs it, and checks what it prints.
+  effect fn build(self: &Self, work: string, compiled: string) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let root = run joined(work, "/program")
+    run FileSystem.createDirectoriesRecursively(
+      &run Path.make((run joined(root.view(), "/src")).view()),
+    )
+
+    // The manifest pins the release without its build metadata, as the playground's does.
+    let pinned = String.utf8Bytes(self.version.view())
+    let mut end = usize.ZERO
+    while end < pinned.length && pinned[end] != '+' {
+      end = end + 1
+    }
+    let mut manifest = run Bytes.copy(
+      b"[package]\nname = \"playground\"\nversion = \"0.0.0\"\nsilk-version = \"",
+    )
+    run manifest.append(Slice.view<u8>(pinned, 0, end))
+    run manifest.append(b"\"\n")
+    run FileSystem.writeFile(
+      &run Path.make((run joined(root.view(), "/silk.toml")).view()),
+      manifest.asSlice(),
+    )
+    let main = run joined(root.view(), "/src/main.silk")
+    run FileSystem.writeFile(&run Path.make(main.view()), String.utf8Bytes(PROGRAM))
+    let built = run joined(root.view(), "/main.wasm")
+    let mut compile = run Invocation.make(&self.host, self.wasmtime.view(), root.view())
+    run compile.add(
+      &[
+        "run",
+        "--allow-precompiled",
+        "--dir",
+        "/::/",
+        compiled,
+        "build",
+        main.view(),
+        "-o",
+        built.view(),
+        "--target",
+        "wasm32-wasip1",
+        "--backend",
+        "direct",
+        "--stdlib",
+        self.stdlib.view(),
+      ],
+    )
+    drop run compile.succeed("building a program with the playground compiler")
+    let mut program = run Invocation.make(&self.host, self.wasmtime.view(), root.view())
+    run program.add(&["run", built.view()])
+    let ran = run program.succeed("running the program the playground compiler built")
+    let printed = ChildProcess.outputBytes(&ran)
+    if printed != b"Hello from the playground, 10!\n" {
+      run refuse("the program prints its greeting and sum", printed)
+    }
+  }
+}
+
+// One language server session: what the server wrote and has not been read, and what it answered.
+struct Conversation {
+  // The server's standard input.
+  input: i32,
+  // The opened document's URI.
+  uri: String,
+  // What the server wrote that is not yet a whole message.
+  pending: Bytes,
+  // The hover response.
+  hover: Bytes,
+  // The completion response.
+  completion: Bytes,
+  // Whether a publication of diagnostics named SEM0006.
+  diagnosed: bool,
+}
+
+impl Conversation {
+  // Writes the message `first`, `middle`, `last` with its `Content-Length` header.
+  effect fn send(self: &Self, first: string, middle: string, last: string) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let length = String.byteLength(first) + String.byteLength(middle) + String.byteLength(last)
+    let mut framed = run Bytes.copy(b"Content-Length: ")
+    run framed.append(String.utf8Bytes((run decimal(length)).view()))
+    run framed.append(b"\r\n\r\n")
+    run framed.append(String.utf8Bytes(first))
+    run framed.append(String.utf8Bytes(middle))
+    run framed.append(String.utf8Bytes(last))
+    let bytes = framed.asSlice()
+    let mut at = usize.ZERO
+    let mut attempts = usize.ZERO
+    while at < bytes.length {
+      match move run Effect.result(
+        Subprocess.writePipe(self.input, Slice.view<u8>(bytes, at, bytes.length - at)),
+      ) {
+        Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+          PipeTransfer.Bytes { count } => {
+            at = at + count
+          }
+          PipeTransfer.Ended => {
+            run refuse("the language server closed its input early", b"")
+          }
+          PipeTransfer.WouldBlock => {
+            attempts = attempts + 1
+            if attempts > 100000 {
+              run refuse("the language server stopped reading its input", b"")
+            }
+          }
+        }
+        Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+          run refuse("the language server's input cannot be written", b"")
+        }
+      }
+    }
+  }
+
+  // Takes each whole message from what the server wrote and answers it as an editor does: each
+  // request waits for the answer to the one before.
+  effect fn answer(self: &mut Self) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    while true {
+      let held = self.pending.asSlice()
+      let header = match find(held, b"\r\n\r\n") {
+        Option<usize>.Some { value } => value
+        Option<usize>.None => {
+          return ()
+        }
+      }
+      let start = header + 4
+      let size = match contentLength(Slice.view<u8>(held, 0, header)) {
+        Option<usize>.Some { value } => value
+        Option<usize>.None => {
+          run refuse("a message from the language server has no Content-Length", held)
+        }
+      }
+      if held.length < start + size {
+        return ()
+      }
+      let message = run Bytes.copy(Slice.view<u8>(held, start, size))
+      self.pending = run Bytes.copy(Slice.view<u8>(held, start + size, held.length - start - size))
+      run self.reply(message.asSlice())
+    }
+  }
+
+  // Answers one message from the server.
+  effect fn reply(self: &mut Self, message: &[u8]) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let parsed = match move run Effect.result(Json.parse(message)) {
+      Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+      Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+        JsonError { .. } => {
+          run refuse("the language server wrote a message that is not JSON", message)
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    if named(Json.asString(Json.field(&parsed, "method")), "textDocument/publishDiagnostics")
+      && contains(message, b"SEM0006") {
+      self.diagnosed = true
+    }
+    let id = Json.asI32(Json.field(&parsed, "id")) |> Option<i32>.unwrapOr(0)
+    if id == 1 {
+      run self.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}", "", "")
+      run self.send(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"",
+        self.uri.view(),
+        (run joined(
+          "\",\"languageId\":\"silk\",\"version\":1,\"text\":\"",
+          (run joined(DOCUMENT_JSON, "\"}}}")).view(),
+        )).view(),
+      )
+      run self.send(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"",
+        self.uri.view(),
+        "\"},\"position\":{\"line\":5,\"character\":15}}}",
+      )
+    } else if id == 2 {
+      self.hover = run Bytes.copy(message)
+      run self.send(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"",
+        self.uri.view(),
+        "\"},\"position\":{\"line\":6,\"character\":11}}}",
+      )
+    } else if id == 3 {
+      self.completion = run Bytes.copy(message)
+      run self.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}", "", "")
+    } else if id == 4 {
+      run self.send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", "", "")
+    }
+  }
+}
+
+impl Step for Playground {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-playground")
+    run key.text(self.version.view())
+    run key.file(&run Deferred<Path>.external(self.host.compiler.view()))
+    run key.file(&run Deferred<Path>.external(self.wasmtime.view()))
+    run key.tree(&run Deferred<Path>.external(self.stdlib.view()))
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let verdict = run self.judge() |> Effect.provideMut<FileSystem>(&mut files)
+    run make.write(VERDICT, verdict.ownedUtf8Bytes())
+  }
+
+  // Wasmtime compiles the compiler module and the compiler runs a build: both stay below 4 GiB.
+  fn memory(self: &Self) -> u64 {
+    return 4294967296
+  }
+}
+
+// Fails the check for `claim`, showing `detail`.
+effect fn refuse(claim: string, detail: &[u8]) -> never
+  ! StepFailure
+  ? &mut Allocator {
+  let mut message = run String.copy("playground compiler: ")
+  run message.append(claim)
+  if detail.length > 0 {
+    run message.append(": ")
+    run message.append(String.fromUtf8(detail) |> Result.unwrapOr("(not UTF-8)"))
+  }
+  fail TaskError { message: move message, status: 1 }
+}
+
+// Whether the completion response `message` offers an item labelled `label`.
+effect fn offers(message: &[u8], label: string) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let parsed = match move run Effect.result(Json.parse(message)) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError { .. } => {
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let items = match Json.fieldAt(Json.field(&parsed, "result"), "items") {
+    Option<&Value>.Some { value } => value
+    Option<&Value>.None => {
+      return false
+    }
+  }
+  let mut at = usize.ZERO
+  while let Option<&Value>.Some { value } = Json.item(items, at) {
+    if named(Json.asString(Json.field(value, "label")), label) {
+      return true
+    }
+    at = at + 1
+  }
+  return false
+}
+
+// Whether `value` is the text `expected`.
+fn named(value: Option<string>, expected: string) -> bool {
+  return match value {
+    Option<string>.Some { value: text } => text == expected
+    Option<string>.None => false
+  }
+}
+
+// The value of the `Content-Length` field of the message header `header`, when it has one.
+fn contentLength(header: &[u8]) -> Option<usize> {
+  let name = b"Content-Length: "
+  let mut cursor = match find(header, name) {
+    Option<usize>.Some { value } => value + name.length
+    Option<usize>.None => {
+      return Option<usize>.none()
+    }
+  }
+  let mut value = usize.ZERO
+  let mut digits = usize.ZERO
+  while cursor < header.length && header[cursor] >= '0' && header[cursor] <= '9' {
+    value = value * 10 + u8.toUsize(header[cursor] - '0')
+    cursor = cursor + 1
+    digits = digits + 1
+  }
+  if digits == usize.ZERO {
+    return Option<usize>.none()
+  }
+  return Option<usize>.some(value)
+}
+
+// Where `part` first occurs in `text`, when it does.
+fn find(text: &[u8], part: &[u8]) -> Option<usize> {
+  let mut at = usize.ZERO
+  while at + part.length <= text.length {
+    if Slice.view<u8>(text, at, part.length) == part {
+      return Option<usize>.some(at)
+    }
+    at = at + 1
+  }
+  return Option<usize>.none()
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+  return find(text, part).isSome()
+}
+
+effect fn joined(first: string, second: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run String.copy(first)
+  run text.append(second)
+  return move text
+}
+
+effect fn decimal(value: usize) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = String.make()
+  if value >= 10 {
+    text = run decimal(value / 10)
+  }
+  run text.append(String.slice("0123456789", value % 10, 1))
+  return move text
+}
+
+// `written`, relative to `base` unless absolute.
+effect fn absolute(base: &Path, written: &[u8]) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  if written.length > 0 && written[0] == '/' {
+    return run Path.fromBytes(written)
+  }
+  return run Path.resolveBytes(base, written)
+}
+
+effect fn text(path: &Path) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run String.copy(Path.view(path) |> Option<string>.unwrapOr(""))
+}

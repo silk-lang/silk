@@ -237,5 +237,6 @@ alignment, initialization and lifetime obligations as on native targets.
 
 The `foreign-struct-values` and `foreign-struct-vectors` native corpus fixtures compile their C
 translation units separately and run debug and optimized Silk builds on all three native lanes.
-`compiler/scripts/test-c-aggregates.ts` separately compiles and executes the shared value fixture
-on wasm32 in both profiles, including callbacks, exported thunks and caller-copy checks.
+The `aggregates` group of the `ci` package's `cli-tests` task separately compiles the shared value
+fixture for wasm32 and executes it in Wasmtime in both profiles, including callbacks, exported
+thunks and caller-copy checks.
