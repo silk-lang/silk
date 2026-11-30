@@ -78,8 +78,9 @@ invalid instruction spellings. No syscall behavior is inferred from instruction 
 **Evidence:** LLVM inline assembly constraints and sideeffect contract; AAPCS64 2025Q1; pinned
 x86-64 psABI and Linux UAPI fixtures; Apple's
 [ARM64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms).
-`compiler/scripts/test-native-build.ts` checks Darwin hint/flags emission, native instruction text,
-returning operand behavior on Darwin hosts, and rejection of reserved registers and invalid contracts.
+The `targets` group of the `cli-tests` CI task (`ci/src/cli/Targets.silk`) checks Darwin and Linux
+hint/flags emission, native instruction text, and rejection of reserved registers and invalid
+contracts.
 
 ## ASSEMBLY-003 — Naked entry fragments contain no compiler-generated work
 

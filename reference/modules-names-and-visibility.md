@@ -1144,7 +1144,7 @@ and no lockfile.
 
 **Diagnostics:** The build reports an invalid-manifest error naming the package and both sources.
 
-**Evidence:** [native build contract](../compiler/scripts/test-native-build.ts).
+**Evidence:** none yet. No test builds two versions of one package, or one `name@version` from two directories.
 
 ### PACKAGE-005 — The standard library is the implicit dependency `silk`
 
