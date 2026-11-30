@@ -66,8 +66,9 @@ to its owning concept; do not introduce TypeScript test harnesses for Silk claim
 ## Linux timing budget
 
 Source-written selfhost tests should finish **within 1 s on Linux CI**; aim for
-**under 500 ms**. `.github/scripts/check-selfhost-test-times.mjs` warns above the
-1 s target and rejects timings of 2 s or longer and logs with no measured tests.
+**under 500 ms**. The `test-times` task of the `ci` package warns above the 1 s
+target and rejects timings of 3 s or longer, logs with no measured tests, and logs
+whose timings disagree with the number of executed tests.
 Keep this check outside compiler execution. Compile-and-run step duration includes compilation and is not the
 per-test runtime budget.
 
@@ -128,7 +129,7 @@ prerequisites from `selfhost.yml`. From the repository root, select an existing 
 ```sh
 silk test compiler/src/semantic/SemanticStaticCases.silk -o /tmp/selfhost-tests --stdlib stdlib --no-cache > /tmp/selfhost-tests.log
 cat /tmp/selfhost-tests.log
-node .github/scripts/check-selfhost-test-times.mjs /tmp/selfhost-tests.log
+silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never test-times /tmp/selfhost-tests.log
 ```
 
 Check the test command's exit status before accepting the timing result. Use

@@ -46,56 +46,14 @@ try {
   writeFileSync(track, JSON.stringify(['trivial-features']))
   execFileSync('git', ['init', '-q'], { cwd: checkout })
   execFileSync('git', ['add', '.'], { cwd: checkout })
-  const gate = join(
-    checkout,
-    'build/x86_64-unknown-linux-gnu/release/silk-format-gate',
-  )
-  mkdirSync(join(gate, '..'), { recursive: true })
-  const verifyingGate = '#!/bin/sh\nprintf "FORMAT_SAFETY checked=1\\n"\n'
-  writeFileSync(gate, verifyingGate)
-  chmodSync(gate, 0o755)
   const bootstrap = join(temporary, 'bootstrap.mjs')
   const compiler = join(temporary, 'silkc')
   const downloaded = join(temporary, 'verification.mjs')
   copyFileSync(bundle, downloaded)
-  // Formatter mode verifies the checkout only: it receives no compiler, bootstrap or corpus input.
-  const invoke = (environment = { SILK_FORMAT_GATE: gate }) =>
-    spawnSync(process.execPath, [downloaded], {
-      cwd: checkout,
-      env: {
-        ...process.env,
-        SILK_COMPILER: '',
-        SILK_BOOTSTRAP: '',
-        RUNNER_TEMP: temporary,
-        NODE_PATH: '',
-        NODE_OPTIONS: '',
-        ...environment,
-      },
-      encoding: 'utf8',
-      timeout: 30_000,
-    })
-  const result = invoke()
-  assert.strictEqual(result.status, 0, result.stderr)
-  assert.doesNotMatch(result.stdout, /PASS |SELFHOST_CASE_TIMING=/)
-  assert.match(
-    readFileSync(join(temporary, 'formatter-safety.log'), 'utf8'),
-    /FORMAT_SAFETY checked=1/,
-  )
-  assert.notStrictEqual(invoke({}).status, 0)
-  // The gate verifies only: a gate that rewrites a tracked source fails.
-  writeFileSync(gate, '#!/bin/sh\nprintf "\\n// formatted witness\\n" >> stdlib/silk/num/i32.silk\n')
-  const rewritten = invoke()
-  assert.notStrictEqual(rewritten.status, 0)
-  assert.match(rewritten.stdout + rewritten.stderr, /changed tracked sources/)
-  execFileSync('git', ['checkout', '--', 'stdlib/silk/num/i32.silk'], {
-    cwd: checkout,
-  })
-  writeFileSync(gate, verifyingGate)
   // Reuse the exact downloaded artifact as a corpus-only checkpoint. It must neither invoke
-  // the formatter nor bootstrap nor require bootstrap configuration or repository dependencies.
+  // bootstrap nor require bootstrap configuration or repository dependencies.
   assert.strictEqual(existsSync(join(checkout, 'node_modules')), false)
   const sentinel = join(temporary, 'unexpected-lifecycle-call')
-  writeFileSync(gate, `#!/bin/sh\nprintf 'formatter' >> '${sentinel}'\nexit 97\n`)
   writeFileSync(
     bootstrap,
     `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(sentinel)}, 'bootstrap'); process.exit(98);`,
@@ -237,7 +195,7 @@ chmod +x program
       assert.notStrictEqual(invokeCorpus(['--mode', mode]).status, 0)
   }
   writeFileSync(track, JSON.stringify(['trivial-features']))
-  for (const args of [['--mode', 'unknown'], ['corpus'], ['--mode', 'corpus', 'extra']]) {
+  for (const args of [[], ['--mode', 'unknown'], ['corpus'], ['--mode', 'corpus', 'extra']]) {
     const rejected = invokeCorpus(args)
     assert.notStrictEqual(rejected.status, 0)
     assert.match(rejected.stdout + rejected.stderr, /Usage:/)
@@ -257,7 +215,7 @@ chmod +x program
   assert.deepStrictEqual(sourceDigests(checkout), expectedSources)
   assert.strictEqual(existsSync(sentinel), false)
   process.stdout.write(
-    'Standalone formatter, full-pin, and complete readonly corpus modes passed without node_modules; manifest, live pins/stdlib and unchanged inputs verified\n',
+    'Full-pin and complete readonly corpus modes passed without node_modules; manifest, live pins/stdlib and unchanged inputs verified\n',
   )
 } finally {
   rmSync(temporary, { recursive: true, force: true })
