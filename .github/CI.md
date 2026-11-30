@@ -94,8 +94,11 @@ archive's bytes: that one link proves the link is deterministic and takes nothin
 difference is a determinism bug in the compiler or its link: fix it, never compare around it. The
 runner then smokes the archive and runs the corpus with the release compiler. Intel macOS runs a
 corpus cross-built on Linux, because its libSystem stubs differ from Apple Silicon's. Each target's
-check waits only for its own archive. Windows also
-runs the Windows runtime fixtures and the installers. Publication signs (`pack sign`) and
+check waits only for its own archive. The Windows
+cross job also builds the Windows fixtures with N1 (`windows build`, which checks each image's
+DLL imports), and the Windows runner runs them, the release compiler's response-file links, the
+tool's mapped-image self-update, the ZIP and `install.ps1` against a local stand-in for the
+releases API (`windows verify`, which the Windows seed runs). Publication signs (`pack sign`) and
 publishes (`publication publish`) the cross-built archives only after every verification passes; each
 target's receipt and seed candidate come from its verification.
 

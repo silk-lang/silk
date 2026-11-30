@@ -33,8 +33,9 @@ Actual native validation on Server 2025 with LLVM 22.1.8:
 
 Local evidence: `.scratch/windows-tool-native-results/results.json`, corresponding stdout/stderr
 logs, `.scratch/windows-tool-build.log`, and `.scratch/windows-tool-linux-build.log`.
-The shared `cross-host.sh` builds the compiler or tool from an existing Linux N1. `run-tool.ps1`
-repeats native command and mapped-image assertions; Windows CI uploads its results.
+In CI, `silk task windows build` builds the mapped-image and signed-ZIP fixtures, and the `tool`
+group of `silk task windows verify` repeats the native command and mapped-image assertions with
+the release's `silk.exe`.
 
 Windows release archives use ZIP32, UTF-8 names and raw DEFLATE. The native reader checks central
 and local records, paths, member CRCs, exact decoded lengths, duplicate names and a 1 GiB total

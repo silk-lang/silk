@@ -66,14 +66,11 @@ assertions and cross the DLL boundary only by pointer. It creates names and reta
 handles through Win32 APIs, then exercises the exact NT operation contracts used by Silk.
 It does not compile or call Silk when run alone.
 
-```powershell
-& compiler/fixtures/windows-filesystem/run.ps1
-```
-
-The runner builds a no-CRT executable, uses a new scratch directory, and retains its stdout,
-stderr, host identity, and filesystem tree under `.scratch/windows-filesystem`. Symlink
-privilege failure is a reported unsupported outcome, never a passing skip. It neither follows
-links for recursive cleanup nor changes system security. The oracle proves:
+`silk task windows build` (the ci package) builds it with `-DCONTRACT_MAIN` into the no-CRT
+`filesystem-contract.exe`, and the `programs` group of `silk task windows verify` runs it on
+Windows in a new directory of its own, which it keeps. Exit status 77, a missing host
+capability such as the symlink privilege, fails the check; it is never a passing skip. The
+oracle neither follows links for recursive cleanup nor changes system security. It proves:
 
 - NT root and empty-name reopening, local-NTFS queries, synchronous no-follow opens;
 - operation-specific read/write/truncate rights and EOF status;
@@ -94,12 +91,7 @@ class-64 POSIX delete returned `STATUS_INVALID_PARAMETER` (`0xc000000d`). The sa
 pass on the local volume. Remote publication is therefore refused before staging. Deletion
 reports `Unsupported` when the server refuses POSIX disposition; legacy operations are not substitutes.
 
-The existing C fixture includes an opt-in observation mode:
-
-```powershell
-& compiler/fixtures/windows-filesystem/run.ps1 -ProbeUnc
-```
-
+The C fixture's `-DREMOTE_CONTRACT_MAIN` build, `filesystem-unc-contract.exe`, observes them.
 It uses the existing localhost administrative share and creates objects only in its new scratch
 directory. It does not create shares or alter security settings. An unavailable share is a
 reported unsupported outcome. The runner records native statuses as observations, not passing
@@ -114,9 +106,9 @@ host; `.scratch/windows-filesystem-combined-unc/results.json` retains the combin
 The same fixture compiled against the pre-change stdlib traps at `OsFileSystem.makeBytes` with
 exit `0xc0000409` and `invalid native Windows root`; the current provider exits zero.
 The control is retained in `.scratch/windows-unc-before-run.log`.
-The cross-build creates `unc-provider.exe`; pass it as `-UncSilkExecutable` to `run.ps1`.
-The shared Windows runner includes this proof and treats inaccessible administrative shares as
-an unsupported fixture failure, never as passing UNC coverage. Remote symbolic-link behavior,
+`windows build` creates `unc-provider.exe`, and `windows verify` runs it beside the UNC
+observation. An inaccessible administrative share fails the check, never passing as UNC
+coverage. Remote symbolic-link behavior,
 different SMB servers, and non-NTFS servers remain not checked.
 
 `provider.silk` is the integration test. Its independent C setup creates a lone-surrogate
@@ -133,18 +125,9 @@ Wrong share masks, follow flags, rename flags, directory offsets, tags, or UTF-1
 make these checks fail for distinct reasons. These focused fixtures do not duplicate a full
 native corpus run. No pre-change Silk execution control or Linux timing is available.
 
-After the integration owner adds the imports below, cross-build with the already-built N1:
-
-```bash
-bash compiler/fixtures/windows-filesystem/cross-build.sh "$N1" "$OUT/windows-filesystem"
-```
-
-The dedicated script creates an isolated package and links the C oracle support object with
-the normal Silk Windows runtime. It leaves shared runners/workflows untouched. On Windows:
-
-```powershell
-& compiler/fixtures/windows-filesystem/run.ps1 -SilkExecutable C:\artifacts\provider.exe
-```
+`windows build` puts it in an isolated package with copies of the compiler modules it imports
+and links the C oracle's support object with the normal Silk Windows runtime into
+`filesystem.exe`, which must import only Kernel32 and Ntdll; `windows verify` runs it on Windows.
 
 The integrated provider has been cross-built by Silk and executed on real Windows in
 [Windows run 41271694441](https://github.com/silk-lang/silk/actions/runs/41271694441).

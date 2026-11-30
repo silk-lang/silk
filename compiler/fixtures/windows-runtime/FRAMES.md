@@ -18,17 +18,9 @@ All three contributions have matching read/write flags. COFF splits contribution
 flags into separate output sections even when their base names match, which would leave every
 frame entry outside the boundary range.
 
-Run the independent OS ABI and section-ordering probe:
-
-```powershell
-& compiler/fixtures/windows-runtime/run-frame-walk.ps1
-```
-
-It compiles a C caller chain with a 32 KiB frame and real unwind tables, links the production
-support source and imports, and verifies that both named frames are recovered in stack order.
-The control omits unwind tables and must fail the same observation with exit 13. Both passed
-on Windows Server 2025 with LLVM 22.1.8. Results and PE unwind inspection are retained in
-`.scratch/windows-frame-walk`. The middle C contribution uses the same writable flags as Silk.
+The Windows corpus run proves the walk on Silk's own output: `native-termination-source-trap`,
+`native-termination-cross-module-frame` and the other trap cases must print their frames, in
+stack order, exactly as their `expected.stderr` spells them.
 
 Actual Silk source-trap objects from [run 41259150694](https://github.com/silk-lang/silk/actions/runs/41259150694)
 first printed only the explicit trap site. PE inspection showed two `.silk` sections: read-only

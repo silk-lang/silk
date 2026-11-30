@@ -27,7 +27,7 @@ The source-trap executable exposed mismatched COFF section flags. Relinking its 
 objects with corrected production boundary storage restored `main.main` in the report, retaining
 the trap reason and explicit fast-fail status. See [FRAMES.md](FRAMES.md). The full native report
 is `.scratch/windows-cross-41259150694/native-results.json`; its original host-input failure is
-superseded by rerunning `run-host.ps1` successfully. The later full build above supersedes the
+superseded by rerunning the host-input fixture successfully. The later full build above supersedes the
 remaining runtime gaps from that earlier run.
 
 ## Implementation
@@ -55,12 +55,11 @@ The shared harness builds hello with both `none` and `speed` optimization. The u
 program exercises emitted diagnostic frame support and split codegen units; the optimized
 program checks the production optimization path. Both must print the same UTF-8 bytes on Windows.
 
-Also cross-build `host-check.silk` and run `run-host.ps1 -Executable <host-check.exe>` once the
-runtime links. That fixture additionally imports `SetEnvironmentVariableW` for its child-local
-snapshot mutation check. The launcher supplies a fixed raw command line and a lone-surrogate
-environment value. It checks actual Silk argument parsing, case-insensitive raw lookup, snapshot
-stability, over-aligned storage, overflow refusal, and exact redirected output. Until it runs,
-those implementation claims remain not checked; the C OS-contract probe does not replace it.
+`host-check.silk` additionally imports `SetEnvironmentVariableW` for its child-local snapshot
+mutation check. The `programs` group of `silk task windows verify` runs it with an empty argument,
+an argument holding a space and a lone-surrogate environment value. It checks actual Silk argument
+parsing, case-insensitive raw lookup, snapshot stability, over-aligned storage, overflow refusal,
+and exact redirected output.
 
 The linker owner must generate a Kernel32 import library for these exact names:
 
@@ -118,13 +117,6 @@ Both paths handle partial writes and reject zero progress. Writes are not messag
 
 ## Validation limits
 
-`run-environment.ps1` builds and runs `environment-contract.c` with LLVM 22.1.8, without a CRT.
-It passed on this Windows host. The PE imports only Kernel32. This independent OS probe checks
-non-ASCII case matching against `GetEnvironmentVariableW`, ordinal no-expansion (`ß` versus `SS`),
-distinct capital/final sigma names, lone-surrogate values, and a snapshot retained across mutation.
-Mutation stays inside the short-lived probe process. Results and PE inspection are retained under
-`.scratch/windows-environment`. These assertions verify the OS premises, not Silk provider execution.
-
 The Windows-only source requires target integration before it can be type-checked and emitted.
 The portable corpus runs through existing Linux CI. No Windows execution, allocator failure
 injection, snapshot-lifetime execution, real-console readback, or Win32 child argument oracle is
@@ -169,11 +161,13 @@ evaluator. `WindowsLink.remainderSource` supplies exact integer long division of
 significands, including subnormal operands and signed zero; invalid operands produce NaN.
 Its only undefined object symbol is `_fltused`, supplied by the existing TLS support object.
 
-Run `remainder-proof.ps1` to compile that production source and compare it with the Windows UCRT
-math functions. The oracle dynamically loads UCRT only in the test; production does not link it.
-The native check passed on Server 2025 with LLVM 22.1.8: IEEE boundary cross products and 20,000
-deterministic bit-pattern pairs for each precision. This is C helper execution, not yet proof of
-the full Silk compiler's execution. The compiler-native CI job repeats it before running Silk.
+`silk task windows build` compiles that production source, extracted from `WindowsLink.silk`,
+checks that it needs nothing but `_fltused`, and links it with `remainder-contract.c`, which
+compares it with the Windows UCRT math functions; the `programs` group of `silk task windows
+verify` runs the result. The oracle dynamically loads UCRT only in the test; production does not
+link it. The cases are the IEEE boundary cross products and 20,000 deterministic bit-pattern
+pairs for each precision. This is C helper execution, not proof of the full Silk compiler's
+execution.
 
 ## Native compiler milestone
 

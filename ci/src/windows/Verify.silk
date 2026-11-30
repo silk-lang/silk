@@ -1,0 +1,276 @@
+//! The `windows verify` task, which runs on Windows: the checks that only Windows can judge, in
+//! groups that run at once, each in its own directory below the work directory.
+//!
+//! - `programs`: the fixtures `windows build` built run and keep their contracts.
+//! - `compiler`: the release compiler builds on Windows and links through response files.
+//! - `tool`: the release tool forwards, writes changesets and replaces its own mapped image.
+//! - `archive`: the release ZIP, unpacked as a user unpacks it, builds projects and git
+//!   dependencies with what it brings.
+//! - `installer`: `install.ps1`, in Windows PowerShell and PowerShell 7, installs the release ZIP.
+//!
+//! Every group runs on every invocation: what it judges is the machine it runs on.
+
+import bootstrap.HostName
+import bootstrap.Place
+import bootstrap.Problem { Problem, Reason }
+import corpus.Line { Line }
+import silk.build.step { Key, Make, Runner, Step, StepFailure, StepHandle }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread_native { NativeThread, SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { String }
+import windows.Claims { Claims }
+import windows.CompilerLinks
+import windows.CrossBuild
+import windows.Installer
+import windows.Llvm { Llvm }
+import windows.Programs
+import windows.ReleaseZip
+import windows.Setup { Setup }
+import windows.ToolImage
+
+/// The groups, in the order they start: the longest first.
+pub const GROUPS: [string<'static>; 5] = ["archive", "compiler", "installer", "programs", "tool"]
+
+/// The file in a group step's output that holds its verdict: `pass`, or `fail` and the failures.
+const VERDICT_FILE: string<'static> = "verdict"
+
+/// The options of `windows verify`.
+pub struct Options {
+  /// The release ZIP.
+  pub archive: String,
+  /// The directory `windows build` wrote.
+  pub programs: String,
+  /// The Clang to link with.
+  pub clang: String,
+  /// The OpenSSL that serves the HTTPS fixture.
+  pub openssl: String,
+  /// The new directory the groups work in.
+  pub work: String,
+  /// The comma-separated groups to run; all of them when empty.
+  pub only: String,
+}
+
+/// One group as a build step that runs whenever it is asked.
+pub struct GroupStep {
+  /// The group's name, from [`GROUPS`].
+  pub group: String,
+  /// The setup, whose work directory is the group's.
+  pub setup: Setup,
+}
+
+impl Step for GroupStep {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-windows-verify")
+    run key.text(self.group.view())
+    key.always()
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut claims = run Claims.make(self.group.view())
+    let mut files = run MachineFileSystem.make()
+    let attempt = run Effect.result(self.judge(&mut claims))
+      |> Effect.provideMut<FileSystem>(&mut files)
+    match move attempt {
+      Result<(), Problem | FileError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), Problem | FileError | OutOfMemoryError>.Failure { error } => match move error {
+        Problem { message, .. } => run claims.record(message.ownedUtf8Bytes(), b"")
+        FileError failure => {
+          let mut line = run Line.of(b": reason ")
+          run line.signed(i32.toI64(FileSystem.reasonCode(move failure.reason)))
+          run claims.record(b"a file operation failed", line.view())
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let mut verdict = if claims.passed() {
+      run Bytes.copy(b"pass\n")
+    } else {
+      run Bytes.copy(b"fail\n")
+    }
+    run verdict.append((run claims.report()).asSlice())
+    run make.write(VERDICT_FILE, verdict.asSlice())
+  }
+
+  // A group runs a few programs at a time, each well below 2 GiB.
+  fn memory(self: &Self) -> u64 {
+    return 2147483648
+  }
+}
+
+impl GroupStep {
+  // Runs the group in its own directory.
+  effect fn judge(self: &Self, claims: &mut Claims) -> ()
+    ! Problem | FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    run FileSystem.createDirectoriesRecursively(&self.setup.work)
+    let group = self.group.view()
+    if group == "programs" {
+      return run Programs.check(&self.setup, &mut claims.*)
+    }
+    if group == "compiler" {
+      return run CompilerLinks.check(&self.setup, &mut claims.*)
+    }
+    if group == "tool" {
+      return run ToolImage.check(&self.setup, &mut claims.*)
+    }
+    if group == "archive" {
+      return run ReleaseZip.check(&self.setup, &mut claims.*)
+    }
+    return run Installer.check(&self.setup, &mut claims.*)
+  }
+}
+
+/// Runs the groups `options` selects and fails unless every claim of every group held.
+///
+/// # Errors
+/// `Problem` with `Reason.StageFailed` naming each failed claim, and with `Reason.Usage` for an
+/// archive whose name names no release, a program that cannot be found, or `--only` naming no
+/// group; the errors of the build runner.
+pub effect fn perform(options: Options) -> ()
+  ! Problem | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let repository = run Place.repository()
+  let archive = run Place.user(options.archive.view())
+  let version = run versionOf(&archive)
+  let work = run Place.user(options.work.view())
+  run Place.fresh(&work, b"windows verify")
+  let system = match move run HostInput.variableNamed("SystemRoot") {
+    Option<Bytes>.Some { value } => run HostName.fromBytes(value.asSlice())
+    Option<Bytes>.None => {
+      fail run Problem.of(Reason.Usage, &[b"SystemRoot is not set"])
+    }
+  }
+  let mut setup = Setup {
+    repository: move repository,
+    archive: move archive,
+    version: move version,
+    release: run Path.join(&work, "release"),
+    programs: run Place.user(options.programs.view()),
+    llvm: run Llvm.beside(&run Place.user(options.clang.view())),
+    openssl: run Place.user(options.openssl.view()),
+    tar: run Path.resolve(&system, "System32/tar.exe"),
+    git: run found("git.exe"),
+    powershell: run Path.resolve(&system, "System32/WindowsPowerShell/v1.0/powershell.exe"),
+    pwsh: run found("pwsh.exe"),
+    work: run Path.fromBytes(Path.rawBytes(&work)),
+  }
+  setup.release = run ReleaseZip.unpack(&setup, &run Path.join(&work, "release"))
+  let mut handles = List<StepHandle>.make()
+  let mut names = List<String>.make()
+  let mut at = usize.ZERO
+  while at < GROUPS.length {
+    if CrossBuild.selected(options.only.view(), GROUPS[at]) {
+      run handles.append(
+        run Step.register(
+          GroupStep {
+            group: run String.copy(GROUPS[at]),
+            setup: run setup.within(&run Path.join(&work, GROUPS[at])),
+          },
+        ),
+      )
+      run names.append(run String.copy(GROUPS[at]))
+    }
+    at = at + usize.ONE
+  }
+  if handles.length() == usize.ZERO {
+    fail run Problem.of(Reason.Usage, &[b"--only names no group"])
+  }
+  let cache = run Path.resolve(&setup.repository, "ci/build/windows/verify")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let workers = NativeThread.processorCount()
+  let runner = (run Runner.make(
+    run Path.fromBytes(Path.rawBytes(&setup.repository)),
+    move cache,
+    b"silk-ci-windows-verify-v1",
+  )).parallelism(workers).memory(usize.toU64(workers) * 2147483648)
+  let execution = run runner.execute(handles.asSlice(), true)
+  let outputs = execution.outputs.asSlice()
+  let held = names.asSlice()
+  let mut failed = Bytes.make()
+  at = usize.ZERO
+  while at < outputs.length {
+    let verdict = run FileSystem.readFile(&run Path.join(&outputs[at], VERDICT_FILE))
+    let text = verdict.asSlice()
+    let mut line = run Line.of(held[at].ownedUtf8Bytes())
+    if text.length >= 4 && Slice.view<u8>(text, usize.ZERO, 4) == b"pass" {
+      run line.text(b": passed")
+      run Place.say(line.view())
+    } else {
+      run line.text(b": FAILED")
+      run Place.say(line.view())
+      run Place.say(Slice.view<u8>(text, usize.add(0, 5), text.length - usize.add(0, 5)))
+      run failed.append(b" ")
+      run failed.append(held[at].ownedUtf8Bytes())
+    }
+    at = at + usize.ONE
+  }
+  if failed.length() > usize.ZERO {
+    fail run Problem.of(Reason.StageFailed, &[b"windows verify groups failed:", failed.asSlice()])
+  }
+}
+
+// The release version the archive's name `silk-<version>-x86_64-pc-windows-msvc.zip` names.
+effect fn versionOf(archive: &Path) -> String
+  ! Problem | OutOfMemoryError
+  ? &mut Allocator {
+  let name = archive.name() |> Option<string>.unwrapOr("")
+  let suffix = "-x86_64-pc-windows-msvc.zip"
+  if !String.startsWith(name, "silk-") || !String.endsWith(name, suffix)
+    || String.byteLength(name) <= String.byteLength(suffix) + 5 {
+    fail run Problem.of(
+      Reason.Usage,
+      &[b"the archive is not silk-<version>-x86_64-pc-windows-msvc.zip"],
+    )
+  }
+  return run String.copy(
+    String.slice(name, usize.add(0, 5), String.byteLength(name) - String.byteLength(suffix) - 5),
+  )
+}
+
+// The first `name` in a directory on `PATH`.
+effect fn found(name: string) -> Path
+  ! Problem | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut Allocator {
+  let path = match move run HostInput.variableNamed("PATH") {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  let entries = path.asSlice()
+  let mut start = usize.ZERO
+  while start <= entries.length {
+    let mut end = start
+    while end < entries.length && entries[end] != 59 {
+      end = end + usize.ONE
+    }
+    if end > start {
+      let directory = Slice.view<u8>(entries, start, end - start)
+      let parsed = run Effect.result(HostName.fromBytes(directory))
+      if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move parsed {
+        let candidate = run Path.join(&value, name)
+        if run FileSystem.exists(&candidate) {
+          return move candidate
+        }
+      }
+    }
+    start = end + usize.ONE
+  }
+  fail run Problem.of(Reason.Usage, &[b"no ", String.utf8Bytes(name), b" is on PATH"])
+}

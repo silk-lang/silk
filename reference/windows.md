@@ -20,7 +20,9 @@ directory to your user `PATH`. Administrator privileges are unnecessary.
 Set `SILK_RELEASE` to an exact tag such as `v1.2.3`, or use `SILK_CHANNEL=dev` for the latest
 published development release. The default channel prefers a stable release and falls back
 to development releases only before a stable release exists. `GITHUB_TOKEN` is optional and
-is sent only to the GitHub API.
+is sent only to the GitHub API. `SILK_RELEASE_API` names a mirror of the releases API at
+`https://api.github.com/repos/silk-lang/silk`; the installer then reads releases from the mirror,
+sends it no token, and downloads only assets the mirror's own origin serves.
 
 Before running downloaded code, the installer verifies the ZIP's SHA-256 against GitHub's
 asset metadata. If `minisign` is installed, it also requires a valid release-key signature and
