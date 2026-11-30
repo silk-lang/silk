@@ -4,6 +4,24 @@ Selfhost CI (`.github/workflows/selfhost.yml`) runs on every push to a pull requ
 newer push cancels the PR's older run. A branch without a pull request into `main`, such as the
 head of a stack, runs it only when someone dispatches the workflow on that branch (below).
 
+A pull request's run must finish in under 20 minutes. A draft pull request skips the release
+archives (`release-cross.yml`); marking it ready runs them on the same head, and GitHub refuses to
+merge a draft. A ready pull request checks each target's sensitive subset of the corpus and a sample
+of the flow walk; publishing runs, and dispatches with `full` left on, check everything.
+
+Every check is a task or test of the `ci` package (`ci/`), built and run by the pinned seed, so a
+compiler under test never builds its own judge; workflow steps are one-line task invocations. The
+`Preflight` job runs beside the N1 build and needs no compiler from the commit: it runs the static
+checks of the checkout, the `ci` package's tests and the formatter safety gate, and cancels the run
+when one fails. Run the same static checks before pushing:
+
+```sh
+"$SILK_SEED" task --manifest-path ci/silk.toml --stdlib stdlib --progress never preflight
+```
+
+After changing a standard-library doc comment, regenerate `reference/stdlib` with N1 or an
+installed silk (`silk doc-reference --stdlib-root stdlib --output reference/stdlib`); CI checks it.
+
 A push to `main` does not run the gate: the merged PR already passed it. Main runs the gate only to
 publish (the nightly dev release, a dispatched release, or the merge of the stable release PR).
 
@@ -32,9 +50,13 @@ gh api -X POST repos/silk-lang/silk/actions/workflows/selfhost.yml/dispatches \
   -f ref=<branch> -f 'inputs[release]=none'
 ```
 
+A dispatch checks every target's whole corpus and flow walk by default; add
+`-F 'inputs[full]=false'` to run what a ready pull request runs.
+
 It prints nothing on success (HTTP 204). With the GitHub MCP server, call `actions_run_trigger`
 with `method: run_workflow`, `owner: silk-lang`, `repo: silk`,
-`workflow_id: selfhost.yml`, `ref: <branch>` and `inputs: {"release": "none"}`.
+`workflow_id: selfhost.yml`, `ref: <branch>` and `inputs: {"release": "none"}` (add `"full": false`
+for the pull-request subset).
 
 Never pass `release: dev` or `release: stable` on a branch; those modes only apply on `main`.
 
@@ -57,8 +79,8 @@ gh api -X POST repos/silk-lang/silk/actions/runs/<run id>/cancel
 ## Release archives
 
 Every release archive is built on Linux. Selfhost invokes `release-cross.yml` with N1 and the
-immutable source snapshot. Its `cross` matrix runs the ci package's `release build` task with N1, one
-job per target (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+immutable source snapshot. Its `cross-<target>` jobs run the ci package's `release build` task with
+N1, one job per target (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), with no SDK or sysroot: Linux and macOS links use
 Silk's own glibc and libSystem stubs, Windows links its own import libraries. On publishing runs
 the `compiler-profile` job trains a profile first and every compiler but Windows is optimized by
@@ -71,9 +93,10 @@ N1 emitted on Linux. Apple Silicon and Windows also rebuild the silk tool, which
 archive's bytes: that one link proves the link is deterministic and takes nothing from the host. A
 difference is a determinism bug in the compiler or its link: fix it, never compare around it. The
 runner then smokes the archive and runs the corpus with the release compiler. Intel macOS runs a
-corpus cross-built on Linux, because its libSystem stubs differ from Apple Silicon's. Windows also
+corpus cross-built on Linux, because its libSystem stubs differ from Apple Silicon's. Each target's
+check waits only for its own archive. Windows also
 runs the Windows runtime fixtures and the installers. Publication signs (`pack sign`) and
-publishes (`release publish`) the cross-built archives only after every verification passes; each
+publishes (`publication publish`) the cross-built archives only after every verification passes; each
 target's receipt and seed candidate come from its verification.
 
 CI uses the x86-64 Linux seed to cross-build every target. Developers building from source use
