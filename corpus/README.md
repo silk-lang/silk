@@ -105,10 +105,14 @@ headers and the harness's own source, so a rerun with nothing changed builds and
 case that did not pass is never reused.
 
 `corpus build` builds the selected programs for another target into a bundle: one directory per
-case with `contract.json` and one directory per profile holding the program. `corpus judge` runs a
-bundle on the machine of its target, and `corpus run --keep <dir>` keeps the self-contained programs
-of a host run in the same layout. A bundle's `native-only.txt` names the selected cases that need
-target headers or libraries; run them on the target with `corpus run --cases @<bundle>/native-only.txt`.
+case with `contract.json` and one directory per profile holding the program, and `cases.txt`
+listing the cases it holds. `corpus judge` runs a bundle on the machine of its target, and
+`corpus run --keep <dir>` keeps the self-contained programs of a host run in the same layout.
+`corpus judge` and `corpus inspect-glibc` fail unless the bundle holds exactly the cases its
+`cases.txt` lists, and at least one. `--out` and `--keep` replace only an empty directory or an
+earlier bundle; they refuse any other path. A bundle's `native-only.txt` names the selected cases
+that need target headers or libraries; run them on the target with
+`corpus run --cases @<bundle>/native-only.txt`.
 
 ## Pinned track
 
