@@ -134,6 +134,115 @@ const program = Effect.gen(function* () {
     assert.equal(yield* stripped(reparsed), yield* stripped(binary), `the ${backend} module's text reads back to the module`)
   }
   {
+    // A wasm32 build uses WebAssembly SIMD by default, and one that selects CPU model `generic`
+    // builds the same program without it, for engines that lack SIMD. Both print as text that
+    // reads back to the module.
+    yield* fs.writeFileString(
+      join(directory, 'main.silk'),
+      [
+        'import silk.text.byte_search',
+        'import silk.core.option { Option }',
+        '',
+        'pub fn main() -> i32 {',
+        '  let text = b"GET / HTTP/1.1\\r\\nHost: example.com\\r\\n"',
+        '  let end = match byte_search.findSlice(text, b"\\r\\n") {',
+        '    Option<usize>.Some { value } => value',
+        '    Option<usize>.None => { return 1 }',
+        '  }',
+        '  if end != 14 || byte_search.count(text, 10) != 2 { return 2 }',
+        '  return 7',
+        '}',
+        '',
+      ].join('\n'),
+    )
+    const direct = { ...env, SILK_CLANG: '/nonexistent' }
+    // The module's instructions as text, without its custom sections.
+    const printed = Effect.fnUntraced(function* (module: string) {
+      const bare = `${module}.stripped`
+      const strip = yield* invoke(wasmTools, ['strip', '--all', module, '-o', bare])
+      assert.equal(strip.status, 0, strip.stderr.toString())
+      const shown = yield* invoke(wasmTools, ['print', bare])
+      assert.equal(shown.status, 0, shown.stderr.toString())
+      return shown.stdout.toString()
+    })
+    const vectors = join(directory, 'vectors.wasm')
+    const vectorBuild = yield* build('wasm32-wasip1', vectors, ['--backend', 'direct', '--optimization', 'speed'], direct)
+    assert.equal(vectorBuild.status, 0, vectorBuild.stderr.toString())
+    const vectorRun = yield* invoke(wasmtime, ['run', vectors])
+    assert.equal(vectorRun.status, 7, vectorRun.stderr.toString())
+    assert.match(yield* printed(vectors), /\bi8x16\.eq\b/, 'the default wasm32 build compares sixteen bytes at once')
+    const vectorText = join(directory, 'vectors.wat')
+    const vectorEmit = yield* build(
+      'wasm32-wasip1',
+      vectorText,
+      ['--backend', 'direct', '--optimization', 'speed', '--emit', 'wasm-text'],
+      direct,
+    )
+    assert.equal(vectorEmit.status, 0, vectorEmit.stderr.toString())
+    const reparsed = join(directory, 'vectors.reparsed.wasm')
+    const parsed = yield* invoke(wasmTools, ['parse', vectorText, '-o', reparsed])
+    assert.equal(parsed.status, 0, parsed.stderr.toString())
+    assert.equal(yield* printed(reparsed), yield* printed(vectors), 'SIMD instructions print as text that reads back to the module')
+    const tasks = join(directory, 'tasks.silk')
+    yield* fs.writeFileString(
+      tasks,
+      [
+        'import silk.build.graph { BuildError, Compilation, Options }',
+        'import silk.build.step { Deferred }',
+        'import silk.build.tasks { Standard, StandardError }',
+        'import silk.cli.command { Command, CommandLine, Opt }',
+        'import silk.cli.task { Task, TaskSet }',
+        'import silk.mem.allocator { Allocator }',
+        'import silk.system.child_process { ChildProcess }',
+        'import silk.system.filesystem { FileSystem }',
+        'import silk.system.host_input { HostInput }',
+        'import silk.text.string { String }',
+        '',
+        'union Tasks { Build { pub options: Options, pub out: String } }',
+        '',
+        'impl CommandLine for Tasks {',
+        '  static fn command() -> Command<Tasks> {',
+        '    return Command<Tasks>.make("tasks", "Build for engines without SIMD")',
+        '      |> Command.variant("Build", "Build the program")',
+        '      |> Command.flatten("options")',
+        '      |> Command.option("out", Opt.about("Also copy the program to this directory"))',
+        '  }',
+        '}',
+        '',
+        'effect fn compilation(options: &Options) -> Compilation',
+        '  ! BuildError',
+        '  ? &mut Allocator | &mut FileSystem | &mut HostInput {',
+        '  let base = run Compilation.fromPackage(options)',
+        '  return run base.cpu(run Deferred<String>.value(run String.copy("generic")))',
+        '}',
+        '',
+        'impl TaskSet for Tasks {',
+        '  effect fn perform(self: Tasks) -> ()',
+        '    ! StandardError',
+        '    ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {',
+        '    match move self {',
+        '      Tasks.Build { options, out } => run Standard.build(run compilation(&options), out.view())',
+        '    }',
+        '  }',
+        '}',
+        '',
+        'pub effect fn main() -> i32 ? &mut HostInput { return run Task.main<Tasks>() }',
+        '',
+      ].join('\n'),
+    )
+    const generic = yield* invoke(
+      compiler,
+      ['build', '--target', 'wasm32-wasip1', '--backend', 'direct', '--optimization', 'speed', '--stdlib', join(repo, 'stdlib')],
+      { env: direct },
+    )
+    assert.equal(generic.status, 0, generic.stderr.toString())
+    const scalar = join(directory, 'build/wasm32-wasip1/release/wasi-test.wasm')
+    const scalarRun = yield* invoke(wasmtime, ['run', scalar])
+    assert.equal(scalarRun.status, 7, scalarRun.stderr.toString())
+    assert.doesNotMatch(yield* printed(scalar), /v128|i8x16/, 'CPU model generic builds the program without SIMD')
+    yield* fs.remove(tasks)
+  }
+  {
     // A non-wasm target has no module to print.
     const refused = yield* invoke(compiler, ['build', 'main.silk', '-o', join(directory, 'native.wat'), '--emit', 'wasm-text',
       '--stdlib', join(repo, 'stdlib')])

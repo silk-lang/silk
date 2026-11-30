@@ -10,9 +10,10 @@ Use these functions instead of a byte-by-byte loop when scanning text or binary 
 example to find the end of a line, a delimiter or a header name.
 
 ## Details
-On CPUs with 128-bit vectors (x86-64, AArch64, and wasm32 with `simd128`), each function
-compares sixteen bytes at a time with `silk.simd.u8x16` and finishes the last bytes one by
-one. Elsewhere it is a plain loop. The results are the same everywhere; only the speed
+On CPUs with 128-bit vectors (x86-64, AArch64, and wasm32 with `simd128`, which a wasm32
+build has unless it selects CPU model `generic`), each function compares sixteen bytes at a
+time with `silk.simd.u8x16` and finishes the last bytes one by one. Elsewhere it is a plain
+loop. The results are the same everywhere; only the speed
 differs. [`findSlice`](#findSlice) filters candidates by the first and last byte of the needle, then
 compares the whole needle at each candidate.
 

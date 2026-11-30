@@ -59,8 +59,10 @@ Returns `true` if the target CPU executes 128-bit vectors in hardware.
 
 ### Details
 
-This is always `true` on x86-64 and AArch64. On wasm32 it is `true` only with the `simd128`
-feature; without it, vector operations compile to scalar code.
+This is always `true` on x86-64 and AArch64. On wasm32 it is `true` with the `simd128`
+feature, which the default CPU model `generic-simd128` selects. A wasm32 build with CPU model
+`generic` and without `simd128`, made for engines without WebAssembly SIMD, has no hardware
+vectors: there it is `false`, and vector operations compile to scalar code.
 
 
 Category: SIMD.

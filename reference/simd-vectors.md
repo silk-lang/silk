@@ -393,7 +393,7 @@ one vector register in both directions. LLVM vector-typed lanes implement both c
 | x86-64 | 256 bits | `avx` |
 | x86-64 | 512 bits | `avx512f` |
 | AArch64 | 64 and 128 bits | `neon` (always) |
-| wasm32 | 128 bits | `simd128` |
+| wasm32 | 128 bits | `simd128` (by default; not with CPU model `generic`) |
 
 **Boundary:** A mask has no C type and does not cross. A callback pointer type takes no vector. The
 profile decides the register, not the function: a function compiled with `@features` (SIMD-009) passes

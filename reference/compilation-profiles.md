@@ -245,21 +245,19 @@ implies `avx512bw`, and `aes`, `pclmul` and `sha` imply `sse2`; on AArch64 `cryp
 `fp-armv8`; on wasm32 `relaxed-simd` implies `simd128`. `profileContains("cpu-features", f)`
 answers for the closed set.
 
-The default CPU model is `x86-64` on x86-64, `apple-m1` on `aarch64-apple-darwin` and `generic`
-elsewhere. `x86-64` and `generic` guarantee only the baseline; `apple-m1`, the oldest CPU of an
-AArch64 Mac, also guarantees `aes`, `crc`, `crypto`, `dotprod`, `fullfp16`, `lse`, `rdm`, `sha2` and
-`sha3`. x86-64 also admits the microarchitecture levels `x86-64-v2` (`cx16`, `popcnt`, `sse3`,
-`sse4.1`, `sse4.2`, `ssse3`), `x86-64-v3` (v2 with `avx`, `avx2`, `bmi`, `bmi2`, `f16c`, `fma`,
-`lzcnt`, `movbe`, `xsave`) and `x86-64-v4` (v3 with `avx512bw`, `avx512cd`, `avx512dq`, `avx512f`,
-`avx512vl`). A native build always names its model to Clang, and a ThinLTO link generates code for the same
-model and features.
-
-At the command-line edge, `--cpu native` asks the machine that runs the compiler, through
-`silk.simd.cpu`, and adds each catalog feature it has to the compilation CPU features; the model stays the default.
-The frozen profile therefore names a concrete feature list, and two machines with the same
-features share caches. Only the compiler's own target can be native; another target with
-`native` is an unsupported combination of CPU selection. `InitialProfile.freeze` itself never
-reads the host.
+The default CPU model is `x86-64` on x86-64, `apple-m1` on `aarch64-apple-darwin`,
+`generic-simd128` on `wasm32-unknown-unknown`, `wasm32-wasip1` and `wasm32-wasip2`, and `generic`
+on `aarch64-unknown-linux-gnu` and `wasm64-unknown-unknown`. `x86-64` and `generic` guarantee only
+the baseline, which on WebAssembly is no feature; `generic-simd128` guarantees `simd128`;
+`apple-m1`, the oldest CPU of an AArch64 Mac, also guarantees `aes`, `crc`, `crypto`, `dotprod`,
+`fullfp16`, `lse`, `rdm`, `sha2` and `sha3`. x86-64 also admits the microarchitecture levels
+`x86-64-v2` (`cx16`, `popcnt`, `sse3`, `sse4.1`, `sse4.2`, `ssse3`), `x86-64-v3` (v2 with `avx`,
+`avx2`, `bmi`, `bmi2`, `f16c`, `fma`, `lzcnt`, `movbe`, `xsave`) and `x86-64-v4` (v3 with
+`avx512bw`, `avx512cd`, `avx512dq`, `avx512f`, `avx512vl`). Every WebAssembly target also admits
+`generic`: a wasm32 build that must run on engines without WebAssembly SIMD sets `cpu = "generic"`.
+A native build always names its model to Clang, and a ThinLTO link generates code for the same
+model and features. A WebAssembly model is a Silk name that never reaches Clang; the build names
+each feature of the frozen set to Clang instead.
 
 ## PROFILE-007 — Profile-guided optimization
 
