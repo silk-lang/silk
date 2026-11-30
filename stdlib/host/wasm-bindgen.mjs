@@ -109,6 +109,15 @@ function sanitizeIdent(str) {
   return str.replace(/[^A-Za-z0-9_]/g, "_");
 }
 
+function toPascalCase(str) {
+  const parts = String(str)
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean);
+  if (parts.length === 0) return "Module";
+  const joined = parts.map((p) => p[0].toUpperCase() + p.slice(1)).join("");
+  return /^[0-9]/.test(joined) ? `_${joined}` : joined;
+}
+
 function moduleImportPath(modPath) {
   let clean = modPath.replace(/\.silk$/, "");
   if (clean.startsWith("src/")) clean = clean.slice(4);
@@ -735,7 +744,7 @@ function analyzeInterface(manifest, exportModule, tracing) {
 
   // Build semantic ABI object (ZERO docs, ZERO TS-only options!).
   const semanticAbi = {
-    version: 1,
+    version: 2,
     target: manifest.target,
     exportModule: targetModule.path,
     tracing,
@@ -877,6 +886,10 @@ function generateSilkGlue(model) {
     monoClock: false,
     u32: false,
     i32: false,
+    u64: false,
+    i64: false,
+    f32: false,
+    f64: false,
     i8: false,
     i16: false,
     u8: false,
@@ -1017,6 +1030,49 @@ function generateSilkGlue(model) {
     }
   }
 
+  function emitScalarBits(prim, expr) {
+    switch (prim) {
+      case "bool":
+        return { kind: "32", expr: `(if ${expr} { 1 } else { 0 })` };
+      case "u8":
+      case "u16":
+      case "u32":
+      case "usize":
+        return { kind: "32", expr: convertToC(prim, expr) };
+      case "i8":
+      case "i16":
+      case "i32":
+      case "isize":
+        usedStd.i32 = true;
+        return { kind: "32", expr: `i32.wrappingToU32(${convertToC(prim, expr)})` };
+      case "f32":
+        usedStd.f32 = true;
+        return { kind: "32", expr: `f32.toBits(${expr})` };
+      case "u64":
+        return { kind: "64", expr };
+      case "i64":
+        usedStd.i64 = true;
+        return { kind: "64", expr: `i64.wrappingToU64(${expr})` };
+      case "f64":
+        usedStd.f64 = true;
+        return { kind: "64", expr: `f64.toBits(${expr})` };
+      default:
+        fail(`unsupported scalar return primitive: '${prim}'`);
+    }
+  }
+
+  function emitWriteOkLinesForRet(indent, ret, valVar) {
+    if (ret.lane === "scalar") {
+      usedStd.tagOk = true;
+      const bits = emitScalarBits(ret.primitive, valVar);
+      if (bits.kind === "32") {
+        return [`${indent}BridgeRuntime.writeScalar32(outPtr, TAG_OK, ${bits.expr})`];
+      }
+      return [`${indent}BridgeRuntime.writeScalar64(outPtr, TAG_OK, ${bits.expr})`];
+    }
+    return emitWriteOkLines(indent, ret, valVar, silkTypeExpr, usedStd);
+  }
+
   const thunkBlocks = [];
 
   function emitMakeHeaderLines(indent, ret, valVar) {
@@ -1024,6 +1080,13 @@ function generateSilkGlue(model) {
     usedStd.tagOk = true;
     if (ret.lane === "unit") {
       return [`${indent}drop ${valVar}`, `${indent}return ResultHeader { tag: TAG_OK, ptr: 0, len: 0, cap: 0 }`];
+    }
+    if (ret.lane === "scalar") {
+      const bits = emitScalarBits(ret.primitive, valVar);
+      if (bits.kind === "32") {
+        return [`${indent}return BridgeRuntime.makeScalar32Header(TAG_OK, ${bits.expr})`];
+      }
+      return [`${indent}return BridgeRuntime.makeScalar64Header(TAG_OK, ${bits.expr})`];
     }
     if (ret.lane === "resource_handle") {
       usedStd.allocator = true;
@@ -1866,13 +1929,13 @@ function generateSilkGlue(model) {
     if (innerErrTypes.length === 0) {
       // No failure possible inside inner block.
       lines.push(`      let __val = run ${innerExpr} ${pipeChain.join(" ")}`);
-      lines.push(...emitWriteOkLines("      ", callable.ret, "__val", silkTypeExpr, usedStd));
+      lines.push(...emitWriteOkLinesForRet("      ", callable.ret, "__val"));
     } else {
       const innerErrStr = innerErrTypes.join(" | ");
       lines.push(`      let __outcome = run Effect.result(${innerExpr}) ${pipeChain.join(" ")}`);
       lines.push(`      match move __outcome {`);
       lines.push(`        Result<${innerOkType}, ${innerErrStr}>.Success { value: __val } => {`);
-      lines.push(...emitWriteOkLines("          ", callable.ret, "__val", silkTypeExpr, usedStd));
+      lines.push(...emitWriteOkLinesForRet("          ", callable.ret, "__val"));
       lines.push(`        }`);
       lines.push(`        Result<${innerOkType}, ${innerErrStr}>.Failure { error: __err } => {`);
       if (innerErrTypes.length === 1) {
@@ -1993,6 +2056,10 @@ function generateSilkGlue(model) {
   if (usedStd.u8) imports.push(`import silk.num.u8`);
   if (usedStd.u16) imports.push(`import silk.num.u16`);
   if (usedStd.u32) imports.push(`import silk.num.u32`);
+  if (usedStd.u64) imports.push(`import silk.num.u64`);
+  if (usedStd.i64) imports.push(`import silk.num.i64`);
+  if (usedStd.f32) imports.push(`import silk.num.f32`);
+  if (usedStd.f64) imports.push(`import silk.num.f64`);
   if (usedStd.usize) imports.push(`import silk.num.usize`);
   if (usedStd.dict) imports.push(`import silk.schema.schema { Dictionary }`);
   if (usedStd.monoClock) imports.push(`import silk.system.monotonic_clock { MonotonicClock }`);
@@ -2291,6 +2358,9 @@ function tsTypeFor(ty, nominalsById, resourceNameOverride) {
 
 function generateCoreTs(model) {
   const { nominalsById, functions, resources, schemaNominals, abiHash, hasAsync, hasDeferred, hasStream, tracingLive } = model;
+  const needsOutSlot =
+    functions.some((f) => f.usesResultHeader) ||
+    resources.some((r) => r.methods.some((m) => m.usesResultHeader));
 
   const typeDecls = [];
   const codecDecls = [];
@@ -2516,11 +2586,37 @@ function generateCoreTs(model) {
 
   // Generate low-level call wrappers on `WasmRuntime` for every function & resource method.
   const runtimeCallMethods = [];
-  function decodeOkExprFor(ret, ptrVar, lenVar, payloadVar) {
+  function decodeOkExprFor(ret, ptrVar, lenVar, payloadVar, inlineScalar = true) {
     if (ret.lane === "unit") return "undefined";
     if (ret.lane === "resource_handle") return `{ slot: ${ptrVar}, gen: ${lenVar} }`;
     if (ret.lane === "string_owned" || ret.lane === "string_ref") return `UTF8_DECODER.decode(${payloadVar})`;
     if (ret.lane === "bytes_owned") return payloadVar;
+    if (inlineScalar && ret.lane === "scalar") {
+      switch (ret.primitive) {
+        case "bool":
+          return `(${ptrVar} !== 0)`;
+        case "i8":
+        case "i16":
+        case "i32":
+        case "isize":
+          return `(${ptrVar} | 0)`;
+        case "u8":
+        case "u16":
+        case "u32":
+        case "usize":
+          return `(${ptrVar} >>> 0)`;
+        case "f32":
+          return `u32ToF32(${ptrVar})`;
+        case "u64":
+          return `((BigInt(${lenVar} >>> 0) << 32n) | BigInt(${ptrVar} >>> 0))`;
+        case "i64":
+          return `BigInt.asIntN(64, (BigInt(${lenVar} >>> 0) << 32n) | BigInt(${ptrVar} >>> 0))`;
+        case "f64":
+          return `u32PairToF64(${ptrVar}, ${lenVar})`;
+        default:
+          break;
+      }
+    }
     return `(() => { const dec = new MsgpackDecoder(${payloadVar}); return ${decodeExpr(ret.type, "dec")}; })()`;
   }
 
@@ -2587,14 +2683,77 @@ function generateCoreTs(model) {
       }
     }
 
-    // 4. Enter call depth, allocate input buffers (slab at depth 0, alloc/free at depth > 0), invoke WASM.
+    // 4. Enter call depth, allocate input buffers (zero-copy for memory-resident &[u8], slab at depth 0, alloc/free at depth > 0), invoke WASM.
     lines.push(`    const isTopLevel = this.#depth === 0;`);
     lines.push(`    const tempAllocs: [number, number, number][] = [];`);
     lines.push(`    this.#depth++;`);
     lines.push(`    try {`);
-    if (bufParams.length > 0 || c.usesResultHeader) {
-      if (bufParams.length > 0) {
-        lines.push(`      let totalIn = ${c.usesResultHeader ? 16 : 0};`);
+    if (c.usesResultHeader) {
+      lines.push(`      let outPtr = 0;`);
+      lines.push(`      if (isTopLevel) {`);
+      lines.push(`        outPtr = this.#outSlotPtr;`);
+      lines.push(`      } else {`);
+      lines.push(`        outPtr = this.#alloc(16, 4);`);
+      lines.push(`        tempAllocs.push([outPtr, 16, 4]);`);
+      lines.push(`      }`);
+    }
+    if (bufParams.length === 1 && c.params[bufParams[0]].lane === "bytes_ref") {
+      const idx = bufParams[0];
+      lines.push(`      let ptr${idx} = 0;`);
+      lines.push(`      if (buf${idx}.byteLength > 0) {`);
+      lines.push(`        if (buf${idx}.buffer === this.#memory.buffer) {`);
+      lines.push(`          ptr${idx} = buf${idx}.byteOffset;`);
+      lines.push(`        } else {`);
+      lines.push(`          if (isTopLevel) {`);
+      lines.push(`            ptr${idx} = this.#reserveSlab(buf${idx}.byteLength);`);
+      lines.push(`          } else {`);
+      lines.push(`            ptr${idx} = this.#alloc(buf${idx}.byteLength, 4);`);
+      lines.push(`            tempAllocs.push([ptr${idx}, buf${idx}.byteLength, 4]);`);
+      lines.push(`          }`);
+      lines.push(`          this.#memU8().set(buf${idx}, ptr${idx});`);
+      lines.push(`        }`);
+      lines.push(`      }`);
+    } else if (bufParams.length > 0) {
+      const hasBytesRef = bufParams.some((i) => c.params[i].lane === "bytes_ref");
+      if (hasBytesRef) {
+        lines.push(`      const curMemBuf = this.#memory.buffer;`);
+        lines.push(`      let anyDirect = false;`);
+        lines.push(`      let totalIn = 0;`);
+        for (const i of bufParams) {
+          if (c.params[i].lane === "bytes_ref") {
+            lines.push(`      let direct${i} = false;`);
+            lines.push(`      let ptr${i} = 0;`);
+            lines.push(`      if (buf${i}.byteLength > 0 && buf${i}.buffer === curMemBuf) {`);
+            lines.push(`        direct${i} = true;`);
+            lines.push(`        anyDirect = true;`);
+            lines.push(`        ptr${i} = buf${i}.byteOffset;`);
+            lines.push(`      } else {`);
+            lines.push(`        totalIn += buf${i}.byteLength;`);
+            lines.push(`      }`);
+          } else {
+            lines.push(`      let ptr${i} = 0;`);
+            lines.push(`      totalIn += buf${i}.byteLength;`);
+          }
+        }
+        lines.push(`      let basePtr = 0;`);
+        lines.push(`      if (totalIn > 0) {`);
+        lines.push(`        if (isTopLevel && !anyDirect) {`);
+        lines.push(`          basePtr = this.#reserveSlab(totalIn);`);
+        lines.push(`        } else {`);
+        lines.push(`          basePtr = this.#alloc(totalIn, 4);`);
+        lines.push(`          tempAllocs.push([basePtr, totalIn, 4]);`);
+        lines.push(`        }`);
+        lines.push(`      }`);
+        lines.push(`      let cursor = basePtr;`);
+        for (const i of bufParams) {
+          if (c.params[i].lane === "bytes_ref") {
+            lines.push(`      if (!direct${i} && buf${i}.byteLength > 0) { ptr${i} = cursor; this.#memU8().set(buf${i}, ptr${i}); cursor += buf${i}.byteLength; }`);
+          } else {
+            lines.push(`      if (buf${i}.byteLength > 0) { ptr${i} = cursor; this.#memU8().set(buf${i}, ptr${i}); cursor += buf${i}.byteLength; }`);
+          }
+        }
+      } else {
+        lines.push(`      let totalIn = 0;`);
         for (const i of bufParams) {
           lines.push(`      totalIn += buf${i}.byteLength;`);
         }
@@ -2606,21 +2765,10 @@ function generateCoreTs(model) {
         lines.push(`        tempAllocs.push([basePtr, totalIn, 4]);`);
         lines.push(`      }`);
         lines.push(`      let cursor = basePtr;`);
-        if (c.usesResultHeader) {
-          lines.push(`      const outPtr = cursor; cursor += 16;`);
-        }
         for (const i of bufParams) {
           lines.push(`      const ptr${i} = cursor;`);
           lines.push(`      if (buf${i}.byteLength > 0) { this.#memU8().set(buf${i}, ptr${i}); cursor += buf${i}.byteLength; }`);
         }
-      } else if (c.usesResultHeader) {
-        lines.push(`      let outPtr = 0;`);
-        lines.push(`      if (isTopLevel) {`);
-        lines.push(`        outPtr = this.#reserveSlab(16);`);
-        lines.push(`      } else {`);
-        lines.push(`        outPtr = this.#alloc(16, 4);`);
-        lines.push(`        tempAllocs.push([outPtr, 16, 4]);`);
-        lines.push(`      }`);
       }
     }
 
@@ -2746,17 +2894,17 @@ function generateCoreTs(model) {
 
     if (isStream) {
       const itemTs = tsTypeFor(c.ret.type, nominalsById);
-      const itemDecExpr = decodeOkExprFor(c.ret, "0", "0", "raw");
+      const itemDecExpr = decodeOkExprFor(c.ret, "0", "0", "raw", false);
       runtimeCallMethods.push(
         [
           `  async pull_${baseId}(slot: number, gen: number, maxItems = 16): Promise<StreamPullResult<${itemTs}>> {`,
           `    const chunk = await this.pullStreamRaw(slot, gen, maxItems);`,
           `    if (chunk.kind === "end") return { kind: "end" };`,
           `    if (chunk.kind === "error") return chunk;`,
-          `    const items: ${itemTs}[] = new Array(chunk.items.length);`,
+          `    const items: ${itemTs}[] = [];`,
           `    for (let i = 0; i < chunk.items.length; i++) {`,
           `      const raw = chunk.items[i]!;`,
-          `      items[i] = ${itemDecExpr};`,
+          `      items.push(${itemDecExpr});`,
           `    }`,
           `    return { kind: "items", items };`,
           `  }`,
@@ -3151,6 +3299,8 @@ function formatHex128(hi: bigint, lo: bigint): string {
   #activeTracer: HostTraceBackend | null = null;
   #lastTracer: HostTraceBackend | null = null;
   #activeParent: (TraceContextData & { readonly existingSpan?: unknown }) | null = null;
+  #hasActiveTraceEntry = false;
+  #inTraceContext = false;
   #openSpans = new Map<bigint, OpenSpanEntry>();
   #nextSpanHandle = 1n;
   #pendingEventAttrs: { [key: string]: unknown } | null = null;
@@ -3353,16 +3503,19 @@ function formatHex128(hi: bigint, lo: bigint): string {
 
   #setTraceEntry(parent: (TraceContextData & { readonly existingSpan?: unknown }) | null): void {
     if (this.#poisoned || this.#closing || this.#disposed) return;
+    if (!parent && !this.#hasActiveTraceEntry) return;
     const fn = this.#exports.silk_wb_trace_set_entry as
       | ((hasParent: number, hi: bigint, lo: bigint, span: bigint, flags: number) => void)
       | undefined;
     if (typeof fn !== "function") return;
     if (!parent) {
+      this.#hasActiveTraceEntry = false;
       fn(0, 0n, 0n, 0n, 0);
       return;
     }
     const [hi, lo] = this.#traceIdToU128(parent.traceId);
     const sid = this.#spanIdToU64(parent.spanId);
+    this.#hasActiveTraceEntry = true;
     fn(1, hi, lo, sid, parent.sampled ? 1 : 0);
   }
 
@@ -3371,17 +3524,35 @@ function formatHex128(hi: bigint, lo: bigint): string {
     parent: (TraceContextData & { readonly existingSpan?: unknown }) | null,
     fn: () => T,
   ): T {
+    if (
+      backend === null &&
+      parent === null &&
+      !this.#hasActiveTraceEntry &&
+      this.#activeTracer === null &&
+      this.#activeParent === null
+    ) {
+      const prevInTrace = this.#inTraceContext;
+      this.#inTraceContext = true;
+      try {
+        return fn();
+      } finally {
+        this.#inTraceContext = prevInTrace;
+      }
+    }
     const prevTracer = this.#activeTracer;
     const prevParent = this.#activeParent;
+    const prevInTrace = this.#inTraceContext;
     this.#activeTracer = backend ?? this.#defaultTracer;
     if (backend !== null) this.#lastTracer = backend;
     this.#activeParent = parent;
+    this.#inTraceContext = true;
     this.#setTraceEntry(parent);
     try {
       return fn();
     } finally {
       this.#activeTracer = prevTracer;
       this.#activeParent = prevParent;
+      this.#inTraceContext = prevInTrace;
       this.#setTraceEntry(prevParent);
     }
   }
@@ -3447,7 +3618,9 @@ function formatHex128(hi: bigint, lo: bigint): string {
       };
     }
     const sampled = parent ? parent.sampled : true;
-    const backend = this.#activeTracer ?? this.#lastTracer ?? this.#defaultTracer;
+    const backend = this.#inTraceContext
+      ? (this.#activeTracer ?? this.#defaultTracer)
+      : (this.#lastTracer ?? this.#defaultTracer);
     const view = this.#memView();
     if (backend) {
       const span = backend.startSpan(name, kind, parent, sampled);
@@ -3573,6 +3746,18 @@ export const ABI_HASH = ${abiHash.toString()}n;
 export const UTF8_ENCODER = new TextEncoder();
 export const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const EMPTY_U8 = new Uint8Array(0);
+const SCALAR_SCRATCH = new DataView(new ArrayBuffer(8));
+
+function u32ToF32(bits: number): number {
+  SCALAR_SCRATCH.setUint32(0, bits >>> 0, true);
+  return SCALAR_SCRATCH.getFloat32(0, true);
+}
+
+function u32PairToF64(lo: number, hi: number): number {
+  SCALAR_SCRATCH.setUint32(0, lo >>> 0, true);
+  SCALAR_SCRATCH.setUint32(4, hi >>> 0, true);
+  return SCALAR_SCRATCH.getFloat64(0, true);
+}
 
 export class SilkWasmError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -3606,7 +3791,8 @@ export class DisposedHandleError extends SilkWasmError {}
 export class ForeignHandleError extends SilkWasmError {}
 
 export interface InstantiateOptions {
-  readonly extraImports?: WebAssembly.Imports;${tracingLive ? "\n  readonly tracer?: HostTraceBackend | undefined;" : ""}
+  readonly extraImports?: WebAssembly.Imports;
+  readonly onInstantiate?: (instance: WebAssembly.Instance) => void;${tracingLive ? "\n  readonly tracer?: HostTraceBackend | undefined;" : ""}
 }
 
 export type WasmSource =
@@ -3987,11 +4173,16 @@ ${codecDecls.join("\n\n")}
 // ============================================================================
 
 export class WasmRuntime {
+  #instance!: WebAssembly.Instance;
   #exports!: WebAssembly.Exports;
   #memory!: WebAssembly.Memory;
   #buf: ArrayBuffer | null = null;
   #u8: Uint8Array | null = null;
   #view: DataView | null = null;
+  #outSlotPtr = 0;
+  #slabPtr = 0;
+  #slabCap = 0;
+  #slabBuf: ArrayBuffer | null = null;
   #depth = 0;
   #closing = false;
   #disposed = false;
@@ -4045,14 +4236,15 @@ ${traceInitBlock}
         instance = res.instance;
       } else {
         const bytes = await resp.arrayBuffer();
-        const res = await WebAssembly.instantiate(bytes, imports);
-        instance = res.instance;
+        const res = (await WebAssembly.instantiate(bytes, imports)) as WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance;
+        instance = "instance" in res ? res.instance : res;
       }
     } else {
-      const res = await WebAssembly.instantiate(source as BufferSource, imports);
-      instance = res.instance;
+      const res = (await WebAssembly.instantiate(source as BufferSource, imports)) as WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance;
+      instance = "instance" in res ? res.instance : res;
     }
 
+    rt.#instance = instance;
     rt.#exports = instance.exports;
     const mem = instance.exports.memory;
     if (!(mem instanceof WebAssembly.Memory)) {
@@ -4069,11 +4261,28 @@ ${traceInitBlock}
       throw new SilkAbiMismatchError(ABI_HASH, actualHash);
     }
 
+${needsOutSlot ? `    rt.#outSlotPtr = rt.#alloc(16, 4);\n    if (rt.#outSlotPtr === 0) throw new SilkDefectError("failed to allocate WASM result header slot");` : ""}
+    options?.onInstantiate?.(instance);
+
     return rt;
   }
 
+  get instance(): WebAssembly.Instance { return this.#instance; }
+  get memory(): WebAssembly.Memory { return this.#memory; }
+  get exports(): WebAssembly.Exports { return this.#exports; }
   get isPoisoned(): boolean { return this.#poisoned; }
   get isDisposed(): boolean { return this.#disposed || this.#closing; }
+
+  slabView(byteLength: number): Uint8Array {
+    this.assertAlive();
+    const size = byteLength >>> 0;
+    if (size === 0) return this.#memU8().subarray(0, 0);
+    if (this.#depth !== 0) {
+      throw new SilkDefectError("slabView() cannot be called re-entrantly while a WASM call is active");
+    }
+    const ptr = this.#reserveSlab(size);
+    return this.#memU8().subarray(ptr, ptr + size);
+  }
 
   #refreshMemory(): void {
     const cur = this.#memory.buffer;
@@ -4107,7 +4316,18 @@ ${traceInitBlock}
   }
 
   #reserveSlab(minBytes: number): number {
-    return ((this.#exports.silk_wb_slab_reserve as (m: number) => number)(minBytes)) >>> 0;
+    const cur = this.#memory.buffer;
+    if (this.#slabPtr !== 0 && minBytes <= this.#slabCap && this.#slabBuf === cur) {
+      return this.#slabPtr;
+    }
+    const ptr = ((this.#exports.silk_wb_slab_reserve as (m: number) => number)(minBytes)) >>> 0;
+    if (minBytes > 0 && ptr === 0) {
+      throw new SilkDefectError("WASM failed to reserve input slab of " + String(minBytes) + " bytes");
+    }
+    this.#slabPtr = ptr;
+    this.#slabCap = minBytes;
+    this.#slabBuf = this.#memory.buffer;
+    return ptr;
   }
 
   #readReport(): string {
@@ -4197,7 +4417,19 @@ ${traceCloseDisposeCall}
 
   #finalizeDispose(): void {
     this.#disposed = true;
+    this.#slabPtr = 0;
+    this.#slabCap = 0;
+    this.#slabBuf = null;
+    const outPtr = this.#outSlotPtr;
+    this.#outSlotPtr = 0;
     if (this.#poisoned) return;
+    if (outPtr !== 0) {
+      try {
+        this.#free(outPtr, 16, 4);
+      } catch {
+        // best-effort slot cleanup
+      }
+    }
     const shutdown = this.#exports.silk_wb_shutdown as (() => void) | undefined;
     if (typeof shutdown === "function") {
       try {
@@ -4355,7 +4587,7 @@ function generatePlainTsFacade(model, opts) {
     for (let i = 0; i < c.params.length; i++) {
       const p = c.params[i];
       if (isMethodOnHandle && i === 0 && c.receiver !== "none") {
-        callArgs.push(`this.#cell`);
+        callArgs.push(c.asyncKind === "stream" ? `selfCell` : `this.#cell`);
       } else if (p.lane === "resource_handle") {
         callArgs.push(`${argNames[i]}._cell`);
       } else {
@@ -4412,6 +4644,9 @@ function generatePlainTsFacade(model, opts) {
     if (c.asyncKind === "stream") {
       const itemTs = tsTypeFor(c.ret.type, nominalsById);
       out.push(`${indent}const rt = ${rtRef};`);
+      if (isMethodOnHandle) {
+        out.push(`${indent}const selfCell = this.#cell;`);
+      }
       out.push(`${indent}return {`);
       out.push(`${indent}  async *[Symbol.asyncIterator](): AsyncGenerator<${itemTs}, void, undefined> {`);
       out.push(`${indent}    const opened = rt.open_${baseId}(${callArgs.join(", ")});`);
@@ -4530,7 +4765,7 @@ function generatePlainTsFacade(model, opts) {
   }
 
   // Emit module instance class
-  const moduleClassName = `${sanitizeIdent(path.basename(targetModule.path, ".silk")).replace(/^[a-z]/, (c) => c.toUpperCase())}Module`;
+  const moduleClassName = `${toPascalCase(path.basename(targetModule.path, ".silk"))}Module`;
   lines.push(`export class ${moduleClassName} {`);
   lines.push(`  readonly #rt: WasmRuntime;`);
   lines.push(`  private constructor(rt: WasmRuntime) { this.#rt = rt; }`);
@@ -4538,8 +4773,12 @@ function generatePlainTsFacade(model, opts) {
   lines.push(`    const rt = await WasmRuntime.instantiate(source, options);`);
   lines.push(`    return new ${moduleClassName}(rt);`);
   lines.push(`  }`);
+  lines.push(`  get instance(): WebAssembly.Instance { return this.#rt.instance; }`);
+  lines.push(`  get memory(): WebAssembly.Memory { return this.#rt.memory; }`);
+  lines.push(`  get exports(): WebAssembly.Exports { return this.#rt.exports; }`);
   lines.push(`  get isPoisoned(): boolean { return this.#rt.isPoisoned; }`);
   lines.push(`  get isDisposed(): boolean { return this.#rt.isDisposed; }`);
+  lines.push(`  slabView(byteLength: number): Uint8Array { return this.#rt.slabView(byteLength); }`);
   if (model.tracingLive) {
     lines.push(`  currentTraceContext(): TraceContextData | null { return this.#rt.currentTraceContext(); }`);
   }
@@ -4643,7 +4882,7 @@ function generateEffectFacade(model, opts) {
         if (ty.id === BYTES_ID) return "Schema.Uint8Array";
         if (ty.id === OPTION_ID) {
           const inner = effectSchemaFor(ty.args[0], false);
-          return inStructField ? `Schema.optionalKey(${inner})` : `Schema.UndefinedOr(${inner})`;
+          return inStructField ? `Schema.optional(${inner})` : `Schema.UndefinedOr(${inner})`;
         }
         if (ty.id === LIST_ID) {
           return `Schema.Array(${effectSchemaFor(ty.args[0], false)})`;
@@ -4659,7 +4898,7 @@ function generateEffectFacade(model, opts) {
     }
   }
 
-  const serviceName = `${sanitizeIdent(path.basename(targetModule.path, ".silk")).replace(/^[a-z]/, (c) => c.toUpperCase())}Service`;
+  const serviceName = `${toPascalCase(path.basename(targetModule.path, ".silk"))}Service`;
   const serviceId = opts.serviceId || `@silk/wasm/${serviceName}`;
 
   const effectValueImports = ["Context", "Effect", "Layer", "Schema"];
@@ -4701,6 +4940,8 @@ function generateEffectFacade(model, opts) {
     lines.push(`function nowNanos(): bigint {`);
     lines.push(`  return BigInt(Math.round(performance.now() * 1_000_000));`);
     lines.push(`}`);
+    lines.push(``);
+    lines.push(`const EFFECT_TRACER_BACKENDS = new WeakMap<Tracer.Tracer, HostTraceBackend>();`);
     lines.push(``);
     lines.push(`function makeEffectTraceBackend(tracer: Tracer.Tracer): HostTraceBackend {`);
     lines.push(`  return {`);
@@ -4745,10 +4986,39 @@ function generateEffectFacade(model, opts) {
     lines.push(`  };`);
     lines.push(`}`);
     lines.push(``);
-    lines.push(`function readEffectParent(opt: Option.Option<Tracer.AnySpan>): (TraceContextData & { readonly existingSpan?: unknown }) | null {`);
-    lines.push(`  if (Option.isNone(opt)) return null;`);
-    lines.push(`  const s = opt.value;`);
+    lines.push(`function getEffectTraceBackend(tracer: Tracer.Tracer): HostTraceBackend {`);
+    lines.push(`  let backend = EFFECT_TRACER_BACKENDS.get(tracer);`);
+    lines.push(`  if (backend === undefined) {`);
+    lines.push(`    backend = makeEffectTraceBackend(tracer);`);
+    lines.push(`    EFFECT_TRACER_BACKENDS.set(tracer, backend);`);
+    lines.push(`  }`);
+    lines.push(`  return backend;`);
+    lines.push(`}`);
+    lines.push(``);
+    lines.push(`function readEffectParent(s: Tracer.AnySpan | undefined): (TraceContextData & { readonly existingSpan?: unknown }) | null {`);
+    lines.push(`  if (s === undefined) return null;`);
     lines.push(`  return { traceId: s.traceId, spanId: s.spanId, sampled: s.sampled, existingSpan: s };`);
+    lines.push(`}`);
+    lines.push(``);
+    lines.push(`function withLiveTrace<A, E, R>(`);
+    lines.push(`  fn: (`);
+    lines.push(`    backend: HostTraceBackend | null,`);
+    lines.push(`    parent: (TraceContextData & { readonly existingSpan?: unknown }) | null,`);
+    lines.push(`  ) => Effect.Effect<A, E, R>,`);
+    lines.push(`): Effect.Effect<A, E, R> {`);
+    lines.push(`  return Effect.flatMap(Effect.context(), (ctx) => {`);
+    lines.push(`    const tr = Context.getOrUndefined(ctx, Tracer.Tracer);`);
+    lines.push(`    const parent = Context.getOrUndefined(ctx, Tracer.ParentSpan);`);
+    lines.push(`    if (tr !== undefined) {`);
+    lines.push(`      return fn(getEffectTraceBackend(tr), readEffectParent(parent));`);
+    lines.push(`    }`);
+    lines.push(`    if (parent !== undefined) {`);
+    lines.push(`      return Effect.flatMap(Effect.tracer, (fallbackTr) =>`);
+    lines.push(`        fn(getEffectTraceBackend(fallbackTr), readEffectParent(parent)),`);
+    lines.push(`      );`);
+    lines.push(`    }`);
+    lines.push(`    return fn(null, null);`);
+    lines.push(`  });`);
     lines.push(`}`);
     lines.push(``);
   }
@@ -4808,10 +5078,12 @@ function generateEffectFacade(model, opts) {
     const okTy = tsTypeFor(c.ret.type, nominalsById, effectHandleName);
     const errUnion = c.errors.length > 0 ? c.errors.map((e) => e.name).join(" | ") : "never";
     if (c.asyncKind === "stream") {
-      return `Stream.Stream<${okTy}, ${errUnion}, never>`;
+      return `Stream.Stream<${okTy}, ${errUnion}>`;
     }
-    const req = c.ret.lane === "resource_handle" ? "Scope.Scope" : "never";
-    return `Effect.Effect<${okTy}, ${errUnion}, ${req}>`;
+    if (c.ret.lane === "resource_handle") {
+      return `Effect.Effect<${okTy}, ${errUnion}, Scope.Scope>`;
+    }
+    return `Effect.Effect<${okTy}, ${errUnion}>`;
   }
 
   // Emit resource handle interfaces + wrap helpers
@@ -4833,16 +5105,16 @@ function generateEffectFacade(model, opts) {
     lines.push(`}`);
     lines.push(``);
 
-    lines.push(`function wrap${res.name}(rt: WasmRuntime, slot: number, gen: number): ${hName} {`);
-    lines.push(`  const cell: HandleCell = { rt, typeName: ${JSON.stringify(res.name)}, slot, gen };`);
+    lines.push(`function wrap${res.name}(__rt: WasmRuntime, __slot: number, __gen: number): ${hName} {`);
+    lines.push(`  const __cell: HandleCell = { rt: __rt, typeName: ${JSON.stringify(res.name)}, slot: __slot, gen: __gen };`);
     lines.push(`  return {`);
-    lines.push(`    _cell: cell,`);
+    lines.push(`    _cell: __cell,`);
     for (const m of res.methods) {
       if (m.receiver === "none") continue;
       const userParams = m.params.slice(1);
       const argNames = ["self", ...userParams.map((p, i) => p.name || `arg${i}`)];
       const sigParams = userParams.map((p, i) => `${argNames[i + 1]}: ${tsTypeFor(p.type, nominalsById, effectHandleName)}`).join(", ");
-      lines.push(`    ${m.name}: (${sigParams}): ${effectReturnType(m)} => ${emitEffectCallExpr(m, "rt", argNames, "cell")},`);
+      lines.push(`    ${m.name}: (${sigParams}): ${effectReturnType(m)} => ${emitEffectCallExpr(m, "__rt", argNames, "__cell")},`);
     }
     lines.push(`  };`);
     lines.push(`}`);
@@ -4870,11 +5142,11 @@ function generateEffectFacade(model, opts) {
 
     const wrapTraced = (innerExpr) => {
       if (!model.tracingLive) return innerExpr;
-      return `Effect.flatMap(Effect.all([Effect.tracer, Effect.serviceOption(Tracer.ParentSpan)]), ([__tr, __pOpt]) => ${innerExpr})`;
+      return `withLiveTrace((__tb, __tp) => ${innerExpr})`;
     };
     const invokeCall = (callExpr) => {
       if (!model.tracingLive) return callExpr;
-      return `${rtVar}.withTraceContext(makeEffectTraceBackend(__tr), readEffectParent(__pOpt), () => ${callExpr})`;
+      return `${rtVar}.withTraceContext(__tb, __tp, () => ${callExpr})`;
     };
 
     // Deferred async Effect with cooperative interruption cancellation
@@ -4926,7 +5198,7 @@ function generateEffectFacade(model, opts) {
         .map((e) => `case ${e.tag}: resume(Effect.fail(${decodeEffectErrorExpr(e, "chunk.payload")})); return;`)
         .join(" ");
       const openSuspend = [
-        `Effect.suspend((): Effect.Effect<RawHandle, ${fErrUnion}, never> => {`,
+        `Effect.suspend((): Effect.Effect<RawHandle, ${fErrUnion}> => {`,
         `              const opened = ${invokeCall(`${rtVar}.open_${baseId}(${callArgs.join(", ")})`)};`,
         `              if (!opened.ok) { switch (opened.tag) { ${fSwitch} default: return Effect.die(new SilkDefectError("unknown error tag: " + String(opened.tag))); } }`,
         `              return Effect.succeed(opened.value);`,
@@ -4940,7 +5212,7 @@ function generateEffectFacade(model, opts) {
         `            ${wrapTraced(openSuspend)},`,
         `            (h) => Effect.sync(() => ${rtVar}.dropStream(h.slot, h.gen)),`,
         `          ),`,
-        `          (h): Effect.Effect<readonly [${okTy}, ...${okTy}[]], ${pullErrUnion}, never> =>`,
+        `          (h): Effect.Effect<readonly [${okTy}, ...${okTy}[]], ${pullErrUnion}> =>`,
         `            Effect.callback<readonly [${okTy}, ...${okTy}[]], ${pullErrUnion}>((resume) => {`,
         `              ${rtVar}.pull_${baseId}(h.slot, h.gen, 16).then(`,
         `                (chunk) => {`,
@@ -4972,7 +5244,7 @@ function generateEffectFacade(model, opts) {
 
     const rawEffect = wrapTraced(
       [
-        `Effect.suspend((): Effect.Effect<${okTy}, ${errUnion}, never> => {`,
+        `Effect.suspend((): Effect.Effect<${okTy}, ${errUnion}> => {`,
         `      const res = ${invokeCall(`${rtVar}.${runtimeCall}(${callArgs.join(", ")})`)};`,
         `      if (!res.ok) { switch (res.tag) { ${switchArms} default: return Effect.die(new SilkDefectError("unknown error tag: " + String(res.tag))); } }`,
         c.ret.lane === "resource_handle"
@@ -4991,8 +5263,12 @@ function generateEffectFacade(model, opts) {
 
   // Emit Service shape + Context.Service + scoped make + Layer.effect
   lines.push(`export interface ${serviceName}Shape {`);
+  lines.push(`  readonly instance: WebAssembly.Instance;`);
+  lines.push(`  readonly memory: WebAssembly.Memory;`);
+  lines.push(`  readonly exports: WebAssembly.Exports;`);
   lines.push(`  readonly isPoisoned: Effect.Effect<boolean>;`);
   lines.push(`  readonly dispose: Effect.Effect<void>;`);
+  lines.push(`  readonly slabView: (byteLength: number) => Uint8Array;`);
   if (model.tracingLive) {
     lines.push(`  readonly getCurrentExternalSpan: () => Tracer.ExternalSpan | undefined;`);
     lines.push(`  readonly currentExternalSpan: Effect.Effect<Option.Option<Tracer.ExternalSpan>>;`);
@@ -5019,15 +5295,22 @@ function generateEffectFacade(model, opts) {
   lines.push(``);
 
   lines.push(`export class ${serviceName} extends Context.Service<${serviceName}, ${serviceName}Shape>()(${JSON.stringify(serviceId)}) {`);
-  lines.push(`  static make(source: WasmSource, options?: InstantiateOptions): Effect.Effect<${serviceName}Shape, never, Scope.Scope> {`);
+  lines.push(`  static make(source: WasmSource, options?: InstantiateOptions): Effect.Effect<${serviceName}Shape, SilkWasmError, Scope.Scope> {`);
   lines.push(`    return Effect.map(`);
   lines.push(`      Effect.acquireRelease(`);
-  lines.push(`        Effect.promise(() => WasmRuntime.instantiate(source, options)),`);
+  lines.push(`        Effect.tryPromise({`);
+  lines.push(`          try: () => WasmRuntime.instantiate(source, options),`);
+  lines.push(`          catch: (cause) => (cause instanceof SilkWasmError ? cause : new SilkDefectError("WASM instantiation failed", { cause })),`);
+  lines.push(`        }),`);
   lines.push(`        (rt) => Effect.sync(() => rt.dispose()),`);
   lines.push(`      ),`);
   lines.push(`      (rt): ${serviceName}Shape => ({`);
+  lines.push(`        instance: rt.instance,`);
+  lines.push(`        memory: rt.memory,`);
+  lines.push(`        exports: rt.exports,`);
   lines.push(`        isPoisoned: Effect.sync(() => rt.isPoisoned),`);
   lines.push(`        dispose: Effect.sync(() => rt.dispose()),`);
+  lines.push(`        slabView: (byteLength: number) => rt.slabView(byteLength),`);
   if (model.tracingLive) {
     lines.push(`        getCurrentExternalSpan: () => {`);
     lines.push(`          const ctx = rt.currentTraceContext();`);
@@ -5058,7 +5341,7 @@ function generateEffectFacade(model, opts) {
   lines.push(`    );`);
   lines.push(`  }`);
   lines.push(``);
-  lines.push(`  static layer(source: WasmSource, options?: InstantiateOptions): Layer.Layer<${serviceName}> {`);
+  lines.push(`  static layer(source: WasmSource, options?: InstantiateOptions): Layer.Layer<${serviceName}, SilkWasmError> {`);
   lines.push(`    return Layer.effect(${serviceName}, ${serviceName}.make(source, options));`);
   lines.push(`  }`);
   lines.push(`}`);

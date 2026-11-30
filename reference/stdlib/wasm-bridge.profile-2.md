@@ -792,6 +792,46 @@ pub fn writeHandle(outPtr: *mut ResultHeader, tag: u32, handle: HandleRef) -> ()
 
 Writes a [`HandleRef`](#HandleRef) directly into a [`ResultHeader`](#ResultHeader) (`ptr = slot`, `len = gen`, `cap = 0`).
 
+<a id="BridgeRuntime.impl.makeScalar32Header"></a>
+
+### Associated function `makeScalar32Header`
+
+```silk
+pub fn makeScalar32Header(tag: u32, bits: u32) -> ResultHeader
+```
+
+Returns an inline 32-bit scalar [`ResultHeader`](#ResultHeader) (`ptr = bits`, `len = 0`, `cap = 0`) with zero heap allocation.
+
+<a id="BridgeRuntime.impl.makeScalar64Header"></a>
+
+### Associated function `makeScalar64Header`
+
+```silk
+pub fn makeScalar64Header(tag: u32, bits: u64) -> ResultHeader
+```
+
+Returns an inline 64-bit scalar [`ResultHeader`](#ResultHeader) (`ptr = low 32 bits`, `len = high 32 bits`, `cap = 0`) with zero heap allocation.
+
+<a id="BridgeRuntime.impl.writeScalar32"></a>
+
+### Associated function `writeScalar32`
+
+```silk
+pub fn writeScalar32(outPtr: *mut ResultHeader, tag: u32, bits: u32) -> ()
+```
+
+Writes a 32-bit scalar value inline into `outPtr` (`ptr = bits`, `len = 0`, `cap = 0`) with zero heap allocation.
+
+<a id="BridgeRuntime.impl.writeScalar64"></a>
+
+### Associated function `writeScalar64`
+
+```silk
+pub fn writeScalar64(outPtr: *mut ResultHeader, tag: u32, bits: u64) -> ()
+```
+
+Writes a 64-bit scalar value inline into `outPtr` (`ptr = low 32 bits`, `len = high 32 bits`, `cap = 0`) with zero heap allocation.
+
 <a id="BridgeRuntime.impl.makePayloadHeader"></a>
 
 ### Associated function `makePayloadHeader`

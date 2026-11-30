@@ -1012,6 +1012,8 @@ await test("22. TracingMode.Live builds, imports silk_trace#*, and passes tsc --
         [
           "--noEmit",
           "--strict",
+          "--exactOptionalPropertyTypes",
+          "--noUncheckedIndexedAccess",
           "--target",
           "ES2022",
           "--module",
@@ -1203,7 +1205,149 @@ await test("24. Live tracing propagates parent context across async timer suspen
   assert.equal(asyncWorkSpan.endCount, 1);
 });
 
-console.log(`\nSummary: ${passed}/24 tests passed.`);
+await test("25. WasmResource stream method (Counter.streamSteps) + parameter named `slot`", async () => {
+  const mod = await plainThrow.instantiate(wasmModule, { extraImports: makeHostImports() });
+  try {
+    const c = mod.Counter.make(701, 5);
+    assert.equal(c.tagSlot(11), 16);
+    const seen = [];
+    for await (const item of c.streamSteps(3)) {
+      seen.push(item);
+    }
+    assert.deepEqual(seen, [0, 10, 20]);
+    c.dispose();
+  } finally {
+    mod.dispose();
+  }
+
+  const layer = effectFacade.ApiService.layer(wasmModule, { extraImports: makeHostImports() });
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const api = yield* effectFacade.ApiService;
+        const h = yield* api.Counter.make(702, 5);
+        assert.equal(yield* h.tagSlot(9), 14);
+        const collected = yield* Stream.runCollect(h.streamSteps(3));
+        assert.deepEqual([...collected], [0, 10, 20]);
+      }),
+    ).pipe(Effect.provide(layer)),
+  );
+});
+
+await test("26. onInstantiate hook, instance/memory/exports access, zero-copy slabView, and typed Service.make errors", async () => {
+  let hookInstance = null;
+  const mod = await plainThrow.instantiate(wasmModule, {
+    extraImports: makeHostImports(),
+    onInstantiate: (inst) => {
+      hookInstance = inst;
+    },
+  });
+  try {
+    assert.ok(hookInstance instanceof WebAssembly.Instance, "onInstantiate must receive WebAssembly.Instance");
+    assert.equal(mod.instance, hookInstance);
+    assert.equal(mod.exports, hookInstance.exports);
+    assert.equal(mod.memory, hookInstance.exports.memory);
+
+    const view = mod.slabView(4);
+    assert.equal(view.buffer, mod.memory.buffer, "slabView must alias WASM linear memory directly");
+    view.set([10, 20, 30, 40]);
+    const out = mod.transformBytes(view);
+    assert.deepEqual(out, new Uint8Array([11, 20, 30, 40]));
+
+    // Smaller subsequent slabView stays at cached base pointer!
+    const view2 = mod.slabView(2);
+    assert.equal(view2.byteOffset, view.byteOffset);
+  } finally {
+    mod.dispose();
+  }
+
+  // ABI mismatch surfaces in ApiService.make E channel (not only defect)
+  const fakeWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7e,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x1d, 0x02,
+    0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x10, ...Buffer.from("silk_wb_abi_hash"), 0x00, 0x00,
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x42, 0x2a, 0x0b,
+  ]);
+  const badExit = await Effect.runPromise(
+    Effect.exit(Effect.scoped(effectFacade.ApiService.make(fakeWasm))),
+  );
+  assert.ok(Exit.isFailure(badExit), "ApiService.make failure should be in E channel");
+});
+
+await test("27. Inline ResultHeader scalars (bool, i32, f32, f64, i64, u64) & optional error fields", async () => {
+  const mod = await plainThrow.instantiate(wasmModule, { extraImports: makeHostImports() });
+  try {
+    assert.equal(mod.checkedBool(true), true);
+    assert.throws(() => mod.checkedBool(false), plainThrow.UnitErrorError);
+
+    assert.ok(Math.abs(mod.checkedF32(2.0) - 3.25) < 1e-6);
+    assert.throws(
+      () => mod.checkedF32(-1.0),
+      (err) => err instanceof plainThrow.DomainErrorError && err.data.detail === "x < 0",
+    );
+
+    assert.equal(mod.checkedF64(4.0), -10.125);
+    assert.throws(
+      () => mod.checkedF64(0.0),
+      (err) => err instanceof plainThrow.DomainErrorError && err.data.detail === undefined,
+    );
+
+    assert.equal(mod.checkedI64(0x100000001n), -0x300000003n + 7n);
+    assert.equal(mod.checkedI64(-10n), 37n);
+    assert.equal(mod.checkedU64(0xfedcba9800000005n), 0xfedcba9900000005n);
+    assert.throws(() => mod.checkedU64(0n), plainThrow.UnitErrorError);
+  } finally {
+    mod.dispose();
+  }
+});
+
+await test("28. Live tracing fast-path does not leak prior custom Tracer into untraced calls + PascalCase naming", async () => {
+  const { tracer, spans } = makeRecordingTracer(false);
+  const layer = liveEffectFacade.ApiService.layer(liveWasmModule, {
+    extraImports: makeHostImports(),
+  });
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const api = yield* liveEffectFacade.ApiService;
+      const traced = yield* api.tracedCompute(1, false).pipe(
+        Effect.withSpan("isolated-root"),
+        Effect.provideService(Tracer.Tracer, tracer),
+      );
+      assert.equal(traced, 70011);
+      const countAfterTraced = spans.length;
+      assert.ok(countAfterTraced >= 3);
+
+      // Subsequent untraced call without Tracer.Tracer MUST NOT emit into the previous custom tracer!
+      const untraced = yield* api.tracedCompute(2, false);
+      assert.equal(untraced, 70022);
+      assert.equal(spans.length, countAfterTraced, "untraced call must not leak spans to prior tracer");
+    }).pipe(Effect.provide(layer)),
+  );
+
+  // Verify snake_case exportModule names generate PascalCase TypeScript classes without emitting WASM.
+  const ifacePath = path.join(__dirname, "build/snake-case-iface.json");
+  const outSnake = path.join(__dirname, "build/snake-case-ts");
+  fs.rmSync(outSnake, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(ifacePath), { recursive: true });
+  runSilk(["build", path.join(__dirname, "src/api.silk"), "--emit", "interface", "--target", "wasm32-unknown-unknown", "--stdlib", stdlibDir, "-o", ifacePath]);
+  const ifaceObj = JSON.parse(fs.readFileSync(ifacePath, "utf8"));
+  const foundTarget = ifaceObj.modules.find((m) => m.path === ifaceObj.rootModule || m.path.endsWith("api.silk"));
+  assert.ok(foundTarget, `expected target api.silk module in interface manifest, root=${ifaceObj.rootModule}`);
+  foundTarget.path = "src/scene_api.silk";
+  ifaceObj.rootModule = "src/scene_api.silk";
+  fs.writeFileSync(ifacePath, JSON.stringify(ifaceObj));
+  execFileSync("node", [bindgenScript, "ts", "--interface", ifacePath, "--export-module", "scene_api", "--mode", "both", "--error-style", "throw", "--tracing", "off", "--service-id", "", "--emit-docs", "false", "--include-silk-examples", "false", "--core-out", path.join(outSnake, "_core.ts"), "--index-out", path.join(outSnake, "index.ts"), "--effect-out", path.join(outSnake, "effect.ts")]);
+  assert.ok(fs.readFileSync(path.join(outSnake, "index.ts"), "utf8").includes("export class SceneApiModule"));
+  assert.ok(fs.readFileSync(path.join(outSnake, "effect.ts"), "utf8").includes("export class SceneApiService"));
+  fs.rmSync(ifacePath, { force: true });
+  fs.rmSync(outSnake, { recursive: true, force: true });
+});
+
+console.log(`\nSummary: ${passed}/28 tests passed.`);
 if (process.exitCode && process.exitCode !== 0) {
   process.exit(process.exitCode);
 }
