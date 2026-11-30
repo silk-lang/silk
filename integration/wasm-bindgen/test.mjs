@@ -133,7 +133,7 @@ function makeHostImports(hooks = {}) {
   };
 }
 
-await test("3. Scalars, bigint, String, Bytes, and rich Schema MessagePack round-trip", async () => {
+await test("3. Scalars, bigint, String, Bytes, fixed arrays [f32; N], and rich binary Record round-trip", async () => {
   const dropped = [];
   const mod = await plainThrow.instantiate(wasmModule, {
     extraImports: makeHostImports({ on_drop: (id) => dropped.push(id) }),
@@ -144,11 +144,11 @@ await test("3. Scalars, bigint, String, Bytes, and rich Schema MessagePack round
     assert.equal(mod.echoString("Hello Silk 🦀 日本語"), "Hello Silk 🦀 日本語");
     assert.deepEqual(mod.transformBytes(new Uint8Array([10, 20, 30])), new Uint8Array([11, 20, 30]));
 
-    // Small i64/u64 (encoded as 1-byte fixint by msgpack.silk) MUST decode as bigint!
     const recIn = {
       id: 7n,
       count: 3n,
       weight: 1.5,
+      weights: [1.0, 2.5, -3.25, 4.0],
       offset: -42,
       note: undefined,
       shapes: [
@@ -167,6 +167,7 @@ await test("3. Scalars, bigint, String, Bytes, and rich Schema MessagePack round
     assert.equal(recOut.id, 7n);
     assert.equal(recOut.count, 3n);
     assert.equal(recOut.weight, 1.5);
+    assert.deepEqual(recOut.weights, [1.0, 2.5, -3.25, 4.0]);
     assert.equal(recOut.offset, -42);
     assert.equal(recOut.note, undefined);
     assert.deepEqual(recOut.shapes[0], { _tag: "Circle", radius: 3.25 });
@@ -176,6 +177,16 @@ await test("3. Scalars, bigint, String, Bytes, and rich Schema MessagePack round
     assert.deepEqual(recOut.blob, new Uint8Array([0, 1, 2, 255]));
     assert.equal(recOut.color, "Green");
     assert.equal(recOut.axis, "Y");
+
+    // Fixed-size [f32; 16] array param & return + length mismatch defect guard
+    const matIn = Array.from({ length: 16 }, (_, i) => i + 1);
+    const matOut = mod.scaleMat4(matIn, 2.5);
+    assert.equal(matOut.length, 16);
+    assert.deepEqual(
+      matOut,
+      matIn.map((v) => v * 2.5),
+    );
+    assert.throws(() => mod.scaleMat4([1, 2, 3], 1.0), plainThrow.SilkDefectError);
 
     // Large 64-bit values & present Option<String>
     const recBig = mod.echoRecord({
@@ -266,7 +277,7 @@ await test("5. WasmResource handle lifecycle: &Self, &mut Self, Self move, Drop,
   assert.deepEqual(dropped, [101, 102]);
 });
 
-await test("6. Effect 4.1.7 facade: Context.Service, Layer, Scope, Schema.TaggedError", async () => {
+await test("6. Effect 4.x facade: Context.Service, Layer, Scope, Data.TaggedError & convenience Schema", async () => {
   const dropped = [];
   const layer = effectFacade.ApiService.layer(wasmModule, {
     extraImports: makeHostImports({ on_drop: (id) => dropped.push(id) }),
@@ -277,15 +288,27 @@ await test("6. Effect 4.1.7 facade: Context.Service, Layer, Scope, Schema.Tagged
     const sum = yield* api.add64(100n, 23n);
     assert.equal(sum, 123n);
 
-    // TaggedError in E channel
+    // Data.TaggedError in E channel (`instanceof Error` + `Effect.catchTag`)
     const caughtDomain = yield* api
       .checkedDivide(10, 0)
-      .pipe(Effect.catchTag("DomainError", (e) => Effect.succeed(e.code + ":" + e.message)));
+      .pipe(
+        Effect.catchTag("DomainError", (e) => {
+          assert.ok(e instanceof Error);
+          assert.ok(e instanceof effectFacade.DomainError);
+          return Effect.succeed(e.code + ":" + e.message);
+        }),
+      );
     assert.equal(caughtDomain, "400:division by zero");
 
     const caughtUnit = yield* api
       .checkedDivide(10, -2)
-      .pipe(Effect.catchTag("UnitError", () => Effect.succeed("unit-hit")));
+      .pipe(
+        Effect.catchTag("UnitError", (e) => {
+          assert.ok(e instanceof Error);
+          assert.ok(e instanceof effectFacade.UnitError);
+          return Effect.succeed("unit-hit");
+        }),
+      );
     assert.equal(caughtUnit, "unit-hit");
 
     // Scoped resource handle releases cleanly on inner scope exit
@@ -300,9 +323,23 @@ await test("6. Effect 4.1.7 facade: Context.Service, Layer, Scope, Schema.Tagged
     assert.equal(finalVal, 75);
     assert.deepEqual(dropped, [201]);
 
-    // Verify Effect Schema definitions decode generated shapes
+    // Verify convenience Effect Schema exports decode generated shapes from external data
     const decodedColor = Schema.decodeUnknownSync(effectFacade.ColorSchema)("Blue");
     assert.equal(decodedColor, "Blue");
+    const decodedRec = Schema.decodeUnknownSync(effectFacade.RecordSchema)({
+      id: 7n,
+      count: 3n,
+      weight: 1.5,
+      weights: [1, 2, 3, 4],
+      offset: -1,
+      shapes: [{ _tag: "Circle", radius: 2.0 }],
+      meta: { ok: 1 },
+      blob: new Uint8Array([1, 2]),
+      color: "Red",
+      axis: "X",
+    });
+    assert.equal(decodedRec.id, 7n);
+    assert.deepEqual(decodedRec.weights, [1, 2, 3, 4]);
   });
 
   await Effect.runPromise(program.pipe(Effect.provide(layer)));
@@ -575,40 +612,35 @@ await test("13. Caching & plan: silk plan does zero WASM builds; doc-only edit k
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-await test("14. Diagnostics: recursive Schema override rejection (omitted/missing/spec) & NonParking rejection", async () => {
+await test("14. Diagnostics: recursive non-public field rejection & NonParking rejection", async () => {
   const tmpDir = path.join(__dirname, "build/diag-check");
   fs.rmSync(tmpDir, { recursive: true, force: true });
   fs.mkdirSync(tmpDir, { recursive: true });
 
-  // 14a: Nested struct overriding Schema.omitted is rejected recursively!
-  const badSchemaFile = path.join(tmpDir, "bad_schema.silk");
+  // 14a: Nested struct with a private field on a non-WasmResource struct is rejected recursively!
+  const badValueFile = path.join(tmpDir, "bad_value.silk");
   fs.writeFileSync(
-    badSchemaFile,
-    `import silk.schema.schema { Schema }
-pub struct Inner { pub x: i32 }
-impl Schema for Inner {
-  fn omitted(self: &Self) -> bool { return self.x == 0 }
-}
+    badValueFile,
+    `pub struct Inner { secret: i32 }
 pub struct Outer { pub inner: Inner }
-impl Schema for Outer {}
 pub fn echoOuter(o: Outer) -> Outer { return move o }
 `,
   );
-  const badIface = path.join(tmpDir, "bad_schema.interface.json");
-  runSilk(["build", badSchemaFile, "--emit", "interface", "--target", "wasm32-unknown-unknown", "--stdlib", stdlibDir, "-o", badIface]);
+  const badIface = path.join(tmpDir, "bad_value.interface.json");
+  runSilk(["build", badValueFile, "--emit", "interface", "--target", "wasm32-unknown-unknown", "--stdlib", stdlibDir, "-o", badIface]);
   let rejectedMsg = "";
   try {
     execFileSync(
       "node",
-      [bindgenScript, "glue", "--interface", badIface, "--export-module", "bad_schema", "--tracing", "off", "--abi-out", path.join(tmpDir, "a.json"), "--glue-out", path.join(tmpDir, "g.silk")],
+      [bindgenScript, "glue", "--interface", badIface, "--export-module", "bad_value", "--tracing", "off", "--abi-out", path.join(tmpDir, "a.json"), "--glue-out", path.join(tmpDir, "g.silk")],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
   } catch (err) {
     rejectedMsg = String(err.stderr ?? err.message);
   }
   assert.ok(
-    rejectedMsg.includes("overrides non-default Schema member(s) [omitted]"),
-    `expected omitted override diagnostic, got: ${rejectedMsg}`,
+    rejectedMsg.includes("has non-public field 'secret'") && rejectedMsg.includes("WasmResource"),
+    `expected non-public field diagnostic, got: ${rejectedMsg}`,
   );
 
   // 14b: Synchronous function that parks (Channel.receive) is rejected by Intrinsic.NonParking!

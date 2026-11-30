@@ -15,13 +15,13 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
-const SCHEMA_CONTRACT = "silk:silk/schema/schema.silk.Schema";
 const RESOURCE_CONTRACT = "silk:silk/wasm/bridge.silk.WasmResource";
 const OOM_ID = "silk:silk/mem/allocator.silk.OutOfMemoryError";
 const STRING_ID = "silk:silk/text/string.silk.String";
 const BYTES_ID = "silk:silk/collections/bytes.silk.Bytes";
 const OPTION_ID = "silk:silk/core/option.silk.Option";
 const LIST_ID = "silk:silk/collections/list.silk.List";
+const BOX_ID = "silk:silk/mem/box.silk.Box";
 const DICT_ID = "silk:silk/schema/schema.silk.Dictionary";
 
 const ALLOCATOR_ID = "silk:silk/mem/allocator.silk.Allocator";
@@ -32,25 +32,7 @@ const SCHEDULER_ID = "silk:silk/concurrency/scheduler.silk.Scheduler";
 const WASM_DEFERRED_ID = "silk:silk/wasm/bridge.silk.WasmDeferred";
 const WASM_STREAM_ID = "silk:silk/wasm/bridge.silk.WasmStream";
 
-const BUILTIN_TIME_IDS = new Set([
-  "silk:silk/time/instant.silk.Instant",
-  "silk:silk/time/plain_date.silk.PlainDate",
-  "silk:silk/time/plain_time.silk.PlainTime",
-  "silk:silk/time/plain_date_time.silk.PlainDateTime",
-  "silk:silk/time/zoned_date_time.silk.ZonedDateTime",
-  "silk:silk/time/offset.silk.UtcOffset",
-  "silk:silk/time/period.silk.Period",
-]);
-
-const FORBIDDEN_SCHEMA_OVERRIDES = new Set([
-  "spec",
-  "read",
-  "write",
-  "shape",
-  "kind",
-  "omitted",
-  "missing",
-]);
+const MAX_NON_PRIMITIVE_ARRAY_EXTENT = 64;
 
 const SCALAR_PRIMITIVES = new Set([
   "bool",
@@ -161,10 +143,6 @@ function isResourceNominal(nominal) {
   return Boolean(nominal && nominal.kind === "struct" && findConformance(nominal, RESOURCE_CONTRACT));
 }
 
-function isSchemaNominal(nominal) {
-  return Boolean(nominal && findConformance(nominal, SCHEMA_CONTRACT));
-}
-
 function isUnitStruct(nominal) {
   return Boolean(nominal && nominal.kind === "struct" && (nominal.fields ?? []).length === 0);
 }
@@ -172,6 +150,17 @@ function isUnitStruct(nominal) {
 function isPayloadBearingUnion(nominal) {
   if (!nominal || nominal.kind !== "union") return false;
   return (nominal.variants ?? []).some((v) => (v.fields ?? []).length > 0);
+}
+
+function parseArrayExtent(extent, context) {
+  if (typeof extent === "number" && Number.isSafeInteger(extent) && extent >= 0) {
+    return extent;
+  }
+  if (typeof extent === "string" && /^\d+$/.test(extent)) {
+    const n = Number(extent);
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  fail(`${context}: unsupported fixed array extent '${String(extent)}'`);
 }
 
 function flattenFailureVariants(failureType) {
@@ -204,12 +193,12 @@ function analyzeInterface(manifest, exportModule, tracing) {
     nominalsById.set(nom.id, nom);
   }
 
-  // Track reachable user/stdlib Schema nominals for codec generation and TS type emission.
-  const reachableSchemaIds = new Set();
-  const validatedSchemaIds = new Set();
+  // Track reachable user/stdlib value nominals for binary codec generation and TS type emission.
+  const reachableValueIds = new Set();
+  const validatedValueIds = new Set();
   const exportedResources = new Map(); // id -> nominal
 
-  function validateSchemaType(ty, context, insideOption = false) {
+  function validateValueType(ty, context, insideOption = false) {
     if (!ty) fail(`${context}: missing type`);
     switch (ty.kind) {
       case "unit":
@@ -221,10 +210,20 @@ function analyzeInterface(manifest, exportModule, tracing) {
         return;
       case "string":
         return;
+      case "array": {
+        const n = parseArrayExtent(ty.extent, context);
+        validateValueType(ty.element, `${context} -> [${n}]`, false);
+        if (n > MAX_NON_PRIMITIVE_ARRAY_EXTENT && ty.element?.kind !== "primitive") {
+          fail(
+            `${context}: fixed array of length ${n} with non-primitive elements exceeds limit (${MAX_NON_PRIMITIVE_ARRAY_EXTENT}); use List<T> instead`,
+          );
+        }
+        return;
+      }
       case "nominal": {
         const id = ty.id;
         const args = ty.args ?? [];
-        if (id === STRING_ID || id === BYTES_ID || BUILTIN_TIME_IDS.has(id)) {
+        if (id === STRING_ID || id === BYTES_ID) {
           return;
         }
         if (id === OPTION_ID) {
@@ -232,21 +231,26 @@ function analyzeInterface(manifest, exportModule, tracing) {
             fail(`${context}: nested Option<Option<T>> is not supported in v1`);
           }
           if (args.length !== 1) fail(`${context}: Option requires 1 type argument`);
-          validateSchemaType(args[0], `${context} -> Option`, true);
+          validateValueType(args[0], `${context} -> Option`, true);
           return;
         }
         if (id === LIST_ID) {
           if (args.length !== 1) fail(`${context}: List requires 1 type argument`);
-          validateSchemaType(args[0], `${context} -> List`, false);
+          validateValueType(args[0], `${context} -> List`, false);
+          return;
+        }
+        if (id === BOX_ID) {
+          if (args.length !== 1) fail(`${context}: Box requires 1 type argument`);
+          validateValueType(args[0], `${context} -> Box`, false);
           return;
         }
         if (id === DICT_ID) {
           if (args.length !== 1) fail(`${context}: Dictionary requires 1 type argument`);
-          validateSchemaType(args[0], `${context} -> Dictionary`, false);
+          validateValueType(args[0], `${context} -> Dictionary`, false);
           return;
         }
         if (id === OOM_ID) {
-          fail(`${context}: OutOfMemoryError is only valid in failure unions, not as a Schema value`);
+          fail(`${context}: OutOfMemoryError is only valid in failure unions, not as a value payload`);
         }
         const nom = nominalsById.get(id);
         if (!nom) {
@@ -254,54 +258,37 @@ function analyzeInterface(manifest, exportModule, tracing) {
         }
         if (isResourceNominal(nom)) {
           fail(
-            `${context}: WasmResource '${nom.name}' cannot appear inside a Schema value or collection`,
-          );
-        }
-        const schemaConf = findConformance(nom, SCHEMA_CONTRACT);
-        if (!schemaConf) {
-          fail(
-            `${context}: type '${nom.name}' (${id}) must implement 'Schema' (or 'WasmResource' for top-level handles)`,
-          );
-        }
-        if (isResourceNominal(nom) && schemaConf) {
-          fail(`${context}: struct '${nom.name}' cannot implement both 'Schema' and 'WasmResource'`);
-        }
-        const badOverrides = (schemaConf.overriddenMembers ?? []).filter((m) =>
-          FORBIDDEN_SCHEMA_OVERRIDES.has(m),
-        );
-        if (badOverrides.length > 0) {
-          fail(
-            `${context}: type '${nom.name}' overrides non-default Schema member(s) [${badOverrides.join(", ")}], which is rejected in v1 (only 'check' and 'satisfies' overrides are allowed)`,
+            `${context}: WasmResource '${nom.name}' cannot appear inside a value struct, union, or collection`,
           );
         }
         if (nom.typeParameters > 0) {
-          fail(`${context}: generic Schema type '${nom.name}' is not supported in v1`);
+          fail(`${context}: generic value type '${nom.name}' is not supported in v1`);
         }
-        reachableSchemaIds.add(id);
-        if (validatedSchemaIds.has(id)) return;
-        validatedSchemaIds.add(id);
+        reachableValueIds.add(id);
+        if (validatedValueIds.has(id)) return;
+        validatedValueIds.add(id);
         if (nom.kind === "struct") {
           for (const field of nom.fields ?? []) {
             if (!field.isPublic) {
               fail(
-                `${context}: Schema struct '${nom.name}' has non-public field '${field.name}'`,
+                `${context}: struct '${nom.name}' has non-public field '${field.name}'; make all fields 'pub' to pass by value or implement 'WasmResource' to export as an opaque handle`,
               );
             }
-            validateSchemaType(field.type, `${nom.name}.${field.name}`, false);
+            validateValueType(field.type, `${nom.name}.${field.name}`, false);
           }
         } else if (nom.kind === "union") {
           for (const variant of nom.variants ?? []) {
             for (const field of variant.fields ?? []) {
               if (field.isPublic === false) {
                 fail(
-                  `${context}: Schema union '${nom.name}.${variant.name}' has non-public field '${field.name}'`,
+                  `${context}: union '${nom.name}.${variant.name}' has non-public field '${field.name}'; make all fields 'pub' to pass by value`,
                 );
               }
-              validateSchemaType(field.type, `${nom.name}.${variant.name}.${field.name}`, false);
+              validateValueType(field.type, `${nom.name}.${variant.name}.${field.name}`, false);
             }
           }
         } else if (nom.kind === "enum") {
-          // Scalar enum: always valid default Schema text wire representation.
+          // Scalar enum: transferred as positional discriminant.
         } else {
           fail(`${context}: unsupported nominal kind '${nom.kind}' for '${nom.name}'`);
         }
@@ -309,10 +296,57 @@ function analyzeInterface(manifest, exportModule, tracing) {
       }
       case "reference":
       case "slice":
-        fail(`${context}: references/slices cannot appear inside a Schema payload`);
+        fail(`${context}: references/slices cannot appear inside a binary value payload`);
         return;
       default:
-        fail(`${context}: unsupported type kind '${ty.kind}' in Schema payload`);
+        fail(`${context}: unsupported type kind '${ty.kind}' in binary value payload`);
+    }
+  }
+
+  const allocCache = new Map();
+  function typeNeedsAllocator(ty, visiting = new Set()) {
+    if (!ty) return false;
+    switch (ty.kind) {
+      case "unit":
+      case "primitive":
+        return false;
+      case "string":
+        return true;
+      case "array":
+        return typeNeedsAllocator(ty.element, visiting);
+      case "nominal": {
+        const id = ty.id;
+        if (id === STRING_ID || id === BYTES_ID || id === LIST_ID || id === BOX_ID || id === DICT_ID) {
+          return true;
+        }
+        if (id === OPTION_ID) {
+          return typeNeedsAllocator((ty.args ?? [])[0], visiting);
+        }
+        if (allocCache.has(id)) return allocCache.get(id);
+        const nom = nominalsById.get(id);
+        if (!nom) return true;
+        if (nom.kind === "enum") {
+          allocCache.set(id, false);
+          return false;
+        }
+        if (visiting.has(id)) return true;
+        visiting.add(id);
+        let needs = false;
+        if (nom.kind === "struct") {
+          needs = (nom.fields ?? []).some((f) => typeNeedsAllocator(f.type, visiting));
+        } else if (nom.kind === "union") {
+          needs = (nom.variants ?? []).some((v) =>
+            (v.fields ?? []).some((f) => typeNeedsAllocator(f.type, visiting)),
+          );
+        }
+        visiting.delete(id);
+        if (visiting.size === 0) {
+          allocCache.set(id, needs);
+        }
+        return needs;
+      }
+      default:
+        return true;
     }
   }
 
@@ -333,14 +367,15 @@ function analyzeInterface(manifest, exportModule, tracing) {
       }
       fail(`${context}: unsupported slice parameter '${param.name}' (only '&[u8]' is supported)`);
     }
+    if (ty.kind === "array") {
+      validateValueType(ty, `${context} parameter '${param.name}'`, false);
+      return { lane: "wire", type: ty, needsAllocator: typeNeedsAllocator(ty) };
+    }
     if (ty.kind === "reference") {
       const ref = ty.referent;
       if (ref?.kind === "nominal") {
         const nom = nominalsById.get(ref.id);
         if (nom && isResourceNominal(nom)) {
-          if (isSchemaNominal(nom)) {
-            fail(`${context}: struct '${nom.name}' cannot implement both 'Schema' and 'WasmResource'`);
-          }
           exportedResources.set(nom.id, nom);
           return {
             lane: "resource_handle",
@@ -364,9 +399,6 @@ function analyzeInterface(manifest, exportModule, tracing) {
       }
       const nom = nominalsById.get(ty.id);
       if (nom && isResourceNominal(nom)) {
-        if (isSchemaNominal(nom)) {
-          fail(`${context}: struct '${nom.name}' cannot implement both 'Schema' and 'WasmResource'`);
-        }
         exportedResources.set(nom.id, nom);
         return {
           lane: "resource_handle",
@@ -376,8 +408,8 @@ function analyzeInterface(manifest, exportModule, tracing) {
           type: ty,
         };
       }
-      validateSchemaType(ty, `${context} parameter '${param.name}'`, false);
-      return { lane: "msgpack", type: ty };
+      validateValueType(ty, `${context} parameter '${param.name}'`, false);
+      return { lane: "wire", type: ty, needsAllocator: typeNeedsAllocator(ty) };
     }
     fail(`${context}: unsupported parameter type kind '${ty.kind}' for '${param.name}'`);
   }
@@ -395,6 +427,10 @@ function analyzeInterface(manifest, exportModule, tracing) {
     if (ty.kind === "string") {
       return { lane: "string_ref", type: ty };
     }
+    if (ty.kind === "array") {
+      validateValueType(ty, `${context} return`, false);
+      return { lane: "wire", type: ty };
+    }
     if (ty.kind === "nominal") {
       if (ty.id === STRING_ID) {
         return { lane: "string_owned", type: ty };
@@ -404,9 +440,6 @@ function analyzeInterface(manifest, exportModule, tracing) {
       }
       const nom = nominalsById.get(ty.id);
       if (nom && isResourceNominal(nom)) {
-        if (isSchemaNominal(nom)) {
-          fail(`${context}: struct '${nom.name}' cannot implement both 'Schema' and 'WasmResource'`);
-        }
         exportedResources.set(nom.id, nom);
         return {
           lane: "resource_handle",
@@ -415,8 +448,8 @@ function analyzeInterface(manifest, exportModule, tracing) {
           type: ty,
         };
       }
-      validateSchemaType(ty, `${context} return`, false);
-      return { lane: "msgpack", type: ty };
+      validateValueType(ty, `${context} return`, false);
+      return { lane: "wire", type: ty };
     }
     fail(`${context}: unsupported return type kind '${ty.kind}'`);
   }
@@ -446,7 +479,7 @@ function analyzeInterface(manifest, exportModule, tracing) {
       if (!nom) {
         fail(`${context}: error nominal '${member.id}' missing from interface manifest`);
       }
-      validateSchemaType(member, `${context} error '${nom.name}'`, false);
+      validateValueType(member, `${context} error '${nom.name}'`, false);
       variants.push({
         tag: TAG_ERROR_BASE + variants.length,
         id: nom.id,
@@ -627,7 +660,7 @@ function analyzeInterface(manifest, exportModule, tracing) {
       (p) =>
         p.lane === "string_owned" ||
         p.lane === "bytes_owned" ||
-        p.lane === "msgpack" ||
+        (p.lane === "wire" && p.needsAllocator) ||
         (p.lane === "resource_handle" && p.mode === "owned"),
     );
     const usesResultHeader =
@@ -657,12 +690,7 @@ function analyzeInterface(manifest, exportModule, tracing) {
   for (const typeId of targetModule.types ?? []) {
     const nom = nominalsById.get(typeId);
     if (!nom) continue;
-    const isRes = isResourceNominal(nom);
-    const isSch = isSchemaNominal(nom);
-    if (isRes && isSch) {
-      fail(`struct '${nom.name}' cannot implement both 'Schema' and 'WasmResource'`);
-    }
-    if (isRes) {
+    if (isResourceNominal(nom)) {
       exportedResources.set(nom.id, nom);
     }
   }
@@ -698,43 +726,43 @@ function analyzeInterface(manifest, exportModule, tracing) {
     }
   }
 
-  // Build deterministic topologically sorted list of referenced Schema nominals
-  // (dependencies emitted before dependents so runtime `Schema.Struct` refs initialize cleanly).
-  function collectSchemaDeps(ty, out) {
+  // Build deterministic topologically sorted list of referenced value nominals
+  // (dependencies emitted before dependents so convenience Schema definitions initialize cleanly).
+  function collectValueDeps(ty, out) {
     if (!ty) return;
     if (ty.kind === "nominal") {
-      if (reachableSchemaIds.has(ty.id)) out.add(ty.id);
-      for (const a of ty.args ?? []) collectSchemaDeps(a, out);
+      if (reachableValueIds.has(ty.id)) out.add(ty.id);
+      for (const a of ty.args ?? []) collectValueDeps(a, out);
     } else if (ty.kind === "reference") {
-      collectSchemaDeps(ty.referent, out);
-    } else if (ty.kind === "slice") {
-      collectSchemaDeps(ty.element, out);
+      collectValueDeps(ty.referent, out);
+    } else if (ty.kind === "slice" || ty.kind === "array") {
+      collectValueDeps(ty.element, out);
     } else if (ty.kind === "union") {
-      for (const m of ty.members ?? []) collectSchemaDeps(m, out);
+      for (const m of ty.members ?? []) collectValueDeps(m, out);
     }
   }
   const topoVisited = new Set();
-  const schemaNominals = [];
-  function visitSchema(id) {
+  const valueNominals = [];
+  function visitValue(id) {
     if (topoVisited.has(id)) return;
     topoVisited.add(id);
     const nom = nominalsById.get(id);
     if (!nom) return;
     const deps = new Set();
     if (nom.kind === "struct") {
-      for (const f of nom.fields ?? []) collectSchemaDeps(f.type, deps);
+      for (const f of nom.fields ?? []) collectValueDeps(f.type, deps);
     } else if (nom.kind === "union") {
       for (const v of nom.variants ?? []) {
-        for (const f of v.fields ?? []) collectSchemaDeps(f.type, deps);
+        for (const f of v.fields ?? []) collectValueDeps(f.type, deps);
       }
     }
     for (const depId of [...deps].sort()) {
-      visitSchema(depId);
+      visitValue(depId);
     }
-    schemaNominals.push(nom);
+    valueNominals.push(nom);
   }
-  for (const id of [...reachableSchemaIds].sort()) {
-    visitSchema(id);
+  for (const id of [...reachableValueIds].sort()) {
+    visitValue(id);
   }
 
   const allCallables = [...functions, ...resourceList.flatMap((r) => r.methods)];
@@ -744,7 +772,8 @@ function analyzeInterface(manifest, exportModule, tracing) {
 
   // Build semantic ABI object (ZERO docs, ZERO TS-only options!).
   const semanticAbi = {
-    version: 2,
+    version: 3,
+    wireFormat: "binary-le-v1",
     target: manifest.target,
     exportModule: targetModule.path,
     tracing,
@@ -773,7 +802,7 @@ function analyzeInterface(manifest, exportModule, tracing) {
         errors: m.errors.map((e) => ({ tag: e.tag, id: e.id, payloadFree: e.payloadFree })),
       })),
     })),
-    schemas: schemaNominals.map((n) => ({
+    values: valueNominals.map((n) => ({
       id: n.id,
       name: n.name,
       kind: n.kind,
@@ -792,7 +821,8 @@ function analyzeInterface(manifest, exportModule, tracing) {
     nominalsById,
     functions,
     resources: resourceList,
-    schemaNominals,
+    valueNominals,
+    typeNeedsAllocator,
     hasAsync,
     hasDeferred,
     hasStream,
@@ -807,23 +837,45 @@ function analyzeInterface(manifest, exportModule, tracing) {
 // ============================================================================
 
 function generateSilkGlue(model) {
-  const { targetModule, nominalsById, functions, resources, hasAsync, tracingLive, abiHash } = model;
+  const { targetModule, nominalsById, functions, resources, valueNominals, typeNeedsAllocator, hasAsync, tracingLive, abiHash } = model;
 
   const exportImportPath = moduleImportPath(targetModule.path);
   const nominalAliasById = new Map(); // nomId -> "__wb_tN"
   const importedTypesByMod = new Map(); // modulePath -> Map<name, alias>
 
   function ensureModuleNominal(nomId) {
+    if (nomId === STRING_ID) {
+      usedStd.string = true;
+      return "String";
+    }
+    if (nomId === BYTES_ID) {
+      usedStd.bytes = true;
+      return "Bytes";
+    }
+    if (nomId === OOM_ID) {
+      usedStd.oom = true;
+      return "OutOfMemoryError";
+    }
+    if (nomId === OPTION_ID) {
+      usedStd.option = true;
+      return "Option";
+    }
+    if (nomId === LIST_ID) {
+      usedStd.list = true;
+      return "List";
+    }
+    if (nomId === BOX_ID) {
+      usedStd.box = true;
+      return "Box";
+    }
+    if (nomId === DICT_ID) {
+      usedStd.dict = true;
+      return "Dictionary";
+    }
+    if (nomId === WASM_DEFERRED_ID) return "WasmDeferred";
+    if (nomId === WASM_STREAM_ID) return "WasmStream";
     const nom = nominalsById.get(nomId);
     if (!nom) return null;
-    if (nom.id === STRING_ID) return "String";
-    if (nom.id === BYTES_ID) return "Bytes";
-    if (nom.id === OOM_ID) return "OutOfMemoryError";
-    if (nom.id === OPTION_ID) return "Option";
-    if (nom.id === LIST_ID) return "List";
-    if (nom.id === DICT_ID) return "Dictionary";
-    if (nom.id === WASM_DEFERRED_ID) return "WasmDeferred";
-    if (nom.id === WASM_STREAM_ID) return "WasmStream";
     let alias = nominalAliasById.get(nomId);
     if (!alias) {
       alias = `__wb_t${nominalAliasById.size}`;
@@ -845,6 +897,8 @@ function generateSilkGlue(model) {
         return ty.name;
       case "string":
         return "string";
+      case "array":
+        return `[${silkTypeExpr(ty.element)}; ${parseArrayExtent(ty.extent, "silkTypeExpr")}]`;
       case "reference":
         return ty.access === "mut" ? `&mut ${silkTypeExpr(ty.referent)}` : `&${silkTypeExpr(ty.referent)}`;
       case "slice":
@@ -868,12 +922,16 @@ function generateSilkGlue(model) {
     result: false,
     option: false,
     list: false,
+    box: false,
     bytes: false,
     string: false,
     dict: false,
+    issue: false,
     allocator: false,
     oom: false,
     pointer: false,
+    wireReader: false,
+    wireWriter: false,
     handleRef: false,
     resultHeader: false,
     tagOk: false,
@@ -912,22 +970,457 @@ function generateSilkGlue(model) {
     parentTraceContext: false,
   };
 
-  function markTypesIn(ty) {
-    if (!ty) return;
+  let wireTmpCounter = 0;
+  function nextTmp(prefix) {
+    return `${prefix}_${wireTmpCounter++}`;
+  }
+
+  const PRIM_READ_FN = {
+    bool: "readBool",
+    i8: "readI8",
+    u8: "readU8",
+    i16: "readI16",
+    u16: "readU16",
+    i32: "readI32",
+    u32: "readU32",
+    isize: "readIsize",
+    usize: "readUsize",
+    i64: "readI64",
+    u64: "readU64",
+    f32: "readF32",
+    f64: "readF64",
+  };
+
+  const PRIM_WRITE_FN = {
+    bool: "writeBool",
+    i8: "writeI8",
+    u8: "writeU8",
+    i16: "writeI16",
+    u16: "writeU16",
+    i32: "writeI32",
+    u32: "writeU32",
+    isize: "writeIsize",
+    usize: "writeUsize",
+    i64: "writeI64",
+    u64: "writeU64",
+    f32: "writeF32",
+    f64: "writeF64",
+  };
+
+  const PRIM_ZERO_LITERAL = {
+    bool: "false",
+    i8: "0",
+    u8: "0",
+    i16: "0",
+    u16: "0",
+    i32: "0",
+    u32: "0",
+    isize: "0",
+    usize: "0",
+    i64: "0",
+    u64: "0",
+    f32: "0.0",
+    f64: "0.0",
+  };
+
+  function discReadExpr(count, readerVar) {
+    return count <= 255 ? `${readerVar}.readU8()` : `${readerVar}.readU32()`;
+  }
+
+  function discWriteStmt(count, writerVar, idx) {
+    return count <= 255 ? `${writerVar}.writeU8(${idx})` : `${writerVar}.writeU32(${idx})`;
+  }
+
+  function moveExpr(ty, varName) {
+    return ty.kind === "primitive" ? varName : `move ${varName}`;
+  }
+
+  function emitSilkReadToVar(indent, ty, readerVar, readerArg, targetVar, outLines) {
+    usedStd.wireReader = true;
+    if (ty.kind === "primitive") {
+      outLines.push(`${indent}let ${targetVar}: ${ty.name} = ${readerVar}.${PRIM_READ_FN[ty.name]}()`);
+      return;
+    }
+    if (ty.kind === "string" || (ty.kind === "nominal" && ty.id === STRING_ID)) {
+      usedStd.oom = true;
+      usedStd.allocator = true;
+      outLines.push(`${indent}let ${targetVar} = run ${readerVar}.readString()`);
+      return;
+    }
+    if (ty.kind === "array") {
+      const n = parseArrayExtent(ty.extent, "glue array read");
+      const elemTy = silkTypeExpr(ty.element);
+      if (n === 0) {
+        outLines.push(`${indent}let ${targetVar}: [${elemTy}; 0] = []`);
+        return;
+      }
+      if (n <= MAX_NON_PRIMITIVE_ARRAY_EXTENT) {
+        const elemVars = [];
+        for (let i = 0; i < n; i++) {
+          const ev = nextTmp("__ae");
+          elemVars.push(ev);
+          emitSilkReadToVar(indent, ty.element, readerVar, readerArg, ev, outLines);
+        }
+        outLines.push(
+          `${indent}let ${targetVar}: [${elemTy}; ${n}] = [${elemVars.map((v) => moveExpr(ty.element, v)).join(", ")}]`,
+        );
+        return;
+      }
+      const idxVar = nextTmp("__ai");
+      outLines.push(`${indent}let mut ${targetVar}: [${elemTy}; ${n}] = [${PRIM_ZERO_LITERAL[ty.element.name]}; ${n}]`);
+      outLines.push(`${indent}let mut ${idxVar}: usize = 0`);
+      outLines.push(`${indent}while ${idxVar} < ${n} {`);
+      outLines.push(`${indent}  ${targetVar}[${idxVar}] = ${readerVar}.${PRIM_READ_FN[ty.element.name]}()`);
+      outLines.push(`${indent}  ${idxVar} = ${idxVar} + 1`);
+      outLines.push(`${indent}}`);
+      return;
+    }
     if (ty.kind === "nominal") {
-      if (ty.id === STRING_ID) usedStd.string = true;
-      else if (ty.id === BYTES_ID) usedStd.bytes = true;
-      else if (ty.id === OPTION_ID) usedStd.option = true;
-      else if (ty.id === LIST_ID) usedStd.list = true;
-      else if (ty.id === DICT_ID) usedStd.dict = true;
-      else if (ty.id === OOM_ID) usedStd.oom = true;
-      for (const a of ty.args ?? []) markTypesIn(a);
-    } else if (ty.kind === "reference") {
-      markTypesIn(ty.referent);
-    } else if (ty.kind === "slice") {
-      markTypesIn(ty.element);
-    } else if (ty.kind === "union") {
-      for (const m of ty.members ?? []) markTypesIn(m);
+      if (ty.id === BYTES_ID) {
+        usedStd.oom = true;
+        usedStd.allocator = true;
+        outLines.push(`${indent}let ${targetVar} = run ${readerVar}.readBytes()`);
+        return;
+      }
+      if (ty.id === OPTION_ID) {
+        usedStd.option = true;
+        const inner = ty.args[0];
+        const innerSilkTy = silkTypeExpr(inner);
+        const ov = nextTmp("__ov");
+        outLines.push(`${indent}let ${targetVar} = if ${readerVar}.readOptionTag() {`);
+        emitSilkReadToVar(`${indent}  `, inner, readerVar, readerArg, ov, outLines);
+        outLines.push(`${indent}  Option<${innerSilkTy}>.some(${moveExpr(inner, ov)})`);
+        outLines.push(`${indent}} else {`);
+        outLines.push(`${indent}  Option<${innerSilkTy}>.none()`);
+        outLines.push(`${indent}}`);
+        return;
+      }
+      if (ty.id === BOX_ID) {
+        usedStd.box = true;
+        usedStd.oom = true;
+        usedStd.allocator = true;
+        const inner = ty.args[0];
+        const innerSilkTy = silkTypeExpr(inner);
+        const bv = nextTmp("__bv");
+        emitSilkReadToVar(indent, inner, readerVar, readerArg, bv, outLines);
+        outLines.push(`${indent}let ${targetVar} = run Box<${innerSilkTy}>.make(${moveExpr(inner, bv)})`);
+        return;
+      }
+      if (ty.id === LIST_ID) {
+        usedStd.list = true;
+        usedStd.u32 = true;
+        usedStd.oom = true;
+        usedStd.allocator = true;
+        const inner = ty.args[0];
+        const innerSilkTy = silkTypeExpr(inner);
+        const lenVar = nextTmp("__llen");
+        const idxVar = nextTmp("__li");
+        const elVar = nextTmp("__lel");
+        outLines.push(`${indent}let ${lenVar} = u32.toUsize(${readerVar}.readU32())`);
+        outLines.push(`${indent}let mut ${targetVar} = run List<${innerSilkTy}>.makeWithCapacity(${lenVar})`);
+        outLines.push(`${indent}let mut ${idxVar}: usize = 0`);
+        outLines.push(`${indent}while ${idxVar} < ${lenVar} {`);
+        emitSilkReadToVar(`${indent}  `, inner, readerVar, readerArg, elVar, outLines);
+        outLines.push(`${indent}  run ${targetVar}.append(${moveExpr(inner, elVar)})`);
+        outLines.push(`${indent}  ${idxVar} = ${idxVar} + 1`);
+        outLines.push(`${indent}}`);
+        return;
+      }
+      if (ty.id === DICT_ID) {
+        usedStd.dict = true;
+        usedStd.issue = true;
+        usedStd.effect = true;
+        usedStd.result = true;
+        usedStd.oom = true;
+        usedStd.allocator = true;
+        usedStd.u32 = true;
+        const inner = ty.args[0];
+        const innerSilkTy = silkTypeExpr(inner);
+        const lenVar = nextTmp("__dlen");
+        const idxVar = nextTmp("__di");
+        const keyVar = nextTmp("__dk");
+        const valVar = nextTmp("__dv");
+        const errVar = nextTmp("__de");
+        outLines.push(`${indent}let ${lenVar} = u32.toUsize(${readerVar}.readU32())`);
+        outLines.push(`${indent}let mut ${targetVar} = Dictionary<${innerSilkTy}>.make()`);
+        outLines.push(`${indent}let mut ${idxVar}: usize = 0`);
+        outLines.push(`${indent}while ${idxVar} < ${lenVar} {`);
+        outLines.push(`${indent}  let ${keyVar} = run ${readerVar}.readString()`);
+        emitSilkReadToVar(`${indent}  `, inner, readerVar, readerArg, valVar, outLines);
+        outLines.push(
+          `${indent}  match move run Effect.result(${targetVar}.insert(move ${keyVar}, ${moveExpr(inner, valVar)})) {`,
+        );
+        outLines.push(`${indent}    Result<(), Issue | OutOfMemoryError>.Success { .. } => ()`);
+        outLines.push(`${indent}    Result<(), Issue | OutOfMemoryError>.Failure { error: ${errVar} } => match move ${errVar} {`);
+        outLines.push(`${indent}      Issue _ => Intrinsic.trap("wasm.bridge: duplicate dictionary key")`);
+        outLines.push(`${indent}      OutOfMemoryError {} => { fail OutOfMemoryError {} }`);
+        outLines.push(`${indent}    }`);
+        outLines.push(`${indent}  }`);
+        outLines.push(`${indent}  ${idxVar} = ${idxVar} + 1`);
+        outLines.push(`${indent}}`);
+        return;
+      }
+      const nom = nominalsById.get(ty.id);
+      if (nom) {
+        const fnName = `__wb_read_${sanitizeIdent(nom.name)}`;
+        const runPrefix = typeNeedsAllocator(ty) ? "run " : "";
+        outLines.push(`${indent}let ${targetVar} = ${runPrefix}${fnName}(${readerArg})`);
+        return;
+      }
+    }
+    fail(`glue binary reader: unsupported type ${JSON.stringify(ty)}`);
+  }
+
+  function emitSilkWriteLines(indent, ty, expr, isRef, writerVar, writerArg, outLines) {
+    usedStd.wireWriter = true;
+    if (ty.kind === "unit") {
+      return;
+    }
+    if (ty.kind === "primitive") {
+      outLines.push(`${indent}${writerVar}.${PRIM_WRITE_FN[ty.name]}(${isRef ? `${expr}.*` : expr})`);
+      return;
+    }
+    if (ty.kind === "string") {
+      outLines.push(`${indent}${writerVar}.writeString(${isRef ? `${expr}.*` : expr})`);
+      return;
+    }
+    if (ty.kind === "array") {
+      const n = parseArrayExtent(ty.extent, "glue array write");
+      if (n === 0) return;
+      const idxVar = nextTmp("__wi");
+      outLines.push(`${indent}let mut ${idxVar}: usize = 0`);
+      outLines.push(`${indent}while ${idxVar} < ${n} {`);
+      emitSilkWriteLines(`${indent}  `, ty.element, `${expr}[${idxVar}]`, false, writerVar, writerArg, outLines);
+      outLines.push(`${indent}  ${idxVar} = ${idxVar} + 1`);
+      outLines.push(`${indent}}`);
+      return;
+    }
+    if (ty.kind === "nominal") {
+      if (ty.id === STRING_ID) {
+        outLines.push(`${indent}${writerVar}.writeString(${expr}.view())`);
+        return;
+      }
+      if (ty.id === BYTES_ID) {
+        outLines.push(`${indent}${writerVar}.writeBytes(${expr}.asSlice())`);
+        return;
+      }
+      if (ty.id === OPTION_ID) {
+        usedStd.option = true;
+        const inner = ty.args[0];
+        const innerSilkTy = silkTypeExpr(inner);
+        const matchSubject = isRef ? `&${expr}.*` : `&${expr}`;
+        const optVar = nextTmp("__wopt");
+        outLines.push(`${indent}match ${matchSubject} {`);
+        outLines.push(`${indent}  Option<${innerSilkTy}>.None => ${writerVar}.writeU8(0)`);
+        outLines.push(`${indent}  Option<${innerSilkTy}>.Some { value: ${optVar} } => {`);
+        outLines.push(`${indent}    ${writerVar}.writeU8(1)`);
+        emitSilkWriteLines(`${indent}    `, inner, optVar, false, writerVar, writerArg, outLines);
+        outLines.push(`${indent}  }`);
+        outLines.push(`${indent}}`);
+        return;
+      }
+      if (ty.id === BOX_ID) {
+        usedStd.box = true;
+        const inner = ty.args[0];
+        const innerSilkTy = silkTypeExpr(inner);
+        const bxVar = nextTmp("__wbx");
+        const boxRef = isRef ? expr : `&${expr}`;
+        outLines.push(`${indent}let ${bxVar} = Box<${innerSilkTy}>.get(${boxRef})`);
+        emitSilkWriteLines(indent, inner, `${bxVar}[0]`, false, writerVar, writerArg, outLines);
+        return;
+      }
+      if (ty.id === LIST_ID) {
+        usedStd.usize = true;
+        const inner = ty.args[0];
+        const slVar = nextTmp("__wsl");
+        const idxVar = nextTmp("__wli");
+        outLines.push(`${indent}let ${slVar} = ${expr}.asSlice()`);
+        outLines.push(`${indent}${writerVar}.writeU32(usize.toU32(${slVar}.length))`);
+        outLines.push(`${indent}let mut ${idxVar}: usize = 0`);
+        outLines.push(`${indent}while ${idxVar} < ${slVar}.length {`);
+        emitSilkWriteLines(`${indent}  `, inner, `${slVar}[${idxVar}]`, false, writerVar, writerArg, outLines);
+        outLines.push(`${indent}  ${idxVar} = ${idxVar} + 1`);
+        outLines.push(`${indent}}`);
+        return;
+      }
+      if (ty.id === DICT_ID) {
+        usedStd.usize = true;
+        const inner = ty.args[0];
+        const enVar = nextTmp("__wen");
+        const idxVar = nextTmp("__wdi");
+        outLines.push(`${indent}let ${enVar} = ${expr}.entries()`);
+        outLines.push(`${indent}${writerVar}.writeU32(usize.toU32(${enVar}.length))`);
+        outLines.push(`${indent}let mut ${idxVar}: usize = 0`);
+        outLines.push(`${indent}while ${idxVar} < ${enVar}.length {`);
+        outLines.push(`${indent}  ${writerVar}.writeString(${enVar}[${idxVar}].key.view())`);
+        emitSilkWriteLines(`${indent}  `, inner, `${enVar}[${idxVar}].value`, false, writerVar, writerArg, outLines);
+        outLines.push(`${indent}  ${idxVar} = ${idxVar} + 1`);
+        outLines.push(`${indent}}`);
+        return;
+      }
+      const nom = nominalsById.get(ty.id);
+      if (nom) {
+        const fnName = `__wb_write_${sanitizeIdent(nom.name)}`;
+        const argRef = isRef ? expr : `&${expr}`;
+        outLines.push(`${indent}${fnName}(${writerArg}, ${argRef})`);
+        return;
+      }
+    }
+    fail(`glue binary writer: unsupported type ${JSON.stringify(ty)}`);
+  }
+
+  // Determine exact reader/writer codec functions needed across all exported signatures.
+  const readReachableIds = new Set();
+  const writeReachableIds = new Set();
+  function markCodecDeps(ty, targetSet) {
+    if (!ty) return;
+    if (ty.kind === "array") {
+      markCodecDeps(ty.element, targetSet);
+      return;
+    }
+    if (ty.kind !== "nominal") return;
+    if (ty.id === OPTION_ID || ty.id === LIST_ID || ty.id === BOX_ID || ty.id === DICT_ID) {
+      for (const a of ty.args ?? []) markCodecDeps(a, targetSet);
+      return;
+    }
+    if (ty.id === STRING_ID || ty.id === BYTES_ID || ty.id === OOM_ID) return;
+    const nom = nominalsById.get(ty.id);
+    if (!nom || isResourceNominal(nom)) return;
+    if (targetSet.has(ty.id)) return;
+    targetSet.add(ty.id);
+    if (nom.kind === "struct") {
+      for (const f of nom.fields ?? []) markCodecDeps(f.type, targetSet);
+    } else if (nom.kind === "union") {
+      for (const v of nom.variants ?? []) {
+        for (const f of v.fields ?? []) markCodecDeps(f.type, targetSet);
+      }
+    }
+  }
+  for (const c of [...functions, ...resources.flatMap((r) => r.methods)]) {
+    for (const p of c.params) {
+      if (p.lane === "wire") markCodecDeps(p.type, readReachableIds);
+    }
+    if (c.ret.lane === "wire") markCodecDeps(c.ret.type, writeReachableIds);
+    for (const e of c.errors) {
+      if (!e.payloadFree) markCodecDeps(e.type, writeReachableIds);
+    }
+  }
+
+  const codecBlocks = [];
+  for (const nom of valueNominals) {
+    const alias = ensureModuleNominal(nom.id);
+    const readName = `__wb_read_${sanitizeIdent(nom.name)}`;
+    const writeName = `__wb_write_${sanitizeIdent(nom.name)}`;
+    const nomTypeRef = { kind: "nominal", id: nom.id, args: [] };
+
+    if (readReachableIds.has(nom.id)) {
+      usedStd.wireReader = true;
+      const needsAlloc = typeNeedsAllocator(nomTypeRef);
+      const isUnit = nom.kind === "struct" && (nom.fields ?? []).length === 0;
+      const rParam = isUnit ? "_r: &mut WireReader" : "r: &mut WireReader";
+      const sig = needsAlloc
+        ? `effect fn ${readName}(${rParam}) -> ${alias} ! OutOfMemoryError ? &mut Allocator {`
+        : `fn ${readName}(${rParam}) -> ${alias} {`;
+      if (needsAlloc) {
+        usedStd.oom = true;
+        usedStd.allocator = true;
+      }
+      const body = [];
+      if (nom.kind === "enum") {
+        const cases = nom.cases ?? [];
+        body.push(`  let __tag = ${discReadExpr(cases.length, "r")}`);
+        body.push(`  return match __tag {`);
+        for (let idx = 0; idx < cases.length; idx++) {
+          body.push(`    ${idx} => ${alias}.${cases[idx].name}`);
+        }
+        body.push(`    _ => Intrinsic.trap(${JSON.stringify(`wasm.bridge: invalid ${nom.name} enum discriminant`)})`);
+        body.push(`  }`);
+      } else if (nom.kind === "struct") {
+        const fields = nom.fields ?? [];
+        if (fields.length === 0) {
+          body.push(`  return ${alias} {}`);
+        } else {
+          const fVars = [];
+          for (let i = 0; i < fields.length; i++) {
+            const f = fields[i];
+            const fv = `__f_${i}`;
+            fVars.push({ name: f.name, varName: fv, type: f.type });
+            emitSilkReadToVar(`  `, f.type, "r", "&mut r.*", fv, body);
+          }
+          body.push(
+            `  return ${alias} { ${fVars.map((f) => `${f.name}: ${moveExpr(f.type, f.varName)}`).join(", ")} }`,
+          );
+        }
+      } else if (nom.kind === "union") {
+        const variants = nom.variants ?? [];
+        body.push(`  let __tag = ${discReadExpr(variants.length, "r")}`);
+        body.push(`  return match __tag {`);
+        for (let vi = 0; vi < variants.length; vi++) {
+          const v = variants[vi];
+          const vFields = v.fields ?? [];
+          if (vFields.length === 0) {
+            body.push(`    ${vi} => ${alias}.${v.name}`);
+          } else {
+            body.push(`    ${vi} => {`);
+            const vfVars = [];
+            for (let fi = 0; fi < vFields.length; fi++) {
+              const vf = vFields[fi];
+              const vfv = `__vf_${fi}`;
+              vfVars.push({ name: vf.name, varName: vfv, type: vf.type });
+              emitSilkReadToVar(`      `, vf.type, "r", "&mut r.*", vfv, body);
+            }
+            body.push(
+              `      ${alias}.${v.name} { ${vfVars.map((f) => `${f.name}: ${moveExpr(f.type, f.varName)}`).join(", ")} }`,
+            );
+            body.push(`    }`);
+          }
+        }
+        body.push(`    _ => Intrinsic.trap(${JSON.stringify(`wasm.bridge: invalid ${nom.name} union discriminant`)})`);
+        body.push(`  }`);
+      }
+      codecBlocks.push([sig, ...body, `}`].join("\n"));
+    }
+
+    if (writeReachableIds.has(nom.id)) {
+      usedStd.wireWriter = true;
+      const isUnit = nom.kind === "struct" && (nom.fields ?? []).length === 0;
+      const wSig = isUnit
+        ? `fn ${writeName}(_w: &mut WireWriter, _v: &${alias}) -> () {`
+        : `fn ${writeName}(w: &mut WireWriter, v: &${alias}) -> () {`;
+      const body = [];
+      if (nom.kind === "enum") {
+        const cases = nom.cases ?? [];
+        body.push(`  match v.* {`);
+        for (let idx = 0; idx < cases.length; idx++) {
+          body.push(`    ${alias}.${cases[idx].name} => ${discWriteStmt(cases.length, "w", idx)}`);
+        }
+        body.push(`  }`);
+      } else if (nom.kind === "struct") {
+        for (const f of nom.fields ?? []) {
+          emitSilkWriteLines(`  `, f.type, `v.${f.name}`, false, "w", "&mut w.*", body);
+        }
+      } else if (nom.kind === "union") {
+        const variants = nom.variants ?? [];
+        body.push(`  match &v.* {`);
+        for (let vi = 0; vi < variants.length; vi++) {
+          const v = variants[vi];
+          const vFields = v.fields ?? [];
+          if (vFields.length === 0) {
+            body.push(`    ${alias}.${v.name} => ${discWriteStmt(variants.length, "w", vi)}`);
+          } else {
+            const bindings = vFields.map((f, fi) => `${f.name}: __vf_${fi}`).join(", ");
+            body.push(`    ${alias}.${v.name} { ${bindings} } => {`);
+            body.push(`      ${discWriteStmt(variants.length, "w", vi)}`);
+            for (let fi = 0; fi < vFields.length; fi++) {
+              emitSilkWriteLines(`      `, vFields[fi].type, `__vf_${fi}`, false, "w", "&mut w.*", body);
+            }
+            body.push(`    }`);
+          }
+        }
+        body.push(`  }`);
+      }
+      body.push(`  return ()`);
+      codecBlocks.push([wSig, ...body, `}`].join("\n"));
     }
   }
 
@@ -1070,7 +1563,29 @@ function generateSilkGlue(model) {
       }
       return [`${indent}BridgeRuntime.writeScalar64(outPtr, TAG_OK, ${bits.expr})`];
     }
-    return emitWriteOkLines(indent, ret, valVar, silkTypeExpr, usedStd);
+    if (ret.lane === "unit") {
+      return [`${indent}drop ${valVar}`, `${indent}BridgeRuntime.writeUnit(outPtr, TAG_OK)`];
+    }
+    if (ret.lane === "resource_handle") {
+      return [`${indent}BridgeRuntime.writeHandle(outPtr, TAG_OK, ${valVar})`];
+    }
+    if (ret.lane === "string_owned" || ret.lane === "string_ref") {
+      return [
+        `${indent}BridgeRuntime.writeString(outPtr, TAG_OK, ${valVar}.view())`,
+        `${indent}drop ${valVar}`,
+      ];
+    }
+    if (ret.lane === "bytes_owned") {
+      return [
+        `${indent}BridgeRuntime.writePayload(outPtr, TAG_OK, ${valVar}.asSlice())`,
+        `${indent}drop ${valVar}`,
+      ];
+    }
+    usedStd.wireWriter = true;
+    const out = [`${indent}let mut __w = WireWriter.make()`];
+    emitSilkWriteLines(indent, ret.type, valVar, false, "__w", "&mut __w", out);
+    out.push(`${indent}__w.writeInto(outPtr, TAG_OK)`, `${indent}drop ${valVar}`);
+    return out;
   }
 
   const thunkBlocks = [];
@@ -1125,12 +1640,11 @@ function generateSilkGlue(model) {
         `${indent}return __hdr`,
       ];
     }
-    const ty = silkTypeExpr(ret.type);
-    return [
-      `${indent}let __hdr = BridgeRuntime.encodeHeader<${ty}>(TAG_OK, &${valVar})`,
-      `${indent}drop ${valVar}`,
-      `${indent}return __hdr`,
-    ];
+    usedStd.wireWriter = true;
+    const out = [`${indent}let mut __w = WireWriter.make()`];
+    emitSilkWriteLines(indent, ret.type, valVar, false, "__w", "&mut __w", out);
+    out.push(`${indent}let __hdr = __w.intoHeader(TAG_OK)`, `${indent}drop ${valVar}`, `${indent}return __hdr`);
+    return out;
   }
 
   function emitErrorHeaderMatchLines(indent, errors, errVar) {
@@ -1144,12 +1658,11 @@ function generateSilkGlue(model) {
       if (only.payloadFree) {
         return [`${indent}drop ${errVar}`, `${indent}return ResultHeader { tag: ${only.tag}, ptr: 0, len: 0, cap: 0 }`];
       }
-      const eTy = silkTypeExpr(only.type);
-      return [
-        `${indent}let __eh = BridgeRuntime.encodeHeader<${eTy}>(${only.tag}, &${errVar})`,
-        `${indent}drop ${errVar}`,
-        `${indent}return __eh`,
-      ];
+      usedStd.wireWriter = true;
+      const out = [`${indent}let mut __w = WireWriter.make()`];
+      emitSilkWriteLines(indent, only.type, errVar, false, "__w", "&mut __w", out);
+      out.push(`${indent}let __eh = __w.intoHeader(${only.tag})`, `${indent}drop ${errVar}`, `${indent}return __eh`);
+      return out;
     }
     const out = [`${indent}return match move ${errVar} {`];
     for (const e of errors) {
@@ -1160,8 +1673,11 @@ function generateSilkGlue(model) {
         out.push(`${indent}    ResultHeader { tag: ${e.tag}, ptr: 0, len: 0, cap: 0 }`);
         out.push(`${indent}  }`);
       } else {
+        usedStd.wireWriter = true;
         out.push(`${indent}  ${eTy} __v => {`);
-        out.push(`${indent}    let __eh = BridgeRuntime.encodeHeader<${eTy}>(${e.tag}, &__v)`);
+        out.push(`${indent}    let mut __w = WireWriter.make()`);
+        emitSilkWriteLines(`${indent}    `, e.type, "__v", false, "__w", "&mut __w", out);
+        out.push(`${indent}    let __eh = __w.intoHeader(${e.tag})`);
         out.push(`${indent}    drop __v`);
         out.push(`${indent}    __eh`);
         out.push(`${indent}  }`);
@@ -1190,7 +1706,6 @@ function generateSilkGlue(model) {
 
     for (let i = 0; i < callable.params.length; i++) {
       const p = callable.params[i];
-      markTypesIn(p.type);
       const local = `__arg_${i}`;
       if (p.lane === "scalar") {
         cParams.push(`p_${i}: ${cParamType(p.primitive)}`);
@@ -1217,13 +1732,17 @@ function generateSilkGlue(model) {
         cParams.push(`p_${i}_ptr: ?[*]const u8`, `p_${i}_len: usize`);
         argPrepLines.push(`let ${local} = run BridgeRuntime.readOwnedBytes(p_${i}_ptr, p_${i}_len)`);
         argExprs.push(`move ${local}`);
-      } else if (p.lane === "msgpack") {
-        needsAllocator = true;
-        needsOomCatch = true;
-        const silkTy = silkTypeExpr(p.type);
+      } else if (p.lane === "wire") {
+        if (p.needsAllocator) {
+          needsAllocator = true;
+          needsOomCatch = true;
+        }
+        usedStd.wireReader = true;
         cParams.push(`p_${i}_ptr: ?[*]const u8`, `p_${i}_len: usize`);
-        argPrepLines.push(`let ${local} = run BridgeRuntime.decodeFromPtr<${silkTy}>(p_${i}_ptr, p_${i}_len)`);
-        argExprs.push(`move ${local}`);
+        argPrepLines.push(`let mut __r_${i} = WireReader.make(p_${i}_ptr, p_${i}_len)`);
+        emitSilkReadToVar("", p.type, `__r_${i}`, `&mut __r_${i}`, local, argPrepLines);
+        argPrepLines.push(`__r_${i}.finish()`);
+        argExprs.push(moveExpr(p.type, local));
       } else if (p.lane === "resource_handle") {
         usedStd.tableRuntime = true;
         const resTy = ensureModuleNominal(p.resourceId);
@@ -1251,8 +1770,6 @@ function generateSilkGlue(model) {
       }
     }
     cParams.push(`outPtr: *mut ResultHeader`);
-    markTypesIn(callable.ret.type);
-    for (const e of callable.errors) markTypesIn(e.type);
 
     const callTarget = callable.ownerId
       ? `${ensureModuleNominal(callable.ownerId)}.${callable.name}`
@@ -1469,7 +1986,11 @@ function generateSilkGlue(model) {
         if (callable.ret.lane === "bytes_owned") {
           return [`    return BridgeRuntime.makePayloadHeader(TAG_OK, item.asSlice())`];
         }
-        return [`    return BridgeRuntime.encodeHeader<${itemTy}>(TAG_OK, item)`];
+        usedStd.wireWriter = true;
+        const out = [`    let mut __w = WireWriter.make()`];
+        emitSilkWriteLines("    ", callable.ret.type, "item", true, "__w", "&mut __w", out);
+        out.push(`    return __w.intoHeader(TAG_OK)`);
+        return out;
       })();
 
       const errEncLines = (() => {
@@ -1481,7 +2002,11 @@ function generateSilkGlue(model) {
           if (e.payloadFree) {
             return [`    return ResultHeader { tag: ${e.tag}, ptr: 0, len: 0, cap: 0 }`];
           }
-          return [`    return BridgeRuntime.encodeHeader<${silkTypeExpr(e.type)}>(${e.tag}, error)`];
+          usedStd.wireWriter = true;
+          const out = [`    let mut __w = WireWriter.make()`];
+          emitSilkWriteLines("    ", e.type, "error", true, "__w", "&mut __w", out);
+          out.push(`    return __w.intoHeader(${e.tag})`);
+          return out;
         }
         const out = [`    return match error {`];
         for (const e of callable.streamErrors) {
@@ -1489,7 +2014,12 @@ function generateSilkGlue(model) {
           if (e.payloadFree) {
             out.push(`      ${eTy} _ => ResultHeader { tag: ${e.tag}, ptr: 0, len: 0, cap: 0 }`);
           } else {
-            out.push(`      ${eTy} __ev => BridgeRuntime.encodeHeader<${eTy}>(${e.tag}, &__ev)`);
+            usedStd.wireWriter = true;
+            out.push(`      ${eTy} __ev => {`);
+            out.push(`        let mut __w = WireWriter.make()`);
+            emitSilkWriteLines(`        `, e.type, "__ev", false, "__w", "&mut __w", out);
+            out.push(`        __w.intoHeader(${e.tag})`);
+            out.push(`      }`);
           }
         }
         out.push(`    }`);
@@ -1652,8 +2182,10 @@ function generateSilkGlue(model) {
           lines.push(`          drop __err`);
           lines.push(`          BridgeRuntime.writeUnit(outPtr, ${onlyErr.tag})`);
         } else {
-          const eTy = silkTypeExpr(onlyErr.type);
-          lines.push(`          BridgeRuntime.encodeToHeader<${eTy}>(outPtr, ${onlyErr.tag}, &__err)`);
+          usedStd.wireWriter = true;
+          lines.push(`          let mut __w = WireWriter.make()`);
+          emitSilkWriteLines(`          `, onlyErr.type, "__err", false, "__w", "&mut __w", lines);
+          lines.push(`          __w.writeInto(outPtr, ${onlyErr.tag})`);
           lines.push(`          drop __err`);
         }
       } else {
@@ -1666,8 +2198,11 @@ function generateSilkGlue(model) {
             lines.push(`              BridgeRuntime.writeUnit(outPtr, ${e.tag})`);
             lines.push(`            }`);
           } else {
+            usedStd.wireWriter = true;
             lines.push(`            ${eTy} __v => {`);
-            lines.push(`              BridgeRuntime.encodeToHeader<${eTy}>(outPtr, ${e.tag}, &__v)`);
+            lines.push(`              let mut __w = WireWriter.make()`);
+            emitSilkWriteLines(`              `, e.type, "__v", false, "__w", "&mut __w", lines);
+            lines.push(`              __w.writeInto(outPtr, ${e.tag})`);
             lines.push(`              drop __v`);
             lines.push(`            }`);
           }
@@ -1706,7 +2241,6 @@ function generateSilkGlue(model) {
 
     for (let i = 0; i < callable.params.length; i++) {
       const p = callable.params[i];
-      markTypesIn(p.type);
       const local = `__arg_${i}`;
       if (p.lane === "scalar") {
         cParams.push(`p_${i}: ${cParamType(p.primitive)}`);
@@ -1733,13 +2267,17 @@ function generateSilkGlue(model) {
         cParams.push(`p_${i}_ptr: ?[*]const u8`, `p_${i}_len: usize`);
         argPrepLines.push(`let ${local} = run BridgeRuntime.readOwnedBytes(p_${i}_ptr, p_${i}_len)`);
         argExprs.push(`move ${local}`);
-      } else if (p.lane === "msgpack") {
-        needsAllocator = true;
-        needsOomCatch = true;
-        const silkTy = silkTypeExpr(p.type);
+      } else if (p.lane === "wire") {
+        if (p.needsAllocator) {
+          needsAllocator = true;
+          needsOomCatch = true;
+        }
+        usedStd.wireReader = true;
         cParams.push(`p_${i}_ptr: ?[*]const u8`, `p_${i}_len: usize`);
-        argPrepLines.push(`let ${local} = run BridgeRuntime.decodeFromPtr<${silkTy}>(p_${i}_ptr, p_${i}_len)`);
-        argExprs.push(`move ${local}`);
+        argPrepLines.push(`let mut __r_${i} = WireReader.make(p_${i}_ptr, p_${i}_len)`);
+        emitSilkReadToVar("", p.type, `__r_${i}`, `&mut __r_${i}`, local, argPrepLines);
+        argPrepLines.push(`__r_${i}.finish()`);
+        argExprs.push(moveExpr(p.type, local));
       } else if (p.lane === "resource_handle") {
         usedStd.tableRuntime = true;
         const resTy = ensureModuleNominal(p.resourceId);
@@ -1766,9 +2304,6 @@ function generateSilkGlue(model) {
         }
       }
     }
-
-    markTypesIn(callable.ret.type);
-    for (const e of callable.errors) markTypesIn(e.type);
 
     if (callable.ret.lane === "resource_handle") {
       needsAllocator = true;
@@ -1949,8 +2484,10 @@ function generateSilkGlue(model) {
           lines.push(`          drop __err`);
           lines.push(`          BridgeRuntime.writeUnit(outPtr, ${onlyErr.tag})`);
         } else {
-          const eTy = silkTypeExpr(onlyErr.type);
-          lines.push(`          BridgeRuntime.encodeToHeader<${eTy}>(outPtr, ${onlyErr.tag}, &__err)`);
+          usedStd.wireWriter = true;
+          lines.push(`          let mut __w = WireWriter.make()`);
+          emitSilkWriteLines(`          `, onlyErr.type, "__err", false, "__w", "&mut __w", lines);
+          lines.push(`          __w.writeInto(outPtr, ${onlyErr.tag})`);
           lines.push(`          drop __err`);
         }
       } else {
@@ -1963,8 +2500,11 @@ function generateSilkGlue(model) {
             lines.push(`              BridgeRuntime.writeUnit(outPtr, ${e.tag})`);
             lines.push(`            }`);
           } else {
+            usedStd.wireWriter = true;
             lines.push(`            ${eTy} __v => {`);
-            lines.push(`              BridgeRuntime.encodeToHeader<${eTy}>(outPtr, ${e.tag}, &__v)`);
+            lines.push(`              let mut __w = WireWriter.make()`);
+            emitSilkWriteLines(`              `, e.type, "__v", false, "__w", "&mut __w", lines);
+            lines.push(`              __w.writeInto(outPtr, ${e.tag})`);
             lines.push(`              drop __v`);
             lines.push(`            }`);
           }
@@ -2048,6 +2588,7 @@ function generateSilkGlue(model) {
     if (usedStd.oom) items.push("OutOfMemoryError");
     imports.push(`import silk.mem.allocator { ${items.join(", ")} }`);
   }
+  if (usedStd.box) imports.push(`import silk.mem.box { Box }`);
   if (usedStd.pointer) imports.push(`import silk.mem.pointer { Pointer }`);
   if (usedStd.i8) imports.push(`import silk.num.i8`);
   if (usedStd.i16) imports.push(`import silk.num.i16`);
@@ -2061,6 +2602,7 @@ function generateSilkGlue(model) {
   if (usedStd.f32) imports.push(`import silk.num.f32`);
   if (usedStd.f64) imports.push(`import silk.num.f64`);
   if (usedStd.usize) imports.push(`import silk.num.usize`);
+  if (usedStd.issue) imports.push(`import silk.schema.issue { Issue }`);
   if (usedStd.dict) imports.push(`import silk.schema.schema { Dictionary }`);
   if (usedStd.monoClock) imports.push(`import silk.system.monotonic_clock { MonotonicClock }`);
   if (usedStd.random) {
@@ -2094,6 +2636,8 @@ function generateSilkGlue(model) {
   if (usedStd.wasmDeferred) bridgeItems.push("WasmDeferred");
   if (usedStd.wasmStream) bridgeItems.push("WasmStream");
   if (usedStd.wasmStreamParts) bridgeItems.push("WasmStreamParts");
+  if (usedStd.wireReader) bridgeItems.push("WireReader");
+  if (usedStd.wireWriter) bridgeItems.push("WireWriter");
   imports.push(`import silk.wasm.bridge { ${bridgeItems.join(", ")} }`);
 
   if (tracingLive) {
@@ -2175,6 +2719,7 @@ function generateSilkGlue(model) {
     ...(shutdownBody.length > 0 ? [`  return ()`] : []),
     `}`,
     ``,
+    ...codecBlocks.flatMap((b) => [b, ``]),
     ...thunkBlocks.flatMap((b) => [b, ``]),
     `pub fn main() -> i32 {`,
     `  return 0`,
@@ -2183,33 +2728,6 @@ function generateSilkGlue(model) {
   ];
 
   return out.join("\n");
-}
-
-function emitWriteOkLines(indent, ret, valVar, silkTypeExpr, usedStd) {
-  if (ret.lane === "unit") {
-    return [`${indent}drop ${valVar}`, `${indent}BridgeRuntime.writeUnit(outPtr, TAG_OK)`];
-  }
-  if (ret.lane === "resource_handle") {
-    return [`${indent}BridgeRuntime.writeHandle(outPtr, TAG_OK, ${valVar})`];
-  }
-  if (ret.lane === "string_owned" || ret.lane === "string_ref") {
-    return [
-      `${indent}BridgeRuntime.writeString(outPtr, TAG_OK, ${valVar}.view())`,
-      `${indent}drop ${valVar}`,
-    ];
-  }
-  if (ret.lane === "bytes_owned") {
-    return [
-      `${indent}BridgeRuntime.writePayload(outPtr, TAG_OK, ${valVar}.asSlice())`,
-      `${indent}drop ${valVar}`,
-    ];
-  }
-  // scalar or msgpack Schema value
-  const ty = silkTypeExpr(ret.type);
-  return [
-    `${indent}BridgeRuntime.encodeToHeader<${ty}>(outPtr, TAG_OK, &${valVar})`,
-    `${indent}drop ${valVar}`,
-  ];
 }
 
 // ============================================================================
@@ -2327,12 +2845,14 @@ function tsTypeFor(ty, nominalsById, resourceNameOverride) {
       return BIGINT_PRIMITIVES.has(ty.name) ? "bigint" : ty.name === "bool" ? "boolean" : "number";
     case "string":
       return "string";
+    case "array":
+      return `readonly (${tsTypeFor(ty.element, nominalsById, resourceNameOverride)})[]`;
     case "reference":
       return tsTypeFor(ty.referent, nominalsById, resourceNameOverride);
     case "slice":
       return "Uint8Array";
     case "nominal": {
-      if (ty.id === STRING_ID || BUILTIN_TIME_IDS.has(ty.id)) return "string";
+      if (ty.id === STRING_ID) return "string";
       if (ty.id === BYTES_ID) return "Uint8Array";
       if (ty.id === OOM_ID) return "OutOfMemoryError";
       if (ty.id === OPTION_ID) {
@@ -2340,6 +2860,9 @@ function tsTypeFor(ty, nominalsById, resourceNameOverride) {
       }
       if (ty.id === LIST_ID) {
         return `readonly (${tsTypeFor(ty.args[0], nominalsById, resourceNameOverride)})[]`;
+      }
+      if (ty.id === BOX_ID) {
+        return tsTypeFor(ty.args[0], nominalsById, resourceNameOverride);
       }
       if (ty.id === DICT_ID) {
         return `{ readonly [key: string]: ${tsTypeFor(ty.args[0], nominalsById, resourceNameOverride)} }`;
@@ -2357,7 +2880,7 @@ function tsTypeFor(ty, nominalsById, resourceNameOverride) {
 }
 
 function generateCoreTs(model) {
-  const { nominalsById, functions, resources, schemaNominals, abiHash, hasAsync, hasDeferred, hasStream, tracingLive } = model;
+  const { nominalsById, functions, resources, valueNominals, abiHash, hasAsync, hasDeferred, hasStream, tracingLive } = model;
   const needsOutSlot =
     functions.some((f) => f.usesResultHeader) ||
     resources.some((r) => r.methods.some((m) => m.usesResultHeader));
@@ -2366,7 +2889,7 @@ function generateCoreTs(model) {
   const codecDecls = [];
 
   // Emit shared TS value types in `_core.ts` so both `index.ts` and `effect.ts` can re-export them.
-  for (const nom of schemaNominals) {
+  for (const nom of valueNominals) {
     if (nom.kind === "enum") {
       const members = (nom.cases ?? []).map((c) => JSON.stringify(c.name)).join(" | ");
       typeDecls.push(`export type ${nom.name} = ${members || "never"};`);
@@ -2401,181 +2924,245 @@ function generateCoreTs(model) {
     }
   }
 
-  // Schema-directed MessagePack codec helpers per type expression.
+  // Positional little-endian binary codec helpers per type expression.
   function codecIdForNominal(nom) {
     return sanitizeIdent(nom.name);
   }
 
+  const PRIM_TS_WRITE = {
+    bool: "writeBool",
+    i8: "writeI8",
+    u8: "writeU8",
+    i16: "writeI16",
+    u16: "writeU16",
+    i32: "writeI32",
+    u32: "writeU32",
+    isize: "writeI32",
+    usize: "writeU32",
+    i64: "writeI64",
+    u64: "writeU64",
+    f32: "writeF32",
+    f64: "writeF64",
+  };
+
+  const PRIM_TS_READ = {
+    bool: "readBool",
+    i8: "readI8",
+    u8: "readU8",
+    i16: "readI16",
+    u16: "readU16",
+    i32: "readI32",
+    u32: "readU32",
+    isize: "readI32",
+    usize: "readU32",
+    i64: "readI64",
+    u64: "readU64",
+    f32: "readF32",
+    f64: "readF64",
+  };
+
   function encodeExpr(ty, valExpr, encVar = "enc") {
     if (ty.kind === "primitive") {
-      if (ty.name === "bool") return `${encVar}.writeBool(${valExpr})`;
-      if (ty.name === "f32" || ty.name === "f64") return `${encVar}.writeFloat64(${valExpr})`;
-      if (ty.name === "i64") return `${encVar}.writeInt64(${valExpr})`;
-      if (ty.name === "u64") return `${encVar}.writeUint64(${valExpr})`;
-      if (ty.name === "u8" || ty.name === "u16" || ty.name === "u32" || ty.name === "usize") {
-        return `${encVar}.writeUint(${valExpr})`;
-      }
-      return `${encVar}.writeInt(${valExpr})`;
+      const m = PRIM_TS_WRITE[ty.name];
+      if (!m) fail(`no binary encoder for primitive '${ty.name}'`);
+      return `${encVar}.${m}(${valExpr})`;
     }
     if (ty.kind === "string") return `${encVar}.writeStr(${valExpr})`;
+    if (ty.kind === "array") {
+      const n = parseArrayExtent(ty.extent, "ts array encode");
+      return `((arr) => { if (arr.length !== ${n}) throw new SilkDefectError("expected fixed array of length ${n}, got " + String(arr.length)); for (let i = 0; i < ${n}; i++) { ${encodeExpr(ty.element, "arr[i]!", encVar)}; } })(${valExpr})`;
+    }
     if (ty.kind === "nominal") {
-      if (ty.id === STRING_ID || BUILTIN_TIME_IDS.has(ty.id)) return `${encVar}.writeStr(${valExpr})`;
+      if (ty.id === STRING_ID) return `${encVar}.writeStr(${valExpr})`;
       if (ty.id === BYTES_ID) return `${encVar}.writeBin(${valExpr})`;
       if (ty.id === OPTION_ID) {
-        return `(${valExpr} === undefined ? ${encVar}.writeNil() : ${encodeExpr(ty.args[0], valExpr, encVar)})`;
+        return `((opt) => { if (opt === undefined) { ${encVar}.writeU8(0); } else { ${encVar}.writeU8(1); ${encodeExpr(ty.args[0], "opt", encVar)}; } })(${valExpr})`;
       }
       if (ty.id === LIST_ID) {
-        return `((arr) => { ${encVar}.writeArrayHeader(arr.length); for (let i = 0; i < arr.length; i++) { ${encodeExpr(ty.args[0], "arr[i]!", encVar)}; } })(${valExpr})`;
+        return `((arr) => { ${encVar}.writeU32(arr.length); for (let i = 0; i < arr.length; i++) { ${encodeExpr(ty.args[0], "arr[i]!", encVar)}; } })(${valExpr})`;
+      }
+      if (ty.id === BOX_ID) {
+        return encodeExpr(ty.args[0], valExpr, encVar);
       }
       if (ty.id === DICT_ID) {
-        return `((rec) => { const ks = Object.keys(rec); ${encVar}.writeMapHeader(ks.length); for (let i = 0; i < ks.length; i++) { const k = ks[i]!; ${encVar}.writeStr(k); ${encodeExpr(ty.args[0], "rec[k]!", encVar)}; } })(${valExpr})`;
+        return `((rec) => { const ks = Object.keys(rec); ${encVar}.writeU32(ks.length); for (let i = 0; i < ks.length; i++) { const k = ks[i]!; ${encVar}.writeStr(k); ${encodeExpr(ty.args[0], "rec[k]!", encVar)}; } })(${valExpr})`;
       }
       const nom = nominalsById.get(ty.id);
       if (nom) return `encode_${codecIdForNominal(nom)}(${encVar}, ${valExpr})`;
     }
-    fail(`no MessagePack encoder for type ${JSON.stringify(ty)}`);
+    fail(`no binary encoder for type ${JSON.stringify(ty)}`);
   }
 
   function decodeExpr(ty, decVar = "dec") {
     if (ty.kind === "primitive") {
-      if (ty.name === "bool") return `${decVar}.readBool()`;
-      if (ty.name === "f32" || ty.name === "f64") return `${decVar}.readFloat()`;
-      if (ty.name === "i64") return `${decVar}.readInt64()`;
-      if (ty.name === "u64") return `${decVar}.readUint64()`;
-      if (ty.name === "u8" || ty.name === "u16" || ty.name === "u32" || ty.name === "usize") {
-        return `${decVar}.readUint32()`;
-      }
-      return `${decVar}.readInt32()`;
+      const m = PRIM_TS_READ[ty.name];
+      if (!m) fail(`no binary decoder for primitive '${ty.name}'`);
+      return `${decVar}.${m}()`;
     }
     if (ty.kind === "string") return `${decVar}.readStr()`;
+    if (ty.kind === "array") {
+      const n = parseArrayExtent(ty.extent, "ts array decode");
+      const elemTs = tsTypeFor(ty.element, nominalsById);
+      return `(() => { const out = new Array<${elemTs}>(${n}); for (let i = 0; i < ${n}; i++) out[i] = ${decodeExpr(ty.element, decVar)}; return out; })()`;
+    }
     if (ty.kind === "nominal") {
-      if (ty.id === STRING_ID || BUILTIN_TIME_IDS.has(ty.id)) return `${decVar}.readStr()`;
+      if (ty.id === STRING_ID) return `${decVar}.readStr()`;
       if (ty.id === BYTES_ID) return `${decVar}.readBin()`;
       if (ty.id === OPTION_ID) {
-        return `(${decVar}.peekNil() ? (${decVar}.skipNil(), undefined) : ${decodeExpr(ty.args[0], decVar)})`;
+        return `(${decVar}.readOptionTag() ? ${decodeExpr(ty.args[0], decVar)} : undefined)`;
       }
       if (ty.id === LIST_ID) {
-        return `(() => { const n = ${decVar}.readArrayHeader(); const out = new Array(n); for (let i = 0; i < n; i++) out[i] = ${decodeExpr(ty.args[0], decVar)}; return out; })()`;
+        const elemTs = tsTypeFor(ty.args[0], nominalsById);
+        return `(() => { const n = ${decVar}.readU32(); const out = new Array<${elemTs}>(n); for (let i = 0; i < n; i++) out[i] = ${decodeExpr(ty.args[0], decVar)}; return out; })()`;
+      }
+      if (ty.id === BOX_ID) {
+        return decodeExpr(ty.args[0], decVar);
       }
       if (ty.id === DICT_ID) {
-        return `(() => { const n = ${decVar}.readMapHeader(); const out: { [key: string]: ${tsTypeFor(ty.args[0], nominalsById)} } = {}; for (let i = 0; i < n; i++) { const k = ${decVar}.readStr(); out[k] = ${decodeExpr(ty.args[0], decVar)}; } return out; })()`;
+        return `(() => { const n = ${decVar}.readU32(); const out: { [key: string]: ${tsTypeFor(ty.args[0], nominalsById)} } = {}; for (let i = 0; i < n; i++) { const k = ${decVar}.readStr(); out[k] = ${decodeExpr(ty.args[0], decVar)}; } return out; })()`;
       }
       const nom = nominalsById.get(ty.id);
       if (nom) return `decode_${codecIdForNominal(nom)}(${decVar})`;
     }
-    fail(`no MessagePack decoder for type ${JSON.stringify(ty)}`);
+    fail(`no binary decoder for type ${JSON.stringify(ty)}`);
   }
 
-  for (const nom of schemaNominals) {
+  function emitStructObjectDecode(indent, fields, prefixProps = []) {
+    const out = [];
+    const hasOpt = fields.some((f) => f.type.kind === "nominal" && f.type.id === OPTION_ID);
+    if (!hasOpt) {
+      const entries = [...prefixProps, ...fields.map((f) => `${f.name}: ${decodeExpr(f.type)}`)];
+      out.push(`${indent}return { ${entries.join(", ")} };`);
+      return out;
+    }
+    const localNames = fields.map((f, idx) => `f_${idx}`);
+    for (let i = 0; i < fields.length; i++) {
+      out.push(`${indent}const ${localNames[i]} = ${decodeExpr(fields[i].type)};`);
+    }
+    const parts = [...prefixProps];
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i];
+      const ln = localNames[i];
+      if (f.type.kind === "nominal" && f.type.id === OPTION_ID) {
+        parts.push(`...(${ln} !== undefined ? { ${f.name}: ${ln} } : {})`);
+      } else {
+        parts.push(`${f.name}: ${ln}`);
+      }
+    }
+    out.push(`${indent}return { ${parts.join(", ")} };`);
+    return out;
+  }
+
+  for (const nom of valueNominals) {
     const cid = codecIdForNominal(nom);
     if (nom.kind === "enum") {
+      const cases = nom.cases ?? [];
+      const writeTag = (idx) => (cases.length <= 255 ? `enc.writeU8(${idx})` : `enc.writeU32(${idx})`);
+      const readTag = cases.length <= 255 ? `dec.readU8()` : `dec.readU32()`;
       codecDecls.push(
-        `export function encode_${cid}(enc: MsgpackEncoder, v: ${nom.name}): void { enc.writeStr(v); }`,
-        `export function decode_${cid}(dec: MsgpackDecoder): ${nom.name} { return dec.readStr() as ${nom.name}; }`,
+        `const ENUM_${cid} = [${cases.map((c) => JSON.stringify(c.name)).join(", ")}] as const;`,
+        [
+          `export function encode_${cid}(enc: BinaryWriter, v: ${nom.name}): void {`,
+          `  switch (v) {`,
+          ...cases.map((c, idx) => `    case ${JSON.stringify(c.name)}: ${writeTag(idx)}; break;`),
+          `    default: throw new SilkDefectError("unknown ${nom.name} variant: " + String(v));`,
+          `  }`,
+          `}`,
+        ].join("\n"),
+        [
+          `export function decode_${cid}(dec: BinaryReader): ${nom.name} {`,
+          `  const v = ENUM_${cid}[${readTag}];`,
+          `  if (v === undefined) throw new SilkDefectError("invalid ${nom.name} discriminant");`,
+          `  return v;`,
+          `}`,
+        ].join("\n"),
       );
     } else if (nom.kind === "struct") {
       const fields = nom.fields ?? [];
-      const optFields = fields.filter((f) => f.type.kind === "nominal" && f.type.id === OPTION_ID);
-      const reqFields = fields.filter((f) => !(f.type.kind === "nominal" && f.type.id === OPTION_ID));
-      const encLines = [
-        `export function encode_${cid}(enc: MsgpackEncoder, v: ${nom.name}): void {`,
-        `  let count = ${reqFields.length};`,
-        ...optFields.map((f) => `  if (v.${f.name} !== undefined) count++;`),
-        `  enc.writeMapHeader(count);`,
-        ...reqFields.map((f) => `  enc.writeStr(${JSON.stringify(f.name)}); ${encodeExpr(f.type, `v.${f.name}`)};`),
-        ...optFields.map(
-          (f) =>
-            `  if (v.${f.name} !== undefined) { enc.writeStr(${JSON.stringify(f.name)}); ${encodeExpr(f.type.args[0], `v.${f.name}`)}; }`,
-        ),
-        `}`,
-      ];
-      const decLines = [
-        `export function decode_${cid}(dec: MsgpackDecoder): ${nom.name} {`,
-        `  const n = dec.readMapHeader();`,
-        `  const out: { [key: string]: unknown } = {};`,
-        `  for (let i = 0; i < n; i++) {`,
-        `    const key = dec.readStr();`,
-        `    switch (key) {`,
-        ...fields.map((f) => {
-          const isOpt = f.type.kind === "nominal" && f.type.id === OPTION_ID;
-          const expr = isOpt ? decodeExpr(f.type) : decodeExpr(f.type);
-          return `      case ${JSON.stringify(f.name)}: out[${JSON.stringify(f.name)}] = ${expr}; break;`;
-        }),
-        `      default: dec.skipValue(); break;`,
-        `    }`,
-        `  }`,
-        `  return out as unknown as ${nom.name};`,
-        `}`,
-      ];
+      const encLines =
+        fields.length === 0
+          ? [`export function encode_${cid}(_enc: BinaryWriter, _v: ${nom.name}): void {}`]
+          : [
+              `export function encode_${cid}(enc: BinaryWriter, v: ${nom.name}): void {`,
+              ...fields.map((f) => {
+                if (f.type.kind === "nominal" && f.type.id === OPTION_ID) {
+                  return `  if (v.${f.name} === undefined) { enc.writeU8(0); } else { enc.writeU8(1); ${encodeExpr(f.type.args[0], `v.${f.name}`)}; }`;
+                }
+                return `  ${encodeExpr(f.type, `v.${f.name}`)};`;
+              }),
+              `}`,
+            ];
+      const decLines =
+        fields.length === 0
+          ? [`export function decode_${cid}(_dec: BinaryReader): ${nom.name} { return {}; }`]
+          : [
+              `export function decode_${cid}(dec: BinaryReader): ${nom.name} {`,
+              ...emitStructObjectDecode("  ", fields),
+              `}`,
+            ];
       codecDecls.push(encLines.join("\n"), decLines.join("\n"));
     } else if (nom.kind === "union") {
+      const variants = nom.variants ?? [];
+      const writeTag = (idx) => (variants.length <= 255 ? `enc.writeU8(${idx})` : `enc.writeU32(${idx})`);
+      const readTag = variants.length <= 255 ? `dec.readU8()` : `dec.readU32()`;
       if (!isPayloadBearingUnion(nom)) {
         codecDecls.push(
-          `export function encode_${cid}(enc: MsgpackEncoder, v: ${nom.name}): void { enc.writeStr(v); }`,
-          `export function decode_${cid}(dec: MsgpackDecoder): ${nom.name} { return dec.readStr() as ${nom.name}; }`,
+          `const UNION_${cid} = [${variants.map((v) => JSON.stringify(v.name)).join(", ")}] as const;`,
+          [
+            `export function encode_${cid}(enc: BinaryWriter, v: ${nom.name}): void {`,
+            `  switch (v) {`,
+            ...variants.map((v, idx) => `    case ${JSON.stringify(v.name)}: ${writeTag(idx)}; break;`),
+            `    default: throw new SilkDefectError("unknown ${nom.name} variant: " + String(v));`,
+            `  }`,
+            `}`,
+          ].join("\n"),
+          [
+            `export function decode_${cid}(dec: BinaryReader): ${nom.name} {`,
+            `  const v = UNION_${cid}[${readTag}];`,
+            `  if (v === undefined) throw new SilkDefectError("invalid ${nom.name} discriminant");`,
+            `  return v;`,
+            `}`,
+          ].join("\n"),
         );
       } else {
-        const encCases = (nom.variants ?? []).map((v) => {
+        const encCases = variants.map((v, idx) => {
           const fields = v.fields ?? [];
-          const optFields = fields.filter((f) => f.type.kind === "nominal" && f.type.id === OPTION_ID);
-          const reqFields = fields.filter((f) => !(f.type.kind === "nominal" && f.type.id === OPTION_ID));
+          const fieldWrites = fields.map((f) => {
+            if (f.type.kind === "nominal" && f.type.id === OPTION_ID) {
+              return `      if (v.${f.name} === undefined) { enc.writeU8(0); } else { enc.writeU8(1); ${encodeExpr(f.type.args[0], `v.${f.name}`)}; }`;
+            }
+            return `      ${encodeExpr(f.type, `v.${f.name}`)};`;
+          });
           return [
             `    case ${JSON.stringify(v.name)}: {`,
-            `      let count = ${1 + reqFields.length};`,
-            ...optFields.map((f) => `      if (v.${f.name} !== undefined) count++;`),
-            `      enc.writeMapHeader(count);`,
-            `      enc.writeStr("type"); enc.writeStr(${JSON.stringify(v.name)});`,
-            ...reqFields.map(
-              (f) => `      enc.writeStr(${JSON.stringify(f.name)}); ${encodeExpr(f.type, `v.${f.name}`)};`,
-            ),
-            ...optFields.map(
-              (f) =>
-                `      if (v.${f.name} !== undefined) { enc.writeStr(${JSON.stringify(f.name)}); ${encodeExpr(f.type.args[0], `v.${f.name}`)}; }`,
-            ),
+            `      ${writeTag(idx)};`,
+            ...fieldWrites,
             `      break;`,
             `    }`,
           ].join("\n");
         });
-        const decCases = (nom.variants ?? []).map((v) => {
+        const decCases = variants.map((v, idx) => {
           const fields = v.fields ?? [];
           return [
-            `    case ${JSON.stringify(v.name)}: {`,
-            `      const out: { [key: string]: unknown } = { _tag: ${JSON.stringify(v.name)} };`,
-            `      for (const [k, raw] of entries) {`,
-            `        const sub = new MsgpackDecoder(raw);`,
-            `        switch (k) {`,
-            ...fields.map((f) => `          case ${JSON.stringify(f.name)}: out[${JSON.stringify(f.name)}] = ${decodeExpr(f.type, "sub")}; break;`),
-            `          default: break;`,
-            `        }`,
-            `      }`,
-            `      return out as unknown as ${nom.name};`,
+            `    case ${idx}: {`,
+            ...emitStructObjectDecode("      ", fields, [`_tag: ${JSON.stringify(v.name)}`]),
             `    }`,
           ].join("\n");
         });
         codecDecls.push(
           [
-            `export function encode_${cid}(enc: MsgpackEncoder, v: ${nom.name}): void {`,
+            `export function encode_${cid}(enc: BinaryWriter, v: ${nom.name}): void {`,
             `  switch (v._tag) {`,
             ...encCases,
             `  }`,
             `}`,
           ].join("\n"),
           [
-            `export function decode_${cid}(dec: MsgpackDecoder): ${nom.name} {`,
-            `  const n = dec.readMapHeader();`,
-            `  let tag = "";`,
-            `  const entries: [string, Uint8Array][] = [];`,
-            `  for (let i = 0; i < n; i++) {`,
-            `    const k = dec.readStr();`,
-            `    if (k === "type") {`,
-            `      tag = dec.readStr();`,
-            `    } else {`,
-            `      entries.push([k, dec.readRawValue()]);`,
-            `    }`,
-            `  }`,
+            `export function decode_${cid}(dec: BinaryReader): ${nom.name} {`,
+            `  const tag = ${readTag};`,
             `  switch (tag) {`,
             ...decCases,
-            `    default: throw new SilkDefectError("unknown union variant: " + tag);`,
+            `    default: throw new SilkDefectError("invalid ${nom.name} union discriminant: " + String(tag));`,
             `  }`,
             `}`,
           ].join("\n"),
@@ -2617,7 +3204,7 @@ function generateCoreTs(model) {
           break;
       }
     }
-    return `(() => { const dec = new MsgpackDecoder(${payloadVar}); return ${decodeExpr(ret.type, "dec")}; })()`;
+    return `(() => { const dec = new BinaryReader(${payloadVar}); const v = ${decodeExpr(ret.type, "dec")}; dec.finish(); return v; })()`;
   }
 
   function emitRuntimeMethod(c) {
@@ -2668,6 +3255,7 @@ function generateCoreTs(model) {
     }
 
     // 3. Encode input buffers outside WASM before allocating linear memory.
+    const wireParamCount = c.params.filter((p) => p.lane === "wire").length;
     const bufParams = [];
     for (let i = 0; i < c.params.length; i++) {
       const p = c.params[i];
@@ -2677,8 +3265,13 @@ function generateCoreTs(model) {
       } else if (p.lane === "bytes_ref" || p.lane === "bytes_owned") {
         lines.push(`    const buf${i} = p${i};`);
         bufParams.push(i);
-      } else if (p.lane === "msgpack") {
-        lines.push(`    const enc${i} = new MsgpackEncoder(); ${encodeExpr(p.type, `p${i}`, `enc${i}`)}; const buf${i} = enc${i}.finish();`);
+      } else if (p.lane === "wire") {
+        if (wireParamCount === 1) {
+          lines.push(`    const enc${i} = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();`);
+        } else {
+          lines.push(`    const enc${i} = new BinaryWriter();`);
+        }
+        lines.push(`    ${encodeExpr(p.type, `p${i}`, `enc${i}`)}; const buf${i} = enc${i}.finish();`);
         bufParams.push(i);
       }
     }
@@ -3817,13 +4410,17 @@ ${asyncTypesBlock}${traceTypesBlock}
 ${typeDecls.join("\n\n")}
 
 // ============================================================================
-// Schema-directed MessagePack Encoder & Decoder
+// Positional Little-Endian Binary Writer & Reader
 // ============================================================================
 
-export class MsgpackEncoder {
+export class BinaryWriter {
   #buf: Uint8Array = new Uint8Array(256);
   #view: DataView = new DataView(this.#buf.buffer);
   #pos = 0;
+
+  reset(): void {
+    this.#pos = 0;
+  }
 
   #ensure(extra: number): void {
     const need = this.#pos + extra;
@@ -3840,193 +4437,115 @@ export class MsgpackEncoder {
     return this.#buf.subarray(0, this.#pos);
   }
 
-  writeNil(): void {
-    this.#ensure(1);
-    this.#buf[this.#pos++] = 0xc0;
-  }
-
   writeBool(v: boolean): void {
     this.#ensure(1);
-    this.#buf[this.#pos++] = v ? 0xc3 : 0xc2;
+    this.#buf[this.#pos++] = v ? 1 : 0;
   }
 
-  writeUint(v: number): void {
-    if (!Number.isInteger(v) || v < 0) {
-      throw new SilkDefectError("expected non-negative integer, got " + String(v));
+  writeU8(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xff) {
+      throw new SilkDefectError("expected u8, got " + String(v));
     }
-    if (v <= 0x7f) {
-      this.#ensure(1);
-      this.#buf[this.#pos++] = v;
-    } else if (v <= 0xff) {
-      this.#ensure(2);
-      this.#buf[this.#pos++] = 0xcc;
-      this.#buf[this.#pos++] = v;
-    } else if (v <= 0xffff) {
-      this.#ensure(3);
-      this.#buf[this.#pos++] = 0xcd;
-      this.#view.setUint16(this.#pos, v, false);
-      this.#pos += 2;
-    } else if (v <= 0xffffffff) {
-      this.#ensure(5);
-      this.#buf[this.#pos++] = 0xce;
-      this.#view.setUint32(this.#pos, v, false);
-      this.#pos += 4;
-    } else {
-      this.writeUint64(BigInt(v));
-    }
+    this.#ensure(1);
+    this.#buf[this.#pos++] = v;
   }
 
-  writeInt(v: number): void {
-    if (!Number.isInteger(v)) {
-      throw new SilkDefectError("expected integer, got " + String(v));
+  writeI8(v: number): void {
+    if (!Number.isInteger(v) || v < -128 || v > 127) {
+      throw new SilkDefectError("expected i8, got " + String(v));
     }
-    if (v >= 0) {
-      this.writeUint(v);
-      return;
-    }
-    if (v >= -32) {
-      this.#ensure(1);
-      this.#buf[this.#pos++] = v & 0xff;
-    } else if (v >= -128) {
-      this.#ensure(2);
-      this.#buf[this.#pos++] = 0xd0;
-      this.#view.setInt8(this.#pos++, v);
-    } else if (v >= -32768) {
-      this.#ensure(3);
-      this.#buf[this.#pos++] = 0xd1;
-      this.#view.setInt16(this.#pos, v, false);
-      this.#pos += 2;
-    } else if (v >= -2147483648) {
-      this.#ensure(5);
-      this.#buf[this.#pos++] = 0xd2;
-      this.#view.setInt32(this.#pos, v, false);
-      this.#pos += 4;
-    } else {
-      this.writeInt64(BigInt(v));
-    }
+    this.#ensure(1);
+    this.#view.setInt8(this.#pos++, v);
   }
 
-  writeUint64(v: bigint): void {
+  writeU16(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xffff) {
+      throw new SilkDefectError("expected u16, got " + String(v));
+    }
+    this.#ensure(2);
+    this.#view.setUint16(this.#pos, v, true);
+    this.#pos += 2;
+  }
+
+  writeI16(v: number): void {
+    if (!Number.isInteger(v) || v < -32768 || v > 32767) {
+      throw new SilkDefectError("expected i16, got " + String(v));
+    }
+    this.#ensure(2);
+    this.#view.setInt16(this.#pos, v, true);
+    this.#pos += 2;
+  }
+
+  writeU32(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) {
+      throw new SilkDefectError("expected u32, got " + String(v));
+    }
+    this.#ensure(4);
+    this.#view.setUint32(this.#pos, v, true);
+    this.#pos += 4;
+  }
+
+  writeI32(v: number): void {
+    if (!Number.isInteger(v) || v < -2147483648 || v > 2147483647) {
+      throw new SilkDefectError("expected i32, got " + String(v));
+    }
+    this.#ensure(4);
+    this.#view.setInt32(this.#pos, v, true);
+    this.#pos += 4;
+  }
+
+  writeU64(v: bigint): void {
     if (v < 0n || v > 0xffffffffffffffffn) {
       throw new SilkDefectError("u64 out of range: " + v.toString());
     }
-    if (v <= 0xffffffffn) {
-      this.writeUint(Number(v));
-      return;
-    }
-    this.#ensure(9);
-    this.#buf[this.#pos++] = 0xcf;
-    this.#view.setBigUint64(this.#pos, v, false);
+    this.#ensure(8);
+    this.#view.setBigUint64(this.#pos, v, true);
     this.#pos += 8;
   }
 
-  writeInt64(v: bigint): void {
+  writeI64(v: bigint): void {
     if (v < -0x8000000000000000n || v > 0x7fffffffffffffffn) {
       throw new SilkDefectError("i64 out of range: " + v.toString());
     }
-    if (v >= 0n) {
-      this.writeUint64(v);
-      return;
-    }
-    if (v >= -2147483648n) {
-      this.writeInt(Number(v));
-      return;
-    }
-    this.#ensure(9);
-    this.#buf[this.#pos++] = 0xd3;
-    this.#view.setBigInt64(this.#pos, v, false);
+    this.#ensure(8);
+    this.#view.setBigInt64(this.#pos, v, true);
     this.#pos += 8;
   }
 
-  writeFloat64(v: number): void {
-    this.#ensure(9);
-    this.#buf[this.#pos++] = 0xcb;
-    this.#view.setFloat64(this.#pos, v, false);
+  writeF32(v: number): void {
+    this.#ensure(4);
+    this.#view.setFloat32(this.#pos, v, true);
+    this.#pos += 4;
+  }
+
+  writeF64(v: number): void {
+    this.#ensure(8);
+    this.#view.setFloat64(this.#pos, v, true);
     this.#pos += 8;
   }
 
   writeStr(v: string): void {
-    const bytes = UTF8_ENCODER.encode(v);
-    const len = bytes.byteLength;
-    if (len <= 31) {
-      this.#ensure(1 + len);
-      this.#buf[this.#pos++] = 0xa0 | len;
-    } else if (len <= 0xff) {
-      this.#ensure(2 + len);
-      this.#buf[this.#pos++] = 0xd9;
-      this.#buf[this.#pos++] = len;
-    } else if (len <= 0xffff) {
-      this.#ensure(3 + len);
-      this.#buf[this.#pos++] = 0xda;
-      this.#view.setUint16(this.#pos, len, false);
-      this.#pos += 2;
-    } else {
-      this.#ensure(5 + len);
-      this.#buf[this.#pos++] = 0xdb;
-      this.#view.setUint32(this.#pos, len, false);
-      this.#pos += 4;
-    }
-    this.#buf.set(bytes, this.#pos);
-    this.#pos += len;
+    const maxBytes = v.length * 3;
+    this.#ensure(4 + maxBytes);
+    const lenPos = this.#pos;
+    const start = lenPos + 4;
+    const res = UTF8_ENCODER.encodeInto(v, this.#buf.subarray(start));
+    const written = res.written ?? 0;
+    this.#view.setUint32(lenPos, written, true);
+    this.#pos = start + written;
   }
 
   writeBin(bytes: Uint8Array): void {
     const len = bytes.byteLength;
-    if (len <= 0xff) {
-      this.#ensure(2 + len);
-      this.#buf[this.#pos++] = 0xc4;
-      this.#buf[this.#pos++] = len;
-    } else if (len <= 0xffff) {
-      this.#ensure(3 + len);
-      this.#buf[this.#pos++] = 0xc5;
-      this.#view.setUint16(this.#pos, len, false);
-      this.#pos += 2;
-    } else {
-      this.#ensure(5 + len);
-      this.#buf[this.#pos++] = 0xc6;
-      this.#view.setUint32(this.#pos, len, false);
-      this.#pos += 4;
-    }
+    this.#ensure(4 + len);
+    this.#view.setUint32(this.#pos, len, true);
+    this.#pos += 4;
     this.#buf.set(bytes, this.#pos);
     this.#pos += len;
   }
-
-  writeArrayHeader(len: number): void {
-    if (len <= 15) {
-      this.#ensure(1);
-      this.#buf[this.#pos++] = 0x90 | len;
-    } else if (len <= 0xffff) {
-      this.#ensure(3);
-      this.#buf[this.#pos++] = 0xdc;
-      this.#view.setUint16(this.#pos, len, false);
-      this.#pos += 2;
-    } else {
-      this.#ensure(5);
-      this.#buf[this.#pos++] = 0xdd;
-      this.#view.setUint32(this.#pos, len, false);
-      this.#pos += 4;
-    }
-  }
-
-  writeMapHeader(len: number): void {
-    if (len <= 15) {
-      this.#ensure(1);
-      this.#buf[this.#pos++] = 0x80 | len;
-    } else if (len <= 0xffff) {
-      this.#ensure(3);
-      this.#buf[this.#pos++] = 0xde;
-      this.#view.setUint16(this.#pos, len, false);
-      this.#pos += 2;
-    } else {
-      this.#ensure(5);
-      this.#buf[this.#pos++] = 0xdf;
-      this.#view.setUint32(this.#pos, len, false);
-      this.#pos += 4;
-    }
-  }
 }
 
-export class MsgpackDecoder {
+export class BinaryReader {
   #buf: Uint8Array;
   #view: DataView;
   #pos = 0;
@@ -4036,133 +4555,112 @@ export class MsgpackDecoder {
     this.#view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 
-  #byte(): number {
-    if (this.#pos >= this.#buf.byteLength) throw new SilkDefectError("unexpected EOF in MessagePack");
+  #ensure(n: number): void {
+    if (n < 0 || this.#buf.byteLength - this.#pos < n) {
+      throw new SilkDefectError("unexpected EOF in binary wire payload");
+    }
+  }
+
+  finish(): void {
+    if (this.#pos !== this.#buf.byteLength) {
+      throw new SilkDefectError("trailing bytes in binary wire payload");
+    }
+  }
+
+  readU8(): number {
+    this.#ensure(1);
     return this.#buf[this.#pos++]!;
   }
 
-  peekNil(): boolean {
-    return this.#pos < this.#buf.byteLength && this.#buf[this.#pos] === 0xc0;
-  }
-
-  skipNil(): void {
-    const b = this.#byte();
-    if (b !== 0xc0) throw new SilkDefectError("expected nil, got 0x" + b.toString(16));
+  readI8(): number {
+    this.#ensure(1);
+    return this.#view.getInt8(this.#pos++);
   }
 
   readBool(): boolean {
-    const b = this.#byte();
-    if (b === 0xc2) return false;
-    if (b === 0xc3) return true;
-    throw new SilkDefectError("expected bool, got 0x" + b.toString(16));
+    const b = this.readU8();
+    if (b === 0) return false;
+    if (b === 1) return true;
+    throw new SilkDefectError("invalid boolean byte in binary wire payload: " + String(b));
   }
 
-  readInt64(): bigint {
-    const b = this.#byte();
-    if (b <= 0x7f) return BigInt(b);
-    if (b >= 0xe0) return BigInt(b - 256);
-    switch (b) {
-      case 0xcc: return BigInt(this.#byte());
-      case 0xcd: { const v = this.#view.getUint16(this.#pos, false); this.#pos += 2; return BigInt(v); }
-      case 0xce: { const v = this.#view.getUint32(this.#pos, false); this.#pos += 4; return BigInt(v); }
-      case 0xcf: { const v = this.#view.getBigUint64(this.#pos, false); this.#pos += 8; return v; }
-      case 0xd0: { const v = this.#view.getInt8(this.#pos); this.#pos += 1; return BigInt(v); }
-      case 0xd1: { const v = this.#view.getInt16(this.#pos, false); this.#pos += 2; return BigInt(v); }
-      case 0xd2: { const v = this.#view.getInt32(this.#pos, false); this.#pos += 4; return BigInt(v); }
-      case 0xd3: { const v = this.#view.getBigInt64(this.#pos, false); this.#pos += 8; return v; }
-      default: throw new SilkDefectError("expected integer, got 0x" + b.toString(16));
-    }
+  readOptionTag(): boolean {
+    const b = this.readU8();
+    if (b === 0) return false;
+    if (b === 1) return true;
+    throw new SilkDefectError("invalid option tag in binary wire payload: " + String(b));
   }
 
-  readUint64(): bigint {
-    const v = this.readInt64();
-    if (v < 0n) throw new SilkDefectError("expected unsigned integer, got " + v.toString());
+  readU16(): number {
+    this.#ensure(2);
+    const v = this.#view.getUint16(this.#pos, true);
+    this.#pos += 2;
     return v;
   }
 
-  readInt32(): number {
-    return Number(this.readInt64());
+  readI16(): number {
+    this.#ensure(2);
+    const v = this.#view.getInt16(this.#pos, true);
+    this.#pos += 2;
+    return v;
   }
 
-  readUint32(): number {
-    return Number(this.readUint64());
+  readU32(): number {
+    this.#ensure(4);
+    const v = this.#view.getUint32(this.#pos, true);
+    this.#pos += 4;
+    return v;
   }
 
-  readFloat(): number {
-    const b = this.#byte();
-    if (b === 0xca) { const v = this.#view.getFloat32(this.#pos, false); this.#pos += 4; return v; }
-    if (b === 0xcb) { const v = this.#view.getFloat64(this.#pos, false); this.#pos += 8; return v; }
-    this.#pos--;
-    return Number(this.readInt64());
+  readI32(): number {
+    this.#ensure(4);
+    const v = this.#view.getInt32(this.#pos, true);
+    this.#pos += 4;
+    return v;
+  }
+
+  readU64(): bigint {
+    this.#ensure(8);
+    const v = this.#view.getBigUint64(this.#pos, true);
+    this.#pos += 8;
+    return v;
+  }
+
+  readI64(): bigint {
+    this.#ensure(8);
+    const v = this.#view.getBigInt64(this.#pos, true);
+    this.#pos += 8;
+    return v;
+  }
+
+  readF32(): number {
+    this.#ensure(4);
+    const v = this.#view.getFloat32(this.#pos, true);
+    this.#pos += 4;
+    return v;
+  }
+
+  readF64(): number {
+    this.#ensure(8);
+    const v = this.#view.getFloat64(this.#pos, true);
+    this.#pos += 8;
+    return v;
   }
 
   readStr(): string {
-    const b = this.#byte();
-    let len: number;
-    if ((b & 0xe0) === 0xa0) len = b & 0x1f;
-    else if (b === 0xd9) len = this.#byte();
-    else if (b === 0xda) { len = this.#view.getUint16(this.#pos, false); this.#pos += 2; }
-    else if (b === 0xdb) { len = this.#view.getUint32(this.#pos, false); this.#pos += 4; }
-    else throw new SilkDefectError("expected string, got 0x" + b.toString(16));
+    const len = this.readU32();
+    this.#ensure(len);
     const slice = this.#buf.subarray(this.#pos, this.#pos + len);
     this.#pos += len;
-    return UTF8_DECODER.decode(slice);
+    return len === 0 ? "" : UTF8_DECODER.decode(slice);
   }
 
   readBin(): Uint8Array {
-    const b = this.#byte();
-    let len: number;
-    if (b === 0xc4) len = this.#byte();
-    else if (b === 0xc5) { len = this.#view.getUint16(this.#pos, false); this.#pos += 2; }
-    else if (b === 0xc6) { len = this.#view.getUint32(this.#pos, false); this.#pos += 4; }
-    else throw new SilkDefectError("expected binary, got 0x" + b.toString(16));
+    const len = this.readU32();
+    this.#ensure(len);
     const slice = this.#buf.slice(this.#pos, this.#pos + len);
     this.#pos += len;
     return slice;
-  }
-
-  readArrayHeader(): number {
-    const b = this.#byte();
-    if ((b & 0xf0) === 0x90) return b & 0x0f;
-    if (b === 0xdc) { const v = this.#view.getUint16(this.#pos, false); this.#pos += 2; return v; }
-    if (b === 0xdd) { const v = this.#view.getUint32(this.#pos, false); this.#pos += 4; return v; }
-    throw new SilkDefectError("expected array, got 0x" + b.toString(16));
-  }
-
-  readMapHeader(): number {
-    const b = this.#byte();
-    if ((b & 0xf0) === 0x80) return b & 0x0f;
-    if (b === 0xde) { const v = this.#view.getUint16(this.#pos, false); this.#pos += 2; return v; }
-    if (b === 0xdf) { const v = this.#view.getUint32(this.#pos, false); this.#pos += 4; return v; }
-    throw new SilkDefectError("expected map, got 0x" + b.toString(16));
-  }
-
-  readRawValue(): Uint8Array {
-    const start = this.#pos;
-    this.skipValue();
-    return this.#buf.subarray(start, this.#pos);
-  }
-
-  skipValue(): void {
-    const b = this.#byte();
-    if (b <= 0x7f || b >= 0xe0 || b === 0xc0 || b === 0xc2 || b === 0xc3) return;
-    if ((b & 0xe0) === 0xa0) { this.#pos += b & 0x1f; return; }
-    if ((b & 0xf0) === 0x90) { const n = b & 0x0f; for (let i = 0; i < n; i++) this.skipValue(); return; }
-    if ((b & 0xf0) === 0x80) { const n = b & 0x0f; for (let i = 0; i < n; i++) { this.skipValue(); this.skipValue(); } return; }
-    switch (b) {
-      case 0xc4: case 0xd9: this.#pos += this.#byte(); return;
-      case 0xc5: case 0xda: { const l = this.#view.getUint16(this.#pos, false); this.#pos += 2 + l; return; }
-      case 0xc6: case 0xdb: { const l = this.#view.getUint32(this.#pos, false); this.#pos += 4 + l; return; }
-      case 0xcc: case 0xd0: this.#pos += 1; return;
-      case 0xcd: case 0xd1: this.#pos += 2; return;
-      case 0xce: case 0xd2: case 0xca: this.#pos += 4; return;
-      case 0xcf: case 0xd3: case 0xcb: this.#pos += 8; return;
-      case 0xdc: { const n = this.#view.getUint16(this.#pos, false); this.#pos += 2; for (let i = 0; i < n; i++) this.skipValue(); return; }
-      case 0xdd: { const n = this.#view.getUint32(this.#pos, false); this.#pos += 4; for (let i = 0; i < n; i++) this.skipValue(); return; }
-      case 0xde: { const n = this.#view.getUint16(this.#pos, false); this.#pos += 2; for (let i = 0; i < n; i++) { this.skipValue(); this.skipValue(); } return; }
-      case 0xdf: { const n = this.#view.getUint32(this.#pos, false); this.#pos += 4; for (let i = 0; i < n; i++) { this.skipValue(); this.skipValue(); } return; }
-      default: throw new SilkDefectError("unsupported MessagePack tag 0x" + b.toString(16));
-    }
   }
 }
 
@@ -4183,6 +4681,7 @@ export class WasmRuntime {
   #slabPtr = 0;
   #slabCap = 0;
   #slabBuf: ArrayBuffer | null = null;
+  #wireWriter = new BinaryWriter();
   #depth = 0;
   #closing = false;
   #disposed = false;
@@ -4447,7 +4946,7 @@ ${runtimeCallMethods.join("\n\n")}
 }
 
 function generatePlainTsFacade(model, opts) {
-  const { nominalsById, functions, resources, schemaNominals, targetModule } = model;
+  const { nominalsById, functions, resources, valueNominals, targetModule } = model;
   const docs = buildDocIndex(model.manifest, targetModule);
   const docOpts = {
     emitDocs: opts.emitDocs,
@@ -4472,7 +4971,6 @@ function generatePlainTsFacade(model, opts) {
     "ABI_HASH",
     "DisposedHandleError",
     "ForeignHandleError",
-    "MsgpackDecoder",
     "SilkAbiMismatchError",
     "SilkCancelledError",
     "SilkDefectError",
@@ -4481,11 +4979,14 @@ function generatePlainTsFacade(model, opts) {
     "SilkWasmError",
     "WasmRuntime",
   ];
+  if ([...errorMap.values()].some((e) => !e.payloadFree)) {
+    coreImports.push("BinaryReader");
+  }
   const coreTypeImports = ["HandleCell", "InstantiateOptions", "WasmSource"];
   if (model.tracingLive) {
     coreTypeImports.push("HostTraceBackend", "HostTraceSpan", "TraceContextData", "TraceSpanKind");
   }
-  for (const nom of schemaNominals) {
+  for (const nom of valueNominals) {
     coreTypeImports.push(nom.name);
     if (errorMap.has(nom.id) && !isUnitStruct(nom)) {
       coreImports.push(`decode_${sanitizeIdent(nom.name)}`);
@@ -4516,7 +5017,7 @@ function generatePlainTsFacade(model, opts) {
   const plainTraceTypeReexports = model.tracingLive
     ? ", HostTraceBackend, HostTraceSpan, TraceContextData, TraceSpanKind"
     : "";
-  lines.push(`export type { InstantiateOptions, WasmSource${plainTraceTypeReexports}${schemaNominals.length > 0 ? ", " + schemaNominals.map((n) => n.name).join(", ") : ""} };`);
+  lines.push(`export type { InstantiateOptions, WasmSource${plainTraceTypeReexports}${valueNominals.length > 0 ? ", " + valueNominals.map((n) => n.name).join(", ") : ""} };`);
   lines.push(``);
 
   if (model.hasDeferred) {
@@ -4554,7 +5055,7 @@ function generatePlainTsFacade(model, opts) {
   function decodeErrorExpr(e, payloadVar = "res.payload") {
     const className = `${e.name}Error`;
     if (e.payloadFree) return `new ${className}()`;
-    return `new ${className}(decode_${sanitizeIdent(e.name)}(new MsgpackDecoder(${payloadVar})))`;
+    return `(() => { const r = new BinaryReader(${payloadVar}); const v = decode_${sanitizeIdent(e.name)}(r); r.finish(); return new ${className}(v); })()`;
   }
 
   function emitErrorDecodeSwitch(indent, errors, tagVar, payloadVar, asResult) {
@@ -4821,7 +5322,7 @@ function generatePlainTsFacade(model, opts) {
 }
 
 function generateEffectFacade(model, opts) {
-  const { nominalsById, functions, resources, schemaNominals, targetModule } = model;
+  const { nominalsById, functions, resources, valueNominals, targetModule } = model;
   const docs = buildDocIndex(model.manifest, targetModule);
   const docOpts = {
     emitDocs: opts.emitDocs,
@@ -4842,7 +5343,6 @@ function generateEffectFacade(model, opts) {
     "ABI_HASH",
     "DisposedHandleError",
     "ForeignHandleError",
-    "MsgpackDecoder",
     "SilkAbiMismatchError",
     "SilkCancelledError",
     "SilkDefectError",
@@ -4851,15 +5351,22 @@ function generateEffectFacade(model, opts) {
     "SilkWasmError",
     "WasmRuntime",
   ];
+  if ([...errorMap.values()].some((e) => !e.payloadFree)) {
+    coreImports.push("BinaryReader");
+  }
   const coreTypeImports = ["HandleCell", "InstantiateOptions", "WasmSource"];
   if (model.hasDeferred) coreTypeImports.push("DeferredResult");
   if (model.hasStream) coreTypeImports.push("RawHandle");
   if (model.tracingLive) coreTypeImports.push("HostTraceBackend", "TraceContextData");
   const reExportedValueNames = [];
-  for (const nom of schemaNominals) {
+  for (const nom of valueNominals) {
     if (errorMap.has(nom.id)) {
+      const errEntry = errorMap.get(nom.id);
       if (!isUnitStruct(nom)) {
         coreImports.push(`decode_${sanitizeIdent(nom.name)}`);
+      }
+      if (!errEntry.payloadFree && nom.kind !== "struct") {
+        coreTypeImports.push(`${nom.name} as ${nom.name}Data`);
       }
     } else {
       coreTypeImports.push(nom.name);
@@ -4867,6 +5374,7 @@ function generateEffectFacade(model, opts) {
     }
   }
 
+  const emittedSchemaIds = new Set();
   function effectSchemaFor(ty, inStructField = false) {
     switch (ty.kind) {
       case "unit":
@@ -4877,8 +5385,10 @@ function generateEffectFacade(model, opts) {
         return "Schema.Number";
       case "string":
         return "Schema.String";
+      case "array":
+        return `Schema.Array(${effectSchemaFor(ty.element, false)})`;
       case "nominal": {
-        if (ty.id === STRING_ID || BUILTIN_TIME_IDS.has(ty.id)) return "Schema.String";
+        if (ty.id === STRING_ID) return "Schema.String";
         if (ty.id === BYTES_ID) return "Schema.Uint8Array";
         if (ty.id === OPTION_ID) {
           const inner = effectSchemaFor(ty.args[0], false);
@@ -4887,11 +5397,17 @@ function generateEffectFacade(model, opts) {
         if (ty.id === LIST_ID) {
           return `Schema.Array(${effectSchemaFor(ty.args[0], false)})`;
         }
+        if (ty.id === BOX_ID) {
+          return effectSchemaFor(ty.args[0], inStructField);
+        }
         if (ty.id === DICT_ID) {
           return `Schema.Record(Schema.String, ${effectSchemaFor(ty.args[0], false)})`;
         }
         const nom = nominalsById.get(ty.id);
-        return nom ? `${nom.name}Schema` : "Schema.Unknown";
+        if (!nom) return "Schema.Unknown";
+        return emittedSchemaIds.has(nom.id)
+          ? `${nom.name}Schema`
+          : `Schema.suspend((): Schema.Codec<${nom.name}> => ${nom.name}Schema as Schema.Codec<${nom.name}>)`;
       }
       default:
         return "Schema.Unknown";
@@ -4901,7 +5417,13 @@ function generateEffectFacade(model, opts) {
   const serviceName = `${toPascalCase(path.basename(targetModule.path, ".silk"))}Service`;
   const serviceId = opts.serviceId || `@silk/wasm/${serviceName}`;
 
-  const effectValueImports = ["Context", "Effect", "Layer", "Schema"];
+  const effectValueImports = ["Context", "Effect", "Layer"];
+  if (errorMap.size > 0) {
+    effectValueImports.push("Data");
+  }
+  if (valueNominals.length > 0) {
+    effectValueImports.push("Schema");
+  }
   if (model.hasStream) {
     effectValueImports.push("Cause", "Stream");
   }
@@ -5023,8 +5545,8 @@ function generateEffectFacade(model, opts) {
     lines.push(``);
   }
 
-  // Emit Effect Schema definitions for value types.
-  for (const nom of schemaNominals) {
+  // Emit convenience Effect Schema definitions for value types (never used on the JS<->WASM wire).
+  for (const nom of valueNominals) {
     if (nom.kind === "enum") {
       const lits = (nom.cases ?? []).map((c) => JSON.stringify(c.name)).join(", ");
       lines.push(`export const ${nom.name}Schema = Schema.Literals([${lits}]);`);
@@ -5043,31 +5565,38 @@ function generateEffectFacade(model, opts) {
         lines.push(`export const ${nom.name}Schema = Schema.Union([\n${members.join(",\n")}\n]);`);
       }
     }
+    emittedSchemaIds.add(nom.id);
   }
-  if (schemaNominals.length > 0) lines.push(``);
+  if (valueNominals.length > 0) lines.push(``);
 
-  // Emit Schema.TaggedError classes for every declared Silk error!
+  // Emit Data.TaggedError classes for every declared Silk error!
   for (const err of errorMap.values()) {
     const doc = formatTsDoc(docs.items.get(err.name), docOpts);
     if (doc) lines.push(doc.trimEnd());
     if (err.payloadFree) {
-      lines.push(`export class ${err.name} extends Schema.TaggedError<${err.name}>()(${JSON.stringify(err.name)}, {}) {}`);
+      lines.push(`export class ${err.name} extends Data.TaggedError(${JSON.stringify(err.name)})<{}> {}`);
     } else if (err.nominal?.kind === "struct") {
-      const fields = (err.nominal.fields ?? []).map((f) => `  ${f.name}: ${effectSchemaFor(f.type, true)},`);
-      lines.push(`export class ${err.name} extends Schema.TaggedError<${err.name}>()(${JSON.stringify(err.name)}, {\n${fields.join("\n")}\n}) {}`);
+      const fields = (err.nominal.fields ?? []).map((f) => {
+        const isOpt = f.type.kind === "nominal" && f.type.id === OPTION_ID;
+        if (isOpt) {
+          return `  readonly ${f.name}?: ${tsTypeFor(f.type.args[0], nominalsById)} | undefined;`;
+        }
+        return `  readonly ${f.name}: ${tsTypeFor(f.type, nominalsById)};`;
+      });
+      lines.push(`export class ${err.name} extends Data.TaggedError(${JSON.stringify(err.name)})<{\n${fields.join("\n")}\n}> {}`);
     } else {
-      lines.push(`export class ${err.name} extends Schema.TaggedError<${err.name}>()(${JSON.stringify(err.name)}, { value: ${err.name}Schema }) {}`);
+      lines.push(`export class ${err.name} extends Data.TaggedError(${JSON.stringify(err.name)})<{ readonly value: ${err.name}Data }> {}`);
     }
     lines.push(``);
   }
 
   function decodeEffectErrorExpr(e, payloadVar = "res.payload") {
-    if (e.payloadFree) return `new ${e.name}({})`;
+    if (e.payloadFree) return `new ${e.name}()`;
     const nom = nominalsById.get(e.id);
     if (nom?.kind === "struct") {
-      return `new ${e.name}(decode_${sanitizeIdent(e.name)}(new MsgpackDecoder(${payloadVar})))`;
+      return `(() => { const r = new BinaryReader(${payloadVar}); const v = decode_${sanitizeIdent(e.name)}(r); r.finish(); return new ${e.name}(v); })()`;
     }
-    return `new ${e.name}({ value: decode_${sanitizeIdent(e.name)}(new MsgpackDecoder(${payloadVar})) })`;
+    return `(() => { const r = new BinaryReader(${payloadVar}); const v = decode_${sanitizeIdent(e.name)}(r); r.finish(); return new ${e.name}({ value: v }); })()`;
   }
 
   function effectHandleName(resName) {
