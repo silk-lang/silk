@@ -1638,6 +1638,72 @@ effect fn satisfies(self: &Self, constraint: Constraint) -> bool
 
 Tests a range.
 
+<a id="f32.impl.Schema"></a>
+
+## Implementation `Schema for f32`
+
+```silk
+impl Schema for f32
+```
+
+<a id="f32.impl.Schema.kind"></a>
+
+### Operation `kind`
+
+```silk
+static fn kind() -> KindOf<Self>
+```
+
+Returns `ValueKind.Number`.
+
+<a id="f32.impl.Schema.read"></a>
+
+### Operation `read`
+
+```silk
+effect fn read(reader: &mut any SchemaReader) -> f32
+    ! Issue | OutOfMemoryError
+    ? &mut Allocator
+```
+
+Reads a number and fails with `IssueReason.InvalidValue` if a finite value overflows `f32`.
+
+<a id="f32.impl.Schema.write"></a>
+
+### Operation `write`
+
+```silk
+effect fn write(self: &Self, writer: &mut any SchemaWriter) -> ()
+    ! Issue | WriterError | OutOfMemoryError
+    ? &mut Writer | &mut Allocator
+```
+
+Writes the number. A format that cannot hold a NaN or an infinity fails with an `Issue`.
+
+<a id="f32.impl.Schema.shape"></a>
+
+### Operation `shape`
+
+```silk
+effect fn shape(shapes: &mut Shapes) -> ShapeOf<Self>
+    ! OutOfMemoryError
+    ? &mut Allocator
+```
+
+Adds `Shape.Float`.
+
+<a id="f32.impl.Schema.satisfies"></a>
+
+### Operation `satisfies`
+
+```silk
+effect fn satisfies(self: &Self, constraint: Constraint) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator
+```
+
+Tests a range.
+
 <a id="String.impl.Schema"></a>
 
 ## Implementation `Schema for String`
@@ -2877,6 +2943,72 @@ effect fn shape(shapes: &mut Shapes) -> ShapeOf<Self>
 Adds an integer from -2147483648 to 2147483647.
 
 <a id="i32.impl.Schema.satisfies"></a>
+
+### Operation `satisfies`
+
+```silk
+effect fn satisfies(self: &Self, constraint: Constraint) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator
+```
+
+Tests a range.
+
+<a id="isize.impl.Schema"></a>
+
+## Implementation `Schema for isize`
+
+```silk
+impl Schema for isize
+```
+
+<a id="isize.impl.Schema.kind"></a>
+
+### Operation `kind`
+
+```silk
+static fn kind() -> KindOf<Self>
+```
+
+Returns `ValueKind.Number`.
+
+<a id="isize.impl.Schema.read"></a>
+
+### Operation `read`
+
+```silk
+effect fn read(reader: &mut any SchemaReader) -> isize
+    ! Issue | OutOfMemoryError
+    ? &mut Allocator
+```
+
+Reads a number and fails with `IssueReason.InvalidValue` if it does not fit.
+
+<a id="isize.impl.Schema.write"></a>
+
+### Operation `write`
+
+```silk
+effect fn write(self: &Self, writer: &mut any SchemaWriter) -> ()
+    ! Issue | WriterError | OutOfMemoryError
+    ? &mut Writer | &mut Allocator
+```
+
+Writes the number.
+
+<a id="isize.impl.Schema.shape"></a>
+
+### Operation `shape`
+
+```silk
+effect fn shape(shapes: &mut Shapes) -> ShapeOf<Self>
+    ! OutOfMemoryError
+    ? &mut Allocator
+```
+
+Adds an integer from `isize.MIN` to `isize.MAX`.
+
+<a id="isize.impl.Schema.satisfies"></a>
 
 ### Operation `satisfies`
 

@@ -778,6 +778,34 @@ pub effect fn unsandboxedTools(self: Self, allowed: bool) -> Self
 Authorizes package tools to run without a sandbox for this graph execution.
 This setting is not serialized into compilation definitions or requests.
 
+<a id="Compilation.impl.fork"></a>
+
+### Method `fork`
+
+```silk
+pub effect fn fork(self: &Self) -> Self
+    ! StepFailure
+    ? &mut Allocator
+```
+
+Creates an independent pre-freeze copy of this compilation and all settings applied so far.
+
+#### Errors
+
+- `StepError` if this compilation has already been frozen by requesting its step or artifact.
+
+<a id="Compilation.impl.suffixName"></a>
+
+### Method `suffixName`
+
+```silk
+pub effect fn suffixName(self: Self, suffix: string) -> Self
+    ! StepFailure
+    ? &mut Allocator
+```
+
+Appends `suffix` to this compilation's artifact name before its settings freeze.
+
 <a id="Compilation.impl.step"></a>
 
 ### Method `step`
