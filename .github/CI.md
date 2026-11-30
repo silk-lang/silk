@@ -63,7 +63,7 @@ job per target (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch6
 Silk's own glibc and libSystem stubs, Windows links its own import libraries. On publishing runs
 the `compiler-profile` job trains a profile first and every compiler but Windows is optimized by
 it; pull requests build without a profile. The job packs `silk-<version>-<target>.tar.gz` (a ZIP
-for Windows) with `ReleaseArchive.ts`.
+for Windows) with the `ci` package's `pack archive` task, which the pinned seed builds.
 
 Each target's runner then only verifies, with `.github/scripts/release-check.sh`
 (`windows-release.ps1` on Windows): the archive's compiler emits its own IR, which must be the IR
@@ -72,9 +72,9 @@ archive's bytes: that one link proves the link is deterministic and takes nothin
 difference is a determinism bug in the compiler or its link: fix it, never compare around it. The
 runner then smokes the archive and runs the corpus with the release compiler. Intel macOS runs a
 corpus cross-built on Linux, because its libSystem stubs differ from Apple Silicon's. Windows also
-runs the Windows runtime fixtures and the installers. Publication signs and publishes the
-cross-built archives only after every verification passes; each target's receipt and seed
-candidate come from its verification.
+runs the Windows runtime fixtures and the installers. Publication signs (`pack sign`) and
+publishes (`release publish`) the cross-built archives only after every verification passes; each
+target's receipt and seed candidate come from its verification.
 
 CI uses the x86-64 Linux seed to cross-build every target. Developers building from source use
 the seed for their host. A seed update copies the verified release's `native-seed.json`, which
