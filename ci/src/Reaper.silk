@@ -1,0 +1,252 @@
+//! The processes a group of process tests leaves behind: a check server the compiler starts, a copy
+//! of the compiler that finishes a cache write, or a program a test started in the background.
+//! Each of them carries the group's tag in [`Run.GROUP_VARIABLE`], which [`Run.tagged`] sets on
+//! every command of the group, and [`Reaper.sweep`] kills and reaps them before the group's
+//! directory is removed.
+//!
+//! # Gotchas
+//! - The module names host functions of Linux and macOS: it builds for those hosts only.
+//! - [`Reaper.sweep`] reads `/proc`, so it finds nothing on macOS. A process a group leaves behind
+//!   there runs until it ends by itself or the task ends.
+
+// This module names Linux and macOS host functions, so it builds for those hosts only.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import Run as Runs
+  import silk.collections.bytes { Bytes }
+  import silk.collections.list { List }
+  import silk.collections.slice { Slice }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.num.i32
+  import silk.num.u8
+  import silk.num.usize
+  import silk.platform.native.file { NativeFile, NativeFileError }
+  import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
+  import silk.system.subprocess { ExitWatch, Subprocess, SubprocessError }
+  import silk.text.string { String }
+
+  // The task's own process ID and the session a process belongs to.
+  unsafe extern "C" fn getpid() -> i32
+
+  unsafe extern "C" fn getsid(pid: i32) -> i32
+
+  // Makes this process the reaper of its orphaned descendants (`PR_SET_CHILD_SUBREAPER`).
+  unsafe extern "C" fn prctl(option: i32, ...) -> i32
+
+  // How many times a sweep looks again for processes that a killed process left in turn.
+  const ROUNDS: usize = 50
+
+  /// Makes the task the reaper of every orphaned process below it, so a program a command leaves
+  /// behind becomes the task's child when its parent exits, and [`Reaper.sweep`] can reap it.
+  /// Call it once, when a task that runs process tests starts.
+  ///
+  /// # Details
+  /// It sets `PR_SET_CHILD_SUBREAPER` on Linux and does nothing on other hosts.
+  pub fn adopt() -> () {
+    static if Intrinsic.targetOperatingSystem() == "linux" {
+      // 36 is PR_SET_CHILD_SUBREAPER.
+      let enabled: u64 = 1
+      let _set = unsafe prctl(36, enabled)
+    }
+  }
+
+  /// Kills and reaps every process whose environment sets [`Run.GROUP_VARIABLE`] to `tag`, and
+  /// reaps every adopted process of another session that already ended.
+  ///
+  /// # Details
+  /// It scans every process in `/proc`. A killed process can leave children of its own, which carry
+  /// the same tag and which the task adopts in turn, so the sweep looks again until a round finds
+  /// no tagged process, at most 50 times. A process of another session that ended, such as a
+  /// detached server a test stopped, is reaped as well, since the task adopted it. On hosts
+  /// without `/proc`, such as macOS, it does nothing.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn sweep(tag: string) -> ()
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    static if Intrinsic.targetOperatingSystem() == "linux" {
+      let mut marker = run Bytes.copy(String.utf8Bytes(Runs.GROUP_VARIABLE))
+      run marker.append(b"=")
+      run marker.append(String.utf8Bytes(tag))
+      let me = unsafe getpid()
+      let session = unsafe getsid(0)
+      let mut rounds = usize.ZERO
+      while rounds < ROUNDS {
+        rounds = rounds + usize.ONE
+        let mut found = false
+        let mut pids = List<i32>.make()
+        run processes(&mut pids)
+        let held = pids.asSlice()
+        let mut at = usize.ZERO
+        while at < held.length {
+          let pid = held[at]
+          at = at + usize.ONE
+          if pid == me {
+            continue
+          }
+          let environment = run slurp(pid, "environ")
+          let ours = tagged(environment.asSlice(), marker.asSlice())
+          let stat = run slurp(pid, "stat")
+          let adopted = parentOf(stat.asSlice()) == me
+          let ended = state(stat.asSlice()) == 90
+          if ours {
+            found = true
+            drop run Effect.result(Subprocess.kill(pid, 9))
+          }
+          if adopted && (ours || (ended && unsafe getsid(pid) != session)) {
+            if let Result<ExitWatch, SubprocessError>.Success { value } = run Effect.result(
+              ExitWatch.open(pid),
+            ) {
+              drop Subprocess.waitReadable(value.descriptor(), 10000)
+              drop run Effect.result(value.collect())
+            }
+          }
+        }
+        if !found {
+          return ()
+        }
+      }
+    }
+  }
+
+  // Appends the ID of every process in `/proc`.
+  effect fn processes(into: &mut List<i32>) -> ()
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let proc = match move run Effect.result(Path.make("/proc")) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { .. } => {
+        return ()
+      }
+    }
+    let listed = match move run Effect.result(FileSystem.listDirectory(&proc)) {
+      Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { .. } => {
+        return ()
+      }
+    }
+    let entries = listed.asSlice()
+    let mut at = usize.ZERO
+    while at < entries.length {
+      let pid = match Path.name(&entries[at].path) {
+        Option<string>.Some { value } => number(String.utf8Bytes(value))
+        Option<string>.None => -1
+      }
+      if pid > 0 {
+        run into.append(pid)
+      }
+      at = at + usize.ONE
+    }
+  }
+
+  // The whole contents of `/proc/<pid>/<name>`, which reports no size; empty when it cannot be
+  // read, as when the process has ended.
+  effect fn slurp(pid: i32, name: string) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut path = run Bytes.copy(b"/proc/")
+    run decimal(&mut path, pid)
+    run path.append(b"/")
+    run path.append(String.utf8Bytes(name))
+    let mut bytes = Bytes.make()
+    let fd = match run Effect.result(NativeFile.open(path.asSlice(), 524288, 0)) {
+      Result<i32, NativeFileError>.Success { value } => value
+      Result<i32, NativeFileError>.Failure { .. } => {
+        return move bytes
+      }
+    }
+    let mut buffer: [u8; 8192] = [0; 8192]
+    while true {
+      let count = match run Effect.result(NativeFile.read(fd, &mut buffer, Option<u64>.none())) {
+        Result<usize, NativeFileError>.Success { value } => value
+        Result<usize, NativeFileError>.Failure { .. } => usize.ZERO
+      }
+      if count == usize.ZERO {
+        break
+      }
+      run bytes.append(Slice.view<u8>(&buffer, usize.ZERO, count))
+    }
+    drop run Effect.result(NativeFile.close(fd))
+    return move bytes
+  }
+
+  // Appends `value`, which is not negative, in decimal.
+  effect fn decimal(into: &mut Bytes, value: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if value >= 10 {
+      run decimal(&mut into.*, value / 10)
+    }
+    run into.append(&[i32.wrappingToU8(value % 10) + 48])
+  }
+
+  // The process ID `text` spells, or -1 when it is not a number.
+  fn number(text: &[u8]) -> i32 {
+    if text.length == usize.ZERO || text.length > 9 {
+      return -1
+    }
+    let mut value: i32 = 0
+    let mut at = usize.ZERO
+    while at < text.length {
+      if text[at] < 48 || text[at] > 57 {
+        return -1
+      }
+      value = value * 10 + u8.toI32(text[at]) - 48
+      at = at + usize.ONE
+    }
+    return value
+  }
+
+  // Whether the environment block `environment`, NUL-separated `NAME=value` entries, holds the
+  // entry `entry`.
+  fn tagged(environment: &[u8], entry: &[u8]) -> bool {
+    let mut start = usize.ZERO
+    let mut at = usize.ZERO
+    while at <= environment.length {
+      if at == environment.length || environment[at] == 0 {
+        if Slice.view<u8>(environment, start, at - start) == entry {
+          return true
+        }
+        start = at + usize.ONE
+      }
+      at = at + usize.ONE
+    }
+    return false
+  }
+
+  // The state letter of a `/proc/<pid>/stat` line, after the command name in parentheses.
+  fn state(stat: &[u8]) -> u8 {
+    let close = lastClose(stat)
+    if close + 2 < stat.length {
+      return stat[close + 2]
+    }
+    return 0
+  }
+
+  // The parent process ID of a `/proc/<pid>/stat` line.
+  fn parentOf(stat: &[u8]) -> i32 {
+    let close = lastClose(stat)
+    let mut at = close + 4
+    let mut value: i32 = 0
+    while at < stat.length && stat[at] >= 48 && stat[at] <= 57 {
+      value = value * 10 + u8.toI32(stat[at]) - 48
+      at = at + usize.ONE
+    }
+    return value
+  }
+
+  // The position of the last `)` of a `/proc/<pid>/stat` line, which ends the command name.
+  fn lastClose(stat: &[u8]) -> usize {
+    let mut at = stat.length
+    while at > usize.ZERO {
+      at = at - usize.ONE
+      if stat[at] == 41 {
+        return at
+      }
+    }
+    return usize.ZERO
+  }
+}
