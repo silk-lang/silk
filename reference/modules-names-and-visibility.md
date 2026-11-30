@@ -1138,12 +1138,13 @@ Every package in a build has a distinct name. Two dependencies that reach the sa
 must reach the same version from the same directory, and then they are one package.
 
 **Boundary:** Two different versions of one package, or one `name@version` read from two different
-directories, cannot be combined. Because only path dependencies exist, there are no version ranges
-and no lockfile.
+directories, cannot be combined. Each dependency names one directory or one git commit, so there
+are no version ranges and no lockfile.
 
-**Diagnostics:** The build reports an invalid-manifest error naming the package and both sources.
+**Diagnostics:** The build reports an invalid-manifest error at the dependency entry that reaches
+the second copy, naming the package and both sources.
 
-**Evidence:** [native build contract](../compiler/scripts/test-native-build.ts).
+**Evidence:** [one version of each package](../compiler/src/driver/PackagesCases.silk).
 
 ### PACKAGE-005 — The standard library is the implicit dependency `silk`
 
