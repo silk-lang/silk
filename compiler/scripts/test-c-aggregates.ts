@@ -7,7 +7,6 @@ import * as Console from 'effect/Console'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as NativeProcess from './NativeProcess.ts'
-import * as CompilationBuild from './CompilationBuild.ts'
 
 const program = Effect.gen(function* () {
   const [compilerArg, clangArg] = process.argv.slice(2)
@@ -34,6 +33,13 @@ const program = Effect.gen(function* () {
     })
     assert.equal(result.status, 0, result.stderr)
   })
+  // The pinned seed runs the ci package's compile task, which resolves and compiles a package
+  // with the compiler under test.
+  const seed = process.env.SILK_SEED
+  assert.ok(seed, 'SILK_SEED must name the pinned seed')
+  const compile = (args: ReadonlyArray<string>) => invoke(seed, ['task', '--manifest-path', join(repo, 'ci/silk.toml'),
+    '--stdlib', join(repo, 'stdlib'), '--progress', 'never', 'compile', '--compiler', compiler,
+    '--stdlib', join(repo, 'stdlib'), ...args])
   for (const profile of [
     { name: 'debug', c: '-O0', optimization: 'none', debug: 'true' },
     { name: 'optimized', c: '-O2', optimization: 'speed', debug: 'false' },
@@ -48,10 +54,8 @@ const program = Effect.gen(function* () {
       'struct_values.o',
     ])
     const output = join(directory, `program-${profile.name}.wasm`)
-    const commands = yield* CompilationBuild.prepare({ compiler, manifest: join(directory, 'silk.toml'),
-      output, stdlib: join(repo, 'stdlib'), target: 'wasm32-unknown-unknown',
-      optimization: profile.optimization, debug: profile.debug === 'true', emit: 'final' })
-    for (const args of commands) yield* invoke(compiler, args)
+    yield* compile(['--manifest', join(directory, 'silk.toml'), '--output', output,
+      '--target', 'wasm32-unknown-unknown', '--optimization', profile.optimization, '--debug', profile.debug])
     const bytes = yield* fs.readFile(output)
     yield* Effect.try(() => {
       const module = new WebAssembly.Module(bytes)
@@ -74,11 +78,9 @@ const program = Effect.gen(function* () {
   yield* invoke(clang, ['--target=wasm32-unknown-unknown', '-ffreestanding', '-O2', '-c', 'variadic.c', '-o', 'struct_values.o'])
   yield* fs.writeFileString(join(directory, 'silk.toml'),
     '[package]\nname = "c-variadic-conformance"\nsilk-version = "0.0.0"\nversion = "0.1.0"\nsource = "."\n')
-  const variadicCommands = yield* CompilationBuild.prepare({ compiler, manifest: join(directory, 'silk.toml'),
-    root: join(directory, 'variadic.silk'),
-    output: join(directory, 'variadic.wasm'), stdlib: join(repo, 'stdlib'), target: 'wasm32-unknown-unknown',
-    optimization: 'none', debug: true, emit: 'final' })
-  for (const args of variadicCommands) yield* invoke(compiler, args)
+  yield* compile(['--manifest', join(directory, 'silk.toml'), '--root', join(directory, 'variadic.silk'),
+    '--output', join(directory, 'variadic.wasm'), '--target', 'wasm32-unknown-unknown',
+    '--optimization', 'none', '--debug', 'true'])
   const variadicBytes = yield* fs.readFile(join(directory, 'variadic.wasm'))
   yield* Effect.try(() => {
     const instance = new WebAssembly.Instance(new WebAssembly.Module(variadicBytes), {})

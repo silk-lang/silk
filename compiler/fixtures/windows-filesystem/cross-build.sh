@@ -30,7 +30,7 @@ pub const PLAN: Plan = Plan.empty()
   |> Plan.linkObject(sourcePath("contract.obj"))
   |> Plan.linkArchive(sourcePath("fixture-kernel32.lib"))
 PLAN
-node compiler/scripts/CompilationBuild.ts --compiler "$compiler" --manifest "$out/package/silk.toml" \
+"${SILK_SEED:?}" task --manifest-path ci/silk.toml --stdlib stdlib --progress never compile --compiler "$compiler" --manifest "$out/package/silk.toml" \
   --output "$out/provider.exe" --target x86_64-pc-windows-msvc \
   --stdlib "$repo/stdlib" --optimization none --debug false \
   > "$out/provider-build.log" 2>&1 || { cat "$out/provider-build.log"; exit 1; }
@@ -43,7 +43,7 @@ if grep -i 'Name: .*\.dll' "$out/provider-pe.txt" | grep -viE 'Name: (kernel32|n
   exit 1
 fi
 cp "$repo/compiler/fixtures/windows-filesystem/unc-provider.silk" "$out/package/src/main.silk"
-node compiler/scripts/CompilationBuild.ts --compiler "$compiler" --manifest "$out/package/silk.toml" \
+"${SILK_SEED:?}" task --manifest-path ci/silk.toml --stdlib stdlib --progress never compile --compiler "$compiler" --manifest "$out/package/silk.toml" \
   --output "$out/unc-provider.exe" --target x86_64-pc-windows-msvc \
   --stdlib "$repo/stdlib" --optimization none --debug false \
   > "$out/unc-provider-build.log" 2>&1 || { cat "$out/unc-provider-build.log"; exit 1; }
