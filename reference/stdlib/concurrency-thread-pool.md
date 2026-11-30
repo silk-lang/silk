@@ -11,7 +11,8 @@ A work-stealing pool of native threads that runs fibers in parallel.
    or [`PoolFiber.await`](#PoolFiber.impl.await).
 4. Stop a fiber and get its final outcome with [`PoolFiber.interrupt`](#PoolFiber.impl.interrupt).
 5. Wait for the first of two fibers with [`PoolFiber.awaitEither`](#PoolFiber.impl.awaitEither), or keep the first result
-   and cancel the other with [`PoolFiber.race`](#PoolFiber.impl.race).
+   and cancel the other with [`PoolFiber.race`](#PoolFiber.impl.race). Wait for the first of a list of fibers with
+   [`PoolFiber.awaitFirst`](#PoolFiber.impl.awaitFirst).
 6. Bound a wait in a fiber with [`Pool.timeout`](#Pool.impl.timeout).
 
 ## Details
@@ -40,7 +41,8 @@ fibers that are not finished.
 
 ## Errors
 - [`ThreadPool.make`](#ThreadPool.impl.make) fails with `SpawnError` or `OutOfMemoryError`.
-- [`Pool.fork`](#Pool.impl.fork), [`PoolFiber.awaitEither`](#PoolFiber.impl.awaitEither) and [`PoolFiber.race`](#PoolFiber.impl.race) fail with `OutOfMemoryError`.
+- [`Pool.fork`](#Pool.impl.fork), [`PoolFiber.awaitEither`](#PoolFiber.impl.awaitEither), [`PoolFiber.awaitFirst`](#PoolFiber.impl.awaitFirst) and [`PoolFiber.race`](#PoolFiber.impl.race) fail
+  with `OutOfMemoryError`.
 - [`Pool.block`](#Pool.impl.block) and [`PoolFiber.join`](#PoolFiber.impl.join) raise the typed failure of the fiber unchanged, or
   `Cancelled`. [`PoolFiber.await`](#PoolFiber.impl.await) returns them as data.
 - [`Pool.timeout`](#Pool.impl.timeout) fails with `TimeoutError` when its deadline passes first.
@@ -200,7 +202,7 @@ pub fn main() -> i32 {
 
 Import as `ThreadPool` with `import silk.concurrency.thread_pool { ThreadPool }`.
 
-Public declarations: 6.
+Public declarations: 7.
 
 <a id="PoolFiber"></a>
 
@@ -303,6 +305,35 @@ neither fiber has ended yet.
 #### Gotchas
 Only a pool fiber can wait. A wait from any other place is a fatal state trap.
 
+<a id="PoolFiber.impl.awaitFirst"></a>
+
+### Associated function `awaitFirst`
+
+```silk
+pub effect fn awaitFirst(fibers: &mut List<PoolFiber<A, E>>) -> PoolFirst<A, E> ! OutOfMemoryError
+```
+
+Parks the calling fiber until the first fiber of `fibers` ends, removes that fiber from the
+list, and returns its index and outcome.
+
+#### When to use
+Use `awaitFirst` to act on each of many fibers as it ends, such as to start more work as soon
+as one of a bounded set of workers is free.
+
+#### Details
+The returned index is the fiber's position in `fibers` before the call; the fibers after it
+move down by one. If several had already ended before the call, the one with the lowest index
+is returned. The other fibers stay in `fibers`, unobserved and possibly still running. A
+failure or a cancellation of the first fiber is data in its `Outcome`.
+
+#### Errors
+Fails with `OutOfMemoryError` when the shared wait cannot be allocated. It allocates only when
+no fiber has ended yet.
+
+#### Gotchas
+- `fibers` must not be empty: waiting for the first of no fibers is a fatal state trap.
+- Only a pool fiber can wait. A wait from any other place is a fatal state trap.
+
 <a id="PoolFiber.impl.race"></a>
 
 ### Method `race`
@@ -329,6 +360,36 @@ Fails with `OutOfMemoryError` when the shared wait cannot be allocated.
 
 #### Gotchas
 Only a pool fiber can race. A race from any other place is a fatal state trap.
+
+<a id="PoolFirst"></a>
+
+## `PoolFirst`
+
+```silk
+pub struct PoolFirst<A, E>
+```
+
+The fiber of a [`PoolFiber.awaitFirst`](#PoolFiber.impl.awaitFirst) that ended first.
+
+<a id="PoolFirst.index"></a>
+
+### Field `index`
+
+```silk
+pub index: usize
+```
+
+The fiber's index in the list before the wait.
+
+<a id="PoolFirst.outcome"></a>
+
+### Field `outcome`
+
+```silk
+pub outcome: Outcome<A, E>
+```
+
+The fiber's outcome.
 
 <a id="PoolFirstLeft"></a>
 

@@ -15,9 +15,9 @@ import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.concurrency.sync { Arc, Mutex }
 import silk.concurrency.thread { Transferable }
-import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.fiber { Cancelled, Failure, Outcome, Success }
 import silk.concurrency.thread_native { SpawnError }
-import silk.concurrency.thread_pool { Pool, PoolFiber, ThreadPool }
+import silk.concurrency.thread_pool { Pool, PoolFiber, PoolFirst, ThreadPool }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
 import silk.core.result { Result }
@@ -1758,6 +1758,10 @@ fn requireInputs(prepared: &List<Prepared>, index: usize, wanted: &mut [bool]) -
   }
 }
 
+// Runs every wanted step that is not complete once its dependencies are. A step starts as soon as a
+// worker and enough of the memory budget are free, not when a whole batch has ended, so one slow
+// step holds only its own worker. After a step fails, no further step starts; the running ones end
+// before the first failure is raised, so no step is left writing its cache.
 effect fn executePrepared(
   runner: &Runner,
   prepared: &mut List<Prepared>,
@@ -1767,61 +1771,107 @@ effect fn executePrepared(
   ! StepFailure | Cancelled
   ? &mut Allocator {
   let mut remaining = usize.ZERO
+  let mut started = List<bool>.make()
   let mut at = usize.ZERO
   while at < prepared.length() {
     if wanted[at] && !prepared.asSlice()[at].complete {
       remaining = remaining + usize.ONE
     }
+    run started.append(false)
     at = at + usize.ONE
   }
+  let mut running = List<PoolFiber<(), StepFailure>>.make()
+  let mut indices = List<usize>.make()
+  let mut cost: u64 = 0
+  let mut failure = Option<StepFailure | Cancelled>.none()
   while remaining > usize.ZERO {
-    let mut selected = List<usize>.make()
-    let mut cost: u64 = 0
     at = usize.ZERO
-    while at < prepared.length() && selected.length() < runner.workers {
+    while failure.isNone() && at < prepared.length() && running.length() < runner.workers {
       let item = &prepared.asSlice()[at]
-      if wanted[at] && !item.complete
+      if wanted[at] && !item.complete && !started.asSlice()[at]
         && dependenciesComplete(&prepared, item.dependencies.asSlice()) {
-        let needed = item.memory
-        if selected.length() == usize.ZERO
-          || (needed <= runner.budget && cost <= runner.budget - needed) {
-          run selected.append(at)
-          cost = if needed > runner.budget {
-            runner.budget
-          } else {
-            cost + needed
+        let needed = reserved(runner, item.memory)
+        if running.length() == usize.ZERO || cost <= runner.budget - needed {
+          let starting = &mut prepared.asMutSlice()[at]
+          let context = Intrinsic.replace(starting.context, Option<Resolved>.none())
+          let resolved = match move context {
+            Option<Resolved>.Some { value } => move value
+            Option<Resolved>.None => {
+              run refused("a build step has already been consumed")
+            }
           }
+          run running.append(
+            run pool.fork(executeStep(starting.step.copy(), move resolved, starting.volatile)),
+          )
+          run indices.append(at)
+          started.set(at, true)
+          cost = cost + needed
         }
       }
       at = at + usize.ONE
     }
-    if selected.length() == usize.ZERO {
+    if running.length() == usize.ZERO {
+      if failure.isSome() {
+        run raiseFirst(Intrinsic.replace(failure, Option<StepFailure | Cancelled>.none()))
+      }
       run refused("the build graph contains a dependency cycle")
     }
-    let mut running = List<PoolFiber<(), StepFailure>>.make()
-    let batch = selected.asSlice()
-    at = usize.ZERO
-    while at < batch.length {
-      let item = &mut prepared.asMutSlice()[batch[at]]
-      let context = Intrinsic.replace(item.context, Option<Resolved>.none())
-      let resolved = match move context {
-        Option<Resolved>.Some { value } => move value
-        Option<Resolved>.None => {
-          run refused("a build step has already been consumed")
+    let ended = run pool.block(firstStep(move running))
+    let FirstStep { index, outcome, rest } = move ended
+    running = move rest
+    let finished = indices.remove(index)
+    cost = cost - reserved(runner, prepared.asSlice()[finished].memory)
+    let ending = &mut prepared.asMutSlice()[finished]
+    ending.complete = true
+    remaining = remaining - usize.ONE
+    let Outcome<(), StepFailure> { value: result } = move outcome
+    match move result {
+      Success<()> _done => {}
+      Failure<StepFailure> { error } => {
+        if failure.isNone() {
+          failure = Option<StepFailure | Cancelled>.some(move error)
         }
       }
-      run running.append(run pool.fork(executeStep(item.step.copy(), move resolved, item.volatile)))
-      at = at + usize.ONE
+      Cancelled cancelled => {
+        if failure.isNone() {
+          failure = Option<StepFailure | Cancelled>.some(move cancelled)
+        }
+      }
     }
-    run pool.block(joinSteps(move running))
-    at = usize.ZERO
-    while at < batch.length {
-      let item = &mut prepared.asMutSlice()[batch[at]]
-      item.complete = true
-      remaining = remaining - usize.ONE
-      at = at + usize.ONE
+    if failure.isSome() && running.length() == usize.ZERO {
+      run raiseFirst(Intrinsic.replace(failure, Option<StepFailure | Cancelled>.none()))
     }
   }
+}
+
+// Raises the first failure of a run, if there was one.
+effect fn raiseFirst(failure: Option<StepFailure | Cancelled>) -> () ! StepFailure | Cancelled {
+  if let Option<StepFailure | Cancelled>.Some { value } = move failure {
+    fail move value
+  }
+}
+
+// The share of the runner's memory budget a step holds while it runs: its estimate, or the whole
+// budget for a step larger than the budget, which then runs alone.
+fn reserved(runner: &Runner, memory: u64) -> u64 {
+  if memory > runner.budget {
+    return runner.budget
+  }
+  return memory
+}
+
+// The step of a running set that ended first, and the steps still running.
+struct FirstStep {
+  index: usize,
+  outcome: Outcome<(), StepFailure>,
+  rest: List<PoolFiber<(), StepFailure>>,
+}
+
+effect fn firstStep(fibers: List<PoolFiber<(), StepFailure>>) -> FirstStep ! OutOfMemoryError {
+  let mut running = move fibers
+  let first = run PoolFiber<(), StepFailure>.awaitFirst(&mut running)
+  let PoolFirst<(), StepFailure> { index, outcome } = move first
+  return FirstStep { index: index, outcome: move outcome, rest: move running }
 }
 
 fn isDependency(prepared: &List<Prepared>, index: usize) -> bool {
@@ -2413,15 +2463,6 @@ effect fn delegate(
         compiled: compilation.compiled,
       },
     )
-  }
-}
-
-effect fn joinSteps(fibers: List<PoolFiber<(), StepFailure>>) -> ()
-  ! StepFailure | Cancelled {
-  let mut remaining = move fibers
-  while remaining.length() > usize.ZERO {
-    let fiber = remaining.remove(usize.ZERO)
-    run fiber.join()
   }
 }
 
