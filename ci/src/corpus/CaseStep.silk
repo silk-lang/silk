@@ -1,0 +1,388 @@
+//! One corpus case as a cached build step: it builds the program under each of its profiles and,
+//! on the host, runs it and judges every run; its output is the verdict, and the built programs
+//! when they are kept or built for another target.
+//!
+//! The step's key names the case's directory tree, every file its sources splice, the mode, the
+//! target, the platform supply and whether programs are kept. Everything outside the case that can
+//! change the result (the compiler under test, the C driver, the standard library, the C fixture
+//! headers and the harness's own source) is in the runner's identity, see `Toolchain.identity`.
+//! A rerun with nothing changed reuses the verdict without building anything.
+
+import corpus.BuildReport { BorrowGap, BuildDiagnostic }
+import corpus.BuildReport
+import corpus.Contract { Contract }
+import corpus.CorpusError { CorpusError }
+import corpus.HostName
+import corpus.Judge
+import corpus.Launch { Finished }
+import corpus.Launch
+import corpus.Line { Line }
+import corpus.Outcome { Expected, Profile, Run }
+import corpus.Package
+import corpus.Program { Program }
+import corpus.Toolchain { Toolchain }
+import corpus.Verdict { Verdict }
+import silk.build.encoding as Encoding
+import silk.build.step { Deferred, Key, Make, Step, StepError, StepFailure }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.usize
+import silk.platform.native.clock { NativeClock }
+import silk.schema.issue { SchemaError }
+import silk.schema.schema { Schema }
+import silk.system.child_process { ChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.text.string { String }
+
+/// How long one run of a built program may take: 30 s.
+pub const RUN_TIMEOUT_MILLISECONDS: i64 = 30000
+
+/// The file in a case's output that holds its verdict.
+pub const VERDICT_FILE: string<'static> = "verdict.json"
+
+/// The file in a case's output that holds its contract, beside the kept or built programs.
+pub const CONTRACT_FILE: string<'static> = "contract.json"
+
+/// What a case step does.
+pub enum Mode {
+  /// Build the case for the host and run every build, as `corpus run` does.
+  Run,
+  /// Build the case for another target without running it, as `corpus build` does.
+  Build,
+}
+
+/// The names of the cases whose steps ran in this process, shared by every step of one run.
+pub type Ran = Arc<Mutex<List<String>>>
+
+/// One corpus case as a build step.
+pub struct CaseStep {
+  /// The loaded program.
+  pub program: Program,
+  /// The tools it is built with.
+  pub toolchain: Toolchain,
+  /// Whether it is run or only built.
+  pub mode: Mode,
+  /// The target to build for; empty for the host.
+  pub target: String,
+  /// The platform supply, an inline TOML table; empty for none.
+  pub platform: String,
+  /// Whether a run keeps the built programs of a self-contained case in its output.
+  pub keep: bool,
+  /// The directory the step makes its temporary package directory in.
+  pub work: Path,
+  /// Where the step records that it ran.
+  pub ran: Ran,
+}
+
+impl Step for CaseStep {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-corpus-case")
+    run key.text(
+      match self.mode {
+        Mode.Run => "run"
+        Mode.Build => "build"
+      },
+    )
+    run key.text(self.target.view())
+    run key.text(self.platform.view())
+    run key.text(
+      if self.keep {
+        "keep"
+      } else {
+        "discard"
+      },
+    )
+    run key.tree(&run Deferred<Path>.external(run text(&self.program.directory)))
+    let spliced = self.program.spliced.asSlice()
+    let mut at = usize.ZERO
+    while at < spliced.length {
+      let file = run Path.resolve(&self.toolchain.repository, spliced[at].view())
+      run key.file(&run Deferred<Path>.external(run text(&file)))
+      at = at + usize.ONE
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let started = run NativeClock.now()
+    let mut files = run MachineFileSystem.make()
+    let attempt = run Effect.result(self.evaluate(&mut make.*))
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let mut verdict = match move attempt {
+      Result<Verdict, CorpusError | StepFailure>.Success { value } => move value
+      Result<Verdict, CorpusError | StepFailure>.Failure { error } => match move error {
+        CorpusError { message } => run Verdict.runnerFailure(
+          self.program.name.view(),
+          message.ownedUtf8Bytes(),
+        )
+        FileError failure => {
+          let mut line = run Line.of(b"file operation failed: code ")
+          run line.signed(i32.toI64(FileSystem.reasonCode(move failure.reason)))
+          run Verdict.runnerFailure(self.program.name.view(), line.view())
+        }
+        StepError failure => run Verdict.runnerFailure(
+          self.program.name.view(),
+          failure.message.ownedUtf8Bytes(),
+        )
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+        _ => run Verdict.runnerFailure(
+          self.program.name.view(),
+          b"the harness failed while judging the case",
+        )
+      }
+    }
+    let finished = run NativeClock.now()
+    verdict.elapsedMilliseconds = i64.toU64(
+      finished.since(started).toMilliseconds() |> Option<i64>.unwrapOr(0),
+    )
+    run write<Verdict>(&mut make.*, VERDICT_FILE, &verdict)
+    let mut held = self.ran.get().lock()
+    run held.getMut().append(run String.copy(self.program.name.view()))
+  }
+
+  // A compiler build of a corpus case stays well below 1 GiB.
+  fn memory(self: &Self) -> u64 {
+    return 1073741824
+  }
+}
+
+impl CaseStep {
+  // Builds, runs and judges the case in a temporary package directory, removed afterwards.
+  effect fn evaluate(self: &Self, make: &mut Make) -> Verdict
+    ! CorpusError | StepFailure
+    ? &mut FileSystem | &mut Allocator {
+    run FileSystem.createDirectoriesRecursively(&self.work)
+    let scratch = run FileSystem.temporaryDirectory(&self.work, "case-")
+    let attempt = run Effect.result(self.judged(&scratch.path, &mut make.*))
+    run FileSystem.releaseIgnored(move scratch)
+    return match move attempt {
+      Result<Verdict, CorpusError | StepFailure>.Success { value } => move value
+      Result<Verdict, CorpusError | StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+  }
+
+  effect fn judged(self: &Self, directory: &Path, make: &mut Make) -> Verdict
+    ! CorpusError | StepFailure
+    ? &mut FileSystem | &mut Allocator {
+    let program = &self.program
+    let name = program.name.view()
+    let package = run Path.join(directory, "package")
+    run FileSystem.createDirectory(&package)
+    run Package.write(&package, program, &self.toolchain, self.targetName())
+    if let Expected.Rejected { diagnostics } = &program.outcome.expected {
+      let profile = Profile {
+        name: run String.copy("debug"),
+        optimization: run String.copy("none"),
+        debug: true,
+      }
+      let built = run Package.build(
+        &package,
+        &self.toolchain,
+        &profile,
+        self.target.ownedUtf8Bytes(),
+        self.platform.ownedUtf8Bytes(),
+      )
+      return run Judge.rejected(name, program.source.asSlice(), diagnostics.asSlice(), &built)
+    }
+    let contract = run Contract.of(program)
+    let storing = self.mode == Mode.Build || (self.keep && program.selfContained())
+    if storing {
+      run write<Contract>(&mut make.*, CONTRACT_FILE, &contract)
+    }
+    let launcher = if self.mode == Mode.Run && Toolchain.windowsHost() && contract.closesStderr() {
+      Option<Path>.some(run Package.buildLauncher(directory, &self.toolchain))
+    } else {
+      Option<Path>.none()
+    }
+    let executable = run Path.join(&package, Package.executableName(self.targetName()))
+    let mut borrowGap = Option<BorrowGap>.none()
+    let profiles = program.outcome.profiles.asSlice()
+    let mut at = usize.ZERO
+    while at < profiles.length {
+      let profile = &profiles[at]
+      at = at + usize.ONE
+      let built = run Package.build(
+        &package,
+        &self.toolchain,
+        profile,
+        self.target.ownedUtf8Bytes(),
+        self.platform.ownedUtf8Bytes(),
+      )
+      if !built.succeeded() {
+        return run Judge.buildFailure(name, profile.name.ownedUtf8Bytes(), &built)
+      }
+      if borrowGap.isNone() {
+        borrowGap = run BuildReport.borrowGap(built.stderr.asSlice())
+      }
+      if storing {
+        let bytes = run FileSystem.readFile(&executable)
+        let mut stored = run Bytes.copy(profile.name.ownedUtf8Bytes())
+        run stored.append(b"/")
+        run stored.append(String.utf8Bytes(Package.executableName(self.targetName())))
+        let storedText = run CorpusError.textOf(stored.asSlice())
+        run make.write(storedText.view(), bytes.asSlice())
+      }
+      if self.mode == Mode.Build {
+        continue
+      }
+      let runs = contract.runs.asSlice()
+      let mut ordinal = usize.ZERO
+      while ordinal < runs.length {
+        let finished = run CaseStep.launch(
+          &executable,
+          &runs[ordinal],
+          directory,
+          &launcher,
+          &Option<Path>.none(),
+          &[],
+        )
+        let mismatch = run contract.mismatch(&runs[ordinal], &finished)
+        if mismatch.length() > usize.ZERO {
+          let mut line = run Line.of(b"profile ")
+          run line.text(profile.name.ownedUtf8Bytes())
+          run line.text(b": run ")
+          run line.decimal(usize.toU64(ordinal + usize.ONE))
+          run line.text(b": ")
+          run line.text(mismatch.asSlice())
+          return run Verdict.failure(
+            name,
+            "RUNTIME_MISMATCH",
+            List<BuildDiagnostic>.make(),
+            line.view(),
+            move borrowGap,
+          )
+        }
+        ordinal = ordinal + usize.ONE
+      }
+    }
+    return run Verdict.pass(name, move borrowGap)
+  }
+
+  fn targetName(self: &Self) -> &[u8] {
+    if self.target.ownedByteLength() == usize.ZERO {
+      return String.utf8Bytes(Toolchain.hostTarget())
+    }
+    return self.target.ownedUtf8Bytes()
+  }
+
+  /// Runs the built program `executable` once as `invocation` says, in a new empty directory below
+  /// `directory`, with the harness's environment and a 30 s deadline. With a `wrapper` (a program
+  /// such as an emulator, and its first arguments in `wrapperArguments`), the wrapper runs the
+  /// program. A run that closes standard error starts through `/bin/sh` (`exec 2>&-`) on POSIX
+  /// hosts and through `closedStderr`, the launcher `Package.buildLauncher` builds, on Windows.
+  ///
+  /// # Errors
+  /// `FileError` when the run directory cannot be made. `OutOfMemoryError`.
+  pub effect fn launch(
+    executable: &Path,
+    invocation: &Run,
+    directory: &Path,
+    closedStderr: &Option<Path>,
+    wrapper: &Option<Path>,
+    wrapperArguments: &[String],
+  ) -> Finished
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let place = run FileSystem.temporaryDirectory(directory, "run-")
+    let mut arguments = List<Bytes>.make()
+    let started = if invocation.closeStderr {
+      match &closedStderr.* {
+        Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+        Option<Path>.None => {
+          run arguments.append(run Bytes.copy(b"-c"))
+          run arguments.append(run Bytes.copy(b"exec 2>&-; exec \"$@\""))
+          run arguments.append(run Bytes.copy(b"silk-corpus"))
+          run Path.make("/bin/sh")
+        }
+      }
+    } else {
+      match &wrapper.* {
+        Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+        Option<Path>.None => run Path.fromBytes(Path.rawBytes(executable))
+      }
+    }
+    if let Option<Path>.Some { value } = &wrapper.* {
+      if invocation.closeStderr {
+        run arguments.append(run HostName.toBytes(&value))
+      }
+      let mut at = usize.ZERO
+      while at < wrapperArguments.length {
+        run arguments.append(run Bytes.copy(wrapperArguments[at].ownedUtf8Bytes()))
+        at = at + usize.ONE
+      }
+    }
+    if invocation.closeStderr || wrapper.isSome() {
+      run arguments.append(run HostName.toBytes(executable))
+    }
+    let given = invocation.arguments.asSlice()
+    let mut at = usize.ZERO
+    while at < given.length {
+      run arguments.append(run Bytes.copy(given[at].ownedUtf8Bytes()))
+      at = at + usize.ONE
+    }
+    let mut request = run Toolchain.programRequest(&started, &place.path)
+    let listed = arguments.asSlice()
+    at = usize.ZERO
+    while at < listed.length {
+      run ChildProcess.addArgumentBytes(&mut request, listed[at].asSlice())
+      at = at + usize.ONE
+    }
+    let finished = run Launch.finish(&request, RUN_TIMEOUT_MILLISECONDS)
+    run FileSystem.releaseIgnored(move place)
+    return move finished
+  }
+}
+
+// `path` as text.
+effect fn text(path: &Path) -> string
+  ! StepFailure
+  ? &mut Allocator {
+  return match path.view() {
+    Option<string>.Some { value } => value
+    Option<string>.None => {
+      fail StepError { message: run String.copy("a corpus path is not UTF-8") }
+    }
+  }
+}
+
+/// Writes `value` as JSON to the file `name` of a step's output.
+///
+/// # Errors
+/// `StepFailure` when the value cannot be encoded or written. `OutOfMemoryError`.
+pub effect fn write<T: Schema>(make: &mut Make, name: string, value: &T) -> ()
+  ! StepFailure
+  ? &mut Allocator {
+  let encoded = run Effect.result(Encoding.value<T>(value))
+  let bytes = match move encoded {
+    Result<Bytes, SchemaError | WriterError | OutOfMemoryError>.Success {
+      value: written
+    } => move written
+    Result<Bytes, SchemaError | WriterError | OutOfMemoryError>.Failure {
+      error
+    } => match move error {
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+      _ => {
+        fail StepError { message: run String.copy("a corpus record cannot be encoded") }
+      }
+    }
+  }
+  return run make.write(name, bytes.asSlice())
+}
