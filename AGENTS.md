@@ -6,6 +6,10 @@
   `compiler/native-seed.json`; `compiler/scripts/` holds the TypeScript tooling CI runs around it.
 - `stdlib/` is the standard library, `corpus/` the shared native acceptance corpus, and
   `reference/` the prescriptive language reference.
+- `ci/` holds CI's tasks and their tests in Silk. From the repository root,
+  `silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never preflight` runs every
+  static check (link stubs, diagnostic catalog, release pins, script modes, package manifests) in
+  seconds without building a compiler; run it before pushing.
 - There is no TypeScript compiler. The first native compiler, n0, was built by a TypeScript
   bootstrap that now lives only in git history and the `bootstrap-v0.0.0` release; every later
   compiler is built from a pinned native seed.

@@ -3,8 +3,8 @@ import { createRequire, isBuiltin } from 'node:module'
 import { relative, resolve } from 'node:path'
 const { build } = createRequire(new URL('../../package.json', import.meta.url))('esbuild')
 
-// Writes `.scratch/selfhost-verification.mjs`, the formatter and corpus verification that
-// selfhost CI builds from its own checkout with installed dependencies.
+// Writes `.scratch/selfhost-verification.mjs`, the corpus verification that selfhost CI builds
+// from its own checkout with installed dependencies.
 if (process.argv.length > 2) throw new Error('Usage: bundle-selfhost-verification.mjs')
 
 const repository = resolve('.')
@@ -25,19 +25,16 @@ const runner = (imports, dispatch) => `
 
 const harness = runner(
   `
-  import * as Verification from './compiler/scripts/FormatterVerification.js'
   import * as CorpusVerification from './compiler/scripts/CorpusVerification.js'
   `,
   `
-  let mode = args.length === 0 ? 'formatter' : undefined
-  if (args.length === 2 && args[0] === '--mode') mode = args[1]
+  const mode = args.length === 2 && args[0] === '--mode' ? args[1] : undefined
   const verification = Effect.gen(function* () {
-    if (mode === 'formatter') return yield* Verification.runConfigured()
     if (mode === 'corpus') return yield* CorpusVerification.runConfigured()
     if (mode === 'corpus-full') return yield* CorpusVerification.runConfigured('corpus-full')
     return yield* new CorpusVerification.VerificationError({
       operation: 'select verification mode',
-      message: 'Usage: selfhost-verification.mjs [--mode formatter|corpus|corpus-full]',
+      message: 'Usage: selfhost-verification.mjs --mode corpus|corpus-full',
       reason: { _tag: 'InvalidInput' },
     })
   })
