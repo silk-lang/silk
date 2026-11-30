@@ -1,0 +1,325 @@
+//! One child process the corpus harness runs to its end under a deadline, with an empty closed
+//! standard input and both outputs captured, as the compiler, the C driver and the corpus programs
+//! are run.
+
+import corpus.CorpusError { CorpusError }
+import corpus.Line { Line }
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u32
+import silk.num.usize
+import silk.platform.native.clock { NativeClock }
+import silk.system.child_process { ChildProcess, ProcessRequest }
+import silk.system.subprocess {
+  ExitStatus,
+  ExitWatch,
+  PipeTransfer,
+  SpawnOptions,
+  Stdio,
+  Subprocess,
+  SubprocessError
+}
+import silk.text.string { String }
+import silk.time.mark { Mark }
+
+/// The most a child may write to its two outputs together before it is stopped: 4 MiB.
+pub const OUTPUT_LIMIT: usize = 4194304
+
+/// How long a child that ignores `SIGTERM` past its deadline may run before `SIGKILL`.
+const KILL_GRACE_MILLISECONDS: i64 = 5000
+
+/// How a child process ended and what it wrote.
+pub struct Finished {
+  /// The exit status, when the child exited. On Windows it holds all 32 bits.
+  pub status: Option<i32>,
+  /// The number of the signal that ended the child, when one did.
+  pub signal: Option<i32>,
+  /// Everything the child wrote to standard output.
+  pub stdout: Bytes,
+  /// Everything the child wrote to standard error.
+  pub stderr: Bytes,
+  /// Why the run does not count: the child could not start, outlived its deadline, or wrote more
+  /// than `OUTPUT_LIMIT`. Empty when it ended on its own.
+  pub failure: Option<String>,
+  /// How long the child ran, in milliseconds.
+  pub elapsedMilliseconds: u64,
+}
+
+impl Finished {
+  /// Whether the child started, ended on its own, and exited with status 0.
+  pub fn succeeded(self: &Self) -> bool {
+    return self.failure.isNone() && self.signal.isNone()
+      && (self.status |> Option<i32>.unwrapOr(1)) == 0
+  }
+
+  /// Appends how the run went wrong for a report: the failure, standard error with its outer
+  /// white space trimmed, and the exit status and signal.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn describe(self: &Self, line: &mut Line) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if let Option<String>.Some { value } = &self.failure {
+      run line.text(value.ownedUtf8Bytes())
+      run line.text(b"; ")
+    }
+    let errors = trimmed(self.stderr.asSlice())
+    if errors.length > usize.ZERO {
+      run line.text(errors)
+      run line.text(b"; ")
+    }
+    run line.text(b"exit=")
+    match self.status {
+      Option<i32>.Some { value } => run line.signed(i32.toI64(value))
+      Option<i32>.None => run line.text(b"none")
+    }
+    run line.text(b" signal=")
+    match self.signal {
+      Option<i32>.Some { value } => run line.signed(i32.toI64(value))
+      Option<i32>.None => run line.text(b"none")
+    }
+    if let Option<i32>.Some { value } = self.status {
+      run windowsStatus(&mut line.*, value)
+    }
+  }
+}
+
+/// Appends ` ntstatus=0x........` for a Windows exit status that is an NTSTATUS error or warning,
+/// whose top two bits are set; appends nothing elsewhere.
+///
+/// # Errors
+/// `OutOfMemoryError`.
+pub effect fn windowsStatus(line: &mut Line, status: i32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    let bits = i32.wrappingToU32(status)
+    if bits / 1073741824 == 3 {
+      run line.text(b" ntstatus=0x")
+      run hex(&mut line.*, bits)
+    }
+  }
+}
+
+/// Appends `value` as eight lowercase hexadecimal digits.
+///
+/// # Errors
+/// `OutOfMemoryError`.
+pub effect fn hex(line: &mut Line, value: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  let mut scale: u32 = 268435456
+  while scale > 0 {
+    run line.text(&[digits[u32.toUsize(value / scale % 16)]])
+    scale = scale / 16
+  }
+}
+
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  let mut end = text.length
+  while start < end
+    && (text[start] == 32 || text[start] == 10 || text[start] == 13 || text[start] == 9) {
+    start = start + usize.ONE
+  }
+  while end > start
+    && (text[end - usize.ONE] == 32 || text[end - usize.ONE] == 10 || text[end - usize.ONE] == 13
+      || text[end - usize.ONE] == 9) {
+    end = end - usize.ONE
+  }
+  return Slice.view<u8>(text, start, end - start)
+}
+
+fn millisecondsSince(start: Mark, now: Mark) -> i64 {
+  return now.since(start).toMilliseconds() |> Option<i64>.unwrapOr(0)
+}
+
+// Reads what `fd` has ready into `into`; answers whether it read anything, and sets `ended` at the
+// end of the stream or on a read error.
+effect fn drain(fd: i32, into: &mut Bytes, ended: &mut bool) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut buffer: [u8; 65536] = [0; 65536]
+  let mut progressed = false
+  while !ended.* {
+    match move run Effect.result(Subprocess.readPipe(fd, &mut buffer)) {
+      Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+        PipeTransfer.Bytes { count } => {
+          if count == usize.ZERO {
+            ended.* = true
+          } else {
+            run into.append(Slice.view<u8>(&buffer, usize.ZERO, count))
+            progressed = true
+          }
+        }
+        PipeTransfer.Ended => {
+          ended.* = true
+        }
+        PipeTransfer.WouldBlock => {
+          return progressed
+        }
+      }
+      Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+        ended.* = true
+      }
+    }
+  }
+  return progressed
+}
+
+effect fn stop(pid: i32, signal: i32) -> () {
+  drop run Effect.result(Subprocess.kill(pid, signal))
+}
+
+/// Runs `request` with an empty closed standard input until it ends, capturing both outputs, and
+/// stops it with `SIGTERM` (then `SIGKILL` five seconds later) once it runs past
+/// `timeoutMilliseconds` or writes more than `OUTPUT_LIMIT`.
+///
+/// # Details
+/// The child's environment, arguments and working directory come from `request`. A child that
+/// cannot start, outlives its deadline or overflows its output has a `failure`; the outputs
+/// captured until then are kept.
+///
+/// # Errors
+/// `OutOfMemoryError`.
+pub effect fn finish(request: &ProcessRequest, timeoutMilliseconds: i64) -> Finished
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let started = run NativeClock.now()
+  let mut options = SpawnOptions.make()
+  run options.setStdio(1, Stdio.pipe())
+  run options.setStdio(2, Stdio.pipe())
+  let spawned = run Effect.result(Subprocess.spawn(request, &options))
+  let mut child = match move spawned {
+    Result<Subprocess, SubprocessError | OutOfMemoryError>.Success { value } => move value
+    Result<Subprocess, SubprocessError | OutOfMemoryError>.Failure { error } => match move error {
+      SubprocessError { code, .. } => {
+        let mut line = run Line.of(b"spawn ")
+        run line.text(ChildProcess.program(request))
+        run line.text(b" failed with code ")
+        run line.signed(i32.toI64(code))
+        return Finished {
+          status: Option<i32>.none(),
+          signal: Option<i32>.none(),
+          stdout: Bytes.make(),
+          stderr: Bytes.make(),
+          failure: Option<String>.some(run CorpusError.textOf(line.view())),
+          elapsedMilliseconds: 0,
+        }
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let output = child.takePipe(1) |> Option<i32>.unwrapOr(-1)
+  let errors = child.takePipe(2) |> Option<i32>.unwrapOr(-1)
+  let pid = child.pid()
+  let mut stdout = Bytes.make()
+  let mut stderr = Bytes.make()
+  let mut outputEnded = output < 0
+  let mut errorsEnded = errors < 0
+  let mut failure = Option<String>.none()
+  let mut killAt = Option<Mark>.none()
+  let mut killed = false
+  let watched = run Effect.result(ExitWatch.open(pid))
+  let watch = match move watched {
+    Result<ExitWatch, SubprocessError>.Success { value } => move value
+    Result<ExitWatch, SubprocessError>.Failure { .. } => {
+      run stop(pid, 9)
+      Intrinsic.trap("the harness cannot watch a child it started")
+    }
+  }
+  let mut exited = false
+  while true {
+    let mut progressed = false
+    if !outputEnded {
+      let read = run drain(output, &mut stdout, &mut outputEnded)
+      progressed = progressed || read
+    }
+    if !errorsEnded {
+      let read = run drain(errors, &mut stderr, &mut errorsEnded)
+      progressed = progressed || read
+    }
+    let now = run NativeClock.now()
+    let elapsed = millisecondsSince(started, now)
+    if failure.isNone() && stdout.length() + stderr.length() > OUTPUT_LIMIT {
+      failure = Option<String>.some(run String.copy("output exceeded 4 MiB"))
+    } else if failure.isNone() && !exited && elapsed > timeoutMilliseconds {
+      let mut line = run Line.of(b"timed out after ")
+      run line.signed(timeoutMilliseconds)
+      run line.text(b" ms")
+      failure = Option<String>.some(run CorpusError.textOf(line.view()))
+    }
+    if failure.isSome() && !exited && killAt.isNone() {
+      run stop(pid, 15)
+      killAt = Option<Mark>.some(now)
+    }
+    if let Option<Mark>.Some { value } = killAt {
+      if !killed && !exited && millisecondsSince(value, now) > KILL_GRACE_MILLISECONDS {
+        run stop(pid, 9)
+        killed = true
+      }
+    }
+    if !exited && Subprocess.waitReadable(watch.descriptor(), 0) {
+      exited = true
+    }
+    if exited
+      && ((outputEnded && errorsEnded) || failure.isSome()
+        || elapsed > timeoutMilliseconds + KILL_GRACE_MILLISECONDS) {
+      break
+    }
+    if !progressed {
+      let waited = if exited {
+        if !outputEnded {
+          output
+        } else {
+          errors
+        }
+      } else {
+        watch.descriptor()
+      }
+      drop Subprocess.waitReadable(waited, 10)
+    }
+  }
+  if output >= 0 {
+    Subprocess.closeDescriptor(output)
+  }
+  if errors >= 0 {
+    Subprocess.closeDescriptor(errors)
+  }
+  let collected = run Effect.result(watch.collect())
+  let status = match move collected {
+    Result<ExitStatus, SubprocessError>.Success { value } => value
+    Result<ExitStatus, SubprocessError>.Failure { .. } => ExitStatus {
+      signaled: true,
+      code: 0,
+      signal: 0,
+    }
+  }
+  let finished = run NativeClock.now()
+  return Finished {
+    status: if status.signaled {
+      Option<i32>.none()
+    } else {
+      Option<i32>.some(status.code)
+    },
+    signal: if status.signaled {
+      Option<i32>.some(status.signal)
+    } else {
+      Option<i32>.none()
+    },
+    stdout: move stdout,
+    stderr: move stderr,
+    failure: move failure,
+    elapsedMilliseconds: i64.toU64(millisecondsSince(started, finished)),
+  }
+}

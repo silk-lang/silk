@@ -1,0 +1,589 @@
+//! A corpus program written out as a one-package build: its program module `memory/driver.silk`,
+//! its imported modules, its C units compiled to objects, a `build.silk` plan that links them, a
+//! manifest with its runtime components, and the compilation definition the compiler resolves.
+//!
+//! The program is the module `memory/driver`, so reported identities and labels name the same
+//! module on every host. The manifest's `source = "."` keeps the package directory as the module
+//! directory, where the program's imports resolve.
+
+import corpus.CorpusError { CorpusError }
+import corpus.HostName
+import corpus.Launch { Finished }
+import corpus.Launch
+import corpus.Line { Line }
+import corpus.Outcome { Component, Profile }
+import corpus.Program { Program, Source }
+import corpus.Toolchain { Toolchain }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.child_process { ChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.text.string { String }
+
+/// The logical module the program is: the root the compiler builds.
+pub const PROGRAM_MODULE: string<'static> = "memory/driver.silk"
+
+/// How long one compiler or C driver invocation may run: 120 s. A native build of the slowest
+/// corpus program takes about 30 s on a hosted Linux runner.
+pub const BUILD_TIMEOUT_MILLISECONDS: i64 = 120000
+
+/// The file name of the built program for `target`: `program.exe` for Windows, `program`
+/// elsewhere.
+pub fn executableName(target: &[u8]) -> string<'static> {
+  if windowsTarget(target) {
+    return "program.exe"
+  }
+  return "program"
+}
+
+/// Whether `target` is a Windows target triple.
+pub fn windowsTarget(target: &[u8]) -> bool {
+  return contains(target, b"-windows-")
+}
+
+fn contains(text: &[u8], needle: &[u8]) -> bool {
+  if needle.length > text.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at + needle.length <= text.length {
+    if Slice.view<u8>(text, at, needle.length) == needle {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Whether a C unit, module or library name is safe to use as a file name in the package.
+fn safeName(name: &[u8], slashes: bool) -> bool {
+  if name.length == usize.ZERO || name[0] == 46 || name[0] == 47 || name[0] == 45 {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < name.length {
+    let byte = name[at]
+    let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+      || (byte >= 48 && byte <= 57)
+    if !(letter || byte == 95 || byte == 46 || byte == 45 || (slashes && byte == 47)) {
+      return false
+    }
+    if byte == 46 && at + usize.ONE < name.length && name[at + usize.ONE] == 46 {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// The text of the package manifest, with `composition`, when given, as its
+/// `[unstable].composition`.
+///
+/// # Errors
+/// `OutOfMemoryError`.
+pub effect fn manifestText(composition: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run Line.of(
+    b"[package]\nname = \"corpus\"\nsilk-version = \"0.0.0\"\nversion = \"0.1.0\"\nsource = \".\"\n",
+  )
+  if composition.length > usize.ZERO {
+    run text.text(b"\n[unstable]\ncomposition = ")
+    run text.text(composition)
+    run text.text(b"\n")
+  }
+  return move text.bytes
+}
+
+/// The `[unstable].composition` TOML value that binds `components` on `target`: the standard
+/// library's default runtime for the target, named in `catalog` (the text of
+/// `stdlib/compositions.json`), with the program's components replacing the catalog's.
+///
+/// # Errors
+/// `CorpusError` when the catalog is not JSON or has no runtime for the target.
+/// `OutOfMemoryError`.
+pub effect fn compositionText(catalog: &[u8], target: &[u8], components: &[Component]) -> Bytes
+  ! CorpusError | OutOfMemoryError
+  ? &mut Allocator {
+  let parsed = run Effect.result(Json.parse(catalog))
+  let document = match move parsed {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError { .. } => {
+        fail run CorpusError.of(&[b"stdlib/compositions.json is not JSON"])
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let libc: &[u8] = if contains(target, b"-linux-gnu") {
+    b"gnu"
+  } else {
+    b"system"
+  }
+  let runtimes = match Json.field(&document, "runtimes") {
+    Option<&Value>.Some { value } => match &value.* {
+      Value.Array { values } => values.asSlice()
+      _ => &[]
+    }
+    Option<&Value>.None => &[]
+  }
+  let mut at = usize.ZERO
+  while at < runtimes.length {
+    let runtime = &runtimes[at]
+    at = at + usize.ONE
+    let library = Json.asString(Json.field(runtime, "libc")) |> Option<string>.unwrapOr("")
+    if String.utf8Bytes(library) != libc {
+      continue
+    }
+    let targets = match Json.field(runtime, "targets") {
+      Option<&Value>.Some { value } => match &value.* {
+        Value.Array { values } => values.asSlice()
+        _ => &[]
+      }
+      Option<&Value>.None => &[]
+    }
+    let mut listed = false
+    let mut index = usize.ZERO
+    while index < targets.length {
+      if let Option<string>.Some { value } = Json.asString(Option<&Value>.some(&targets[index])) {
+        if String.utf8Bytes(value) == target {
+          listed = true
+        }
+      }
+      index = index + usize.ONE
+    }
+    if !listed {
+      continue
+    }
+    let name = Json.asString(Json.field(runtime, "name")) |> Option<string>.unwrapOr("")
+    let module = Json.asString(Json.field(runtime, "module")) |> Option<string>.unwrapOr("")
+    let mut text = run Line.of(b"{ runtimes = [{ name = ")
+    run text.quoted(String.utf8Bytes(name))
+    run text.text(b", module = ")
+    run text.quoted(String.utf8Bytes(module))
+    run text.text(b" }], defaults = [")
+    run text.quoted(String.utf8Bytes(name))
+    run text.text(b"], retention = [], components = [")
+    let mut component = usize.ZERO
+    while component < components.length {
+      if component > usize.ZERO {
+        run text.text(b", ")
+      }
+      run text.text(b"{ capability = ")
+      run text.quoted(components[component].capability.ownedUtf8Bytes())
+      run text.text(b", bindings = [")
+      let bindings = components[component].bindings.asSlice()
+      let mut binding = usize.ZERO
+      while binding < bindings.length {
+        if binding > usize.ZERO {
+          run text.text(b", ")
+        }
+        run text.text(b"{ operation = ")
+        run text.quoted(bindings[binding].operation.ownedUtf8Bytes())
+        run text.text(b", module = ")
+        run text.quoted(bindings[binding].module.ownedUtf8Bytes())
+        run text.text(b", declaration = ")
+        run text.quoted(bindings[binding].declaration.ownedUtf8Bytes())
+        run text.text(b" }")
+        binding = binding + usize.ONE
+      }
+      run text.text(b"] }")
+      component = component + usize.ONE
+    }
+    run text.text(b"] }")
+    return move text.bytes
+  }
+  fail run CorpusError.of(&[b"stdlib/compositions.json has no runtime for ", target])
+}
+
+/// The text of a `build.silk` plan that links the object files `objects`, the import libraries
+/// `archives` and the system libraries `libraries`, or empty text when there is nothing to link.
+///
+/// # Errors
+/// `OutOfMemoryError`.
+pub effect fn planText(objects: &[String], archives: &[String], libraries: &[String]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if objects.length == usize.ZERO && archives.length == usize.ZERO
+    && libraries.length == usize.ZERO {
+    return Bytes.make()
+  }
+  let mut text = run Line.of(
+    b"import silk.build.plan { Library, Plan }\nimport silk.build.step { sourcePath }\nstatic fn make() -> Plan {\n  let mut plan = Plan.empty()\n",
+  )
+  let mut at = usize.ZERO
+  while at < objects.length {
+    run text.text(b"  plan = Plan.linkObject(plan, sourcePath(")
+    run text.quoted(objects[at].ownedUtf8Bytes())
+    run text.text(b"))\n")
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < archives.length {
+    run text.text(b"  plan = Plan.linkArchive(plan, sourcePath(")
+    run text.quoted(archives[at].ownedUtf8Bytes())
+    run text.text(b"))\n")
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < libraries.length {
+    run text.text(b"  plan = Plan.linkLibrary(plan, ")
+    run text.quoted(libraries[at].ownedUtf8Bytes())
+    run text.text(b", Library.dynamicSearch())\n")
+    at = at + usize.ONE
+  }
+  run text.text(b"  return plan\n}\npub const PLAN: Plan = make()\n")
+  return move text.bytes
+}
+
+/// The text of the compilation definition that builds the package in `directory` (a host path)
+/// against `stdlib` under `profile`, for `target` when it is not empty (the host otherwise), with
+/// the platform supply `platform` (an inline TOML table) when it is not empty.
+///
+/// # Errors
+/// `OutOfMemoryError`.
+pub effect fn definitionText(
+  directory: &[u8],
+  stdlib: &[u8],
+  profile: &Profile,
+  target: &[u8],
+  platform: &[u8],
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let separator: &[u8] = if Toolchain.windowsHost() {
+    b"\\"
+  } else {
+    b"/"
+  }
+  let mut manifest = run Bytes.copy(directory)
+  run manifest.append(separator)
+  run manifest.append(b"silk.toml")
+  let mut root = run Bytes.copy(directory)
+  run root.append(separator)
+  run root.append(b"memory")
+  run root.append(separator)
+  run root.append(b"driver.silk")
+  let mut text = run Line.of(b"manifest = ")
+  run text.quoted(manifest.asSlice())
+  run text.text(b"\nartifact = \"executable\"\nstdlib = ")
+  run text.quoted(stdlib)
+  run text.text(b"\n[settings]\nroot = ")
+  run text.quoted(root.asSlice())
+  run text.text(b"\nmodules = []\n")
+  if platform.length > usize.ZERO {
+    run text.text(b"platform = ")
+    run text.text(platform)
+    run text.text(b"\n")
+  }
+  run text.text(b"[settings.native]\nsources = []\nlink = []\n[settings.profile]\n")
+  if target.length > usize.ZERO {
+    run text.text(b"target = ")
+    run text.quoted(target)
+    run text.text(b"\n")
+  }
+  run text.text(b"optimization = ")
+  run text.quoted(profile.optimization.ownedUtf8Bytes())
+  run text.text(b"\ndebug = ")
+  run text.text(
+    if profile.debug {
+      b"true"
+    } else {
+      b"false"
+    },
+  )
+  run text.text(b"\n")
+  return move text.bytes
+}
+
+/// Writes `program` into the empty directory `directory` as a package to build for `target`:
+/// its modules, its C units compiled to objects with the toolchain's C driver, its Windows import
+/// libraries (on a Windows host), its `build.silk` plan and its manifest.
+///
+/// # Errors
+/// - `CorpusError` when a module, unit or library name is unsafe, or a C unit or import library
+///   does not build; the message carries the tool's report.
+/// - `FileError` when a file cannot be written. `OutOfMemoryError`.
+pub effect fn write(directory: &Path, program: &Program, toolchain: &Toolchain, target: &[u8]) -> ()
+  ! CorpusError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  run FileSystem.writeFileWithParents(
+    &run Path.resolve(directory, PROGRAM_MODULE),
+    program.source.asSlice(),
+  )
+  let imports = program.imports.asSlice()
+  let mut at = usize.ZERO
+  while at < imports.length {
+    let name = imports[at].name.ownedUtf8Bytes()
+    if !safeName(name, true) {
+      fail run CorpusError.of(&[b"unsafe corpus import path: ", name])
+    }
+    let mut file = run Bytes.copy(name)
+    run file.append(b".silk")
+    run FileSystem.writeFileWithParents(
+      &run Path.resolveBytes(directory, file.asSlice()),
+      imports[at].text.asSlice(),
+    )
+    at = at + usize.ONE
+  }
+  let mut objects = List<String>.make()
+  let mut archives = List<String>.make()
+  let units = program.cSources.asSlice()
+  at = usize.ZERO
+  while at < units.length {
+    let name = units[at].name.ownedUtf8Bytes()
+    if !safeName(name, false) {
+      fail run CorpusError.of(&[b"unsafe corpus C unit name: ", name])
+    }
+    run objects.append(run compileUnit(directory, &units[at], toolchain))
+    at = at + usize.ONE
+  }
+  let mut libraries = List<String>.make()
+  let windows = windowsTarget(target)
+  let definitions = program.windowsImports.asSlice()
+  if windows {
+    at = usize.ZERO
+    while at < definitions.length {
+      let name = definitions[at].name.ownedUtf8Bytes()
+      if !safeName(name, false) {
+        fail run CorpusError.of(&[b"unsafe corpus import library name: ", name])
+      }
+      run archives.append(run importLibrary(directory, &definitions[at], toolchain))
+      at = at + usize.ONE
+    }
+  }
+  let listed = program.outcome.dynamicLibraries.asSlice()
+  at = usize.ZERO
+  while at < listed.length {
+    let name = listed[at].ownedUtf8Bytes()
+    if !safeName(name, false) {
+      fail run CorpusError.of(&[b"unsafe corpus library name: ", name])
+    }
+    let mut replaced = false
+    if windows {
+      let mut index = usize.ZERO
+      while index < definitions.length {
+        if definitions[index].name.ownedUtf8Bytes() == name {
+          replaced = true
+        }
+        index = index + usize.ONE
+      }
+    }
+    if !replaced {
+      run libraries.append(run String.copy(listed[at].view()))
+    }
+    at = at + usize.ONE
+  }
+  let plan = run planText(objects.asSlice(), archives.asSlice(), libraries.asSlice())
+  if plan.length() > usize.ZERO {
+    run FileSystem.writeFile(&run Path.join(directory, "build.silk"), plan.asSlice())
+  }
+  let composition = if program.outcome.components.length() > usize.ZERO {
+    let catalog = run FileSystem.readFile(&run Path.join(&toolchain.stdlib, "compositions.json"))
+    run compositionText(catalog.asSlice(), target, program.outcome.components.asSlice())
+  } else {
+    Bytes.make()
+  }
+  run FileSystem.writeFile(
+    &run Path.join(directory, "silk.toml"),
+    (run manifestText(composition.asSlice())).asSlice(),
+  )
+}
+
+// Compiles one C unit beside the package with the C driver the compiler links with, and answers
+// the object's file name.
+effect fn compileUnit(directory: &Path, unit: &Source, toolchain: &Toolchain) -> String
+  ! CorpusError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut source = run Bytes.copy(unit.name.ownedUtf8Bytes())
+  run source.append(b".c")
+  let mut object = run Bytes.copy(unit.name.ownedUtf8Bytes())
+  run object.append(b".o")
+  run FileSystem.writeFile(&run Path.resolveBytes(directory, source.asSlice()), unit.text.asSlice())
+  let fixtures = run HostName.toBytes(&run Path.resolve(&toolchain.repository, "corpus/fixtures"))
+  let mut request = run toolchain.request(&toolchain.clang, directory)
+  run ChildProcess.addArgument(&mut request, "-c")
+  run ChildProcess.addArgument(&mut request, "-x")
+  run ChildProcess.addArgument(&mut request, "c")
+  run ChildProcess.addArgumentBytes(&mut request, source.asSlice())
+  run ChildProcess.addArgument(&mut request, "-O2")
+  run ChildProcess.addArgument(&mut request, "-I")
+  run ChildProcess.addArgumentBytes(&mut request, fixtures.asSlice())
+  if Toolchain.windowsHost() {
+    run ChildProcess.addArgument(&mut request, "-ffreestanding")
+    run ChildProcess.addArgument(&mut request, "-fno-stack-protector")
+    run ChildProcess.addArgument(&mut request, "-funwind-tables")
+  } else {
+    run ChildProcess.addArgument(&mut request, "-fPIC")
+    run ChildProcess.addArgument(&mut request, "-fvisibility=hidden")
+  }
+  run ChildProcess.addArgument(&mut request, "-o")
+  run ChildProcess.addArgumentBytes(&mut request, object.asSlice())
+  let finished = run Launch.finish(&request, BUILD_TIMEOUT_MILLISECONDS)
+  if !finished.succeeded() {
+    let mut line = run Line.of(b"C unit ")
+    run line.text(unit.name.ownedUtf8Bytes())
+    run line.text(b": ")
+    run finished.describe(&mut line)
+    fail CorpusError { message: run CorpusError.textOf(line.view()) }
+  }
+  return run CorpusError.textOf(object.asSlice())
+}
+
+/// The path of the LLVM tool `name` beside the toolchain's C driver.
+///
+/// # Errors
+/// `FileError`. `OutOfMemoryError`.
+pub effect fn companion(toolchain: &Toolchain, name: string) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  return match move run Path.parent(&toolchain.clang) {
+    Option<Path>.Some { value } => run Path.join(&value, name)
+    Option<Path>.None => run Path.make(name)
+  }
+}
+
+// Builds one Windows import library from its export definitions with `llvm-dlltool`, and answers
+// the library's file name.
+effect fn importLibrary(directory: &Path, definition: &Source, toolchain: &Toolchain) -> String
+  ! CorpusError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut file = run Bytes.copy(definition.name.ownedUtf8Bytes())
+  run file.append(b".def")
+  let mut library = run Bytes.copy(definition.name.ownedUtf8Bytes())
+  run library.append(b".lib")
+  run FileSystem.writeFile(
+    &run Path.resolveBytes(directory, file.asSlice()),
+    definition.text.asSlice(),
+  )
+  let tool = run companion(toolchain, "llvm-dlltool.exe")
+  let mut request = run toolchain.request(&tool, directory)
+  run ChildProcess.addArgument(&mut request, "-m")
+  run ChildProcess.addArgument(&mut request, "i386:x86-64")
+  run ChildProcess.addArgument(&mut request, "-d")
+  run ChildProcess.addArgumentBytes(&mut request, file.asSlice())
+  run ChildProcess.addArgument(&mut request, "-l")
+  run ChildProcess.addArgumentBytes(&mut request, library.asSlice())
+  let finished = run Launch.finish(&request, BUILD_TIMEOUT_MILLISECONDS)
+  if !finished.succeeded() {
+    let mut line = run Line.of(b"import library ")
+    run line.text(definition.name.ownedUtf8Bytes())
+    run line.text(b": ")
+    run finished.describe(&mut line)
+    fail CorpusError { message: run CorpusError.textOf(line.view()) }
+  }
+  return run CorpusError.textOf(library.asSlice())
+}
+
+/// Builds the package in `directory` under `profile` for `target` (the host when empty) with the
+/// platform supply `platform` (none when empty): resolves its definition into a request, then
+/// compiles the request into `directory/<executableName(target)>`. Answers the failed resolution,
+/// or the compilation.
+///
+/// # Errors
+/// `FileError` when the definition cannot be written. `OutOfMemoryError`.
+pub effect fn build(
+  directory: &Path,
+  toolchain: &Toolchain,
+  profile: &Profile,
+  target: &[u8],
+  platform: &[u8],
+) -> Finished
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let host = run HostName.toBytes(directory)
+  let stdlib = run HostName.toBytes(&toolchain.stdlib)
+  let definition = run Path.join(directory, "definition.toml")
+  let request = run Path.join(directory, "request.toml")
+  let output = run Path.join(directory, executableName(target))
+  run FileSystem.writeFile(
+    &definition,
+    (run definitionText(host.asSlice(), stdlib.asSlice(), profile, target, platform)).asSlice(),
+  )
+  let mut resolve = run toolchain.request(&toolchain.compiler, directory)
+  run ChildProcess.addArgument(&mut resolve, "resolve")
+  run ChildProcess.addArgument(&mut resolve, "--definition")
+  run ChildProcess.addArgumentBytes(&mut resolve, (run HostName.toBytes(&definition)).asSlice())
+  run ChildProcess.addArgument(&mut resolve, "--output")
+  run ChildProcess.addArgumentBytes(&mut resolve, (run HostName.toBytes(&request)).asSlice())
+  run ChildProcess.addArgument(&mut resolve, "--artifact")
+  run ChildProcess.addArgumentBytes(&mut resolve, (run HostName.toBytes(&output)).asSlice())
+  let resolved = run Launch.finish(&resolve, BUILD_TIMEOUT_MILLISECONDS)
+  if !resolved.succeeded() {
+    return move resolved
+  }
+  let mut compile = run toolchain.request(&toolchain.compiler, directory)
+  run ChildProcess.addArgument(&mut compile, "compile")
+  run ChildProcess.addArgument(&mut compile, "--request")
+  run ChildProcess.addArgumentBytes(&mut compile, (run HostName.toBytes(&request)).asSlice())
+  return run Launch.finish(&compile, BUILD_TIMEOUT_MILLISECONDS)
+}
+
+/// Builds the Windows launcher `closed-stderr.exe` in `directory` from
+/// `compiler/fixtures/windows-runtime/closed-stderr.c`: it starts the program and arguments it is
+/// given with no standard error handle, as a POSIX shell's `exec 2>&-` does.
+///
+/// # Errors
+/// `CorpusError` when the launcher does not build. `FileError`. `OutOfMemoryError`.
+pub effect fn buildLauncher(directory: &Path, toolchain: &Toolchain) -> Path
+  ! CorpusError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let definition = run Path.join(directory, "closed-stderr.def")
+  run FileSystem.writeFile(
+    &definition,
+    b"LIBRARY kernel32.dll\nEXPORTS\nGetCommandLineW\nGetStdHandle\nGetCurrentProcess\nDuplicateHandle\nCreateProcessW\nWaitForSingleObject\nGetExitCodeProcess\nCloseHandle\nExitProcess\n",
+  )
+  let library = run Path.join(directory, "closed-stderr.lib")
+  let tool = run companion(toolchain, "llvm-dlltool.exe")
+  let mut imports = run toolchain.request(&tool, directory)
+  run ChildProcess.addArgument(&mut imports, "-m")
+  run ChildProcess.addArgument(&mut imports, "i386:x86-64")
+  run ChildProcess.addArgument(&mut imports, "-d")
+  run ChildProcess.addArgumentBytes(&mut imports, (run HostName.toBytes(&definition)).asSlice())
+  run ChildProcess.addArgument(&mut imports, "-l")
+  run ChildProcess.addArgumentBytes(&mut imports, (run HostName.toBytes(&library)).asSlice())
+  let imported = run Launch.finish(&imports, BUILD_TIMEOUT_MILLISECONDS)
+  let launcher = run Path.join(directory, "closed-stderr.exe")
+  let built = if imported.succeeded() {
+    let source = run Path.resolve(
+      &toolchain.repository,
+      "compiler/fixtures/windows-runtime/closed-stderr.c",
+    )
+    let mut compile = run toolchain.request(&toolchain.clang, directory)
+    run ChildProcess.addArgumentBytes(&mut compile, (run HostName.toBytes(&source)).asSlice())
+    run ChildProcess.addArgumentBytes(&mut compile, (run HostName.toBytes(&library)).asSlice())
+    let flags = ["-O2", "-ffreestanding", "-fno-stack-protector", "-nostdlib", "-fuse-ld=lld"]
+    let mut at = usize.ZERO
+    while at < flags.length {
+      run ChildProcess.addArgument(&mut compile, flags[at])
+      at = at + usize.ONE
+    }
+    if let Option<Path>.Some { value } = move run Path.parent(&toolchain.clang) {
+      run ChildProcess.addArgument(&mut compile, "-B")
+      run ChildProcess.addArgumentBytes(&mut compile, (run HostName.toBytes(&value)).asSlice())
+    }
+    run ChildProcess.addArgument(&mut compile, "-Wl,/entry:mainCRTStartup")
+    run ChildProcess.addArgument(&mut compile, "-Wl,/subsystem:console")
+    run ChildProcess.addArgument(&mut compile, "-o")
+    run ChildProcess.addArgumentBytes(&mut compile, (run HostName.toBytes(&launcher)).asSlice())
+    run Launch.finish(&compile, BUILD_TIMEOUT_MILLISECONDS)
+  } else {
+    move imported
+  }
+  if !built.succeeded() {
+    let mut line = run Line.of(b"closed-stderr launcher: ")
+    run built.describe(&mut line)
+    fail CorpusError { message: run CorpusError.textOf(line.view()) }
+  }
+  return move launcher
+}

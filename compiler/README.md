@@ -168,7 +168,8 @@ its modules again through `checkModule` (plus `Semantic.checkForeignConflicts`) 
 compares the two by module, code and span. It writes one
 `silk-check-roots only=package|roots <module> <code> <start>-<end>` line per rejection
 only one side reached, then `silk-check-roots modules=<count> rejections=<count>
-differences=<count>`, and fails the check when they differ.
+differences=<count>`, and fails the check when they differ. The `ci` task `corpus check-roots`
+runs it on every corpus program, each as its own package.
 
 `SILK_VERIFY_MIR=1` enables the mechanical MIR checks used by CI. Use it when reproducing
 selfhost compilation failures: it checks compiler-placed drops before MIR compaction, independently

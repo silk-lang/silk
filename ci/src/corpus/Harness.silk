@@ -1,0 +1,1067 @@
+//! The `corpus` tasks: run the shared native corpus with a compiler under test, build it for
+//! another target, judge built programs on the machine that runs them, inspect programs linked for
+//! glibc 2.28, and compare module check roots with the whole-package check.
+//!
+//! Every task judges cases concurrently, up to the processor count, as cached build steps under
+//! `build/ci/corpus` at the repository root. A case whose inputs did not change is not built or
+//! run again; a case that did not pass is never reused, so the next run tries it again. Every task
+//! fails when it judged no case, and when the number of verdicts differs from the number of
+//! selected cases.
+
+import corpus.Bundle
+import corpus.Bundle { JudgeStep }
+import corpus.CaseStep as Cases
+import corpus.CaseStep { CaseStep, Mode, Ran }
+import corpus.CheckRoots { RootsStep }
+import corpus.CorpusError { CorpusError }
+import corpus.Glibc { GlibcStep }
+import corpus.HostName
+import corpus.Line { Line }
+import corpus.Package
+import corpus.Program { Kind, Program }
+import corpus.Program as Programs
+import corpus.Selection { Selection }
+import corpus.Selection as Selections
+import corpus.Toolchain { Toolchain }
+import corpus.Track { Track }
+import corpus.Verdict { Status, Verdict }
+import silk.build.encoding as Encoding
+import silk.build.step { Runner, Step, StepError, StepFailure, StepHandle, recordDirectory }
+import silk.cli.command { Command, CommandLine, Opt }
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.concurrency.thread_native { SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.schema.issue { SchemaError }
+import silk.system.child_process { ProcessError }
+import silk.system.executable as Executable
+import silk.system.filesystem { AtomicWriteError, FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.system_info { SystemInfo, SystemInfoError }
+import silk.system.system_info_native { OsSystemInfo }
+import silk.text.string { InvalidUtf8, String }
+
+/// One corpus task and its options.
+pub union Action {
+  /// Build and run the selected cases on this host with the compiler under test.
+  Run {
+    pub cases: String,
+    pub kind: String,
+    pub select: String,
+    pub keep: String,
+    pub compiler: String,
+  },
+  /// Build the selected native cases for another target into a bundle, without running them.
+  Build {
+    pub target: String,
+    pub out: String,
+    pub cases: String,
+    pub kind: String,
+    pub select: String,
+    pub compiler: String,
+    pub platform: String,
+  },
+  /// Run every case of a bundle and judge it by its contract.
+  Judge { pub directory: String, pub launcher: String },
+  /// Check that every program of a bundle runs on glibc 2.28.
+  InspectGlibc { pub directory: String, pub interpreter: String, pub readelf: String },
+  /// Compare module check roots with the whole-package check on the selected cases.
+  CheckRoots { pub cases: String, pub kind: String, pub compiler: String },
+}
+
+impl CommandLine for Action {
+  static fn command() -> Command<Action> {
+    return Command<Action>.make("corpus", "The shared native corpus")
+      |> Command.variant(
+        "Run",
+        "Build and run the selected corpus cases on this host with the compiler under test, and fail unless every case passes or is an allowed structured gap and every pinned case passes",
+      )
+      |> Command.variant(
+        "Build",
+        "Build the selected native cases for another target into a bundle that `corpus judge` runs there; cases that need target headers or libraries are listed in native-only.txt",
+      )
+      |> Command.variant(
+        "Judge",
+        "Run every case of a bundle concurrently and judge it by its contract",
+      )
+      |> Command.variant(
+        "InspectGlibc",
+        "Check that every program of a bundle loads through an interpreter, needs only stubbed glibc libraries and no glibc version newer than 2.28",
+      )
+      |> Command.variant(
+        "CheckRoots",
+        "Check every selected case as a package with `silk check --roots`, and fail when module check roots and the whole-package check disagree",
+      )
+      |> Command.option(
+        "cases",
+        Opt.about(
+          "Comma-separated case names, or @<file> for the names a file lists one per line, such as a bundle's native-only.txt; every case when empty",
+        )
+          |> Opt.default(""),
+      )
+      |> Command.option("kind", Opt.about("native or invalid; both when empty") |> Opt.default(""))
+      |> Command.option(
+        "select",
+        Opt.about("target: only the cases whose result can depend on the target")
+          |> Opt.default(""),
+      )
+      |> Command.option(
+        "keep",
+        Opt.about("A directory to keep the built self-contained programs in, laid out as a bundle")
+          |> Opt.default(""),
+      )
+      |> Command.option(
+        "compiler",
+        Opt.about(
+          "The compiler under test; SILK_COMPILER cannot name it, because `silk task` sets it to the compiler that built the tasks",
+        )
+          |> Opt.required,
+      )
+      |> Command.option("target", Opt.about("The target triple to build for") |> Opt.required)
+      |> Command.option("out", Opt.about("The bundle directory to write") |> Opt.required)
+      |> Command.option(
+        "platform",
+        Opt.about("A platform supply, as an inline TOML table; none when empty") |> Opt.default(""),
+      )
+      |> Command.arg("directory", Opt.about("The bundle directory") |> Opt.required)
+      |> Command.option(
+        "launcher",
+        Opt.about("A program that runs each built program, with its arguments, separated by spaces")
+          |> Opt.default(""),
+      )
+      |> Command.arg(
+        "interpreter",
+        Opt.about("The program interpreter every program must request") |> Opt.required,
+      )
+      |> Command.option(
+        "readelf",
+        Opt.about("The llvm-readelf to use; beside SILK_CLANG, or on PATH, when empty")
+          |> Opt.default(""),
+      )
+  }
+}
+
+/// Runs one corpus task.
+///
+/// # Errors
+/// `TaskError` when the task fails, with the reason; the step failures of the build runner.
+pub effect fn perform(action: Action) -> ()
+  ! TaskError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let attempt = run Effect.result(dispatch(move action))
+  match move attempt {
+    Result<(), CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled>.Success {
+      ..
+    } => {}
+    Result<(), CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled>.Failure {
+      error
+    } => match move error {
+      CorpusError { message } => run Task.abort(message.view())
+      FileError failure => {
+        let mut line = run Line.of(b"a file operation failed: code ")
+        run line.signed(i32.toI64(FileSystem.reasonCode(move failure.reason)))
+        run Task.abort(
+          String.fromUtf8(line.view())
+            |> Result<string, InvalidUtf8>.unwrapOr("a file operation failed"),
+        )
+      }
+      SystemInfoError { .. } => run Task.abort("the processor count cannot be read")
+      SpawnError failure => {
+        fail move failure
+      }
+      Cancelled cancelled => {
+        fail move cancelled
+      }
+      StepError failure => {
+        fail move failure
+      }
+      TaskError failure => {
+        fail move failure
+      }
+      AtomicWriteError failure => {
+        fail move failure
+      }
+      ProcessError failure => {
+        fail move failure
+      }
+      HostInputError failure => {
+        fail move failure
+      }
+      SchemaError failure => {
+        fail move failure
+      }
+      WriterError failure => {
+        fail move failure
+      }
+      OutOfMemoryError failure => {
+        fail move failure
+      }
+    }
+  }
+}
+
+effect fn dispatch(action: Action) -> ()
+  ! CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  match move action {
+    Action.Run { cases, kind, select, keep, compiler } => run corpusRun(
+      run Selection.parse((run casesText(cases.view())).view(), kind.view(), select.view()),
+      keep.view(),
+      compiler.view(),
+    )
+    Action.Build { target, out, cases, kind, select, compiler, platform } => run corpusBuild(
+      run Selection.parse((run casesText(cases.view())).view(), kind.view(), select.view()),
+      target.view(),
+      out.view(),
+      compiler.view(),
+      platform.view(),
+    )
+    Action.Judge { directory, launcher } => run judge(directory.view(), launcher.view())
+    Action.InspectGlibc { directory, interpreter, readelf } => run inspectGlibc(
+      directory.view(),
+      interpreter.view(),
+      readelf.view(),
+    )
+    Action.CheckRoots { cases, kind, compiler } => run checkRoots(
+      run Selection.parse((run casesText(cases.view())).view(), kind.view(), ""),
+      compiler.view(),
+    )
+  }
+}
+
+// The `--cases` text: `written` itself, or for `@<file>`, the names the file lists one per line,
+// joined with commas. A file that lists no name is an error, never a selection of every case.
+effect fn casesText(written: string) -> String
+  ! CorpusError | StepFailure
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  if !String.startsWith(written, "@") {
+    return run String.copy(written)
+  }
+  let path = run userPath(String.slice(written, usize.ONE, String.byteLength(written) - usize.ONE))
+  let text = run FileSystem.readFile(&path)
+  let mut joined = run Bytes.copy(text.asSlice())
+  let bytes = joined.asMutSlice()
+  let mut listed = false
+  let mut at = usize.ZERO
+  while at < bytes.length {
+    if bytes[at] == 10 || bytes[at] == 13 {
+      bytes[at] = 44
+    } else if bytes[at] != 32 && bytes[at] != 44 {
+      listed = true
+    }
+    at = at + usize.ONE
+  }
+  if !listed {
+    fail run CorpusError.of(&[b"--cases ", String.utf8Bytes(written), b" lists no case"])
+  }
+  return run CorpusError.textOf(joined.asSlice())
+}
+
+// Writes `text` and a line break to standard output.
+effect fn say(text: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut line = run Bytes.copy(text)
+  run line.append(b"\n")
+  let mut out = StdoutWriter.make()
+  drop run Effect.result(Writer.writeAll(line.asSlice()) |> Effect.provideMut<Writer>(&mut out))
+}
+
+// The repository root: the parent of this package's directory.
+effect fn repository() -> Path
+  ! CorpusError | StepFailure
+  ? &mut HostInput | &mut Allocator {
+  let root = run Task.root()
+  return match move run Path.parent(&root) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      fail run CorpusError.of(&[b"the ci package has no parent directory"])
+    }
+  }
+}
+
+// A path the user wrote: absolute, or relative to the directory the task was typed in.
+effect fn userPath(written: string) -> Path
+  ! CorpusError | StepFailure
+  ? &mut HostInput | &mut Allocator {
+  let bytes = String.utf8Bytes(written)
+  if bytes.length == usize.ZERO {
+    fail run CorpusError.of(&[b"a path is empty"])
+  }
+  if bytes[0] == 47 || (bytes.length > 2 && bytes[1] == 58) || bytes[0] == 92 {
+    return run HostName.fromBytes(bytes)
+  }
+  let base = run Task.invocationDirectory()
+  return run Path.resolve(&base, written)
+}
+
+// The compiler under test, `written`, as a host path. It is always named on the command line:
+// `silk task` sets SILK_COMPILER to the compiler that built the tasks, the pinned seed, and a
+// judge that tested its own builder would pass vacuously.
+effect fn compilerName(written: string) -> Bytes
+  ! CorpusError | StepFailure
+  ? &mut HostInput | &mut Allocator {
+  let path = run userPath(written)
+  return run HostName.toBytes(&path)
+}
+
+// The number of processors this process may use.
+effect fn processors() -> usize
+  ! SystemInfoError
+  ? &mut Allocator {
+  let mut info = OsSystemInfo.make()
+  let count = run SystemInfo.availableParallelism() |> Effect.provideMut<SystemInfo>(&mut info)
+  if count == usize.ZERO {
+    return usize.ONE
+  }
+  return count
+}
+
+// Every corpus program the selection admits, loaded, in kind and name order; and every program
+// name of the corpus.
+effect fn selected(repository: &Path, selection: &Selection, names: &mut List<String>) -> List<
+  Program
+>
+  ! CorpusError | StepFailure
+  ? &mut FileSystem | &mut Allocator {
+  let corpus = run Path.join(repository, "corpus")
+  let kinds = [Kind.Native, Kind.Invalid]
+  let mut programs = List<Program>.make()
+  let mut at = usize.ZERO
+  while at < kinds.length {
+    let listed = run Program.names(&corpus, kinds[at])
+    let held = listed.asSlice()
+    let mut index = usize.ZERO
+    while index < held.length {
+      run names.append(run String.copy(held[index].view()))
+      if selection.admitsKind(kinds[at]) && selection.admitsName(held[index].view()) {
+        let program = run Program.load(repository, kinds[at], held[index].view())
+        if selection.admits(&program) {
+          run programs.append(move program)
+        }
+      }
+      index = index + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  let wanted = selection.cases.asSlice()
+  at = usize.ZERO
+  while at < wanted.length {
+    if Track.position(names.asSlice(), wanted[at].view()).isNone() {
+      fail run CorpusError.of(
+        &[b"--cases names ", wanted[at].ownedUtf8Bytes(), b", which the corpus does not have"],
+      )
+    }
+    at = at + usize.ONE
+  }
+  let mut line = run Line.of(b"Selected ")
+  run line.decimal(usize.toU64(programs.length()))
+  run line.text(b" corpus cases")
+  if selection.target {
+    run line.text(b" whose result can depend on the target (floor ")
+    run line.decimal(usize.toU64(Selections.TARGET_FLOOR))
+    run line.text(b")")
+  }
+  run say(line.view())
+  if programs.length() == usize.ZERO {
+    fail run CorpusError.of(&[b"the selection holds no corpus case"])
+  }
+  if selection.target && programs.length() < Selections.TARGET_FLOOR {
+    fail run CorpusError.of(
+      &[
+        b"the target selection fell below its floor; see TARGET_FLOOR in ci/src/corpus/Selection.silk",
+      ],
+    )
+  }
+  return move programs
+}
+
+// A runner over `steps` caching under `build/ci/corpus/<purpose>` at the repository root.
+effect fn runner(repository: &Path, toolchain: &Toolchain, purpose: string) -> Runner
+  ! StepFailure | SystemInfoError
+  ? &mut FileSystem | &mut Allocator | &mut HostInput {
+  let mut place = run Bytes.copy(b"build/ci/corpus/")
+  run place.append(String.utf8Bytes(purpose))
+  let cache = run Path.resolveBytes(repository, place.asSlice())
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let records = run recordDirectory(&cache)
+  let harness = run Path.resolve(repository, "ci/src")
+  let identity = run toolchain.identity(&harness, &records, purpose)
+  let made = run Runner.make(
+    run Path.fromBytes(Path.rawBytes(repository)),
+    move cache,
+    identity.ownedUtf8Bytes(),
+  )
+  let workers = run processors()
+
+  // Each case reserves 1 GiB, so the processor count, not the runner's budget, bounds the cases
+  // that run at once.
+  return made.parallelism(workers).memory(usize.toU64(workers) * 1073741824)
+}
+
+// The verdicts the steps left in `outputs`, one per selected case, in order.
+effect fn verdicts(outputs: &[Path], names: &[String]) -> List<Verdict>
+  ! CorpusError | StepFailure
+  ? &mut FileSystem | &mut Allocator {
+  if outputs.length != names.length {
+    fail run CorpusError.of(
+      &[b"the runner answered a different number of verdicts than cases were selected"],
+    )
+  }
+  let mut found = List<Verdict>.make()
+  let mut at = usize.ZERO
+  while at < outputs.length {
+    let text = run FileSystem.readFile(&run Path.join(&outputs[at], Cases.VERDICT_FILE))
+    let verdict = run Encoding.read<Verdict>(text.asSlice())
+    if verdict.name.view() != names[at].view() {
+      fail run CorpusError.of(
+        &[b"the verdict for ", names[at].ownedUtf8Bytes(), b" names another case"],
+      )
+    }
+    run found.append(move verdict)
+    at = at + usize.ONE
+  }
+  return move found
+}
+
+// Prints every verdict in order with a summary, forgets the outputs of verdicts that did not pass
+// so the next run judges them again, and fails when any verdict blocks.
+effect fn report(
+  verdicts: &[Verdict],
+  outputs: &[Path],
+  ran: &Option<Ran>,
+  track: &Option<Track>,
+  title: &[u8],
+) -> ()
+  ! CorpusError | StepFailure
+  ? &mut FileSystem | &mut Allocator {
+  let mut fresh = List<String>.make()
+  if let Option<Ran>.Some { value } = &ran.* {
+    let held = value.get().lock()
+    let names = held.get().asSlice()
+    let mut index = usize.ZERO
+    while index < names.length {
+      run fresh.append(run String.copy(names[index].view()))
+      index = index + usize.ONE
+    }
+  }
+  let mut pass: u64 = 0
+  let mut failed: u64 = 0
+  let mut unsupported: u64 = 0
+  let mut cached: u64 = 0
+  let mut blocking = List<Bytes>.make()
+  let mut codes = List<String>.make()
+  let mut counts = List<u64>.make()
+  let mut at = usize.ZERO
+  while at < verdicts.length {
+    let verdict = &verdicts[at]
+    let name = verdict.name.view()
+    let ranHere = ran.isNone() || Track.position(fresh.asSlice(), name).isSome()
+    if !ranHere {
+      cached = cached + 1
+    }
+    run say((run verdict.line(ranHere)).view())
+    match verdict.status {
+      Status.Pass => {
+        pass = pass + 1
+      }
+      Status.Fail => {
+        failed = failed + 1
+        run tally(&mut codes, &mut counts, verdict.code.view())
+      }
+      Status.Unsupported => {
+        unsupported = unsupported + 1
+        let gaps = verdict.gaps.asSlice()
+        let mut gap = usize.ZERO
+        while gap < gaps.length {
+          run tally(&mut codes, &mut counts, gaps[gap].code.view())
+          gap = gap + usize.ONE
+        }
+      }
+    }
+    let pinned = match &track.* {
+      Option<Track>.Some { value } => value.pins(name)
+      Option<Track>.None => false
+    }
+    let reason = verdict.blocking(pinned)
+    if String.byteLength(reason) > usize.ZERO {
+      let mut line = run Line.of(String.utf8Bytes(name))
+      run line.text(b" ")
+      run line.text(String.utf8Bytes(reason))
+      run blocking.append(move line.bytes)
+    }
+    if verdict.status != Status.Pass {
+      let output = &outputs[at]
+      if run FileSystem.exists(output) {
+        run FileSystem.removeDirectoryRecursively(output)
+      }
+    }
+    at = at + usize.ONE
+  }
+  let mut summary = run Line.of(title)
+  run summary.text(b": pass=")
+  run summary.decimal(pass)
+  run summary.text(b" fail=")
+  run summary.decimal(failed)
+  run summary.text(b" unsupported=")
+  run summary.decimal(unsupported)
+  run summary.text(b" cases=")
+  run summary.decimal(usize.toU64(verdicts.length))
+  run summary.text(b" reused=")
+  run summary.decimal(cached)
+  if let Option<Track>.Some { value } = &track.* {
+    run summary.text(b" pinned=")
+    run summary.decimal(usize.toU64(value.names.length()))
+  }
+  run say(summary.view())
+  let listed = codes.asSlice()
+  at = usize.ZERO
+  while at < listed.length {
+    let mut line = run Line.of(b"  ")
+    run line.text(listed[at].ownedUtf8Bytes())
+    run line.text(b": ")
+    run line.decimal(counts.asSlice()[at])
+    run say(line.view())
+    at = at + usize.ONE
+  }
+  let blocked = blocking.asSlice()
+  if blocked.length > usize.ZERO {
+    run say(b"Blocking:")
+    at = usize.ZERO
+    while at < blocked.length {
+      let mut line = run Line.of(b"  ")
+      run line.text(blocked[at].asSlice())
+      run say(line.view())
+      at = at + usize.ONE
+    }
+    let mut message = run Line.of(title)
+    run message.text(b": ")
+    run message.decimal(usize.toU64(blocked.length))
+    run message.text(b" cases block the run")
+    fail CorpusError { message: run CorpusError.textOf(message.view()) }
+  }
+}
+
+effect fn tally(codes: &mut List<String>, counts: &mut List<u64>, code: string) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if let Option<usize>.Some { value } = Track.position(codes.asSlice(), code) {
+    let count = counts.get(value)
+    counts.set(value, count + 1)
+    return ()
+  }
+
+  // Codes stay sorted, so the summary is in a stable order.
+  let mut at = usize.ZERO
+  while at < codes.length()
+    && Programs.before(codes.asSlice()[at].ownedUtf8Bytes(), String.utf8Bytes(code)) {
+    at = at + usize.ONE
+  }
+  run codes.append(run String.copy(code))
+  let held = codes.asMutSlice()
+  let mut back = held.length - usize.ONE
+  while back > at {
+    let moved = Intrinsic.replace(held[back], String.make())
+    let other = Intrinsic.replace(held[back - usize.ONE], move moved)
+    held[back] = move other
+    back = back - usize.ONE
+  }
+  run counts.insertSlice(at, &[1])
+}
+
+// Whether any run of `program` closes standard error.
+fn closesStderr(program: &Program) -> bool {
+  let runs = program.outcome.runs.asSlice()
+  let mut at = usize.ZERO
+  while at < runs.length {
+    if runs[at].closeStderr {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+effect fn newRan() -> Ran
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Arc<Mutex<List<String>>>.make(run Mutex<List<String>>.make(List<String>.make()))
+}
+
+effect fn names(programs: &[Program]) -> List<String>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut found = List<String>.make()
+  let mut at = usize.ZERO
+  while at < programs.length {
+    run found.append(run String.copy(programs[at].name.view()))
+    at = at + usize.ONE
+  }
+  return move found
+}
+
+effect fn corpusRun(selection: Selection, keep: string, compiler: string) -> ()
+  ! CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let root = run repository()
+  let toolchain = run Toolchain.locate(
+    run Path.fromBytes(Path.rawBytes(&root)),
+    (run compilerName(compiler)).asSlice(),
+  )
+  let mut all = List<String>.make()
+  let programs = run selected(&root, &selection, &mut all)
+  let track = run Track.read(&root, all.asSlice())
+  let keeping = String.byteLength(keep) > usize.ZERO
+  let work = run Path.resolve(&root, "build/ci/corpus/work")
+  let ran = run newRan()
+  let mut handles = List<StepHandle>.make()
+  let mut nativeOnly = Line.make()
+  let listed = programs.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let program = &listed[at]
+    if keeping && program.kind == Kind.Native && !program.selfContained() {
+      run nativeOnly.text(program.name.ownedUtf8Bytes())
+      run nativeOnly.text(b"\n")
+    }
+    run handles.append(
+      run Step.register(
+        CaseStep {
+          program: run Program.load(&root, program.kind, program.name.view()),
+          toolchain: run toolchain.copy(),
+          mode: Mode.Run,
+          target: String.make(),
+          platform: String.make(),
+          keep: keeping,
+          work: run Path.fromBytes(Path.rawBytes(&work)),
+          ran: ran.clone(),
+        },
+      ),
+    )
+    at = at + usize.ONE
+  }
+  let built = run runner(&root, &toolchain, "run")
+  let execution = run built.execute(handles.asSlice(), true)
+  let caseNames = run names(listed)
+  let found = run verdicts(execution.outputs.asSlice(), caseNames.asSlice())
+  if keeping {
+    let bundle = run userPath(keep)
+    if run FileSystem.exists(&bundle) {
+      run FileSystem.removeDirectoryRecursively(&bundle)
+    }
+    run FileSystem.createDirectoriesRecursively(&bundle)
+    let held = found.asSlice()
+    let mut kept: u64 = 0
+    at = usize.ZERO
+    while at < held.length {
+      let output = &execution.outputs.asSlice()[at]
+      if held[at].passed() && run FileSystem.exists(&run Path.join(output, Cases.CONTRACT_FILE)) {
+        run Bundle.store(output, &bundle, held[at].name.view())
+        kept = kept + 1
+      }
+      at = at + usize.ONE
+    }
+    run FileSystem.writeFile(&run Path.join(&bundle, Bundle.NATIVE_ONLY_FILE), nativeOnly.view())
+    let mut line = run Line.of(b"Kept ")
+    run line.decimal(kept)
+    run line.text(b" self-contained programs in ")
+    run line.text(Path.rawBytes(&bundle))
+    run say(line.view())
+  }
+  run report(
+    found.asSlice(),
+    execution.outputs.asSlice(),
+    &Option<Ran>.some(move ran),
+    &Option<Track>.some(move track),
+    b"Corpus",
+  )
+}
+
+effect fn corpusBuild(
+  selection: Selection,
+  target: string,
+  out: string,
+  compiler: string,
+  platform: string,
+) -> ()
+  ! CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  if selection.kind.view() == "invalid" {
+    fail run CorpusError.of(&[b"corpus build builds native cases only"])
+  }
+  let root = run repository()
+  let toolchain = run Toolchain.locate(
+    run Path.fromBytes(Path.rawBytes(&root)),
+    (run compilerName(compiler)).asSlice(),
+  )
+  let mut native = run Selection.parse("", "native", "")
+  native.cases = move selection.cases
+  native.target = selection.target
+  let mut all = List<String>.make()
+  let programs = run selected(&root, &native, &mut all)
+  let work = run Path.resolve(&root, "build/ci/corpus/work")
+  let windows = Package.windowsTarget(String.utf8Bytes(target))
+  let ran = run newRan()
+  let mut handles = List<StepHandle>.make()
+  let mut built = List<String>.make()
+  let mut nativeOnly = Line.make()
+  let listed = programs.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let program = &listed[at]
+    let closes = windows && closesStderr(program)
+    if !program.selfContained() || closes {
+      run nativeOnly.text(program.name.ownedUtf8Bytes())
+      run nativeOnly.text(b"\n")
+    } else {
+      run built.append(run String.copy(program.name.view()))
+      run handles.append(
+        run Step.register(
+          CaseStep {
+            program: run Program.load(&root, program.kind, program.name.view()),
+            toolchain: run toolchain.copy(),
+            mode: Mode.Build,
+            target: run String.copy(target),
+            platform: run String.copy(platform),
+            keep: true,
+            work: run Path.fromBytes(Path.rawBytes(&work)),
+            ran: ran.clone(),
+          },
+        ),
+      )
+    }
+    at = at + usize.ONE
+  }
+  let bundle = run userPath(out)
+  if run FileSystem.exists(&bundle) {
+    run FileSystem.removeDirectoryRecursively(&bundle)
+  }
+  run FileSystem.createDirectoriesRecursively(&bundle)
+  run FileSystem.writeFile(&run Path.join(&bundle, Bundle.NATIVE_ONLY_FILE), nativeOnly.view())
+  let mut line = run Line.of(b"Building ")
+  run line.decimal(usize.toU64(built.length()))
+  run line.text(b" cases for ")
+  run line.text(String.utf8Bytes(target))
+  run line.text(b"; native only: ")
+  run line.decimal(usize.toU64(listed.length - built.length()))
+  run say(line.view())
+  if handles.length() == usize.ZERO {
+    fail run CorpusError.of(&[b"no selected case can be built for another target"])
+  }
+  let runner = run runner(&root, &toolchain, "build")
+  let execution = run runner.execute(handles.asSlice(), true)
+  let found = run verdicts(execution.outputs.asSlice(), built.asSlice())
+  let held = found.asSlice()
+  at = usize.ZERO
+  while at < held.length {
+    if held[at].passed() {
+      run Bundle.store(&execution.outputs.asSlice()[at], &bundle, held[at].name.view())
+    }
+    at = at + usize.ONE
+  }
+  run report(
+    held,
+    execution.outputs.asSlice(),
+    &Option<Ran>.some(move ran),
+    &Option<Track>.none(),
+    b"Corpus build",
+  )
+}
+
+// A scratch directory for a task that has no repository, such as a judge on another machine.
+effect fn scratchBase() -> Path
+  ! StepFailure
+  ? &mut HostInput | &mut Allocator {
+  let names = ["TMPDIR", "TEMP", "TMP"]
+  let mut at = usize.ZERO
+  while at < names.length {
+    if let Option<Bytes>.Some { value } = move run HostInput.variableNamed(names[at]) {
+      if value.length() > usize.ZERO {
+        return run HostName.fromBytes(value.asSlice())
+      }
+    }
+    at = at + usize.ONE
+  }
+  return run Path.make("/tmp")
+}
+
+// A runner whose cache is a new temporary directory, for steps that always run.
+effect fn scratchRunner(base: &Path) -> Runner
+  ! StepFailure | SystemInfoError
+  ? &mut FileSystem | &mut Allocator {
+  let cache = run Path.join(base, "steps")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let made = run Runner.make(
+    run Path.fromBytes(Path.rawBytes(base)),
+    move cache,
+    b"silk-ci-corpus-scratch",
+  )
+  let workers = run processors()
+
+  // Each case reserves 1 GiB, so the processor count, not the runner's budget, bounds the cases
+  // that run at once.
+  return made.parallelism(workers).memory(usize.toU64(workers) * 1073741824)
+}
+
+effect fn judge(directory: string, launcher: string) -> ()
+  ! CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let bundle = run userPath(directory)
+  let cases = run Bundle.cases(&bundle)
+  let mut line = run Line.of(b"Judging ")
+  run line.decimal(usize.toU64(cases.length()))
+  run line.text(b" built cases")
+  run say(line.view())
+  if cases.length() == usize.ZERO {
+    fail run CorpusError.of(&[b"the bundle holds no built case"])
+  }
+  let mut wrapper = Option<Path>.none()
+  let mut wrapperArguments = List<String>.make()
+  let mut parts = String.split(launcher, " ")
+  while true {
+    match parts.next() {
+      Option<string>.Some { value } => {
+        if String.byteLength(value) == usize.ZERO {
+          continue
+        }
+        if wrapper.isNone() {
+          wrapper = match move run Executable.findBytes(String.utf8Bytes(value)) {
+            Option<Path>.Some { value: found } => Option<Path>.some(move found)
+            Option<Path>.None => {
+              fail run CorpusError.of(
+                &[b"the launcher ", String.utf8Bytes(value), b" is not on PATH"],
+              )
+            }
+          }
+        } else {
+          run wrapperArguments.append(run String.copy(value))
+        }
+      }
+      Option<string>.None => {
+        break
+      }
+    }
+  }
+  let base = run scratchBase()
+  let scratch = run FileSystem.temporaryDirectory(&base, "silk-corpus-judge-")
+  let mut handles = List<StepHandle>.make()
+  let listed = cases.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let mut arguments = List<String>.make()
+    let given = wrapperArguments.asSlice()
+    let mut index = usize.ZERO
+    while index < given.length {
+      run arguments.append(run String.copy(given[index].view()))
+      index = index + usize.ONE
+    }
+    run handles.append(
+      run Step.register(
+        JudgeStep {
+          directory: run Path.join(&bundle, listed[at].view()),
+          name: run String.copy(listed[at].view()),
+          work: run Path.join(&scratch.path, "work"),
+          wrapper: match &wrapper {
+            Option<Path>.Some { value } => Option<Path>.some(
+              run Path.fromBytes(Path.rawBytes(&value)),
+            )
+            Option<Path>.None => Option<Path>.none()
+          },
+          wrapperArguments: move arguments,
+        },
+      ),
+    )
+    at = at + usize.ONE
+  }
+  let runner = run scratchRunner(&scratch.path)
+  let execution = run runner.execute(handles.asSlice(), true)
+  let found = run verdicts(execution.outputs.asSlice(), listed)
+  let outcome = run Effect.result(
+    report(
+      found.asSlice(),
+      execution.outputs.asSlice(),
+      &Option<Ran>.none(),
+      &Option<Track>.none(),
+      b"Judged",
+    ),
+  )
+  run FileSystem.releaseIgnored(move scratch)
+  match move outcome {
+    Result<(), CorpusError | StepFailure>.Success { .. } => {}
+    Result<(), CorpusError | StepFailure>.Failure { error } => {
+      fail move error
+    }
+  }
+}
+
+effect fn inspectGlibc(directory: string, interpreter: string, readelf: string) -> ()
+  ! CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let bundle = run userPath(directory)
+  let tool = run readelfPath(readelf)
+  let cases = run Bundle.cases(&bundle)
+  let mut handles = List<StepHandle>.make()
+  let mut labels = List<String>.make()
+  let listed = cases.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let folder = run Path.join(&bundle, listed[at].view())
+    let entries = run FileSystem.listDirectory(&folder)
+    let profiles = entries.asSlice()
+    let mut index = usize.ZERO
+    while index < profiles.length {
+      let program = run Path.join(&profiles[index].path, "program")
+      if profiles[index].kind.code == 1 && run FileSystem.exists(&program) {
+        let mut label = run Bytes.copy(listed[at].ownedUtf8Bytes())
+        run label.append(b"/")
+        run label.append(lastPart(Path.rawBytes(&profiles[index].path)))
+        let text = run CorpusError.textOf(label.asSlice())
+        run labels.append(run String.copy(text.view()))
+        run handles.append(
+          run Step.register(
+            GlibcStep {
+              program: move program,
+              label: move text,
+              readelf: run Path.fromBytes(Path.rawBytes(&tool)),
+              interpreter: run String.copy(interpreter),
+            },
+          ),
+        )
+      }
+      index = index + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  let mut line = run Line.of(b"Inspecting ")
+  run line.decimal(usize.toU64(handles.length()))
+  run line.text(b" programs linked without a sysroot")
+  run say(line.view())
+  if handles.length() == usize.ZERO {
+    fail run CorpusError.of(&[b"the bundle holds no program"])
+  }
+  let base = run scratchBase()
+  let scratch = run FileSystem.temporaryDirectory(&base, "silk-corpus-glibc-")
+  let runner = run scratchRunner(&scratch.path)
+  let execution = run runner.execute(handles.asSlice(), true)
+  let found = run verdicts(execution.outputs.asSlice(), labels.asSlice())
+  let outcome = run Effect.result(
+    report(
+      found.asSlice(),
+      execution.outputs.asSlice(),
+      &Option<Ran>.none(),
+      &Option<Track>.none(),
+      b"Inspected",
+    ),
+  )
+  run FileSystem.releaseIgnored(move scratch)
+  match move outcome {
+    Result<(), CorpusError | StepFailure>.Success { .. } => {}
+    Result<(), CorpusError | StepFailure>.Failure { error } => {
+      fail move error
+    }
+  }
+}
+
+fn lastPart(path: &[u8]) -> &[u8] {
+  let mut at = path.length
+  while at > usize.ZERO && path[at - usize.ONE] != 47 {
+    at = at - usize.ONE
+  }
+  return Slice.view<u8>(path, at, path.length - at)
+}
+
+// The `llvm-readelf` to use: `written`, the one beside SILK_CLANG, or the one on PATH.
+effect fn readelfPath(written: string) -> Path
+  ! CorpusError | StepFailure
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  if String.byteLength(written) > usize.ZERO {
+    return run userPath(written)
+  }
+  if let Option<Bytes>.Some { value } = move run HostInput.variableNamed("SILK_CLANG") {
+    if value.length() > usize.ZERO {
+      let clang = run HostName.fromBytes(value.asSlice())
+      if let Option<Path>.Some { value: folder } = move run Path.parent(&clang) {
+        let beside = run Path.join(&folder, "llvm-readelf")
+        if run FileSystem.exists(&beside) {
+          return move beside
+        }
+      }
+    }
+  }
+  return match move run Executable.findBytes(b"llvm-readelf") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      fail run CorpusError.of(
+        &[b"llvm-readelf is not beside SILK_CLANG or on PATH; name it with --readelf"],
+      )
+    }
+  }
+}
+
+effect fn checkRoots(selection: Selection, compiler: string) -> ()
+  ! CorpusError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let root = run repository()
+  let toolchain = run Toolchain.locate(
+    run Path.fromBytes(Path.rawBytes(&root)),
+    (run compilerName(compiler)).asSlice(),
+  )
+  let mut all = List<String>.make()
+  let programs = run selected(&root, &selection, &mut all)
+  let work = run Path.resolve(&root, "build/ci/corpus/work")
+  let ran = run newRan()
+  let mut handles = List<StepHandle>.make()
+  let listed = programs.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    run handles.append(
+      run Step.register(
+        RootsStep {
+          program: run Program.load(&root, listed[at].kind, listed[at].name.view()),
+          toolchain: run toolchain.copy(),
+          work: run Path.fromBytes(Path.rawBytes(&work)),
+          ran: ran.clone(),
+        },
+      ),
+    )
+    at = at + usize.ONE
+  }
+  let runner = run runner(&root, &toolchain, "check-roots")
+  let execution = run runner.execute(handles.asSlice(), true)
+  let caseNames = run names(listed)
+  let found = run verdicts(execution.outputs.asSlice(), caseNames.asSlice())
+  let mut compared: u64 = 0
+  let held = found.asSlice()
+  at = usize.ZERO
+  while at < held.length {
+    if held[at].status != Status.Unsupported {
+      compared = compared + 1
+    }
+    at = at + usize.ONE
+  }
+  let mut line = run Line.of(b"check-roots: ")
+  run line.decimal(compared)
+  run line.text(b" programs compared")
+  run say(line.view())
+  if compared == 0 {
+    fail run CorpusError.of(&[b"check-roots compared no program"])
+  }
+  run report(
+    held,
+    execution.outputs.asSlice(),
+    &Option<Ran>.some(move ran),
+    &Option<Track>.none(),
+    b"Check roots",
+  )
+}

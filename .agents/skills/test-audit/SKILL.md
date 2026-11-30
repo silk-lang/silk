@@ -47,8 +47,8 @@ isolated checkout for controls and report missing control evidence explicitly.
   `StaticExecution`; successful typing or residual structure alone is not proof
   of execution.
 - Target-neutral runtime behavior belongs in the shared native corpus, exercised
-  by `compiler/scripts/runSelfhostCorpus.ts` over the programs in `corpus/`, with
-  `compiler/scripts/selfhost-track.json` naming the cases that must pass. Do not add
+  by the `ci` package's `corpus run` task over the programs in `corpus/`, with
+  `corpus/track.json` naming the cases that must pass. Do not add
   per-feature native compilations merely to show that the binary agrees.
 - Lowering and ABI claims use retained MIR, LLVM IR, objects, symbols, relocations,
   disassembly, or separately compiled C fixtures. Execute Wasm only for intended
