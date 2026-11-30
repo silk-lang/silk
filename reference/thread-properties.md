@@ -371,6 +371,6 @@ the host cannot start is the typed `SpawnError` carrying the error number the ho
 
 **Evidence:** [native threads](../stdlib/silk/concurrency/thread_native.silk),
 [wasm entry](../stdlib/silk/platform/wasm/start.silk), [runner](../stdlib/host/wasm-runner.mjs),
-`compiler/scripts/test-native-build.ts`.
+[wasm runtime build tests](../ci/src/build/WasmRuntime.silk).
 
 **Current compiler:** Aligned.

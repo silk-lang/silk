@@ -302,7 +302,7 @@ the import path. An import in a barrel of its own directory path is a self-impor
 [native package sources](../compiler/src/driver/ModuleSources.silk),
 [barrel resolution cases](../compiler/src/semantic/SemanticSignatureCases.silk),
 [barrel corpus program](../corpus/native/barrel-module-import/main.silk),
-[native build contract](../compiler/scripts/test-native-build.ts).
+[path dependency build tests](../ci/src/build/PathDependencies.silk).
 
 ## Import bindings
 
@@ -1113,7 +1113,8 @@ dependency outside its repository, and a fetch that fails are reported the same 
 [git checkouts](../compiler/src/driver/GitCheckouts.silk),
 [dependency resolution cases](../compiler/src/semantic/SemanticConformanceCases.silk),
 [dependency loading cases](../compiler/src/semantic/SemanticLoweringCases.silk),
-[native build contract](../compiler/scripts/test-native-build.ts).
+[path dependency build tests](../ci/src/build/PathDependencies.silk),
+[git dependency build tests](../ci/src/build/GitDependencies.silk).
 
 ### PACKAGE-003 — A dependency name is reserved in its package's source root
 
@@ -1128,7 +1129,7 @@ when the package that imports it calls it `json`.
 **Diagnostics:** The build reports an invalid-manifest error naming the dependency and the
 conflicting source path. Neither side silently wins.
 
-**Evidence:** [native build contract](../compiler/scripts/test-native-build.ts).
+**Evidence:** [path dependency build tests](../ci/src/build/PathDependencies.silk).
 
 ### PACKAGE-004 — A build holds one version of each package
 
@@ -1196,7 +1197,7 @@ entry.
 [exports loading](../compiler/src/driver/Packages.silk),
 [dependency resolution cases](../compiler/src/semantic/SemanticConformanceCases.silk),
 [dependency loading cases](../compiler/src/semantic/SemanticLoweringCases.silk),
-[native build contract](../compiler/scripts/test-native-build.ts).
+[path dependency build tests](../ci/src/build/PathDependencies.silk).
 
 ### PACKAGE-007 — A workspace groups packages that build together
 
@@ -1230,7 +1231,7 @@ directories.
 
 **Evidence:** [native project manifests](../../../../compiler/src/driver/Project.silk),
 [project manifest cases](../../../../compiler/src/driver/ProjectCases.silk),
-[native build contract](../../../../compiler/scripts/test-native-build.ts).
+[workspace build tests](../../../../ci/src/build/Workspaces.silk).
 
 ### PACKAGE-008 — A workspace writes shared dependencies once
 
@@ -1289,7 +1290,7 @@ such as one written as a `[dependencies.<name>]` table.
 [package dependency loading](../compiler/src/driver/Packages.silk),
 [pack archives](../compiler/src/driver/PackArchive.silk),
 [manifest schema](../stdlib/silk/build/manifest.schema.json),
-[native build contract](../compiler/scripts/test-native-build.ts).
+[workspace dependency build tests](../ci/src/build/WorkspaceDependencies.silk).
 
 ### PACKAGE-009 — `silk.local.toml` swaps packages for local checkouts
 
@@ -1332,7 +1333,7 @@ entry other than `{ path = "..." }`, a path with no `silk.toml`, and a checkout 
 **Evidence:** [package dependency loading](../compiler/src/driver/Packages.silk),
 [pack archives](../compiler/src/driver/PackArchive.silk),
 [project initialization](../compiler/src/driver/ProjectInitializer.silk),
-[native build contract](../compiler/scripts/test-native-build.ts).
+[local override build tests](../ci/src/build/GitDependencies.silk).
 
 ## Implementation evidence
 
