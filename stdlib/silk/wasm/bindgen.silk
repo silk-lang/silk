@@ -1,0 +1,312 @@
+//! Programmable build-graph integration for auto-generated core WebAssembly
+//! (`wasm32-unknown-unknown`) TypeScript and Effect 4.x bindings.
+//!
+//! # When to use
+//! Call [`WasmBindings.prepare`] from `src/tasks.silk` to turn an ordinary Silk `Compilation`
+//! into:
+//! 1. an analysis-only `emit = "interface"` compilation (`interface.json`),
+//! 2. a cached glue generator step (`abi.json`, `__silk_wasm_glue.silk`) keyed only on the
+//!    semantic ABI + [`TracingMode`],
+//! 3. a forked `standalone` WASM compilation whose root is the generated glue, and
+//! 4. a parallel TypeScript/Effect code-generation step (`_core.ts`, `index.ts`, and optionally
+//!    `effect.ts`) that does not depend on the `.wasm` binary.
+//!
+//! # Details
+//! `WasmBindings.prepare` composes only standard `Compilation` and `Run` steps, so `tasks.silk`
+//! remains runner-free and `silk plan` never triggers WASM compilation or codegen.
+//!
+//! @category WebAssembly
+
+import silk.build.compilation { Compilation }
+import silk.build.context as Context
+import silk.build.graph { Build, BuildError }
+import silk.build.run { Run }
+import silk.build.step { Deferred, StepError, StepFailure, StepHandle }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator }
+import silk.system.filesystem { FileSystem, Path }
+import silk.system.host_input { HostInput }
+import silk.text.string { String }
+
+/// Which TypeScript / Effect facades to generate.
+pub enum BindingsMode {
+  /// Plain TypeScript only (`_core.ts`, `index.ts`).
+  Ts,
+  /// Effect 4.x service/layer facade only (`_core.ts`, `index.ts`).
+  Effect,
+  /// Both Plain TypeScript (`index.ts`) and Effect 4.x (`effect.ts`) sharing one `_core.ts`.
+  Both,
+}
+
+/// How declared Silk `! E` errors surface in the Plain TypeScript facade.
+pub enum ErrorStyle {
+  /// Throw typed `Error` subclasses (default).
+  Throw,
+  /// Return discriminated `{ readonly ok: true; readonly value: A } | { readonly ok: false; readonly error: E }`.
+  Result,
+}
+
+/// Bidirectional OpenTelemetry span-bridging mode.
+pub enum TracingMode {
+  /// Emit no `HostTracer` or `silk_trace` imports (zero-cost `TRACE-001` elision).
+  Off,
+  /// Bridge Effect `Tracer` <-> Silk `silk.trace` spans live across the WASM boundary.
+  Live,
+}
+
+/// Configuration for [`WasmBindings.prepare`].
+pub struct BindingsOptions {
+  /// Module to export (e.g. `"api"` or `"src/api.silk"`). Empty string selects the compilation root.
+  pub exportModule: string<'static>,
+  /// Which facade(s) to emit.
+  pub mode: BindingsMode,
+  /// Error reporting style for Plain TypeScript (`Throw` or `Result`).
+  pub errorStyle: ErrorStyle,
+  /// OpenTelemetry span bridging mode (`Off` or `Live`).
+  pub tracing: TracingMode,
+  /// Effect `Context.Service` identifier (e.g. `"@my-app/wasm/SceneModule"`).
+  pub serviceId: string<'static>,
+  /// Whether to emit TSDoc comments translated from Silk `///` / `//!` docs.
+  pub emitDocs: bool,
+  /// Whether to include Silk `# Examples` blocks fenced as ` ```silk ` in TSDoc.
+  pub includeSilkExamples: bool,
+}
+
+impl Copy for BindingsOptions {}
+
+impl BindingsOptions {
+  /// Returns default options for `exportModule`: `BindingsMode.Both`, `ErrorStyle.Throw`,
+  /// `TracingMode.Off`, `emitDocs = true`, `includeSilkExamples = false`.
+  pub fn defaults(exportModule: string<'static>) -> BindingsOptions {
+    return BindingsOptions {
+      exportModule: exportModule,
+      mode: BindingsMode.Both,
+      errorStyle: ErrorStyle.Throw,
+      tracing: TracingMode.Off,
+      serviceId: "",
+      emitDocs: true,
+      includeSilkExamples: false,
+    }
+  }
+}
+
+/// Prepared build-graph steps and artifacts produced by [`WasmBindings.prepare`].
+pub struct PreparedBindings {
+  /// Phase 1: analysis-only `emit = "interface"` compilation producing `interface.json`.
+  pub interfaceCompilation: Compilation,
+  /// Phase 2a: cached glue generator step (`abi.json`, `__silk_wasm_glue.silk`).
+  pub glueStep: StepHandle,
+  /// Phase 2b: cached parallel TypeScript / Effect generator step (`_core.ts`, `index.ts`, `effect.ts`).
+  pub tsStep: StepHandle,
+  /// Phase 3: forked `standalone` WASM compilation whose root is the generated glue.
+  pub wasmCompilation: Compilation,
+  /// Deferred path to the emitted `interface.json`.
+  pub interfacePath: Deferred<Path>,
+  /// Deferred path to the semantic `abi.json`.
+  pub abiPath: Deferred<Path>,
+  /// Deferred path to the generated `__silk_wasm_glue.silk`.
+  pub gluePath: Deferred<Path>,
+  /// Deferred path to the generated `_core.ts`.
+  pub corePath: Deferred<Path>,
+  /// Deferred path to the generated `index.ts`.
+  pub indexPath: Deferred<Path>,
+  /// Deferred path to `effect.ts` when `BindingsMode.Both` was selected.
+  pub effectPath: Option<Deferred<Path>>,
+  /// Selected bindings mode.
+  pub mode: BindingsMode,
+}
+
+/// Namespace for preparing and registering WebAssembly bindings in a Silk build graph.
+pub struct WasmBindings {}
+
+effect fn textArg(value: string) -> Deferred<String>
+  ! StepFailure
+  ? &mut Allocator {
+  return run Deferred<String>.value(run String.copy(value))
+}
+
+effect fn addFlag(step: Run, flag: string, value: string) -> Run
+  ! StepFailure
+  ? &mut Allocator {
+  let withFlag = run step.argument(run textArg(flag))
+  return run withFlag.argument(run textArg(value))
+}
+
+effect fn resolveGeneratorScript() -> Deferred<Path>
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem | &mut HostInput {
+  if let Option<String>.Some { value: stdlibDir } = move run Context.standardLibrary() {
+    let base = run Path.make(stdlibDir.view())
+    let hostDir = run Path.join(&base, "host")
+    let script = run Path.join(&hostDir, "wasm-bindgen.mjs")
+    let scriptText = run Context.text(&script)
+    return run Deferred<Path>.external(scriptText.view())
+  }
+  let compiler = run Context.compilerPath()
+  let binDir = match move run Path.parent(&compiler) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      fail StepError { message: run String.copy("cannot locate stdlib/host/wasm-bindgen.mjs: set --stdlib or SILK_STDLIB") }
+    }
+  }
+  let rootDir = match move run Path.parent(&binDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => move binDir
+  }
+  let stdlibPath = run Path.join(&rootDir, "stdlib")
+  let hostDir = run Path.join(&stdlibPath, "host")
+  let script = run Path.join(&hostDir, "wasm-bindgen.mjs")
+  let scriptText = run Context.text(&script)
+  return run Deferred<Path>.external(scriptText.view())
+}
+
+effect fn resolveExportRoot(exportModule: string) -> Option<Deferred<Path>>
+  ! StepFailure
+  ? &mut Allocator {
+  if String.byteLength(exportModule) == 0 {
+    return Option<Deferred<Path>>.none()
+  }
+  let mut rel = String.make()
+  if String.startsWith(exportModule, "src/") || String.endsWith(exportModule, ".silk") {
+    run rel.append(exportModule)
+  } else {
+    run rel.append("src/")
+    run rel.append(exportModule)
+    run rel.append(".silk")
+  }
+  return Option<Deferred<Path>>.some(run Deferred<Path>.source(rel.view()))
+}
+
+fn modeText(mode: BindingsMode) -> string<'static> {
+  return match mode {
+    BindingsMode.Ts => "ts"
+    BindingsMode.Effect => "effect"
+    BindingsMode.Both => "both"
+  }
+}
+
+fn errorStyleText(style: ErrorStyle) -> string<'static> {
+  return match style {
+    ErrorStyle.Throw => "throw"
+    ErrorStyle.Result => "result"
+  }
+}
+
+fn tracingText(tracing: TracingMode) -> string<'static> {
+  return match tracing {
+    TracingMode.Off => "off"
+    TracingMode.Live => "live"
+  }
+}
+
+fn boolText(flag: bool) -> string<'static> {
+  return if flag { "true" } else { "false" }
+}
+
+impl WasmBindings {
+  /// Forks `user` into the two-phase WebAssembly bindings graph (interface -> glue + parallel TS ->
+  /// standalone WASM compilation) without executing any step yet.
+  pub effect fn prepare(user: Compilation, options: BindingsOptions) -> PreparedBindings
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem | &mut HostInput {
+    let generatorScript = run resolveGeneratorScript()
+
+    // Phase 1: analysis-only `emit = "interface"` compilation.
+    let ifaceFork0 = run user.fork()
+    let ifaceFork = run ifaceFork0.suffixName("-interface")
+    let ifaceWithRoot = match move run resolveExportRoot(options.exportModule) {
+      Option<Deferred<Path>>.Some { value: rootPath } => run ifaceFork.root(move rootPath)
+      Option<Deferred<Path>>.None => move ifaceFork
+    }
+    let ifaceComp = run ifaceWithRoot.emit(run textArg("interface"))
+    let interfacePath = run ifaceComp.artifact()
+
+    // Phase 2a: glue generator keyed ONLY on `interface.json` + `exportModule` + `tracing`.
+    // TS-only options (`mode`, `errorStyle`, `serviceId`, `emitDocs`) are intentionally excluded so
+    // changing them skips Phase 2a and Phase 3 completely.
+    let g0 = run Run.program("node")
+    let g1 = run g0.inputFile(run generatorScript.copy())
+    let g2 = run g1.argument(run textArg("glue"))
+    let g3 = run g2.argument(run textArg("--interface"))
+    let g4 = run g3.inputFile(run interfacePath.copy())
+    let g5 = run addFlag(move g4, "--export-module", options.exportModule)
+    let g6 = run addFlag(move g5, "--tracing", tracingText(options.tracing))
+    let g7 = run g6.argument(run textArg("--abi-out"))
+    let g8 = run g7.outputFile("abi.json")
+    let g9 = run g8.argument(run textArg("--glue-out"))
+    let g10 = run g9.outputFile("__silk_wasm_glue.silk")
+    let glueStep = run g10.register()
+    let abiPath = run glueStep.output("abi.json")
+    let gluePath = run glueStep.output("__silk_wasm_glue.silk")
+
+    // Phase 3: forked standalone WASM compilation whose root is the generated glue.
+    let wasmFork = run user.fork()
+    let wasmComp = run wasmFork.root(run gluePath.copy())
+
+    // Phase 2b: parallel TypeScript / Effect generator (does NOT depend on Phase 3 `.wasm`).
+    let t0 = run Run.program("node")
+    let t1 = run t0.inputFile(move generatorScript)
+    let t2 = run t1.argument(run textArg("ts"))
+    let t3 = run t2.argument(run textArg("--interface"))
+    let t4 = run t3.inputFile(run interfacePath.copy())
+    let t5 = run addFlag(move t4, "--export-module", options.exportModule)
+    let t6 = run addFlag(move t5, "--mode", modeText(options.mode))
+    let t7 = run addFlag(move t6, "--error-style", errorStyleText(options.errorStyle))
+    let t8 = run addFlag(move t7, "--tracing", tracingText(options.tracing))
+    let t9 = run addFlag(move t8, "--service-id", options.serviceId)
+    let t10 = run addFlag(move t9, "--emit-docs", boolText(options.emitDocs))
+    let t11 = run addFlag(move t10, "--include-silk-examples", boolText(options.includeSilkExamples))
+    let t12 = run t11.argument(run textArg("--core-out"))
+    let t13 = run t12.outputFile("_core.ts")
+    let t14 = run t13.argument(run textArg("--index-out"))
+    let t15 = run t14.outputFile("index.ts")
+    let hasBoth = match options.mode {
+      BindingsMode.Both => true
+      _ => false
+    }
+    let tsRun = if hasBoth {
+      let t16 = run t15.argument(run textArg("--effect-out"))
+      run t16.outputFile("effect.ts")
+    } else {
+      move t15
+    }
+    let tsStep = run tsRun.register()
+    let corePath = run tsStep.output("_core.ts")
+    let indexPath = run tsStep.output("index.ts")
+    let effectPath = if hasBoth {
+      Option<Deferred<Path>>.some(run tsStep.output("effect.ts"))
+    } else {
+      Option<Deferred<Path>>.none()
+    }
+
+    drop user
+    return PreparedBindings {
+      interfaceCompilation: move ifaceComp,
+      glueStep: move glueStep,
+      tsStep: move tsStep,
+      wasmCompilation: move wasmComp,
+      interfacePath: move interfacePath,
+      abiPath: move abiPath,
+      gluePath: move gluePath,
+      corePath: move corePath,
+      indexPath: move indexPath,
+      effectPath: move effectPath,
+      mode: options.mode,
+    }
+  }
+
+  /// Adds the WASM compilation and all generated TypeScript/Effect output files (`_core.ts`,
+  /// `index.ts`, and `effect.ts` when `BindingsMode.Both`) as roots of `build`.
+  pub effect fn addTo(build: Build, prepared: PreparedBindings) -> Build
+    ! BuildError
+    ? &mut Allocator {
+    let b1 = run build.add(move prepared.wasmCompilation)
+    let b2 = run b1.addStep(prepared.tsStep.copy(), "_core.ts")
+    let b3 = run b2.addStep(prepared.tsStep.copy(), "index.ts")
+    if let BindingsMode.Both = prepared.mode {
+      return run b3.addStep(move prepared.tsStep, "effect.ts")
+    }
+    return move b3
+  }
+}
