@@ -1,0 +1,500 @@
+//! The managed stable-release pull request: a bot-owned branch, `release/compiler-stable`, that
+//! prepares the next stable release from `main` while pending changes exist, and whose merge
+//! publishes that release.
+//!
+//! Every head the bot pushes is named in the pull request's description, and the description is
+//! sealed with the SHA-256 of its title and text, so an edit by a person to the branch or the
+//! description is found and refused rather than overwritten.
+
+import release.Digest
+import release.GitHub { GitHub }
+import release.GitHub as GitHubs
+import release.JsonText { JsonText }
+import release.ReleaseError { ReleaseError, ReleaseReason }
+import release.ReleaseError as ReleaseErrors
+import release.Arguments
+import release.Tool { Tool }
+import release.UriComponent
+import silk.collections.bytes { Bytes }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { WriterError }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.text.string { String }
+
+/// The branch the bot prepares the stable release on.
+pub const BRANCH: string<'static> = "release/compiler-stable"
+
+/// The line that marks the managed pull request's description.
+pub const MARKER: string<'static> = "<!-- silk-managed-stable-release -->"
+
+/// The login of the bot that owns the branch and the pull request.
+pub const BOT: string<'static> = "github-actions[bot]"
+
+/// The e-mail address the bot commits with.
+pub const BOT_EMAIL: string<'static> = "41898282+github-actions[bot]@users.noreply.github.com"
+
+/// The line of the description that names `head` as a commit the bot pushed:
+/// `<!-- silk-managed-head: <head> -->`.
+///
+/// # Errors
+///
+/// `OutOfMemoryError` when the text cannot be held.
+pub effect fn headMarker(head: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run String.copy("<!-- silk-managed-head: ")
+  run text.append(head)
+  run text.append(" -->")
+  return move text
+}
+
+// The SHA-256 of `JSON.stringify([title, body])`.
+effect fn digest(title: string, body: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut json = JsonText.make(usize.ZERO)
+  run json.openArray()
+  run json.item()
+  run json.string(title)
+  run json.item()
+  run json.string(body)
+  run json.closeArray()
+  let text = run json.finish(false)
+  return run Digest.sha256(text.asSlice())
+}
+
+const SEAL: string<'static> = "<!-- silk-managed-description: "
+
+/// The description `body` sealed for `title`: the line
+/// `<!-- silk-managed-description: <digest> -->`, where the digest is the SHA-256 of
+/// `JSON.stringify([title, body])`, then `body`.
+///
+/// # Errors
+///
+/// `OutOfMemoryError` when the text cannot be held.
+pub effect fn seal(title: string, body: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run String.copy(SEAL)
+  run text.append((run digest(title, body)).view())
+  run text.append(" -->\n")
+  run text.append(body)
+  return move text
+}
+
+/// The description the bot wrote, when `description` is sealed for `title` and unchanged since:
+/// the text after the seal line. None when the seal is missing or does not match, as after a
+/// person edits the title or the description.
+///
+/// # Errors
+///
+/// `OutOfMemoryError` when the text cannot be held.
+pub effect fn owned(title: string, description: string) -> Option<String>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let length = String.byteLength(SEAL) + 64 + 5
+  if !String.startsWith(description, SEAL) || String.byteLength(description) < length {
+    return Option<String>.none()
+  }
+  let recorded = String.slice(description, String.byteLength(SEAL), 64)
+  if String.slice(description, String.byteLength(SEAL) + 64, 5) != " -->\n" {
+    return Option<String>.none()
+  }
+  let body = String.slice(description, length, String.byteLength(description) - length)
+  if (run digest(title, body)).view() != recorded {
+    return Option<String>.none()
+  }
+  return Option<String>.some(run String.copy(body))
+}
+
+/// The text of the string member `key` of `value`, or the empty text when it is missing or not a
+/// string.
+pub fn text<'a>(value: Option<&'a Value>, key: string) -> string<'a> {
+  return match Json.asString(Json.fieldAt(value, key)) {
+    Option<string>.Some { value: found } => found
+    Option<string>.None => ""
+  }
+}
+
+/// Whether `pull`, a pull request as GitHub's API describes it, is the merged managed release pull
+/// request whose merge commit is `commit`: merged into `main` from the bot's branch of
+/// `repository`, opened by the bot, marked as managed, and naming its own head as a commit the bot
+/// pushed. An ordinary commit of `main`, or a merge of an edited head, is not.
+///
+/// # Errors
+///
+/// `OutOfMemoryError` when the marker text cannot be held.
+pub effect fn isManagedMerge(pull: &Value, commit: string, repository: string) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let some = Option<&Value>.some(pull)
+  let merged = match Json.field(pull, "merged_at") {
+    Option<&Value>.Some { value } => match &value.* {
+      Value.String { .. } => true
+      _ => false
+    }
+    Option<&Value>.None => false
+  }
+  let head = Json.field(pull, "head")
+  let body = text(some, "body")
+  let marker = run headMarker(text(head, "sha"))
+  return merged && text(some, "merge_commit_sha") == commit
+    && text(Json.field(pull, "base"), "ref") == "main"
+    && text(head, "ref") == BRANCH
+    && text(Json.fieldAt(head, "repo"), "full_name") == repository
+    && text(Json.field(pull, "user"), "login") == BOT
+    && String.contains(body, MARKER)
+    && String.contains(body, marker.view())
+}
+
+// The files and directory a managed release commit may change.
+fn releaseFile(path: string) -> bool {
+  return path == "compiler/silk.toml" || path == "compiler/src/ReleaseVersion.silk"
+    || path == "tool/src/ReleaseVersion.silk"
+    || path == "compiler/CHANGELOG.md"
+    || String.startsWith(path, "compiler/.changes/")
+}
+
+// The first word of `git ls-remote` output: the commit, or the empty text when the ref is absent.
+fn firstWord(output: string) -> string {
+  let bytes = String.utf8Bytes(output)
+  let mut at = usize.ZERO
+  while at < bytes.length && bytes[at] != 9 && bytes[at] != 32 && bytes[at] != 10 {
+    at = at + usize.ONE
+  }
+  return String.slice(output, usize.ZERO, at)
+}
+
+// The number of pending changes: the Markdown files of `compiler/.changes`.
+effect fn pending(root: &Path) -> usize
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run FileSystem.listDirectory(&(run Path.join(root, "compiler/.changes")))
+  let listed = entries.asSlice()
+  let mut count = usize.ZERO
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if let Option<string>.Some { value } = listed[at].path.name() {
+      if String.endsWith(value, ".md") {
+        count = count + usize.ONE
+      }
+    }
+    at = at + usize.ONE
+  }
+  return count
+}
+
+effect fn conflict(message: &[u8]) -> never
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  run ReleaseErrors.refuse(ReleaseReason.Conflict, &[message])
+}
+
+// The JSON object `{"<key>": "<value>", ...}` for the pairs of `fields`, then `draft` when given.
+effect fn object(fields: &[string], draft: bool) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut json = JsonText.make(usize.ZERO)
+  run json.openObject()
+  let mut at = usize.ZERO
+  while at + 1 < fields.length {
+    run json.key(fields[at])
+    run json.string(fields[at + 1])
+    at = at + 2
+  }
+  if draft {
+    run json.key("draft")
+    run json.boolean(true)
+  }
+  run json.closeObject()
+  return run json.finish(false)
+}
+
+/// Refreshes the managed stable-release pull request from `main`, without publishing anything.
+///
+/// # Details
+///
+/// `git` runs in the checkout of `main` at `root`, and `silk` is the silk tool built from it. Nothing
+/// happens unless `root`'s `HEAD` is the remote's `main`. With pending changes in
+/// `compiler/.changes`, the tool prepares the stable release (`silk change version`), the generated
+/// version module is copied into the silk tool's sources, and the bot commits the release metadata
+/// on `main` and force-pushes it to the managed branch, then opens the draft pull request or updates
+/// its title and description with the release notes. Without pending changes, an open managed pull
+/// request is closed.
+///
+/// A rerun after an interrupted refresh whose push succeeded repeats the preparation, proves the
+/// prepared tree is the pushed one, and only repairs the description, with no second commit.
+///
+/// With the transport's `dryRun`, every check runs, and the refresh is printed instead of made.
+///
+/// # Errors
+///
+/// `ReleaseError` with `Conflict`, before anything changes, when there is more than one managed
+/// pull request, its branch was removed, a person edited the branch, its commits, its title or its
+/// description, the branch changes files other than the release metadata, or the prepared release
+/// is a prerelease or differs from the pushed one.
+pub effect fn maintain(github: &GitHub, git: &Tool, silk: &Tool, root: &Path) -> ()
+  ! ReleaseError | ProcessError | FileError | WriterError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let changes = run pending(root)
+  let base = run git.text(&["rev-parse", "HEAD"])
+  let main = run git.text(&["ls-remote", "--heads", "origin", "refs/heads/main"])
+  if firstWord(main.view()) != base.view() {
+    return run Arguments.say(b"HEAD is not the remote's main; nothing to refresh")
+  }
+  let owner = String.slice(
+    github.repository.view(),
+    usize.ZERO,
+    match String.find(github.repository.view(), "/") {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => String.byteLength(github.repository.view())
+    },
+  )
+  let mut head = run String.copy(owner)
+  run head.append(":")
+  run head.append(BRANCH)
+  let mut query = run Bytes.copy(b"pulls?state=open&head=")
+  run UriComponent.append(&mut query, head.view())
+  run query.append(b"&per_page=100")
+  let pulls = run github.pages((run ReleaseError.textOf(query.asSlice())).view())
+  if pulls.length() > usize.ONE {
+    run conflict(b"there are several managed release pull requests")
+  }
+  let pull = if pulls.length() == usize.ONE {
+    Option<&Value>.some(&pulls.asSlice()[0])
+  } else {
+    Option<&Value>.none()
+  }
+  let previous = match pull {
+    Option<&Value>.Some { value } => run owned(
+      text(Option<&Value>.some(value), "title"),
+      text(Option<&Value>.some(value), "body"),
+    )
+    Option<&Value>.None => Option<String>.none()
+  }
+  if changes == usize.ZERO && pull.isNone() {
+    return ()
+  }
+  let mut branch = run String.copy("refs/heads/")
+  run branch.append(BRANCH)
+  let remote = run git.text(&["ls-remote", "--heads", "origin", branch.view()])
+  let oldHead = run String.copy(firstWord(remote.view()))
+  let number = match pull {
+    Option<&Value>.Some { value } => Json.asU64(Json.field(value, "number")).unwrapOr(0)
+    Option<&Value>.None => 0
+  }
+  let mut pullPath = run String.copy("pulls/")
+  run pullPath.append((run GitHubs.decimal(number)).view())
+  if pull.isSome() && oldHead.view() == "" {
+    run conflict(b"the managed release pull request's branch was removed")
+  }
+  let mut prepared = Option<String>.none()
+  if oldHead.view() != "" {
+    if let Option<&Value>.Some { value } = pull {
+      let some = Option<&Value>.some(value)
+      let body = text(some, "body")
+      let marker = run headMarker(oldHead.view())
+      if text(Json.field(value, "user"), "login") != BOT || previous.isNone()
+        || !String.contains(body, MARKER)
+        || !String.contains(body, marker.view())
+        || text(Json.field(value, "head"), "sha") != oldHead.view() {
+        run conflict(
+          b"the managed release branch or pull request was edited; refusing to replace it",
+        )
+      }
+    }
+    drop run git.output(&["fetch", "origin", branch.view()])
+    let author = run git.text(&["show", "-s", "--format=%ae", oldHead.view()])
+    let committer = run git.text(&["show", "-s", "--format=%ce", oldHead.view()])
+    let message = run git.text(&["show", "-s", "--format=%B", oldHead.view()])
+    let parents = run git.text(&["show", "-s", "--format=%P", oldHead.view()])
+    let mut trailer = run String.copy("Silk-Managed-Release: ")
+    run trailer.append(parents.view())
+    if author.view() != BOT_EMAIL || committer.view() != author.view()
+      || String.contains(parents.view(), " ")
+      || parents.view() == ""
+      || !String.endsWith(message.view(), trailer.view()) {
+      run conflict(b"the managed release branch holds commits the bot did not make")
+    }
+    drop run git.output(&["merge-base", "--is-ancestor", parents.view(), base.view()])
+    let changed = run git.text(&["diff", "--name-only", parents.view(), oldHead.view()])
+    let mut lines = String.split(changed.view(), "\n")
+    while let Option<string>.Some { value } = lines.next() {
+      if !releaseFile(value) {
+        run conflict(b"the managed release branch changes files other than the release metadata")
+      }
+    }
+    if changes == usize.ZERO {
+      if pull.isSome() {
+        drop run github.change(
+          "PATCH",
+          pullPath.view(),
+          (run object(&["state", "closed"], false)).asSlice(),
+        )
+      }
+      return ()
+    }
+    if parents.view() == base.view() {
+      prepared = Option<String>.some(run String.copy(oldHead.view()))
+    }
+  }
+  if github.dryRun {
+    let mut line = run Bytes.copy(b"dry run: prepare the stable release with ")
+    run line.append(Path.rawBytes(&silk.program))
+    run line.append(
+      match &prepared {
+        Option<String>.Some { .. } => b", reuse the pushed head "
+        Option<String>.None => b", commit it on main, push it to the managed branch"
+      },
+    )
+    if let Option<String>.Some { value } = &prepared {
+      run line.append(String.utf8Bytes(value.view()))
+    }
+    run line.append(b" and update the pull request")
+    return run Arguments.say(line.asSlice())
+  }
+  drop run silk.output(&["change", "--dir", "compiler", "version"])
+
+  // The silk tool reports the release version from a copy of the compiler's generated module; the
+  // release build refuses a copy that differs.
+  let generated = run FileSystem.readFile(
+    &(run Path.join(root, "compiler/src/ReleaseVersion.silk")),
+  )
+  run FileSystem.writeFile(
+    &(run Path.join(root, "tool/src/ReleaseVersion.silk")),
+    generated.asSlice(),
+  )
+  let described = run silk.output(&["change", "--dir", "compiler", "release", "--json"])
+  let release = match move run Effect.result(Json.parse(described.asSlice())) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError _malformed => run ReleaseErrors.refuse(
+        ReleaseReason.Transport,
+        &[b"silk change release --json wrote something that is not JSON"],
+      )
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let prerelease = match Json.field(&release, "prerelease") {
+    Option<&Value>.Some { value } => match &value.* {
+      Value.Bool { value: flag } => flag
+      _ => true
+    }
+    Option<&Value>.None => true
+  }
+  if prerelease {
+    run conflict(b"the managed release pull request must prepare a stable release")
+  }
+  let releasing = Option<&Value>.some(&release)
+  let version = text(releasing, "version")
+  drop run git.output(
+    &[
+      "add",
+      "compiler/silk.toml",
+      "compiler/src/ReleaseVersion.silk",
+      "tool/src/ReleaseVersion.silk",
+      "compiler/CHANGELOG.md",
+      "compiler/.changes",
+    ],
+  )
+  let mut title = run String.copy("Release Silk ")
+  run title.append(version)
+  let pushed = match move prepared {
+    Option<String>.Some { value } => {
+      // A push may have succeeded before its description update failed. Prove the preparation is
+      // the pushed tree, then repair the description without another commit.
+      let tree = run git.text(&["write-tree"])
+      let mut named = run String.copy(value.view())
+      run named.append("^{tree}")
+      if tree.view() != (run git.text(&["rev-parse", named.view()])).view() {
+        run conflict(b"the pushed managed release differs from this preparation")
+      }
+      move value
+    }
+    Option<String>.None => {
+      let mut identity = run String.copy("user.email=")
+      run identity.append(BOT_EMAIL)
+      let mut trailer = run String.copy("Silk-Managed-Release: ")
+      run trailer.append(base.view())
+      drop run git.output(
+        &[
+          "-c",
+          "user.name=github-actions[bot]",
+          "-c",
+          identity.view(),
+          "commit",
+          "-m",
+          title.view(),
+          "-m",
+          trailer.view(),
+        ],
+      )
+      let committed = run git.text(&["rev-parse", "HEAD"])
+
+      // Name the new head in the description before moving the branch, so a merge that races the
+      // refresh still finds its head named, and a rerun after a failure still finds no edit.
+      if let Option<&Value>.Some { value } = pull {
+        let mut kept = run String.copy(
+          match &previous {
+            Option<String>.Some { value: body } => body.view()
+            Option<String>.None => ""
+          },
+        )
+        run kept.append("\n")
+        run kept.append((run headMarker(committed.view())).view())
+        let sealed = run seal(text(Option<&Value>.some(value), "title"), kept.view())
+        drop run github.change(
+          "PATCH",
+          pullPath.view(),
+          (run object(&["body", sealed.view()], false)).asSlice(),
+        )
+      }
+      let mut lease = run String.copy("--force-with-lease=")
+      run lease.append(branch.view())
+      run lease.append(":")
+      run lease.append(oldHead.view())
+      let mut destination = run String.copy("HEAD:")
+      run destination.append(branch.view())
+      drop run git.output(&["push", lease.view(), "origin", destination.view()])
+      move committed
+    }
+  }
+  let mut body = run String.copy(MARKER)
+  run body.append("\n")
+  run body.append((run headMarker(pushed.view())).view())
+  run body.append("\n")
+  if oldHead.view() != "" && oldHead.view() != pushed.view() {
+    run body.append((run headMarker(oldHead.view())).view())
+  }
+  run body.append("\nPrepare Silk ")
+  run body.append(version)
+  run body.append(
+    ".\n\nThis PR is refreshed from main while pending changes exist. Review and explicitly merge when ready to announce; merging automatically publishes this exact stable release after all native gates. No release is published by preparing this PR. Do not edit the managed branch, title, or description; add review comments instead.\n\n",
+  )
+  run body.append(text(releasing, "notes"))
+  let sealed = run seal(title.view(), body.view())
+  if pull.isSome() {
+    drop run github.change(
+      "PATCH",
+      pullPath.view(),
+      (run object(&["title", title.view(), "body", sealed.view()], false)).asSlice(),
+    )
+  } else {
+    let request = run object(
+      &["title", title.view(), "body", sealed.view(), "head", BRANCH, "base", "main"],
+      true,
+    )
+    drop run github.change("POST", "pulls", request.asSlice())
+  }
+  // The stable merge reruns every native gate on main, so the managed branch is verified only when
+  // someone dispatches selfhost.yml on it (see .github/CI.md), not after every refresh.
+}

@@ -326,8 +326,14 @@ pub effect fn secretKey(text: &[u8], password: Option<&[u8]>) -> Result<Minisign
 
 Reads a minisign secret key file, decrypting it with `password` when it is encrypted.
 
+### Details
+An encrypted key's checksum must match after decryption. An unencrypted key is read without its
+checksum, which `minisign -G -W` leaves zero, as minisign reads it; its public key must still be
+the one its seed derives.
+
 ### Errors
-- `InvalidSecretKey` when the text is not a minisign Ed25519 secret key.
+- `InvalidSecretKey` when the text is not a minisign Ed25519 secret key, or its public key does
+  not match its seed.
 - `PasswordRequired` when the key is encrypted and `password` is `None`.
 - `WrongPassword` when the checksum does not match after decryption.
 
