@@ -1,0 +1,520 @@
+//! The `cli-tests` task: process tests of the `silk` command line and its build forms, run against
+//! the compiler under test.
+//!
+//! The tests come in independent groups. Each group is a cached build step that runs in a
+//! [`ProcessBench`] of its own, with its own home, caches and temporary directory, and records
+//! which of its claims failed. The groups run concurrently, up to the processor count.
+//!
+//! A group's key names the compiler under test, the Clang and the LLVM tools beside it, the
+//! standard library tree, this harness's source and the repository fixtures the group reads, so a
+//! rerun with nothing changed reuses each group's result without running it. A group that failed
+//! leaves no cached result: the next run tries it again.
+//!
+//! # Gotchas
+//! The groups name the host target `x86_64-unknown-linux-gnu` and read `/proc`, so the task runs
+//! on x86-64 Linux, as the CI job that runs it does. The `wasm` group runs its modules in the
+//! `node` on `PATH`.
+
+import ProcessBench { ProcessBench }
+import ProcessBench as Benches
+import cli.Caches
+import cli.Diagnostics
+import cli.Graph
+import cli.HeldNative
+import cli.Requests
+import cli.SingleSource
+import cli.Surface
+import cli.Targets
+import cli.Tasks as TaskGroup
+import cli.Wasm
+import cli.Workspaces
+import silk.build.fingerprint as Fingerprint
+import silk.build.step {
+  Deferred,
+  Key,
+  Make,
+  Runner,
+  Step,
+  StepError,
+  StepFailure,
+  StepHandle,
+  recordDirectory
+}
+import silk.cli.command { Command, Opt }
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.concurrency.thread_native { SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u64
+import silk.num.usize
+import silk.platform.native.clock { NativeClock }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput }
+import silk.system.system_info { SystemInfo, SystemInfoError }
+import silk.system.system_info_native { OsSystemInfo }
+import silk.text.string { String }
+
+/// The options of `silk task cli-tests`.
+pub struct Options {
+  /// The compiler under test.
+  pub compiler: String,
+  /// The Clang it links with; the LLVM tools beside it are used too.
+  pub clang: String,
+  /// The groups to run, separated by commas; all of them when empty.
+  pub only: String,
+  /// The directory the groups' directories are made in.
+  pub work: String,
+  /// Whether each group's directory is kept.
+  pub keep: bool,
+}
+
+/// The groups, in the order they start. The runner starts a batch of as many steps as it has
+/// workers and waits for the whole batch, so the longest groups go first, together.
+const GROUPS: [string<'static>; 11] = [
+  "graph",
+  "tasks",
+  "single-source",
+  "requests",
+  "diagnostics",
+  "held-native",
+  "targets",
+  "wasm",
+  "workspaces",
+  "caches",
+  "surface",
+]
+
+/// Adds the options of `cli-tests` to `command`.
+pub static fn describe<T>(command: Command<T>) -> Command<T> {
+  return command
+    |> Command.option("compiler", Opt.about("The compiler under test") |> Opt.required)
+    |> Command.option("clang", Opt.about("The Clang the compiler links with") |> Opt.required)
+    |> Command.option(
+      "only",
+      Opt.about("The groups to run, separated by commas: all of them when empty")
+        |> Opt.default(""),
+    )
+    |> Command.option(
+      "work",
+      Opt.about("The directory each group makes its own directory in") |> Opt.default("/tmp"),
+    )
+    |> Command.option("keep", Opt.about("Keep each group's directory"))
+}
+
+/// The names of the groups that ran in this process, shared by every step of one run.
+type Ran = Arc<Mutex<List<String>>>
+
+/// One group of process tests as a build step.
+pub struct GroupStep {
+  /// The group's name.
+  pub group: String,
+  /// The repository.
+  pub repository: Path,
+  /// The compiler under test.
+  pub compiler: Path,
+  /// The Clang.
+  pub clang: Path,
+  /// The standard library.
+  pub stdlib: Path,
+  /// The task's `PATH`.
+  pub path: Bytes,
+  /// Where the group makes its directory.
+  pub work: Path,
+  /// Whether the group's directory is kept.
+  pub keep: bool,
+  /// Where the step records that it ran.
+  pub ran: Ran,
+}
+
+impl Step for GroupStep {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-cli-tests-group")
+    run key.text(self.group.view())
+    run fixtures(self.group.view(), &self.repository, &mut key.*)
+
+    // The wasm group's modules run in Node, so its key names that Node.
+    if self.group.view() == "wasm" {
+      let mut files = run MachineFileSystem.make()
+      let located = run Wasm.node(self.path.asSlice()) |> Effect.provideMut<FileSystem>(&mut files)
+      if let Option<Path>.Some { value } = &located {
+        run key.file(&run Deferred<Path>.external(run text(&value)))
+      }
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let started = run NativeClock.now()
+    let mut files = run MachineFileSystem.make()
+    let report = run self.evaluate() |> Effect.provideMut<FileSystem>(&mut files)
+    let finished = run NativeClock.now()
+    let elapsed = finished.since(started).toMilliseconds() |> Option<i64>.unwrapOr(0)
+    let mut written = run Bytes.copy(report.asSlice())
+    run written.append(b"elapsed ")
+    run written.append((run Benches.decimalText(elapsed)).asSlice())
+    run written.append(b" ms\n")
+    run make.write("report.txt", written.asSlice())
+    let mut held = self.ran.get().lock()
+    run held.getMut().append(run String.copy(self.group.view()))
+  }
+
+  // A group runs one compiler at a time; a build of a test program stays below 2 GiB.
+  fn memory(self: &Self) -> u64 {
+    return 2147483648
+  }
+}
+
+impl GroupStep {
+  // Runs the group in a bench of its own; answers `pass` or `fail` and one line per failure.
+  effect fn evaluate(self: &Self) -> Bytes
+    ! StepFailure
+    ? &mut FileSystem | &mut Allocator {
+    let mut bench = run ProcessBench.open(
+      self.group.view(),
+      &self.work,
+      &self.repository,
+      &self.compiler,
+      &self.clang,
+      &self.stdlib,
+      self.path.asSlice(),
+    )
+    let attempt = run Effect.result(checkGroup(self.group.view(), &mut bench))
+    if let Result<(), FileError | OutOfMemoryError>.Failure { error } = move attempt {
+      match move error {
+        FileError failure => {
+          let mut detail = run Bytes.copy(b"file operation failed, reason ")
+          run detail.append(
+            (run Benches.decimalText(
+              i32.toI64(FileSystem.reasonCode(move failure.reason)),
+            )).asSlice(),
+          )
+          run bench.record("the group stopped on a file operation", detail.asSlice())
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let failures = bench.failed()
+    let mut report = if failures.length == usize.ZERO {
+      run Bytes.copy(b"pass\n")
+    } else {
+      run Bytes.copy(b"fail\n")
+    }
+    let mut at = usize.ZERO
+    while at < failures.length {
+      run report.append(b"- ")
+      run report.append(failures[at].ownedUtf8Bytes())
+      run report.append(b"\n")
+      at = at + usize.ONE
+    }
+    run bench.close(self.keep)
+    return move report
+  }
+}
+
+// Runs the claims of `group`.
+effect fn checkGroup(group: string, bench: &mut ProcessBench) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if group == "graph" {
+    return run Graph.check(&mut bench.*)
+  }
+  if group == "tasks" {
+    return run TaskGroup.check(&mut bench.*)
+  }
+  if group == "requests" {
+    return run Requests.check(&mut bench.*)
+  }
+  if group == "diagnostics" {
+    return run Diagnostics.check(&mut bench.*)
+  }
+  if group == "workspaces" {
+    return run Workspaces.check(&mut bench.*)
+  }
+  if group == "held-native" {
+    return run HeldNative.check(&mut bench.*)
+  }
+  if group == "wasm" {
+    return run Wasm.check(&mut bench.*)
+  }
+  if group == "single-source" {
+    return run SingleSource.check(&mut bench.*)
+  }
+  if group == "targets" {
+    return run Targets.check(&mut bench.*)
+  }
+  if group == "caches" {
+    return run Caches.check(&mut bench.*)
+  }
+  if group == "surface" {
+    return run Surface.check(&mut bench.*)
+  }
+  run bench.record("no such group", String.utf8Bytes(group))
+}
+
+// Declares the repository files and trees (ending in `/`) `group` reads, besides the standard
+// library, in `key`.
+effect fn fixtures(group: string, repository: &Path, key: &mut Key) -> ()
+  ! StepFailure
+  ? &mut Allocator {
+  if group == "graph" {
+    run declare(repository, "compiler/fixtures/compilation-request/", &mut key.*)
+    run declare(repository, "compiler/fixtures/build-graph/", &mut key.*)
+  } else if group == "requests" {
+    run declare(repository, "compiler/fixtures/compilation-request/", &mut key.*)
+    run declare(repository, "corpus/native/union-interface-dispatch/main.silk", &mut key.*)
+  } else if group == "tasks" {
+    run declare(repository, "compiler/fixtures/build-graph/", &mut key.*)
+  } else if group == "wasm" {
+    run declare(repository, "stdlib/host/wasm-runner.mjs", &mut key.*)
+  } else if group == "surface" || group == "single-source" || group == "targets" {
+    run declare(repository, "corpus/native/operator-precedence/main.silk", &mut key.*)
+  }
+}
+
+effect fn declare(repository: &Path, relative: string, key: &mut Key) -> ()
+  ! StepFailure
+  ? &mut Allocator {
+  let path = run Path.resolve(repository, relative)
+  let named = run text(&path)
+  if String.endsWith(relative, "/") {
+    run key.tree(&run Deferred<Path>.external(named))
+  } else {
+    run key.file(&run Deferred<Path>.external(named))
+  }
+}
+
+effect fn text(path: &Path) -> string
+  ! StepFailure
+  ? &mut Allocator {
+  return match path.view() {
+    Option<string>.Some { value } => value
+    Option<string>.None => {
+      fail StepError { message: run String.copy("a path is not UTF-8") }
+    }
+  }
+}
+
+/// Runs the groups `options` selects and reports each one.
+///
+/// # Errors
+/// `TaskError` when a group failed or the options name no group; the step failures of the runner.
+pub effect fn runGroups(options: Options) -> ()
+  ! TaskError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  Benches.adoptOrphans()
+  let package = run Task.root()
+  let repository = match move run Path.parent(&package) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      run Task.abort("the ci package has no parent directory")
+    }
+  }
+  let compiler = run userPath(&repository, options.compiler.view())
+  let clang = run userPath(&repository, options.clang.view())
+  let stdlib = run Path.resolve(&repository, "stdlib")
+  let work = run userPath(&repository, options.work.view())
+  let path = match move run HostInput.variable(b"PATH") {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => run Bytes.copy(b"/usr/bin:/bin")
+  }
+  let ran = run Arc<Mutex<List<String>>>.make(run Mutex<List<String>>.make(List<String>.make()))
+  let mut handles = List<StepHandle>.make()
+  let mut names = List<String>.make()
+  let mut at = usize.ZERO
+  while at < GROUPS.length {
+    let group = GROUPS[at]
+    at = at + usize.ONE
+    if !selected(options.only.view(), group) {
+      continue
+    }
+    run names.append(run String.copy(group))
+    run handles.append(
+      run Step.register(
+        GroupStep {
+          group: run String.copy(group),
+          repository: run Path.fromBytes(Path.rawBytes(&repository)),
+          compiler: run Path.fromBytes(Path.rawBytes(&compiler)),
+          clang: run Path.fromBytes(Path.rawBytes(&clang)),
+          stdlib: run Path.fromBytes(Path.rawBytes(&stdlib)),
+          path: run Bytes.copy(path.asSlice()),
+          work: run Path.fromBytes(Path.rawBytes(&work)),
+          keep: options.keep,
+          ran: ran.clone(),
+        },
+      ),
+    )
+  }
+  if names.length() == usize.ZERO {
+    run Task.abort("--only names no group")
+  }
+  let runner = run makeRunner(&package, &repository, &compiler, &clang, &stdlib)
+  let execution = run runner.execute(handles.asSlice(), true)
+  let outputs = execution.outputs.asSlice()
+  let listed = names.asSlice()
+  let held = ran.get().lock()
+  let fresh = held.get().asSlice()
+  let mut failed = usize.ZERO
+  let mut summary = Bytes.make()
+  at = usize.ZERO
+  while at < listed.length && at < outputs.length {
+    let report = run FileSystem.readFile(&run Path.join(&outputs[at], "report.txt"))
+    let lines = report.asSlice()
+    let passed = lines.length >= 4 && Slice.view<u8>(lines, usize.ZERO, 4) == b"pass"
+    run summary.append(
+      if passed {
+        b"PASS "
+      } else {
+        b"FAIL "
+      },
+    )
+    run summary.append(listed[at].ownedUtf8Bytes())
+    run summary.append(
+      if contains(fresh, listed[at].view()) {
+        b" (ran) "
+      } else {
+        b" (cached) "
+      },
+    )
+    run summary.append(lines)
+    if !passed {
+      failed = failed + usize.ONE
+
+      // A failed group leaves nothing to reuse, so the next run tries it again.
+      drop run Effect.result(FileSystem.removeDirectoryRecursively(&outputs[at]))
+    }
+    at = at + usize.ONE
+  }
+  drop held
+  let mut out = StdoutWriter.make()
+  drop run Effect.result(Writer.writeAll(summary.asSlice()) |> Effect.provideMut<Writer>(&mut out))
+  if failed > usize.ZERO {
+    run Task.abort("cli-tests: a group failed")
+  }
+}
+
+fn contains(names: &[String], name: string) -> bool {
+  let mut at = usize.ZERO
+  while at < names.length {
+    if names[at].view() == name {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Whether the comma-separated `only` selects `group`; an empty `only` selects every group.
+fn selected(only: string, group: string) -> bool {
+  let bytes = String.utf8Bytes(only)
+  if bytes.length == usize.ZERO {
+    return true
+  }
+  let wanted = String.utf8Bytes(group)
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= bytes.length {
+    if at == bytes.length || bytes[at] == 44 {
+      if Slice.view<u8>(bytes, start, at - start) == wanted {
+        return true
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// A path the user wrote: absolute, or relative to the repository.
+effect fn userPath(repository: &Path, written: string) -> Path
+  ! StepFailure
+  ? &mut Allocator {
+  let bytes = String.utf8Bytes(written)
+  if bytes.length > usize.ZERO && bytes[0] == 47 {
+    return run Path.fromBytes(bytes)
+  }
+  return run Path.resolve(repository, written)
+}
+
+// A runner caching under `ci/build/cli-tests`, whose identity names the compiler under test, the
+// Clang and the LLVM tools beside it, the standard library and this harness's source.
+effect fn makeRunner(
+  package: &Path,
+  repository: &Path,
+  compiler: &Path,
+  clang: &Path,
+  stdlib: &Path,
+) -> Runner
+  ! StepFailure
+  ? &mut FileSystem | &mut Allocator {
+  let cache = run Path.resolve(package, "build/cli-tests")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let records = run recordDirectory(&cache)
+  let mut hash = Sha256.make()
+  Fingerprint.field(&mut hash, b"silk-ci-cli-tests-v1")
+  run Fingerprint.recorded(&mut hash, compiler, false, &records)
+  run Fingerprint.recorded(&mut hash, clang, false, &records)
+  if let Option<Path>.Some { value: tools } = move run Path.parent(clang) {
+    let names: [string<'static>; 6] = [
+      "llvm-nm",
+      "llvm-dis",
+      "llvm-as",
+      "opt",
+      "llvm-dwarfdump",
+      "wasm-ld",
+    ]
+    let mut at = usize.ZERO
+    while at < names.length {
+      let tool = run Path.join(&tools, names[at])
+      if run FileSystem.exists(&tool) {
+        run Fingerprint.recorded(&mut hash, &tool, false, &records)
+      }
+      at = at + usize.ONE
+    }
+  }
+  run Fingerprint.recorded(&mut hash, stdlib, false, &records)
+  run Fingerprint.recorded(&mut hash, &run Path.resolve(repository, "ci/src"), false, &records)
+  let digest = hash.finish()
+  let identity = run Fingerprint.name(&digest)
+  let workers = run processors()
+  let made = run Runner.make(
+    run Path.fromBytes(Path.rawBytes(package)),
+    move cache,
+    identity.ownedUtf8Bytes(),
+  )
+  return made.parallelism(workers).memory(usize.toU64(workers) * 2147483648)
+}
+
+// The number of processors this process may use.
+effect fn processors() -> usize
+  ! StepFailure
+  ? &mut Allocator {
+  let mut info = OsSystemInfo.make()
+  let counted = run Effect.result(SystemInfo.availableParallelism())
+    |> Effect.provideMut<SystemInfo>(&mut info)
+  return match move counted {
+    Result<usize, SystemInfoError>.Success { value } => if value == usize.ZERO {
+      usize.ONE
+    } else {
+      value
+    }
+    Result<usize, SystemInfoError>.Failure { .. } => usize.ONE
+  }
+}
