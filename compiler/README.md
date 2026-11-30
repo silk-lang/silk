@@ -175,6 +175,28 @@ selfhost compilation failures: it checks compiler-placed drops before MIR compac
 of source borrow checking. Lifetime facts follow only feasible edges for literal or known Boolean
 conditions; unknown conditions retain both paths.
 
+`SILK_SSA_SKIP=<pass>[,<pass>...][@<symbol text>]` leaves named passes out of a direct-backend
+build (`--backend direct`), to find the pass behind a miscompile: rebuild with one pass skipped at
+a time and see which one makes the program behave. The passes are those of
+`SsaPipeline.prepare` (`copies`, `wide-copies`, `promote`, `pack`, `cfg`, `thread`, `forward`,
+`gvn`, `dce`, `idioms`, `unroll`, `licm`, `share-indices`, `factor`, `scale`, `packed-bytes`,
+`scalarize`, `pair`, `rotate`, `pack-stores`), the wasm emitter's expression trees (`trees`), and
+the MIR inliner's speed budgets for calls in loops (`loop-inline`) and elsewhere (`wide-inline`).
+`speed` names every step a speed build runs and a size build does not (`wide-copies`, `unroll`,
+`licm`, `pair`, `loop-inline`, `wide-inline`), so `SILK_SSA_SKIP=speed` makes a speed build
+optimize as `--optimization size` does; start a bisection there. `dce` is only the dead code
+elimination of the scalar rounds; the cleanup a pass runs after itself goes with that pass. An
+`@` suffix limits the set to the functions whose symbol contains the text after it, except
+`loop-inline` and `wide-inline`, which apply to the whole build. A name that is no pass fails the
+build with the list of names; an LLVM build checks the names and ignores the set.
+
+A non-empty set is part of the semantic cache image's name, the reuse key of `silk build`, and
+the key of a project's compile steps, so a build with another set never reuses output built
+without it, and a build without the variable keeps its usual caches. Verification does not
+rerun on code a build adopts from its cache, so pair the switch with `SILK_VERIFY_MIR=1` and a
+fresh `--cache-dir` when the verifier's report matters; the report names the pass that broke the
+function.
+
 ## Wasm corpus and benchmark
 
 [`scripts/WasmCorpus.ts`](scripts/WasmCorpus.ts) builds `corpus/native` programs for
