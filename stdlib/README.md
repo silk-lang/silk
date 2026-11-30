@@ -69,15 +69,16 @@ Invalid instances return `Output.valid = false` with keyword and instance JSON P
 Invalid schemas, unresolved references, and operational failures use typed errors.
 `Schema.toJson` produces the standard basic output as a `Value`, written with `Json.write`.
 
-Run the pinned official conformance suite, including optional cases, with:
+Run the pinned official conformance suite, including optional cases, from the repository root
+with:
 
 ```sh
-integration/json-schema-conformance/check-json-schema
+silk task --manifest-path ci/silk.toml --stdlib stdlib conformance json-schema --compiler /path/to/silkc --clang /path/to/clang
 ```
 
-The driver downloads a checksum-pinned suite, builds the native runner, and reports failures
-without skips. `--draft draft2020-12` or `--match unevaluated` narrows an investigation;
-`--runner /path/to/runner` reuses a build. IDNA data is reproducible with
+The task downloads a checksum-pinned suite, builds the native runner with the compiler under
+test, and reports every failure without skips; `--suite DIR` uses a checkout of the suite at the
+pinned commit instead of the download. Selfhost CI runs it. IDNA data is reproducible with
 `scripts/unicode/generate-idna`. The `pattern` engine is `silk.text.regex`, Silk's
 own regular-expression engine; its Unicode tables come from SilkJS's
 `scripts/generate_unicode.py`.
@@ -124,8 +125,9 @@ from google/brotli.
 
 The shared native corpus includes independent liblzma fixtures and malformed-input cases.
 Regenerate them with `python compiler/fixtures/compression/generate.py` from the repository root.
-To check Silk's encoded output with an independent zlib decoder, run:
+To check that `gzip`, an independent decoder, decodes Silk's raw, zlib and gzip output at every
+level, run from the repository root:
 
 ```sh
-python compiler/fixtures/compression/verify.py --silk /path/to/silk --clang /path/to/clang
+silk task --manifest-path ci/silk.toml --stdlib stdlib conformance deflate --compiler /path/to/silkc --clang /path/to/clang
 ```

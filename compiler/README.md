@@ -33,10 +33,11 @@ LSP clients must include manifest documents in their selector, for example
 `{ scheme: "file", language: "toml", pattern: "**/silk.toml" }`, alongside their Silk selector.
 No editor client implementation is maintained in this repository.
 
-Verify the schema's official metaschema, tracked manifests and boundary fixtures with:
+Verify the schema's official metaschema, tracked manifests and boundary fixtures, together with
+the JSON Schema Test Suite, with:
 
 ```sh
-integration/json-schema-conformance/check-json-schema --manifest-schema
+silk task --manifest-path ci/silk.toml --stdlib stdlib conformance json-schema --compiler /path/to/silkc --clang /path/to/clang
 ```
 
 ## Edit replay
