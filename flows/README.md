@@ -30,7 +30,12 @@ Run them from this directory.
 - `silk task drive --silk <tool> --toolchain <dir>` types every route and every trip into a real
   tool, with the compiler of `<dir>` (a directory with `bin/silkc` and `lib/silk`) installed as a
   toolchain, in a home directory, git host and archive of its own. Without `--toolchain` it takes
-  only the routes of the tool.
+  only the routes of the tool. It prints one line for each route and trip it takes, with whether
+  it passed and how long it took. `--only <name>,<name>` takes only the routes and trips named.
+  `--sample` takes every route, every trip of the dependency commands and of the check server, and
+  the first trip of `silk init` and of the build commands, which is the one that takes the most
+  ways of its machine. No trip installs or upgrades a toolchain: the routes do that, and every
+  route is in the sample.
 
 ## What a run does not take
 
