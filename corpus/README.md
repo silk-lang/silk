@@ -2,7 +2,7 @@
 
 The shared acceptance corpus is plain data: one directory per program, read and judged by the
 `corpus` tasks of the `ci` package (`ci/src/corpus/`). `corpus.mjs` reads the same data for the
-Node developer tools `compiler/scripts/WasmCorpus.ts` and `compiler/scripts/RepositoryCoverage.ts`.
+Node developer tool `compiler/scripts/WasmCorpus.ts`.
 
 - `native/<name>/` holds a program that compiles and runs natively.
 - `invalid/<name>/` holds a program that compilation must reject.

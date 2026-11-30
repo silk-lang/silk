@@ -14,5 +14,5 @@ Pure entries use their deterministic fingerprint as the process result. Effectfu
 `()`: their manifest records process success separately from the algorithm result that the program
 checks before returning, while unhandled reportable failures become runtime execution errors.
 
-Selfhost CI's corpus job runs repository coverage (`compiler/scripts/RepositoryCoverage.ts`),
-which builds and runs each `main.silk` with the native compiler.
+Each `main.silk` is spliced whole into the native corpus program `corpus/native/algorithm-<name>`,
+so the corpus builds and runs it with the native compiler.
