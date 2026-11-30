@@ -1015,8 +1015,8 @@ opaque, including dates and non-finite numbers; the table itself is required to 
 Filesystem containment, dependency resolution, and target compatibility are checked when the
 compilation is resolved.
 
-Run `integration/json-schema-conformance/check-json-schema --manifest-schema` to verify the schema
-against the official metaschema, all tracked manifests and valid/invalid boundary fixtures.
+The `conformance json-schema` task of the `ci` package verifies the schema against the official
+metaschema, all tracked manifests and valid/invalid boundary fixtures; Selfhost CI runs it.
 
 **Boundary:** The identity is logical. Two checkouts of the same package at different host paths
 have the same identity, and a module's identity never contains a host path.
