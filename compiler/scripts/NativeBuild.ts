@@ -542,6 +542,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       timeoutMs: values['timeout-ms'] === undefined ? undefined : Number(values['timeout-ms']),
     })
     const encoded = yield* encodeReceipt(receipt)
+    // A failed build shows each failed stage's own diagnostics in the job log, not only in the
+    // uploaded receipts.
+    if (receipt.status !== 'passed') {
+      const fs = yield* FileSystem.FileSystem
+      for (const stage of receipt.stages) {
+        if (stage.exitCode === 0 && stage.signal === null) continue
+        const path = join(values.output, `${stage.name}-stderr.bin`)
+        const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ''))
+        const tail = text.split('\n').slice(-120).join('\n')
+        yield* Effect.sync(() => process.stderr.write(`--- ${stage.name} stderr (last 120 lines) ---\n${tail}\n`))
+      }
+      if (receipt.failure !== null)
+        yield* Effect.sync(() => process.stderr.write(`${receipt.failure?.stage}: ${receipt.failure?.message}\n`))
+    }
     yield* Effect.sync(() => {
       process.stdout.write(`${encoded}\n`)
       process.exitCode = receipt.status === 'passed' ? 0 : 1
