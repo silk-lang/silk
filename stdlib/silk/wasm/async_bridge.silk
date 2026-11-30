@@ -1,0 +1,898 @@
+//! Caller-driven asynchronous runtime for `WasmDeferred<A, E>` and `WasmStream<A, E>` on
+//! `wasm32-unknown-unknown`, backed by `silk.concurrency.local_scheduler.LocalDriver`.
+//!
+//! # Details
+//! Imported only by generated glue modules that export at least one async `WasmDeferred`,
+//! `? &mut Scheduler`, or `WasmStream` function/method, so synchronous-only modules never import
+//! `silk_bridge#*` host functions.
+//!
+//! @category WebAssembly
+
+static if Intrinsic.targetObjectFormat() == "wasm" && Intrinsic.targetOperatingSystem() != "wasi" {
+  import silk.collections.list { List }
+  import silk.concurrency.channel { Receiver, Sender, TryReceive }
+  import silk.concurrency.local_scheduler { LocalDriver, LocalScheduler, StepResult, TaskHandle }
+  import silk.concurrency.scheduler { Scheduler, TaskId, TaskIdExhaustedError }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.ownership { Copy }
+  import silk.core.result { Result }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.mem.any_box { AnyBox }
+  import silk.mem.layout { Layout }
+  import silk.mem.pointer { Pointer }
+  import silk.num.i64
+  import silk.num.u32
+  import silk.num.usize
+  import silk.platform.native.diagnostics { NativeDiagnostics }
+  import silk.platform.native.report { NativeReport }
+  import silk.platform.wasm.heap { WasmHeap }
+  import silk.platform.wasm.host { JsHost }
+  import silk.system.monotonic_clock { MonotonicClock }
+  import silk.time.mark { Mark }
+  import silk.wasm.bridge {
+    AsyncTaskRunner,
+    BridgeRuntime,
+    HandleRef,
+    NonWaitingClock,
+    ResultHeader,
+    STREAM_STATUS_BATCH_END,
+    STREAM_STATUS_END,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_ITEM,
+    StreamItem,
+    TAG_GUEST_DEFECT,
+    TAG_OK,
+    TAG_PENDING,
+  }
+
+  unsafe extern "C" fn silk_bridge_schedule_pump(delayMs: f64) -> () as "silk_bridge#schedule_pump"
+  unsafe extern "C" fn silk_bridge_deferred_settle(
+    slot: u32,
+    gen: u32,
+    tag: u32,
+    ptr: u32,
+    len: u32,
+    cap: u32,
+  ) -> () as "silk_bridge#deferred_settle"
+  unsafe extern "C" fn silk_bridge_stream_deliver(
+    slot: u32,
+    gen: u32,
+    status: u32,
+    tag: u32,
+    ptr: u32,
+    len: u32,
+    cap: u32,
+  ) -> () as "silk_bridge#stream_deliver"
+
+  const OP_VACANT: u8 = 0
+  const OP_PENDING: u8 = 1
+  const OP_SETTLED_SYNC: u8 = 2
+
+  fn nextGen(current: u32) -> u32 {
+    let next = u32.wrappingAdd(current, 1)
+    if next == 0 {
+      return 1
+    }
+    return next
+  }
+
+  fn emptyHeader() -> ResultHeader {
+    return ResultHeader { tag: TAG_OK, ptr: 0, len: 0, cap: 0 }
+  }
+
+  /// Moves the value out of an `&mut Option<T>`, leaving `Option.none()`.
+  pub fn takeOption<T>(target: &mut Option<T>) -> Option<T> {
+    let ptr = Pointer.fromMutRef<Option<T>>(&mut target.*)
+    unsafe {
+      let old = Pointer.take<Option<T>>(ptr)
+      Pointer.put<Option<T>>(ptr, Option<T>.none())
+      return move old
+    }
+  }
+
+  fn deadlineDelayMs(deadline: Mark) -> f64 {
+    let now = JsHost.now()
+    let secDiff = deadline.seconds() - now.seconds()
+    let nsDiff = u32.toI64(deadline.subsecondNanoseconds()) - u32.toI64(now.subsecondNanoseconds())
+    let ms = i64.toF64(secDiff) * 1000.0 + i64.toF64(nsDiff) / 1000000.0
+    if ms <= 0.0 {
+      return 0.0
+    }
+    return ms
+  }
+
+  fn scheduleFromStep(step: &StepResult) -> () {
+    if step.hasMoreReady {
+      unsafe silk_bridge_schedule_pump(0.0)
+      return ()
+    }
+    if let Option<Mark>.Some { value: deadline } = step.nextDeadline {
+      unsafe silk_bridge_schedule_pump(deadlineDelayMs(deadline))
+    }
+    return ()
+  }
+
+  effect fn runBoxedTask(runner: AnyBox<any AsyncTaskRunner>) -> ()
+    ? &mut Scheduler | &mut MonotonicClock {
+    let mut boxed = move runner
+    let observer = run NativeDiagnostics.make(NativeReport.make(2, 4096, 32), 0)
+    return run NativeDiagnostics.observe(
+      move observer,
+      AsyncTaskRunner.runTask(&mut boxed.getMut().*),
+    )
+  }
+
+  /// Erased runner interface for deferred tasks returning a [`ResultHeader`].
+  pub interface DeferredHeaderRunner {
+    /// Executes the async computation and encodes its outcome into a [`ResultHeader`].
+    effect fn runHeader(self: &mut Self) -> ResultHeader ? &mut Scheduler | &mut MonotonicClock
+  }
+
+  struct DeferredWrapperTask {
+    slot: u32,
+    gen: u32,
+    inner: Option<AnyBox<any DeferredHeaderRunner>>,
+  }
+
+  impl AsyncTaskRunner for DeferredWrapperTask {
+    effect fn runTask(self: &mut Self) -> () ? &mut Scheduler | &mut MonotonicClock {
+      if let Option<AnyBox<any DeferredHeaderRunner>>.Some { value: inner } = move takeOption<AnyBox<any DeferredHeaderRunner>>(&mut self.inner) {
+        let mut boxed = move inner
+        let header = run DeferredHeaderRunner.runHeader(&mut boxed.getMut().*)
+        AsyncRuntime.finishDeferred(self.slot, self.gen, header)
+      }
+      return ()
+    }
+  }
+
+  /// Encodes stream items and terminal errors into [`ResultHeader`] payloads.
+  pub interface StreamEncoder<A: 'static, E: 'static> {
+    /// Encodes one yielded item.
+    fn encodeItem(self: &Self, item: &A) -> ResultHeader
+    /// Encodes a terminal error.
+    fn encodeError(self: &Self, error: &E) -> ResultHeader
+  }
+
+  /// Drives a pull-backpressured forwarder loop for stream `(slot, gen)` (called by concrete
+  /// per-stream `AsyncTaskRunner` structs in generated glue).
+  pub effect fn driveStreamForwarder<A: 'static, E: 'static, C: StreamEncoder<A, E> + 'static>(
+    slot: u32,
+    gen: u32,
+    creditReceiver: Receiver<u32>,
+    dataReceiver: Receiver<StreamItem<A, E>>,
+    encoder: C,
+  ) -> ()
+    ? &mut Scheduler | &mut MonotonicClock {
+    while let Option<u32>.Some { value: requested } = move run creditReceiver.receive() {
+      if !isStreamActive(slot, gen) {
+        return ()
+      }
+      let mut left = requested
+      while left > 0 {
+        let itemOpt = if left == requested {
+          run dataReceiver.receive()
+        } else {
+          match dataReceiver.tryReceive() {
+            TryReceive<StreamItem<A, E>>.Received { value } => Option<StreamItem<A, E>>.some(move value)
+            TryReceive<StreamItem<A, E>>.Empty => { break }
+            TryReceive<StreamItem<A, E>>.Closed => Option<StreamItem<A, E>>.none()
+          }
+        }
+        if !isStreamActive(slot, gen) {
+          drop itemOpt
+          return ()
+        }
+        match move itemOpt {
+          Option<StreamItem<A, E>>.Some { value: item } => {
+            match move item {
+              StreamItem<A, E>.Item { value: a } => {
+                let hdr = StreamEncoder<A, E>.encodeItem(&encoder, &a)
+                drop a
+                unsafe silk_bridge_stream_deliver(
+                  slot,
+                  gen,
+                  STREAM_STATUS_ITEM,
+                  hdr.tag,
+                  hdr.ptr,
+                  hdr.len,
+                  hdr.cap,
+                )
+                left = left - 1
+              }
+              StreamItem<A, E>.Error { error: e } => {
+                let hdr = StreamEncoder<A, E>.encodeError(&encoder, &e)
+                drop e
+                markStreamFinished(slot, gen)
+                unsafe silk_bridge_stream_deliver(
+                  slot,
+                  gen,
+                  STREAM_STATUS_ERROR,
+                  hdr.tag,
+                  hdr.ptr,
+                  hdr.len,
+                  hdr.cap,
+                )
+                return ()
+              }
+            }
+          }
+          Option<StreamItem<A, E>>.None => {
+            markStreamFinished(slot, gen)
+            unsafe silk_bridge_stream_deliver(slot, gen, STREAM_STATUS_END, TAG_OK, 0, 0, 0)
+            return ()
+          }
+        }
+      }
+      if isStreamActive(slot, gen) {
+        unsafe silk_bridge_stream_deliver(slot, gen, STREAM_STATUS_BATCH_END, TAG_OK, 0, 0, 0)
+      }
+    }
+    return ()
+  }
+
+  struct OpSlot {
+    generation: u32,
+    state: u8,
+    taskId: TaskId,
+    hasTask: bool,
+    syncResult: ResultHeader,
+  }
+
+  impl Copy for OpSlot {}
+
+  struct StreamSlot {
+    generation: u32,
+    active: bool,
+    forwarderTaskId: TaskId,
+    hasForwarder: bool,
+    producerTaskId: TaskId,
+    hasProducer: bool,
+    creditSender: Option<Sender<u32>>,
+  }
+
+  const SPAWN_DEFERRED: u8 = 0
+  const SPAWN_STREAM_FORWARDER: u8 = 1
+  const SPAWN_STREAM_PRODUCER: u8 = 2
+
+  struct QueuedSpawn {
+    kind: u8,
+    slot: u32,
+    gen: u32,
+    runner: AnyBox<any AsyncTaskRunner>,
+  }
+
+  struct AsyncState {
+    driver: LocalDriver,
+    driverBusy: bool,
+    settlingInitial: bool,
+    settlingSlot: u32,
+    settlingGen: u32,
+    ops: List<OpSlot>,
+    freeOps: List<u32>,
+    streams: List<StreamSlot>,
+    freeStreams: List<u32>,
+    queuedSpawns: List<QueuedSpawn>,
+    queuedCancels: List<TaskId>,
+  }
+
+  fn asyncSlot() -> *mut ?*mut AsyncState {
+    return Intrinsic.processSlot<?*mut AsyncState>()
+  }
+
+  unsafe fn getOrInitAsync() -> *mut AsyncState {
+    let slotPtr = asyncSlot()
+    let existing = unsafe Pointer.read<?*mut AsyncState>(slotPtr)
+    if let Option<*mut AsyncState>.Some { value } = Pointer.nonNullMut<AsyncState>(existing) {
+      return value
+    }
+    let mut clock = NonWaitingClock.make()
+    let started = run Effect.result(LocalScheduler.start())
+      |> Effect.provideMut<MonotonicClock>(&mut clock)
+    let driver = match move started {
+      Result<LocalDriver, OutOfMemoryError>.Success { value } => move value
+      Result<LocalDriver, OutOfMemoryError>.Failure { .. } => {
+        Intrinsic.trap("wasm.async_bridge: out of memory starting LocalDriver")
+      }
+    }
+    let layout = Layout.of<AsyncState>()
+    let raw = unsafe WasmHeap.allocate(layout.bytes)
+    let base = match Pointer.nonNullManyMut<u8>(raw) {
+      Option<[*]mut u8>.Some { value } => value
+      Option<[*]mut u8>.None => Intrinsic.trap("wasm.async_bridge: out of memory allocating AsyncState")
+    }
+    unsafe {
+      let firstByte = Pointer.atMut<u8>(base, 0)
+      let statePtr = Intrinsic.pointerReinterpret<*mut u8, *mut AsyncState>(firstByte)
+      Pointer.put<AsyncState>(
+        statePtr,
+        AsyncState {
+          driver: move driver,
+          driverBusy: false,
+          settlingInitial: false,
+          settlingSlot: 0,
+          settlingGen: 0,
+          ops: List<OpSlot>.make(),
+          freeOps: List<u32>.make(),
+          streams: List<StreamSlot>.make(),
+          freeStreams: List<u32>.make(),
+          queuedSpawns: List<QueuedSpawn>.make(),
+          queuedCancels: List<TaskId>.make(),
+        },
+      )
+      Pointer.write<?*mut AsyncState>(slotPtr, statePtr)
+      return statePtr
+    }
+  }
+
+  fn drainQueued(state: &mut AsyncState) -> bool {
+    let mut didWork = false
+    while state.queuedSpawns.length() > 0 || state.queuedCancels.length() > 0 {
+      while state.queuedSpawns.length() > 0 {
+        let item = state.queuedSpawns.remove(0)
+        let QueuedSpawn { kind, slot, gen, runner } = move item
+        let idx = u32.toUsize(slot)
+        let mut alive = false
+        if kind == SPAWN_DEFERRED {
+          let ops = state.ops.asSlice()
+          alive = idx < ops.length && ops[idx].generation == gen && ops[idx].state == OP_PENDING
+        } else {
+          let streams = state.streams.asSlice()
+          alive = idx < streams.length && streams[idx].generation == gen && streams[idx].active
+        }
+        if !alive {
+          drop runner
+          continue
+        }
+        let spawned = run Effect.result(state.driver.spawn<(), never>(runBoxedTask(move runner)))
+        match move spawned {
+          Result<TaskHandle<(), never>, OutOfMemoryError | TaskIdExhaustedError>.Success { value: handle } => {
+            let tid = handle.id()
+            drop handle
+            if kind == SPAWN_DEFERRED {
+              let opsMut = state.ops.asMutSlice()
+              opsMut[idx].taskId = tid
+              opsMut[idx].hasTask = true
+            } else if kind == SPAWN_STREAM_FORWARDER {
+              let streamsMut = state.streams.asMutSlice()
+              streamsMut[idx].forwarderTaskId = tid
+              streamsMut[idx].hasForwarder = true
+            } else {
+              let streamsMut = state.streams.asMutSlice()
+              streamsMut[idx].producerTaskId = tid
+              streamsMut[idx].hasProducer = true
+            }
+            didWork = true
+          }
+          Result<TaskHandle<(), never>, OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+            drop error
+            if kind == SPAWN_DEFERRED {
+              let opsMut = state.ops.asMutSlice()
+              opsMut[idx].state = OP_VACANT
+              opsMut[idx].generation = nextGen(opsMut[idx].generation)
+              unsafe silk_bridge_deferred_settle(slot, gen, TAG_GUEST_DEFECT, 0, 0, 0)
+            }
+          }
+        }
+      }
+      while state.queuedCancels.length() > 0 {
+        let tid = state.queuedCancels.remove(0)
+        state.driver.cancel(tid)
+        didWork = true
+      }
+    }
+    return didWork
+  }
+
+  fn isStreamActive(slot: u32, gen: u32) -> bool {
+    let statePtr = unsafe getOrInitAsync()
+    let mut anchor: u8 = 0
+    let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+    let idx = u32.toUsize(slot)
+    let streams = state.streams.asSlice()
+    return idx < streams.length && streams[idx].generation == gen && streams[idx].active
+  }
+
+  fn markStreamFinished(slot: u32, gen: u32) -> () {
+    let statePtr = unsafe getOrInitAsync()
+    let mut anchor: u8 = 0
+    let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+    let idx = u32.toUsize(slot)
+    let streams = state.streams.asMutSlice()
+    if idx < streams.length && streams[idx].generation == gen && streams[idx].active {
+      streams[idx].active = false
+      streams[idx].hasForwarder = false
+      let oldSender = takeOption<Sender<u32>>(&mut streams[idx].creditSender)
+      drop oldSender
+      if streams[idx].hasProducer {
+        let ptid = streams[idx].producerTaskId
+        streams[idx].hasProducer = false
+        if state.driverBusy {
+          let mut alloc = Allocator.systemAllocatorProvider()
+          drop run Effect.result(state.queuedCancels.append(ptid))
+            |> Effect.provideMut<Allocator>(&mut alloc)
+        } else {
+          state.driver.cancel(ptid)
+        }
+      }
+      streams[idx].generation = nextGen(streams[idx].generation)
+      let mut alloc = Allocator.systemAllocatorProvider()
+      drop run Effect.result(state.freeStreams.append(slot))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+    }
+    return ()
+  }
+
+  /// Static operations managing the instance-local `LocalDriver`, deferred op slots, and streams.
+  pub struct AsyncRuntime {}
+
+  impl AsyncRuntime {
+    /// Records the completion of deferred op `(slot, gen)` and either saves it for immediate
+    /// synchronous return or delivers it to JS via `silk_bridge#deferred_settle`.
+    pub fn finishDeferred(slot: u32, gen: u32, header: ResultHeader) -> () {
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+      let idx = u32.toUsize(slot)
+      let ops = state.ops.asMutSlice()
+      if idx >= ops.length || ops[idx].generation != gen || ops[idx].state != OP_PENDING {
+        return ()
+      }
+      if state.settlingInitial && state.settlingSlot == slot && state.settlingGen == gen {
+        ops[idx].state = OP_SETTLED_SYNC
+        ops[idx].syncResult = header
+        ops[idx].hasTask = false
+        return ()
+      }
+      ops[idx].state = OP_VACANT
+      ops[idx].hasTask = false
+      ops[idx].generation = nextGen(ops[idx].generation)
+      let mut alloc = Allocator.systemAllocatorProvider()
+      drop run Effect.result(state.freeOps.append(slot))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+      drop state
+      unsafe silk_bridge_deferred_settle(slot, gen, header.tag, header.ptr, header.len, header.cap)
+      return ()
+    }
+
+    /// Spawns a concrete [`DeferredHeaderRunner`] onto `LocalDriver`, attempts one non-blocking
+    /// `step(1)` when not busy, and writes either its immediate result or `TAG_PENDING(slot, gen)`
+    /// into `outPtr`.
+    pub fn startDeferred<T: DeferredHeaderRunner + 'static>(
+      task: T,
+      outPtr: *mut ResultHeader,
+    ) -> () {
+      let mut alloc = Allocator.systemAllocatorProvider()
+      let innerRes = run Effect.result(AnyBox<any DeferredHeaderRunner>.make(move task))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+      let innerBox = match move innerRes {
+        Result<AnyBox<any DeferredHeaderRunner>, OutOfMemoryError>.Success { value } => move value
+        Result<AnyBox<any DeferredHeaderRunner>, OutOfMemoryError>.Failure { .. } => {
+          BridgeRuntime.writeUnit(outPtr, TAG_GUEST_DEFECT)
+          return ()
+        }
+      }
+
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let mut state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+
+      let mut slot: u32 = 0
+      let mut gen: u32 = 1
+      if let Option<u32>.Some { value: reused } = state.freeOps.pop() {
+        slot = reused
+        let idx = u32.toUsize(reused)
+        let opsMut = state.ops.asMutSlice()
+        gen = opsMut[idx].generation
+        opsMut[idx].state = OP_PENDING
+        opsMut[idx].hasTask = false
+        opsMut[idx].syncResult = emptyHeader()
+      } else {
+        let len = state.ops.length()
+        slot = match usize.checkedToU32(len) {
+          Option<u32>.Some { value: fitted } => fitted
+          Option<u32>.None => Intrinsic.trap("wasm.async_bridge: op slot index overflow")
+        }
+        gen = 1
+        let appended = run Effect.result(
+          state.ops.append(
+            OpSlot {
+              generation: 1,
+              state: OP_PENDING,
+              taskId: TaskId { value: 0 },
+              hasTask: false,
+              syncResult: emptyHeader(),
+            },
+          ),
+        ) |> Effect.provideMut<Allocator>(&mut alloc)
+        if let Result<(), OutOfMemoryError>.Failure { .. } = move appended {
+          drop innerBox
+          BridgeRuntime.writeUnit(outPtr, TAG_GUEST_DEFECT)
+          return ()
+        }
+      }
+
+      let wrapRes = run Effect.result(
+        AnyBox<any AsyncTaskRunner>.make(
+          DeferredWrapperTask {
+            slot: slot,
+            gen: gen,
+            inner: Option<AnyBox<any DeferredHeaderRunner>>.some(move innerBox),
+          },
+        ),
+      ) |> Effect.provideMut<Allocator>(&mut alloc)
+      let runner = match move wrapRes {
+        Result<AnyBox<any AsyncTaskRunner>, OutOfMemoryError>.Success { value } => move value
+        Result<AnyBox<any AsyncTaskRunner>, OutOfMemoryError>.Failure { .. } => {
+          let opsMut = state.ops.asMutSlice()
+          opsMut[u32.toUsize(slot)].state = OP_VACANT
+          opsMut[u32.toUsize(slot)].generation = nextGen(gen)
+          BridgeRuntime.writeUnit(outPtr, TAG_GUEST_DEFECT)
+          return ()
+        }
+      }
+
+      if state.driverBusy {
+        let queued = run Effect.result(
+          state.queuedSpawns.append(
+            QueuedSpawn { kind: SPAWN_DEFERRED, slot: slot, gen: gen, runner: move runner },
+          ),
+        ) |> Effect.provideMut<Allocator>(&mut alloc)
+        if let Result<(), OutOfMemoryError>.Failure { .. } = move queued {
+          let opsMut = state.ops.asMutSlice()
+          opsMut[u32.toUsize(slot)].state = OP_VACANT
+          opsMut[u32.toUsize(slot)].generation = nextGen(gen)
+          BridgeRuntime.writeUnit(outPtr, TAG_GUEST_DEFECT)
+          return ()
+        }
+        BridgeRuntime.writeHeader(outPtr, TAG_PENDING, slot, gen, 0)
+        drop state
+        unsafe silk_bridge_schedule_pump(0.0)
+        return ()
+      }
+
+      let spawned = run Effect.result(state.driver.spawn<(), never>(runBoxedTask(move runner)))
+      match move spawned {
+        Result<TaskHandle<(), never>, OutOfMemoryError | TaskIdExhaustedError>.Success { value: handle } => {
+          let tid = handle.id()
+          drop handle
+          let opsMut = state.ops.asMutSlice()
+          opsMut[u32.toUsize(slot)].taskId = tid
+          opsMut[u32.toUsize(slot)].hasTask = true
+        }
+        Result<TaskHandle<(), never>, OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+          drop error
+          let opsMut = state.ops.asMutSlice()
+          opsMut[u32.toUsize(slot)].state = OP_VACANT
+          opsMut[u32.toUsize(slot)].generation = nextGen(gen)
+          BridgeRuntime.writeUnit(outPtr, TAG_GUEST_DEFECT)
+          return ()
+        }
+      }
+
+      state.driverBusy = true
+      state.settlingInitial = true
+      state.settlingSlot = slot
+      state.settlingGen = gen
+      let mut clock = NonWaitingClock.make()
+      let stepped = run Effect.result(state.driver.step(1))
+        |> Effect.provideMut<MonotonicClock>(&mut clock)
+      state.settlingInitial = false
+      state.driverBusy = false
+      drop drainQueued(&mut state)
+
+      let idx = u32.toUsize(slot)
+      let opsMut = state.ops.asMutSlice()
+      if opsMut[idx].generation == gen && opsMut[idx].state == OP_SETTLED_SYNC {
+        let hdr = opsMut[idx].syncResult
+        opsMut[idx].state = OP_VACANT
+        opsMut[idx].generation = nextGen(gen)
+        drop run Effect.result(state.freeOps.append(slot))
+          |> Effect.provideMut<Allocator>(&mut alloc)
+        BridgeRuntime.writeHeader(outPtr, hdr.tag, hdr.ptr, hdr.len, hdr.cap)
+      } else {
+        BridgeRuntime.writeHeader(outPtr, TAG_PENDING, slot, gen, 0)
+      }
+
+      drop state
+      if let Result<StepResult, OutOfMemoryError>.Success { value: stepRes } = move stepped {
+        scheduleFromStep(&stepRes)
+      } else {
+        unsafe silk_bridge_schedule_pump(0.0)
+      }
+      return ()
+    }
+
+    /// Cancels a pending deferred operation `(slot, gen)` cooperatively via `LocalDriver.cancel`.
+    pub fn cancelDeferred(slot: u32, gen: u32) -> () {
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+      let idx = u32.toUsize(slot)
+      let ops = state.ops.asMutSlice()
+      if idx >= ops.length || ops[idx].generation != gen || ops[idx].state != OP_PENDING {
+        return ()
+      }
+      let hasTask = ops[idx].hasTask
+      let tid = ops[idx].taskId
+      ops[idx].state = OP_VACANT
+      ops[idx].hasTask = false
+      ops[idx].generation = nextGen(gen)
+      let mut alloc = Allocator.systemAllocatorProvider()
+      drop run Effect.result(state.freeOps.append(slot))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+      if hasTask {
+        if state.driverBusy {
+          drop run Effect.result(state.queuedCancels.append(tid))
+            |> Effect.provideMut<Allocator>(&mut alloc)
+        } else {
+          state.driver.cancel(tid)
+        }
+      }
+      return ()
+    }
+
+    /// Allocates a stream slot and returns its `(slot, gen)` handle and credit receiver.
+    pub fn openStreamSlot(creditSender: Sender<u32>) -> Option<HandleRef> {
+      let mut alloc = Allocator.systemAllocatorProvider()
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+
+      if let Option<u32>.Some { value: reused } = state.freeStreams.pop() {
+        let idx = u32.toUsize(reused)
+        let streamsMut = state.streams.asMutSlice()
+        let gen = streamsMut[idx].generation
+        streamsMut[idx].active = true
+        streamsMut[idx].hasForwarder = false
+        streamsMut[idx].hasProducer = false
+        streamsMut[idx].creditSender = Option<Sender<u32>>.some(move creditSender)
+        return Option<HandleRef>.some(HandleRef { slot: reused, gen: gen })
+      }
+      let len = state.streams.length()
+      let slot = match usize.checkedToU32(len) {
+        Option<u32>.Some { value: fitted } => fitted
+        Option<u32>.None => Intrinsic.trap("wasm.async_bridge: stream slot index overflow")
+      }
+      let appended = run Effect.result(
+        state.streams.append(
+          StreamSlot {
+            generation: 1,
+            active: true,
+            forwarderTaskId: TaskId { value: 0 },
+            hasForwarder: false,
+            producerTaskId: TaskId { value: 0 },
+            hasProducer: false,
+            creditSender: Option<Sender<u32>>.some(move creditSender),
+          },
+        ),
+      ) |> Effect.provideMut<Allocator>(&mut alloc)
+      if let Result<(), OutOfMemoryError>.Failure { .. } = move appended {
+        return Option<HandleRef>.none()
+      }
+      return Option<HandleRef>.some(HandleRef { slot: slot, gen: 1 })
+    }
+
+    /// Spawns the concrete forwarder task (and optional producer task) for an open stream slot
+    /// `(slot, gen)` and writes its handle into `outPtr`.
+    pub fn launchStream<F: AsyncTaskRunner + 'static>(
+      slot: u32,
+      gen: u32,
+      forwarder: F,
+      producer: Option<AnyBox<any AsyncTaskRunner>>,
+      outPtr: *mut ResultHeader,
+    ) -> () {
+      let mut alloc = Allocator.systemAllocatorProvider()
+      let fwdBoxRes = run Effect.result(AnyBox<any AsyncTaskRunner>.make(move forwarder))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+      let fwdRunner = match move fwdBoxRes {
+        Result<AnyBox<any AsyncTaskRunner>, OutOfMemoryError>.Success { value } => move value
+        Result<AnyBox<any AsyncTaskRunner>, OutOfMemoryError>.Failure { .. } => {
+          drop producer
+          markStreamFinished(slot, gen)
+          BridgeRuntime.writeUnit(outPtr, TAG_GUEST_DEFECT)
+          return ()
+        }
+      }
+
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+
+      if state.driverBusy {
+        drop run Effect.result(
+          state.queuedSpawns.append(
+            QueuedSpawn { kind: SPAWN_STREAM_FORWARDER, slot: slot, gen: gen, runner: move fwdRunner },
+          ),
+        ) |> Effect.provideMut<Allocator>(&mut alloc)
+        if let Option<AnyBox<any AsyncTaskRunner>>.Some { value: prodRunner } = move producer {
+          drop run Effect.result(
+            state.queuedSpawns.append(
+              QueuedSpawn { kind: SPAWN_STREAM_PRODUCER, slot: slot, gen: gen, runner: move prodRunner },
+            ),
+          ) |> Effect.provideMut<Allocator>(&mut alloc)
+        }
+        BridgeRuntime.writeHandle(outPtr, TAG_OK, HandleRef { slot: slot, gen: gen })
+        drop state
+        unsafe silk_bridge_schedule_pump(0.0)
+        return ()
+      }
+
+      let fwdSpawn = run Effect.result(state.driver.spawn<(), never>(runBoxedTask(move fwdRunner)))
+      if let Result<TaskHandle<(), never>, OutOfMemoryError | TaskIdExhaustedError>.Success { value: h } = move fwdSpawn {
+        let tid = h.id()
+        drop h
+        let streamsMut = state.streams.asMutSlice()
+        streamsMut[u32.toUsize(slot)].forwarderTaskId = tid
+        streamsMut[u32.toUsize(slot)].hasForwarder = true
+      }
+
+      if let Option<AnyBox<any AsyncTaskRunner>>.Some { value: prodRunner } = move producer {
+        let prodSpawn = run Effect.result(state.driver.spawn<(), never>(runBoxedTask(move prodRunner)))
+        if let Result<TaskHandle<(), never>, OutOfMemoryError | TaskIdExhaustedError>.Success { value: h } = move prodSpawn {
+          let tid = h.id()
+          drop h
+          let streamsMut = state.streams.asMutSlice()
+          streamsMut[u32.toUsize(slot)].producerTaskId = tid
+          streamsMut[u32.toUsize(slot)].hasProducer = true
+        }
+      }
+
+      BridgeRuntime.writeHandle(outPtr, TAG_OK, HandleRef { slot: slot, gen: gen })
+      drop state
+      unsafe silk_bridge_schedule_pump(0.0)
+      return ()
+    }
+
+    /// Grants pull credit (`maxItems`) to stream `(slot, gen)` and schedules a pump.
+    pub fn pullStream(slot: u32, gen: u32, maxItems: u32) -> () {
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let mut state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+      let idx = u32.toUsize(slot)
+      let streams = state.streams.asMutSlice()
+      if idx >= streams.length || streams[idx].generation != gen || !streams[idx].active {
+        return ()
+      }
+      let credit = if maxItems == 0 { 1 } else { maxItems }
+      if let Option<Sender<u32>>.Some { value: sender } = &streams[idx].creditSender {
+        drop sender.trySend(credit)
+      }
+      if state.driverBusy {
+        drop state
+        unsafe silk_bridge_schedule_pump(0.0)
+        return ()
+      }
+      state.driverBusy = true
+      let mut clock = NonWaitingClock.make()
+      let stepped = run Effect.result(state.driver.step(8))
+        |> Effect.provideMut<MonotonicClock>(&mut clock)
+      state.driverBusy = false
+      drop drainQueued(&mut state)
+      drop state
+      if let Result<StepResult, OutOfMemoryError>.Success { value: stepRes } = move stepped {
+        scheduleFromStep(&stepRes)
+      } else {
+        unsafe silk_bridge_schedule_pump(0.0)
+      }
+      return ()
+    }
+
+    /// Drops stream `(slot, gen)`, cancelling its forwarder and producer fibers and closing its
+    /// underlying channel receiver.
+    pub fn dropStream(slot: u32, gen: u32) -> () {
+      let statePtr = unsafe getOrInitAsync()
+      let mut anchor: u8 = 0
+      let state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+      let idx = u32.toUsize(slot)
+      let streams = state.streams.asMutSlice()
+      if idx >= streams.length || streams[idx].generation != gen || !streams[idx].active {
+        return ()
+      }
+      streams[idx].active = false
+      let oldSender = takeOption<Sender<u32>>(&mut streams[idx].creditSender)
+      drop oldSender
+      let hasFwd = streams[idx].hasForwarder
+      let fwdId = streams[idx].forwarderTaskId
+      streams[idx].hasForwarder = false
+      let hasProd = streams[idx].hasProducer
+      let prodId = streams[idx].producerTaskId
+      streams[idx].hasProducer = false
+      streams[idx].generation = nextGen(gen)
+      let mut alloc = Allocator.systemAllocatorProvider()
+      drop run Effect.result(state.freeStreams.append(slot))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+      if hasFwd {
+        if state.driverBusy {
+          drop run Effect.result(state.queuedCancels.append(fwdId))
+            |> Effect.provideMut<Allocator>(&mut alloc)
+        } else {
+          state.driver.cancel(fwdId)
+        }
+      }
+      if hasProd {
+        if state.driverBusy {
+          drop run Effect.result(state.queuedCancels.append(prodId))
+            |> Effect.provideMut<Allocator>(&mut alloc)
+        } else {
+          state.driver.cancel(prodId)
+        }
+      }
+      return ()
+    }
+
+    /// Drives up to `budget` ready task activations on `LocalDriver` and arms the next pump
+    /// callback via `silk_bridge#schedule_pump`. Returns `0` if re-entered while busy, else `1`.
+    pub fn pump(budget: u32) -> i32 {
+      let slotPtr = asyncSlot()
+      let existing = unsafe Pointer.read<?*mut AsyncState>(slotPtr)
+      let statePtr = match Pointer.nonNullMut<AsyncState>(existing) {
+        Option<*mut AsyncState>.Some { value } => value
+        Option<*mut AsyncState>.None => { return 1 }
+      }
+      let mut anchor: u8 = 0
+      let mut state = unsafe Pointer.borrowMut<u8, AsyncState>(&mut anchor, statePtr)
+      if state.driverBusy {
+        return 0
+      }
+      drop drainQueued(&mut state)
+      state.driverBusy = true
+      let mut clock = NonWaitingClock.make()
+      let maxSteps = if budget == 0 { 64 } else { u32.toUsize(budget) }
+      let stepped = run Effect.result(state.driver.step(maxSteps))
+        |> Effect.provideMut<MonotonicClock>(&mut clock)
+      state.driverBusy = false
+      let drainedMore = drainQueued(&mut state)
+      drop state
+      if drainedMore {
+        unsafe silk_bridge_schedule_pump(0.0)
+        return 1
+      }
+      if let Result<StepResult, OutOfMemoryError>.Success { value: stepRes } = move stepped {
+        scheduleFromStep(&stepRes)
+      }
+      return 1
+    }
+
+    /// Cancels all live async tasks/streams and destroys the instance's `LocalDriver`.
+    /// Must only be called from `silk_wb_shutdown()` at depth 0.
+    pub fn shutdown() -> () {
+      let slotPtr = asyncSlot()
+      let existing = unsafe Pointer.read<?*mut AsyncState>(slotPtr)
+      let statePtr = match Pointer.nonNullMut<AsyncState>(existing) {
+        Option<*mut AsyncState>.Some { value } => value
+        Option<*mut AsyncState>.None => { return () }
+      }
+      unsafe {
+        Pointer.write<?*mut AsyncState>(slotPtr, Pointer.null<AsyncState>())
+        let mut state = Pointer.take<AsyncState>(statePtr)
+        let ops = state.ops.asSlice()
+        let mut i: usize = 0
+        while i < ops.length {
+          if ops[i].state == OP_PENDING && ops[i].hasTask {
+            state.driver.cancel(ops[i].taskId)
+          }
+          i = i + 1
+        }
+        let streams = state.streams.asSlice()
+        let mut j: usize = 0
+        while j < streams.length {
+          if streams[j].active {
+            if streams[j].hasForwarder {
+              state.driver.cancel(streams[j].forwarderTaskId)
+            }
+            if streams[j].hasProducer {
+              state.driver.cancel(streams[j].producerTaskId)
+            }
+          }
+          j = j + 1
+        }
+        drop state
+        let bytePtr = Intrinsic.pointerReinterpret<*mut AsyncState, *mut u8>(statePtr)
+        let raw: ?[*]mut u8 = Pointer.assumeManyMut<u8>(bytePtr)
+        WasmHeap.release(raw)
+      }
+      return ()
+    }
+  }
+}
