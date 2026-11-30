@@ -1,0 +1,280 @@
+//! The `windows build` task: builds every Windows fixture for `x86_64-pc-windows-msvc` on any host
+//! and checks each image, so the Windows runner only runs them.
+//!
+//! Each fixture is a cached build step under `ci/build/windows/build`; the fixtures build at once,
+//! up to the processor count. A step's key names the fixture and the repository files it reads,
+//! and the runner's identity names the compiler under test, the Clang and its LLVM tools, the
+//! standard library, this harness's source and the seed pin. A fixture that did not build leaves
+//! no cached result. The programs the Windows runner needs are copied into the output directory
+//! as `<fixture>.exe`.
+
+import bootstrap.Place
+import bootstrap.Problem { Problem, Reason }
+import corpus.Line { Line }
+import silk.build.fingerprint as Fingerprint
+import silk.build.step {
+  Deferred,
+  Key,
+  Make,
+  Runner,
+  Step,
+  StepError,
+  StepFailure,
+  StepHandle,
+  recordDirectory
+}
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread_native { NativeThread, SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput }
+import silk.text.string { String }
+import windows.Fixture { Fixture }
+import windows.Fixture as Fixtures
+import windows.Llvm { Llvm }
+
+/// The file in a fixture step's output that holds its verdict: `pass`, or `fail` and the reason.
+const VERDICT_FILE: string<'static> = "verdict"
+
+/// One fixture's build as a build step.
+pub struct FixtureStep {
+  /// The fixture's name, from `Fixture.NAMES`.
+  pub name: String,
+  /// The repository root.
+  pub repository: Path,
+  /// The compiler under test.
+  pub compiler: Path,
+  /// The Clang the compiler links with.
+  pub clang: Path,
+}
+
+impl Step for FixtureStep {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-windows-fixture")
+    run key.text(self.name.view())
+    let inputs = Fixtures.inputs(self.name.view())
+    let mut at = usize.ZERO
+    while at < inputs.length {
+      let path = run Path.resolve(&self.repository, inputs[at])
+      let declared = run Deferred<Path>.external(run text(&path))
+      if String.endsWith(inputs[at], ".silk") {
+        run key.file(&declared)
+      } else {
+        run key.tree(&declared)
+      }
+      at = at + usize.ONE
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let fixture = Fixture {
+      name: run String.copy(self.name.view()),
+      repository: run Path.fromBytes(Path.rawBytes(&self.repository)),
+      compiler: run Path.fromBytes(Path.rawBytes(&self.compiler)),
+      llvm: run Llvm.beside(&self.clang),
+      directory: run make.output("build"),
+    }
+    let mut files = run MachineFileSystem.make()
+    let attempt = run Effect.result(fixture.build()) |> Effect.provideMut<FileSystem>(&mut files)
+    let verdict = match move attempt {
+      Result<(), Problem | FileError | OutOfMemoryError>.Success { .. } => run Bytes.copy(b"pass\n")
+      Result<(), Problem | FileError | OutOfMemoryError>.Failure { error } => match move error {
+        Problem { message, .. } => {
+          let mut text = run Bytes.copy(b"fail\n")
+          run text.append(message.ownedUtf8Bytes())
+          move text
+        }
+        FileError failure => {
+          let mut line = run Line.of(b"fail\na file operation failed: reason ")
+          run line.signed(i32.toI64(FileSystem.reasonCode(move failure.reason)))
+          move line.bytes
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    run make.write(VERDICT_FILE, verdict.asSlice())
+  }
+
+  // A compiler build of one small program stays well below 2 GiB.
+  fn memory(self: &Self) -> u64 {
+    return 2147483648
+  }
+}
+
+/// Builds the fixtures `only` names, comma-separated, or every fixture when it is empty, with the
+/// compiler under test `compiler` and the Clang `clang`, and copies the programs the Windows
+/// runner needs into the new directory `out`.
+///
+/// # Errors
+/// `Problem` with `Reason.StageFailed` naming each fixture that did not build, and with
+/// `Reason.Usage` when `only` names no fixture; the errors of the build runner.
+pub effect fn perform(compiler: string, clang: string, out: string, only: string) -> ()
+  ! Problem | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let repository = run Place.repository()
+  let compilerPath = run Place.user(compiler)
+  let clangPath = run Place.user(clang)
+  let output = run Place.user(out)
+  run Place.fresh(&output, b"windows build")
+  let mut handles = List<StepHandle>.make()
+  let mut names = List<String>.make()
+  let mut at = usize.ZERO
+  while at < Fixtures.NAMES.length {
+    if selected(only, Fixtures.NAMES[at]) {
+      run handles.append(
+        run Step.register(
+          FixtureStep {
+            name: run String.copy(Fixtures.NAMES[at]),
+            repository: run Path.fromBytes(Path.rawBytes(&repository)),
+            compiler: run Path.fromBytes(Path.rawBytes(&compilerPath)),
+            clang: run Path.fromBytes(Path.rawBytes(&clangPath)),
+          },
+        ),
+      )
+      run names.append(run String.copy(Fixtures.NAMES[at]))
+    }
+    at = at + usize.ONE
+  }
+  if handles.length() == usize.ZERO {
+    fail run Problem.of(Reason.Usage, &[b"--only names no Windows fixture"])
+  }
+  let cache = run Path.resolve(&repository, "ci/build/windows/build")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let records = run recordDirectory(&cache)
+  let llvm = run Llvm.beside(&clangPath)
+  let identity = run identityOf(&repository, &compilerPath, &llvm, &records)
+  let workers = NativeThread.processorCount()
+  let runner = (run Runner.make(
+    run Path.fromBytes(Path.rawBytes(&repository)),
+    move cache,
+    identity.ownedUtf8Bytes(),
+  )).parallelism(workers).memory(usize.toU64(workers) * 2147483648)
+  let execution = run runner.execute(handles.asSlice(), true)
+  let outputs = execution.outputs.asSlice()
+  let built = names.asSlice()
+  let mut failures = Bytes.make()
+  let mut passed: u64 = 0
+  at = usize.ZERO
+  while at < outputs.length {
+    let verdict = run FileSystem.readFile(&run Path.join(&outputs[at], VERDICT_FILE))
+    let name = built[at].view()
+    if startsWith(verdict.asSlice(), b"pass") {
+      passed = passed + 1
+      if Fixtures.shipped(name) {
+        let mut file = run String.copy(name)
+        run file.append(".exe")
+        let program = run FileSystem.readFile(
+          &run Path.join(&run Path.join(&outputs[at], "build"), file.view()),
+        )
+        run FileSystem.createFile(&run Path.join(&output, file.view()), program.asSlice())
+      }
+    } else {
+      let mut line = run Line.of(String.utf8Bytes(name))
+      run line.text(b": ")
+      run line.text(Bytes.asSlice(&verdict))
+      run Place.say(line.view())
+      run failures.append(b" ")
+      run failures.append(String.utf8Bytes(name))
+      drop run Effect.result(FileSystem.removeDirectoryRecursively(&outputs[at]))
+    }
+    at = at + usize.ONE
+  }
+  let mut summary = run Line.of(b"windows build: ")
+  run summary.decimal(passed)
+  run summary.text(b" of ")
+  run summary.decimal(usize.toU64(outputs.length))
+  run summary.text(b" fixtures built and checked")
+  run Place.say(summary.view())
+  if failures.length() > usize.ZERO {
+    fail run Problem.of(Reason.StageFailed, &[b"Windows fixtures failed:", failures.asSlice()])
+  }
+}
+
+// The digest of everything outside a fixture that can change how it builds: the compiler under
+// test, the Clang and the LLVM tools the fixtures use, the standard library, this harness's
+// source and the seed pin that selects the compiler building it.
+effect fn identityOf(repository: &Path, compiler: &Path, llvm: &Llvm, records: &Path) -> String
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut hash = Sha256.make()
+  Fingerprint.field(&mut hash, b"silk-ci-windows-build-v1")
+  run Fingerprint.recorded(&mut hash, compiler, false, records)
+  run Fingerprint.recorded(&mut hash, &llvm.clang, false, records)
+  let tools = ["lld-link", "llvm-dlltool", "llvm-readobj", "llvm-nm"]
+  let mut at = usize.ZERO
+  while at < tools.length {
+    run Fingerprint.recorded(&mut hash, &run llvm.tool(tools[at]), false, records)
+    at = at + usize.ONE
+  }
+  run Fingerprint.recorded(&mut hash, &run Path.resolve(repository, "stdlib"), false, records)
+  run Fingerprint.recorded(&mut hash, &run Path.resolve(repository, "ci/src"), false, records)
+  run Fingerprint.recorded(
+    &mut hash,
+    &run Path.resolve(repository, "compiler/native-seed.json"),
+    false,
+    records,
+  )
+  return run Fingerprint.name(&hash.finish())
+}
+
+/// Whether the comma-separated `only` names `name`; an empty `only` names everything.
+pub fn selected(only: string, name: string) -> bool {
+  if String.byteLength(only) == usize.ZERO {
+    return true
+  }
+  let mut parts = String.split(only, ",")
+  while true {
+    match parts.next() {
+      Option<string>.Some { value } => {
+        if String.trim(value) == name {
+          return true
+        }
+      }
+      Option<string>.None => {
+        return false
+      }
+    }
+  }
+  return false
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  if text.length < prefix.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < prefix.length {
+    if text[at] != prefix[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+// `path` as text.
+effect fn text(path: &Path) -> string
+  ! StepFailure
+  ? &mut Allocator {
+  return match path.view() {
+    Option<string>.Some { value } => value
+    Option<string>.None => {
+      fail StepError { message: run String.copy("a repository path is not UTF-8") }
+    }
+  }
+}

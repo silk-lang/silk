@@ -1,0 +1,534 @@
+//! The check of `compiler/conformance/native-https`: real native transport, trust and release
+//! history queries of the `changeset` package against Node's TLS 1.3 servers in
+//! `ci/peers/http.mjs`, with certificates `openssl` made. No network fixture stands in for
+//! `HttpNative`.
+//!
+//! The program asks for the latest release, follows its download redirect to a second server,
+//! and reads the history back to a prerelease. The check runs it with each trust bundle, through
+//! a CONNECT proxy and around it, with each redirect form it must follow or refuse, and with an
+//! expired and a forged server certificate, and judges its exit status and every request the
+//! servers saw.
+
+import network.Decimal { Decimal }
+import network.Invocation { Invocation }
+import network.Peer { Peer }
+import network.Pki { Pki }
+import network.Tools { Tools, VERDICT }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { TaskError }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.text.string { String }
+import silk.num.usize
+
+/// The release metadata the program asks for first.
+pub const LATEST: string<'static> = "/repos/owner/repo/releases/latest"
+
+/// The download of the latest release's snapshot, which redirects to [`ASSET`].
+pub const DOWNLOAD: string<'static> = "/downloads/v1.1.0/changes-snapshot.toml"
+
+/// The snapshot on the second server, with a query that must arrive unchanged.
+pub const ASSET: string<'static> = "/assets/stable?signature=abc%2B123&token=one"
+
+/// The metadata of the installed prerelease, whose `+` is escaped.
+pub const BASELINE: string<'static> = "/repos/owner/repo/releases/tags/v1.1.0-beta.2%2Babc"
+
+/// The prerelease's snapshot, where the history ends.
+pub const BASELINE_ASSET: string<'static> = "/downloads/v1.1.0-beta.2%2Babc/changes-snapshot.toml"
+
+/// The requests of a complete history, in order.
+pub const HISTORY: [string; 5] = [LATEST, DOWNLOAD, ASSET, BASELINE, BASELINE_ASSET]
+
+/// The proxy credentials, `user` and `pa:ss` with the colon escaped.
+pub const PROXY_USER: string<'static> = "user:pa%3Ass"
+
+/// The `Proxy-Authorization` those credentials must become: `Basic` and base64 of `user:pa:ss`.
+pub const PROXY_AUTHORIZATION: string<'static> = "Basic dXNlcjpwYTpzcw=="
+
+/// The step that runs the HTTPS program against the peer.
+pub struct Https {
+  /// The programs and the repository.
+  pub tools: Tools,
+  /// The program, the output of its [`network.Program.Program`] step.
+  pub program: Deferred<Path>,
+  /// Whether to also run the program against GitHub with the host's default trust.
+  pub live: bool,
+}
+
+// What the servers saw during one run of the program.
+struct Seen {
+  // The target of each request, in order.
+  requests: List<String>,
+  // The target and `Proxy-Authorization` of each tunnel, in order.
+  tunnels: List<List<String>>,
+}
+
+// The state of one run of the check.
+struct Run {
+  peer: Peer,
+  pki: Pki,
+  scratch: Path,
+  program: String,
+  // https://localhost:<port> of the main server.
+  base: String,
+  main: String,
+  asset: String,
+  proxy: String,
+  verdict: String,
+}
+
+// A failure of the case `label`: `what` happened.
+effect fn refused(label: string, what: string) -> never
+  ! TaskError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut message = run String.copy("native HTTPS, ")
+  run message.append(label)
+  run message.append(": ")
+  run message.append(what)
+  fail TaskError { message: move message, status: 1 }
+}
+
+// Whether `text` is one or more decimal digits.
+fn digits(text: string) -> bool {
+  let bytes = String.utf8Bytes(text)
+  let mut at = usize.ZERO
+  while at < bytes.length {
+    if bytes[at] < '0' || bytes[at] > '9' {
+      return false
+    }
+    at = at + 1
+  }
+  return bytes.length > 0
+}
+
+impl Run {
+  // Sends `command` to the peer and fails unless it saw nothing since the last command.
+  effect fn configure(self: &mut Self, command: &[string]) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let seen = run self.peer.command(command)
+    if seen.length() > 0 {
+      run refused("configuring the servers", "a server saw a request between runs")
+    }
+  }
+
+  // Serves `file` of `compiler/conformance/native-https/release` at `path`.
+  effect fn serve(self: &mut Self, tools: &Tools, path: string, file: string) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut relative = run String.copy("compiler/conformance/native-https/release/")
+    run relative.append(file)
+    let absolute = run tools.path(relative.view())
+    run self.configure(&["serve", path, absolute.view()])
+  }
+
+  // `https://<host>:<port>` and `path`.
+  effect fn origin(host: string, port: &String, path: string) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut url = run String.copy("https://")
+    run url.append(host)
+    run url.append(":")
+    run url.append(port.view())
+    run url.append(path)
+    return move url
+  }
+
+  // An invocation of the program against `base`, trusting the bundle `bundle`.
+  effect fn client(self: &Self, base: string, bundle: string) -> Invocation
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let directory = run self.pki.path()
+    let mut invocation = run Invocation.make(self.program.view(), directory.view())
+    run invocation.variable("SILK_HTTPS_TEST_BASE", base)
+    run invocation.variable("SSL_CERT_FILE", (run self.pki.file(bundle)).view())
+    return move invocation
+  }
+
+  // Runs `invocation` for the case `label`, fails unless it exits with `status`, and answers what
+  // the servers saw. Every request must come without `Authorization` and `Cookie`.
+  effect fn judge(self: &mut Self, invocation: &Invocation, label: string, status: i32) -> Seen
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    drop run invocation.expect(&self.scratch, 60000, status, label)
+    let lines = run self.peer.command(&["sync"])
+    let mut seen = Seen { requests: List<String>.make(), tunnels: List<List<String>>.make() }
+    let all = lines.asSlice()
+    let mut at = usize.ZERO
+    while at < all.length {
+      let fields = all[at].asSlice()
+      if fields[0].view() == "request" {
+        if fields.length != 4 || String.byteLength(fields[2].view()) > 0
+          || String.byteLength(fields[3].view()) > 0 {
+          run refused(label, "a request carried Authorization or Cookie")
+        }
+        run seen.requests.append(run String.copy(fields[1].view()))
+      } else if fields[0].view() == "tunnel" {
+        let mut tunnel = List<String>.make()
+        run tunnel.append(run String.copy(fields[1].view()))
+        run tunnel.append(
+          run String.copy(
+            if fields.length > 2 {
+              fields[2].view()
+            } else {
+              ""
+            },
+          ),
+        )
+        run seen.tunnels.append(move tunnel)
+      }
+      at = at + 1
+    }
+    return move seen
+  }
+
+  // Records that the case `label` passed.
+  effect fn passed(self: &mut Self, label: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.verdict.append("native HTTPS: ")
+    run self.verdict.append(label)
+    run self.verdict.append(" passed\n")
+  }
+
+  // Fails the case `label` unless the servers saw exactly `count` requests.
+  effect fn requests(seen: &Seen, label: string, count: usize) -> ()
+    ! TaskError | OutOfMemoryError
+    ? &mut Allocator {
+    if seen.requests.length() != count {
+      let mut message = run String.copy("expected ")
+      run Decimal.append(&mut message, usize.toI64(count))
+      run message.append(" requests, the servers saw ")
+      run Decimal.append(&mut message, usize.toI64(seen.requests.length()))
+      run refused(label, message.view())
+    }
+  }
+
+  // Fails the case `label` unless the servers saw the requests of a complete history.
+  effect fn complete(seen: &Seen, label: string) -> ()
+    ! TaskError | OutOfMemoryError
+    ? &mut Allocator {
+    run Run.requests(seen, label, HISTORY.length)
+    let made = seen.requests.asSlice()
+    let mut at = usize.ZERO
+    while at < HISTORY.length {
+      if made[at].view() != HISTORY[at] {
+        let mut message = run String.copy("request ")
+        run Decimal.append(&mut message, usize.toI64(at))
+        run message.append(" was ")
+        run message.append(made[at].view())
+        run message.append(", not ")
+        run message.append(HISTORY[at])
+        run refused(label, message.view())
+      }
+      at = at + 1
+    }
+  }
+
+  // Each trust bundle against the main server, and a host name the certificate does not name.
+  effect fn trust(self: &mut Self) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let base = run String.copy(self.base.view())
+    let bundles = ["root.pem", "annotated.pem", "malformed.pem", "unrelated.pem", "root.pem"]
+    let labels = [
+      "plain authority and complete history",
+      "annotated authority and complete history",
+      "malformed later certificate",
+      "untrusted issuer",
+      "wrong hostname",
+    ]
+    let statuses = [0, 0, 12, 10, 11]
+    let numeric = run Run.origin("127.0.0.1", &self.main, "")
+    let mut at = usize.ZERO
+    while at < labels.length {
+      let host = if at == 4 {
+        numeric.view()
+      } else {
+        base.view()
+      }
+      let invocation = run self.client(host, bundles[at])
+      let seen = run self.judge(&invocation, labels[at], statuses[at])
+      if statuses[at] == 0 {
+        run Run.complete(&seen, labels[at])
+      } else {
+        run Run.requests(&seen, labels[at], 0)
+      }
+      run self.passed(labels[at])
+      at = at + 1
+    }
+  }
+
+  // Every connection through `HTTPS_PROXY` is a CONNECT tunnel to the origin, which TLS still
+  // authenticates, carrying the proxy URL's credentials; `NO_PROXY` bypasses the proxy.
+  effect fn proxied(self: &mut Self) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut proxy = run String.copy("http://")
+    run proxy.append(PROXY_USER)
+    run proxy.append("@127.0.0.1:")
+    run proxy.append(self.proxy.view())
+    let label = "CONNECT tunnel through HTTPS_PROXY"
+    let mut tunnelled = run self.client(self.base.view(), "root.pem")
+    run tunnelled.variable("HTTPS_PROXY", proxy.view())
+    let seen = run self.judge(&tunnelled, label, 0)
+    if seen.tunnels.length() != seen.requests.length() || seen.tunnels.length() == 0 {
+      run refused(label, "not every request came through its own tunnel")
+    }
+    let tunnels = seen.tunnels.asSlice()
+    let mut at = usize.ZERO
+    while at < tunnels.length {
+      let target = tunnels[at].asSlice()[0].view()
+      let port = if String.startsWith(target, "localhost:") {
+        String.slice(target, 10, String.byteLength(target) - 10)
+      } else {
+        ""
+      }
+      if !digits(port) {
+        run refused(label, "a tunnel's target is not localhost and a port")
+      }
+      if tunnels[at].asSlice()[1].view() != PROXY_AUTHORIZATION {
+        run refused(label, "a tunnel's Proxy-Authorization is not the proxy URL's credentials")
+      }
+      at = at + 1
+    }
+    run self.passed(label)
+    let bypass = "NO_PROXY bypasses HTTPS_PROXY"
+    let mut direct = run self.client(self.base.view(), "root.pem")
+    run direct.variable("HTTPS_PROXY", proxy.view())
+    run direct.variable("NO_PROXY", "example.invalid, .localhost:1, localhost")
+    let bypassed = run self.judge(&direct, bypass, 0)
+    if bypassed.tunnels.length() > 0 {
+      run refused(bypass, "a request went through the proxy")
+    }
+    run self.passed(bypass)
+  }
+
+  // Every redirect status the program follows, then each redirect it refuses, with the requests
+  // made before it stopped.
+  effect fn redirects(self: &mut Self) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let target = run Run.origin("localhost", &self.asset, ASSET)
+    let statuses = ["301", "303", "307", "308"]
+    let mut at = usize.ZERO
+    while at < statuses.length {
+      run self.configure(&["redirect", DOWNLOAD, statuses[at], target.view()])
+      let invocation = run self.client(self.base.view(), "root.pem")
+      let mut label = run String.copy("following a ")
+      run label.append(statuses[at])
+      run label.append(" redirect")
+      drop run self.judge(&invocation, label.view(), 0)
+      run self.passed(label.view())
+      at = at + 1
+    }
+    let looping = run Run.origin("localhost", &self.main, "/redirect-loop")
+    run self.configure(&["redirect", "/redirect-loop", "302", looping.view()])
+    let mut downgrade = run String.copy("http://localhost:")
+    run downgrade.append(self.asset.view())
+    run downgrade.append(ASSET)
+    let mut credentials = run String.copy("https://secret@localhost:")
+    run credentials.append(self.asset.view())
+    run credentials.append(ASSET)
+    let numeric = run Run.origin("127.0.0.1", &self.asset, ASSET)
+    run self.refusedRedirect(
+      "HTTPS downgrade",
+      &["redirect", DOWNLOAD, "302", downgrade.view()],
+      14,
+      2,
+    )
+    run self.refusedRedirect(
+      "redirect credentials",
+      &["redirect", DOWNLOAD, "302", credentials.view()],
+      14,
+      2,
+    )
+    run self.refusedRedirect("missing Location", &["redirect", DOWNLOAD, "302"], 14, 2)
+    run self.refusedRedirect(
+      "duplicate Location",
+      &["redirect", DOWNLOAD, "302", target.view(), target.view()],
+      14,
+      2,
+    )
+    run self.refusedRedirect(
+      "redirect hop limit",
+      &["redirect", DOWNLOAD, "302", looping.view()],
+      14,
+      7,
+    )
+    run self.refusedRedirect(
+      "redirect destination identity",
+      &["redirect", DOWNLOAD, "302", numeric.view()],
+      11,
+      2,
+    )
+    run self.configure(&["redirect", DOWNLOAD, "302", target.view()])
+    run self.configure(&["forget", "/redirect-loop"])
+  }
+
+  // Serves `route`, then fails the case `label` unless the program exits with `status` after
+  // exactly `requests` requests.
+  effect fn refusedRedirect(
+    self: &mut Self,
+    label: string,
+    route: &[string],
+    status: i32,
+    requests: usize,
+  ) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run self.configure(route)
+    let invocation = run self.client(self.base.view(), "root.pem")
+    let seen = run self.judge(&invocation, label, status)
+    run Run.requests(&seen, label, requests)
+    run self.passed(label)
+  }
+
+  // TLS syntax alone is not enough: an expired server certificate and a validly encoded forged
+  // signature are refused before any request.
+  effect fn certificates(self: &mut Self) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let intermediate = run self.pki.file("intermediate.pem")
+    let files = ["expired.pem", "forged.pem"]
+    let labels = ["expired certificate", "forged certificate signature"]
+    let statuses = [18, 19]
+    let mut at = usize.ZERO
+    while at < files.length {
+      let certificate = run self.pki.file(files[at])
+      run self.configure(&["certificate", certificate.view(), intermediate.view()])
+      let invocation = run self.client(self.base.view(), "root.pem")
+      let seen = run self.judge(&invocation, labels[at], statuses[at])
+      run Run.requests(&seen, labels[at], 0)
+      run self.passed(labels[at])
+      at = at + 1
+    }
+    let leaf = run self.pki.file("leaf.pem")
+    run self.configure(&["certificate", leaf.view(), intermediate.view()])
+  }
+
+  // A snapshot that is missing is a history error, not an empty history.
+  effect fn missing(self: &mut Self) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run self.configure(&["forget", ASSET])
+    let label = "missing archive remains a history error"
+    let invocation = run self.client(self.base.view(), "root.pem")
+    drop run self.judge(&invocation, label, 14)
+    run self.passed(label)
+  }
+}
+
+impl Https {
+  // Every case, in the order each one leaves the servers for the next.
+  effect fn cases(self: &Self, state: &mut Run) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let ports = run state.peer.ready(3)
+    state.main = run String.copy(ports.asSlice()[0].view())
+    state.asset = run String.copy(ports.asSlice()[1].view())
+    state.proxy = run String.copy(ports.asSlice()[2].view())
+    state.base = run Run.origin("localhost", &state.main, "")
+    let target = run Run.origin("localhost", &state.asset, ASSET)
+    run state.serve(&self.tools, LATEST, "latest.json")
+    run state.configure(&["redirect", DOWNLOAD, "302", target.view()])
+    run state.serve(&self.tools, ASSET, "stable.toml")
+    run state.serve(&self.tools, BASELINE, "prerelease.json")
+    run state.serve(&self.tools, BASELINE_ASSET, "prerelease.toml")
+    run state.trust()
+    run state.proxied()
+    run state.redirects()
+    run state.certificates()
+    run state.missing()
+    if self.live {
+      let directory = run state.pki.path()
+      let invocation = run Invocation.make(state.program.view(), directory.view())
+      drop run invocation.expect(
+        &state.scratch,
+        120000,
+        0,
+        "live GitHub history with the default trust",
+      )
+      run state.passed(
+        "live GitHub metadata, raw manifest, missing history and redirected seed identity",
+      )
+    }
+  }
+
+  // Makes the certificates in `scratch`, starts the peer, runs every case and stops the peer,
+  // and answers the verdict.
+  effect fn judge(self: &Self, scratch: &Path, program: &Path) -> String
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run Tools.require(&self.tools.node, "node on PATH, which runs ci/peers/http.mjs")
+    run Tools.require(&self.tools.openssl, "openssl on PATH, which makes the test certificates")
+    let pki = run Pki.make(self.tools.openssl.view(), scratch)
+    run pki.chain()
+    let directory = run pki.path()
+    let mut peer = run Invocation.make(self.tools.node.view(), directory.view())
+    run peer.add(&[(run self.tools.path("ci/peers/http.mjs")).view(), "history", directory.view()])
+    let mut state = Run {
+      peer: run Peer.start(&peer, "ci/peers/http.mjs history", true, true),
+      pki: move pki,
+      scratch: run Path.fromBytes(Path.rawBytes(scratch)),
+      program: run String.copy(Path.view(program) |> Option<string>.unwrapOr("")),
+      base: String.make(),
+      main: String.make(),
+      asset: String.make(),
+      proxy: String.make(),
+      verdict: String.make(),
+    }
+    let outcome = run Effect.result(self.cases(&mut state))
+    let verdict = move state.verdict
+    run state.peer.stop()
+    match move outcome {
+      Result<(), StepFailure>.Success { .. } => {}
+      Result<(), StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+    return move verdict
+  }
+}
+
+impl Step for Https {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-network-https")
+    run key.file(&self.program)
+    run Tools.keyProgram(&self.tools.node, &mut key.*)
+    run Tools.keyProgram(&self.tools.openssl, &mut key.*)
+    run self.tools.keyFile(&mut key.*, "ci/peers/http.mjs")
+    run self.tools.keyTree(&mut key.*, "compiler/conformance/native-https/release")
+    if self.live {
+      key.always()
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let program = run make.path(&self.program)
+    let scratch = run Tools.scratch("silk-network-https-")
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let verdict = run Effect.result(self.judge(&scratch.path, &program))
+      |> Effect.provideMut<FileSystem>(&mut files)
+    run FileSystem.releaseIgnored(move scratch) |> Effect.provideMut<FileSystem>(&mut files)
+    match move verdict {
+      Result<String, StepFailure>.Success { value } => run make.write(
+        VERDICT,
+        value.ownedUtf8Bytes(),
+      )
+      Result<String, StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+  }
+}

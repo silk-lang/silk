@@ -4,10 +4,12 @@ documentation and stability annotations. WASI interfaces use the Apache License
 2.0 with the LLVM exception; see the adjacent `LICENSE` file.
 
 `world.wit` selects the standard imports and the HTTP handler world used by Silk.
-Regenerate the unsafe source bindings with:
+Regenerate the unsafe source bindings, `stdlib/silk/platform/wasi/preview2.silk`, with the pinned
+wasm-tools that `scripts/setup-wasi-tools.sh` installs; with `--check`, the task fails instead when
+the committed bindings differ:
 
 ```sh
-SILK_WASM_TOOLS=/path/to/wasm-tools node .github/scripts/generate-wasi-bindings.mjs
+silk task --manifest-path ci/silk.toml --stdlib stdlib wasi-bindings --wasi-tools .scratch/wasi-tools
 ```
 
 Application packages may provide their own WIT package and world through

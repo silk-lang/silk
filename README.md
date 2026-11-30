@@ -406,14 +406,14 @@ page is missing, unclear or wrong, open an issue here or in
 The compiler builds itself from the published seed pinned in
 [`compiler/native-seed.json`](compiler/native-seed.json); [`compiler/README.md`](compiler/README.md)
 describes its layout and [`.github/CI.md`](.github/CI.md) the checks a pull request runs. The root
-`silk.toml` is a workspace of `compiler`, `changes`, `tomledit` and `tool`, so select a member from
+`silk.toml` is a workspace of `compiler`, `changes`, `tomledit`, `flows` and `tool`, so select a member from
 the root, for example `silk build --manifest-path compiler/silk.toml --stdlib stdlib`.
 
-Repository tooling runs on Node and pnpm:
+The repository's checks are tasks and tests of the `ci` package, which the pinned seed builds and
+runs. Run its static checks before pushing:
 
 ```sh
-pnpm install
-pnpm test:scripts
+silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never preflight
 ```
 
 ## License

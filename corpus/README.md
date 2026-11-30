@@ -1,8 +1,7 @@
 # Acceptance corpus
 
 The shared acceptance corpus is plain data: one directory per program, read and judged by the
-`corpus` tasks of the `ci` package (`ci/src/corpus/`). `corpus.mjs` reads the same data for the
-Node developer tools `compiler/scripts/WasmCorpus.ts` and `compiler/scripts/RepositoryCoverage.ts`.
+`corpus` tasks of the `ci` package (`ci/src/corpus/`).
 
 - `native/<name>/` holds a program that compiles and runs natively.
 - `invalid/<name>/` holds a program that compilation must reject.
@@ -35,8 +34,7 @@ byte output from `fixtures/c-output.h` on both Windows and Unix.
 
 ## `outcome.json`
 
-The file is canonical JSON: keys sorted, two-space indentation, one trailing newline, as
-`formatOutcome` in `corpus.mjs` writes it. Write it with `formatOutcome` or by hand in that form.
+The file is canonical JSON: keys sorted, two-space indentation, one trailing newline.
 
 | Key                | Required | Value                                                                                                                                                                                          |
 | ------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

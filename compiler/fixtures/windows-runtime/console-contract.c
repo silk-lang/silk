@@ -1,4 +1,6 @@
 // Read actual console cells after Silk writes them. No production implementation is supplied here.
+// The fixture makes a console of its own, so it reads real cells however it was started: with its
+// outputs captured through pipes, from a process without a console, or from a console window.
 typedef void *H;
 typedef unsigned long D;
 typedef unsigned short W;
@@ -11,9 +13,14 @@ __declspec(dllimport) int WriteConsoleW(H, const W *, D, D *, void *);
 __declspec(dllimport) D GetConsoleOutputCP(void);
 __declspec(dllimport) int GetConsoleMode(H, D *);
 __declspec(dllimport) int CloseHandle(H);
+__declspec(dllimport) int FreeConsole(void);
+__declspec(dllimport) int AllocConsole(void);
 static H original, screen;
 static D code_page;
 int fixture_console_begin(void) {
+  // FreeConsole fails harmlessly when the process has no console to leave.
+  FreeConsole();
+  if (!AllocConsole()) return 0;
   original = GetStdHandle((D)-11);
   code_page = GetConsoleOutputCP();
   if (!code_page) return 0;

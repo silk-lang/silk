@@ -1,0 +1,724 @@
+//! Checks `silk.json.schema`, built by the compiler under test, against the official JSON Schema
+//! Test Suite pinned below, and the manifest schema against the Draft 2020-12 metaschema and the
+//! repository's manifests.
+//!
+//! The runner `integration/json-schema-conformance/src/main.silk` reads envelopes, each one fixture
+//! file of the suite with its draft, its format and content assertion switches and every remote
+//! schema of the suite, and prints `VALID`, `INVALID` or an error line for each test, in order.
+//! This task reads the expected validity from the same fixtures and compares. Every required and
+//! optional fixture of the five drafts runs, with format assertions for `optional/format/` and
+//! content assertions for Draft 7's `optional/content.json`; proposals are not selected.
+//!
+//! The manifest check validates `stdlib/silk/build/manifest.schema.json` against the metaschema,
+//! every tracked `silk.toml` against the schema, and each case of
+//! `compiler/fixtures/manifest/cases.json` to its `structural` validity, or its `valid` one when it
+//! has none.
+//!
+//! The fixtures are dealt into batches, each one cached build step that runs the runner once and
+//! is reused while the runner and its fixtures are unchanged; the batches run concurrently.
+
+import checks.Host { Host }
+import checks.Invocation { Invocation }
+import conformance.Pinned { Pinned }
+import conformance.Pinned as Downloads
+import conformance.Runner { Runner }
+import conformance.Runner as Runners
+import conformance.Tally { Report, Tally }
+import conformance.Tally as Tallies
+import conformance.Tree
+import corpus.Launch as Launches
+import corpus.Line { Line }
+import preflight.Checkout { Checkout }
+import silk.build.graph { Build, BuildError }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { Task }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread_native { NativeThread }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.child_process { ChildProcess }
+import silk.system.filesystem { FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput }
+import silk.text.string { InvalidUtf8, String }
+import silk.num.u64
+import silk.num.usize
+
+/// The suite's commit.
+pub const REVISION: string<'static> = "245a45abc90190c0bff04d97e6d2b541b4bb9f12"
+
+/// The suite's archive at [`REVISION`].
+pub const ARCHIVE: string<
+  'static
+> = "https://codeload.github.com/json-schema-org/JSON-Schema-Test-Suite/tar.gz/245a45abc90190c0bff04d97e6d2b541b4bb9f12"
+
+/// The SHA-256 of [`ARCHIVE`].
+pub const ARCHIVE_SHA256: string<
+  'static
+> = "b60bdf58fd414e9b86c8be70b03e3b2d596b8bc3bc822a2083d86041cea4b20e"
+
+/// The drafts the validator supports, as the suite names their directories.
+pub const DRAFTS: [string; 5] = ["draft4", "draft6", "draft7", "draft2019-09", "draft2020-12"]
+
+/// How many batches each draft's fixtures are dealt into.
+pub const BATCHES: usize = 4
+
+/// The fewest cases a run judges: the 8956 tests of the five drafts at [`REVISION`], and the
+/// metaschema check of the manifest schema.
+pub const FLOOR: u64 = 8957
+
+/// The runner's package, from the repository root.
+pub const PACKAGE: string<'static> = "integration/json-schema-conformance"
+
+/// The manifest schema, from the repository root.
+pub const SCHEMA: string<'static> = "stdlib/silk/build/manifest.schema.json"
+
+/// The manifest fixtures, from the repository root.
+pub const CASES: string<'static> = "compiler/fixtures/manifest/cases.json"
+
+/// How long one run of the runner may take, in milliseconds.
+const DEADLINE_MILLISECONDS: i64 = 300000
+
+/// The fixtures of one draft that one run of the runner checks, as a build step.
+pub struct DraftBatch {
+  /// The programs and directories of the check.
+  pub host: Host,
+  /// The built runner, as an absolute path.
+  pub runner: String,
+  /// The draft's directory of the suite, as an absolute path.
+  pub directory: String,
+  /// The draft, one of [`DRAFTS`].
+  pub draft: String,
+  /// The fixture files, from the draft's directory.
+  pub files: List<String>,
+  /// Every remote schema of the suite, as the JSON array of `{"uri", "schema"}` objects every
+  /// envelope carries.
+  pub resources: String,
+}
+
+/// The manifest schema check, as a build step.
+pub struct ManifestCheck {
+  /// The programs and directories of the check.
+  pub host: Host,
+  /// The built runner, as an absolute path.
+  pub runner: String,
+  /// The tracked `silk.toml` files, from the repository root.
+  pub manifests: List<String>,
+}
+
+/// The expected result of one test of an envelope.
+struct Expected {
+  // The test, as a failure names it.
+  label: Bytes,
+  // Whether the instance is valid.
+  valid: bool,
+}
+
+/// The JSON Schema conformance check.
+pub struct JsonSchemaSuite {}
+
+// `path` as text.
+effect fn text(path: &Path) -> String
+  ! StepFailure
+  ? &mut Allocator {
+  return match Path.view(path) {
+    Option<string>.Some { value } => run String.copy(value)
+    Option<string>.None => run Task.abort("a path of the JSON Schema check is not UTF-8")
+  }
+}
+
+// `directory/name` as text.
+effect fn joined(directory: string, name: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut path = run String.copy(directory)
+  run path.append("/")
+  run path.append(name)
+  return move path
+}
+
+// The JSON array of the suite's remote schemas below `remotes`, each with the address the suite's
+// tests refer to it by.
+effect fn resources(remotes: &Path) -> String
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  let found = run Tree.files(remotes, b".json")
+  let listed = found.asSlice()
+  let mut line = run Line.of(b"[")
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if at > 0 {
+      run line.text(b",")
+    }
+    let mut uri = run String.copy("http://localhost:1234/")
+    run uri.append(listed[at].view())
+    run line.text(b"{\"uri\":")
+    run line.quoted(String.utf8Bytes(uri.view()))
+    run line.text(b",\"schema\":")
+    run line.text((run FileSystem.readFile(&run Path.join(remotes, listed[at].view()))).asSlice())
+    run line.text(b"}")
+    at = at + 1
+  }
+  run line.text(b"]")
+  return match run String.copyUtf8(line.view()) {
+    Result<String, InvalidUtf8>.Success { value } => move value
+    Result<String, InvalidUtf8>.Failure { .. } => run Task.abort(
+      "a remote schema of the JSON Schema suite is not UTF-8",
+    )
+  }
+}
+
+// Appends the expected result of each test of the fixture `fixture`, a JSON array of groups, to
+// `expected`, labelled with `name`; answers how many it added.
+effect fn expectations(fixture: &Value, name: &[u8], expected: &mut List<Expected>) -> usize
+  ! StepFailure
+  ? &mut Allocator {
+  let mut added = usize.ZERO
+  let mut group = usize.ZERO
+  while let Option<&Value>.Some { value: entry } = Json.item(fixture, group) {
+    let groupName = Json.asString(Json.field(entry, "description")) |> Option<string>.unwrapOr("")
+    let tests = match Json.field(entry, "tests") {
+      Option<&Value>.Some { value } => value
+      Option<&Value>.None => run Task.abort("a JSON Schema fixture group has no tests")
+    }
+    let mut test = usize.ZERO
+    while let Option<&Value>.Some { value: case } = Json.item(tests, test) {
+      let valid = match Json.field(case, "valid") {
+        Option<&Value>.Some { value } => match &value.* {
+          Value.Bool { value: flag } => flag
+          _ => run Task.abort("a JSON Schema test's valid is not a boolean")
+        }
+        Option<&Value>.None => run Task.abort("a JSON Schema test has no valid")
+      }
+      let mut label = run Line.of(name)
+      run label.text(b": ")
+      run label.text(String.utf8Bytes(groupName))
+      run label.text(b" / ")
+      run label.text(
+        String.utf8Bytes(
+          Json.asString(Json.field(case, "description")) |> Option<string>.unwrapOr(""),
+        ),
+      )
+      run expected.append(Expected { label: move label.bytes, valid: valid })
+      added = added + 1
+      test = test + 1
+    }
+    group = group + 1
+  }
+  return added
+}
+
+// Runs `runner` on `envelopes` once, and answers its lines when it exits with status 0 and prints
+// exactly `count` of them.
+effect fn attempt(
+  host: &Host,
+  runner: &String,
+  envelopes: &[String],
+  count: usize,
+  directory: string,
+) -> Option<List<Bytes>>
+  ! StepFailure
+  ? &mut Allocator {
+  let mut invocation = run Invocation.make(host, runner.view(), directory)
+  let mut at = usize.ZERO
+  while at < envelopes.length {
+    run invocation.argument(envelopes[at].view())
+    at = at + 1
+  }
+  let finished = run Launches.finish(&run invocation.request(), DEADLINE_MILLISECONDS)
+  if !finished.succeeded() {
+    return Option<List<Bytes>>.none()
+  }
+  let rows = run Tallies.lines(finished.stdout.asSlice())
+  if rows.length() != count {
+    return Option<List<Bytes>>.none()
+  }
+  return Option<List<Bytes>>.some(move rows)
+}
+
+// The rows the runner prints for `envelopes`, whose tests number `counts`: one run of them all,
+// or, when that fails, one run of each, with `RUNNER_ERROR` for each test of an envelope whose run
+// fails or prints the wrong number of rows.
+effect fn rows(
+  host: &Host,
+  runner: &String,
+  envelopes: &[String],
+  counts: &[usize],
+  directory: string,
+) -> List<Bytes>
+  ! StepFailure
+  ? &mut Allocator {
+  let mut total = usize.ZERO
+  let mut at = usize.ZERO
+  while at < counts.length {
+    total = total + counts[at]
+    at = at + 1
+  }
+  if let Option<List<Bytes>>.Some { value } = move run attempt(
+    host,
+    runner,
+    envelopes,
+    total,
+    directory,
+  ) {
+    return move value
+  }
+  let mut all = List<Bytes>.make()
+  at = usize.ZERO
+  while at < envelopes.length {
+    match move run attempt(
+      host,
+      runner,
+      Slice.view<String>(envelopes, at, 1),
+      counts[at],
+      directory,
+    ) {
+      Option<List<Bytes>>.Some { value } => {
+        let mut one = move value
+        let mut taken = List<Bytes>.make()
+        while let Option<Bytes>.Some { value: row } = one.pop() {
+          run taken.append(move row)
+        }
+        while let Option<Bytes>.Some { value: row } = taken.pop() {
+          run all.append(move row)
+        }
+      }
+      Option<List<Bytes>>.None => {
+        let mut row = usize.ZERO
+        while row < counts[at] {
+          run all.append(run Bytes.copy(b"RUNNER_ERROR"))
+          row = row + 1
+        }
+      }
+    }
+    at = at + 1
+  }
+  return move all
+}
+
+// Compares `rows` with `expected` into `tally`.
+effect fn judge(expected: &[Expected], rows: &[Bytes], tally: &mut Tally) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut at = usize.ZERO
+  while at < expected.length {
+    let wanted: &[u8] = if expected[at].valid {
+      b"VALID"
+    } else {
+      b"INVALID"
+    }
+    let actual = if at < rows.length {
+      rows[at].asSlice()
+    } else {
+      b"MISSING"
+    }
+    if actual == wanted {
+      tally.pass()
+    } else {
+      let mut line = run Line.of(b"FAIL ")
+      run line.text(expected[at].label.asSlice())
+      run line.text(b": expected ")
+      run line.text(wanted)
+      run line.text(b", got ")
+      run line.text(actual)
+      run tally.failed(line.view())
+    }
+    at = at + 1
+  }
+}
+
+// Parses `bytes`, a JSON document named `name`, or fails the task.
+effect fn parsed(bytes: &[u8], name: &[u8]) -> Value
+  ! StepFailure
+  ? &mut Allocator {
+  return match move run Effect.result(Json.parse(bytes)) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError _malformed => {
+        let mut line = run Line.of(name)
+        run line.text(b" is not JSON")
+        run Task.abort(
+          String.fromUtf8(line.view())
+            |> Result<string, InvalidUtf8>.unwrapOr("a fixture is not JSON"),
+        )
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+impl DraftBatch {
+  // Writes the envelopes of the batch to `work`, runs them, and judges the rows.
+  effect fn check(self: &Self, work: &String) -> Tally
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut tally = run Tally.make(self.draft.view())
+    let mut expected = List<Expected>.make()
+    let mut counts = List<usize>.make()
+    let mut envelopes = List<String>.make()
+    let files = self.files.asSlice()
+    let mut at = usize.ZERO
+    while at < files.length {
+      let relative = files[at].view()
+      let original = run FileSystem.readFile(
+        &run Path.make((run joined(self.directory.view(), relative)).view()),
+      )
+      let mut name = run Line.of(String.utf8Bytes(self.draft.view()))
+      run name.text(b"/")
+      run name.text(String.utf8Bytes(relative))
+      let fixture = run parsed(original.asSlice(), name.view())
+      run counts.append(run expectations(&fixture, name.view(), &mut expected))
+      let formats = String.byteLength(relative) >= 16
+        && String.slice(relative, 0, 16) == "optional/format/"
+      let content = self.draft.view() == "draft7" && relative == "optional/content.json"
+      let mut envelope = run Line.of(b"{\"draft\":")
+      run envelope.quoted(String.utf8Bytes(self.draft.view()))
+      run envelope.text(
+        if formats {
+          b",\"assertFormats\":true"
+        } else {
+          b",\"assertFormats\":false"
+        },
+      )
+      run envelope.text(
+        if content {
+          b",\"assertContent\":true"
+        } else {
+          b",\"assertContent\":false"
+        },
+      )
+      run envelope.text(b",\"resources\":")
+      run envelope.text(String.utf8Bytes(self.resources.view()))
+      run envelope.text(b",\"cases\":")
+      run envelope.text(original.asSlice())
+      run envelope.text(b"}")
+      let mut file = run String.copy(work.view())
+      run file.append("/")
+      let mut number = Line.make()
+      run number.decimal(usize.toU64(at))
+      run file.append(String.fromUtf8(number.view()) |> Result<string, InvalidUtf8>.unwrapOr("0"))
+      run file.append(".json")
+      run FileSystem.writeFile(&run Path.make(file.view()), envelope.view())
+      run envelopes.append(move file)
+      at = at + 1
+    }
+    let found = run rows(
+      &self.host,
+      &self.runner,
+      envelopes.asSlice(),
+      counts.asSlice(),
+      work.view(),
+    )
+    run judge(expected.asSlice(), found.asSlice(), &mut tally)
+    return move tally
+  }
+}
+
+impl Step for DraftBatch {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-json-schema-batch")
+    run key.text(self.draft.view())
+    run key.file(&run Deferred<Path>.external(self.runner.view()))
+    run key.text(self.resources.view())
+    let files = self.files.asSlice()
+    let mut at = usize.ZERO
+    while at < files.length {
+      run key.text(files[at].view())
+      run key.file(
+        &run Deferred<Path>.external((run joined(self.directory.view(), files[at].view())).view()),
+      )
+      at = at + 1
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let scratch = run self.host.scratch("silk-json-schema-")
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let work = run text(&scratch.path)
+    let tally = run self.check(&work) |> Effect.provideMut<FileSystem>(&mut files)
+    run FileSystem.releaseIgnored(move scratch) |> Effect.provideMut<FileSystem>(&mut files)
+    run tally.write(&mut make.*)
+  }
+
+  fn memory(self: &Self) -> u64 {
+    return 536870912
+  }
+}
+
+impl ManifestCheck {
+  // Writes the manifest envelope to `work`, runs it, and judges the rows.
+  effect fn check(self: &Self, work: &String) -> Tally
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut tally = run Tally.make("manifest schema")
+    let schema = run FileSystem.readFile(&run Path.make((run self.host.path(SCHEMA)).view()))
+    let fixtures = run FileSystem.readFile(&run Path.make((run self.host.path(CASES)).view()))
+    let cases = run parsed(fixtures.asSlice(), String.utf8Bytes(CASES))
+    let mut expected = List<Expected>.make()
+    run expected.append(
+      Expected { label: run Bytes.copy(b"metaschema/manifest.schema.json"), valid: true },
+    )
+    let mut envelope = run Line.of(
+      b"{\"draft\":\"draft2020-12\",\"assertFormats\":false,\"assertContent\":false,\"resources\":[],\"cases\":[{\"schema\":{\"$ref\":\"https://json-schema.org/draft/2020-12/schema\"},\"tests\":[{\"data\":",
+    )
+    run envelope.text(schema.asSlice())
+    run envelope.text(b"}]},{\"schema\":")
+    run envelope.text(schema.asSlice())
+    run envelope.text(b",\"tests\":[")
+    let manifests = self.manifests.asSlice()
+    let mut at = usize.ZERO
+    while at < manifests.length {
+      if at > 0 {
+        run envelope.text(b",")
+      }
+      let source = run FileSystem.readFile(
+        &run Path.make((run self.host.path(manifests[at].view())).view()),
+      )
+      run envelope.text(b"{\"manifestToml\":")
+      run envelope.quoted(source.asSlice())
+      run envelope.text(b"}")
+      let mut label = run Line.of(b"repository/")
+      run label.text(String.utf8Bytes(manifests[at].view()))
+      run expected.append(Expected { label: move label.bytes, valid: true })
+      at = at + 1
+    }
+    at = usize.ZERO
+    while let Option<&Value>.Some { value: case } = Json.item(&cases, at) {
+      run envelope.text(b",{\"manifestToml\":")
+      run envelope.quoted(
+        String.utf8Bytes(Json.asString(Json.field(case, "toml")) |> Option<string>.unwrapOr("")),
+      )
+      run envelope.text(b"}")
+      let flag = match Json.field(case, "structural") {
+        Option<&Value>.Some { value } => value
+        Option<&Value>.None => match Json.field(case, "valid") {
+          Option<&Value>.Some { value } => value
+          Option<&Value>.None => run Task.abort("a manifest fixture has no valid")
+        }
+      }
+      let valid = match &flag.* {
+        Value.Bool { value } => value
+        _ => run Task.abort("a manifest fixture's valid is not a boolean")
+      }
+      let mut label = run Line.of(b"fixture/")
+      run label.text(
+        String.utf8Bytes(Json.asString(Json.field(case, "name")) |> Option<string>.unwrapOr("")),
+      )
+      run expected.append(Expected { label: move label.bytes, valid: valid })
+      at = at + 1
+    }
+    if at == 0 || manifests.length == 0 {
+      run Task.abort("the manifest schema check found no tracked manifest or no manifest fixture")
+    }
+    run envelope.text(b"]}]}")
+    let file = run joined(work.view(), "manifests.json")
+    run FileSystem.writeFile(&run Path.make(file.view()), envelope.view())
+    let mut envelopes = List<String>.make()
+    run envelopes.append(move file)
+    let mut counts = List<usize>.make()
+    run counts.append(expected.length())
+    let found = run rows(
+      &self.host,
+      &self.runner,
+      envelopes.asSlice(),
+      counts.asSlice(),
+      work.view(),
+    )
+    run judge(expected.asSlice(), found.asSlice(), &mut tally)
+    return move tally
+  }
+}
+
+impl Step for ManifestCheck {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-manifest-schema")
+    run key.file(&run Deferred<Path>.external(self.runner.view()))
+    run key.file(&run Deferred<Path>.external((run self.host.path(SCHEMA)).view()))
+    run key.file(&run Deferred<Path>.external((run self.host.path(CASES)).view()))
+    let manifests = self.manifests.asSlice()
+    let mut at = usize.ZERO
+    while at < manifests.length {
+      run key.text(manifests[at].view())
+      run key.file(&run Deferred<Path>.external((run self.host.path(manifests[at].view())).view()))
+      at = at + 1
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let scratch = run self.host.scratch("silk-manifest-schema-")
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let work = run text(&scratch.path)
+    let tally = run self.check(&work) |> Effect.provideMut<FileSystem>(&mut files)
+    run FileSystem.releaseIgnored(move scratch) |> Effect.provideMut<FileSystem>(&mut files)
+    run tally.write(&mut make.*)
+  }
+
+  fn memory(self: &Self) -> u64 {
+    return 536870912
+  }
+}
+
+// The tracked `silk.toml` files of the checkout, from the repository root.
+effect fn manifests(checkout: &Checkout) -> List<String>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut found = List<String>.make()
+  let selected = run checkout.select(b"", b"silk.toml")
+  let indexes = selected.asSlice()
+  let mut at = usize.ZERO
+  while at < indexes.length {
+    let path = checkout.files.asSlice()[indexes[at]].path.asSlice()
+    let named = path.length == 9 || (path.length > 9 && path[path.length - 10] == '/')
+    if named {
+      if let Result<String, InvalidUtf8>.Success { value } = run String.copyUtf8(path) {
+        run found.append(move value)
+      }
+    }
+    at = at + 1
+  }
+  return move found
+}
+
+impl JsonSchemaSuite {
+  /// Runs the suite's five drafts and the manifest check with the runner built by `compiler`,
+  /// linked by `clang`, both written relative to the directory the task was typed in; with a
+  /// nonempty `suite`, from that checkout of the suite at [`REVISION`] instead of the download.
+  ///
+  /// # Errors
+  ///
+  /// [`TaskError`] when a case fails, when fewer than [`FLOOR`] suite cases were judged, or when
+  /// the runner cannot be built.
+  pub effect fn check(compiler: &[u8], clang: &[u8], suite: &[u8]) -> ()
+    ! StepFailure | BuildError
+    ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+    let host = run Host.locate(compiler, clang, false)
+    let runner = run Step.register(run Runner.make(&host, PACKAGE, "src/main.silk", "none"))
+    let mut prepare = run (run Build.make()).addStep(move runner, Runners.OUTPUT)
+    if suite.length == 0 {
+      let download = run Step.register(
+        run Pinned.make(ARCHIVE, ARCHIVE_SHA256, "suite.tar.gz", true),
+      )
+      let current = move prepare
+      prepare = run current.addStep(move download, Downloads.OUTPUT)
+    }
+    let prepared = run Build.parallelism(move prepare, NativeThread.processorCount()).compile()
+    let artifacts = prepared.artifacts.asSlice()
+    let runnerPath = run text(&artifacts[0].path)
+    let root = if suite.length == 0 {
+      let mut name = run String.copy("JSON-Schema-Test-Suite-")
+      run name.append(REVISION)
+      run Path.join(&artifacts[1].path, name.view())
+    } else {
+      let base = run Task.invocationDirectory()
+      if suite[0] == '/' {
+        run Path.fromBytes(suite)
+      } else {
+        run Path.resolveBytes(&base, suite)
+      }
+    }
+    let remote = run resources(&run Path.join(&root, "remotes"))
+    let checkout = run Checkout.current()
+    let mut build = run Build.make()
+    let mut at = usize.ZERO
+    while at < DRAFTS.length {
+      let mut relative = run String.copy("tests/")
+      run relative.append(DRAFTS[at])
+      let directory = run Path.join(&root, relative.view())
+      let mut fixtures = run Tree.files(&directory, b".json")
+      let mut batches = List<List<String>>.make()
+      let mut batch = usize.ZERO
+      while batch < BATCHES {
+        run batches.append(List<String>.make())
+        batch = batch + 1
+      }
+
+      // Fixtures directly in the draft's directory come first, then the optional ones.
+      let mut ordered = List<String>.make()
+      let mut optional = List<String>.make()
+      while let Option<String>.Some { value } = fixtures.pop() {
+        let bytes = value.ownedUtf8Bytes()
+        let mut nested = false
+        let mut scan = usize.ZERO
+        while scan < bytes.length {
+          nested = nested || bytes[scan] == '/'
+          scan = scan + 1
+        }
+        if nested {
+          run optional.append(move value)
+        } else {
+          run ordered.append(move value)
+        }
+      }
+      while let Option<String>.Some { value } = optional.pop() {
+        run ordered.append(move value)
+      }
+      let listed = ordered.asSlice()
+      if listed.length == 0 {
+        let mut message = run String.copy("the JSON Schema suite has no fixtures for ")
+        run message.append(DRAFTS[at])
+        run Task.abort(message.view())
+      }
+      let mut index = listed.length
+      while index > 0 {
+        index = index - 1
+        let mut slots = batches.asMutSlice()
+        run slots[index % BATCHES].append(run String.copy(listed[index].view()))
+      }
+      let directoryText = run text(&directory)
+      while let Option<List<String>>.Some { value: files } = batches.pop() {
+        if files.length() == 0 {
+          continue
+        }
+        let step = run Step.register(
+          DraftBatch {
+            host: run host.copy(),
+            runner: run String.copy(runnerPath.view()),
+            directory: run String.copy(directoryText.view()),
+            draft: run String.copy(DRAFTS[at]),
+            files: move files,
+            resources: run String.copy(remote.view()),
+          },
+        )
+        let current = move build
+        build = run current.addStep(move step, Tallies.VERDICT)
+      }
+      at = at + 1
+    }
+    let manifest = run Step.register(
+      ManifestCheck {
+        host: run host.copy(),
+        runner: run String.copy(runnerPath.view()),
+        manifests: run manifests(&checkout),
+      },
+    )
+    let current = move build
+    build = run current.addStep(move manifest, Tallies.VERDICT)
+    let built = run Build.parallelism(move build, NativeThread.processorCount()).compile()
+    let mut report = Report.make()
+    let verdicts = built.artifacts.asSlice()
+    at = usize.ZERO
+    while at < verdicts.length {
+      run report.add((run FileSystem.readFile(&verdicts[at].path)).asSlice())
+      at = at + 1
+    }
+    run report.finish("the JSON Schema Test Suite and the manifest schema", FLOOR)
+  }
+}

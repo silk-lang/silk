@@ -34,10 +34,10 @@ Each runner also checks the row count of its file, so a truncated download fails
 
 ## Script itemization against ICU
 
-`check-unicode-itemization` compares `silk.text.script_itemization` with the ICU 78.1 ScriptRun sample. It needs a C++17 compiler, `pkg-config` and the ICU development files (`libicu-dev` on Debian and Ubuntu). It downloads the two pinned sample files to `build/unicode/reference`.
+The `ci` package's `conformance itemization` task compares `silk.text.script_itemization`, as `src/itemization_reference.silk` prints it, with the ICU release-78.1 ScriptRun sample, built through `unicode-itemization-reference.cpp` against the installed ICU. It needs a C++17 compiler (`CXX`, or `c++` on `PATH`), `pkg-config` and the ICU development files (`libicu-dev` on Debian and Ubuntu). It downloads the two SHA-256-pinned sample files once into its step cache. From the repository root, with the compiler to test:
 
 ```sh
-SILK=silk SILK_STDLIB=$PWD/stdlib integration/unicode-conformance/check-unicode-itemization
+silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never conformance itemization --compiler "$(command -v silkc)" --clang "$(command -v clang)"
 ```
 
 The sample uses the primary Script property and not Script_Extensions, so a few cases differ on purpose. The script lists each one with its reason, and fails if either side changes.

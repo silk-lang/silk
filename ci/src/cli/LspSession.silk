@@ -1,0 +1,689 @@
+//! A language server the `lsp` groups talk to: `silk lsp` started with its standard input and
+//! output connected to this process, exchanging JSON-RPC messages framed with a `Content-Length`
+//! header as the Language Server Protocol frames them. Its standard error goes to a file.
+
+// This module names Linux and macOS host functions, so it builds for those hosts only.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import release.JsonText
+  import silk.collections.bytes { Bytes }
+  import silk.collections.list { List }
+  import silk.collections.slice { Slice }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.json.scanner { JsonError }
+  import silk.json.value { Json, Value }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.num.i64
+  import silk.num.u8
+  import silk.num.usize
+  import silk.platform.native.clock { NativeClock }
+  import silk.system.child_process { ProcessRequest }
+  import silk.system.filesystem { Path }
+  import silk.system.subprocess {
+    ExitStatus,
+    ExitWatch,
+    PipeTransfer,
+    SpawnOptions,
+    Stdio,
+    Subprocess,
+    SubprocessError
+  }
+  import silk.text.string { String }
+  import silk.time.mark { Mark }
+
+  /// How long the session waits for one message, or for the server to exit: two minutes. A claim
+  /// never depends on how long anything took; the deadline only keeps a hung server from holding
+  /// the run.
+  pub const DEADLINE_MILLISECONDS: i64 = 120000
+
+  /// One message the server sent: its JSON text and its parsed value.
+  pub struct Message {
+    /// The JSON text, for a failure report.
+    pub text: Bytes,
+    /// The parsed message.
+    pub value: Value,
+  }
+
+  impl Message {
+    /// The member `name` of the message, such as `result` or `params`.
+    pub fn field<'a>(self: &'a Self, name: string) -> Option<&'a Value> {
+      return Json.field(&self.value, name)
+    }
+
+    /// The message's `method`, or empty text for a response.
+    pub fn method<'a>(self: &'a Self) -> string<'a> {
+      return Json.asString(Json.field(&self.value, "method")) |> Option<string<'a>>.unwrapOr("")
+    }
+  }
+
+  /// A running language server and what it sent that was not read yet.
+  pub struct LspSession {
+    pid: i32,
+    // The write end of the server's standard input, or -1 once it is closed.
+    input: i32,
+    // The read end of the server's standard output.
+    output: i32,
+    watch: ExitWatch,
+    // What the server sent that does not yet make a whole message.
+    pending: Bytes,
+    // Whether the server closed its standard output.
+    ended: bool,
+    // How the server ended, once it did.
+    status: Option<ExitStatus>,
+  }
+
+  effect fn millisecondsSince(start: Mark) -> i64 {
+    let now = run NativeClock.now()
+    return now.since(start).toMilliseconds() |> Option<i64>.unwrapOr(0)
+  }
+
+  fn lower(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' {
+      return byte + 32
+    }
+    return byte
+  }
+
+  // The value of the `Content-Length` header among `headers`, compared without case, or none.
+  fn contentLength(headers: &[u8]) -> Option<usize> {
+    let name = b"content-length:"
+    let mut at = usize.ZERO
+    while at + name.length <= headers.length {
+      let mut same = true
+      let mut index = usize.ZERO
+      while same && index < name.length {
+        same = lower(headers[at + index]) == name[index]
+        index = index + 1
+      }
+      if same && (at == 0 || headers[at - 1] == '\n') {
+        let mut cursor = at + name.length
+        while cursor < headers.length && headers[cursor] == ' ' {
+          cursor = cursor + 1
+        }
+        let start = cursor
+        let mut value = usize.ZERO
+        while cursor < headers.length && headers[cursor] >= '0' && headers[cursor] <= '9' {
+          value = value * 10 + u8.toUsize(headers[cursor] - '0')
+          cursor = cursor + 1
+        }
+        if cursor == start {
+          return Option<usize>.none()
+        }
+        return Option<usize>.some(value)
+      }
+      at = at + 1
+    }
+    return Option<usize>.none()
+  }
+
+  // The index of the blank line `\r\n\r\n` in `text`, or none.
+  fn headerEnd(text: &[u8]) -> Option<usize> {
+    let mut at = usize.ZERO
+    while at + 4 <= text.length {
+      if Slice.view<u8>(text, at, 4) == b"\r\n\r\n" {
+        return Option<usize>.some(at)
+      }
+      at = at + 1
+    }
+    return Option<usize>.none()
+  }
+
+  impl LspSession {
+    /// Starts `request` with its standard input and output connected to the session and its
+    /// standard error written to `log`; none when it cannot start.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn start(request: &ProcessRequest, log: &Path) -> Option<LspSession>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut options = SpawnOptions.make()
+      run options.setStdio(0, Stdio.pipe())
+      run options.setStdio(1, Stdio.pipe())
+      run options.setStdio(2, run Stdio.toFile(log, false))
+      let spawned = run Effect.result(Subprocess.spawn(request, &options))
+      let mut child = match move spawned {
+        Result<Subprocess, SubprocessError | OutOfMemoryError>.Success { value } => move value
+        Result<Subprocess, SubprocessError | OutOfMemoryError>.Failure {
+          error
+        } => match move error {
+          SubprocessError _ => {
+            return Option<LspSession>.none()
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      let input = child.takePipe(0) |> Option<i32>.unwrapOr(-1)
+      let output = child.takePipe(1) |> Option<i32>.unwrapOr(-1)
+      let pid = child.pid()
+      let watch = match move run Effect.result(ExitWatch.open(pid)) {
+        Result<ExitWatch, SubprocessError>.Success { value } => move value
+        Result<ExitWatch, SubprocessError>.Failure { .. } => {
+          drop run Effect.result(Subprocess.kill(pid, 9))
+          return Option<LspSession>.none()
+        }
+      }
+      return Option<LspSession>.some(
+        LspSession {
+          pid: pid,
+          input: input,
+          output: output,
+          watch: move watch,
+          pending: Bytes.make(),
+          ended: output < 0,
+          status: Option<ExitStatus>.none(),
+        },
+      )
+    }
+
+    // Reads what the server has written into `pending`; answers whether it read anything.
+    effect fn drain(self: &mut Self) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut buffer: [u8; 65536] = [0; 65536]
+      let mut progressed = false
+      while !self.ended {
+        match move run Effect.result(Subprocess.readPipe(self.output, &mut buffer)) {
+          Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+            PipeTransfer.Bytes { count } => {
+              if count == 0 {
+                self.ended = true
+              } else {
+                run self.pending.append(Slice.view<u8>(&buffer, 0, count))
+                progressed = true
+              }
+            }
+            PipeTransfer.Ended => {
+              self.ended = true
+            }
+            PipeTransfer.WouldBlock => {
+              return progressed
+            }
+          }
+          Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+            self.ended = true
+          }
+        }
+      }
+      return progressed
+    }
+
+    /// Sends `message`, a JSON text, framed with its `Content-Length`; answers false when the
+    /// server's input is closed or it stopped reading before the deadline.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn send(self: &mut Self, message: &[u8]) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if self.input < 0 {
+        return false
+      }
+      let mut framed = run Bytes.copy(b"Content-Length: ")
+      let mut digits = Bytes.make()
+      let mut length = message.length
+      while true {
+        let digit: [u8; 1] = [usize.toU8(length % 10) + '0']
+        run digits.append(&digit)
+        length = length / 10
+        if length == 0 {
+          break
+        }
+      }
+      let held = digits.asSlice()
+      let mut at = held.length
+      while at > 0 {
+        at = at - 1
+        run framed.append(Slice.view<u8>(held, at, 1))
+      }
+      run framed.append(b"\r\n\r\n")
+      run framed.append(message)
+      let bytes = framed.asSlice()
+      let started = run NativeClock.now()
+      let mut written = usize.ZERO
+      while written < bytes.length {
+        let rest = Slice.view<u8>(bytes, written, bytes.length - written)
+        match move run Effect.result(Subprocess.writePipe(self.input, rest)) {
+          Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+            PipeTransfer.Bytes { count } => {
+              written = written + count
+            }
+            PipeTransfer.Ended => {
+              return false
+            }
+            PipeTransfer.WouldBlock => {
+              // The server may be blocked writing to this process; read it while waiting.
+              if !run self.drain() {
+                drop Subprocess.waitReadable(self.output, 10)
+              }
+              if (run millisecondsSince(started)) > DEADLINE_MILLISECONDS {
+                return false
+              }
+            }
+          }
+          Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+            return false
+          }
+        }
+      }
+      return true
+    }
+
+    /// The next message the server sends; none once its output ends, after the deadline, or when
+    /// the message is not JSON.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn receive(self: &mut Self) -> Option<Message>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let started = run NativeClock.now()
+      while true {
+        let held = self.pending.asSlice()
+        if let Option<usize>.Some { value: end } = headerEnd(held) {
+          let length = match contentLength(Slice.view<u8>(held, 0, end)) {
+            Option<usize>.Some { value } => value
+            Option<usize>.None => {
+              return Option<Message>.none()
+            }
+          }
+          if held.length >= end + 4 + length {
+            let text = run Bytes.copy(Slice.view<u8>(held, end + 4, length))
+            let rest = run Bytes.copy(
+              Slice.view<u8>(held, end + 4 + length, held.length - end - 4 - length),
+            )
+            self.pending = move rest
+            return match move run Effect.result(Json.parse(text.asSlice())) {
+              Result<Value, JsonError | OutOfMemoryError>.Success { value } => Option<Message>.some(
+                Message { text: move text, value: move value },
+              )
+              Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+                JsonError _ => Option<Message>.none()
+                OutOfMemoryError exhausted => {
+                  fail move exhausted
+                }
+              }
+            }
+          }
+        }
+        if self.ended || (run millisecondsSince(started)) > DEADLINE_MILLISECONDS {
+          return Option<Message>.none()
+        }
+        if !run self.drain() {
+          drop Subprocess.waitReadable(self.output, 50)
+        }
+      }
+      return Option<Message>.none()
+    }
+
+    /// Closes the server's standard input, as an editor that goes away without `exit` does.
+    pub fn closeInput(self: &mut Self) -> () {
+      if self.input >= 0 {
+        Subprocess.closeDescriptor(self.input)
+        self.input = -1
+      }
+    }
+
+    /// The server's exit status once it exits, reading what it sends meanwhile; none when a signal
+    /// ended it or it did not exit before the deadline.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn exitStatus(self: &mut Self) -> Option<i32>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let started = run NativeClock.now()
+      while self.status.isNone() {
+        if Subprocess.waitReadable(self.watch.descriptor(), 0) {
+          let collected = run Effect.result(self.watch.collect())
+          self.status = match move collected {
+            Result<ExitStatus, SubprocessError>.Success { value } => Option<ExitStatus>.some(value)
+            Result<ExitStatus, SubprocessError>.Failure { .. } => Option<ExitStatus>.some(
+              ExitStatus { signaled: true, code: 0, signal: 0 },
+            )
+          }
+          break
+        }
+        if (run millisecondsSince(started)) > DEADLINE_MILLISECONDS {
+          return Option<i32>.none()
+        }
+        if !run self.drain() {
+          drop Subprocess.waitReadable(self.watch.descriptor(), 50)
+        }
+      }
+      return match self.status {
+        Option<ExitStatus>.Some { value } => if value.signaled {
+          Option<i32>.none()
+        } else {
+          Option<i32>.some(value.code)
+        }
+        Option<ExitStatus>.None => Option<i32>.none()
+      }
+    }
+
+    /// Stops the server if it still runs, reaps it, and closes the session's descriptors.
+    pub effect fn stop(self: LspSession) -> () {
+      let mut session = move self
+      if session.status.isNone() {
+        drop run Effect.result(Subprocess.kill(session.pid, 9))
+        drop run Effect.result(session.watch.collect())
+      }
+      session.closeInput()
+      if session.output >= 0 {
+        Subprocess.closeDescriptor(session.output)
+      }
+      drop session
+    }
+  }
+
+  /// Appends `text` as a quoted JSON string.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn quoted(out: &mut Bytes, text: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run JsonText.appendString(&mut out.*, text)
+  }
+
+  /// `template` with each `$` replaced by the next of `values` as a quoted JSON string, and each `#`
+  /// by the next of `values` as it is, for a number or a JSON value.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn filled(template: string, values: &[string]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let text = String.utf8Bytes(template)
+    let mut out = Bytes.make()
+    let mut next = usize.ZERO
+    let mut at = usize.ZERO
+    while at < text.length {
+      let byte = text[at]
+      if (byte == '$' || byte == '#') && next < values.length {
+        if byte == '$' {
+          run quoted(&mut out, values[next])
+        } else {
+          run out.append(String.utf8Bytes(values[next]))
+        }
+        next = next + 1
+      } else {
+        run out.append(Slice.view<u8>(text, at, 1))
+      }
+      at = at + 1
+    }
+    return move out
+  }
+
+  /// Whether `value` is there and equals the JSON text `expected`, as [`Json.equal`] compares.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn equals(value: Option<&Value>, expected: &[u8]) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let parsed = match move run Effect.result(Json.parse(expected)) {
+      Result<Value, JsonError | OutOfMemoryError>.Success { value: document } => move document
+      Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+        JsonError _ => {
+          return false
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    return match value {
+      Option<&Value>.Some { value: present } => Json.equal(present, &parsed)
+      Option<&Value>.None => false
+    }
+  }
+
+  impl LspSession {
+    /// Sends the notification `method` with the JSON `params`; answers false as [`LspSession.send`]
+    /// does.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn notify(self: &mut Self, method: string, params: &[u8]) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut text = run Bytes.copy(b"{\"jsonrpc\":\"2.0\",\"method\":")
+      run quoted(&mut text, method)
+      run text.append(b",\"params\":")
+      run text.append(params)
+      run text.append(b"}")
+      return run self.send(text.asSlice())
+    }
+
+    /// Sends the request `method` with the JSON `id` and the JSON `params`, or no params when
+    /// `params` is empty; answers false as [`LspSession.send`] does.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn call(self: &mut Self, id: string, method: string, params: &[u8]) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut text = run Bytes.copy(b"{\"jsonrpc\":\"2.0\",\"id\":")
+      run text.append(String.utf8Bytes(id))
+      run text.append(b",\"method\":")
+      run quoted(&mut text, method)
+      if params.length > 0 {
+        run text.append(b",\"params\":")
+        run text.append(params)
+      }
+      run text.append(b"}")
+      return run self.send(text.asSlice())
+    }
+
+    /// Sends the response with the JSON `id` and the JSON `result` to a request of the server;
+    /// answers false as [`LspSession.send`] does.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn respond(self: &mut Self, id: string, result: &[u8]) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut text = run Bytes.copy(b"{\"jsonrpc\":\"2.0\",\"id\":")
+      run text.append(String.utf8Bytes(id))
+      run text.append(b",\"result\":")
+      run text.append(result)
+      run text.append(b"}")
+      return run self.send(text.asSlice())
+    }
+
+    /// Reads messages until the response whose `id` is the JSON `id` and answers it, adding every
+    /// message before it to `before`; none as [`LspSession.receive`] gives none.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn until(self: &mut Self, id: string, before: &mut List<Message>) -> Option<Message>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      while true {
+        let message = match move run self.receive() {
+          Option<Message>.Some { value } => move value
+          Option<Message>.None => {
+            return Option<Message>.none()
+          }
+        }
+        if message.method() == "" && run equals(message.field("id"), String.utf8Bytes(id)) {
+          return Option<Message>.some(move message)
+        }
+        run before.append(move message)
+      }
+      return Option<Message>.none()
+    }
+
+    /// The last diagnostics published for `uri` at `version` (a negative `version` for a closed
+    /// document, published with no version) among `read`, or else the next ones the server
+    /// publishes; none as [`LspSession.receive`] gives none.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn diagnostics(
+      self: &mut Self,
+      uri: string,
+      version: i64,
+      read: &[Message],
+    ) -> Option<Message>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut at = read.length
+      while at > 0 {
+        at = at - 1
+        if published(&read[at], uri, version) {
+          return Option<Message>.some(
+            Message {
+              text: run Bytes.copy(read[at].text.asSlice()),
+              value: run Json.copy(&read[at].value),
+            },
+          )
+        }
+      }
+      while true {
+        let message = match move run self.receive() {
+          Option<Message>.Some { value } => move value
+          Option<Message>.None => {
+            return Option<Message>.none()
+          }
+        }
+        if published(&message, uri, version) {
+          return Option<Message>.some(move message)
+        }
+      }
+      return Option<Message>.none()
+    }
+  }
+
+  /// Whether `message` publishes the diagnostics of `uri` at `version`, or with no version when
+  /// `version` is negative.
+  pub fn published(message: &Message, uri: string, version: i64) -> bool {
+    if message.method() != "textDocument/publishDiagnostics" {
+      return false
+    }
+    let params = message.field("params")
+    match Json.asString(Json.fieldAt(params, "uri")) {
+      Option<string>.Some { value } => {
+        if value != uri {
+          return false
+        }
+      }
+      Option<string>.None => {
+        return false
+      }
+    }
+    return match Json.asI64(Json.fieldAt(params, "version")) {
+      Option<i64>.Some { value } => value == version
+      Option<i64>.None => version < 0
+    }
+  }
+
+  /// The diagnostics a `publishDiagnostics` message holds, separated by `, `: each as
+  /// `<line>:<character>-<line>:<character> <code>` with its range's start and end when `ranged`,
+  /// otherwise as `<line> <code>` with its start line.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn summary(message: &Message, ranged: bool) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut text = Bytes.make()
+    let list = Json.fieldAt(message.field("params"), "diagnostics")
+    let mut at = usize.ZERO
+    while true {
+      let entry = match list {
+        Option<&Value>.Some { value } => Json.item(value, at)
+        Option<&Value>.None => Option<&Value>.none()
+      }
+      let diagnostic = match entry {
+        Option<&Value>.Some { value } => value
+        Option<&Value>.None => {
+          break
+        }
+      }
+      if at > 0 {
+        run text.append(b", ")
+      }
+      at = at + 1
+      let range = Json.field(diagnostic, "range")
+      let start = Json.fieldAt(range, "start")
+      let end = Json.fieldAt(range, "end")
+      run number(&mut text, Json.asI64(Json.fieldAt(start, "line")))
+      if ranged {
+        run text.append(b":")
+        run number(&mut text, Json.asI64(Json.fieldAt(start, "character")))
+        run text.append(b"-")
+        run number(&mut text, Json.asI64(Json.fieldAt(end, "line")))
+        run text.append(b":")
+        run number(&mut text, Json.asI64(Json.fieldAt(end, "character")))
+      }
+      run text.append(b" ")
+      run text.append(
+        String.utf8Bytes(
+          Json.asString(Json.field(diagnostic, "code")) |> Option<string>.unwrapOr("?"),
+        ),
+      )
+    }
+    return move text
+  }
+
+  /// The codes of the diagnostics a `publishDiagnostics` message holds, separated by `,`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn codes(message: &Message) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut text = Bytes.make()
+    let list = Json.fieldAt(message.field("params"), "diagnostics")
+    let mut at = usize.ZERO
+    while true {
+      let entry = match list {
+        Option<&Value>.Some { value } => Json.item(value, at)
+        Option<&Value>.None => Option<&Value>.none()
+      }
+      let diagnostic = match entry {
+        Option<&Value>.Some { value } => value
+        Option<&Value>.None => {
+          break
+        }
+      }
+      if at > 0 {
+        run text.append(b",")
+      }
+      at = at + 1
+      run text.append(
+        String.utf8Bytes(
+          Json.asString(Json.field(diagnostic, "code")) |> Option<string>.unwrapOr("?"),
+        ),
+      )
+    }
+    return move text
+  }
+
+  effect fn number(text: &mut Bytes, value: Option<i64>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let held = match value {
+      Option<i64>.Some { value: number } => number
+      Option<i64>.None => {
+        run text.append(b"?")
+        return ()
+      }
+    }
+    if held < 0 {
+      run text.append(b"-")
+      run number(&mut text.*, Option<i64>.some(0 - held))
+      return ()
+    }
+    if held >= 10 {
+      run number(&mut text.*, Option<i64>.some(held / 10))
+    }
+    let digit: [u8; 1] = [i64.wrappingToU8(held % 10) + '0']
+    run text.append(&digit)
+  }
+}

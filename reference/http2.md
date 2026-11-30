@@ -101,6 +101,8 @@ obsolete PRIORITY frame is validated and ignored; RFC 9113 does not require a pr
 The native corpus covers RFC HPACK request and response sequences, every Huffman symbol, malformed
 encodings, fragmented frames, multiplexing, flow control, push, trailers, CONNECT, reset races,
 SETTINGS acknowledgment races, and protocol errors. The native interoperability fixture checks
-both client/server directions against Node/nghttp2, authenticated TLS with `h2` ALPN, and rejection
-of an ALPN mismatch. Selfhost CI also runs all 147 strict h2spec 2.6.0 tests. Because h2spec targets
-RFC 7540, separate corpus cases cover changed RFC 9113 rules, including server ENABLE_PUSH = 0.
+both client/server directions against Node/nghttp2, authenticated TLS with `h2` ALPN, and that the
+client refuses a TLS server that negotiates no ALPN (OpenSSL `s_server`). curl checks
+`silk.http.serve` over HTTP/1.1 and HTTP/2 on one port. Selfhost CI also runs all 147 strict h2spec
+2.6.0 tests. Because h2spec targets RFC 7540, separate corpus cases cover changed RFC 9113 rules,
+including server ENABLE_PUSH = 0.
