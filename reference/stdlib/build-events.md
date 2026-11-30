@@ -20,6 +20,11 @@ sequence of values with nothing between them.
 Each event is appended with one write, so the events of several processes that share the file,
 such as the members of a workspace built side by side, do not mix inside a value.
 
+A package with a tasks program builds through it: the tasks program reports itself as the unit
+`<package> tasks`, and each compilation its build graph runs reports under the name of the
+package it builds, `<package>` for an artifact and `<package> tests` for its tests, to the same
+file.
+
 ## Gotchas
 - The compiler never truncates the file. Remove it before a command to see only that command.
 - A unit that was already built reports [`BuildEvent.Finished`](#BuildEvent.Finished) with no [`BuildEvent.Phase`](#BuildEvent.Phase)
