@@ -21,7 +21,7 @@ identical object bytes in debug and release, on native targets and WebAssembly. 
 ordinary rules for evaluating user expressions still apply. Ambient operations return
 `()` and their bodies obey the [ambient service rules](requirements-and-services.md#amb-002--running-an-ambient-operation).
 
-[Object comparison](../.github/scripts/measure-trace-off.sh) · [Observations in a plain function](../corpus/native/trace-plain-fn/main.silk)
+[Object comparison](../ci/src/checks/TraceOff.silk) · [Observations in a plain function](../corpus/native/trace-plain-fn/main.silk)
 
 ## TRACE-002. Function spans
 
