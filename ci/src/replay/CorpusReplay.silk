@@ -1,0 +1,264 @@
+//! The `replay corpus` task: replays a trivia edit and its undo with `silk check --replay
+//! --differential` on every invalid corpus program and every native one with imports, the
+//! programs whose diagnostics or module graph a replay can get wrong. A single-module program that
+//! checks clean has nothing a trivia edit can invalidate differently.
+//!
+//! Each program is one cached build step under `build/ci/replay-corpus` at the repository root,
+//! and the steps run concurrently, up to the processor count. A program whose inputs did not
+//! change is not checked again; a program that failed is never reused, so the next run tries it
+//! again.
+
+import replay.Line { Line }
+import replay.ProgramReplay { ProgramReplay, Status, OUTPUT_FILE, STATUS_FILE }
+import replay.ReplayError { ReplayError }
+import replay.Repository { Repository }
+import silk.build.fingerprint as Fingerprint
+import silk.build.step { Runner, Step, StepFailure, StepHandle, recordDirectory }
+import silk.collections.list { List }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread_native { SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.usize
+import silk.system.filesystem { FileSystem, Path }
+import silk.system.host_input { HostInput }
+import silk.system.system_info { SystemInfo, SystemInfoError }
+import silk.system.system_info_native { OsSystemInfo }
+import silk.text.string { InvalidUtf8, String }
+
+/// The memory one program's check may take, which bounds how many run at once with the processor
+/// count: 1 GiB.
+const STEP_MEMORY: u64 = 1073741824
+
+/// Replays every selected corpus program with the compiler `compiler`, prints each program that
+/// did not pass with its status and a summary, and fails when a replay failed.
+///
+/// # Details
+///
+/// A program is selected when it is in `corpus/invalid`, or in `corpus/native` with an `imports`
+/// directory. Its `main.silk` and the files of `imports` become a one-module package checked with
+/// the repository's standard library. A program with no line that can carry the edit is skipped,
+/// and one whose profile assembly refuses it before the replay starts is counted apart, since it
+/// never reaches a store. Failed programs' outputs are printed and their cached results removed.
+///
+/// # Errors
+///
+/// - `ReplayError` when a replay failed, when fewer than half of the programs replayed, which
+///   means the replay broke for nearly every program, or when the corpus cannot be read.
+/// - `SystemInfoError` when the processor count cannot be read.
+/// - The step failures, spawn errors and cancellations of the build runner.
+pub effect fn replay(compiler: string) -> ()
+  ! ReplayError | SystemInfoError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let root = run Repository.root()
+  let compilerPath = run Repository.userPath(compiler)
+  let stdlib = run Path.join(&root, "stdlib")
+  let corpus = run Path.join(&root, "corpus")
+  let compilerText = run text(&compilerPath)
+  let stdlibText = run text(&stdlib)
+  let mut handles = List<StepHandle>.make()
+  let mut labels = List<String>.make()
+  let kinds = ["native", "invalid"]
+  let mut at = usize.ZERO
+  while at < kinds.length {
+    let directory = run Path.join(&corpus, kinds[at])
+    let names = run programNames(&directory, kinds[at] == "native")
+    let listed = names.asSlice()
+    let mut index = usize.ZERO
+    while index < listed.length {
+      let program = run Path.join(&directory, listed[index].view())
+      run handles.append(
+        run Step.register(
+          ProgramReplay {
+            kind: run String.copy(kinds[at]),
+            name: run String.copy(listed[index].view()),
+            directory: run String.copy(run text(&program)),
+            compiler: run String.copy(compilerText),
+            stdlib: run String.copy(stdlibText),
+          },
+        ),
+      )
+      let mut label = run Line.of(kinds[at])
+      run label.put("/")
+      run label.put(listed[index].view())
+      run labels.append(move label.text)
+      index = index + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  if handles.length() == usize.ZERO {
+    fail run ReplayError.of(&["the corpus has no program to replay"])
+  }
+  let runner = run runnerFor(&root, &compilerPath, &stdlib)
+  let execution = run runner.execute(handles.asSlice(), true)
+  return run report(execution.outputs.asSlice(), labels.asSlice())
+}
+
+// Prints every program that did not pass and a summary, forgets the outputs of failed programs so
+// the next run replays them again, and fails unless every program passed or was set apart and at
+// least half replayed.
+effect fn report(outputs: &[Path], labels: &[String]) -> ()
+  ! ReplayError | StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  if outputs.length != labels.length {
+    fail run ReplayError.of(&["the runner answered a different number of results than programs"])
+  }
+  let statuses = [Status.Ok, Status.Skipped, Status.Refused, Status.Failed]
+  let mut counts: [u64; 4] = [0, 0, 0, 0]
+  let mut failed = List<usize>.make()
+  let mut at = usize.ZERO
+  while at < outputs.length {
+    let written = run FileSystem.readFile(&run Path.join(&outputs[at], STATUS_FILE))
+    let status = match String.fromUtf8(written.asSlice()) {
+      Result<string, InvalidUtf8>.Success { value } => Status.named(value)
+      Result<string, InvalidUtf8>.Failure { .. } => Option<Status>.none()
+    }
+    let found = match status {
+      Option<Status>.Some { value } => value
+      Option<Status>.None => {
+        fail run ReplayError.of(&["the result of ", labels[at].view(), " names no status"])
+      }
+    }
+    let mut index = usize.ZERO
+    while index < statuses.length {
+      if statuses[index] == found {
+        counts[index] = counts[index] + 1
+      }
+      index = index + usize.ONE
+    }
+    if found != Status.Ok {
+      let mut line = run Line.of(labels[at].view())
+      run line.put(": ")
+      run line.put(found.name())
+      run Line.print(line.view())
+    }
+    if found == Status.Failed {
+      run failed.append(at)
+    }
+    at = at + usize.ONE
+  }
+  let mut summary = run Line.of("\n")
+  let mut index = usize.ZERO
+  while index < statuses.length {
+    if index > usize.ZERO {
+      run summary.put(" ")
+    }
+    run summary.put(statuses[index].name())
+    run summary.put("=")
+    run summary.decimal(counts[index])
+    index = index + usize.ONE
+  }
+  run summary.put(" of ")
+  run summary.decimal(usize.toU64(outputs.length))
+  run summary.put(" programs")
+  run Line.print(summary.view())
+  let failures = failed.asSlice()
+  index = usize.ZERO
+  while index < failures.length {
+    let output = &outputs[failures[index]]
+    let log = run FileSystem.readFile(&run Path.join(output, OUTPUT_FILE))
+    let mut line = run Line.of("\n")
+    run line.put(labels[failures[index]].view())
+    run line.put(":\n")
+    run line.put(
+      match String.fromUtf8(log.asSlice()) {
+        Result<string, InvalidUtf8>.Success { value } => value
+        Result<string, InvalidUtf8>.Failure { .. } => "(the output is not UTF-8)"
+      },
+    )
+    run Line.print(line.view())
+    run FileSystem.removeDirectoryRecursively(output)
+    index = index + usize.ONE
+  }
+  if failures.length > usize.ZERO {
+    fail run ReplayError.of(&["a corpus replay failed, see above"])
+  }
+  if counts[0] * 2 < usize.toU64(outputs.length) {
+    fail run ReplayError.of(
+      &["fewer than half of the corpus programs replayed: the replay broke for most of them"],
+    )
+  }
+}
+
+// The names of the program directories in `directory`, sorted; with `imports`, only those that
+// have an `imports` directory.
+effect fn programNames(directory: &Path, imports: bool) -> List<String>
+  ! StepFailure
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run FileSystem.listDirectory(directory)
+  let listed = entries.asSlice()
+  let mut names = List<string>.make()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if listed[at].kind.code == 1 {
+      if let Option<string>.Some { value } = listed[at].path.name() {
+        if !imports || run FileSystem.exists(&run Path.join(&listed[at].path, "imports")) {
+          run names.append(value)
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  run names.sort()
+  let sorted = names.asSlice()
+  let mut owned = List<String>.make()
+  at = usize.ZERO
+  while at < sorted.length {
+    run owned.append(run String.copy(sorted[at]))
+    at = at + usize.ONE
+  }
+  return move owned
+}
+
+// A runner caching under `build/ci/replay-corpus` at the repository `root`, whose identity holds
+// the compiler under test, the standard library and the harness's own source, and which runs as
+// many programs at once as there are processors.
+effect fn runnerFor(root: &Path, compiler: &Path, stdlib: &Path) -> Runner
+  ! StepFailure | SystemInfoError
+  ? &mut FileSystem | &mut Allocator {
+  let cache = run Path.resolve(root, "build/ci/replay-corpus")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let records = run recordDirectory(&cache)
+  let mut hash = Sha256.make()
+  Fingerprint.field(&mut hash, b"silk-ci-replay-corpus-v1")
+  run Fingerprint.recorded(&mut hash, compiler, false, &records)
+  run Fingerprint.recorded(&mut hash, stdlib, false, &records)
+  run Fingerprint.recorded(&mut hash, &run Path.resolve(root, "ci/src/replay"), false, &records)
+  let digest = hash.finish()
+  let identity = run Fingerprint.name(&digest)
+  let made = run Runner.make(
+    run Path.fromBytes(Path.rawBytes(root)),
+    move cache,
+    identity.ownedUtf8Bytes(),
+  )
+  let workers = run processors()
+  return made.parallelism(workers).memory(usize.toU64(workers) * STEP_MEMORY)
+}
+
+// The number of processors this process may use, at least 1.
+effect fn processors() -> usize
+  ! SystemInfoError
+  ? &mut Allocator {
+  let mut info = OsSystemInfo.make()
+  let count = run SystemInfo.availableParallelism() |> Effect.provideMut<SystemInfo>(&mut info)
+  if count == usize.ZERO {
+    return usize.ONE
+  }
+  return count
+}
+
+// `path` as text.
+effect fn text(path: &Path) -> string
+  ! ReplayError | OutOfMemoryError
+  ? &mut Allocator {
+  return match path.view() {
+    Option<string>.Some { value } => value
+    Option<string>.None => {
+      fail run ReplayError.of(&["a corpus path is not UTF-8"])
+    }
+  }
+}

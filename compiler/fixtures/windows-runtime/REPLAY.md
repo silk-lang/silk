@@ -18,7 +18,7 @@ answer or MIR retention growth. The budget adjustment adds 14 only to Bytes-edit
 outdated limits. Execution limits, verification floors, demand fractions, retention
 limits, differential coverage, and compiler replay budgets stay unchanged.
 
-Both updated budgets pass the retained logs with `check-replay-budgets.mjs`. Later
+Both updated budgets passed the retained logs with the budget checker of the time. Later
 source additions need fresh measurements; the adjustment does not claim their cost.
 The `windows-replay-controls` artifact retains every source variant's log and commit.
 

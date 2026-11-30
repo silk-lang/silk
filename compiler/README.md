@@ -96,34 +96,36 @@ in it.
 
 ### Replay budgets
 
-The `incremental` CI job replays both scripts and checks each step against
-`fixtures/replay/budgets.json` with `.github/scripts/check-replay-budgets.mjs`. An edit fails its
-budget when it runs more units or marks more outdated than the step allows, or when its demands
-exceed the allowed fraction of the initial check's. Those demands are the fixed cost of an
-update: the recheck walks every root again and hits nearly every unit it reaches. `update-us` is
-capped too, and the compiler script's rejection counts must match. The same job runs the
-standard library script with `--differential` and replays every corpus program with
-`.github/scripts/replay-corpus.mjs`, which adds a comment to each `main.silk` and removes it again
-and requires both stores to agree. The compiler replay runs without `--differential`, since two
-compiler stores need more memory than a CI runner has. The long standard library script's
-entry has a `retention` budget instead: its `answers` and `mir-functions` may not grow from step
-2 to the last step, so what an edit replaces is released and a long session stays the same size.
+The `incremental` CI job replays both scripts and judges each log against
+`fixtures/replay/budgets.toml` with the `replay budgets` task of the `ci` package:
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib replay budgets --workspace stdlib <log>
+```
+
+An edit fails its budget when it runs more units or marks more outdated than the step allows,
+or when its demands exceed the allowed fraction of the initial check's. Those demands are the
+fixed cost of an update: the recheck walks every root again and hits nearly every unit it
+reaches. Verified and unchanged counts are floors, and the compiler script's rejection counts
+must match. `update-us` and `check-us` are printed and never judged: they are wall-clock times.
+The same job runs the standard library script with `--differential`, which must report
+`differences=0` at every step, and replays every corpus program with the `replay corpus` task,
+which adds a comment to each `main.silk` and removes it again, concurrently and cached under
+`build/ci/replay-corpus`, and requires both stores to agree. The compiler replay runs without
+`--differential`, since two compiler stores need more memory than a CI runner has. The long
+standard library script's entry has a `retention` budget instead: its `answers` and
+`mir-functions` may not grow from step 2 to the last step, so what an edit replaces is released
+and a long session stays the same size.
 
 Most of what an edit marks outdated is the edited module's fanout: every unit that reads it,
 directly or through another unit, marked and then verified. New code that uses the module adds
-to it, so each entry measures it once, on a trivia edit (its `fanout` step), and budgets the
-module's other edits with `outdatedOverFanout`: how many more units than the trivia edit's
-limit the edit's kind may mark, or fewer when negative. Those offsets move only when the compiler's
-invalidation does, and stay exact.
-
-The fanout step's limit is a base in the top-level `fanout` object plus the ledger in
-`fixtures/replay/fanout/`. When a change adds code that reads the module and the trivia step
-fails, add one file of your own there, such as `fanout/zip-reader.txt`, with a line
-`stdlib +5` (or `compiler +5`) and a comment naming the code that added the units; the check
-prints the exact line. Each change writes its own file, so two branches never conflict, and
-their increases add up when both merge. A line may be negative to tighten the limit after a
-change that removes readers. Now and then a change of its own folds the ledger: it adds the
-files' sum to the base and deletes them.
+to it, so each entry measures it on a trivia edit (its `fanout` step), which is bounded only by a
+`ceiling`: a fraction of the initial check's `graph-units`, about three times the measured one.
+Adding modules that read the module therefore never needs a budget change, while an edit that
+invalidates a large part of the workspace fails. The module's other edits are budgeted with
+`outdated-over-fanout`: how many more units than the fanout step marked in the same log the
+edit's kind may mark, or fewer when negative. Those offsets move only when the compiler's
+invalidation does; each is the measured difference plus 10 units, so ordinary drift passes.
 
 The budgets allow twice the measured units (at least 20 more) and about two and a half times
 the largest measured demand fraction. When a change moves a step's numbers for a good reason, replay the
