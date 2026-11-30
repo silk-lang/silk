@@ -210,6 +210,11 @@ Commands select settings through `Compilation`; built-in commands expose `--targ
 unoptimized with debug information. Release selects speed with debug information disabled unless
 explicitly requested. Requests carry the complete normalized profile, using kebab-case schema keys.
 `backend` selects LLVM or the direct WebAssembly backend. Preview 2 components also need wasm-tools.
+The `SILK_SSA_SKIP` environment variable, a comma-separated list of the direct backend's pass
+names, leaves those passes out of a direct build so a developer can find the pass behind a
+miscompile; an unknown name fails the build with the list of names, and an LLVM build ignores the
+list. A non-empty list is part of the build fingerprint and of the semantic cache identity, so
+builds with different lists never share emitted code. `compiler/README.md` lists the names.
 
 The language server selects a saved compilation request and uses its package graph, parameters,
 native inputs and profile. It may refresh the graph through a sandboxed `plan` task in a trusted

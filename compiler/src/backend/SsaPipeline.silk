@@ -36,17 +36,25 @@
 //!    when it changed anything. Unrolling is first followed by step 2 again: an array a loop
 //!    indexed is indexed by constants once the loop is unrolled. Unrolling repeats within one
 //!    per-function loop budget while folding exposes further constant bounds.
-//! 7. On WebAssembly ([`Vectors`]), vector lowering: without `simd128`, `SsaPackedBytes.lower`
-//!    turns closed 16-byte vector byte-classification graphs into 64-bit scalar SWAR operations,
-//!    then `SsaScalarize.lower` turns closed 2- to 4-lane vector graphs into scalar operations.
-//!    With `simd128`, only the scalarization runs, and only on vectors a `v128` cannot hold,
-//!    such as `u64x4` or `f32x2`.
+//! 7. Indexed address sharing (`SsaMemory.shareIndices`), loop address factoring
+//!    (`SsaLoops.factorIndices`) and counter scaling (`SsaInduction.scaleCounters`). On
+//!    WebAssembly ([`Vectors`]), at every optimized level, vector lowering: without `simd128`,
+//!    `SsaPackedBytes.lower` turns closed 16-byte vector byte-classification graphs into 64-bit
+//!    scalar SWAR operations, then `SsaScalarize.lower` turns closed 2- to 4-lane vector graphs
+//!    into scalar operations. With `simd128`, only the scalarization runs, and only on vectors a
+//!    `v128` cannot hold, such as `u64x4` or `f32x2`.
+//! 8. At `Level.Speed`, pairing the iterations of even memory loops (`SsaUnroll`); then counted
+//!    loop rotation (`SsaInduction.rotate`), step 3 again when anything changed, and constant
+//!    store packing (`SsaMemory.packStores`).
 //!
 //! [`Level.Size`] differs from `Speed` in two ways, both code size against time: copies are
-//! expanded only up to 8 bytes, where a load and a store are no bigger than a `memory.copy`, and
-//! loops get no preheaders or hoisting. Every pass is a function of the one function it reads, so
-//! the result depends only on that function. With `verify`, the function is checked after every
-//! pass (`SsaVerification.verify`) and the report names the pass.
+//! expanded only up to 16 bytes, where a load and a store are no bigger than a `memory.copy`, and
+//! loops are not unrolled, paired or given preheaders and hoisting. Every pass is a function of
+//! the one function it reads, so the result depends only on that function. With `verify`, the
+//! function is checked after every pass (`SsaVerification.verify`) and the report names the pass.
+//!
+//! A [`Skipped`] set leaves named passes out, so a developer can find the pass behind a
+//! miscompile; `SILK_SSA_SKIP` selects it for a direct build (`parse`).
 
 import backend.SsaControlFlow
 import backend.SsaDeadCode
@@ -63,8 +71,12 @@ import backend.SsaScalarize
 import backend.SsaThreading
 import backend.SsaValueNumbering
 import backend.SsaVerification
+import silk.collections.bytes {Bytes}
+import silk.collections.slice {Slice}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u32
 import silk.num.usize
+import silk.text.string {String}
 
 /// How hard a build optimizes.
 pub enum Level {
@@ -89,6 +101,289 @@ pub enum Vectors {
   Simd128,
 }
 
+/// A step of the direct backend that a [`Skipped`] set can leave out, by the name
+/// `SILK_SSA_SKIP` spells it with ([`name`]). Leaving a step out only loses optimization: the
+/// emitters accept a function no pass has touched. Most are passes of [`prepare`]; `Trees` is the
+/// WebAssembly emitter's expression trees (`WasmEmission.emit`), and `LoopInlining` and
+/// `WideInlining` are the MIR inliner's speed budgets (`MirInline`).
+pub enum Pass {
+  /// `copies`: expanding small copies and fills into loads and stores (`SsaMemory.expandCopies`).
+  CopyExpansion,
+  /// `wide-copies`: at `Level.Speed`, expanding copies of 17 to 64 bytes; with it skipped,
+  /// copies expand up to the 16 bytes `Level.Size` expands.
+  WideCopies,
+  /// `promote`: promoting stack slots to values (`SsaPromotion`), at every level.
+  Promotion,
+  /// `pack`: renumbering a sparse function densely (`SsaFunction.pack`), at every level.
+  Packing,
+  /// `cfg`: control flow simplification in the scalar rounds (`SsaControlFlow.simplify`).
+  ControlFlow,
+  /// `thread`: jump threading in the scalar rounds (`SsaThreading.thread`).
+  Threading,
+  /// `forward`: store-to-load forwarding and dead store removal in the scalar rounds
+  /// (`SsaMemory.forward`).
+  Forwarding,
+  /// `gvn`: value numbering, folding and check elimination in the scalar rounds
+  /// (`SsaValueNumbering.number`).
+  Numbering,
+  /// `dce`: dead code elimination in the scalar rounds (`SsaDeadCode.eliminate`). The cleanup a
+  /// pass runs after itself belongs to that pass.
+  DeadCode,
+  /// `idioms`: loop idiom recognition (`SsaIdioms.recognize`).
+  Idioms,
+  /// `unroll`: at `Level.Speed`, unrolling loops of known length (`SsaUnroll.unroll`).
+  Unrolling,
+  /// `licm`: at `Level.Speed`, loop-invariant code motion (`SsaLoops.hoist`).
+  Hoisting,
+  /// `share-indices`: indexed address sharing (`SsaMemory.shareIndices`).
+  IndexSharing,
+  /// `factor`: loop address factoring and its cleanup (`SsaLoops.factorIndices`).
+  AddressFactoring,
+  /// `scale`: scaled loop counters (`SsaInduction.scaleCounters`).
+  CounterScaling,
+  /// `packed-bytes`: SWAR lowering of 16-byte byte classifications and its cleanup
+  /// (`SsaPackedBytes.lower`).
+  PackedBytes,
+  /// `scalarize`: splitting vectors into scalars (`SsaScalarize.lower`).
+  Scalarization,
+  /// `pair`: at `Level.Speed`, pairing loop iterations (`SsaUnroll.pairIterations`).
+  PairedIterations,
+  /// `rotate`: counted loop rotation (`SsaInduction.rotate`).
+  Rotation,
+  /// `pack-stores`: packing constant stores and its cleanup (`SsaMemory.packStores`).
+  StorePacking,
+  /// `trees`: the WebAssembly emitter's expression trees, which nest single-use values into
+  /// the instructions that use them instead of going through locals.
+  Trees,
+  /// `loop-inline`: at `Level.Speed`, the MIR inliner's larger budget for calls inside loops.
+  /// Applies to the whole build, whatever the symbol filter.
+  LoopInlining,
+  /// `wide-inline`: at `Level.Speed`, the MIR inliner's plain budget; with it skipped, a call
+  /// outside a loop inlines only what `Level.Size` inlines. Applies to the whole build, whatever
+  /// the symbol filter.
+  WideInlining,
+}
+
+// The names of the passes, at their ordinals (`ordinal`).
+const NAMES: [string<'static>; 23] = [
+  "copies",
+  "wide-copies",
+  "promote",
+  "pack",
+  "cfg",
+  "thread",
+  "forward",
+  "gvn",
+  "dce",
+  "idioms",
+  "unroll",
+  "licm",
+  "share-indices",
+  "factor",
+  "scale",
+  "packed-bytes",
+  "scalarize",
+  "pair",
+  "rotate",
+  "pack-stores",
+  "trees",
+  "loop-inline",
+  "wide-inline",
+]
+
+// The passes `speed` names: every step `Level.Speed` runs and `Level.Size` does not.
+const SPEED: [string<'static>; 6] = ["wide-copies", "unroll", "licm", "pair", "loop-inline", "wide-inline"]
+
+fn ordinal(pass: Pass) -> u32 {
+  return match pass {
+    Pass.CopyExpansion => 0
+    Pass.WideCopies => 1
+    Pass.Promotion => 2
+    Pass.Packing => 3
+    Pass.ControlFlow => 4
+    Pass.Threading => 5
+    Pass.Forwarding => 6
+    Pass.Numbering => 7
+    Pass.DeadCode => 8
+    Pass.Idioms => 9
+    Pass.Unrolling => 10
+    Pass.Hoisting => 11
+    Pass.IndexSharing => 12
+    Pass.AddressFactoring => 13
+    Pass.CounterScaling => 14
+    Pass.PackedBytes => 15
+    Pass.Scalarization => 16
+    Pass.PairedIterations => 17
+    Pass.Rotation => 18
+    Pass.StorePacking => 19
+    Pass.Trees => 20
+    Pass.LoopInlining => 21
+    Pass.WideInlining => 22
+  }
+}
+
+/// The name `SILK_SSA_SKIP` spells `pass` with, such as `"unroll"` for `Pass.Unrolling`.
+pub fn name(pass: Pass) -> string<'static> {
+  return NAMES[u32.toUsize(ordinal(pass))]
+}
+
+/// The passes a build leaves out (`Pass`), and the symbols that applies to.
+///
+/// # Details
+///
+/// The set names passes by bit, so its text (`appendCanonical`) does not depend on the order
+/// they were written in. A non-empty `only` limits it to the functions whose symbol contains
+/// `only`; the build-wide steps, `LoopInlining` and `WideInlining`, ignore it.
+pub struct Skipped {
+  mask: u32,
+  only: Bytes,
+}
+
+impl Skipped {
+  /// The set that leaves nothing out, which every build without `SILK_SSA_SKIP` uses.
+  pub fn none() -> Skipped { return Skipped {mask: 0, only: Bytes.make()} }
+
+  /// Whether the set leaves no pass out.
+  pub fn isEmpty(self: &Self) -> bool { return self.mask == 0 }
+
+  /// Whether the set names `pass`, for any symbol.
+  pub fn has(self: &Self, pass: Pass) -> bool {
+    return u32.bitAnd(self.mask, u32.shiftLeft(1, ordinal(pass))) != 0
+  }
+
+  /// Whether the set leaves `pass` out of the function whose symbol is `symbol`: it names `pass`,
+  /// and it has no symbol filter or `symbol` contains the filter's text.
+  pub fn skips(self: &Self, pass: Pass, symbol: &[u8]) -> bool {
+    return self.has(pass) && contains(symbol, Bytes.asSlice(&self.only))
+  }
+
+  /// A copy of the set.
+  pub effect fn copy(self: &Self) -> Skipped ! OutOfMemoryError ? &mut Allocator {
+    return Skipped {mask: self.mask, only: run Bytes.copy(Bytes.asSlice(&self.only))}
+  }
+
+  /// Appends the set's canonical text to `out`: the names of its passes, comma-separated in
+  /// `Pass` order, then `@` and the symbol filter when there is one. Equal sets give equal text,
+  /// so a cache stamp can name the set.
+  pub effect fn appendCanonical(self: &Self, out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut first = true
+    let mut at = usize.ZERO
+    while at < NAMES.length {
+      if u32.bitAnd(self.mask, u32.shiftLeft(1, usize.toU32(at))) != 0 {
+        if !first { run Bytes.append(&mut out.*, b",") }
+        run Bytes.append(&mut out.*, String.utf8Bytes(NAMES[at]))
+        first = false
+      }
+      at = at + usize.ONE
+    }
+    if Bytes.length(&self.only) != usize.ZERO {
+      run Bytes.append(&mut out.*, b"@")
+      run Bytes.append(&mut out.*, Bytes.asSlice(&self.only))
+    }
+  }
+}
+
+/// A name in a `SILK_SSA_SKIP` list that names no pass (`Pass`) and is not `speed`.
+pub struct UnknownPass {
+  /// The name as written.
+  pub name: Bytes,
+}
+
+/// Reads a `SILK_SSA_SKIP` value: pass names (`name`) separated by commas, optionally followed by
+/// `@` and the text a function's symbol must contain for the set to apply to it.
+///
+/// # Details
+///
+/// The name `speed` stands for every step `Level.Speed` runs and `Level.Size` does not
+/// (`wide-copies`, `unroll`, `licm`, `pair`, `loop-inline` and `wide-inline`), so skipping it
+/// makes a speed build optimize as a size build does. Empty names are ignored, so an empty value
+/// skips nothing. Fails with `UnknownPass` on any other name.
+pub effect fn parse(text: &[u8]) -> Skipped ! UnknownPass | OutOfMemoryError ? &mut Allocator {
+  let mut skipped = Skipped.none()
+  let mut end = text.length
+  let mut at = usize.ZERO
+  while at < text.length {
+    if text[at] == 64 {
+      end = at
+      skipped.only = run Bytes.copy(Slice.view(text, at + usize.ONE, text.length - at - usize.ONE))
+      break
+    }
+    at = at + usize.ONE
+  }
+  let mut start = usize.ZERO
+  at = usize.ZERO
+  while at <= end {
+    if at == end || text[at] == 44 {
+      let written = Slice.view(text, start, at - start)
+      if written.length != usize.ZERO {
+        skipped.mask = u32.bitOr(skipped.mask, run maskOf(written))
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return move skipped
+}
+
+/// Appends the names `SILK_SSA_SKIP` accepts to `out`, comma-separated: `speed` and every pass
+/// name (`name`) in `Pass` order.
+pub effect fn appendNames(out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  run Bytes.append(&mut out.*, b"speed")
+  let mut at = usize.ZERO
+  while at < NAMES.length {
+    run Bytes.append(&mut out.*, b", ")
+    run Bytes.append(&mut out.*, String.utf8Bytes(NAMES[at]))
+    at = at + usize.ONE
+  }
+}
+
+// The bits of the pass or group `written` names.
+effect fn maskOf(written: &[u8]) -> u32 ! UnknownPass | OutOfMemoryError ? &mut Allocator {
+  if same(written, b"speed") {
+    let mut mask: u32 = 0
+    let mut each = usize.ZERO
+    while each < SPEED.length {
+      mask = u32.bitOr(mask, bitOf(String.utf8Bytes(SPEED[each])))
+      each = each + usize.ONE
+    }
+    return mask
+  }
+  let bit = bitOf(written)
+  if bit == 0 { fail UnknownPass {name: run Bytes.copy(written)} }
+  return bit
+}
+
+// The bit of the pass named `written`, or zero when it names none.
+fn bitOf(written: &[u8]) -> u32 {
+  let mut at = usize.ZERO
+  while at < NAMES.length {
+    if same(written, String.utf8Bytes(NAMES[at])) { return u32.shiftLeft(1, usize.toU32(at)) }
+    at = at + usize.ONE
+  }
+  return 0
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+// Whether `text` contains `part`; every text contains the empty part.
+fn contains(text: &[u8], part: &[u8]) -> bool {
+  if part.length > text.length { return false }
+  let mut start = usize.ZERO
+  while start + part.length <= text.length {
+    if same(Slice.view(text, start, part.length), part) { return true }
+    start = start + usize.ONE
+  }
+  return false
+}
+
 /// The most rounds of the scalar passes each phase of [`prepare`] runs.
 pub fn rounds() -> usize { return 2 }
 
@@ -99,7 +394,8 @@ pub fn copyLimit(level: Level) -> u64 {
 }
 
 /// Runs the SSA optimization passes of `level` on `function`, which `SsaFunction.finish`
-/// finished, verifying the function after each pass when `verify` is true.
+/// finished, leaving out the passes `skipped` names for it, and verifying the function after
+/// each pass when `verify` is true.
 ///
 /// # Details
 ///
@@ -109,40 +405,51 @@ pub fn copyLimit(level: Level) -> u64 {
 /// `SsaScalarize.lower` replaces closed 2- to 4-lane vector graphs with scalar operations. With
 /// [`Vectors.Simd128`] (WebAssembly with `simd128`), only `SsaScalarize.lower` runs, on vectors
 /// that do not fit a `v128`. With [`Vectors.Native`] (x86-64 SSE2 and AArch64 NEON), neither
-/// runs, so vector operations stay intact for hardware SIMD emission.
-pub effect fn prepare(function: &mut SsaFunction, level: Level, verify: bool, vectors: Vectors) -> () ! OutOfMemoryError ? &mut Allocator {
+/// runs, so vector operations stay intact for hardware SIMD emission. A pass `skipped` leaves
+/// out takes its own cleanup with it; the passes after it run as usual.
+pub effect fn prepare(function: &mut SsaFunction, level: Level, skipped: &Skipped, verify: bool, vectors: Vectors) -> ()
+! OutOfMemoryError ? &mut Allocator {
+  // The passes left out of this function.
+  let mut mask = skipped.mask
+  if !contains(function.name(), Bytes.asSlice(&skipped.only)) { mask = 0 }
   if level == Level.None {
-    run SsaPromotion.promoteScalars(&mut function.*)
-    if verify { run SsaVerification.verify(&function.*, b"promotion") }
-    if sparse(&function.*) {
+    if runs(mask, Pass.Promotion) {
+      run SsaPromotion.promoteScalars(&mut function.*)
+      if verify { run SsaVerification.verify(&function.*, b"promotion") }
+    }
+    if runs(mask, Pass.Packing) && sparse(&function.*) {
       run function.pack()
       if verify { run SsaVerification.verify(&function.*, b"packing") }
     }
     return ()
   }
-  drop run SsaMemory.expandCopies(&mut function.*, copyLimit(level))
-  if verify { run SsaVerification.verify(&function.*, b"copy expansion") }
+  if runs(mask, Pass.CopyExpansion) {
+    let mut limit = copyLimit(level)
+    if !runs(mask, Pass.WideCopies) { limit = copyLimit(Level.Size) }
+    drop run SsaMemory.expandCopies(&mut function.*, limit)
+    if verify { run SsaVerification.verify(&function.*, b"copy expansion") }
+  }
   let mut graph = run SsaGraph.of(&function.*)
-  if function.slotCount() > usize.ZERO {
+  if function.slotCount() > usize.ZERO && runs(mask, Pass.Promotion) {
     run SsaPromotion.promote(&mut function.*, &graph, true)
     if verify { run SsaVerification.verify(&function.*, b"promotion") }
   }
   // Phase 1: scalar simplification (max 2 rounds), maintaining an up-to-date `graph`.
-  let settled = run scalarRounds(&mut function.*, &mut graph, verify, rounds())
+  let settled = run scalarRounds(&mut function.*, &mut graph, mask, verify, rounds())
   // A slot whose address was itself held in a slot, as a spliced method's `self` is, looked
   // stored the first time; the rounds have put the address where each access reads it.
   let held = function.heldCount()
-  if function.slotCount() > usize.ZERO {
+  if function.slotCount() > usize.ZERO && runs(mask, Pass.Promotion) {
     run SsaPromotion.promote(&mut function.*, &graph, true)
     if verify { run SsaVerification.verify(&function.*, b"second promotion") }
   }
   let mut dirty = !settled || function.heldCount() != held
   // If second promotion exposed new values inside a loop, clean up once before loop passes.
   if function.heldCount() != held && graph.hasBackEdge() {
-    let cleaned = run scalarRounds(&mut function.*, &mut graph, verify, usize.ONE)
+    let cleaned = run scalarRounds(&mut function.*, &mut graph, mask, verify, usize.ONE)
     dirty = !cleaned
   }
-  if graph.hasBackEdge() {
+  if graph.hasBackEdge() && runs(mask, Pass.Idioms) {
     if run SsaIdioms.recognize(&mut function.*) {
       if verify { run SsaVerification.verify(&function.*, b"loop idiom recognition") }
       graph = run SsaGraph.of(&function.*)
@@ -150,7 +457,7 @@ pub effect fn prepare(function: &mut SsaFunction, level: Level, verify: bool, ve
     }
   }
   if level == Level.Speed {
-    if graph.hasBackEdge() {
+    if graph.hasBackEdge() && runs(mask, Pass.Unrolling) {
       let mut budget = SsaUnroll.loops()
       while budget > usize.ZERO && graph.hasBackEdge() {
         let unrolled = run SsaUnroll.unroll(&mut function.*, budget)
@@ -160,17 +467,17 @@ pub effect fn prepare(function: &mut SsaFunction, level: Level, verify: bool, ve
         graph = run SsaGraph.of(&function.*)
         // The copies have constant indices. Folding can also expose a constant bound for
         // a nested loop, which the next batch can unroll within the same budget.
-        if function.slotCount() > usize.ZERO {
+        if function.slotCount() > usize.ZERO && runs(mask, Pass.Promotion) {
           run SsaPromotion.promote(&mut function.*, &graph, true)
           if verify { run SsaVerification.verify(&function.*, b"promotion after unrolling") }
         }
         dirty = true
         if graph.hasBackEdge() {
-          drop run scalarRounds(&mut function.*, &mut graph, verify, usize.ONE)
+          drop run scalarRounds(&mut function.*, &mut graph, mask, verify, usize.ONE)
         }
       }
     }
-    if graph.hasBackEdge() {
+    if graph.hasBackEdge() && runs(mask, Pass.Hoisting) {
       if run SsaLoops.hoist(&mut function.*) {
         if verify { run SsaVerification.verify(&function.*, b"loop-invariant code motion") }
         graph = run SsaGraph.of(&function.*)
@@ -178,24 +485,24 @@ pub effect fn prepare(function: &mut SsaFunction, level: Level, verify: bool, ve
       }
     }
   }
-  if run SsaMemory.shareIndices(&mut function.*) {
+  if runs(mask, Pass.IndexSharing) && run SsaMemory.shareIndices(&mut function.*) {
     if verify { run SsaVerification.verify(&function.*, b"indexed address sharing") }
     dirty = true
   }
   if graph.hasBackEdge() {
-    if run SsaLoops.factorIndices(&mut function.*, &graph) {
+    if runs(mask, Pass.AddressFactoring) && run SsaLoops.factorIndices(&mut function.*, &graph) {
       if verify { run SsaVerification.verify(&function.*, b"loop address factoring") }
       // Remove dead `(row + i) * width` uses of the counter so `scaleCounters` sees only scaled uses.
       drop run SsaDeadCode.eliminate(&mut function.*, &graph)
       if verify { run SsaVerification.verify(&function.*, b"dead code elimination") }
       dirty = true
     }
-    if run SsaInduction.scaleCounters(&mut function.*, &graph) {
+    if runs(mask, Pass.CounterScaling) && run SsaInduction.scaleCounters(&mut function.*, &graph) {
       if verify { run SsaVerification.verify(&function.*, b"scaled loop counters") }
       dirty = true
     }
   }
-  if vectors == Vectors.Scalar && run SsaPackedBytes.lower(&mut function.*, &graph) {
+  if vectors == Vectors.Scalar && runs(mask, Pass.PackedBytes) && run SsaPackedBytes.lower(&mut function.*, &graph) {
     if verify { run SsaVerification.verify(&function.*, b"packed byte masks") }
     if graph.hasBackEdge() {
       drop run SsaDeadCode.eliminate(&mut function.*, &graph)
@@ -203,29 +510,34 @@ pub effect fn prepare(function: &mut SsaFunction, level: Level, verify: bool, ve
     }
     dirty = true
   }
-  if vectors != Vectors.Native && run SsaScalarize.lower(&mut function.*, &graph, vectors == Vectors.Simd128) {
+  if vectors != Vectors.Native && runs(mask, Pass.Scalarization) && run SsaScalarize.lower(&mut function.*, &graph, vectors == Vectors.Simd128) {
     if verify { run SsaVerification.verify(&function.*, b"vector scalarization") }
     dirty = true
   }
   if graph.hasBackEdge() {
-    if level == Level.Speed && run SsaUnroll.pairIterations(&mut function.*, &graph) {
+    if level == Level.Speed && runs(mask, Pass.PairedIterations) && run SsaUnroll.pairIterations(&mut function.*, &graph) {
       if verify { run SsaVerification.verify(&function.*, b"paired loop iterations") }
       dirty = true
     }
-    if run SsaInduction.rotate(&mut function.*, &mut graph) {
+    if runs(mask, Pass.Rotation) && run SsaInduction.rotate(&mut function.*, &mut graph) {
       if verify { run SsaVerification.verify(&function.*, b"counted loop rotation") }
       dirty = true
     }
   }
   // Phase 2: final scalar cleanup (max 2 rounds), skipped when Phase 1 settled and nothing changed.
   if dirty {
-    drop run scalarRounds(&mut function.*, &mut graph, verify, rounds())
+    drop run scalarRounds(&mut function.*, &mut graph, mask, verify, rounds())
   }
-  if run SsaMemory.packStores(&mut function.*) {
+  if runs(mask, Pass.StorePacking) && run SsaMemory.packStores(&mut function.*) {
     drop run SsaDeadCode.eliminate(&mut function.*, &graph)
     if verify { run SsaVerification.verify(&function.*, b"packed constant stores") }
   }
   return ()
+}
+
+// Whether a function whose left-out passes are `mask` runs `pass`.
+fn runs(mask: u32, pass: Pass) -> bool {
+  return u32.bitAnd(mask, u32.shiftLeft(1, ordinal(pass))) == 0
 }
 
 // Whether most of `function`'s instruction numbers name nothing its blocks hold, so that the
@@ -237,28 +549,39 @@ fn sparse(function: &SsaFunction) -> bool {
 effect fn scalarRounds(
   function: &mut SsaFunction,
   graph: &mut SsaGraph,
+  mask: u32,
   verify: bool,
   limit: usize,
 ) -> bool ! OutOfMemoryError ? &mut Allocator {
   let mut round = usize.ZERO
   let mut settled = false
   while round < limit {
-    if sparse(&function.*) {
+    if runs(mask, Pass.Packing) && sparse(&function.*) {
       run function.pack()
       if verify { run SsaVerification.verify(&function.*, b"packing") }
     }
-    let cfChanged = run SsaControlFlow.simplify(&mut function.*)
-    if verify { run SsaVerification.verify(&function.*, b"control flow simplification") }
-    let thChanged = run SsaThreading.thread(&mut function.*)
-    if verify { run SsaVerification.verify(&function.*, b"jump threading") }
-    let mut changed = cfChanged || thChanged
+    let mut changed = false
+    if runs(mask, Pass.ControlFlow) {
+      changed = run SsaControlFlow.simplify(&mut function.*)
+      if verify { run SsaVerification.verify(&function.*, b"control flow simplification") }
+    }
+    if runs(mask, Pass.Threading) {
+      if run SsaThreading.thread(&mut function.*) { changed = true }
+      if verify { run SsaVerification.verify(&function.*, b"jump threading") }
+    }
     if changed { graph.* = run SsaGraph.of(&function.*) }
-    if run SsaMemory.forward(&mut function.*, &graph.*) { changed = true }
-    if verify { run SsaVerification.verify(&function.*, b"load forwarding") }
-    if run SsaValueNumbering.number(&mut function.*, &graph.*) { changed = true }
-    if verify { run SsaVerification.verify(&function.*, b"value numbering") }
-    if run SsaDeadCode.eliminate(&mut function.*, &graph.*) { changed = true }
-    if verify { run SsaVerification.verify(&function.*, b"dead code elimination") }
+    if runs(mask, Pass.Forwarding) {
+      if run SsaMemory.forward(&mut function.*, &graph.*) { changed = true }
+      if verify { run SsaVerification.verify(&function.*, b"load forwarding") }
+    }
+    if runs(mask, Pass.Numbering) {
+      if run SsaValueNumbering.number(&mut function.*, &graph.*) { changed = true }
+      if verify { run SsaVerification.verify(&function.*, b"value numbering") }
+    }
+    if runs(mask, Pass.DeadCode) {
+      if run SsaDeadCode.eliminate(&mut function.*, &graph.*) { changed = true }
+      if verify { run SsaVerification.verify(&function.*, b"dead code elimination") }
+    }
     if !changed {
       settled = true
       break
@@ -268,9 +591,11 @@ effect fn scalarRounds(
   // A round that changed nothing left nothing to simplify.
   if settled { return true }
   // The branches the last numbering decided.
-  if run SsaControlFlow.simplify(&mut function.*) {
-    graph.* = run SsaGraph.of(&function.*)
+  if runs(mask, Pass.ControlFlow) {
+    if run SsaControlFlow.simplify(&mut function.*) {
+      graph.* = run SsaGraph.of(&function.*)
+    }
+    if verify { run SsaVerification.verify(&function.*, b"control flow simplification") }
   }
-  if verify { run SsaVerification.verify(&function.*, b"control flow simplification") }
   return false
 }
