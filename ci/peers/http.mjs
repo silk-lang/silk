@@ -33,15 +33,18 @@ const listen = async (server) => {
 }
 const file = (name) => readFileSync(join(argument, name))
 
-// `history`: the routes the task sets, every request with its credentials, and every tunnel.
+// `history`: the routes the task sets, every request with the names of the credential headers it
+// carried, and every tunnel with its `Proxy-Authorization`.
 const history = async () => {
   const routes = new Map()
   commands.set('serve', (path, body) => routes.set(path, { status: 200, body: readFileSync(body) }))
   commands.set('redirect', (path, status, ...locations) =>
     routes.set(path, { status: Number(status), locations }))
   commands.set('forget', (path) => routes.delete(path))
+  // The credential headers a request reports by name when it carries them, even empty.
+  const credentials = ['authorization', 'cookie']
   const respond = (request, response) => {
-    say('request', request.url, request.headers.authorization ?? '', request.headers.cookie ?? '')
+    say('request', request.url, ...credentials.filter((name) => name in request.headers))
     const route = routes.get(request.url)
     response.writeHead(route?.status ?? 404, {
       'Content-Type': 'text/plain',
@@ -81,7 +84,8 @@ const history = async () => {
 // version and the streams then open on its connection.
 const client = async () => {
   const echo = (name) => (request, response, body) => {
-    const header = (key) => request.headers[key] ?? ''
+    // An absent header is `null`, so a present but empty one stays distinct.
+    const header = (key) => request.headers[key] ?? null
     response.writeHead(200, { 'content-type': 'application/json', 'x-echo': 'yes' })
     response.end(JSON.stringify({
       server: name,
