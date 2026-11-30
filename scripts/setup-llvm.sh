@@ -40,7 +40,7 @@ if [ ! -x "$destination/bin/clang" ]; then
   mkdir -p "$(dirname "$destination")"
   temporary=$(mktemp -d "$(dirname "$destination")/.llvm-download.XXXXXX")
   trap 'rm -rf "$temporary"' EXIT
-  curl --fail --location --retry 3 \
+  curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 \
     "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-$asset.tar.xz" \
     -o "$temporary/llvm.tar.xz"
   if command -v sha256sum > /dev/null; then
