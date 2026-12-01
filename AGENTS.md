@@ -113,8 +113,11 @@ language stays only when it must:
 - it is an independent oracle whose value is that it is not Silk: the compression fixture
   generators (liblzma, Brotli, GNU tar, Info-ZIP) with committed outputs, the JavaScript test of
   the generated WebAssembly bindings (`integration/wasm-bindgen/test.mjs`, which needs
-  `pnpm install` for Effect and TypeScript), and the Node peer of the network task
-  (`ci/peers/http.mjs`), which only reports what it saw.
+  `pnpm install` for Effect and TypeScript), the Node peer of the network task
+  (`ci/peers/http.mjs`), which only reports what it saw, and the WebAssembly corpus and benchmark
+  tools (`compiler/scripts/WasmCorpus.ts`, `WasmEngine.ts`, `WasmModule.ts`, their helpers
+  `NativeProcess.ts` and `EffectTest.mjs`, and their tests),
+  which run programs in V8's tiers through Node, an engine only Node can host.
 
 ## Collaborative decision sessions
 
