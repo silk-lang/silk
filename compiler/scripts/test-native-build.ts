@@ -2873,7 +2873,11 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
     })
     yield* Effect.promise(() => new Promise<void>((resolved) => holder.stdout.once('data', () => resolved())))
     if (checkedFirst) {
-      yield* fs.writeFileString(join(project, 'src/main.silk'), 'fn half(value: i32) -> i32 {\n  return value / 2\n}\n\npub fn main() -> i32 {\n  return half(0)\n}\n// edit\n')
+      for (const entry of yield* fs.readDirectory(cache)) {
+        if (/^check-[0-9a-f]{32}\.snap$/.test(entry)) {
+          yield* fs.remove(join(cache, entry))
+        }
+      }
     }
     const heldAt = Date.now()
     const checked = spawnSync(silk, ['check', '--cache-mode', 'workspace', '--stdlib', standardLibrary, '--progress', 'plain'], { cwd: project, encoding: 'utf8', timeout: 50_000 })
