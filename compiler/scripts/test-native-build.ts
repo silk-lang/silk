@@ -1978,6 +1978,26 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
   }
   // A path dependency is the author's own code, so its warnings are reported and fail the
   // dependent's check and build too (#3149).
+  const usageDirectory = join(directory, 'unused')
+  const usageArgs = ['usage', '--json', '--stdlib', standardLibrary]
+  const beforeEdit = yield* invoke(silk, usageArgs, usageDirectory)
+  assert.equal(beforeEdit.status, 0, beforeEdit.stderr)
+  type UsageRow = { module: string; name: string; kind: string; references: number; completeness: string }
+  const rows = (stdout: string) => (JSON.parse(stdout) as { entries: UsageRow[] }).entries
+  const used = rows(beforeEdit.stdout).find((row) => row.name === 'value' && row.kind === 'function')
+  assert.ok(used)
+  assert.equal(used.references, 1)
+  assert.equal(used.completeness, 'exact')
+  const helperFile = join(usageDirectory, 'src/helper.silk')
+  const originalHelper = yield* fs.readFileString(helperFile)
+  yield* fs.writeFileString(helperFile, originalHelper + '\npub fn separate() -> i32 { return 1 }\n')
+  const afterEdit = yield* invoke(silk, usageArgs, usageDirectory)
+  assert.equal(afterEdit.status, 0, afterEdit.stderr)
+  assert.deepEqual(rows(afterEdit.stdout).filter((row) => row.name !== 'separate'), rows(beforeEdit.stdout))
+  const afterCheck = yield* invoke(silk, ['check', '--stdlib', standardLibrary], usageDirectory)
+  assert.equal(afterCheck.status, 1, afterCheck.stderr)
+  assert.match(afterCheck.stderr, /^src\/helper\.silk:4:7: warning\[SEM0255\]/m)
+
   yield* fs.makeDirectory(join(directory, 'unuseddep/src'), { recursive: true })
   yield* fs.makeDirectory(join(directory, 'unusedapp/src'), { recursive: true })
   yield* fs.writeFileString(
@@ -4403,7 +4423,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     )
     yield* fs.writeFileString(
       join(repository, 'vector/src/length.silk'),
-      'import shared.base { base }\n\npub fn length() -> i32 {\n  return base() * 2\n}\n',
+      'import shared.base { base }\n\npub fn length() -> i32 {\n  return base() * 2\n}\nstatic if true { fn dependencyOnly() -> i32 { return 0 } }\n',
     )
     yield* fs.writeFileString(
       join(repository, 'shared/silk.toml'),
@@ -4441,6 +4461,13 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     assert.equal(fetched.status, 42, fetched.stderr)
     assert.equal(yield* fs.exists(join(silkHome, `git/${commit}.fetched`)), true)
     assert.equal(yield* fs.exists(join(silkHome, `git/${commit}/.git`)), false)
+    for (const command of ['check', 'check', 'build', 'build']) {
+      const consumer = yield* invoke(silk, [command, '--stdlib', standardLibrary], join(directory, 'git/app'), {
+        ...process.env, SILK_HOME: silkHome, SILK_CLANG: clang,
+      })
+      assert.equal(consumer.status, 0, consumer.stderr)
+      assert.doesNotMatch(consumer.stderr, /SEM0273/)
+    }
     // A commit the repository cannot serve fails the fetch at the dependency's git line.
     yield* fs.writeFileString(
       join(directory, 'git/app/silk.toml'),
@@ -5495,6 +5522,25 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     retainedText,
     /^@llvm\.used = appending global \[1 x ptr\] \[ptr @[^\]]+\], section "llvm\.metadata"$/m,
   )
+  const retainedDirectory = join(directory, 'retained')
+  const selectorPath = join(retainedDirectory, 'silk.toml')
+  const composition = yield* fs.readFileString(selectorPath)
+  const selector = '{ module = "main", declaration = "hook" }'
+  yield* fs.writeFileString(join(retainedDirectory, 'main.silk'), 'pub fn answer() -> i32 { return 3 }\nfn hook() -> i32 { return 0 }\n')
+  const keptComposition = composition.replace('{ module = "support/keep", declaration = "capability" }', selector)
+  for (const kept of [true, true, false, true]) {
+    yield* fs.writeFileString(selectorPath, kept ? keptComposition : keptComposition.replace(selector, ''))
+    const checked = yield* invoke(silk, ['check', '--stdlib', standardLibrary], retainedDirectory)
+    assert.equal(checked.status, kept ? 0 : 1, checked.stderr)
+    assert.equal(/main\.silk:2:4: warning\[SEM0273\]/.test(checked.stderr), !kept)
+  }
+  const report = yield* invoke(silk, ['usage', '--json', '--stdlib', standardLibrary], retainedDirectory)
+  assert.equal(report.status, 0, report.stderr)
+  const usage = JSON.parse(report.stdout) as { schemaVersion: number; entries: Array<{ name: string; references: number; completeness: string; suppressed: boolean }> }
+  assert.equal(usage.schemaVersion, 1)
+  const hook = usage.entries.find((entry) => entry.name === 'hook')
+  assert.ok(hook)
+  assert.deepEqual([hook.references, hook.completeness, hook.suppressed], [0, 'exact', true])
   // A `none` runtime request selects no hosted start: the application's own C `main` is the entry.
   yield* fs.makeDirectory(join(directory, 'bare'), { recursive: true })
   yield* fs.writeFileString(
