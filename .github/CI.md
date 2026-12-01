@@ -92,8 +92,11 @@ pinned seed for that runner runs: the archive's compiler emits its own IR, which
 N1 emitted on Linux. Apple Silicon and Windows also rebuild the silk tool, which must be the
 archive's bytes: that one link proves the link is deterministic and takes nothing from the host. A
 difference is a determinism bug in the compiler or its link: fix it, never compare around it. The
-runner then smokes the archive and runs the corpus with the release compiler. Intel macOS runs a
-corpus cross-built on Linux, because its libSystem stubs differ from Apple Silicon's. Each target's
+runner then smokes the archive and runs the corpus. A full run has the release compiler build
+the corpus on Apple Silicon, Windows and aarch64 Linux; otherwise Apple Silicon and Windows run the
+self-contained cases cross-built on Linux beside the release build and build natively only the
+cases that need the target's headers or libraries. Intel macOS always runs a corpus cross-built on
+Linux, because its runner is slow and its libSystem stubs differ from Apple Silicon's. Each target's
 check waits only for its own archive. The Windows
 cross job also builds the Windows fixtures with N1 (`windows build`, which checks each image's
 DLL imports), and the Windows runner runs them, the release compiler's response-file links, the
