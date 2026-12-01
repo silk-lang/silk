@@ -111,6 +111,296 @@ pub struct CacheFile {
   // or a forked detached writer uses it.
   scopeLease: Option<Held>,
   compilerLease: Option<Held>,
+  // The chain manifest this file opened from, when it opened its own image, so `save` can append
+  // write-once delta segments up to `MAX_DELTAS` before compacting.
+  chain: Option<Chain>,
+}
+
+const MAX_DELTAS: usize = 8
+
+struct Chain {
+  stamp: Bytes,
+  baseGen: u64,
+  nextGen: u64,
+  deltas: List<u64>,
+}
+
+fn chainMagic() -> &'static [u8] {
+  return b"silk-cache-chain 1"
+}
+
+effect fn copyChain(chain: &Chain) -> Chain
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut deltas = List<u64>.make()
+  run List<u64>.appendSlice(&mut deltas, List<u64>.asSlice(&chain.deltas))
+  return Chain {
+    stamp: run Bytes.copy(Bytes.asSlice(&chain.stamp)),
+    baseGen: chain.baseGen,
+    nextGen: chain.nextGen,
+    deltas: move deltas,
+  }
+}
+
+fn sameChain(left: &Chain, right: &Chain) -> bool {
+  if left.baseGen != right.baseGen || left.nextGen != right.nextGen {
+    return false
+  }
+  if !same(Bytes.asSlice(&left.stamp), Bytes.asSlice(&right.stamp)) {
+    return false
+  }
+  let a = List<u64>.asSlice(&left.deltas)
+  let b = List<u64>.asSlice(&right.deltas)
+  if a.length != b.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < a.length {
+    if a[at] != b[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn segmentPathBytes(basePath: &[u8], gen: u64) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(basePath)
+  run Bytes.append(&mut out, b".g")
+  run appendHex(&mut out, gen)
+  return move out
+}
+
+effect fn segmentLeasePath(basePath: &[u8], gen: u64) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run segmentPathBytes(basePath, gen)
+  run Bytes.append(&mut out, b".lease")
+  return match move run Effect.result(Path.fromBytes(Bytes.asSlice(&out))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+effect fn encodeChain(chain: &Chain) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run RuntimeEncoding.field(&mut out, chainMagic())
+  run RuntimeEncoding.field(&mut out, Bytes.asSlice(&chain.stamp))
+  run RuntimeEncoding.word(&mut out, chain.baseGen)
+  run RuntimeEncoding.word(&mut out, chain.nextGen)
+  let deltas = List<u64>.asSlice(&chain.deltas)
+  run RuntimeEncoding.word(&mut out, usize.toU64(deltas.length))
+  let mut at = usize.ZERO
+  while at < deltas.length {
+    run RuntimeEncoding.word(&mut out, deltas[at])
+    at = at + usize.ONE
+  }
+  let checksum = ContentHash.of(Bytes.asSlice(&out))
+  run RuntimeEncoding.word(&mut out, checksum.high)
+  run RuntimeEncoding.word(&mut out, checksum.low)
+  return move out
+}
+
+struct ChainReader {
+  at: usize,
+  failed: bool,
+}
+
+fn readChainWord(bytes: &[u8], r: &mut ChainReader) -> u64 {
+  if r.failed || r.at + 8 > bytes.length {
+    r.failed = true
+    return 0
+  }
+  let mut word: u64 = 0
+  let mut i = usize.ZERO
+  while i < 8 {
+    word = u64.bitOr(u64.shiftLeft(word, 8), u8.toU64(bytes[r.at + i]))
+    i = i + usize.ONE
+  }
+  r.at = r.at + 8
+  return word
+}
+
+effect fn readChainField(bytes: &[u8], r: &mut ChainReader) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let len = readChainWord(bytes, &mut r.*)
+  if r.failed || len > usize.toU64(bytes.length - r.at) {
+    r.failed = true
+    return Bytes.make()
+  }
+  let count = u64.toUsize(len)
+  let start = r.at
+  r.at = r.at + count
+  return run Bytes.copy(Slice.view<u8>(bytes, start, count))
+}
+
+effect fn decodeChain(bytes: &[u8]) -> Option<Chain>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if bytes.length < 16 {
+    return Option<Chain>.none()
+  }
+  let payloadLen = bytes.length - 16
+  let payload = Slice.view<u8>(bytes, usize.ZERO, payloadLen)
+  let expected = ContentHash.of(payload)
+  let mut tail = ChainReader { at: payloadLen, failed: false }
+  let savedHigh = readChainWord(bytes, &mut tail)
+  let savedLow = readChainWord(bytes, &mut tail)
+  if tail.failed || savedHigh != expected.high || savedLow != expected.low {
+    return Option<Chain>.none()
+  }
+  let mut r = ChainReader { at: usize.ZERO, failed: false }
+  let hdr = run readChainField(payload, &mut r)
+  if r.failed || !same(Bytes.asSlice(&hdr), chainMagic()) {
+    return Option<Chain>.none()
+  }
+  let stamp = run readChainField(payload, &mut r)
+  let baseGen = readChainWord(payload, &mut r)
+  let nextGen = readChainWord(payload, &mut r)
+  let countWord = readChainWord(payload, &mut r)
+  if r.failed || countWord > 64 || countWord * 8 > usize.toU64(payload.length - r.at) {
+    return Option<Chain>.none()
+  }
+  let count = u64.toUsize(countWord)
+  let mut deltas = run List<u64>.makeWithCapacity(count)
+  let mut at = usize.ZERO
+  while at < count && !r.failed {
+    run List<u64>.append(&mut deltas, readChainWord(payload, &mut r))
+    at = at + usize.ONE
+  }
+  if r.failed || r.at != payload.length {
+    return Option<Chain>.none()
+  }
+  return Option<Chain>.some(
+    Chain { stamp: move stamp, baseGen: baseGen, nextGen: nextGen, deltas: move deltas },
+  )
+}
+
+effect fn readChain(path: &[u8]) -> Option<Chain>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let located = match move run suffixed(path, b"") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<Chain>.none()
+    }
+  }
+  let bytes = match move run Effect.result(FileSystem.readFile(&located)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<Chain>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  return run decodeChain(Bytes.asSlice(&bytes))
+}
+
+effect fn removeSegmentFiles(basePath: &[u8], gen: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let seg = run segmentPathBytes(basePath, gen)
+  if let Option<Path>.Some { value: gPath } = move run suffixed(Bytes.asSlice(&seg), b"") {
+    drop run Effect.result(FileSystem.removeFile(&gPath))
+  }
+  if let Option<Path>.Some { value: rPath } = move run rootsPath(Bytes.asSlice(&seg)) {
+    drop run Effect.result(FileSystem.removeFile(&rPath))
+  }
+}
+
+effect fn reapChain(basePath: &[u8], old: &Chain) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let lease = match move run segmentLeasePath(basePath, old.baseGen) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return ()
+    }
+  }
+  let held = match move run DetachedWriter.tryHold(&lease) {
+    Option<Held>.Some { value } => move value
+    Option<Held>.None => {
+      // A live reader still holds a shared lease on this generation; leave it for later reaping.
+      return ()
+    }
+  }
+  run removeSegmentFiles(basePath, old.baseGen)
+  let deltas = List<u64>.asSlice(&old.deltas)
+  let mut at = usize.ZERO
+  while at < deltas.length {
+    run removeSegmentFiles(basePath, deltas[at])
+    at = at + usize.ONE
+  }
+  drop run Effect.result(FileSystem.removeFile(&lease))
+  drop held
+}
+
+effect fn joinChain(
+  baseGraph: CacheImage.Graph,
+  baseRoots: CacheImage.Roots,
+  deltaGraphs: List<CacheImage.Graph>,
+  deltaRoots: List<CacheImage.Roots>,
+) -> Option<CacheImage.Image>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut whole = match move CacheImage.joined(move baseGraph, move baseRoots) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => {
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let dCount = List<CacheImage.Graph>.length(&deltaGraphs)
+  if dCount != List<CacheImage.Roots>.length(&deltaRoots) {
+    return Option<CacheImage.Image>.none()
+  }
+  if dCount == usize.ZERO {
+    return Option<CacheImage.Image>.some(move whole)
+  }
+  let mut revGraphs = List<CacheImage.Graph>.make()
+  let mut gIn = move deltaGraphs
+  while let Option<CacheImage.Graph>.Some { value } = move List<CacheImage.Graph>.pop(&mut gIn) {
+    run List<CacheImage.Graph>.append(&mut revGraphs, move value)
+  }
+  let mut revRoots = List<CacheImage.Roots>.make()
+  let mut rIn = move deltaRoots
+  while let Option<CacheImage.Roots>.Some { value } = move List<CacheImage.Roots>.pop(&mut rIn) {
+    run List<CacheImage.Roots>.append(&mut revRoots, move value)
+  }
+  while let Option<CacheImage.Graph>.Some { value: dg } = move List<CacheImage.Graph>.pop(&mut revGraphs) {
+    let dr = match move List<CacheImage.Roots>.pop(&mut revRoots) {
+      Option<CacheImage.Roots>.Some { value } => move value
+      Option<CacheImage.Roots>.None => {
+        return Option<CacheImage.Image>.none()
+      }
+    }
+    let mut delta = match move CacheImage.joined(move dg, move dr) {
+      Option<CacheImage.Image>.Some { value } => move value
+      Option<CacheImage.Image>.None => {
+        return Option<CacheImage.Image>.none()
+      }
+    }
+    if !run CacheImage.applyDelta(&mut whole, &mut delta) {
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  return Option<CacheImage.Image>.some(move whole)
 }
 
 fn hexDigit(value: u64) -> u8 {
@@ -480,24 +770,30 @@ pub struct Prefetch {
   reading: Option<Reading>,
 }
 
-// The threads reading one image, and its path.
+// The threads reading one image chain, its path, and its generation lease.
 struct Reading {
   path: Bytes,
+  chain: Chain,
+  lease: Option<Held>,
   handle: JoinHandle<Option<Fetched>>,
-  // The roots file, read on a thread of its own beside the graph file.
-  roots: JoinHandle<Option<CacheImage.Roots>>,
+  // The roots files, read on a thread of their own beside the graph files.
+  roots: JoinHandle<Option<FetchedRoots>>,
 }
 
-// What a prefetch read: the file's path, the stamp it was written under, its leaves and nodes,
+struct FetchedRoots {
+  base: CacheImage.Roots,
+  deltas: List<CacheImage.Roots>,
+}
+
+// What a prefetch read: the file's path, the stamp it was written under, its base + delta graphs,
 // and the pack bodies beside it when the store will build.
 struct Fetched {
   path: Bytes,
   stamp: Bytes,
   graph: CacheImage.Graph,
+  deltaGraphs: List<CacheImage.Graph>,
   packs: List<BuildRecord.PackBody>,
-  // Whether a build's write of the file was running when a check read it. A check does not wait
-  // for one, so whether one runs is asked here, before the read, and again once the read is
-  // joined (`openPrefetched`): a write that ran in between replaced the file.
+  // Whether a build's write of the file was running when a check read it.
   unsettled: bool,
 }
 
@@ -586,22 +882,34 @@ pub effect fn prefetch(
   )
 }
 
-// Starts the threads that read the image at `path`; none when either cannot start.
+// Starts the threads that read the image chain at `path`; none when the chain is absent or either thread cannot start.
 effect fn startReading(path: Bytes, building: bool, sharedPacks: Option<Bytes>) -> Option<Reading>
   ! OutOfMemoryError
-  ? &mut Allocator {
+  ? &mut FileSystem | &mut Allocator {
+  run waitForWrite(Bytes.asSlice(&path), building)
+  let chain = match move run readChain(Bytes.asSlice(&path)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      return Option<Reading>.none()
+    }
+  }
+  let mut lease = Option<Held>.none()
+  if let Option<Path>.Some { value: lp } = move run segmentLeasePath(Bytes.asSlice(&path), chain.baseGen) {
+    lease = run DetachedWriter.holdShared(&lp)
+  }
   let rootsPath = run Bytes.copy(Bytes.asSlice(&path))
+  let rootsChain = run copyChain(&chain)
   let roots = match move run Effect.result(
     NativeThread.spawn(
-      || -> Option<CacheImage.Roots> {
-        return run fetchRootsDetached(move rootsPath, building)
+      || -> Option<FetchedRoots> {
+        return run fetchRootsDetached(move rootsPath, move rootsChain)
       },
     ),
   ) {
-    Result<JoinHandle<Option<CacheImage.Roots>>, OutOfMemoryError | SpawnError>.Success {
+    Result<JoinHandle<Option<FetchedRoots>>, OutOfMemoryError | SpawnError>.Success {
       value
     } => move value
-    Result<JoinHandle<Option<CacheImage.Roots>>, OutOfMemoryError | SpawnError>.Failure {
+    Result<JoinHandle<Option<FetchedRoots>>, OutOfMemoryError | SpawnError>.Failure {
       error
     } => match move error {
       SpawnError unstarted => {
@@ -614,16 +922,17 @@ effect fn startReading(path: Bytes, building: bool, sharedPacks: Option<Bytes>) 
     }
   }
   let graphPath = run Bytes.copy(Bytes.asSlice(&path))
+  let graphChain = run copyChain(&chain)
   return match move run Effect.result(
     NativeThread.spawn(
       || -> Option<Fetched> {
-        return run fetchDetached(move graphPath, building, move sharedPacks)
+        return run fetchDetached(move graphPath, move graphChain, building, move sharedPacks)
       },
     ),
   ) {
     Result<JoinHandle<Option<Fetched>>, OutOfMemoryError | SpawnError>.Success { value } => Option<
       Reading
-    >.some(Reading { path: move path, handle: move value, roots: move roots })
+    >.some(Reading { path: move path, chain: move chain, lease: move lease, handle: move value, roots: move roots })
     Result<JoinHandle<Option<Fetched>>, OutOfMemoryError | SpawnError>.Failure {
       error
     } => match move error {
@@ -717,12 +1026,12 @@ fn same(left: &[u8], right: &[u8]) -> bool {
 }
 
 // `fetch` on a thread of its own, with its own allocator and file system.
-effect fn fetchDetached(path: Bytes, building: bool, sharedPacks: Option<Bytes>) -> Option<
+effect fn fetchDetached(path: Bytes, chain: Chain, building: bool, sharedPacks: Option<Bytes>) -> Option<
   Fetched
 > {
   let mut allocator = Allocator.systemAllocatorProvider()
   let fetched = run Effect.result(
-    fetchOpened(&path, building, &sharedPacks) |> Effect.provideMut<Allocator>(&mut allocator),
+    fetchOpened(&path, &chain, building, &sharedPacks) |> Effect.provideMut<Allocator>(&mut allocator),
   )
   return match move fetched {
     Result<Option<Fetched>, OutOfMemoryError>.Success { value } => move value
@@ -733,34 +1042,27 @@ effect fn fetchDetached(path: Bytes, building: bool, sharedPacks: Option<Bytes>)
   }
 }
 
-effect fn fetchOpened(path: &Bytes, building: bool, sharedPacks: &Option<Bytes>) -> Option<Fetched>
+effect fn fetchOpened(path: &Bytes, chain: &Chain, building: bool, sharedPacks: &Option<Bytes>) -> Option<Fetched>
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut files = run MachineFileSystem.make()
-  return run fetch(path, building, sharedPacks) |> Effect.provideMut<FileSystem>(&mut files)
+  return run fetch(path, chain, building, sharedPacks) |> Effect.provideMut<FileSystem>(&mut files)
 }
 
-// Reads and decodes the cache file at `path` under the stamp it was written with.
-effect fn fetch(path: &Bytes, building: bool, sharedPacks: &Option<Bytes>) -> Option<Fetched>
+effect fn readSegmentGraph(basePath: &[u8], gen: u64, stamp: &[u8]) -> Option<CacheImage.Graph>
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let located = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&path.*))) {
+  let seg = run segmentPathBytes(basePath, gen)
+  let located = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&seg))) {
     Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
     Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
       FileError failure => {
         drop failure
-        return Option<Fetched>.none()
+        return Option<CacheImage.Graph>.none()
       }
       OutOfMemoryError exhausted => {
         fail move exhausted
       }
-    }
-  }
-  run waitForWrite(Bytes.asSlice(&path.*), building)
-  let mut unsettled = false
-  if !building {
-    if let Option<Path>.Some { value: lock } = move run suffixed(Bytes.asSlice(&path.*), b".lock") {
-      unsettled = run DetachedWriter.busy(&lock)
     }
   }
   let bytes = match move run Effect.result(FileSystem.readFile(&located)) {
@@ -768,24 +1070,71 @@ effect fn fetch(path: &Bytes, building: bool, sharedPacks: &Option<Bytes>) -> Op
     Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
       FileError failure => {
         drop failure
-        return Option<Fetched>.none()
+        return Option<CacheImage.Graph>.none()
       }
       OutOfMemoryError exhausted => {
         fail move exhausted
       }
     }
   }
-  let stamp = match move run CacheImage.writtenStamp(Bytes.asSlice(&bytes)) {
-    Option<Bytes>.Some { value } => move value
-    Option<Bytes>.None => {
-      return Option<Fetched>.none()
+  return run graphOf(move bytes, stamp)
+}
+
+effect fn readSegmentRoots(basePath: &[u8], gen: u64, stamp: &[u8]) -> Option<CacheImage.Roots>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let seg = run segmentPathBytes(basePath, gen)
+  let located = match move run rootsPath(Bytes.asSlice(&seg)) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<CacheImage.Roots>.none()
     }
   }
-  let graph = match move run graphOf(move bytes, Bytes.asSlice(&stamp)) {
+  let bytes = match move run Effect.result(FileSystem.readFile(&located)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<CacheImage.Roots>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  return run CacheImage.decodeRoots(Bytes.asSlice(&bytes), stamp)
+}
+
+// Reads and decodes the base and delta graph segments named by `chain`.
+effect fn fetch(path: &Bytes, chain: &Chain, building: bool, sharedPacks: &Option<Bytes>) -> Option<Fetched>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut unsettled = false
+  if !building {
+    if let Option<Path>.Some { value: lock } = move run suffixed(Bytes.asSlice(&path.*), b".lock") {
+      unsettled = run DetachedWriter.busy(&lock)
+    }
+  }
+  let stamp = Bytes.asSlice(&chain.stamp)
+  let graph = match move run readSegmentGraph(Bytes.asSlice(&path.*), chain.baseGen, stamp) {
     Option<CacheImage.Graph>.Some { value } => move value
     Option<CacheImage.Graph>.None => {
       return Option<Fetched>.none()
     }
+  }
+  let deltas = List<u64>.asSlice(&chain.deltas)
+  let mut deltaGraphs = run List<CacheImage.Graph>.makeWithCapacity(deltas.length)
+  let mut at = usize.ZERO
+  while at < deltas.length {
+    match move run readSegmentGraph(Bytes.asSlice(&path.*), deltas[at], stamp) {
+      Option<CacheImage.Graph>.Some { value } => {
+        run List<CacheImage.Graph>.append(&mut deltaGraphs, move value)
+      }
+      Option<CacheImage.Graph>.None => {
+        return Option<Fetched>.none()
+      }
+    }
+    at = at + usize.ONE
   }
   let mut packs = List<BuildRecord.PackBody>.make()
   if building {
@@ -813,8 +1162,9 @@ effect fn fetch(path: &Bytes, building: bool, sharedPacks: &Option<Bytes>) -> Op
   return Option<Fetched>.some(
     Fetched {
       path: run Bytes.copy(Bytes.asSlice(&path.*)),
-      stamp: move stamp,
+      stamp: run Bytes.copy(stamp),
       graph: move graph,
+      deltaGraphs: move deltaGraphs,
       packs: move packs,
       unsettled: unsettled,
     },
@@ -858,63 +1208,53 @@ effect fn graphOf(bytes: Bytes, stamp: &[u8]) -> Option<CacheImage.Graph>
 }
 
 // `fetchRoots` on a thread of its own, with its own allocator and file system.
-effect fn fetchRootsDetached(path: Bytes, building: bool) -> Option<CacheImage.Roots> {
+effect fn fetchRootsDetached(path: Bytes, chain: Chain) -> Option<FetchedRoots> {
   let mut allocator = Allocator.systemAllocatorProvider()
   let fetched = run Effect.result(
-    fetchRootsOpened(&path, building) |> Effect.provideMut<Allocator>(&mut allocator),
+    fetchRootsOpened(&path, &chain) |> Effect.provideMut<Allocator>(&mut allocator),
   )
   return match move fetched {
-    Result<Option<CacheImage.Roots>, OutOfMemoryError>.Success { value } => move value
-    Result<Option<CacheImage.Roots>, OutOfMemoryError>.Failure { error } => {
+    Result<Option<FetchedRoots>, OutOfMemoryError>.Success { value } => move value
+    Result<Option<FetchedRoots>, OutOfMemoryError>.Failure { error } => {
       drop error
-      return Option<CacheImage.Roots>.none()
+      return Option<FetchedRoots>.none()
     }
   }
 }
 
-effect fn fetchRootsOpened(path: &Bytes, building: bool) -> Option<CacheImage.Roots>
+effect fn fetchRootsOpened(path: &Bytes, chain: &Chain) -> Option<FetchedRoots>
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut files = run MachineFileSystem.make()
-  return run fetchRoots(path, building) |> Effect.provideMut<FileSystem>(&mut files)
+  return run fetchRoots(path, chain) |> Effect.provideMut<FileSystem>(&mut files)
 }
 
-// Reads and decodes the roots file beside the cache file at `path`, under the stamp it was
-// written with; joining it to the graph file checks they are one image's.
-effect fn fetchRoots(path: &Bytes, building: bool) -> Option<CacheImage.Roots>
+// Reads and decodes the base and delta roots segments named by `chain`.
+effect fn fetchRoots(path: &Bytes, chain: &Chain) -> Option<FetchedRoots>
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  run waitForWrite(Bytes.asSlice(&path.*), building)
-  return match move run rootsPath(Bytes.asSlice(&path.*)) {
-    Option<Path>.Some { value: located } => run readRoots(&located)
-    Option<Path>.None => Option<CacheImage.Roots>.none()
-  }
-}
-
-// The roots the roots file at `path` holds under the stamp it was written with; none when it
-// cannot be read or decoded.
-effect fn readRoots(path: &Path) -> Option<CacheImage.Roots>
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let bytes = match move run Effect.result(FileSystem.readFile(path)) {
-    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => {
-        drop failure
-        return Option<CacheImage.Roots>.none()
-      }
-      OutOfMemoryError exhausted => {
-        fail move exhausted
-      }
+  let stamp = Bytes.asSlice(&chain.stamp)
+  let base = match move run readSegmentRoots(Bytes.asSlice(&path.*), chain.baseGen, stamp) {
+    Option<CacheImage.Roots>.Some { value } => move value
+    Option<CacheImage.Roots>.None => {
+      return Option<FetchedRoots>.none()
     }
   }
-  let stamp = match move run CacheImage.writtenStamp(Bytes.asSlice(&bytes)) {
-    Option<Bytes>.Some { value } => move value
-    Option<Bytes>.None => {
-      return Option<CacheImage.Roots>.none()
+  let deltas = List<u64>.asSlice(&chain.deltas)
+  let mut deltaRoots = run List<CacheImage.Roots>.makeWithCapacity(deltas.length)
+  let mut at = usize.ZERO
+  while at < deltas.length {
+    match move run readSegmentRoots(Bytes.asSlice(&path.*), deltas[at], stamp) {
+      Option<CacheImage.Roots>.Some { value } => {
+        run List<CacheImage.Roots>.append(&mut deltaRoots, move value)
+      }
+      Option<CacheImage.Roots>.None => {
+        return Option<FetchedRoots>.none()
+      }
     }
+    at = at + usize.ONE
   }
-  return run CacheImage.decodeRoots(Bytes.asSlice(&bytes), Bytes.asSlice(&stamp))
+  return Option<FetchedRoots>.some(FetchedRoots { base: move base, deltas: move deltaRoots })
 }
 
 /// Opens the cache file of `store` in the cache directory `cache` and adopts what it still holds.
@@ -1096,15 +1436,18 @@ pub effect fn openPrefetched(
     changedLeaves: usize.ZERO,
   }
   let mut fetched = Option<Fetched>.none()
-  let mut fetchedRoots = Option<CacheImage.Roots>.none()
+  let mut fetchedRoots = Option<FetchedRoots>.none()
+  let mut prefetchedChain = Option<Chain>.none()
   if let Option<Prefetch>.Some { value: started } = move prefetched {
     let Prefetch { choice, reading } = move started
     let mut guessed = false
     if let Option<Reading>.Some { value: read } = move reading {
-      let Reading { path: readPath, handle, roots: rootsHandle } = move read
+      let Reading { path: readPath, chain: readChain, lease: readLease, handle, roots: rootsHandle } = move read
       guessed = same(Bytes.asSlice(&readPath), Path.rawBytes(&path))
       fetched = handle.join()
       fetchedRoots = rootsHandle.join()
+      drop readLease
+      prefetchedChain = Option<Chain>.some(move readChain)
     }
 
     // The next prefetch for this profile reads this file.
@@ -1115,14 +1458,17 @@ pub effect fn openPrefetched(
   if let Option<Fetched>.Some { value: read } = move fetched {
     if same(Bytes.asSlice(&read.path), Path.rawBytes(&path))
       && same(Bytes.asSlice(&read.stamp), Bytes.asSlice(&stamp)) {
-      let Fetched { path: _, stamp: _, graph, packs: bodies, unsettled: early } = move read
+      let Fetched { path: _, stamp: _, graph, deltaGraphs, packs: bodies, unsettled: early } = move read
 
       // Whether a check read the file while a build's write of it was running.
       let unsettled = !building && (early || run DetachedWriter.busy(&lock))
-      if let Option<CacheImage.Roots>.Some { value: roots } = move fetchedRoots {
-        if let Option<CacheImage.Image>.Some { value: whole } = move CacheImage.joined(
+      if let Option<FetchedRoots>.Some { value: rootsBundle } = move fetchedRoots {
+        let FetchedRoots { base: roots, deltas: deltaRoots } = move rootsBundle
+        if let Option<CacheImage.Image>.Some { value: whole } = move run joinChain(
           move graph,
           move roots,
+          move deltaGraphs,
+          move deltaRoots,
         ) {
           // A file read beside a build's write serves a check only when it holds a check's walks.
           // One that holds none, as after a first build, is read again once the write is done.
@@ -1166,6 +1512,7 @@ pub effect fn openPrefetched(
                 borrowed: borrowed,
                 scopeLease: move scopeLease,
                 compilerLease: move compilerLease,
+                chain: move prefetchedChain,
               },
             )
           }
@@ -1186,9 +1533,11 @@ pub effect fn openPrefetched(
   }
   let mut own = false
   let mut borrowed = false
-  if let Option<CacheImage.Image>.Some { value: read } = move run readImage(
+  let mut openedChain = Option<Chain>.none()
+  if let Option<CacheImage.Image>.Some { value: read } = move run readImageWithChain(
     &path,
     Bytes.asSlice(&stamp),
+    &mut openedChain,
   ) {
     run CacheGc.touchIfStale(&path)
     let mut image = move read
@@ -1258,6 +1607,7 @@ pub effect fn openPrefetched(
       borrowed: borrowed,
       scopeLease: move scopeLease,
       compilerLease: move compilerLease,
+      chain: move openedChain,
     },
   )
 }
@@ -1924,7 +2274,59 @@ effect fn settledEntries(directory: &Path) -> List<DirectoryEntry>
   return run entries(directory)
 }
 
-// The image whose graph file is at `path`, once no process is writing it, when the running
+effect fn loadChainImage(path: &[u8], chain: &Chain) -> Option<CacheImage.Image>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut lease = Option<Held>.none()
+  if let Option<Path>.Some { value: lp } = move run segmentLeasePath(path, chain.baseGen) {
+    lease = run DetachedWriter.holdShared(&lp)
+  }
+  let stamp = Bytes.asSlice(&chain.stamp)
+  let baseGraph = match move run readSegmentGraph(path, chain.baseGen, stamp) {
+    Option<CacheImage.Graph>.Some { value } => move value
+    Option<CacheImage.Graph>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let baseRoots = match move run readSegmentRoots(path, chain.baseGen, stamp) {
+    Option<CacheImage.Roots>.Some { value } => move value
+    Option<CacheImage.Roots>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let deltas = List<u64>.asSlice(&chain.deltas)
+  let mut deltaGraphs = run List<CacheImage.Graph>.makeWithCapacity(deltas.length)
+  let mut deltaRoots = run List<CacheImage.Roots>.makeWithCapacity(deltas.length)
+  let mut at = usize.ZERO
+  while at < deltas.length {
+    match move run readSegmentGraph(path, deltas[at], stamp) {
+      Option<CacheImage.Graph>.Some { value } => {
+        run List<CacheImage.Graph>.append(&mut deltaGraphs, move value)
+      }
+      Option<CacheImage.Graph>.None => {
+        drop lease
+        return Option<CacheImage.Image>.none()
+      }
+    }
+    match move run readSegmentRoots(path, deltas[at], stamp) {
+      Option<CacheImage.Roots>.Some { value } => {
+        run List<CacheImage.Roots>.append(&mut deltaRoots, move value)
+      }
+      Option<CacheImage.Roots>.None => {
+        drop lease
+        return Option<CacheImage.Image>.none()
+      }
+    }
+    at = at + usize.ONE
+  }
+  let joined = run joinChain(move baseGraph, move baseRoots, move deltaGraphs, move deltaRoots)
+  drop lease
+  return move joined
+}
+
+// The image whose chain file is at `path`, once no process is writing it, when the running
 // compiler wrote it for the store's target (`CacheStamp.sameTarget`).
 effect fn dependencyFile(store: &Semantic, compiler: &[u8], path: &[u8]) -> Option<CacheImage.Image>
   ! OutOfMemoryError
@@ -1932,53 +2334,16 @@ effect fn dependencyFile(store: &Semantic, compiler: &[u8], path: &[u8]) -> Opti
   if let Option<Path>.Some { value: lock } = move run suffixed(path, b".lock") {
     run DetachedWriter.waitFor(&lock)
   }
-  let located = match move run suffixed(path, b"") {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
+  let chain = match move run readChain(path) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
       return Option<CacheImage.Image>.none()
     }
   }
-  let bytes = match move run Effect.result(FileSystem.readFile(&located)) {
-    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => {
-        drop failure
-        return Option<CacheImage.Image>.none()
-      }
-      OutOfMemoryError exhausted => {
-        fail move exhausted
-      }
-    }
-  }
-  let written = match move run CacheImage.writtenStamp(Bytes.asSlice(&bytes)) {
-    Option<Bytes>.Some { value } => move value
-    Option<Bytes>.None => {
-      return Option<CacheImage.Image>.none()
-    }
-  }
-  if !run CacheStamp.sameTarget(store, compiler, Bytes.asSlice(&written)) {
+  if !run CacheStamp.sameTarget(store, compiler, Bytes.asSlice(&chain.stamp)) {
     return Option<CacheImage.Image>.none()
   }
-  let graph = match move run CacheImage.decodeGraph(
-    Bytes.asSlice(&bytes),
-    Bytes.asSlice(&written),
-  ) {
-    Option<CacheImage.Graph>.Some { value } => move value
-    Option<CacheImage.Graph>.None => {
-      return Option<CacheImage.Image>.none()
-    }
-  }
-  drop bytes
-  let rooted = match move run rootsPath(path) {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
-      return Option<CacheImage.Image>.none()
-    }
-  }
-  return match move run readRoots(&rooted) {
-    Option<CacheImage.Roots>.Some { value: roots } => CacheImage.joined(move graph, move roots)
-    Option<CacheImage.Roots>.None => Option<CacheImage.Image>.none()
-  }
+  return run loadChainImage(path, &chain)
 }
 
 // The path `path` names with `suffix` appended; none when no such path can be formed.
@@ -2023,40 +2388,35 @@ effect fn remember(choice: &Path, name: &[u8]) -> ()
   }
 }
 
-// The image whose graph file is at `path` and whose roots file is beside it, under `stamp`; none
-// when either cannot be read or decoded, or they are not one image's.
+// The image whose chain file is at `path` under `stamp`; none when missing, corrupt, or stamped differently.
 effect fn readImage(path: &Path, stamp: &[u8]) -> Option<CacheImage.Image>
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let bytes = match move run Effect.result(FileSystem.readFile(path)) {
-    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => {
-        drop failure
-        return Option<CacheImage.Image>.none()
-      }
-      OutOfMemoryError exhausted => {
-        fail move exhausted
-      }
-    }
-  }
-  let graph = match move run CacheImage.decodeGraph(Bytes.asSlice(&bytes), stamp) {
-    Option<CacheImage.Graph>.Some { value } => move value
-    Option<CacheImage.Graph>.None => {
+  let mut ignored = Option<Chain>.none()
+  return run readImageWithChain(path, stamp, &mut ignored)
+}
+
+effect fn readImageWithChain(
+  path: &Path,
+  stamp: &[u8],
+  opened: &mut Option<Chain>,
+) -> Option<CacheImage.Image>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let chain = match move run readChain(Path.rawBytes(path)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
       return Option<CacheImage.Image>.none()
     }
   }
-  drop bytes
-  let located = match move run rootsPath(Path.rawBytes(path)) {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
-      return Option<CacheImage.Image>.none()
-    }
+  if !same(Bytes.asSlice(&chain.stamp), stamp) {
+    return Option<CacheImage.Image>.none()
   }
-  return match move run readRoots(&located) {
-    Option<CacheImage.Roots>.Some { value: roots } => CacheImage.joined(move graph, move roots)
-    Option<CacheImage.Roots>.None => Option<CacheImage.Image>.none()
+  let loaded = run loadChainImage(Path.rawBytes(path), &chain)
+  if let Option<CacheImage.Image>.Some { .. } = &loaded {
+    opened.* = Option<Chain>.some(move chain)
   }
+  return move loaded
 }
 
 // The roots file beside the graph file at `path`; none when no such path can be formed.
@@ -2077,14 +2437,6 @@ effect fn rootsPath(path: &[u8]) -> Option<Path>
       }
     }
   }
-}
-
-/// Releases any external shared cache leases held by `file` (for example in an idle background
-/// check server so `silk clean`, `silk cache prune`, and detached-writer waits do not treat the
-/// scope as busy while the server is idle).
-pub fn releaseLeases(file: &mut CacheFile) -> () {
-  file.scopeLease = Option<Held>.none()
-  file.compilerLease = Option<Held>.none()
 }
 
 /// Writes `store`'s image to its cache file, with the checks and build definitions it reused
@@ -2305,9 +2657,95 @@ fn current(store: &Semantic, file: &CacheFile) -> bool {
 effect fn persist(store: &mut Semantic, file: &CacheFile, creating: bool, dropHeld: bool) -> ()
   ! Cycle | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  if let Option<Pending>.Some { value } = move run prepare(&mut store.*, file, dropHeld) {
-    run writePending(&value, creating)
+  if current(&store.*, file) {
+    return ()
   }
+  let basePath = Path.rawBytes(&file.path)
+  let liveChain = run readChain(basePath)
+  // Fast write-once delta publish when checking against an unchanged chain under MAX_DELTAS.
+  if !file.building && file.own {
+    if let Option<Chain>.Some { value: opened } = &file.chain {
+      if List<u64>.length(&opened.deltas) < MAX_DELTAS {
+        if let Option<Chain>.Some { value: live } = &liveChain {
+          if sameChain(&opened, &live) {
+            if let Option<CacheImage.Image>.Some { value: delta } = move run Semantic.cacheImageDelta(
+              &mut store.*,
+            ) {
+              if dropHeld {
+                Semantic.releaseAdoptedImage(&mut store.*)
+              }
+              let gen = live.nextGen
+              if run writeSegmentFiles(
+                basePath,
+                gen,
+                &delta,
+                Bytes.asSlice(&file.stamp),
+                creating,
+              ) {
+                let mut nextDeltas = List<u64>.make()
+                run List<u64>.appendSlice(&mut nextDeltas, List<u64>.asSlice(&live.deltas))
+                run List<u64>.append(&mut nextDeltas, gen)
+                let nextChain = Chain {
+                  stamp: run Bytes.copy(Bytes.asSlice(&file.stamp)),
+                  baseGen: live.baseGen,
+                  nextGen: gen + 1,
+                  deltas: move nextDeltas,
+                }
+                let encoded = run encodeChain(&nextChain)
+                drop run written(basePath, Bytes.asSlice(&encoded), creating)
+              }
+              return ()
+            }
+          }
+        }
+      }
+    }
+  }
+  if let Option<Pending>.Some { value } = move run prepare(&mut store.*, file, dropHeld) {
+    let newBaseGen = match &liveChain {
+      Option<Chain>.Some { value: old } => old.nextGen
+      Option<Chain>.None => 1
+    }
+    if run writeSegmentFiles(
+      Bytes.asSlice(&value.path),
+      newBaseGen,
+      &value.image,
+      Bytes.asSlice(&value.stamp),
+      creating,
+    ) {
+      let nextChain = Chain {
+        stamp: run Bytes.copy(Bytes.asSlice(&value.stamp)),
+        baseGen: newBaseGen,
+        nextGen: newBaseGen + 1,
+        deltas: List<u64>.make(),
+      }
+      let encoded = run encodeChain(&nextChain)
+      if run written(Bytes.asSlice(&value.path), Bytes.asSlice(&encoded), creating) {
+        if let Option<Chain>.Some { value: old } = &liveChain {
+          run reapChain(Bytes.asSlice(&value.path), &old)
+        }
+      }
+    }
+  }
+}
+
+effect fn writeSegmentFiles(
+  basePath: &[u8],
+  gen: u64,
+  image: &CacheImage.Image,
+  stamp: &[u8],
+  creating: bool,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let files = run CacheImage.encodeFiles(image, stamp)
+  let segPath = run segmentPathBytes(basePath, gen)
+  let mut rootsName = run Bytes.copy(Bytes.asSlice(&segPath))
+  run Bytes.append(&mut rootsName, b".roots")
+  if !run written(Bytes.asSlice(&rootsName), Bytes.asSlice(&files.roots), creating) {
+    return false
+  }
+  return run written(Bytes.asSlice(&segPath), Bytes.asSlice(&files.graph), creating)
 }
 
 // An image `save` writes, with the stamp and the path it is written under.
@@ -2363,20 +2801,6 @@ effect fn prepare(store: &mut Semantic, file: &CacheFile, dropHeld: bool) -> Opt
       path: run Bytes.copy(Path.rawBytes(&file.path)),
     },
   )
-}
-
-// Encodes `pending` and writes it over its two files, the roots file first; a file that cannot be
-// written is left as it was, and a graph file left beside roots of another image reads as none.
-effect fn writePending(pending: &Pending, creating: bool) -> ()
-  ! OutOfMemoryError
-  ? &mut FileSystem | &mut Allocator {
-  let files = run CacheImage.encodeFiles(&pending.image, Bytes.asSlice(&pending.stamp))
-  let mut rootsName = run Bytes.copy(Bytes.asSlice(&pending.path))
-  run Bytes.append(&mut rootsName, b".roots")
-  if !run written(Bytes.asSlice(&rootsName), Bytes.asSlice(&files.roots), creating) {
-    return ()
-  }
-  drop run written(Bytes.asSlice(&pending.path), Bytes.asSlice(&files.graph), creating)
 }
 
 // Writes `bytes` over the file at `path` and returns whether it could.

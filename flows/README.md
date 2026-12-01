@@ -4,11 +4,10 @@ State machines, written with `silk.machine`, that define what the `silk` toolcha
 
 - `src/Silk.silk` is the machine of the `silk` tool. The tool runs it: each command of the tool
   is a row of this machine. `silk task pages` writes `reference/flows` from it.
-- `src/ProjectFlow.silk`, `src/DependencyFlow.silk`, `src/BuildFlow.silk` and `src/ServerFlow.silk`
-  are the machines of the compiler's commands: `silk init`, the dependency commands, check, build,
-  run, clean and format, and the check server. The compiler does not run them. They are
-  references: a run of the real compiler is compared with them, and a disagreement is a bug in
-  the compiler or a wrong row.
+- `src/ProjectFlow.silk`, `src/DependencyFlow.silk` and `src/BuildFlow.silk` are the machines of
+  the compiler's commands: `silk init`, the dependency commands, check, build, run, clean and
+  format. The compiler does not run them. They are references: a run of the real compiler is
+  compared with them, and a disagreement is a bug in the compiler or a wrong row.
 
 Every row lists everything the command leaves behind: the exit status, the messages, the files
 that appear, change or go away, and what the compiler reports through `SILK_EVENTS`. Anything a
@@ -21,10 +20,9 @@ Run them from this directory.
 
 - `silk task cover [--check]` writes `flows.json`, the routes of the tool's machine.
 - `silk task pages [--check]` writes the pages of `reference/flows`.
-- `silk task chart --machine <name>` prints a machine (`Silk`, `ProjectFlow`, `DependencyFlow`,
-  `BuildFlow` or `ServerFlow`) as an xstate config in JSON. To see it drawn, paste it into a new
-  machine in Stately Studio (https://stately.ai/editor) as `createMachine(<the JSON>)`, with
-  Import.
+- `silk task chart --machine <name>` prints a machine (`Silk`, `ProjectFlow`, `DependencyFlow`
+  or `BuildFlow`) as an xstate config in JSON. To see it drawn, paste it into a new machine in
+  Stately Studio (https://stately.ai/editor) as `createMachine(<the JSON>)`, with Import.
 - `silk task trips` prints the trips of the compiler's machines: paths of commands that together
   take every command from every state it can start in, each way it can go from there.
 - `silk task drive --silk <tool> --toolchain <dir>` types every route and every trip into a real

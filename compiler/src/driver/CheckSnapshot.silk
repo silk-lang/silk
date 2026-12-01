@@ -1,0 +1,689 @@
+//! Sound content-byte-validated check snapshot (`check-<digest>.snap`) for instant warm no-op
+//! `silk check` replay and pre-populated parallel source reads on warm edits.
+//!
+//! # When to use
+//! Call [`tryValidate`] at the start of a project check before opening the semantic cache or
+//! preloading modules, and call [`save`] after a clean or diagnostic check completes.
+//!
+//! # Details
+//! Every file read or probed during a check (sources, absent module/barrel probes, embedded files,
+//! package manifests, workspace manifests, lockfiles, and `build.silk` probes) is recorded with
+//! its presence flag and full 128-bit `ContentHash`, alongside a depth-first directory listing
+//! digest of the root package's source tree and a trailing 16-byte checksum. [`tryValidate`]
+//! reads and hashes every recorded file in parallel across native threads without trusting `stat`
+//! metadata: a hit replays the exact rendered report and exit status, while a miss returns the
+//! already-read and hashed files in a [`SourceSnapshot`] so module preloading avoids redundant
+//! disk reads.
+
+import driver.ModuleSources as ModuleSourceFiles { ModuleSources, SnapshotRecord, SourceSnapshot }
+import semantic.ContentHash { ContentHash, Stream as HashStream }
+import semantic.InternIndex { InternIndex }
+import semantic.RuntimeEncoding
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread_native { JoinHandle, NativeThread, SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+
+fn magic() -> &'static [u8] {
+  return b"silk-check-snap 1"
+}
+
+/// One file tracked by a check snapshot: its raw host path, whether it existed, and its digest.
+pub struct FileEntry {
+  pub path: Bytes,
+  pub present: bool,
+  pub digest: ContentHash,
+}
+
+/// A persisted check outcome and all file/directory inputs that determine it.
+pub struct Snapshot {
+  pub keyDigest: ContentHash,
+  pub moduleRoot: Bytes,
+  pub listingDigest: ContentHash,
+  pub files: List<FileEntry>,
+  pub status: u8,
+  pub reported: usize,
+  pub report: Bytes,
+}
+
+/// Outcome of validating a persisted check snapshot against the live filesystem.
+pub union Validation {
+  /// Every tracked file byte digest and directory listing matched.
+  Hit {
+    pub status: u8,
+    pub reported: usize,
+    pub report: Bytes,
+  },
+  /// Snapshot missing, corrupt, or at least one input changed; any read files were inserted into `into`.
+  Miss,
+}
+
+struct ReadJob {
+  path: Bytes,
+  expectedPresent: bool,
+  expectedDigest: ContentHash,
+}
+
+struct ReadOutcome {
+  path: Bytes,
+  content: Option<Bytes>,
+  digest: ContentHash,
+  matched: bool,
+}
+
+fn hexDigit(value: u64) -> u8 {
+  if value < 10 {
+    return u64.toU8(value) + 48
+  }
+  return u64.toU8(value) + 87
+}
+
+effect fn appendHex(output: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut digits: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mut at = usize.ZERO
+  while at < 16 {
+    digits[at] = hexDigit(u64.bitAnd(u64.shiftRight(value, usize.toU64((15 - at) * 4)), 15))
+    at = at + usize.ONE
+  }
+  return run Bytes.append(&mut output.*, &digits)
+}
+
+effect fn snapPath(cacheDir: &Path, keyDigest: ContentHash) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut name = run Bytes.copy(b"check-")
+  run appendHex(&mut name, keyDigest.high)
+  run appendHex(&mut name, keyDigest.low)
+  run Bytes.append(&mut name, b".snap")
+  return match move run Effect.result(Path.joinBytes(cacheDir, Bytes.asSlice(&name))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// Computes a deterministic digest of every entry name and kind below `directory`, depth first.
+pub effect fn listingDigest(directory: &Path) -> ContentHash
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut stream = ContentHash.stream()
+  run appendListing(&mut stream, directory)
+  return ContentHash.finish(move stream)
+}
+
+effect fn appendListing(stream: &mut HashStream, directory: &Path) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let listed = run Effect.result(FileSystem.listDirectory(directory))
+  let entries = match move listed {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError missing => {
+        drop missing
+        return ()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let children = List<DirectoryEntry>.asSlice(&entries)
+  let mut at = usize.ZERO
+  while at < children.length {
+    let entry = &children[at]
+    at = at + usize.ONE
+    ContentHash.append(&mut stream.*, Path.rawBytes(&entry.path))
+    ContentHash.appendByte(&mut stream.*, i32.toU8(entry.kind.code))
+    if entry.kind.code == 1 {
+      run appendListing(&mut stream.*, &entry.path)
+    }
+  }
+}
+
+effect fn encodeSnapshot(snap: &Snapshot) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run RuntimeEncoding.field(&mut out, magic())
+  run RuntimeEncoding.word(&mut out, snap.keyDigest.high)
+  run RuntimeEncoding.word(&mut out, snap.keyDigest.low)
+  run RuntimeEncoding.field(&mut out, Bytes.asSlice(&snap.moduleRoot))
+  run RuntimeEncoding.word(&mut out, snap.listingDigest.high)
+  run RuntimeEncoding.word(&mut out, snap.listingDigest.low)
+  run RuntimeEncoding.word(&mut out, u8.toU64(snap.status))
+  run RuntimeEncoding.word(&mut out, usize.toU64(snap.reported))
+  run RuntimeEncoding.field(&mut out, Bytes.asSlice(&snap.report))
+  let files = List<FileEntry>.asSlice(&snap.files)
+  run RuntimeEncoding.word(&mut out, usize.toU64(files.length))
+  let mut at = usize.ZERO
+  while at < files.length {
+    run RuntimeEncoding.field(&mut out, Bytes.asSlice(&files[at].path))
+    run RuntimeEncoding.word(&mut out, if files[at].present { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut out, files[at].digest.high)
+    run RuntimeEncoding.word(&mut out, files[at].digest.low)
+    at = at + usize.ONE
+  }
+  let checksum = ContentHash.of(Bytes.asSlice(&out))
+  run RuntimeEncoding.word(&mut out, checksum.high)
+  run RuntimeEncoding.word(&mut out, checksum.low)
+  return move out
+}
+
+struct Reader {
+  at: usize,
+  failed: bool,
+}
+
+fn readWord(bytes: &[u8], r: &mut Reader) -> u64 {
+  if r.failed || r.at + 8 > bytes.length {
+    r.failed = true
+    return 0
+  }
+  let mut word: u64 = 0
+  let mut i = usize.ZERO
+  while i < 8 {
+    word = u64.bitOr(u64.shiftLeft(word, 8), u8.toU64(bytes[r.at + i]))
+    i = i + usize.ONE
+  }
+  r.at = r.at + 8
+  return word
+}
+
+effect fn readField(bytes: &[u8], r: &mut Reader) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let len = readWord(bytes, &mut r.*)
+  if r.failed || len > usize.toU64(bytes.length - r.at) {
+    r.failed = true
+    return Bytes.make()
+  }
+  let count = u64.toUsize(len)
+  let start = r.at
+  r.at = r.at + count
+  return run Bytes.copy(Slice.view<u8>(bytes, start, count))
+}
+
+effect fn decodeSnapshot(bytes: &[u8], expectedKey: ContentHash) -> Option<Snapshot>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if bytes.length < 16 {
+    return Option<Snapshot>.none()
+  }
+  let payloadLen = bytes.length - 16
+  let payload = Slice.view<u8>(bytes, usize.ZERO, payloadLen)
+  let actualChecksum = ContentHash.of(payload)
+  let mut tail = Reader { at: payloadLen, failed: false }
+  let savedHigh = readWord(bytes, &mut tail)
+  let savedLow = readWord(bytes, &mut tail)
+  if tail.failed || savedHigh != actualChecksum.high || savedLow != actualChecksum.low {
+    return Option<Snapshot>.none()
+  }
+  let mut r = Reader { at: usize.ZERO, failed: false }
+  let hdr = run readField(payload, &mut r)
+  if r.failed || !sameBytes(Bytes.asSlice(&hdr), magic()) {
+    return Option<Snapshot>.none()
+  }
+  let keyHigh = readWord(payload, &mut r)
+  let keyLow = readWord(payload, &mut r)
+  if r.failed || keyHigh != expectedKey.high || keyLow != expectedKey.low {
+    return Option<Snapshot>.none()
+  }
+  let moduleRoot = run readField(payload, &mut r)
+  let listHigh = readWord(payload, &mut r)
+  let listLow = readWord(payload, &mut r)
+  let statusWord = readWord(payload, &mut r)
+  let reportedWord = readWord(payload, &mut r)
+  let report = run readField(payload, &mut r)
+  let countWord = readWord(payload, &mut r)
+  if r.failed || statusWord > 255 || countWord > usize.toU64(payload.length - r.at) {
+    return Option<Snapshot>.none()
+  }
+  let count = u64.toUsize(countWord)
+  let mut files = run List<FileEntry>.makeWithCapacity(count)
+  let mut at = usize.ZERO
+  while at < count && !r.failed {
+    let path = run readField(payload, &mut r)
+    let presentWord = readWord(payload, &mut r)
+    let dHigh = readWord(payload, &mut r)
+    let dLow = readWord(payload, &mut r)
+    if r.failed || presentWord > 1 {
+      return Option<Snapshot>.none()
+    }
+    run List<FileEntry>.append(
+      &mut files,
+      FileEntry {
+        path: move path,
+        present: presentWord == 1,
+        digest: ContentHash { high: dHigh, low: dLow },
+      },
+    )
+    at = at + usize.ONE
+  }
+  if r.failed || r.at != payload.length {
+    return Option<Snapshot>.none()
+  }
+  return Option<Snapshot>.some(
+    Snapshot {
+      keyDigest: expectedKey,
+      moduleRoot: move moduleRoot,
+      listingDigest: ContentHash { high: listHigh, low: listLow },
+      files: move files,
+      status: u64.toU8(statusWord),
+      reported: u64.toUsize(reportedWord),
+      report: move report,
+    },
+  )
+}
+
+effect fn readBatch(jobs: List<ReadJob>) -> List<ReadOutcome>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut out = run List<ReadOutcome>.makeWithCapacity(List<ReadJob>.length(&jobs))
+  let mut pending = move jobs
+  // Pop from back and preserve all entries (order does not matter for SourceSnapshot insertion).
+  while let Option<ReadJob>.Some { value: job } = move List<ReadJob>.pop(&mut pending) {
+    let mut content = Option<Bytes>.none()
+    let mut digest = ContentHash { high: 0, low: 0 }
+    if let Result<Path, FileError | OutOfMemoryError>.Success { value: path } = move run Effect.result(
+      Path.fromBytes(Bytes.asSlice(&job.path)),
+    ) {
+      match move run Effect.result(FileSystem.readFile(&path)) {
+        Result<Bytes, FileError | OutOfMemoryError>.Success { value: bytes } => {
+          digest = ContentHash.of(Bytes.asSlice(&bytes))
+          content = Option<Bytes>.some(move bytes)
+        }
+        Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError failure => {
+            drop failure
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+    }
+    let present = match &content {
+      Option<Bytes>.Some { .. } => true
+      Option<Bytes>.None => false
+    }
+    let matched = present == job.expectedPresent
+      && (!present || ContentHash.equals(digest, job.expectedDigest))
+    run List<ReadOutcome>.append(
+      &mut out,
+      ReadOutcome { path: move job.path, content: move content, digest: digest, matched: matched },
+    )
+  }
+  return move out
+}
+
+fn readBatchDetached(jobs: List<ReadJob>) -> Option<List<ReadOutcome>> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let res = run Effect.result(
+    readBatchWithFs(move jobs) |> Effect.provideMut<Allocator>(&mut allocator),
+  )
+  return match move res {
+    Result<List<ReadOutcome>, OutOfMemoryError>.Success { value } => Option<List<ReadOutcome>>.some(move value)
+    Result<List<ReadOutcome>, OutOfMemoryError>.Failure { error } => {
+      drop error
+      Option<List<ReadOutcome>>.none()
+    }
+  }
+}
+
+effect fn readBatchWithFs(jobs: List<ReadJob>) -> List<ReadOutcome>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut files = run MachineFileSystem.make()
+  return run readBatch(move jobs) |> Effect.provideMut<FileSystem>(&mut files)
+}
+
+/// Validates the persisted check snapshot for `keyDigest` in `cacheDir` by reading and hashing
+/// every recorded file in parallel and checking the root package's directory listing. On a miss,
+/// any files already read and hashed are inserted into `into` so preloading avoids redundant reads.
+@trace(name: "check.snapshot.validate")
+pub effect fn tryValidate(
+  cacheDir: &Path,
+  keyDigest: ContentHash,
+  into: &mut SourceSnapshot,
+) -> Validation
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = match move run snapPath(cacheDir, keyDigest) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Validation.Miss
+    }
+  }
+  let raw = match move run Effect.result(FileSystem.readFile(&path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Validation.Miss
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let snap = match move run decodeSnapshot(Bytes.asSlice(&raw), keyDigest) {
+    Option<Snapshot>.Some { value } => move value
+    Option<Snapshot>.None => {
+      return Validation.Miss
+    }
+  }
+  let mut listingOk = false
+  if let Result<Path, FileError | OutOfMemoryError>.Success { value: rootPath } = move run Effect.result(
+    Path.fromBytes(Bytes.asSlice(&snap.moduleRoot)),
+  ) {
+    let actualListing = run listingDigest(&rootPath)
+    listingOk = ContentHash.equals(actualListing, snap.listingDigest)
+  }
+  let total = List<FileEntry>.length(&snap.files)
+  let mut workers: usize = 1
+  static if Intrinsic.targetOperatingSystem() != "wasi" {
+    if total >= 64 {
+      workers = 4
+    } else if total >= 16 {
+      workers = 2
+    }
+  }
+  let mut batches = run List<List<ReadJob>>.makeWithCapacity(workers)
+  let mut w = usize.ZERO
+  while w < workers {
+    run List<List<ReadJob>>.append(&mut batches, List<ReadJob>.make())
+    w = w + usize.ONE
+  }
+  let mut entries = move snap.files
+  let mut idx = usize.ZERO
+  while let Option<FileEntry>.Some { value: entry } = move List<FileEntry>.pop(&mut entries) {
+    let targetBatch = idx % workers
+    let slot = &mut List<List<ReadJob>>.asMutSlice(&mut batches)[targetBatch]
+    run List<ReadJob>.append(
+      &mut slot.*,
+      ReadJob {
+        path: move entry.path,
+        expectedPresent: entry.present,
+        expectedDigest: entry.digest,
+      },
+    )
+    idx = idx + usize.ONE
+  }
+  let mut allOutcomes = List<List<ReadOutcome>>.make()
+  let mut allMatched = listingOk
+  let mut handles = List<JoinHandle<Option<List<ReadOutcome>>>>.make()
+  let mut localBatch = List<ReadJob>.make()
+  let mut batchIdx = usize.ZERO
+  while let Option<List<ReadJob>>.Some { value: batch } = move List<List<ReadJob>>.pop(&mut batches) {
+    if batchIdx == usize.ZERO {
+      localBatch = move batch
+    } else {
+      static if Intrinsic.targetOperatingSystem() != "wasi" {
+        match move run Effect.result(
+          NativeThread.spawn(
+            || -> Option<List<ReadOutcome>> {
+              return readBatchDetached(move batch)
+            },
+          ),
+        ) {
+          Result<JoinHandle<Option<List<ReadOutcome>>>, OutOfMemoryError | SpawnError>.Success {
+            value: handle
+          } => {
+            run List<JoinHandle<Option<List<ReadOutcome>>>>.append(&mut handles, move handle)
+          }
+          Result<JoinHandle<Option<List<ReadOutcome>>>, OutOfMemoryError | SpawnError>.Failure {
+            error
+          } => match move error {
+            SpawnError unstarted => {
+              drop unstarted
+              allMatched = false
+            }
+            OutOfMemoryError exhausted => {
+              fail move exhausted
+            }
+          }
+        }
+      } else {
+        allMatched = false
+      }
+    }
+    batchIdx = batchIdx + usize.ONE
+  }
+  let localOut = run readBatch(move localBatch)
+  run List<List<ReadOutcome>>.append(&mut allOutcomes, move localOut)
+  while let Option<JoinHandle<Option<List<ReadOutcome>>>>.Some { value: handle } = move List<JoinHandle<Option<List<ReadOutcome>>>>.pop(&mut handles) {
+    match move handle.join() {
+      Option<List<ReadOutcome>>.Some { value: workerOut } => {
+        run List<List<ReadOutcome>>.append(&mut allOutcomes, move workerOut)
+      }
+      Option<List<ReadOutcome>>.None => {
+        allMatched = false
+      }
+    }
+  }
+  if allMatched {
+    let groups = List<List<ReadOutcome>>.asSlice(&allOutcomes)
+    let mut g = usize.ZERO
+    while g < groups.length && allMatched {
+      let items = List<ReadOutcome>.asSlice(&groups[g])
+      let mut i = usize.ZERO
+      while i < items.length {
+        if !items[i].matched {
+          allMatched = false
+          break
+        }
+        i = i + usize.ONE
+      }
+      g = g + usize.ONE
+    }
+  }
+  if allMatched {
+    return Validation.Hit { status: snap.status, reported: snap.reported, report: move snap.report }
+  }
+  while let Option<List<ReadOutcome>>.Some { value: group } = move List<List<ReadOutcome>>.pop(&mut allOutcomes) {
+    let mut g = move group
+    while let Option<ReadOutcome>.Some { value: item } = move List<ReadOutcome>.pop(&mut g) {
+      run ModuleSourceFiles.snapshotInsert(&mut into.*, move item.path, move item.content, item.digest)
+    }
+  }
+  return Validation.Miss
+}
+
+/// Persists `snap` atomically into `cacheDir` with a trailing checksum. Best effort: filesystem
+/// write failures leave any existing snapshot untouched.
+@trace(name: "check.snapshot.save")
+pub effect fn save(cacheDir: &Path, snap: &Snapshot) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = match move run snapPath(cacheDir, snap.keyDigest) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return ()
+    }
+  }
+  let encoded = run encodeSnapshot(snap)
+  drop run Effect.result(FileSystem.createDirectoriesRecursively(cacheDir))
+  drop run Effect.result(
+    FileSystem.writeFileAtomic(
+      &path,
+      Bytes.asSlice(&encoded),
+      FileSystem.replaceExisting(),
+      FileSystem.buffered(),
+    ),
+  )
+}
+
+effect fn recordEntry(
+  files: &mut List<FileEntry>,
+  seen: &mut InternIndex,
+  path: Bytes,
+  present: bool,
+  digest: ContentHash,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let raw = Bytes.asSlice(&path)
+  let hashed = InternIndex.hashBytes(0, raw)
+  let existing = List<FileEntry>.asSlice(&files.*)
+  let mut at = InternIndex.first(&seen.*, hashed)
+  while at != usize.MAX {
+    if sameBytes(Bytes.asSlice(&existing[at].path), raw) {
+      return ()
+    }
+    at = InternIndex.after(&seen.*, at)
+  }
+  run List<FileEntry>.append(
+    &mut files.*,
+    FileEntry { path: move path, present: present, digest: digest },
+  )
+  run InternIndex.record(&mut seen.*, hashed)
+}
+
+effect fn recordDiskPath(
+  files: &mut List<FileEntry>,
+  seen: &mut InternIndex,
+  raw: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let hashed = InternIndex.hashBytes(0, raw)
+  let existing = List<FileEntry>.asSlice(&files.*)
+  let mut at = InternIndex.first(&seen.*, hashed)
+  while at != usize.MAX {
+    if sameBytes(Bytes.asSlice(&existing[at].path), raw) {
+      return ()
+    }
+    at = InternIndex.after(&seen.*, at)
+  }
+  let mut present = false
+  let mut digest = ContentHash { high: 0, low: 0 }
+  if let Result<Path, FileError | OutOfMemoryError>.Success { value: path } = move run Effect.result(
+    Path.fromBytes(raw),
+  ) {
+    match move run Effect.result(FileSystem.readFile(&path)) {
+      Result<Bytes, FileError | OutOfMemoryError>.Success { value: bytes } => {
+        present = true
+        digest = ContentHash.of(Bytes.asSlice(&bytes))
+      }
+      Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => {
+          drop failure
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+  }
+  let copied = run Bytes.copy(raw)
+  run List<FileEntry>.append(
+    &mut files.*,
+    FileEntry { path: move copied, present: present, digest: digest },
+  )
+  run InternIndex.record(&mut seen.*, hashed)
+}
+
+effect fn recordPackageFile(
+  files: &mut List<FileEntry>,
+  seen: &mut InternIndex,
+  directory: &Path,
+  name: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  match move run Effect.result(Path.joinBytes(directory, name)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value: joined } => {
+      run recordDiskPath(&mut files.*, &mut seen.*, Path.rawBytes(&joined))
+    }
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+/// Captures every source, probe, embedded file, package manifest, `build.silk`, workspace graph
+/// file, and root directory listing for `sources`, and persists the check snapshot atomically into
+/// `cacheDir`.
+pub effect fn captureAndSave(
+  cacheDir: &Path,
+  keyDigest: ContentHash,
+  sources: &ModuleSources,
+  snapshot: &SourceSnapshot,
+  status: u8,
+  reported: usize,
+  report: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut files = List<FileEntry>.make()
+  let mut seen = InternIndex.make()
+  let mut records = run ModuleSourceFiles.snapshotRecords(snapshot)
+  while let Option<SnapshotRecord>.Some { value: rec } = move List<SnapshotRecord>.pop(&mut records) {
+    run recordEntry(&mut files, &mut seen, move rec.path, rec.present, rec.digest)
+  }
+  let pkgCount = ModuleSourceFiles.packageCount(sources)
+  let mut pkg = usize.ZERO
+  while pkg < pkgCount {
+    let dir = ModuleSourceFiles.packageDirectoryAt(sources, pkg)
+    run recordPackageFile(&mut files, &mut seen, dir, b"silk.toml")
+    run recordPackageFile(&mut files, &mut seen, dir, b"build.silk")
+    pkg = pkg + usize.ONE
+  }
+  let graphFiles = ModuleSourceFiles.graphFiles(sources)
+  let mut g = usize.ZERO
+  while g < graphFiles.length {
+    run recordDiskPath(&mut files, &mut seen, Bytes.asSlice(&graphFiles[g]))
+    g = g + usize.ONE
+  }
+  let root = ModuleSourceFiles.moduleRoot(sources)
+  let listing = run listingDigest(root)
+  let snap = Snapshot {
+    keyDigest: keyDigest,
+    moduleRoot: run Bytes.copy(Path.rawBytes(root)),
+    listingDigest: listing,
+    files: move files,
+    status: status,
+    reported: reported,
+    report: run Bytes.copy(report),
+  }
+  run save(cacheDir, &snap)
+}
+
