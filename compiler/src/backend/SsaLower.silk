@@ -56,6 +56,7 @@ import backend.LoweringPlan {
   variantFieldFact,
 }
 import backend.Mir
+import backend.MirWalk
 import backend.Mir {
   AggregateField,
   AssemblyFragment,
@@ -65,6 +66,7 @@ import backend.Mir {
   Diagnostics,
   FailureEdge,
   Local,
+  LocalKind,
   MirFunction,
   Operand,
   Place,
@@ -1105,6 +1107,7 @@ pub effect fn declarations(target: &Target, shared: bool, frames: bool, verify: 
   let mut writer = run writerFor(target, shared)
   writer.verify = verify
   run defineFatalDispatch(&mut writer, target, frames)
+  run defineObserveDispatch(&mut writer, target)
   if frames {
     if !isWasm(target) {
       run defineFrameStep(&mut writer, target)
@@ -1115,6 +1118,53 @@ pub effect fn declarations(target: &Target, shared: bool, frames: bool, verify: 
   }
   run defineGuardedReclaim(&mut writer)
   return move writer.lowered
+}
+
+// Shared cold observer event dispatch helper (`silk.diagnostic.observe`): returns `0` when
+// `observer` or its adapter pointer is null, else invokes
+// `adapter(callable, state, event, first, second, identityData, identityLength, labelData,
+// labelLength, null, null, null)` as an independent diagnostic edge and returns its `usize`
+// answer (failure observer note N7).
+effect fn defineObserveDispatch(writer: &mut Writer, target: &Target) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let word = wordSize(target)
+  let bits = word * 8
+  let pointer = run pointerType(&mut writer.*)
+  let wordTy = run integerType(&mut writer.*, bits)
+  let eventTy = run integerType(&mut writer.*, 8)
+  run beginBody(&mut writer.*, b"silk.diagnostic.observe")
+  writer.function.setResult(wordTy)
+  let observer = run parameterOf(&mut writer.*, pointer)
+  let event = run parameterOf(&mut writer.*, eventTy)
+  let first = run parameterOf(&mut writer.*, wordTy)
+  let second = run parameterOf(&mut writer.*, wordTy)
+  let identityData = run parameterOf(&mut writer.*, pointer)
+  let identityLength = run parameterOf(&mut writer.*, wordTy)
+  let labelData = run parameterOf(&mut writer.*, pointer)
+  let labelLength = run parameterOf(&mut writer.*, wordTy)
+  let entry = run labelled(&mut writer.*, b"entry")
+  let checkAdapter = run labelled(&mut writer.*, b"check_adapter")
+  let call = run labelled(&mut writer.*, b"call")
+  let zeroBlock = run labelled(&mut writer.*, b"zero")
+  run startBlock(&mut writer.*, entry)
+  let null = run nullOf(&mut writer.*)
+  let absent = run compareOf(&mut writer.*, Predicate.Eq, observer, null)
+  run branchIf(&mut writer.*, absent, zeroBlock, checkAdapter)
+  run startBlock(&mut writer.*, checkAdapter)
+  let callback = run loadPointer(&mut writer.*, observer, usize.ZERO)
+  let adapterless = run compareOf(&mut writer.*, Predicate.Eq, callback, null)
+  run branchIf(&mut writer.*, adapterless, zeroBlock, call)
+  run startBlock(&mut writer.*, call)
+  let stateAddress = run byteOffset(&mut writer.*, observer, word)
+  let state = run loadPointer(&mut writer.*, stateAddress, usize.ZERO)
+  let callableAddress = run byteOffset(&mut writer.*, observer, word * 2)
+  let callable = run loadPointer(&mut writer.*, callableAddress, usize.ZERO)
+  let arguments = [callable, state, event, first, second, identityData, identityLength, labelData, labelLength, null, null, null]
+  let answer = run callAddress(&mut writer.*, callback, &arguments, wordTy)
+  run returnValue(&mut writer.*, answer)
+  run startBlock(&mut writer.*, zeroBlock)
+  let zero = run constantOf(&mut writer.*, wordTy, 0)
+  run returnValue(&mut writer.*, zero)
+  return run endBody(&mut writer.*, b"")
 }
 
 // `__silk_guarded_reclaim(reclaim, context)` calls `reclaim(context)`. Native targets guard the
@@ -4414,6 +4464,382 @@ effect fn emitForeignStaticRead(
   return run storeValue(&mut writer.*, &output, &value)
 }
 
+// One recognized `callObserver` 3-block diamond `(entry -> callBlk / unanswered -> joined)`
+// outlined to a direct `silk.diagnostic.observe` call during SSA lowering.
+struct ObserverDispatch {
+  observerLocal: usize,
+  callBlock: usize,
+  joined: usize,
+}
+
+impl Copy for ObserverDispatch {}
+
+// Per-block outlining plan for cold `callObserver` diamonds in one MIR function.
+struct ObserverDispatchPlan {
+  // Entry block -> index into `dispatches`, or `usize.MAX`.
+  entries: List<usize>,
+  // Blocks (`callBlk` and `unanswered`) superseded by their outlined entry block.
+  skipped: List<bool>,
+  dispatches: List<ObserverDispatch>,
+}
+
+fn plainLocalOfPlace(place: &Place) -> usize {
+  if List<Projection>.length(&place.projections) != usize.ZERO { return usize.MAX }
+  return place.local
+}
+
+fn plainLocalOfOperand(operand: &Operand) -> usize {
+  return match &operand.* {
+    Operand.Copy {place} => plainLocalOfPlace(&place)
+    Operand.Move {place} => plainLocalOfPlace(&place)
+    _ => usize.MAX
+  }
+}
+
+fn observerFieldLocal(place: &Place, fieldIndex: usize) -> usize {
+  let projections = List<Projection>.asSlice(&place.projections)
+  if projections.length != 2 { return usize.MAX }
+  if let Projection.Deref = &projections[0] {} else { return usize.MAX }
+  if let Projection.ConstIndex {index} = &projections[1] {
+    if index == fieldIndex { return place.local }
+  }
+  return usize.MAX
+}
+
+fn isNullMirOperand(operand: &Operand) -> bool {
+  return match &operand.* {
+    Operand.Null {..} => true
+    _ => false
+  }
+}
+
+fn isTempLocal(locals: &[Local], local: usize) -> bool {
+  if local >= locals.length { return false }
+  return match &locals[local].kind {
+    LocalKind.Temp => true
+    _ => false
+  }
+}
+
+fn operandPlainType<'a>(locals: &'a [Local], operand: &'a Operand) -> Option<&'a Interned<Type>> {
+  return match &operand.* {
+    Operand.Integer {ty, ..} => Option<&'a Interned<Type>>.some(&ty)
+    Operand.Null {ty} => Option<&'a Interned<Type>>.some(&ty)
+    Operand.Copy {place} => {
+      let local = plainLocalOfPlace(&place)
+      if local < locals.length { Option<&'a Interned<Type>>.some(&locals[local].ty) } else { Option<&'a Interned<Type>>.none() }
+    }
+    Operand.Move {place} => {
+      let local = plainLocalOfPlace(&place)
+      if local < locals.length { Option<&'a Interned<Type>>.some(&locals[local].ty) } else { Option<&'a Interned<Type>>.none() }
+    }
+    _ => Option<&'a Interned<Type>>.none()
+  }
+}
+
+fn countPlaceLocals(place: &Place, counts: &mut List<usize>) -> () {
+  let limit = List<usize>.length(&counts.*)
+  if place.local < limit {
+    let prev = List<usize>.get(&counts.*, place.local)
+    List<usize>.set(&mut counts.*, place.local, prev + usize.ONE)
+  }
+  let projections = List<Projection>.asSlice(&place.projections)
+  let mut at = usize.ZERO
+  while at < projections.length {
+    if let Projection.Index {local} = &projections[at] {
+      if local < limit {
+        let prev = List<usize>.get(&counts.*, local)
+        List<usize>.set(&mut counts.*, local, prev + usize.ONE)
+      }
+    }
+    at = at + usize.ONE
+  }
+  return ()
+}
+
+fn isIndependentObserverCallTerm(block: &Block) -> bool {
+  if let Terminator.Call {call} = &block.terminator {
+    let inner = call.get()
+    if let Callee.Indirect {..} = &inner.callee {
+      if List<Operand>.length(&inner.providers) == usize.ZERO
+        && Option<FailureEdge>.isNone(&inner.failure)
+        && List<Operand>.length(&inner.arguments) == 7 {
+        if let Option<Diagnostics>.Some {value: diag} = &inner.diagnostics {
+          return isNullMirOperand(Diagnostics.observer(&diag))
+            && isNullMirOperand(Diagnostics.cause(&diag))
+            && isNullMirOperand(Diagnostics.site(&diag))
+        }
+      }
+    }
+  }
+  return false
+}
+
+effect fn isSliceParamType(layouts: &TypeLayouts, ty: &Interned<Type>, target: &Target, function: &MirFunction, bits: usize) -> bool
+! Gap | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let facts = run layoutOf(layouts, ty, function, Location.generated())
+  let rep = storageRepresentation(ty, target, facts)
+  if !rep.aggregate { return false }
+  let split = run parameterLanes(layouts, ty, facts, target, function, Location.generated())
+  if split.count != 2 { return false }
+  return split.lanes[0].pointer && !split.lanes[1].pointer && !split.lanes[1].floating && !split.lanes[1].unit && split.lanes[1].bits == bits
+}
+
+// Identifies every `callObserver` 3-block diamond in `function` whose structure, types, single-entry
+// CFG predecessors, and dead-outside temporaries strictly match `silk.diagnostic.observe`.
+effect fn planObserverDispatches(function: &MirFunction, target: &Target, layouts: &TypeLayouts) -> ObserverDispatchPlan
+! Gap | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let count = blocks.length
+  let mut plan = ObserverDispatchPlan {
+    entries: List<usize>.make(),
+    skipped: List<bool>.make(),
+    dispatches: List<ObserverDispatch>.make(),
+  }
+  if count < 3 { return move plan }
+  let mut anyCandidate = false
+  let mut at = usize.ZERO
+  while at < count && !anyCandidate {
+    if isIndependentObserverCallTerm(&blocks[at]) { anyCandidate = true }
+    at = at + usize.ONE
+  }
+  if !anyCandidate { return move plan }
+  run List<usize>.appendRepeated(&mut plan.entries, usize.MAX, count)
+  run List<bool>.appendRepeated(&mut plan.skipped, false, count)
+  let mut preds = run List<usize>.makeWithCapacity(count)
+  run List<usize>.appendRepeated(&mut preds, usize.ZERO, count)
+  let mut succs = List<usize>.make()
+  at = usize.ZERO
+  while at < count {
+    List<usize>.clear(&mut succs)
+    run MirWalk.appendSuccessors(function, at, &mut succs)
+    let targets = List<usize>.asSlice(&succs)
+    let mut edge = usize.ZERO
+    while edge < targets.length {
+      let targetBlock = targets[edge]
+      if targetBlock < count {
+        let prev = List<usize>.get(&preds, targetBlock)
+        List<usize>.set(&mut preds, targetBlock, prev + usize.ONE)
+      }
+      edge = edge + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  let locals = List<Local>.asSlice(&function.locals)
+  let mut localUses = run List<usize>.makeWithCapacity(locals.length)
+  run List<usize>.appendRepeated(&mut localUses, usize.ZERO, locals.length)
+  at = usize.ZERO
+  while at < count {
+    let stmts = List<Statement>.asSlice(&blocks[at].statements)
+    let mut si = usize.ZERO
+    while si < stmts.length {
+      let nslots = MirWalk.statementSlots(&stmts[si])
+      let mut k = usize.ZERO
+      while k < nslots {
+        if let Option<&Place>.Some {value: p} = MirWalk.slotPlace(MirWalk.statementSlot(&stmts[si], k)) {
+          countPlaceLocals(p, &mut localUses)
+        }
+        k = k + usize.ONE
+      }
+      si = si + usize.ONE
+    }
+    let tslots = MirWalk.terminatorSlots(&blocks[at].terminator)
+    let mut tk = usize.ZERO
+    while tk < tslots {
+      if let Option<&Place>.Some {value: p} = MirWalk.slotPlace(MirWalk.terminatorSlot(&blocks[at].terminator, tk)) {
+        countPlaceLocals(p, &mut localUses)
+      }
+      tk = tk + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  let traps = List<TrapSite>.asSlice(&function.traps)
+  at = usize.ZERO
+  while at < traps.length {
+    if traps[at].observer < locals.length {
+      let prev = List<usize>.get(&localUses, traps[at].observer)
+      List<usize>.set(&mut localUses, traps[at].observer, prev + usize.ONE)
+    }
+    if traps[at].cause < locals.length {
+      let prev = List<usize>.get(&localUses, traps[at].cause)
+      List<usize>.set(&mut localUses, traps[at].cause, prev + usize.ONE)
+    }
+    if traps[at].site < locals.length {
+      let prev = List<usize>.get(&localUses, traps[at].site)
+      List<usize>.set(&mut localUses, traps[at].site, prev + usize.ONE)
+    }
+    at = at + usize.ONE
+  }
+  let vars = List<Mir.Variable>.asSlice(&function.variables)
+  at = usize.ZERO
+  while at < vars.length {
+    if vars[at].local < locals.length {
+      let prev = List<usize>.get(&localUses, vars[at].local)
+      List<usize>.set(&mut localUses, vars[at].local, prev + usize.ONE)
+    }
+    at = at + usize.ONE
+  }
+  let bits = u32.toUsize(Target.pointerBits(target))
+  at = usize.ZERO
+  while at < count {
+    if List<bool>.get(&plan.skipped, at) { at = at + usize.ONE continue }
+    let entryStmts = List<Statement>.asSlice(&blocks[at].statements)
+    if entryStmts.length < 2 { at = at + usize.ONE continue }
+    if let Terminator.Branch {condition, thenBlock: callBlk, elseBlock: unanswered, ..} = &blocks[at].terminator {
+      if callBlk < count && unanswered < count && callBlk != usize.ZERO && unanswered != usize.ZERO
+        && callBlk != at && unanswered != at && callBlk != unanswered
+        && List<usize>.get(&preds, callBlk) == usize.ONE && List<usize>.get(&preds, unanswered) == usize.ONE
+        && !List<bool>.get(&plan.skipped, callBlk) && !List<bool>.get(&plan.skipped, unanswered)
+        && List<usize>.get(&plan.entries, callBlk) == usize.MAX && List<usize>.get(&plan.entries, unanswered) == usize.MAX
+        && isIndependentObserverCallTerm(&blocks[callBlk]) {
+        let adaptedLocal = plainLocalOfOperand(&condition)
+        let mut fnLocal = usize.MAX
+        let mut observerLocal = usize.MAX
+        let mut adaptedMatches = false
+        if let Statement.Assign {destination: fnDst, value: Rvalue.Use {value: Operand.Copy {place: adapterPlace}}, ..} = &entryStmts[entryStmts.length - 2] {
+          fnLocal = plainLocalOfPlace(&fnDst)
+          observerLocal = observerFieldLocal(&adapterPlace, usize.ZERO)
+        }
+        if fnLocal != usize.MAX && observerLocal != usize.MAX && adaptedLocal != usize.MAX {
+          if let Statement.Assign {destination: adDst, value: Rvalue.Binary {operation: InfixOperator.NotEquals, left, right}, ..} = &entryStmts[entryStmts.length - usize.ONE] {
+            if plainLocalOfPlace(&adDst) == adaptedLocal && plainLocalOfOperand(&left) == fnLocal && isNullMirOperand(&right) {
+              adaptedMatches = true
+            }
+          }
+        }
+        let callStmts = List<Statement>.asSlice(&blocks[callBlk].statements)
+        let mut storedLocal = usize.MAX
+        let mut recvLocal = usize.MAX
+        if adaptedMatches && callStmts.length == 2 {
+          if let Statement.Assign {destination: sDst, value: Rvalue.Use {value: Operand.Copy {place: callablePlace}}, ..} = &callStmts[0] {
+            if observerFieldLocal(&callablePlace, 2) == observerLocal { storedLocal = plainLocalOfPlace(&sDst) }
+          }
+          if let Statement.Assign {destination: rDst, value: Rvalue.Use {value: Operand.Copy {place: statePlace}}, ..} = &callStmts[1] {
+            if observerFieldLocal(&statePlace, usize.ONE) == observerLocal { recvLocal = plainLocalOfPlace(&rDst) }
+          }
+        }
+        if storedLocal != usize.MAX && recvLocal != usize.MAX {
+          if let Terminator.Call {call} = &blocks[callBlk].terminator {
+            let inner = call.get()
+            let args = List<Operand>.asSlice(&inner.arguments)
+            let addrLocal = match &inner.callee {
+              Callee.Indirect {address} => plainLocalOfOperand(&address)
+              _ => usize.MAX
+            }
+            let outputLocal = plainLocalOfPlace(&inner.destination)
+            let joined = inner.normal
+            let mut unansweredMatches = false
+            let unStmts = List<Statement>.asSlice(&blocks[unanswered].statements)
+            if unStmts.length == usize.ONE && joined < count && outputLocal != usize.MAX {
+              if let Terminator.Goto {target: unTarget, ..} = &blocks[unanswered].terminator {
+                if unTarget == joined {
+                  if let Statement.Assign {destination: uDst, value: Rvalue.Use {value: Operand.Integer {magnitude, negative, ..}}, ..} = &unStmts[0] {
+                    if !negative && magnitude == 0 && plainLocalOfPlace(&uDst) == outputLocal { unansweredMatches = true }
+                  }
+                }
+              }
+            }
+            if unansweredMatches && addrLocal == fnLocal
+              && plainLocalOfOperand(&args[0]) == storedLocal && plainLocalOfOperand(&args[1]) == recvLocal
+              && fnLocal != adaptedLocal && fnLocal != storedLocal && fnLocal != recvLocal
+              && adaptedLocal != storedLocal && adaptedLocal != recvLocal && storedLocal != recvLocal
+              && fnLocal != observerLocal && adaptedLocal != observerLocal && storedLocal != observerLocal && recvLocal != observerLocal
+              && fnLocal != outputLocal && adaptedLocal != outputLocal && storedLocal != outputLocal && recvLocal != outputLocal
+              && isTempLocal(locals, fnLocal) && isTempLocal(locals, adaptedLocal)
+              && isTempLocal(locals, storedLocal) && isTempLocal(locals, recvLocal)
+              && List<usize>.get(&localUses, fnLocal) == 3
+              && List<usize>.get(&localUses, adaptedLocal) == 2
+              && List<usize>.get(&localUses, storedLocal) == 2
+              && List<usize>.get(&localUses, recvLocal) == 2 {
+              // Validate exact parameter and result representations matching `silk.diagnostic.observe`.
+              let obsRep = scalar(&locals[observerLocal].ty, target)
+              let outRep = scalar(&locals[outputLocal].ty, target)
+              let mut typesMatch = obsRep.pointer && !outRep.aggregate && !outRep.unit && !outRep.floating && !outRep.pointer && outRep.bits == bits
+              if typesMatch {
+                if let Option<&Interned<Type>>.Some {value: evTy} = operandPlainType(locals, &args[2]) {
+                  let evRep = scalar(evTy, target)
+                  if evRep.aggregate || evRep.unit || evRep.floating || evRep.pointer || evRep.bits != 8 { typesMatch = false }
+                } else { typesMatch = false }
+              }
+              if typesMatch {
+                if let Option<&Interned<Type>>.Some {value: fTy} = operandPlainType(locals, &args[3]) {
+                  let fRep = scalar(fTy, target)
+                  if fRep.aggregate || fRep.unit || fRep.floating || fRep.pointer || fRep.bits != bits { typesMatch = false }
+                } else { typesMatch = false }
+              }
+              if typesMatch {
+                if let Option<&Interned<Type>>.Some {value: sTy} = operandPlainType(locals, &args[4]) {
+                  let sRep = scalar(sTy, target)
+                  if sRep.aggregate || sRep.unit || sRep.floating || sRep.pointer || sRep.bits != bits { typesMatch = false }
+                } else { typesMatch = false }
+              }
+              if typesMatch {
+                if let Option<&Interned<Type>>.Some {value: idTy} = operandPlainType(locals, &args[5]) {
+                  typesMatch = run isSliceParamType(layouts, idTy, target, function, bits)
+                } else { typesMatch = false }
+              }
+              if typesMatch {
+                if let Option<&Interned<Type>>.Some {value: lblTy} = operandPlainType(locals, &args[6]) {
+                  typesMatch = run isSliceParamType(layouts, lblTy, target, function, bits)
+                } else { typesMatch = false }
+              }
+              if typesMatch {
+                let slot = List<ObserverDispatch>.length(&plan.dispatches)
+                run List<ObserverDispatch>.append(&mut plan.dispatches, ObserverDispatch {
+                  observerLocal: observerLocal,
+                  callBlock: callBlk,
+                  joined: joined,
+                })
+                List<usize>.set(&mut plan.entries, at, slot)
+                List<bool>.set(&mut plan.skipped, callBlk, true)
+                List<bool>.set(&mut plan.skipped, unanswered, true)
+              }
+            }
+          }
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  return move plan
+}
+
+// Emits one outlined `silk.diagnostic.observe` call in place of a recognized `callObserver` diamond.
+effect fn emitObserverDispatch(
+  writer: &mut Writer,
+  function: &MirFunction,
+  target: &Target,
+  layouts: &TypeLayouts,
+  dispatch: ObserverDispatch,
+) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let callBlock = &List<Block>.asSlice(&function.blocks)[dispatch.callBlock]
+  if let Terminator.Call {call} = &callBlock.terminator {
+    let inner = call.get()
+    let args = List<Operand>.asSlice(&inner.arguments)
+    let observerOp = Operand.Copy {place: Place {local: dispatch.observerLocal, projections: List<Projection>.make()}}
+    let observerVal = run emitOperand(&mut writer.*, function, target, layouts, &observerOp)
+    let mut passed = List<u64>.make()
+    run List<u64>.append(&mut passed, observerVal.value)
+    let mut argIndex: usize = 2
+    while argIndex < 7 {
+      let mut lanes = List<Value>.make()
+      run appendArgument(&mut writer.*, function, target, layouts, &args[argIndex], false, &mut lanes)
+      let laneSlice = List<Value>.asSlice(&lanes)
+      let mut lane = usize.ZERO
+      while lane < laneSlice.length {
+        if !laneSlice[lane].scalar.unit { run List<u64>.append(&mut passed, laneSlice[lane].value) }
+        lane = lane + usize.ONE
+      }
+      argIndex = argIndex + usize.ONE
+    }
+    let output = run emitPlace(&mut writer.*, function, target, layouts, &inner.destination)
+    let wordTy = run wordType(&mut writer.*)
+    let returned = run callNamed(&mut writer.*, b"silk.diagnostic.observe", wordTy, List<u64>.asSlice(&passed))
+    run storeValue(&mut writer.*, &output, &Value {scalar: output.representation, value: returned})
+  }
+  return ()
+}
+
 effect fn emitBlock(
   writer: &mut Writer,
   function: &MirFunction,
@@ -4426,8 +4852,14 @@ effect fn emitBlock(
   index: usize,
   lifetimes: &[BlockMarkers],
   companions: &[usize],
+  observerPlan: &ObserverDispatchPlan,
 ) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
   let statements = List<Statement>.asSlice(&block.statements)
+  let mut dispatchIndex = usize.MAX
+  if index < List<usize>.length(&observerPlan.entries) {
+    dispatchIndex = List<usize>.get(&observerPlan.entries, index)
+  }
+  let limit = if dispatchIndex != usize.MAX { statements.length - 2 } else { statements.length }
   let ordinary = match &suspended.* {
     Option<Suspended>.Some {..} => false
     Option<Suspended>.None => true
@@ -4443,7 +4875,7 @@ effect fn emitBlock(
   let mut startAt = usize.ZERO
   let mut endAt = usize.ZERO
   let mut at = usize.ZERO
-  while at < statements.length {
+  while at < limit {
     while startAt < starts.length && starts[startAt].at == at {
       run markLife(&mut writer.*, true, starts[startAt].local, companions)
       startAt = startAt + usize.ONE
@@ -4497,6 +4929,21 @@ effect fn emitBlock(
       endAt = endAt + usize.ONE
     }
     at = at + usize.ONE
+  }
+  if dispatchIndex != usize.MAX {
+    let dispatch = List<ObserverDispatch>.get(&observerPlan.dispatches, dispatchIndex)
+    run locate(&mut writer.*, Mir.terminatorOrigin(&List<Block>.asSlice(&function.blocks)[dispatch.callBlock].terminator))
+    run emitObserverDispatch(&mut writer.*, function, target, layouts, dispatch)
+    while startAt < starts.length {
+      run markLife(&mut writer.*, true, starts[startAt].local, companions)
+      startAt = startAt + usize.ONE
+    }
+    while endAt < ends.length {
+      run markLife(&mut writer.*, false, ends[endAt].local, companions)
+      endAt = endAt + usize.ONE
+    }
+    let next = blockAt(&writer.*, dispatch.joined)
+    return run branch(&mut writer.*, next)
   }
   while startAt < starts.length {
     run markLife(&mut writer.*, true, starts[startAt].local, companions)
@@ -5038,12 +5485,27 @@ pub effect fn lower(
   }
   let ordinary = Option<Suspended>.none()
   let blocks = List<Block>.asSlice(&function.blocks)
+  let observerPlan = run planObserverDispatches(function, target, layouts)
   let mut lifetimes = StackLifetimes.Markers {blocks: List<BlockMarkers>.make()}
   let companions = run companionLocals(function)
-  run addBlocks(&mut writer, blocks.length)
+  let hasSkipped = List<bool>.length(&observerPlan.skipped) == blocks.length
+  let mut bIdx = usize.ZERO
+  while bIdx < blocks.length {
+    if hasSkipped && List<bool>.get(&observerPlan.skipped, bIdx) {
+      run List<usize>.append(&mut writer.blocks, usize.MAX)
+    } else {
+      let block = run labelled(&mut writer, b"block")
+      run List<usize>.append(&mut writer.blocks, block)
+    }
+    bIdx = bIdx + usize.ONE
+  }
   run noteDiagnosticLocals(&mut writer, function)
   let mut at = usize.ZERO
   while at < blocks.length {
+    if hasSkipped && List<bool>.get(&observerPlan.skipped, at) {
+      at = at + usize.ONE
+      continue
+    }
     let handle = blockAt(&writer, at)
     run startBlock(&mut writer, handle)
     if at == usize.ZERO {
@@ -5057,7 +5519,7 @@ pub effect fn lower(
       }
     }
     run emitBlock(&mut writer, function, target, layouts, &blocks[at], foreign, identities, &ordinary, at,
-      List<BlockMarkers>.asSlice(&lifetimes.blocks), List<usize>.asSlice(&companions))
+      List<BlockMarkers>.asSlice(&lifetimes.blocks), List<usize>.asSlice(&companions), &observerPlan)
     at = at + usize.ONE
   }
   run endBody(&mut writer, Bytes.asSlice(&exportName))
@@ -5819,14 +6281,20 @@ effect fn emitStep(writer: &mut Writer, function: &MirFunction, target: &Target,
     point = point + usize.ONE
   }
   run noteDiagnosticLocals(&mut writer.*, function)
+  let observerPlan = run planObserverDispatches(function, target, layouts)
+  let hasSkipped = List<bool>.length(&observerPlan.skipped) == blocks.length
   let unmarked = List<BlockMarkers>.make()
   let noCompanions = List<usize>.make()
   let mut at = usize.ZERO
   while at < blocks.length {
     let handle = blockAt(&writer.*, at)
     run startBlock(&mut writer.*, handle)
-    run emitBlock(&mut writer.*, function, target, layouts, &blocks[at], foreign, identities, suspended, at,
-      List<BlockMarkers>.asSlice(&unmarked), List<usize>.asSlice(&noCompanions))
+    if hasSkipped && List<bool>.get(&observerPlan.skipped, at) {
+      run trapHere(&mut writer.*)
+    } else {
+      run emitBlock(&mut writer.*, function, target, layouts, &blocks[at], foreign, identities, suspended, at,
+        List<BlockMarkers>.asSlice(&unmarked), List<usize>.asSlice(&noCompanions), &observerPlan)
+    }
     at = at + usize.ONE
   }
   return run endBody(&mut writer.*, b"")
