@@ -532,16 +532,16 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
   yield* fs.writeFileString(join(runtimes, 'src/main.silk'), 'pub fn main() -> i32 {\n  return 7\n}\n')
   yield* fs.copyFile(join(graphSources, 'runtime_task.silk'), join(runtimes, 'src/tasks.silk'))
   const wasmTarget = ['--target', 'wasm32-unknown-unknown', '--stdlib', standardLibrary]
-  const unplanned = yield* invoke(silk, ['check', '--no-server', ...wasmTarget], runtimes, requestEnv, 300_000)
+  const unplanned = yield* invoke(silk, ['check', ...wasmTarget], runtimes, requestEnv, 300_000)
   assert.equal(unplanned.status, 1, unplanned.stderr)
   assert.match(unplanned.stderr, /runtime module silk\/platform\/native\/start does not support the target wasm32-unknown-unknown/)
   const wasmPlan = yield* invoke(silk, ['plan', ...wasmTarget], runtimes, requestEnv, 300_000)
   assert.equal(wasmPlan.status, 0, wasmPlan.stderr)
-  const plannedCheck = yield* invoke(silk, ['check', '--no-server', ...wasmTarget], runtimes, requestEnv, 300_000)
+  const plannedCheck = yield* invoke(silk, ['check', ...wasmTarget], runtimes, requestEnv, 300_000)
   assert.equal(plannedCheck.status, 0, plannedCheck.stderr)
   assert.match(plannedCheck.stderr, /^Checking planned \(wasm32-unknown-unknown\)/m)
   // The host check has no published request and keeps the manifest's default runtime.
-  const hosted = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], runtimes, requestEnv, 300_000)
+  const hosted = yield* invoke(silk, ['check', '--stdlib', standardLibrary], runtimes, requestEnv, 300_000)
   assert.equal(hosted.status, 0, hosted.stderr)
   // A graph of a custom step, a compilation that embeds its output and a custom step that reads
   // the artifact: the task program runs the custom steps and the compiler runs the compilation.
@@ -595,10 +595,10 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
   if ((process.platform === 'linux' && process.arch === 'x64') || (process.platform === 'darwin' && process.arch === 'arm64')) {
     assert.match(rootTask.stderr, /(elf|macho)-(link|patch|cached)/, 'tasks program uses direct backend by default on supported hosts')
   }
-  const checkedRootTasks = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], aliased, requestEnv, 120_000)
+  const checkedRootTasks = yield* invoke(silk, ['check', '--stdlib', standardLibrary], aliased, requestEnv, 120_000)
   assert.equal(checkedRootTasks.status, 0, checkedRootTasks.stderr)
   yield* fs.writeFileString(join(aliased, 'tasks.silk'), 'pub fn main() -> i32 {\n  return "seven"\n}\n')
-  const checkedBrokenRootTasks = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], aliased, requestEnv, 120_000)
+  const checkedBrokenRootTasks = yield* invoke(silk, ['check', '--stdlib', standardLibrary], aliased, requestEnv, 120_000)
   assert.equal(checkedBrokenRootTasks.status, 1, checkedBrokenRootTasks.stderr)
   assert.match(checkedBrokenRootTasks.stderr, /(^|\n)tasks\.silk:2:/)
   yield* fs.remove(join(aliased, 'tasks.silk'))
@@ -2860,7 +2860,7 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
     yield* fs.makeDirectory(join(project, 'src'), { recursive: true })
     yield* fs.writeFileString(join(project, 'silk.toml'), `[package]\nname = "${name}"\nversion = "0.1.0"\nsilk-version = "0.0.0"\n`)
     yield* fs.writeFileString(join(project, 'src/main.silk'), 'fn half(value: i32) -> i32 {\n  return value / 2\n}\n\npub fn main() -> i32 {\n  return half(0)\n}\n')
-    const first = checkedFirst ? ['check', '--no-server', '--cache-mode', 'workspace'] : ['build', '--cache-mode', 'workspace']
+    const first = checkedFirst ? ['check', '--cache-mode', 'workspace'] : ['build', '--cache-mode', 'workspace']
     const prepared = yield* invoke(silk, [...first, '--stdlib', standardLibrary], project, { ...process.env, SILK_CLANG: clang })
     assert.equal(prepared.status, 0, prepared.stderr)
     const cache = compilerCache(join(project, 'build/cache', name))
@@ -2872,8 +2872,15 @@ os.execv(${encodeJson(clang)}, [${encodeJson(clang)}] + sys.argv[1:])
       stdio: ['ignore', 'pipe', 'inherit'],
     })
     yield* Effect.promise(() => new Promise<void>((resolved) => holder.stdout.once('data', () => resolved())))
+    if (checkedFirst) {
+      for (const entry of yield* fs.readDirectory(cache)) {
+        if (/^check-[0-9a-f]{32}\.snap$/.test(entry)) {
+          yield* fs.remove(join(cache, entry))
+        }
+      }
+    }
     const heldAt = Date.now()
-    const checked = spawnSync(silk, ['check', '--no-server', '--cache-mode', 'workspace', '--stdlib', standardLibrary, '--progress', 'plain'], { cwd: project, encoding: 'utf8', timeout: 50_000 })
+    const checked = spawnSync(silk, ['check', '--cache-mode', 'workspace', '--stdlib', standardLibrary, '--progress', 'plain'], { cwd: project, encoding: 'utf8', timeout: 50_000 })
     const waited = Date.now() - heldAt
     holder.kill()
     settleCaches(project)
@@ -6103,7 +6110,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     assert.equal(compileRoot?.parentSpanId, 'b7ad6b7169203331')
     assert.ok(tracedCompile.names.includes('semantic'))
     // A member checked in a copy of the process, then in a compiler of its own.
-    const tracedCopies = yield* traceOf(['check', '--no-server', '--workspace', '--trace-queries', '0'], splitEnvironment)
+    const tracedCopies = yield* traceOf(['check', '--workspace', '--trace-queries', '0'], splitEnvironment)
     assert.equal(count(tracedCopies.names, 'unit.check'), 2)
     assert.equal(count(tracedCopies.names, 'silkc'), 1)
     assert.ok(tracedCopies.names.some((name) => name.startsWith('query.')), '--trace-queries gives each query run a span')
@@ -6113,7 +6120,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     const tracedSlow = yield* traceOf(['build', '--package', 'two', '--trace-queries=60000000'], splitEnvironment)
     assert.ok(tracedSlow.names.includes('parse.file'))
     assert.ok(tracedSlow.names.filter((name) => name.startsWith('query.')).length < tracedCopies.names.length / 4)
-    const tracedProcesses = yield* traceOf(['check', '--no-server', '--workspace'], inProcesses)
+    const tracedProcesses = yield* traceOf(['check', '--workspace'], inProcesses)
     assert.equal(count(tracedProcesses.names, 'unit.check'), 2)
     assert.equal(count(tracedProcesses.names, 'silkc'), 3, 'each member compiler continues the command\'s trace')
     // A traced check of one package does its work in this process, though earlier checks left a
@@ -6187,7 +6194,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     return runs
   }
   const checkSiblings = Effect.fnUntraced(function* (selection: ReadonlyArray<string>, environment: typeof splitEnvironment) {
-    const checked = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary, '--timings', ...selection], siblings, environment)
+    const checked = yield* invoke(silk, ['check', '--stdlib', standardLibrary, '--timings', ...selection], siblings, environment)
     return { status: checked.status, report: checked.stdout + checked.stderr }
   })
   const coldTwo = yield* checkSiblings(['--package', 'two'], splitEnvironment)
@@ -6452,7 +6459,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const unconstrained = unselected.replace('hold(closing())', 'closing()')
   for (const source of [unconstrained, unselected, unselected, unconstrained]) {
     yield* fs.writeFileString(join(proofProject, 'main.silk'), source)
-    const checked = yield* invoke(silk, ['check', '--roots', '--no-server', '--stdlib', standardLibrary], proofProject, splitEnvironment)
+    const checked = yield* invoke(silk, ['check', '--roots', '--stdlib', standardLibrary], proofProject, splitEnvironment)
     const output = checked.stdout + checked.stderr
     const refused = source === unselected
     assert.equal(checked.status, refused ? 1 : 0, output)
@@ -6501,14 +6508,14 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   // These compare a check from the cache with one without it, so no check server answers them.
   const escapeCheck = Effect.fnUntraced(function* (helper: string, expected: string) {
     yield* fs.writeFileString(join(escapes, 'src/helper.silk'), helper)
-    const warm = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], escapes, splitEnvironment)
+    const warm = yield* invoke(silk, ['check', '--stdlib', standardLibrary], escapes, splitEnvironment)
     yield* fs.remove(join(escapes, 'build'), { recursive: true })
-    const cold = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], escapes, splitEnvironment)
+    const cold = yield* invoke(silk, ['check', '--stdlib', standardLibrary], escapes, splitEnvironment)
     assert.equal(escapeReports(warm.stdout + warm.stderr), escapeReports(cold.stdout + cold.stderr), 'a warm check reports what a cold check reports')
     assert.equal(warm.status, cold.status, warm.stderr)
     assert.match(escapeReports(cold.stdout + cold.stderr), new RegExp(expected))
     // Leave a cache for the next edit.
-    yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], escapes, splitEnvironment)
+    yield* invoke(silk, ['check', '--stdlib', standardLibrary], escapes, splitEnvironment)
   })
   const computing = (body: string) => `effect fn tick() -> () {\n  return ()\n}\n\npub fn compute() -> i32 {\n${body}}\n`
   yield* escapeCheck(computing('  return 1\n'), '^$')
@@ -6628,9 +6635,8 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   yield* embedAppRun(45)
   yield* embedCheck(embedLibrary, 'a package\'s own embedded file was not read')
   yield* embedCheck(embedLibrary, 'a second check lost a package\'s own embedded file')
-  // A check that reused the cache leaves no server behind, so an edit of a module it reused is
-  // refused as `--no-server` refuses it; a server a cold check left sweeps a module an edit newly
-  // imports (#3116).
+  // Warm cached checks report edits to reused modules, sweep newly imported modules, and keep
+  // reporting syntax errors across repeated checks (#3116).
   const served = join(directory, 'served-edits')
   yield* fs.makeDirectory(join(served, 'src'), { recursive: true })
   yield* fs.writeFileString(join(served, 'silk.toml'), '[package]\nname = "served-edits"\nversion = "0.1.0"\nsilk-version = "0.0.0"\n')
@@ -6639,30 +6645,30 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     join(served, 'src/main.silk'),
     'import other\nimport third\npub fn main() -> i32 { return other.helper() - third.t() }\n',
   )
-  const servedCheck = Effect.fnUntraced(function* (options: ReadonlyArray<string>) {
-    return yield* invoke(silk, ['check', ...options, '--stdlib', standardLibrary], served, splitEnvironment)
+  const servedCheck = Effect.fnUntraced(function* () {
+    return yield* invoke(silk, ['check', '--stdlib', standardLibrary], served, splitEnvironment)
   })
-  const missingModule = yield* servedCheck(['--no-server'])
+  const missingModule = yield* servedCheck()
   assert.match(missingModule.stdout + missingModule.stderr, /main\.silk:2:8: error\[MOD0001\]/)
   yield* fs.writeFileString(join(served, 'src/main.silk'), 'import other\npub fn main() -> i32 { return other.helper() - 1 }\n')
-  const reused = yield* servedCheck([])
+  const reused = yield* servedCheck()
   assert.equal(reused.status, 0, reused.stdout + reused.stderr)
   yield* fs.writeFileString(join(served, 'src/other.silk'), 'import third\npub fn helper() -> i32 { return third.t() }\n')
-  const servedEdit = yield* servedCheck([])
+  const servedEdit = yield* servedCheck()
   assert.match(servedEdit.stdout + servedEdit.stderr, /other\.silk:1:8: error\[MOD0001\]/, 'a check missed an edit of a module the cache answered')
   yield* fs.remove(join(served, 'build'), { recursive: true })
   yield* fs.writeFileString(join(served, 'src/other.silk'), 'pub fn helper() -> i32 { return 1 }\n')
-  // Nothing imports `extra` yet; a file added later would change the program's shape instead.
+  // Nothing imports `extra` yet; a later edit imports it.
   yield* fs.writeFileString(join(served, 'src/extra.silk'), 'pub fn more() -> i32 { return true }\n')
-  const coldServer = yield* servedCheck([])
+  const coldServer = yield* servedCheck()
   assert.equal(coldServer.status, 0, coldServer.stdout + coldServer.stderr)
   yield* fs.writeFileString(join(served, 'src/main.silk'), 'import other\nimport extra\npub fn main() -> i32 { return other.helper() + extra.more() }\n')
-  const newlyImported = yield* servedCheck([])
-  assert.match(newlyImported.stdout + newlyImported.stderr, /extra\.silk:1:\d+: error\[SEM0129\]/, 'the check server did not sweep a newly imported module')
+  const newlyImported = yield* servedCheck()
+  assert.match(newlyImported.stdout + newlyImported.stderr, /extra\.silk:1:\d+: error\[SEM0129\]/, 'warm check did not sweep a newly imported module')
   // Every check reports a syntax error while it stays, not only the first one after the edit.
   yield* fs.writeFileString(join(served, 'src/extra.silk'), 'pub fn more() -> i32 { return 1 \n')
   for (const attempt of ['first', 'second']) {
-    const broken = yield* servedCheck(['--no-server'])
+    const broken = yield* servedCheck()
     assert.match(broken.stdout + broken.stderr, /extra\.silk:2:1: error\[PAR0001\]/, `the ${attempt} check missed a syntax error`)
   }
   // A static fn reads the length of an embedded file while the package compiles.
@@ -6833,7 +6839,7 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   const projectACopy = join(sharedCacheRoot, 'project-a-copy')
   yield* fs.copy(projectA, projectACopy)
   yield* fs.remove(join(projectACopy, 'build'), { recursive: true, force: true })
-  const checkedACopy = yield* invoke(silk, ['check', '--no-server', '--stdlib', standardLibrary], projectACopy, sharedEnv)
+  const checkedACopy = yield* invoke(silk, ['check', '--stdlib', standardLibrary], projectACopy, sharedEnv)
   assert.equal(checkedACopy.status, 0, checkedACopy.stderr)
   const scopesAfterACopy = (yield* fs.readDirectory(scopesDir)).filter((name) => !name.endsWith('.lock'))
   assert.equal(scopesAfterACopy.length, 2, `expected cold sibling copy to persist its own scope, found ${scopesAfterACopy.join(', ')}`)
