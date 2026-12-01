@@ -1,6 +1,7 @@
 // Runs a wasm32-wasip1 command module in one engine configuration: V8 with only its optimizing
 // tier, V8 with only its baseline tier, V8 as it tiers by default, or Wasmtime. Reports what the
 // module did and how long each run took.
+import { createHash } from 'node:crypto'
 import { closeSync, openSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { performance } from 'node:perf_hooks'
@@ -46,6 +47,7 @@ const v8Flags: Readonly<Record<V8Engine, ReadonlyArray<string>>> = {
 export interface Wasmtime {
   readonly path: string
   readonly empty: string
+  readonly version: string
 }
 
 /** What one run of a module did. */
@@ -70,6 +72,10 @@ export interface Request {
   readonly module: string
   readonly arguments: ReadonlyArray<string>
   readonly repeat: Repeat
+  /** WASI guest directory names mapped to paths on the host. */
+  readonly preopens?: Readonly<Record<string, string>>
+  /** Variables provided to the guest. */
+  readonly env?: Readonly<Record<string, string>>
   /** Read this many counters of a counting module, as `WasmModule.counterName` names them. */
   readonly counters?: number
   /** Sample where V8 spends its time; only a V8 engine can. */
@@ -123,6 +129,8 @@ const ServeRequest = Schema.fromJsonString(
   Schema.Struct({
     module: Schema.String,
     arguments: Schema.Array(Schema.String),
+    preopens: Schema.Record(Schema.String, Schema.String),
+    env: Schema.Record(Schema.String, Schema.String),
     steadyRuns: Schema.Finite,
     steadyMs: Schema.Finite,
     counters: Schema.Finite,
@@ -237,7 +245,8 @@ const serve = Effect.fnUntraced(function* (text: string) {
             const wasi = new WASI({
               version: 'preview1',
               args: ['program', ...request.arguments],
-              env: {},
+              env: request.env,
+              preopens: request.preopens,
               returnOnExit: true,
               stdout,
               stderr,
@@ -302,6 +311,8 @@ const runV8 = Effect.fnUntraced(function* (engine: V8Engine, request: Request) {
   const text = yield* Schema.encodeEffect(ServeRequest)({
     module: request.module,
     arguments: request.arguments,
+    env: request.env ?? {},
+    preopens: request.preopens ?? {},
     steadyRuns: request.repeat.steadyRuns,
     steadyMs: request.repeat.steadyMs,
     counters: request.counters ?? 0,
@@ -310,7 +321,7 @@ const runV8 = Effect.fnUntraced(function* (engine: V8Engine, request: Request) {
   }).pipe(Effect.mapError((cause) => external('cannot encode the request', cause)))
   const ran = yield* NativeProcess.execute(
     process.execPath,
-    [...v8Flags[engine], '--disable-warning=ExperimentalWarning', join(here, 'WasmEngine.ts'), text],
+    [...v8Flags[engine], '--stack-size=3000', '--disable-warning=ExperimentalWarning', join(here, 'WasmEngine.ts'), text],
     { cwd: dirname(request.module), stdio: ['ignore', 'ignore', 'pipe'], timeoutMs: runTimeoutMs },
   ).pipe(Effect.mapError((cause) => external('cannot run node', cause)))
   if (ran.deadline?.expired) return yield* reject(`run timed out after ${runTimeoutMs} ms`)
@@ -342,9 +353,11 @@ export const wasmtimeOutcome = (status: number | null, signal: string | null, st
   return { exit: status, trap: null, stdout, stderr }
 }
 
-const wasmtimeProcess = Effect.fnUntraced(function* (path: string, compiled: string, args: ReadonlyArray<string>) {
+const wasmtimeFlags = ['-W', 'max-wasm-stack=8388608'] as const
+
+const wasmtimeProcess = Effect.fnUntraced(function* (path: string, compiled: string, args: ReadonlyArray<string>, guestFlags: ReadonlyArray<string> = []) {
   const started = performance.now()
-  const ran = yield* NativeProcess.execute(path, ['run', '--allow-precompiled', '--argv0', 'program', compiled, ...args], {
+  const ran = yield* NativeProcess.execute(path, ['run', ...wasmtimeFlags, '--allow-precompiled', '--argv0', 'program', ...guestFlags, compiled, ...args], {
     cwd: dirname(compiled),
     stdio: ['ignore', 'pipe', 'pipe'],
     timeoutMs: runTimeoutMs,
@@ -356,7 +369,7 @@ const wasmtimeProcess = Effect.fnUntraced(function* (path: string, compiled: str
 
 /** Compiles `module` ahead of time, so that no run pays for Cranelift. */
 const wasmtimeCompile = Effect.fnUntraced(function* (path: string, module: string, compiled: string) {
-  const built = yield* NativeProcess.execute(path, ['compile', module, '-o', compiled], { timeoutMs: runTimeoutMs }).pipe(
+  const built = yield* NativeProcess.execute(path, ['compile', ...wasmtimeFlags, module, '-o', compiled], { timeoutMs: runTimeoutMs }).pipe(
     Effect.mapError((cause) => external('cannot run wasmtime', cause)),
   )
   if (built.status !== 0)
@@ -384,15 +397,36 @@ export const wasmtime = Effect.fn('WasmEngine.wasmtime')(function* (path: string
   yield* wasmtimeCompile(path, module, empty)
   const ran = yield* wasmtimeProcess(path, empty, [])
   if (ran.outcome.exit !== 0) return yield* reject(`wasmtime cannot run an empty command: ${ran.outcome.trap ?? ran.outcome.exit}`)
-  return { path, empty } satisfies Wasmtime
+  const identified = yield* NativeProcess.execute(path, ['--version'], { timeoutMs: runTimeoutMs }).pipe(
+    Effect.mapError((cause) => external('cannot identify wasmtime', cause)),
+  )
+  const version = identified.stdout.toString('utf8').trim()
+  if (identified.status !== 0 || !version) return yield* reject('wasmtime did not report its version')
+  return { path, empty, version } satisfies Wasmtime
 })
 
 const runWasmtime = Effect.fnUntraced(function* (engine: Wasmtime, request: Request) {
   if (request.sample === true || (request.counters ?? 0) > 0) return yield* reject('only a V8 engine samples or reads counters')
   const fs = yield* FileSystem.FileSystem
-  const compiled = `${request.module}.cwasm`
+  const bytes = yield* fs.readFile(request.module).pipe(Effect.mapError((cause) => external('cannot read the module', cause)))
+  const key = createHash('sha256').update(JSON.stringify([engine.version, wasmtimeFlags])).update(bytes).digest('hex')
+  const directory = dirname(engine.empty)
+  const compiled = join(directory, `${key}.cwasm`)
   const present = yield* fs.exists(compiled).pipe(Effect.mapError((cause) => external('cannot look for the compiled module', cause)))
-  if (!present) yield* wasmtimeCompile(engine.path, request.module, compiled)
+  if (!present) {
+    yield* Effect.scoped(Effect.gen(function* () {
+      const staging = yield* fs.makeTempDirectoryScoped({ directory }).pipe(Effect.mapError((cause) => external('cannot stage the module', cause)))
+      const input = join(staging, 'input.wasm')
+      const output = join(staging, 'output.cwasm')
+      yield* fs.writeFile(input, bytes).pipe(Effect.mapError((cause) => external('cannot stage the module', cause)))
+      yield* wasmtimeCompile(engine.path, input, output)
+      yield* fs.rename(output, compiled).pipe(Effect.mapError((cause) => external('cannot publish the compiled module', cause)))
+    }))
+  }
+  const guestFlags = [
+    ...Object.entries(request.env ?? {}).flatMap(([name, value]) => ['--env', `${name}=${value}`]),
+    ...Object.entries(request.preopens ?? {}).flatMap(([guest, host]) => ['--dir', `${host}::${guest}`]),
+  ]
   const processes: Array<number> = []
   const startups: Array<number> = []
   let first: Outcome | undefined
@@ -400,7 +434,7 @@ const runWasmtime = Effect.fnUntraced(function* (engine: Wasmtime, request: Requ
   const ms = (): ReadonlyArray<number> => processes.map((value) => Math.max(0, value - (startups.at(-1) ?? 0)))
   while (more(request.repeat, ms())) {
     startups.push((yield* wasmtimeProcess(engine.path, engine.empty, [])).ms)
-    const ran = yield* wasmtimeProcess(engine.path, compiled, request.arguments)
+    const ran = yield* wasmtimeProcess(engine.path, compiled, request.arguments, guestFlags)
     if (first === undefined) first = ran.outcome
     else if (!same(first, ran.outcome)) return yield* reject(`run ${processes.length + 1} differs in outcome from the first`)
     processes.push(ran.ms)
@@ -427,7 +461,8 @@ export const run = Effect.fn('WasmEngine.run')(function* (
   request: Request,
 ): Effect.fn.Return<Execution, WasmEngineError, FileSystem.FileSystem> {
   // Absolute, because a run's process starts in the module's directory.
-  const absolute = { ...request, module: resolve(request.module) }
+  const preopens = Object.fromEntries(Object.entries(request.preopens ?? {}).map(([guest, host]) => [guest, resolve(host)]))
+  const absolute = { ...request, module: resolve(request.module), preopens }
   return yield* typeof engine === 'string' ? Effect.scoped(runV8(engine, absolute)) : runWasmtime(engine, absolute)
 })
 
