@@ -1480,7 +1480,7 @@ repeating a non-`Copy` operand more than once reports missing conformance at the
 
 **Evidence:** [static execution and admission](../compiler/src/semantic/SemanticStaticCases.silk),
 [lowering and retained loans](../compiler/src/semantic/SemanticLoweringCases.silk),
-[native repetition and cleanup](../corpus/native/array-repeat/main.silk).
+[native repetition and cleanup](../corpus/native/cleanup-event-order/imports/cleanup/array_repeat.silk).
 
 ### INDEX-001 — Array and slice indexing uses checked `usize`
 
@@ -1565,9 +1565,9 @@ only for reading report `SEM0032`. An index of the wrong type reports `SEM0033`.
 row type does not have reports `SEM0027`. Overlapping borrows report the ownership diagnostics of
 any other place.
 
-**Evidence:** [row fields](../corpus/native/column-list-row-fields/main.silk),
-[column borrows](../corpus/native/column-list-column-borrows/main.silk),
-[typed ids as indexes](../corpus/native/column-list-ids/main.silk),
+**Evidence:** [row fields](../corpus/native/column-list-collections/imports/collections/column_list_row_fields.silk),
+[column borrows](../corpus/native/column-list-collections/imports/collections/column_list_column_borrows.silk),
+[typed ids as indexes](../corpus/native/column-list-collections/imports/collections/column_list_ids.silk),
 [whole row read](../corpus/invalid/column-list-whole-row-read/main.silk),
 [two borrows of one column](../corpus/invalid/column-list-two-borrows-of-one-column/main.silk),
 [write through shared rows](../corpus/invalid/column-list-write-through-shared-rows/main.silk).

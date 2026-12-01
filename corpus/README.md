@@ -1,8 +1,7 @@
 # Acceptance corpus
 
 The shared acceptance corpus is plain data: one directory per program, read and judged by the
-`corpus` tasks of the `ci` package (`ci/src/corpus/`). `corpus.mjs` reads the same data for the
-Node developer tools `compiler/scripts/WasmCorpus.ts` and `compiler/scripts/RepositoryCoverage.ts`.
+`corpus` tasks of the `ci` package (`ci/src/corpus/`).
 
 - `native/<name>/` holds a program that compiles and runs natively.
 - `invalid/<name>/` holds a program that compilation must reject.
@@ -35,8 +34,7 @@ byte output from `fixtures/c-output.h` on both Windows and Unix.
 
 ## `outcome.json`
 
-The file is canonical JSON: keys sorted, two-space indentation, one trailing newline, as
-`formatOutcome` in `corpus.mjs` writes it. Write it with `formatOutcome` or by hand in that form.
+The file is canonical JSON: keys sorted, two-space indentation, one trailing newline.
 
 | Key                | Required | Value                                                                                                                                                                                          |
 | ------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -105,10 +103,14 @@ headers and the harness's own source, so a rerun with nothing changed builds and
 case that did not pass is never reused.
 
 `corpus build` builds the selected programs for another target into a bundle: one directory per
-case with `contract.json` and one directory per profile holding the program. `corpus judge` runs a
-bundle on the machine of its target, and `corpus run --keep <dir>` keeps the self-contained programs
-of a host run in the same layout. A bundle's `native-only.txt` names the selected cases that need
-target headers or libraries; run them on the target with `corpus run --cases @<bundle>/native-only.txt`.
+case with `contract.json` and one directory per profile holding the program, and `cases.txt`
+listing the cases it holds. `corpus judge` runs a bundle on the machine of its target, and
+`corpus run --keep <dir>` keeps the self-contained programs of a host run in the same layout.
+`corpus judge` and `corpus inspect-glibc` fail unless the bundle holds exactly the cases its
+`cases.txt` lists, and at least one. `--out` and `--keep` replace only an empty directory or an
+earlier bundle; they refuse any other path. A bundle's `native-only.txt` names the selected cases
+that need target headers or libraries; run them on the target with
+`corpus run --cases @<bundle>/native-only.txt`.
 
 ## Pinned track
 

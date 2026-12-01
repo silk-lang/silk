@@ -3,13 +3,14 @@
 ## Layout
 
 - `compiler/` is the native Silk compiler, written in Silk. It builds itself from the seed pinned in
-  `compiler/native-seed.json`; `compiler/scripts/` holds the TypeScript tooling CI runs around it.
+  `compiler/native-seed.json`.
 - `stdlib/` is the standard library, `corpus/` the shared native acceptance corpus, and
   `reference/` the prescriptive language reference.
 - `ci/` holds CI's tasks and their tests in Silk. From the repository root,
   `silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never preflight` runs every
-  static check (link stubs, diagnostic catalog, release pins, script modes, package manifests) in
-  seconds without building a compiler; run it before pushing.
+  static check (link stubs, diagnostic catalog, release pins, script modes, package manifests, and
+  the generated stdlib root fixture and SIMD modules) in seconds without building a compiler; run it
+  before pushing.
 - There is no TypeScript compiler. The first native compiler, n0, was built by a TypeScript
   bootstrap that now lives only in git history and the `bootstrap-v0.0.0` release; every later
   compiler is built from a pinned native seed.
@@ -29,9 +30,9 @@ behavior, data format, build artifact, or internal representation is a compatibi
 
 ## Repository workflow
 
-- The Node tooling in `compiler/scripts` uses pnpm and `node:test`; `pnpm test:scripts` tests it, and
-  Selfhost CI runs it too. Node runs the `.ts` files directly by stripping types; there is no
-  TypeScript compiler, formatter or linter.
+- CI's checks are tasks and source-written tests of the `ci` package, which the pinned seed builds
+  and runs; `"$SILK_SEED" test --manifest-path ci/silk.toml --root src/tests.silk --stdlib stdlib`
+  tests it. A workflow step is a one-line task invocation, never logic in YAML.
 - `main` is the only integration branch. A pull request merges when its required checks pass on its
   exact head: `Focused Linux Silk`. Selfhost CI runs on every push to a pull request into `main`
   (a newer push cancels the older run); a stack head or a branch without such a PR is dispatched
@@ -100,21 +101,23 @@ After changing stdlib doc comments, regenerate `reference/stdlib` with `doc-refe
   assertions in correctness tests.
 - A test that cannot fail for a reason distinct from its neighbors is not a test; delete it.
 
-## TypeScript tooling
+## Non-Silk code
 
-`compiler/scripts/` follows the Effect conventions of the current `effect-patterns` skill:
+Write tooling, checks and tests in Silk, in the `ci` package or the owning package. Code in another
+language stays only when it must:
 
-- One module per actor: data or a service named after the module, with sibling functions taking the
-  value first. No class-per-entity designs or `utils.ts` grab bags.
-- Nothing that can throw or return a bare `Promise` crosses an external boundary unwrapped. Use
-  Effect's platform services, `Effect.try`/`Effect.tryPromise`, and `Effect.acquireRelease` for
-  resources; failures are typed errors with a discriminated reason.
-- Name public operations with `Effect.fn('Actor.operation')` and reusable internal ones with
-  `Effect.fnUntraced`.
-- Tests import `it` and `assert` from `compiler/scripts/EffectTest.mjs` and keep assertions inside
-  the Effect.
-- Never use non-null assertions (`!`) or lint suppressions; cast only for truths TypeScript cannot
-  express.
+- it ships to users and runs before Silk exists (`install.sh`, `install.ps1`) or is the JavaScript
+  host shipped in `stdlib/host`;
+- it bootstraps what Silk needs to run at all (`scripts/setup-llvm.sh`,
+  `scripts/setup-windows-llvm.ps1`, `scripts/setup-wasi-tools.sh`, `scripts/build-llvm.sh`);
+- it is an independent oracle whose value is that it is not Silk: the compression fixture
+  generators (liblzma, Brotli, GNU tar, Info-ZIP) with committed outputs, the JavaScript test of
+  the generated WebAssembly bindings (`integration/wasm-bindgen/test.mjs`, which needs
+  `pnpm install` for Effect and TypeScript), the Node peer of the network task
+  (`ci/peers/http.mjs`), which only reports what it saw, and the WebAssembly corpus and benchmark
+  tools (`compiler/scripts/WasmCorpus.ts`, `WasmEngine.ts`, `WasmModule.ts`, their helpers
+  `NativeProcess.ts` and `EffectTest.mjs`, and their tests),
+  which run programs in V8's tiers through Node, an engine only Node can host.
 
 ## Collaborative decision sessions
 

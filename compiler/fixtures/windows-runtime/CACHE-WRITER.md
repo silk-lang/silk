@@ -57,23 +57,7 @@ the subsequent single-edit experiment instead.
 
 ## Reproduce
 
-From the repository root on Windows, use an existing native compiler with LLVM 22 support:
-
-```powershell
-& compiler/fixtures/windows-runtime/prepare-cache-writer.ps1 -Compiler C:\path\silkc.exe
-```
-
-It exports the committed compiler and its `tomledit` dependency into a fresh scratch directory,
-adds the measurement calls and companion object there, and prints the instrumented compiler
-and disposable project paths. Pass those paths to:
-
-```powershell
-& compiler/fixtures/windows-runtime/measure-cache-writer.ps1 `
-  -InstrumentedCompiler C:\path\scratch\compiler.exe `
-  -Project C:\path\scratch\compiler -Label compiler
-```
-
-The runner restores the edited source even after a failure, retains its cache and evidence,
-and requires successful native exit and complete measurement records. For a small comparison,
-create a disposable package with `hello.silk` as `src/main.silk` and pass that project instead.
-These scripts are outside CI and impose no correctness or performance budget.
+The measurement scripts were opt-in wall-clock probes, never a correctness test or CI budget, and
+are no longer kept. To repeat the measurement, add calls around `SemanticCache.persist` and the
+compiler's `program` entry in a scratch copy of the compiler, as the table's rows describe, and
+time a `check` of a disposable package after a one-literal edit.

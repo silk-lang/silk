@@ -176,7 +176,8 @@ contract and do not promise post-trap cleanup.
 **Evidence:** [cleanup ownership model](https://github.com/silk-lang/silk/blob/bbab200c9fb9c17c1611436cb031f45f4d0e8fb7/bootstrap/packages/compiler/src/SuspensionOwnership.ts),
 separation pressure tests,
 native corpus
-(`independent-execution-zero-sized-guard-cancel`, `effect-borrowed-recovery-park-resume-cancel`).
+([`cleanup-event-witnesses`](../corpus/native/cleanup-event-witnesses/imports/witnesses/independent_execution_zero_sized_guard_cancel.silk),
+[`effect-borrowed-recovery-handlers`](../corpus/native/effect-borrowed-recovery-handlers/imports/recovery/park_resume_cancel.silk)).
 
 ### EXEC-008 — Cancellation cleans in structured-exit order
 
@@ -296,7 +297,7 @@ each access to the plain one.
 **Diagnostics:** None. A notification racing a drop runs nothing instead of trapping.
 
 **Evidence:** [ordinary source policy](../stdlib/silk/concurrency/execution.silk), native corpus
-(`independent-execution-stale-generation-wake`).
+([`independent-execution-lifecycle`](../corpus/native/independent-execution-lifecycle/imports/lifecycle/independent_execution_stale_generation_wake.silk)).
 
 **Current compiler:** Aligned.
 
@@ -344,7 +345,7 @@ reports `SEM0121`. Adopting, or parking transferably in, a package made by `Exec
 fatal state trap.
 
 **Evidence:** [ordinary source policy](../stdlib/silk/concurrency/execution.silk), native corpus
-(`transferable-execution-wake`, `transferable-execution-adopt-local`), invalid corpus
-(`transferable-execution-bounds`).
+([`suspension-retry-and-transfer`](../corpus/native/suspension-retry-and-transfer/imports/suspension_retry/transferable_execution_wake.silk), `transferable-execution-adopt-local`),
+invalid corpus (`transferable-execution-bounds`).
 
 **Current compiler:** Aligned.

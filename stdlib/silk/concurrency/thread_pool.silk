@@ -7,7 +7,8 @@
 //!    or [`PoolFiber.await`].
 //! 4. Stop a fiber and get its final outcome with [`PoolFiber.interrupt`].
 //! 5. Wait for the first of two fibers with [`PoolFiber.awaitEither`], or keep the first result
-//!    and cancel the other with [`PoolFiber.race`].
+//!    and cancel the other with [`PoolFiber.race`]. Wait for the first of a list of fibers with
+//!    [`PoolFiber.awaitFirst`].
 //! 6. Bound a wait in a fiber with [`Pool.timeout`].
 //!
 //! # Details
@@ -36,7 +37,8 @@
 //!
 //! # Errors
 //! - [`ThreadPool.make`] fails with `SpawnError` or `OutOfMemoryError`.
-//! - [`Pool.fork`], [`PoolFiber.awaitEither`] and [`PoolFiber.race`] fail with `OutOfMemoryError`.
+//! - [`Pool.fork`], [`PoolFiber.awaitEither`], [`PoolFiber.awaitFirst`] and [`PoolFiber.race`] fail
+//!   with `OutOfMemoryError`.
 //! - [`Pool.block`] and [`PoolFiber.join`] raise the typed failure of the fiber unchanged, or
 //!   `Cancelled`. [`PoolFiber.await`] returns them as data.
 //! - [`Pool.timeout`] fails with `TimeoutError` when its deadline passes first.
@@ -217,11 +219,12 @@ import silk.concurrency.work_queue { Steal, Stealer, WorkDeque, Worker }
 import silk.trace { Trace }
 
 // A fiber's completion. `Running` holds whoever waits for it: a parked fiber, a blocked thread, or
-// a fiber that waits for the first of two fibers through a shared hub.
+// a fiber that waits for the first of several fibers through a shared hub, which records the
+// waited fiber's slot.
 struct NoWaiter {}
 struct FiberWaiter { wake: TransferableWake }
 struct ThreadWaiter { unparker: Unparker }
-struct HubWaiter { hub: Arc<Mutex<Hub>>, left: bool }
+struct HubWaiter { hub: Arc<Mutex<Hub>>, slot: usize }
 struct Running { waiter: NoWaiter | FiberWaiter | ThreadWaiter | HubWaiter }
 struct Done<A, E> { value: Success<A> | Failure<E> | Cancelled }
 struct Collected {}
@@ -325,7 +328,7 @@ impl<A, E> PoolFiber<A, E> {
       })
       clearHub<A, E>(self.completion.get())
       clearHub<B, F>(other.completion.get())
-      if !hub.get().lock().get().left {
+      if hub.get().lock().get().slot != usize.ZERO {
         let outcome = run PoolFiber<B, F>.await(move other)
         return PoolFirstRight<A, E, B, F> { other: move self, outcome: move outcome }
       }
@@ -335,6 +338,58 @@ impl<A, E> PoolFiber<A, E> {
     }
     let outcome = run PoolFiber<A, E>.await(move self)
     return PoolFirstLeft<A, E, B, F> { outcome: move outcome, other: move other }
+  }
+
+  /// Parks the calling fiber until the first fiber of `fibers` ends, removes that fiber from the
+  /// list, and returns its index and outcome.
+  ///
+  /// # When to use
+  /// Use `awaitFirst` to act on each of many fibers as it ends, such as to start more work as soon
+  /// as one of a bounded set of workers is free.
+  ///
+  /// # Details
+  /// The returned index is the fiber's position in `fibers` before the call; the fibers after it
+  /// move down by one. If several had already ended before the call, the one with the lowest index
+  /// is returned. The other fibers stay in `fibers`, unobserved and possibly still running. A
+  /// failure or a cancellation of the first fiber is data in its `Outcome`.
+  ///
+  /// # Errors
+  /// Fails with `OutOfMemoryError` when the shared wait cannot be allocated. It allocates only when
+  /// no fiber has ended yet.
+  ///
+  /// # Gotchas
+  /// - `fibers` must not be empty: waiting for the first of no fibers is a fatal state trap.
+  /// - Only a pool fiber can wait. A wait from any other place is a fatal state trap.
+  pub effect fn awaitFirst(fibers: &mut List<PoolFiber<A, E>>) -> PoolFirst<A, E> ! OutOfMemoryError {
+    let _traced = Trace.span("fiber.await_first")
+    if fibers.length() == usize.ZERO {
+      return Intrinsic.trap("PoolFiber.awaitFirst: waited for the first of no fibers")
+    }
+    let mut index = usize.ZERO
+    let mut ended = false
+    while index < fibers.length() && !ended {
+      ended = isDone<A, E>(fibers.asSlice()[index].completion.get())
+      if !ended {
+        index = index + usize.ONE
+      }
+    }
+    if !ended {
+      let mut allocator = Allocator.systemAllocatorProvider()
+      let hub = run makeHub() |> Effect.provideMut<Allocator>(&mut allocator)
+      let waited = fibers.asSlice()
+      run Execution.parkTransferable(|wake: TransferableWake| -> () {
+        return registerFirst<A, E>(&hub, waited, move wake)
+      })
+      let mut at = usize.ZERO
+      while at < fibers.length() {
+        clearHub<A, E>(fibers.asSlice()[at].completion.get())
+        at = at + usize.ONE
+      }
+      index = hub.get().lock().get().slot
+    }
+    let first = fibers.remove(index)
+    let outcome = run PoolFiber<A, E>.await(move first)
+    return PoolFirst<A, E> { index: index, outcome: move outcome }
   }
 
   /// Parks the calling fiber until the first of two fibers ends, cancels the other, and returns
@@ -367,6 +422,14 @@ impl<A, E> PoolFiber<A, E> {
   }
 }
 
+/// The fiber of a [`PoolFiber.awaitFirst`] that ended first.
+pub struct PoolFirst<A, E> {
+  /// The fiber's index in the list before the wait.
+  pub index: usize,
+  /// The fiber's outcome.
+  pub outcome: Outcome<A, E>,
+}
+
 /// The first fiber of a [`PoolFiber.awaitEither`] ended first.
 pub struct PoolFirstLeft<A, E, B, F> {
   /// The outcome of the first fiber.
@@ -389,32 +452,33 @@ effect fn finishRace<A, E>(outcome: Outcome<A, E>, loser: PoolFiber<A, E>) -> A 
   return run raise<A, E>(move outcome)
 }
 
-// The shared wait of an `awaitEither`: the waiting fiber's Wake, taken by the first completion,
-// which records whether it was the left fiber.
+// The shared wait of an `awaitEither` or an `awaitFirst`: the waiting fiber's Wake, taken by the
+// first completion, which records its slot (0 for the left fiber of an `awaitEither`, 1 for the
+// right one).
 struct NoWake {}
 struct HubWake { wake: TransferableWake }
 struct Hub {
   wake: NoWake | HubWake,
-  left: bool,
+  slot: usize,
 }
 
 effect fn makeHub() -> Arc<Mutex<Hub>> ! OutOfMemoryError ? &mut Allocator {
-  let locked = run Mutex<Hub>.make(Hub { wake: NoWake {}, left: true })
+  let locked = run Mutex<Hub>.make(Hub { wake: NoWake {}, slot: usize.ZERO })
   return run Arc<Mutex<Hub>>.make(move locked)
 }
 
-fn wakeHub(hub: &Mutex<Hub>, left: bool) -> () {
+fn wakeHub(hub: &Mutex<Hub>, slot: usize) -> () {
   let mut guard = hub.lock()
   let state = guard.getMut()
   let taken = Intrinsic.replace(state.wake, NoWake {})
   return match move taken {
-    HubWake { wake } => firstWake(&mut state.*, move wake, left)
+    HubWake { wake } => firstWake(&mut state.*, move wake, slot)
     NoWake _nothing => ()
   }
 }
 
-fn firstWake(state: &mut Hub, wake: TransferableWake, left: bool) -> () {
-  state.left = left
+fn firstWake(state: &mut Hub, wake: TransferableWake, slot: usize) -> () {
+  state.slot = slot
   Execution.wakeTransferable(move wake)
   return ()
 }
@@ -431,8 +495,23 @@ fn registerEither<A, E, B, F>(
   let state = guard.getMut()
   state.wake = HubWake { wake: move wake }
   drop guard
-  installHub<A, E>(left, HubWaiter { hub: hub.clone(), left: true })
-  installHub<B, F>(right, HubWaiter { hub: hub.clone(), left: false })
+  installHub<A, E>(left, HubWaiter { hub: hub.clone(), slot: usize.ZERO })
+  installHub<B, F>(right, HubWaiter { hub: hub.clone(), slot: usize.ONE })
+  return ()
+}
+
+// Stores the Wake in the hub, then makes the hub the waiter of every fiber, each with its index as
+// its slot. A fiber that already ended takes the Wake at once.
+fn registerFirst<A, E>(hub: &Arc<Mutex<Hub>>, fibers: &[PoolFiber<A, E>], wake: TransferableWake) -> () {
+  let mut guard = hub.get().lock()
+  let state = guard.getMut()
+  state.wake = HubWake { wake: move wake }
+  drop guard
+  let mut at = usize.ZERO
+  while at < fibers.length {
+    installHub<A, E>(fibers[at].completion.get(), HubWaiter { hub: hub.clone(), slot: at })
+    at = at + usize.ONE
+  }
   return ()
 }
 
@@ -444,8 +523,8 @@ fn installHub<A, E>(completion: &Mutex<Completion<A, E>>, waiter: HubWaiter) -> 
     Running _ignored => keepHub<A, E>(&mut state.*, move waiter)
     Done<A, E> done => {
       state.phase = move done
-      let HubWaiter { hub, left } = move waiter
-      return wakeHub(hub.get(), left)
+      let HubWaiter { hub, slot } = move waiter
+      return wakeHub(hub.get(), slot)
     }
     Collected _nothing => ()
   }
@@ -558,7 +637,7 @@ fn notify(waiter: NoWaiter | FiberWaiter | ThreadWaiter | HubWaiter) -> () {
     NoWaiter _nothing => ()
     FiberWaiter { wake } => Execution.wakeTransferable(move wake)
     ThreadWaiter { unparker } => unparker.unpark()
-    HubWaiter { hub, left } => wakeHub(hub.get(), left)
+    HubWaiter { hub, slot } => wakeHub(hub.get(), slot)
   }
 }
 

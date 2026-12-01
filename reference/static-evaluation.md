@@ -308,7 +308,8 @@ slot in a residual value. A `match &mut` binding is unavailable. A mixed functio
 a static array, or runtime-dependent replacement reports `SEM0176` at the invalid operation. The
 failed evaluation exposes no partial value.
 
-**Evidence:** static mutation limits; corpus program `static-tuple-element-assignment`.
+**Evidence:** static mutation limits; corpus program
+[`static-functions`](../corpus/native/static-functions/imports/static_functions/static_tuple_element_assignment.silk).
 
 ### STATIC-007 — `silk.core.static_text` inspects UTF-8 bytes without exposing storage
 
@@ -765,8 +766,8 @@ pure body that static evaluation cannot perform reports `SEM0176` at that work, 
 trace.
 
 **Evidence:** static function requirements,
-[pure call corpus program](../corpus/native/static-pure-functions/main.silk),
-[static work corpus program](../corpus/native/static-calls-mixed-function/main.silk).
+[pure call corpus program](../corpus/native/static-functions/imports/static_functions/static_pure_functions.silk),
+[static work corpus program](../corpus/native/static-functions/imports/static_functions/static_calls_mixed_function.silk).
 
 ## Constructing types field by field
 
@@ -804,7 +805,7 @@ field initialized twice, by two entries or by a written initializer and an entry
 `SEM0025` naming the field. Each names the iteration in its trace.
 
 **Evidence:** static field initializer checker tests,
-[field-by-field construction corpus program](../corpus/native/static-field-initializers/main.silk).
+[field-by-field construction corpus program](../corpus/native/static-reflection-fields/imports/static_reflection/static_field_initializers.silk).
 
 ### STATIC-018 — A string literal can be a checked field name
 
@@ -875,8 +876,8 @@ the literal.
 A field name in a runtime signature or value reports `SEM0176`.
 
 **Evidence:** field name checker and editor table tests; corpus programs
-`static-field-literal-argument`, `static-field-literal-unknown-field` and
-`static-field-literal-wrong-type`.
+[`static-reflection-fields`](../corpus/native/static-reflection-fields/imports/static_reflection/static_field_literal_argument.silk),
+`static-field-literal-unknown-field` and `static-field-literal-wrong-type`.
 
 ### STATIC-019 — `Union.[variant] { ... }` builds the variant a static descriptor selects
 
@@ -922,7 +923,8 @@ fn shapes() -> u32 {
 A key that is not a field of the selected variant reports `SEM0022` at the key, and a field the
 literal leaves out reports `SEM0024`.
 
-**Evidence:** variant selector checker test, corpus program `static-variant-literals`.
+**Evidence:** variant selector checker test, corpus program
+[`static-reflection-fields`](../corpus/native/static-reflection-fields/imports/static_reflection/static_variant_literals.silk).
 
 ### STATIC-020 — Runtime code calls a static function value that names an ordinary function
 
@@ -957,7 +959,8 @@ captured value must be one static data can embed (STATIC-005). A function value 
 **Diagnostics:** Reading a phase-only function value in runtime code reports `SEM0176` at the
 read.
 
-**Evidence:** corpus program `static-function-values-at-runtime`.
+**Evidence:** corpus program
+[`static-functions`](../corpus/native/static-functions/imports/static_functions/static_function_values_at_runtime.silk).
 
 ### STATIC-021 — An erased function reference holds function values of any contract
 
@@ -1003,7 +1006,8 @@ the call's to check.
 call. Restoring a reference at a contract it was not erased from stops the evaluation with
 `SEM0176` at the `functionAs` call, with the static trace that reached it.
 
-**Evidence:** corpus programs `static-function-references` and
+**Evidence:** corpus programs
+[`static-functions`](../corpus/native/static-functions/imports/static_functions/static_function_references.silk) and
 `static-function-reference-contract` (rejected).
 
 ### STATIC-022 — A static function reads the documentation of a struct field
@@ -1037,5 +1041,6 @@ static fn help() -> string<'static> {
 field and a union variant's field give empty text. Reading the comment makes the program depend on
 the struct's module, so editing the comment rebuilds what reads it.
 
-**Evidence:** corpus programs `static-field-documentation` and
-`static-field-documentation-attachment`.
+**Evidence:** corpus program `static-reflection-fields`, in its
+[field documentation](../corpus/native/static-reflection-fields/imports/static_reflection/static_field_documentation.silk) and
+[attachment](../corpus/native/static-reflection-fields/imports/static_reflection/static_field_documentation_attachment.silk) scenarios.

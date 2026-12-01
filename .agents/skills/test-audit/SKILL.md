@@ -73,6 +73,8 @@ Each was measured in Selfhost CI; look for the pattern before approving anything
 | Whole-compiler builds to prove a small claim | A request replay compiled the compiler twice (112 s); a CLI test built the whole silk tool | Use the smallest workspace that exercises the claim |
 | Fixed sleeps and settle waits | 9 s pauses per check-server leg in the flows walk; a Python lock-settle after every process | Poll the observable condition with a bound |
 | Serial loops over independent processes | 470 CLI processes one at a time; 1230 `check --roots` processes; serial cross-built program runs | Run independent work at processor-count concurrency |
+| Batch barriers | The step runner started four corpus cases and waited for all four before starting more: 25% of the corpus run | Start the next item as soon as any worker frees |
+| A port that drops what the old harness inherited | The Silk corpus harness passed the compiler a fixed environment without `SILK_VERIFY_MIR`, silently ending MIR verification of every corpus build | List the environment a check depends on, pass it, and key cached results on it |
 | Caching disabled or thrown away | `--no-cache` everywhere; per-case temp directories deleted; artifacts rebuilt for the glibc 2.28 run | Key cached steps on every input; reuse artifacts between steps |
 | Release-only work on pull requests | The wasm playground (575 s) packed on every PR's critical path | Gate on the publishing input, or move it off the path |
 | Gate waits for unrelated work | Every target check waited for the whole cross-build matrix | One job per target; depend on what you consume |
@@ -127,7 +129,7 @@ for `ci` tasks. From the repository root:
 
 ```sh
 silk test compiler/src/semantic/SemanticStaticCases.silk -o /tmp/selfhost-tests --stdlib stdlib --no-cache > /tmp/selfhost-tests.log
-"$SILK_SEED" task --manifest-path ci/silk.toml --stdlib stdlib test-times /tmp/selfhost-tests.log
+"$SILK_SEED" task --manifest-path ci/silk.toml --stdlib stdlib test-times /tmp/selfhost-tests.log [more logs]
 ```
 
 Check the test command's exit status before reading the timing result. Local timings are

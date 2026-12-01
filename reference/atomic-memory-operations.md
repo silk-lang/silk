@@ -95,7 +95,8 @@ missing unsafe acknowledgement reports `SEM0082`.
 checked when the caller's instance is lowered, and an inadmissible one is a compiler gap rather
 than `SEM0237`.
 
-**Evidence:** `corpus/native/atomic-operations`, atomic intrinsic lowering tests.
+**Evidence:** `corpus/native/native-memory-primitives/imports/primitives/atomic_operations.silk`,
+atomic intrinsic lowering tests.
 
 ## ATOMIC-003 — A compare-exchange reports success and the observed value
 
@@ -121,7 +122,8 @@ that no other thread accesses during the call.
 
 **Current compiler:** Aligned.
 
-**Evidence:** `corpus/native/atomic-operations`, atomic intrinsic lowering tests.
+**Evidence:** `corpus/native/native-memory-primitives/imports/primitives/atomic_operations.silk`,
+atomic intrinsic lowering tests.
 
 ## ATOMIC-004 — A fence orders accesses without accessing memory
 

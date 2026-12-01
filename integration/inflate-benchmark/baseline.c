@@ -1,12 +1,13 @@
-// The C baselines of the inflate benchmark: system zlib, zlib-ng and libdeflate on the same pack
+// The C baselines of the inflate benchmark: system zlib, zlib-ng or libdeflate on the same pack
 // the Silk program reads, with the same modes and the same output lines.
 //
-//   baseline <zlib|zlib-ng|libdeflate> <chunk|whole|crc> <rounds> <pack>
+//   baseline <chunk|whole|crc> <rounds> <pack>
 //
-// The pack is "SILKGZ1\0", a u32 count, then per entry a u32 name length, the name, the u64
-// compressed and decompressed lengths and the gzip bytes, all little-endian. Each mode prints
-// one line per entry: name, compressed bytes, output bytes, the fastest round in nanoseconds
-// and the CRC-32 of the output in decimal.
+// Build it with exactly one of -DUSE_ZLIB, -DUSE_ZLIB_NG and -DUSE_LIBDEFLATE, which picks the
+// library it measures. The pack is "SILKGZ1\0", a u32 count, then per entry a u32 name length,
+// the name, the u64 compressed and decompressed lengths and the gzip bytes, all little-endian.
+// Each mode prints one line per entry: name, compressed bytes, output bytes, the fastest round in
+// nanoseconds and the CRC-32 of the output in decimal.
 //
 // `chunk` decodes into a 64 KiB buffer that it reuses, `whole` into one buffer that holds the
 // output, and `crc` only checksums the decoded bytes. libdeflate has no streaming decoder, so it
@@ -22,12 +23,15 @@
 #include <zlib-ng.h>
 #define Z(name) zng_##name
 #define Z_STREAM zng_stream
-#else
+#elif defined(USE_ZLIB)
 #include <zlib.h>
 #define Z(name) name
 #define Z_STREAM z_stream
-#endif
+#elif defined(USE_LIBDEFLATE)
 #include <libdeflate.h>
+#else
+#error "define one of USE_ZLIB, USE_ZLIB_NG and USE_LIBDEFLATE"
+#endif
 
 #define CHUNK 65536
 
@@ -58,15 +62,58 @@ static uint64_t read64(const uint8_t *at) {
   return value;
 }
 
+#if defined(USE_LIBDEFLATE)
+static struct libdeflate_decompressor *decompressor;
+
+// Decodes `entry` into `output`, which holds `room` bytes, and answers the bytes written.
+static uint64_t decode_whole(const Entry *entry, uint8_t *output, uint64_t room) {
+  size_t written = 0;
+  if (libdeflate_gzip_decompress(decompressor, entry->gzip, entry->gzip_length, output, room, &written) !=
+      LIBDEFLATE_SUCCESS)
+    fail("decode", entry);
+  return written;
+}
+
+static uint32_t checksum(const uint8_t *bytes, uint64_t length) { return libdeflate_crc32(0, bytes, length); }
+#else
+static Z_STREAM stream;
+
+// Decodes `entry` into `output`, a buffer of `room` bytes when `whole` is set and of CHUNK bytes
+// reused for every step otherwise, and answers the bytes written.
+static uint64_t decode_stream(const Entry *entry, uint8_t *output, uint64_t room, int whole) {
+  uint64_t written = 0;
+  Z(inflateReset)(&stream);
+  stream.next_in = (void *)entry->gzip;
+  stream.avail_in = (uint32_t)entry->gzip_length;
+  int result = Z_OK;
+  while (result == Z_OK) {
+    stream.next_out = whole ? output + written : output;
+    stream.avail_out = whole ? (uint32_t)(room - written) : CHUNK;
+    const uint32_t free = stream.avail_out;
+    result = Z(inflate)(&stream, Z_NO_FLUSH);
+    written += free - stream.avail_out;
+  }
+  if (result != Z_STREAM_END) fail("decode", entry);
+  return written;
+}
+
+static uint64_t decode_whole(const Entry *entry, uint8_t *output, uint64_t room) {
+  return decode_stream(entry, output, room, 1);
+}
+
+static uint32_t checksum(const uint8_t *bytes, uint64_t length) {
+  return (uint32_t)Z(crc32)(0, bytes, (uint32_t)length);
+}
+#endif
+
 int main(int argc, char **argv) {
-  if (argc != 5) {
-    fprintf(stderr, "usage: baseline <zlib|zlib-ng|libdeflate> <chunk|whole|crc> <rounds> <pack>\n");
+  if (argc != 4) {
+    fprintf(stderr, "usage: baseline <chunk|whole|crc> <rounds> <pack>\n");
     return 2;
   }
-  const int deflate = strcmp(argv[1], "libdeflate") == 0;
-  const char *mode = argv[2];
-  const int rounds = atoi(argv[3]);
-  FILE *file = fopen(argv[4], "rb");
+  const char *mode = argv[1];
+  const int rounds = atoi(argv[2]);
+  FILE *file = fopen(argv[3], "rb");
   if (!file) fail("cannot open the pack", NULL);
   fseek(file, 0, SEEK_END);
   const long size = ftell(file);
@@ -92,61 +139,48 @@ int main(int argc, char **argv) {
     entry->best = UINT64_MAX;
     if (entry->raw_length > largest) largest = entry->raw_length;
   }
-  const int checksum = strcmp(mode, "crc") == 0;
-  struct libdeflate_decompressor *decompressor = libdeflate_alloc_decompressor();
-  uint8_t *output = malloc(largest + 1);
+  const int crc_only = strcmp(mode, "crc") == 0;
+  const int whole = strcmp(mode, "whole") == 0;
+  if (!crc_only && !whole && strcmp(mode, "chunk") != 0) fail("the modes are chunk, whole and crc", NULL);
+#if defined(USE_LIBDEFLATE)
+  decompressor = libdeflate_alloc_decompressor();
+  if (!crc_only && !whole) fail("libdeflate has no chunk mode", NULL);
+#else
+  if (Z(inflateInit2)(&stream, 15 + 16) != Z_OK) fail("inflateInit2", NULL);
+#endif
+  uint8_t *output = malloc(largest + CHUNK);
   // The `crc` mode decodes every entry once, before the rounds, so a round is only checksums.
   uint8_t **decoded = calloc(count, sizeof(uint8_t *));
-  for (uint32_t index = 0; checksum && index < count; index++) {
+  for (uint32_t index = 0; crc_only && index < count; index++) {
     const Entry *entry = &entries[index];
-    size_t written = 0;
     decoded[index] = malloc(entry->raw_length + 1);
-    if (libdeflate_gzip_decompress(decompressor, entry->gzip, entry->gzip_length, decoded[index],
-                                   entry->raw_length, &written) != LIBDEFLATE_SUCCESS) fail("decode", entry);
+    if (decode_whole(entry, decoded[index], entry->raw_length + 1) != entry->raw_length) fail("decode", entry);
   }
-  uint8_t *chunk = malloc(CHUNK);
-  Z_STREAM stream;
-  memset(&stream, 0, sizeof stream);
-  if (Z(inflateInit2)(&stream, 15 + 16) != Z_OK) fail("inflateInit2", NULL);
 
   for (int round = 0; round < rounds; round++) {
     for (uint32_t index = 0; index < count; index++) {
       Entry *entry = &entries[index];
       uint64_t elapsed;
       uint32_t crc = 0;
-      if (checksum) {
+      if (crc_only) {
         const uint64_t start = now();
-        crc = deflate ? libdeflate_crc32(0, decoded[index], entry->raw_length)
-                      : (uint32_t)Z(crc32)(0, decoded[index], (uint32_t)entry->raw_length);
+        crc = checksum(decoded[index], entry->raw_length);
         elapsed = now() - start;
-      } else if (deflate) {
-        if (strcmp(mode, "whole") != 0) fail("libdeflate has only the whole mode", NULL);
-        size_t written = 0;
-        const uint64_t start = now();
-        const enum libdeflate_result result =
-          libdeflate_gzip_decompress(decompressor, entry->gzip, entry->gzip_length, output, largest, &written);
-        elapsed = now() - start;
-        if (result != LIBDEFLATE_SUCCESS || written != entry->raw_length) fail("decode", entry);
-        crc = libdeflate_crc32(0, output, written);
       } else {
-        const int whole = strcmp(mode, "whole") == 0;
-        uint64_t written = 0;
         const uint64_t start = now();
-        Z(inflateReset)(&stream);
-        stream.next_in = (void *)entry->gzip;
-        stream.avail_in = (uint32_t)entry->gzip_length;
-        int result = Z_OK;
-        while (result == Z_OK) {
-          stream.next_out = whole ? output + written : chunk;
-          stream.avail_out = whole ? (uint32_t)(largest - written) : CHUNK;
-          const uint32_t room = stream.avail_out;
-          result = Z(inflate)(&stream, Z_NO_FLUSH);
-          written += room - stream.avail_out;
-        }
+#if defined(USE_LIBDEFLATE)
+        const uint64_t written = decode_whole(entry, output, largest);
+#else
+        const uint64_t written = decode_stream(entry, output, largest, whole);
+#endif
         elapsed = now() - start;
-        if (result != Z_STREAM_END || written != entry->raw_length) fail("decode", entry);
+        if (written != entry->raw_length) fail("decode", entry);
+#if defined(USE_LIBDEFLATE)
+        crc = libdeflate_crc32(0, output, written);
+#else
         // The gzip trailer the decoder verified holds the CRC-32 of the output.
         memcpy(&crc, entry->gzip + entry->gzip_length - 8, 4);
+#endif
       }
       if (elapsed < entry->best) entry->best = elapsed;
       entry->crc = crc;

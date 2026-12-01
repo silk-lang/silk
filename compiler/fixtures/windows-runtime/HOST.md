@@ -39,11 +39,9 @@ from run `41263604498` passed locally after correcting its C oracle to accept Wi
 (`ERROR_BROKEN_PIPE`) as well as zero-byte file EOF. Only the oracle child was rebuilt locally;
 the Silk executable was used unchanged. A fresh combined CI execution remains pending.
 
-Selfhost's `verify-windows` job runs `run-compiler.ps1` with the release compiler: version,
-hello compilation through native Clang to a path containing spaces, and hello execution. `cross-host.sh` extracts the current production WindowsLink import
-definitions so an older N1 can link newly introduced OS calls. It restores the authored manifest
-after the build. This supplements imports only; it supplies no compiler/runtime implementation.
-The native compiler, N2 IR fixpoint, tool build, ZIP packaging, and building a new project from
+Selfhost's `verify-windows` job runs the `compiler` group of `silk task windows verify` with the
+release compiler: version, hello compilation through native Clang to a path containing spaces,
+hello execution, and response-file links of an executable and a static archive. The native compiler, N2 IR fixpoint, tool build, ZIP packaging, and building a new project from
 that ZIP passed in Selfhost run `41279080373` on source `2e968c341`. The local response-file
 runner also passed long executable and archive links with spaces, commas, and Unicode paths.
 

@@ -44,7 +44,8 @@ type. So does `simd<bool, N>`.
 `<N x i1>`. Without a target feature for the width, LLVM splits the operation into narrower or
 scalar instructions.
 
-**Evidence:** `corpus/native/simd-core`, `corpus/invalid/simd-invalid-shape`.
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_core.silk`,
+`corpus/invalid/simd-invalid-shape`.
 
 ## SIMD-002 — Operators apply lane by lane, and `==` compares the whole vector
 
@@ -71,7 +72,8 @@ writes `simdSplat` for it. `<`, `<=`, `>`, and `>=` do not apply to vectors.
 **Current compiler:** Aligned. A lane trap reduces the lane flags with `llvm.vector.reduce.or`
 before one branch, and `==` reduces the lane comparison with `llvm.vector.reduce.and`.
 
-**Evidence:** `corpus/native/simd-core`, `corpus/native/simd-lane-overflow-trap`.
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_core.silk`,
+`corpus/native/simd-lane-overflow-trap`.
 
 ## SIMD-003 — Lane operations build, read, compare, and select vectors
 
@@ -108,8 +110,9 @@ comparison, reports `SEM0239` at the call.
 
 **Current compiler:** Aligned.
 
-**Evidence:** `corpus/native/simd-core`, `corpus/native/simd-lane-index-trap`,
-`corpus/native/simd-stdlib`.
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_core.silk`,
+`corpus/native/simd-lane-index-trap`,
+`corpus/native/simd-sha-and-shuffles/imports/simd_programs/simd_stdlib.silk`.
 
 ## SIMD-004 — Wrapping, saturating, shift, and math lane operations
 
@@ -152,8 +155,8 @@ call.
 `sadd.sat`, `uadd.sat`, `fshl`, `fshr`, `smin`, `minimum`, `sqrt`, and `fma` intrinsics. A shift
 reduces its per-lane count check with `llvm.vector.reduce.or` before one branch.
 
-**Evidence:** `corpus/native/simd-ops`, `corpus/native/simd-shift-count-trap`,
-`corpus/invalid/simd-invalid-operation`.
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_ops.silk`,
+`corpus/native/simd-shift-count-trap`, `corpus/invalid/simd-invalid-operation`.
 
 ## SIMD-005 — Reductions, mask queries, memory, and conversions
 
@@ -207,8 +210,9 @@ different lane counts, or a bit cast between different widths reports `SEM0239` 
 `simdReduceAddUnordered` carries the `reassoc` flag. An integer `simdReduceAdd` sums in lanes of
 twice the width, where no overflow is possible, and checks the total once.
 
-**Evidence:** `corpus/native/simd-ops`, `corpus/native/simd-reduce-overflow-trap`,
-`corpus/native/simd-load-range-trap`, `corpus/native/simd-convert-range-trap`,
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_ops.silk`,
+`corpus/native/simd-reduce-overflow-trap`, `corpus/native/simd-load-range-trap`,
+`corpus/native/simd-convert-range-trap`,
 `corpus/invalid/simd-invalid-operation`.
 
 ## SIMD-006 — Static shuffles pick lanes by constant indices
@@ -239,8 +243,8 @@ An index array whose length is not `M` reports `SEM0031`, and a runtime value in
 
 **Current compiler:** Aligned. The call lowers to one LLVM `shufflevector` with a constant mask.
 
-**Evidence:** `corpus/native/simd-shuffle`, `corpus/invalid/simd-invalid-shuffle`,
-`corpus/invalid/simd-shuffle-runtime-index`.
+**Evidence:** `corpus/native/simd-sha-and-shuffles/imports/simd_programs/simd_shuffle.silk`,
+`corpus/invalid/simd-invalid-shuffle`, `corpus/invalid/simd-shuffle-runtime-index`.
 
 ## SIMD-007 — Architecture operations are typed, target-checked intrinsics
 
@@ -288,7 +292,8 @@ CPU feature the compilation does not select reports `SEM0241`.
 
 **Current compiler:** Aligned. Each call lowers to one call of its LLVM target intrinsic.
 
-**Evidence:** `corpus/native/simd-arch`, `corpus/invalid/simd-arch-unavailable`.
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_arch.silk`,
+`corpus/invalid/simd-arch-unavailable`.
 
 
 ## SIMD-008 — Runtime CPU detection reports a feature set, asked once per process
@@ -328,7 +333,8 @@ operations, so it selects between kernels that were each compiled for their feat
 
 **Current compiler:** Aligned.
 
-**Evidence:** `corpus/native/cpu-detect`; `silk.simd.cpu` doctest.
+**Evidence:** `corpus/native/native-memory-primitives/imports/primitives/cpu_detect.silk`;
+`silk.simd.cpu` doctest.
 
 ## SIMD-009 — A function can be compiled for more CPU features than its profile
 
@@ -456,8 +462,9 @@ when the profile and function do not select the feature.
 
 **Current compiler:** Aligned.
 
-**Evidence:** `corpus/native/simd-crypto` (the FIPS 197 example block through every wrapper, the
-instructions themselves when the machine has them, and carry-less products).
+**Evidence:** `corpus/native/simd-lane-operations/imports/simd/simd_crypto.silk`
+(the FIPS 197 example block through every wrapper, the instructions themselves when the machine
+has them, and carry-less products).
 
 ## SIMD-012 — SHA-256 instructions are architecture operations
 
@@ -497,8 +504,9 @@ when the profile and function do not select the feature.
 
 **Current compiler:** Aligned.
 
-**Evidence:** `corpus/native/simd-sha` (one SHA-256 block through both instruction flows, and the
-x86 instructions themselves when the machine has them).
+**Evidence:** `corpus/native/simd-sha-and-shuffles/imports/simd_programs/simd_sha.silk`
+(one SHA-256 block through both instruction flows, and the x86 instructions themselves when the
+machine has them).
 
 ## SIMD-013 — x86 SHA-1 instructions are architecture operations
 

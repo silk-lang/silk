@@ -1,0 +1,618 @@
+//! The check of Silk's HTTP/2 against independent implementations: `compiler/conformance/native-http2`
+//! as a client of Node's nghttp2 servers in `ci/peers/http.mjs`, over cleartext and over
+//! authenticated TLS 1.3 with required `h2` ALPN, and of `openssl s_server`, which negotiates no
+//! ALPN; then as a server for Node's client and for h2spec; and
+//! `compiler/conformance/native-serve-http2`, `silk.http.serve` with HTTP/1.1 and HTTP/2 on one
+//! port, for curl and h2spec.
+
+import Line { Line }
+import network.H2spec { H2spec }
+import Run { Run as Command }
+import network.Peer { Peer }
+import network.Pki { Pki }
+import network.Port { Port }
+import network.Tools { Tools, VERDICT }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.text.format { ParseError }
+import silk.text.string { String }
+import silk.num.u16
+import silk.num.usize
+
+/// The h2spec sections `silk.http.serve` must pass: every one but 3.5/2, because a cleartext
+/// server cannot tell an invalid connection preface from HTTP/1.1.
+pub const SERVE_SECTIONS: [string; 8] = [
+  "generic",
+  "hpack",
+  "http2/3.5/1",
+  "http2/4",
+  "http2/5",
+  "http2/6",
+  "http2/7",
+  "http2/8",
+]
+
+/// How many tests h2spec 2.6.0 runs against the Silk server: its whole strict suite. The check
+/// fails unless exactly this many ran and every one passed.
+pub const SERVER_TESTS: usize = 147
+
+/// How many tests h2spec 2.6.0 runs against `silk.http.serve` in [`SERVE_SECTIONS`]: its whole
+/// strict suite but the one test of section `http2/3.5/2`. The check fails unless exactly this
+/// many ran and every one passed.
+pub const SERVE_TESTS: usize = 146
+
+/// The exit status of `native-http2` as a TLS client whose server selected no `h2` ALPN protocol.
+///
+/// # Details
+///
+/// The client returns it in two places: when the handshake fails because the selection it reads
+/// from the server's encrypted extensions names no `h2`, which TLS 1.3 sends after the key
+/// exchange and before the certificate, and when the authenticated connection is refused because
+/// its negotiated protocol is not `h2`, after the certificate. The program's other statuses are:
+///
+/// - 0: a client's three requests got their whole responses. The server never exits on its own.
+/// - 11: a request opened a stream other than the next odd one.
+/// - 12: the connection ended before every response ended.
+/// - 13: data arrived on a stream no request opened.
+/// - 14: the server reset a stream.
+/// - 15: a stream failed with a stream error.
+/// - 16: the bodies were not 5, 4 and 100000 bytes long.
+/// - 17: no port argument was given, in any mode.
+/// - 18: the port argument is not decimal, in any mode.
+/// - 20: `tls` was given without a trust bundle.
+/// - 21: the TLS connection finished without an authentication.
+/// - 99: any raised error, such as a failed connect, TLS handshake or trust bundle, an HTTP/2
+///   protocol error or a transport error.
+pub const NO_H2: i32 = 22
+
+/// What curl writes for each HTTP/2 request to `silk.http.serve`: the URL, status, HTTP version,
+/// new connections, `x-served-by`, `content-length`, `date`, and the body's length.
+pub const SERVE_FORMAT: string<
+  'static
+> = "%{url}\t%{http_code}\t%{http_version}\t%{num_connects}\t%header{x-served-by}\t%header{content-length}\t%header{date}\t%{size_download}\n"
+
+/// The step that runs the HTTP/2 programs against the peers.
+pub struct Http2 {
+  /// The programs and the repository.
+  pub tools: Tools,
+  /// `native-http2`, the output of its [`network.Program.Program`] step.
+  pub program: Deferred<Path>,
+  /// `native-serve-http2`, the output of its [`network.Program.Program`] step.
+  pub serve: Deferred<Path>,
+}
+
+// The state of one run of the check.
+struct Run {
+  pki: Pki,
+  directory: String,
+  program: String,
+  serve: String,
+  verdict: String,
+}
+
+// A failure of the case `label`: `what` happened.
+effect fn refused(label: string, what: string) -> never
+  ! TaskError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut message = run Line.of("native HTTP/2, ")
+  run message.put(label)
+  run message.put(": ")
+  run message.put(what)
+  fail TaskError { message: move message.text, status: 1 }
+}
+
+// The text of `port`.
+effect fn text(port: u16) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = Line.make()
+  run text.decimal(u16.toU64(port))
+  return move text.text
+}
+
+// The lines of `bytes`, without their newlines, as tab-separated fields.
+effect fn lines(bytes: &[u8]) -> List<List<String>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut found = List<List<String>>.make()
+  let mut parts = String.split(Tools.text(bytes), "\n")
+  while let Option<string>.Some { value } = parts.next() {
+    if String.byteLength(value) > 0 {
+      run found.append(run Peer.split(value))
+    }
+  }
+  return move found
+}
+
+impl Run {
+  // Records that the case `label` passed.
+  effect fn passed(self: &mut Self, label: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.verdict.append("native HTTP/2: ")
+    run self.verdict.append(label)
+    run self.verdict.append(" passed\n")
+  }
+
+  // An invocation of `program` in the check's directory with `arguments`.
+  effect fn invocation(self: &Self, program: string, arguments: &[string]) -> Command
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    let mut invocation = run Tools.command(program, self.directory.view())
+    run invocation.add(arguments)
+    return move invocation
+  }
+
+  // Runs h2spec in strict mode against 127.0.0.1 at `port`, over `sections` or all of them, and
+  // records the case `label` with h2spec's summary. Fails the case unless h2spec exits with 0 and
+  // its summary reports exactly `tests` tests, every one passed.
+  effect fn h2spec(
+    self: &mut Self,
+    tools: &Tools,
+    port: &String,
+    sections: &[string],
+    tests: usize,
+    label: string,
+  ) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut conformance = run self.invocation(
+      tools.h2spec.view(),
+      &["-h", "127.0.0.1", "-p", port.view(), "--strict", "-o", "2"],
+    )
+    run conformance.add(sections)
+    let outcome = run Tools.expect(&mut conformance, 180000, 0, label)
+    let found = match H2spec.parse(Tools.text(outcome.stdout.asSlice())) {
+      Option<H2spec>.Some { value } => move value
+      Option<H2spec>.None => run refused(label, "h2spec printed no summary of the tests it ran")
+    }
+    let mut reported = Line.make()
+    run reported.decimal(usize.toU64(found.tests))
+    run reported.put(" tests, ")
+    run reported.decimal(usize.toU64(found.passed))
+    run reported.put(" passed, ")
+    run reported.decimal(usize.toU64(found.skipped))
+    run reported.put(" skipped, ")
+    run reported.decimal(usize.toU64(found.failed))
+    run reported.put(" failed")
+    if !found.complete(tests) {
+      let mut message = run Line.of("expected ")
+      run message.decimal(usize.toU64(tests))
+      run message.put(" tests, every one passed; h2spec reported ")
+      run message.put(reported.view())
+      run refused(label, message.view())
+    }
+    let mut summary = run String.copy(label)
+    run summary.append(" (")
+    run summary.append(reported.view())
+    run summary.append(")")
+    run self.passed(summary.view())
+  }
+
+  // The Silk client against Node's servers, over cleartext and over TLS 1.3, and against a TLS
+  // server that negotiates no ALPN.
+  effect fn client(self: &mut Self, tools: &Tools, peer: &mut Peer) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let ports = run peer.ready(2)
+    let port = ports.asSlice()
+    let root = run self.pki.file("root.pem")
+    let label = "Silk client / Node server: multiplexing, informational responses, trailers, 100 KB flow control"
+    drop run Tools.expect(
+      &mut run self.invocation(self.program.view(), &[port[0].view()]),
+      15000,
+      0,
+      label,
+    )
+    run self.passed(label)
+    let secured = "Silk client / Node TLS server: authenticated TLS 1.3 with required h2 ALPN"
+    drop run Tools.expect(
+      &mut run self.invocation(self.program.view(), &[port[1].view(), "tls", root.view()]),
+      15000,
+      0,
+      secured,
+    )
+    run self.passed(secured)
+
+    // `s_server` without `-alpn` sends no alert and selects no protocol, so the client must refuse
+    // the connection itself. The client exits with [`NO_H2`] when the selection it reads from the
+    // server's encrypted extensions names no `h2`, or when it refuses the authenticated
+    // connection for the same reason after the certificate; a closed port or a handshake that
+    // fails for another reason raises an error, exits with 99 and fails the case.
+    let refusal = "HTTP/2 TLS client rejects a peer without h2 ALPN"
+    let mut started = run self.invocation(
+      tools.openssl.view(),
+      &["s_server", "-accept", "0", "-tls1_3", "-cert", "leaf.pem", "-key", "leaf.key"],
+    )
+    let mut openssl = run Peer.start(&mut started, "openssl s_server", true)
+    let outcome = run Effect.result(self.withoutAlpn(&mut openssl, root.view(), refusal))
+    run openssl.stop()
+    match move outcome {
+      Result<(), StepFailure>.Success { .. } => {}
+      Result<(), StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+    run self.passed(refusal)
+  }
+
+  // Runs the client against `openssl`, an `s_server` without ALPN, and fails the case `label`
+  // unless it exits with [`NO_H2`].
+  effect fn withoutAlpn(self: &Self, openssl: &mut Peer, root: string, label: string) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let accept = run openssl.after("ACCEPT ")
+    let at = String.findLast(accept.view(), ":") |> Option<usize>.unwrapOr(0)
+    let port = String.slice(accept.view(), at + 1, accept.ownedByteLength() - at - 1)
+    drop run Tools.expect(
+      &mut run self.invocation(self.program.view(), &[port, "tls", root]),
+      15000,
+      NO_H2,
+      label,
+    )
+  }
+
+  // The Silk server for Node's client: eight multiplexed requests with trailers, then h2spec.
+  effect fn asServer(self: &mut Self, tools: &Tools) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let port = run text(run Port.free())
+    let mut started = run self.invocation(self.program.view(), &[port.view(), "server"])
+    let mut server = run Peer.start(&mut started, "native-http2 server", false)
+    let outcome = run Effect.result(self.answered(tools, &mut server, &port))
+    run server.stop()
+    match move outcome {
+      Result<(), StepFailure>.Success { .. } => {}
+      Result<(), StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+  }
+
+  // Runs Node's client and h2spec against `server`, listening at `port`.
+  effect fn answered(self: &mut Self, tools: &Tools, server: &mut Peer, port: &String) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run Port.accepting(u16.parse(port.view()) |> Result<u16, ParseError>.unwrapOr(0), &mut server.*)
+    let label = "Node client / Silk server: eight multiplexed requests and trailers"
+    let mut peer = run self.invocation(
+      tools.node.view(),
+      &[(run tools.path("ci/peers/http.mjs")).view(), "requests", port.view()],
+    )
+    let outcome = run Tools.expect(&mut peer, 30000, 0, label)
+    let responses = run lines(outcome.stdout.asSlice())
+    let all = responses.asSlice()
+    if all.length != 8 {
+      run refused(label, "Node's client did not get eight responses")
+    }
+    let mut at = usize.ZERO
+    while at < all.length {
+      let fields = all[at].asSlice()
+      if fields.length != 6 || fields[0].view() != "response" || fields[2].view() != "200"
+        || fields[3].view() != "http2"
+        || fields[4].view() != "hello"
+        || fields[5].view() != "yes" {
+        run refused(
+          label,
+          "a response was not status 200, x-silk: http2, hello and x-finished: yes",
+        )
+      }
+      at = at + 1
+    }
+    run self.passed(label)
+    run self.h2spec(tools, port, &[], SERVER_TESTS, "h2spec strict against the Silk server")
+  }
+
+  // `silk.http.serve` for curl over HTTP/1.1 and HTTP/2 on one port, then h2spec.
+  effect fn serving(self: &mut Self, tools: &Tools) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let port = run text(run Port.free())
+    let mut started = run self.invocation(self.serve.view(), &[port.view()])
+    let mut server = run Peer.start(&mut started, "native-serve-http2", false)
+    let outcome = run Effect.result(self.fetched(tools, &mut server, &port))
+    run server.stop()
+    match move outcome {
+      Result<(), StepFailure>.Success { .. } => {}
+      Result<(), StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+  }
+
+  // `path` of the server at `port`.
+  effect fn url(port: &String, path: string) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut url = run String.copy("http://127.0.0.1:")
+    run url.append(port.view())
+    run url.append(path)
+    return move url
+  }
+
+  // Runs curl with `arguments`, failing the case `label` unless it succeeds, and answers what it
+  // wrote with `--write-out`.
+  effect fn fetch(self: &Self, tools: &Tools, arguments: &[string], label: string) -> Bytes
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut curl = run self.invocation(
+      tools.curl.view(),
+      &["--silent", "--show-error", "--max-time", "30"],
+    )
+    run curl.add(arguments)
+    let outcome = run Tools.expect(&mut curl, 60000, 0, label)
+    return move outcome.stdout
+  }
+
+  // Fails the case `label` unless the file `name` holds `expected`.
+  effect fn holds(self: &Self, name: string, expected: &[u8], label: string) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let found = run FileSystem.readFile(&run Path.join(&self.pki.directory, name))
+    if found.asSlice() != expected {
+      let mut message = run Line.of(name)
+      run message.put(" is not what the server should have sent")
+      run refused(label, message.view())
+    }
+  }
+
+  // Runs curl and h2spec against `server`, listening at `port`.
+  effect fn fetched(self: &mut Self, tools: &Tools, server: &mut Peer, port: &String) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run Port.accepting(u16.parse(port.view()) |> Result<u16, ParseError>.unwrapOr(0), &mut server.*)
+    let label = "curl / Silk serve: HTTP/1.1 and HTTP/2 on one port, multiplexing, 200 KB upload, HEAD"
+
+    let one = run Run.url(port, "/one")
+    let http1 = run self.fetch(
+      tools,
+      &[
+        "--http1.1",
+        "--header",
+        "x-test: h1",
+        "--output",
+        "one.txt",
+        "--write-out",
+        "%{http_code} %{http_version}",
+        one.view(),
+      ],
+      label,
+    )
+    if http1.asSlice() != b"200 1.1" {
+      run refused(label, "GET /one over HTTP/1.1 was not status 200")
+    }
+    run self.holds("one.txt", b"hello /one h1", label)
+
+    // Eight requests at once, each with its own `x-test`, share one connection.
+    let mut parallel = run self.invocation(
+      tools.curl.view(),
+      &["--silent", "--show-error", "--max-time", "30"],
+    )
+    run parallel.add(&["--parallel", "--parallel-max", "8"])
+    let mut index = usize.ZERO
+    while index < 8 {
+      if index > 0 {
+        run parallel.text("--next")
+      }
+      let mut number = Line.make()
+      run number.decimal(usize.toU64(index))
+      let mut path = run String.copy("/many/")
+      run path.append(number.view())
+      let mut header = run String.copy("x-test: stream ")
+      run header.append(number.view())
+      let mut output = run String.copy("many-")
+      run output.append(number.view())
+      run parallel.add(
+        &["--http2-prior-knowledge", "--header", header.view(), "--output", output.view()],
+      )
+      run parallel.add(&["--write-out", SERVE_FORMAT, (run Run.url(port, path.view())).view()])
+      index = index + 1
+    }
+    let many = run Tools.expect(&mut parallel, 60000, 0, label)
+    let results = run lines(many.stdout.asSlice())
+    let all = results.asSlice()
+    if all.length != 8 {
+      run refused(label, "curl did not report eight HTTP/2 requests")
+    }
+    let mut connections = usize.ZERO
+    let mut at = usize.ZERO
+    while at < all.length {
+      let fields = all[at].asSlice()
+      if fields.length != 8 || fields[1].view() != "200" || fields[2].view() != "2"
+        || fields[4].view() != "Silk"
+        || fields[5].view() != fields[7].view()
+        || String.byteLength(fields[6].view()) == 0 {
+        run refused(
+          label,
+          "a multiplexed response was not status 200 over HTTP/2 with x-served-by, date and its content-length",
+        )
+      }
+      connections = connections
+        + (usize.parse(fields[3].view()) |> Result<usize, ParseError>.unwrapOr(9))
+      at = at + 1
+    }
+    if connections != 1 {
+      run refused(label, "the eight requests did not share one connection")
+    }
+    index = usize.ZERO
+    while index < 8 {
+      let mut number = Line.make()
+      run number.decimal(usize.toU64(index))
+      let mut output = run String.copy("many-")
+      run output.append(number.view())
+      let mut expected = run String.copy("hello /many/")
+      run expected.append(number.view())
+      run expected.append(" stream ")
+      run expected.append(number.view())
+      run self.holds(output.view(), expected.ownedUtf8Bytes(), label)
+      index = index + 1
+    }
+
+    // A 200 KB body round-trips through flow control.
+    let mut upload = Bytes.make()
+    let mut filled = usize.ZERO
+    while filled < 200000 {
+      run upload.append(b"u")
+      filled = filled + 1
+    }
+    run FileSystem.writeFile(&run Path.join(&self.pki.directory, "upload.bin"), upload.asSlice())
+    let echo = run Run.url(port, "/echo")
+    let echoed = run self.fetch(
+      tools,
+      &[
+        "--http2-prior-knowledge",
+        "--data-binary",
+        "@upload.bin",
+        "--output",
+        "echoed.bin",
+        "--write-out",
+        "%{http_code}\t%header{x-method}",
+        echo.view(),
+      ],
+      label,
+    )
+    if echoed.asSlice() != b"200\tPOST" {
+      run refused(label, "POST /echo was not status 200 with x-method: POST")
+    }
+    run self.holds("echoed.bin", upload.asSlice(), label)
+
+    let large = run Run.url(port, "/large")
+    drop run self.fetch(
+      tools,
+      &["--http2-prior-knowledge", "--output", "large.bin", large.view()],
+      label,
+    )
+    let mut hundred = Bytes.make()
+    filled = usize.ZERO
+    while filled < 100000 {
+      run hundred.append(b"x")
+      filled = filled + 1
+    }
+    run self.holds("large.bin", hundred.asSlice(), label)
+
+    let missing = run Run.url(port, "/missing")
+    let absent = run self.fetch(
+      tools,
+      &[
+        "--http2-prior-knowledge",
+        "--output",
+        "missing.txt",
+        "--write-out",
+        "%{http_code}",
+        missing.view(),
+      ],
+      label,
+    )
+    if absent.asSlice() != b"404" {
+      run refused(label, "GET /missing was not status 404")
+    }
+    run self.holds("missing.txt", b"missing", label)
+
+    let head = run self.fetch(
+      tools,
+      &[
+        "--http2-prior-knowledge",
+        "--head",
+        "--output",
+        "head.txt",
+        "--write-out",
+        "%{http_code}\t%header{content-length}\t%{size_download}",
+        large.view(),
+      ],
+      label,
+    )
+    if head.asSlice() != b"200\t100000\t0" {
+      run refused(label, "HEAD /large did not answer content-length 100000 without a body")
+    }
+    run self.passed(label)
+    run self.h2spec(
+      tools,
+      port,
+      &SERVE_SECTIONS,
+      SERVE_TESTS,
+      "h2spec strict against silk.http.serve",
+    )
+  }
+}
+
+impl Http2 {
+  // Makes the certificates in `scratch`, runs every case, and answers the verdict.
+  effect fn judge(self: &Self, scratch: &Path, program: &Path, serve: &Path) -> String
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run Tools.require(&self.tools.node, "node on PATH, which runs ci/peers/http.mjs")
+    run Tools.require(&self.tools.openssl, "openssl on PATH, which makes the test certificates")
+    run Tools.require(&self.tools.curl, "curl on PATH, the client of silk.http.serve")
+    run Tools.require(&self.tools.h2spec, "--h2spec, the h2spec 2.6.0 executable")
+    let pki = run Pki.make(self.tools.openssl.view(), scratch)
+    run pki.server()
+    let mut state = Run {
+      directory: run pki.path(),
+      pki: move pki,
+      program: run String.copy(Path.view(program) |> Option<string>.unwrapOr("")),
+      serve: run String.copy(Path.view(serve) |> Option<string>.unwrapOr("")),
+      verdict: String.make(),
+    }
+    let mut started = run state.invocation(
+      self.tools.node.view(),
+      &[(run self.tools.path("ci/peers/http.mjs")).view(), "http2", state.directory.view()],
+    )
+    let mut peer = run Peer.start(&mut started, "ci/peers/http.mjs http2", true)
+    let outcome = run Effect.result(state.client(&self.tools, &mut peer))
+    run peer.stop()
+    match move outcome {
+      Result<(), StepFailure>.Success { .. } => {}
+      Result<(), StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+    run state.asServer(&self.tools)
+    run state.serving(&self.tools)
+    return move state.verdict
+  }
+}
+
+impl Step for Http2 {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-network-http2")
+    run key.file(&self.program)
+    run key.file(&self.serve)
+    run Tools.keyProgram(&self.tools.node, &mut key.*)
+    run Tools.keyProgram(&self.tools.openssl, &mut key.*)
+    run Tools.keyProgram(&self.tools.curl, &mut key.*)
+    run Tools.keyProgram(&self.tools.h2spec, &mut key.*)
+    run self.tools.keyFile(&mut key.*, "ci/peers/http.mjs")
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let program = run make.path(&self.program)
+    let serve = run make.path(&self.serve)
+    let scratch = run Tools.scratch("silk-network-http2-")
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let verdict = run Effect.result(self.judge(&scratch.path, &program, &serve))
+      |> Effect.provideMut<FileSystem>(&mut files)
+    run FileSystem.releaseIgnored(move scratch) |> Effect.provideMut<FileSystem>(&mut files)
+    match move verdict {
+      Result<String, StepFailure>.Success { value } => run make.write(
+        VERDICT,
+        value.ownedUtf8Bytes(),
+      )
+      Result<String, StepFailure>.Failure { error } => {
+        fail move error
+      }
+    }
+  }
+}

@@ -1,0 +1,1255 @@
+//! One program a CI task runs: its arguments, working directory, environment, standard input and
+//! where its outputs go, either run to its end under a deadline or started to run beside the task.
+//!
+//! A [`Run`] starts with an empty environment. [`Run.pass`] copies named variables of the task's
+//! own environment, [`Run.inheritExcept`] copies all of them but the named ones, and [`Run.set`]
+//! and [`Run.unset`] decide single variables. [`Run.finish`] runs the program to its end and
+//! answers a [`Finished`]; [`Run.finishAll`] runs several programs at once; [`Run.start`] answers
+//! a [`Running`] program the task talks to while it runs.
+//!
+//! # Gotchas
+//! - A program that outlives its deadline or writes more than its capture limit is sent `SIGTERM`
+//!   and, five seconds later, `SIGKILL`. On Windows each signal terminates the program's Job
+//!   object, which stops the descendants it started, so nothing is left to reap there.
+//! - On Windows, variable names are compared without case, as Windows compares them.
+//! - On Linux and macOS, starting a program makes the task ignore `SIGPIPE`, so writing to a
+//!   program that has closed its standard input or exited ends the writing, not the task. The
+//!   programs the task starts get the default action back.
+
+import HostName
+import Line { Line }
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.usize
+import silk.platform.native.clock { NativeClock }
+import silk.system.child_process { ChildProcess, ProcessRequest }
+import silk.system.filesystem { FileError, Path }
+import silk.system.subprocess {
+  ExitUsage,
+  ExitWatch,
+  PipeTransfer,
+  SpawnOptions,
+  Stdio,
+  Subprocess,
+  SubprocessError
+}
+import silk.text.string { String }
+import silk.time.mark { Mark }
+
+/// The most a program may write to its two outputs together, by default, before it is stopped:
+/// 16 MiB.
+pub const CAPTURE_LIMIT: usize = 16777216
+
+/// How long a program may run, by default, before it is stopped: 10 minutes. No check asserts how
+/// long a run took; the deadline only keeps a hung program from holding the task.
+pub const DEADLINE_MILLISECONDS: i64 = 600000
+
+/// The variable that names the group of process tests a program belongs to, so the group can find
+/// and stop the processes the program leaves behind. The benches of `cli-tests` set it on every
+/// command of a group.
+pub const GROUP_VARIABLE: string<'static> = "SILK_CI_GROUP"
+
+// How long a program that was sent `SIGTERM` may run before it is sent `SIGKILL`.
+const KILL_GRACE_MILLISECONDS: i64 = 5000
+
+/// What a program reads as its standard input.
+pub union Input {
+  /// Nothing: its standard input is empty and closed.
+  Closed,
+  /// The file `path`.
+  File { pub path: Path },
+  /// The bytes `value`, written to a pipe as the program reads them, then closed. Writing stops
+  /// early when the program closes its standard input or exits.
+  Bytes { pub value: Bytes },
+  /// A pipe the task writes with [`Running.send`]. It suits [`Run.start`]; [`Run.finish`] closes
+  /// it at once.
+  Pipe,
+}
+
+/// Where a program's standard output and standard error go.
+pub union Output {
+  /// To the task, which keeps them in [`Finished.stdout`] and [`Finished.stderr`], and stops the
+  /// program once the task holds more than `limit` bytes of them together that a caller of
+  /// [`Running.take`] has not taken.
+  Capture { pub limit: usize },
+  /// To the files `output` and `errors`, which [`Output.files`] names.
+  Files { pub output: Path, pub errors: Path },
+  /// To the task's own standard output and standard error.
+  Shared,
+  /// Both appended to the file `path`, as a program that runs beside the task logs.
+  Log { pub path: Path },
+}
+
+/// When a program's captured outputs end.
+pub enum Ending {
+  /// When the program has exited and both outputs are closed. A program that exits while a
+  /// descendant still holds its outputs open past the deadline has a failure, since what it wrote
+  /// may be cut short.
+  Closed,
+  /// When the program exits. What a descendant writes after that is not captured.
+  Exit,
+}
+
+/// One environment variable a program runs with.
+pub struct Variable {
+  /// The variable's name.
+  pub name: Bytes,
+  /// The variable's value, which may be empty or bytes that are not UTF-8.
+  pub value: Bytes,
+}
+
+/// A program to run, with its arguments, working directory, environment, standard input, outputs
+/// and deadline.
+///
+/// # Details
+/// The program starts with an empty environment; [`Run.pass`], [`Run.inheritExcept`], [`Run.set`]
+/// and [`Run.unset`] decide what it gets. By default its standard input is closed, its outputs are
+/// captured up to [`CAPTURE_LIMIT`], its deadline is [`DEADLINE_MILLISECONDS`], and its outputs
+/// end as [`Ending.Closed`] says.
+pub struct Run {
+  /// The program.
+  pub program: Path,
+  /// The working directory.
+  pub directory: Path,
+  /// The arguments after the program's name, in order.
+  pub arguments: List<Bytes>,
+  /// What the program reads as its standard input.
+  pub input: Input,
+  /// Where its outputs go.
+  pub output: Output,
+  /// When its captured outputs end.
+  pub ending: Ending,
+  /// How long it may run, in milliseconds.
+  pub deadline: i64,
+  // The variables the run sets, in place of the task's.
+  variables: List<Variable>,
+  // The names of the task's variables the run copies.
+  passed: List<Bytes>,
+  // Whether the run copies every variable of the task's but the `removed` ones.
+  inherited: bool,
+  // The names of the task's variables the run does not copy.
+  removed: List<Bytes>,
+}
+
+/// How a program ended and what it wrote.
+pub struct Finished {
+  /// The exit status, when the program exited. On Windows it holds all 32 bits.
+  pub status: Option<i32>,
+  /// The number of the signal that ended the program, when one did.
+  pub signal: Option<i32>,
+  /// Everything the program wrote to standard output, when its outputs were captured.
+  pub stdout: Bytes,
+  /// Everything the program wrote to standard error, when its outputs were captured.
+  pub stderr: Bytes,
+  /// Why the run does not count: the program could not start, outlived its deadline, exited while
+  /// a descendant kept its outputs open past the deadline, or wrote more than its capture limit.
+  /// Empty when it ended on its own and its outputs closed.
+  pub failure: Option<String>,
+  /// How long the program ran, in milliseconds.
+  pub elapsedMilliseconds: u64,
+  /// The program's peak resident memory in KiB: its `wait4` maximum resident set size on Linux and
+  /// macOS, which covers the descendants it waited for, or its peak working set on Windows. Empty
+  /// when the program did not start.
+  pub peakRssKiB: Option<u64>,
+}
+
+/// A program [`Run.start`] started, with the parent ends of its pipes and what it wrote so far.
+///
+/// # Details
+/// Every operation of a running program also reads what it has written to its captured outputs,
+/// so a program that writes much is never blocked by a full pipe. Finish it with
+/// [`Running.finish`] or [`Running.stop`], which reap it.
+pub struct Running {
+  // The process ID, or -1 when the program could not start.
+  processId: i32,
+  // The parent ends of the program's pipes, or -1.
+  input: i32,
+  output: i32,
+  errors: i32,
+  watch: Option<ExitWatch>,
+  // What the program wrote and the task has not taken.
+  stdout: Bytes,
+  stderr: Bytes,
+  outputClosed: bool,
+  errorsEnded: bool,
+  // The bytes standard input still gets, from `sent` on.
+  feed: Bytes,
+  sent: usize,
+  exited: bool,
+  failure: Option<String>,
+  started: Mark,
+  deadline: i64,
+  limit: usize,
+  ending: Ending,
+  killAt: Option<Mark>,
+  killed: bool,
+}
+
+impl Output {
+  /// The files `<name>-stdout.bin` and `<name>-stderr.bin` in `directory`.
+  ///
+  /// # Errors
+  /// `FileError` when `name` makes no valid path. `OutOfMemoryError`.
+  pub effect fn files(directory: &Path, name: string) -> Output
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    let mut output = run Bytes.copy(String.utf8Bytes(name))
+    run output.append(b"-stdout.bin")
+    let mut errors = run Bytes.copy(String.utf8Bytes(name))
+    run errors.append(b"-stderr.bin")
+    return Output.Files {
+      output: run Path.resolveBytes(directory, output.asSlice()),
+      errors: run Path.resolveBytes(directory, errors.asSlice()),
+    }
+  }
+}
+
+impl Run {
+  /// A run of `program` in `directory` with no arguments and an empty environment.
+  ///
+  /// # Errors
+  /// `FileError` for a path that is not valid. `OutOfMemoryError`.
+  pub effect fn make(program: &Path, directory: &Path) -> Run
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    return Run {
+      program: run Path.fromBytes(Path.rawBytes(program)),
+      directory: run Path.fromBytes(Path.rawBytes(directory)),
+      arguments: List<Bytes>.make(),
+      input: Input.Closed,
+      output: Output.Capture { limit: CAPTURE_LIMIT },
+      ending: Ending.Closed,
+      deadline: DEADLINE_MILLISECONDS,
+      variables: List<Variable>.make(),
+      passed: List<Bytes>.make(),
+      inherited: false,
+      removed: List<Bytes>.make(),
+    }
+  }
+
+  /// A run of `program` in `directory` with no arguments and the task's whole environment.
+  ///
+  /// # Errors
+  /// `FileError` for a path that is not valid. `OutOfMemoryError`.
+  pub effect fn inheriting(program: &Path, directory: &Path) -> Run
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    let mut command = run Run.make(program, directory)
+    command.inherited = true
+    return move command
+  }
+
+  /// A run of the program at the absolute path `program` in the directory at the absolute path
+  /// `directory`, as [`Run.make`] makes it.
+  ///
+  /// # Errors
+  /// `FileError` for a path that is not valid. `OutOfMemoryError`.
+  pub effect fn named(program: string, directory: string) -> Run
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    return run Run.make(&run Path.make(program), &run Path.make(directory))
+  }
+
+  /// Copies the variables `names` from the task's environment, when it sets them.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn pass(self: &mut Self, names: &[string]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut at = usize.ZERO
+    while at < names.length {
+      run self.passed.append(run Bytes.copy(String.utf8Bytes(names[at])))
+      at = at + usize.ONE
+    }
+  }
+
+  /// Copies every variable of the task's environment except `names`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn inheritExcept(self: &mut Self, names: &[string]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.inherited = true
+    let mut at = usize.ZERO
+    while at < names.length {
+      run self.removed.append(run Bytes.copy(String.utf8Bytes(names[at])))
+      at = at + usize.ONE
+    }
+  }
+
+  /// Sets the variable `name` to the text `value`, in place of the task's.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn set(self: &mut Self, name: string, value: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.setBytes(name, String.utf8Bytes(value))
+  }
+
+  /// Sets the variable `name` to `value`, bytes such as a host path that need not be UTF-8, in
+  /// place of the task's.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn setBytes(self: &mut Self, name: string, value: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.forget(String.utf8Bytes(name))
+    run self.variables.append(
+      Variable { name: run Bytes.copy(String.utf8Bytes(name)), value: run Bytes.copy(value) },
+    )
+  }
+
+  /// Keeps the variable `name` from the program, whatever the run copies from the task.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn unset(self: &mut Self, name: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.forget(String.utf8Bytes(name))
+    run self.removed.append(run Bytes.copy(String.utf8Bytes(name)))
+  }
+
+  /// Gives the program `milliseconds` to run before it is stopped.
+  pub fn within(self: &mut Self, milliseconds: i64) -> () {
+    self.deadline = milliseconds
+  }
+
+  /// Gives the program the file `input` as its standard input.
+  ///
+  /// # Errors
+  /// `FileError` for a path that is not valid. `OutOfMemoryError`.
+  pub effect fn read(self: &mut Self, input: &Path) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    self.input = Input.File { path: run Path.fromBytes(Path.rawBytes(input)) }
+  }
+
+  /// Gives the program the bytes `input` as its standard input.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn feed(self: &mut Self, input: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.input = Input.Bytes { value: run Bytes.copy(input) }
+  }
+
+  /// Adds the text `value` as the next argument.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn text(self: &mut Self, value: string) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.arguments.append(run Bytes.copy(String.utf8Bytes(value)))
+  }
+
+  /// Adds each of the texts `values` as the next arguments, in order.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn add(self: &mut Self, values: &[string]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut at = usize.ZERO
+    while at < values.length {
+      run self.text(values[at])
+      at = at + usize.ONE
+    }
+  }
+
+  /// Adds `value`, host bytes that need not be UTF-8, as the next argument.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn bytes(self: &mut Self, value: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.arguments.append(run Bytes.copy(value))
+  }
+
+  /// Adds `path`, as the host spells it, as the next argument.
+  ///
+  /// # Errors
+  /// `FileError` when the path has no host spelling. `OutOfMemoryError`.
+  pub effect fn path(self: &mut Self, path: &Path) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    run self.arguments.append(run HostName.toBytes(path))
+  }
+
+  /// The request that starts the program with its arguments, working directory and environment,
+  /// for a caller that must run it through the `ChildProcess` service.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn request(self: &Self) -> ProcessRequest
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut request = run ChildProcess.requestWithin(&self.program, &self.directory)
+    let arguments = self.arguments.asSlice()
+    let mut at = usize.ZERO
+    while at < arguments.length {
+      run ChildProcess.addArgumentBytes(&mut request, arguments[at].asSlice())
+      at = at + usize.ONE
+    }
+    if self.inherited || self.passed.length() > usize.ZERO {
+      let mut task = run ChildProcess.requestWithin(&self.program, &self.directory)
+      run Subprocess.inheritEnvironment(&mut task)
+      let packed = ChildProcess.environment(&task)
+      let mut start = usize.ZERO
+      at = usize.ZERO
+      while at <= packed.length {
+        if at == packed.length || packed[at] == 0 {
+          let entry = Slice.view<u8>(packed, start, at - start)
+          let name = nameOf(entry)
+          if name.length > usize.ZERO && self.copies(name) {
+            run ChildProcess.setVariableBytes(
+              &mut request,
+              name,
+              Slice.view<u8>(
+                entry,
+                name.length + usize.ONE,
+                entry.length - name.length - usize.ONE,
+              ),
+            )
+          }
+          start = at + usize.ONE
+        }
+        at = at + usize.ONE
+      }
+    }
+    let variables = self.variables.asSlice()
+    at = usize.ZERO
+    while at < variables.length {
+      run ChildProcess.setVariableBytes(
+        &mut request,
+        variables[at].name.asSlice(),
+        variables[at].value.asSlice(),
+      )
+      at = at + usize.ONE
+    }
+    return move request
+  }
+
+  /// Starts the program and returns at once.
+  ///
+  /// # Details
+  /// A program that cannot start is a running program that has already ended, whose
+  /// [`Running.finish`] answers a [`Finished`] with a failure.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn start(self: &Self) -> Running
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let started = run NativeClock.now()
+    ignoreBrokenPipe()
+    let request = run self.request()
+    let mut options = SpawnOptions.make()
+    let mut feed = Bytes.make()
+    match &self.input {
+      Input.Closed => {}
+      Input.File { path } => run options.setStdio(0, run Stdio.fromFile(&path))
+      Input.Bytes { value } => {
+        run options.setStdio(0, Stdio.pipe())
+        feed = run Bytes.copy(value.asSlice())
+      }
+      Input.Pipe => run options.setStdio(0, Stdio.pipe())
+    }
+    let mut limit = usize.ZERO
+    match &self.output {
+      Output.Capture { limit: most } => {
+        run options.setStdio(1, Stdio.pipe())
+        run options.setStdio(2, Stdio.pipe())
+        limit = most
+      }
+      Output.Files { output, errors } => {
+        run options.setStdio(1, run Stdio.toFile(&output, false))
+        run options.setStdio(2, run Stdio.toFile(&errors, false))
+      }
+      Output.Shared => {
+        run options.setStdio(1, Stdio.inherit(1))
+        run options.setStdio(2, Stdio.inherit(2))
+      }
+      Output.Log { path } => {
+        run options.setStdio(1, run Stdio.toFile(&path, true))
+        run options.setStdio(2, run Stdio.toFile(&path, true))
+      }
+    }
+    let mut running = Running {
+      processId: -1,
+      input: -1,
+      output: -1,
+      errors: -1,
+      watch: Option<ExitWatch>.none(),
+      stdout: Bytes.make(),
+      stderr: Bytes.make(),
+      outputClosed: true,
+      errorsEnded: true,
+      feed: move feed,
+      sent: usize.ZERO,
+      exited: true,
+      failure: Option<String>.none(),
+      started: started,
+      deadline: self.deadline,
+      limit: limit,
+      ending: self.ending,
+      killAt: Option<Mark>.none(),
+      killed: false,
+    }
+    let mut child = match move run Effect.result(Subprocess.spawn(&request, &options)) {
+      Result<Subprocess, SubprocessError | OutOfMemoryError>.Success { value } => move value
+      Result<Subprocess, SubprocessError | OutOfMemoryError>.Failure { error } => match move error {
+        SubprocessError { code, .. } => {
+          let mut line = run Line.of("spawn ")
+          run line.putBytes(ChildProcess.program(&request))
+          run line.put(" failed with code ")
+          run line.signed(i32.toI64(code))
+          running.failure = Option<String>.some(run String.copy(line.view()))
+          return move running
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    running.processId = child.pid()
+    running.input = child.takePipe(0) |> Option<i32>.unwrapOr(-1)
+    running.output = child.takePipe(1) |> Option<i32>.unwrapOr(-1)
+    running.errors = child.takePipe(2) |> Option<i32>.unwrapOr(-1)
+    running.outputClosed = running.output < 0
+    running.errorsEnded = running.errors < 0
+    running.exited = false
+    running.watch = match move run Effect.result(ExitWatch.open(running.processId)) {
+      Result<ExitWatch, SubprocessError>.Success { value } => Option<ExitWatch>.some(move value)
+      Result<ExitWatch, SubprocessError>.Failure { .. } => {
+        drop run Effect.result(Subprocess.kill(running.processId, 9))
+        Intrinsic.trap("the task cannot watch a program it started")
+      }
+    }
+    if let Input.Bytes { .. } = &self.input {
+      if running.feed.length() == usize.ZERO {
+        running.closeInput()
+      }
+    }
+    return move running
+  }
+
+  /// Runs the program to its end, or until its deadline passes, and answers how it ended and what
+  /// it wrote.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn finish(self: &Self) -> Finished
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let running = run self.start()
+    return run running.finish()
+  }
+
+  /// Runs every program of `runs` at once, each to its end or its own deadline, and answers how
+  /// each ended, in the order of `runs`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn finishAll(runs: &[Run]) -> List<Finished>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut running = List<Running>.make()
+    let mut at = usize.ZERO
+    while at < runs.length {
+      run running.append(run runs[at].start())
+      at = at + usize.ONE
+    }
+    return run Running.finishAll(move running)
+  }
+
+  /// Runs the program to its end, as [`Run.finish`] does, and answers how it ended and what it
+  /// wrote, failing unless it exited with status 0.
+  ///
+  /// # Errors
+  /// `TaskError` naming `what`, the command and how it ended, when it fails. `OutOfMemoryError`.
+  pub effect fn succeed(self: &Self, what: string) -> Finished
+    ! TaskError | OutOfMemoryError
+    ? &mut Allocator {
+    return run self.expectStatus(0, what)
+  }
+
+  /// Runs the program to its end, as [`Run.finish`] does, and answers how it ended and what it
+  /// wrote, failing unless it exited with `status`.
+  ///
+  /// # Errors
+  /// `TaskError` naming `what`, the command and how it ended, when it ends otherwise.
+  /// `OutOfMemoryError`.
+  pub effect fn expectStatus(self: &Self, status: i32, what: string) -> Finished
+    ! TaskError | OutOfMemoryError
+    ? &mut Allocator {
+    let finished = run self.finish()
+    if finished.exited(status) {
+      return move finished
+    }
+    let mut line = run Line.of(what)
+    run line.put(" failed: ")
+    run self.describe(&mut line)
+    run line.put(": expected exit=")
+    run line.signed(i32.toI64(status))
+    run line.put("; ")
+    run finished.describe(&mut line)
+    fail TaskError { message: run String.copy(line.view()), status: 1 }
+  }
+
+  /// Appends the program and its arguments, separated by spaces, as a report names the run.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn describe(self: &Self, line: &mut Line) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run line.putBytes(Path.rawBytes(&self.program))
+    let arguments = self.arguments.asSlice()
+    let mut at = usize.ZERO
+    while at < arguments.length {
+      run line.put(" ")
+      run line.quotedJson((run Line.ofBytes(arguments[at].asSlice())).view())
+      at = at + usize.ONE
+    }
+  }
+
+  // Drops the variable `name` the run sets.
+  effect fn forget(self: &mut Self, name: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut kept = List<Variable>.make()
+    while let Option<Variable>.Some { value } = self.variables.pop() {
+      if !sameName(value.name.asSlice(), name) {
+        run kept.append(move value)
+      }
+    }
+    while let Option<Variable>.Some { value } = kept.pop() {
+      run self.variables.append(move value)
+    }
+  }
+
+  // Whether the run copies the task's variable `name`.
+  fn copies(self: &Self, name: &[u8]) -> bool {
+    if listed(self.removed.asSlice(), name) {
+      return false
+    }
+    let variables = self.variables.asSlice()
+    let mut at = usize.ZERO
+    while at < variables.length {
+      if sameName(variables[at].name.asSlice(), name) {
+        return false
+      }
+      at = at + usize.ONE
+    }
+    return self.inherited || listed(self.passed.asSlice(), name)
+  }
+}
+
+impl Finished {
+  /// Whether the program started, ended on its own, and exited with status 0.
+  pub fn succeeded(self: &Self) -> bool {
+    return self.exited(0)
+  }
+
+  /// Whether the program started, ended on its own, and exited with `status`.
+  pub fn exited(self: &Self, status: i32) -> bool {
+    return self.failure.isNone() && self.signal.isNone()
+      && (self.status |> Option<i32>.unwrapOr(status + 1)) == status
+  }
+
+  /// Appends how the run went wrong for a report: the failure, standard error with its outer white
+  /// space trimmed, the exit status and the signal, and on Windows the NTSTATUS an exit status
+  /// stands for.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn describe(self: &Self, line: &mut Line) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if let Option<String>.Some { value } = &self.failure {
+      run line.put(value.view())
+      run line.put("; ")
+    }
+    let errors = trimmed(self.stderr.asSlice())
+    if errors.length > usize.ZERO {
+      run line.putBytes(errors)
+      run line.put("; ")
+    }
+    run line.put("exit=")
+    match self.status {
+      Option<i32>.Some { value } => run line.signed(i32.toI64(value))
+      Option<i32>.None => run line.put("none")
+    }
+    run line.put(" signal=")
+    match self.signal {
+      Option<i32>.Some { value } => run line.signed(i32.toI64(value))
+      Option<i32>.None => run line.put("none")
+    }
+    if let Option<i32>.Some { value } = self.status {
+      run Finished.windowsStatus(&mut line.*, value)
+    }
+  }
+
+  /// Appends ` ntstatus=0x........` for a Windows exit status that is an NTSTATUS error or
+  /// warning, whose top two bits are set; appends nothing on other hosts.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn windowsStatus(line: &mut Line, status: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    static if Intrinsic.targetOperatingSystem() == "windows" {
+      let bits = i32.wrappingToU32(status)
+      if bits / 1073741824 == 3 {
+        run line.put(" ntstatus=0x")
+        run line.hex(bits)
+      }
+    }
+  }
+}
+
+impl Running {
+  /// The program's process ID, or -1 when it could not start.
+  pub fn pid(self: &Self) -> i32 {
+    return self.processId
+  }
+
+  /// Whether the program has ended, or never started.
+  pub fn ended(self: &Self) -> bool {
+    if self.exited {
+      return true
+    }
+    return match &self.watch {
+      Option<ExitWatch>.Some { value } => Subprocess.waitReadable(value.descriptor(), 0)
+      Option<ExitWatch>.None => true
+    }
+  }
+
+  /// What the program wrote to standard output that the task has not taken with
+  /// [`Running.take`] or [`Running.line`].
+  pub fn received(self: &Self) -> &[u8] {
+    return self.stdout.asSlice()
+  }
+
+  /// What the program wrote to standard error so far.
+  pub fn errorsSoFar(self: &Self) -> &[u8] {
+    return self.stderr.asSlice()
+  }
+
+  /// Whether the program's standard output has ended.
+  pub fn outputEnded(self: &Self) -> bool {
+    return self.outputClosed
+  }
+
+  /// Takes the first `count` bytes of what the program wrote to standard output.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn take(self: &mut Self, count: usize) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let held = self.stdout.asSlice()
+    let taken = run Bytes.copy(Slice.view<u8>(held, usize.ZERO, count))
+    let rest = run Bytes.copy(Slice.view<u8>(held, count, held.length - count))
+    self.stdout = move rest
+    return move taken
+  }
+
+  /// Reads what the program has written, and waits up to `milliseconds` for more when it wrote
+  /// nothing; answers whether it read anything.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn pump(self: &mut Self, milliseconds: i32) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let progressed = run self.advance(run NativeClock.now())
+    if !progressed && milliseconds > 0 {
+      drop Subprocess.waitReadable(self.waited(), milliseconds)
+      return run self.advance(run NativeClock.now())
+    }
+    return progressed
+  }
+
+  /// The next line the program writes to standard output, without its newline; none when its
+  /// output ends first or no whole line comes within `milliseconds`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn line(self: &mut Self, milliseconds: i64) -> Option<Bytes>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let started = run NativeClock.now()
+    while true {
+      let held = self.stdout.asSlice()
+      let mut at = usize.ZERO
+      while at < held.length && held[at] != 10 {
+        at = at + usize.ONE
+      }
+      if at < held.length {
+        let line = run self.take(at + usize.ONE)
+        return Option<Bytes>.some(run Bytes.copy(Slice.view<u8>(line.asSlice(), usize.ZERO, at)))
+      }
+      if self.outputClosed || millisecondsSince(started, run NativeClock.now()) > milliseconds {
+        return Option<Bytes>.none()
+      }
+      drop run self.pump(10)
+    }
+    return Option<Bytes>.none()
+  }
+
+  /// Writes `bytes` to the program's standard input pipe, reading its outputs while it is full;
+  /// answers false when the pipe is closed, the program stopped reading, or its deadline passed.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn send(self: &mut Self, bytes: &[u8]) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.input < 0 {
+      return false
+    }
+    let mut written = usize.ZERO
+    while written < bytes.length {
+      let rest = Slice.view<u8>(bytes, written, bytes.length - written)
+      match move run Effect.result(Subprocess.writePipe(self.input, rest)) {
+        Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+          PipeTransfer.Bytes { count } => {
+            written = written + count
+          }
+          PipeTransfer.Ended => {
+            return false
+          }
+          PipeTransfer.WouldBlock => {
+            drop run self.pump(10)
+            if self.failure.isSome() || self.exited {
+              return false
+            }
+          }
+        }
+        Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+          return false
+        }
+      }
+    }
+    return true
+  }
+
+  /// Closes the program's standard input pipe, as a client that goes away does.
+  pub fn closeInput(self: &mut Self) -> () {
+    if self.input >= 0 {
+      Subprocess.closeDescriptor(self.input)
+      self.input = -1
+    }
+  }
+
+  /// Waits up to `milliseconds` for the program to end, reading its outputs meanwhile, and
+  /// answers whether it ended.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn wait(self: &mut Self, milliseconds: i64) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let started = run NativeClock.now()
+    while !self.exited {
+      if millisecondsSince(started, run NativeClock.now()) > milliseconds {
+        return false
+      }
+      drop run self.pump(10)
+    }
+    return true
+  }
+
+  /// Stops the program, unless it has ended: sends it `SIGTERM`, then `SIGKILL` five seconds
+  /// later; then reaps it and answers how it ended and what it wrote.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn stop(self: Running) -> Finished
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut running = move self
+    running.closeInput()
+    drop run running.advance(run NativeClock.now())
+    if !running.exited && running.killAt.isNone() {
+      drop run Effect.result(Subprocess.kill(running.processId, 15))
+      running.killAt = Option<Mark>.some(run NativeClock.now())
+    }
+    running.ending = Ending.Exit
+    return run running.finish()
+  }
+
+  /// Waits for the program to end, or for its deadline to pass, reading its outputs; then reaps it
+  /// and answers how it ended and what it wrote.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn finish(self: Running) -> Finished
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut running = List<Running>.make()
+    run running.append(move self)
+    let mut finished = run Running.finishAll(move running)
+    return finished.pop()
+      |> Option<Finished>.unwrapOr(
+        Finished {
+          status: Option<i32>.none(),
+          signal: Option<i32>.none(),
+          stdout: Bytes.make(),
+          stderr: Bytes.make(),
+          failure: Option<String>.none(),
+          elapsedMilliseconds: 0,
+          peakRssKiB: Option<u64>.none(),
+        },
+      )
+  }
+
+  /// Waits for every program of `running` to end, or for its deadline to pass, reading their
+  /// outputs in one loop; then reaps them and answers how each ended, in order.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn finishAll(running: List<Running>) -> List<Finished>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut children = move running
+    let held = children.asMutSlice()
+    let mut at = usize.ZERO
+    while at < held.length {
+      if held[at].feed.length() == usize.ZERO {
+        held[at].closeInput()
+      }
+      at = at + usize.ONE
+    }
+    while true {
+      let now = run NativeClock.now()
+      let mut progressed = false
+      let mut waiting: i32 = -1
+      let mut active = usize.ZERO
+      at = usize.ZERO
+      while at < held.length {
+        let read = run held[at].advance(now)
+        progressed = progressed || read
+        if !held[at].done() {
+          active = active + usize.ONE
+          if waiting < 0 {
+            waiting = held[at].waited()
+          }
+        }
+        at = at + usize.ONE
+      }
+      if active == usize.ZERO {
+        break
+      }
+      if !progressed {
+        drop Subprocess.waitReadable(
+          waiting,
+          if active == usize.ONE {
+            10
+          } else {
+            2
+          },
+        )
+      }
+    }
+    let mut finished = List<Finished>.make()
+    at = usize.ZERO
+    while at < held.length {
+      run finished.append(run held[at].reap())
+      at = at + usize.ONE
+    }
+    return move finished
+  }
+
+  // Whether the program has ended and its outputs have ended as its run says.
+  fn done(self: &Self) -> bool {
+    if !self.exited {
+      return false
+    }
+    return match self.ending {
+      Ending.Exit => true
+      Ending.Closed => (self.outputClosed && self.errorsEnded) || self.failure.isSome()
+    }
+  }
+
+  // The descriptor to wait on when nothing is ready: the exit watch while the program runs, then
+  // an output that is still open.
+  fn waited(self: &Self) -> i32 {
+    if !self.exited {
+      if let Option<ExitWatch>.Some { value } = &self.watch {
+        return value.descriptor()
+      }
+    }
+    if !self.outputClosed {
+      return self.output
+    }
+    return self.errors
+  }
+
+  // Writes standard input, reads both outputs, notes the exit, and stops a program past its
+  // deadline or limit; answers whether it read or wrote anything.
+  effect fn advance(self: &mut Self, now: Mark) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.processId < 0 {
+      return false
+    }
+    let mut progressed = false
+    if !self.exited {
+      if let Option<ExitWatch>.Some { value } = &self.watch {
+        if Subprocess.waitReadable(value.descriptor(), 0) {
+          self.exited = true
+        }
+      }
+    }
+    if self.exited && self.input >= 0 {
+      // A program that exited reads no more; what is left of the feed is dropped.
+      self.closeInput()
+    }
+    if self.input >= 0 && self.sent < self.feed.length() {
+      let held = self.feed.asSlice()
+      match move run Effect.result(
+        Subprocess.writePipe(self.input, Slice.view<u8>(held, self.sent, held.length - self.sent)),
+      ) {
+        Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+          PipeTransfer.Bytes { count } => {
+            self.sent = self.sent + count
+            progressed = true
+          }
+          PipeTransfer.Ended => {
+            self.sent = held.length
+          }
+          PipeTransfer.WouldBlock => {}
+        }
+        Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+          self.sent = held.length
+        }
+      }
+      if self.sent >= self.feed.length() {
+        self.closeInput()
+      }
+    }
+    if !self.outputClosed {
+      let read = run drain(self.output, &mut self.stdout, &mut self.outputClosed)
+      progressed = progressed || read
+    }
+    if !self.errorsEnded {
+      let read = run drain(self.errors, &mut self.stderr, &mut self.errorsEnded)
+      progressed = progressed || read
+    }
+    let elapsed = millisecondsSince(self.started, now)
+    if self.failure.isNone() && self.limit > usize.ZERO
+      && self.stdout.length() + self.stderr.length() > self.limit {
+      let mut line = run Line.of("output exceeded ")
+      run line.decimal(usize.toU64(self.limit))
+      run line.put(" bytes")
+      self.failure = Option<String>.some(run String.copy(line.view()))
+    } else if self.failure.isNone() && elapsed > self.deadline && !self.done() {
+      // A program that exited while a descendant still holds its outputs open has not finished
+      // writing them, so what was captured may be cut short.
+      let mut line = if self.exited {
+        run Line.of("the child exited but its outputs were still open after ")
+      } else {
+        run Line.of("timed out after ")
+      }
+      run line.signed(self.deadline)
+      run line.put(" ms")
+      self.failure = Option<String>.some(run String.copy(line.view()))
+    }
+    if self.failure.isSome() && !self.exited && self.killAt.isNone() {
+      drop run Effect.result(Subprocess.kill(self.processId, 15))
+      self.killAt = Option<Mark>.some(now)
+    }
+    if let Option<Mark>.Some { value } = self.killAt {
+      if !self.killed && !self.exited && millisecondsSince(value, now) > KILL_GRACE_MILLISECONDS {
+        drop run Effect.result(Subprocess.kill(self.processId, 9))
+        self.killed = true
+      }
+    }
+    return progressed
+  }
+
+  // Closes the pipes, collects the exit status and resource use, and answers the finished run.
+  effect fn reap(self: &mut Self) -> Finished
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.closeInput()
+    if self.output >= 0 {
+      Subprocess.closeDescriptor(self.output)
+      self.output = -1
+    }
+    if self.errors >= 0 {
+      Subprocess.closeDescriptor(self.errors)
+      self.errors = -1
+    }
+    let mut status = Option<i32>.none()
+    let mut signal = Option<i32>.none()
+    let mut peak = Option<u64>.none()
+    if let Option<ExitWatch>.Some { value } = &self.watch {
+      match move run Effect.result(value.collectWithUsage()) {
+        Result<ExitUsage, SubprocessError>.Success { value: usage } => {
+          if usage.status.signaled {
+            signal = Option<i32>.some(usage.status.signal)
+          } else {
+            status = Option<i32>.some(usage.status.code)
+          }
+          peak = Option<u64>.some(usage.usage.maxResidentBytes / 1024)
+        }
+        Result<ExitUsage, SubprocessError>.Failure { .. } => {
+          signal = Option<i32>.some(0)
+        }
+      }
+    }
+    self.watch = Option<ExitWatch>.none()
+    let ended = run NativeClock.now()
+    return Finished {
+      status: status,
+      signal: signal,
+      stdout: Intrinsic.replace(self.stdout, Bytes.make()),
+      stderr: Intrinsic.replace(self.stderr, Bytes.make()),
+      failure: Intrinsic.replace(self.failure, Option<String>.none()),
+      elapsedMilliseconds: i64.toU64(millisecondsSince(self.started, ended)),
+      peakRssKiB: peak,
+    }
+  }
+}
+
+// The name of the `NAME=value` entry `entry`; a leading `=`, as Windows writes the working
+// directory of each drive, belongs to the name.
+fn nameOf(entry: &[u8]) -> &[u8] {
+  let mut at = if entry.length > usize.ZERO && entry[0] == 61 {
+    usize.ONE
+  } else {
+    usize.ZERO
+  }
+  while at < entry.length && entry[at] != 61 {
+    at = at + usize.ONE
+  }
+  if at >= entry.length {
+    return Slice.view<u8>(entry, usize.ZERO, usize.ZERO)
+  }
+  return Slice.view<u8>(entry, usize.ZERO, at)
+}
+
+// Whether `names` holds `name`.
+fn listed(names: &[Bytes], name: &[u8]) -> bool {
+  let mut at = usize.ZERO
+  while at < names.length {
+    if sameName(names[at].asSlice(), name) {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Whether two variable names are the same, without case on Windows.
+fn sameName(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if folded(left[at]) != folded(right[at]) {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+// `byte` in lower case on Windows, which compares variable names without case.
+fn folded(byte: u8) -> u8 {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    if byte >= 65 && byte <= 90 {
+      return byte + 32
+    }
+  }
+  return byte
+}
+
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  let mut end = text.length
+  while start < end
+    && (text[start] == 32 || text[start] == 10 || text[start] == 13 || text[start] == 9) {
+    start = start + usize.ONE
+  }
+  while end > start
+    && (text[end - usize.ONE] == 32 || text[end - usize.ONE] == 10 || text[end - usize.ONE] == 13
+      || text[end - usize.ONE] == 9) {
+    end = end - usize.ONE
+  }
+  return Slice.view<u8>(text, start, end - start)
+}
+
+// Ignores `SIGPIPE` in the task on Linux and macOS, so that a write to a program that closed its
+// standard input or exited answers `PipeTransfer.Ended` instead of ending the task. A program the
+// task starts gets the default action back: the subprocess start resets every signal.
+fn ignoreBrokenPipe() -> () {
+  static if Intrinsic.targetOperatingSystem() != "windows" {
+    // `SIGPIPE` is 13 on both hosts, and a handler of 1 is `SIG_IGN`.
+    drop unsafe signal(13, 1)
+  }
+}
+
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  // `handler` is a `sighandler_t`; declared as `silk.system.subprocess` declares it, since one C
+  // symbol has one signature.
+  unsafe extern "C" fn signal(number: i32, handler: usize) -> usize
+}
+
+fn millisecondsSince(start: Mark, now: Mark) -> i64 {
+  return now.since(start).toMilliseconds() |> Option<i64>.unwrapOr(0)
+}
+
+// Reads what `fd` has ready into `into`; answers whether it read anything, and sets `ended` at the
+// end of the stream or on a read error.
+effect fn drain(fd: i32, into: &mut Bytes, ended: &mut bool) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut buffer: [u8; 65536] = [0; 65536]
+  let mut progressed = false
+  while !ended.* {
+    match move run Effect.result(Subprocess.readPipe(fd, &mut buffer)) {
+      Result<PipeTransfer, SubprocessError>.Success { value } => match value {
+        PipeTransfer.Bytes { count } => {
+          if count == usize.ZERO {
+            ended.* = true
+          } else {
+            run into.append(Slice.view<u8>(&buffer, usize.ZERO, count))
+            progressed = true
+          }
+        }
+        PipeTransfer.Ended => {
+          ended.* = true
+        }
+        PipeTransfer.WouldBlock => {
+          return progressed
+        }
+      }
+      Result<PipeTransfer, SubprocessError>.Failure { .. } => {
+        ended.* = true
+      }
+    }
+  }
+  return progressed
+}

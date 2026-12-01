@@ -228,7 +228,8 @@ boundary), with the handle or guard as the anchor.
 **Boundary:** The targets of `Atomic.wait`. Locking a mutex again on the thread that holds it
 deadlocks. Reference cycles of `Arc` handles leak.
 
-**Evidence:** [synchronization](../stdlib/silk/concurrency/sync.silk), native corpus (`sync-arc-mutex-parker`).
+**Evidence:** [synchronization](../stdlib/silk/concurrency/sync.silk), native corpus
+([`sync-threads`](../corpus/native/sync-threads/imports/sync_programs/sync_arc_mutex_parker.silk)).
 
 **Current compiler:** Aligned.
 
@@ -262,7 +263,8 @@ Handles are `Transferable` and `Concurrent` when `T` is `Transferable`, except t
 `Allocator`. A receive can report nothing for a moment while a send is between its swap and its
 store.
 
-**Evidence:** [work queues](../stdlib/silk/concurrency/work_queue.silk), native corpus (`work-queue-threads`).
+**Evidence:** [work queues](../stdlib/silk/concurrency/work_queue.silk), native corpus
+([`sync-threads`](../corpus/native/sync-threads/imports/sync_programs/work_queue_threads.silk)).
 
 **Current compiler:** Aligned.
 
@@ -325,7 +327,8 @@ cancelled before it starts. Pool fibers do not provide the `Scheduler` service, 
 `Pool.timeout`, not `Effect.timeout`; there is no deadline form, since a `Mark` names no clock
 the pool can wait on.
 
-**Evidence:** [thread pool](../stdlib/silk/concurrency/thread_pool.silk), native corpus (`thread-pool-tasks`).
+**Evidence:** [thread pool](../stdlib/silk/concurrency/thread_pool.silk), native corpus
+([`scheduler-fibers`](../corpus/native/scheduler-fibers/imports/scheduler/thread_pool_tasks.silk)).
 
 **Current compiler:** Aligned.
 

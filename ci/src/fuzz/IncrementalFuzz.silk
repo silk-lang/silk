@@ -1,0 +1,740 @@
+//! The `fuzz incremental` task: an incremental build must give what a cold build gives. It copies
+//! a workspace, then edits it at random for a number of rounds. After each round it builds the
+//! package with the cache the earlier rounds left (the warm build), sets that build's output
+//! directory aside, and builds the same sources cold. Every build runs with
+//! `SILK_CACHE_MODE=workspace`, so its caches live in that directory and the cold build meets none.
+//! The two builds must agree on the exit
+//! status, the diagnostics, and the bytes of the executable. It is not a CI gate: run it by hand
+//! after a change to the semantic cache, the build record, or codegen units.
+//!
+//! Each round makes one to three edits, each to a random file of the package's own directory (one
+//! edit in four goes to the standard library copy instead, with `--edit-stdlib`): one of the edits
+//! `fuzz.Mutation` names, or, one time in seven or so, a file put back as it was. A seed names one
+//! sequence of edits, so a failure can be run again.
+//!
+//! A round whose builds disagree is saved in `<work>/failures/round-<n>`: `edits.txt` lists every
+//! round's edits up to it, `warm.txt` and `cold.txt` hold each build's status, executable digest
+//! and output, and `sources/` holds each edited file as it then read.
+
+// The fuzzer runs the compiler in a process bench, which names Linux and macOS host functions, so
+// it builds for those hosts only.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import Line { Line }
+  import Place
+  import Reaper
+  import ProcessBench { ProcessBench }
+  import fuzz.Mutation { Mutation }
+  import fuzz.Mutation as Mutations
+  import fuzz.Random { Random }
+  import release.Digest
+  import silk.build.step { StepFailure }
+  import silk.cli.task { Task, TaskError }
+  import silk.collections.bytes { Bytes }
+  import silk.collections.list { List }
+  import silk.collections.slice { Slice }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.num.i32
+  import silk.num.i64
+  import silk.num.u32
+  import silk.num.u64
+  import silk.num.usize
+  import silk.platform.native.clock { NativeClock }
+  import silk.system.filesystem { FileError, FileSystem, Path }
+  import silk.system.host_input { HostInput }
+  import silk.text.string { InvalidUtf8, String }
+
+  /// The options of `fuzz incremental`.
+  pub struct Options {
+    /// The compiler under test, from the directory the task was typed in.
+    pub compiler: String,
+    /// The Clang it links with.
+    pub clang: String,
+    /// The workspace or package directory to copy.
+    pub workspace: String,
+    /// The package to build.
+    pub package: String,
+    /// The standard library to copy; the workspace's `stdlib` when empty.
+    pub stdlib: String,
+    /// How many rounds of edits.
+    pub iterations: u32,
+    /// The seed that names the sequence of edits.
+    pub seed: u32,
+    /// Where the copy and any failures go; `silk-incremental-fuzz-<seed>` in `/tmp` when empty.
+    pub work: String,
+    /// `build` or `check`.
+    pub command: String,
+    /// The edits to pick from, separated by commas; all of them when empty.
+    pub edits: String,
+    /// Whether the standard library copy is edited too.
+    pub editStdlib: bool,
+    /// Whether to keep going after a round whose builds disagree.
+    pub keepGoing: bool,
+  }
+
+  /// What one build gave: its exit status, its output with times written `<time>`, and the
+  /// SHA-256 of its executable, or empty text when it built none.
+  struct Outcome {
+    status: i32,
+    output: Bytes,
+    executable: String,
+    milliseconds: u64,
+  }
+
+  /// A file the fuzzer may edit, with its text before any edit.
+  struct Source {
+    path: Path,
+    pristine: Bytes,
+  }
+
+  /// The state of one fuzzing run.
+  pub struct IncrementalFuzz {
+    bench: ProcessBench,
+    // The copy of the workspace, as an absolute path.
+    tree: String,
+    // The standard library copy, as an absolute path.
+    stdlib: String,
+    package: String,
+    command: String,
+    random: Random,
+    // The package's own sources, then the standard library's when it is edited.
+    sources: List<Source>,
+    packaged: usize,
+    kinds: List<String>,
+    // Whether the copy's manifest is a workspace, so commands select the package.
+    workspace: bool,
+  }
+
+  effect fn text(path: &Path) -> String
+    ! StepFailure
+    ? &mut Allocator {
+    return match Path.view(path) {
+      Option<string>.Some { value } => run String.copy(value)
+      Option<string>.None => run Task.abort("a path of the fuzzer is not UTF-8")
+    }
+  }
+
+  // Appends `value` in decimal.
+  effect fn decimal(into: &mut Bytes, value: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if value >= 10 {
+      run decimal(&mut into.*, value / 10)
+    }
+    run into.append(&[u64.toU8(48 + value % 10)])
+  }
+
+  // Appends `milliseconds` as seconds with one decimal place.
+  effect fn seconds(into: &mut Bytes, milliseconds: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tenths = (milliseconds + 50) / 100
+    run decimal(&mut into.*, tenths / 10)
+    run into.append(b".")
+    run decimal(&mut into.*, tenths % 10)
+  }
+
+  // Appends `value` in decimal, with a leading `-` when it is negative.
+  effect fn signed(into: &mut Bytes, value: i32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if value < 0 {
+      run into.append(b"-")
+      run decimal(&mut into.*, i64.toU64(0 - i32.toI64(value)))
+    } else {
+      run decimal(&mut into.*, i64.toU64(i32.toI64(value)))
+    }
+  }
+
+  fn digit(byte: u8) -> bool {
+    return byte >= 48 && byte <= 57
+  }
+
+  /// `output` with every time a run reports, ` in ` and a number of seconds or milliseconds such
+  /// as ` in 1.25s` or ` in 12ms`, written ` in <time>`, so two runs' outputs compare.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn timeless(output: &[u8]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = Bytes.make()
+    let mut at = usize.ZERO
+    while at < output.length {
+      if at + 4 < output.length && Slice.view<u8>(output, at, 4) == b" in "
+        && digit(output[at + 4]) {
+        let mut end = at + 4
+        while end < output.length && digit(output[end]) {
+          end = end + 1
+        }
+        if end + 1 < output.length && output[end] == '.' && digit(output[end + 1]) {
+          end = end + 1
+          while end < output.length && digit(output[end]) {
+            end = end + 1
+          }
+        }
+        if end < output.length && output[end] == 'm' {
+          end = end + 1
+        }
+        let word = end + 1 < output.length
+          && ((output[end + 1] >= 97 && output[end + 1] <= 122) || digit(output[end + 1])
+            || output[end + 1] == 95
+            || (output[end + 1] >= 65 && output[end + 1] <= 90))
+        if end < output.length && output[end] == 's' && !word {
+          run out.append(b" in <time>")
+          at = end + 1
+          continue
+        }
+      }
+      run out.append(&[output[at]])
+      at = at + 1
+    }
+    return move out
+  }
+
+  // The `.silk` files below `directory`, leaving out `build` and every directory whose name starts
+  // with `.`.
+  effect fn silkFiles(directory: &Path, into: &mut List<Path>) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let listed = run FileSystem.listDirectory(directory)
+    let entries = listed.asSlice()
+    let mut at = usize.ZERO
+    while at < entries.length {
+      let entry = &entries[at]
+      at = at + 1
+      let name = match Path.name(&entry.path) {
+        Option<string>.Some { value } => value
+        Option<string>.None => {
+          continue
+        }
+      }
+      if entry.kind.code == 1 {
+        if name != "build" && !String.startsWith(name, ".") {
+          run silkFiles(&entry.path, &mut into.*)
+        }
+      } else if String.endsWith(name, ".silk") {
+        run into.append(run Path.fromBytes(Path.rawBytes(&entry.path)))
+      }
+    }
+  }
+
+  // The directory below `directory` whose manifest names the package `package`: a line
+  // `name = "<package>"`.
+  effect fn packageDirectory(directory: &Path, package: string) -> Option<Path>
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let manifest = run Path.join(directory, "silk.toml")
+    if run FileSystem.exists(&manifest) {
+      let text = run FileSystem.readFile(&manifest)
+      let mut wanted = run Bytes.copy(b"\"")
+      run wanted.append(String.utf8Bytes(package))
+      run wanted.append(b"\"")
+      let all = text.asSlice()
+      let mut start = usize.ZERO
+      let mut at = usize.ZERO
+      while at <= all.length {
+        if at == all.length || all[at] == 10 {
+          let line = Slice.view<u8>(all, start, at - start)
+          let mut cursor = usize.ZERO
+          if line.length > 4 && Slice.view<u8>(line, 0, 4) == b"name" {
+            cursor = 4
+            while cursor < line.length && (line[cursor] == 32 || line[cursor] == 9) {
+              cursor = cursor + 1
+            }
+            if cursor < line.length && line[cursor] == '=' {
+              cursor = cursor + 1
+              while cursor < line.length && (line[cursor] == 32 || line[cursor] == 9) {
+                cursor = cursor + 1
+              }
+              let rest = Slice.view<u8>(line, cursor, line.length - cursor)
+              if rest.length >= wanted.length()
+                && Slice.view<u8>(rest, 0, wanted.length()) == wanted.asSlice() {
+                return Option<Path>.some(run Path.fromBytes(Path.rawBytes(directory)))
+              }
+            }
+          }
+          start = at + 1
+        }
+        at = at + 1
+      }
+    }
+    let listed = run FileSystem.listDirectory(directory)
+    let entries = listed.asSlice()
+    let mut index = usize.ZERO
+    while index < entries.length {
+      let entry = &entries[index]
+      index = index + 1
+      if entry.kind.code != 1 {
+        continue
+      }
+      if let Option<string>.Some { value } = Path.name(&entry.path) {
+        if value != "build" && !String.startsWith(value, ".") {
+          if let Option<Path>.Some { value: found } = move run packageDirectory(
+            &entry.path,
+            package,
+          ) {
+            return Option<Path>.some(move found)
+          }
+        }
+      }
+    }
+    return Option<Path>.none()
+  }
+
+  // Copies the tree `source` to `target`, leaving out `.git`, `node_modules` and `build`
+  // directories.
+  effect fn copyTree(source: &Path, target: &Path) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    run FileSystem.createDirectoriesRecursively(target)
+    let listed = run FileSystem.listDirectory(source)
+    let entries = listed.asSlice()
+    let mut at = usize.ZERO
+    while at < entries.length {
+      let entry = &entries[at]
+      at = at + 1
+      let name = match Path.name(&entry.path) {
+        Option<string>.Some { value } => value
+        Option<string>.None => {
+          continue
+        }
+      }
+      let into = run Path.join(target, name)
+      if entry.kind.code == 1 {
+        if name != ".git" && name != "node_modules" && name != "build" {
+          run copyTree(&entry.path, &into)
+        }
+      } else if entry.kind.code == 0 {
+        let bytes = run FileSystem.readFile(&entry.path)
+        run FileSystem.writeFile(&into, bytes.asSlice())
+      }
+    }
+  }
+
+  // Lines split at each line feed.
+  effect fn lines(text: &[u8]) -> List<Bytes>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut found = List<Bytes>.make()
+    let mut start = usize.ZERO
+    let mut at = usize.ZERO
+    while at <= text.length {
+      if at == text.length || text[at] == 10 {
+        run found.append(run Bytes.copy(Slice.view<u8>(text, start, at - start)))
+        start = at + 1
+      }
+      at = at + 1
+    }
+    return move found
+  }
+
+  effect fn joined(lines: &[Bytes]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut text = Bytes.make()
+    let mut at = usize.ZERO
+    while at < lines.length {
+      if at > 0 {
+        run text.append(b"\n")
+      }
+      run text.append(lines[at].asSlice())
+      at = at + 1
+    }
+    return move text
+  }
+
+  impl IncrementalFuzz {
+    // The path of `path` from the copy's root.
+    fn relative<'a>(self: &Self, path: &'a Path) -> &'a [u8] {
+      let bytes = Path.rawBytes(path)
+      let root = String.utf8Bytes(self.tree.view())
+      if bytes.length > root.length + 1 && Slice.view<u8>(bytes, 0, root.length) == root {
+        return Slice.view<u8>(bytes, root.length + 1, bytes.length - root.length - 1)
+      }
+      return bytes
+    }
+
+    // One file to edit: one in four from the standard library copy when it is edited.
+    fn chooseFile(self: &mut Self) -> usize {
+      let library = self.sources.length() - self.packaged
+      if library > 0 && self.random.chance(1, 4) {
+        return self.packaged + self.random.below(library)
+      }
+      return self.random.below(self.packaged)
+    }
+
+    // Makes the edits of round `round` and appends what they were to `history`.
+    effect fn mutate(self: &mut Self, round: u32, history: &mut Bytes) -> Bytes
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let count = 1 + self.random.below(3)
+      let mut done = usize.ZERO
+      let mut attempts = usize.ZERO
+      let mut summary = Bytes.make()
+      while done < count {
+        attempts = attempts + 1
+        if attempts > 10000 {
+          run Task.abort("no edit applies to the package's files")
+        }
+        let chosen = self.chooseFile()
+        let path = run Path.fromBytes(Path.rawBytes(&self.sources.asSlice()[chosen].path))
+        let mut description = Bytes.make()
+        if self.random.chance(15, 100) {
+          run FileSystem.writeFile(&path, self.sources.asSlice()[chosen].pristine.asSlice())
+          run description.append(b"restore the original text")
+        } else {
+          let kind = run String.copy(
+            self.kinds.asSlice()[self.random.below(self.kinds.length())].view(),
+          )
+          let text = run FileSystem.readFile(&path)
+          let mut edited = run lines(text.asSlice())
+          match move run Mutation.apply(kind.view(), &mut edited, &mut self.random, round) {
+            Option<Bytes>.Some { value } => {
+              run FileSystem.writeFile(&path, (run joined(edited.asSlice())).asSlice())
+              run description.append(value.asSlice())
+            }
+            Option<Bytes>.None => {
+              continue
+            }
+          }
+        }
+        if done > 0 {
+          run summary.append(b"; ")
+        }
+        run summary.append(self.relative(&path))
+        run summary.append(b": ")
+        run summary.append(description.asSlice())
+        run history.append(b"round ")
+        run decimal(&mut history.*, u32.toU64(round))
+        run history.append(b": ")
+        run history.append(self.relative(&path))
+        run history.append(b": ")
+        run history.append(description.asSlice())
+        run history.append(b"\n")
+        done = done + 1
+      }
+      return move summary
+    }
+
+    // Runs one build or check of the package in the copy.
+    effect fn build(self: &Self) -> Outcome
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      // A workspace's members are selected by name; a package that is the whole tree needs no
+      // selection.
+      let mut arguments = List<string>.make()
+      run arguments.append(self.command.view())
+      if self.workspace {
+        run arguments.append("--package")
+        run arguments.append(self.package.view())
+      }
+      run arguments.append("--stdlib")
+      run arguments.append(self.stdlib.view())
+      run arguments.append("--progress")
+      run arguments.append("never")
+      let started = run NativeClock.now()
+      let ran = run self.bench.exec(
+        "@compiler",
+        self.tree.view(),
+        arguments.asSlice(),
+        &["SILK_CACHE_MODE", "workspace"],
+        b"",
+      )
+      let ended = run NativeClock.now()
+      let mut combined = run Bytes.copy(ran.out())
+      run combined.append(ran.err())
+      let mut executable = String.make()
+      if self.command.view() == "build" && ran.code() == 0 {
+        let mut builds = run String.copy(self.tree.view())
+        run builds.append("/build")
+        let directory = run Path.make(builds.view())
+        if run FileSystem.exists(&directory) {
+          let listed = run FileSystem.listDirectory(&directory)
+          let entries = listed.asSlice()
+          let mut at = usize.ZERO
+          while at < entries.length {
+            let mut candidate = run Path.join(&entries[at].path, "dev")
+            candidate = run Path.join(&candidate, self.package.view())
+            if run FileSystem.exists(&candidate) {
+              let bytes = run FileSystem.readFile(&candidate)
+              executable = run Digest.sha256(bytes.asSlice())
+            }
+            at = at + 1
+          }
+        }
+      }
+      let mut place = run String.copy(self.tree.view())
+      run place.append("/build")
+      run self.bench.settle(place.view())
+      return Outcome {
+        status: ran.code(),
+        output: run timeless(combined.asSlice()),
+        executable: move executable,
+        milliseconds: i64.toU64(ended.since(started).toMilliseconds() |> Option<i64>.unwrapOr(0)),
+      }
+    }
+
+    // Writes one round's failure below `failures`.
+    effect fn save(
+      self: &Self,
+      failures: &Path,
+      round: u32,
+      history: &[u8],
+      warm: &Outcome,
+      cold: &Outcome,
+    ) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let mut name = run Bytes.copy(b"round-")
+      run decimal(&mut name, u32.toU64(round))
+      let saved = run Path.joinBytes(failures, name.asSlice())
+      run FileSystem.createDirectoriesRecursively(&saved)
+      run FileSystem.writeFile(&run Path.join(&saved, "edits.txt"), history)
+      let outcomes: [&Outcome; 2] = [warm, cold]
+      let files: [string; 2] = ["warm.txt", "cold.txt"]
+      let mut at = usize.ZERO
+      while at < 2 {
+        let mut text = run Bytes.copy(b"status ")
+        run signed(&mut text, outcomes[at].status)
+        run text.append(b"\nexecutable ")
+        run text.append(outcomes[at].executable.ownedUtf8Bytes())
+        run text.append(b"\n\n")
+        run text.append(outcomes[at].output.asSlice())
+        run FileSystem.writeFile(&run Path.join(&saved, files[at]), text.asSlice())
+        at = at + 1
+      }
+      let sources = self.sources.asSlice()
+      at = usize.ZERO
+      while at < sources.length {
+        let now = run FileSystem.readFile(&sources[at].path)
+        if now.asSlice() != sources[at].pristine.asSlice() {
+          let mut copy = run Path.join(&saved, "sources")
+          copy = run Path.joinBytes(&copy, self.relative(&sources[at].path))
+          run FileSystem.writeFileWithParents(&copy, now.asSlice())
+        }
+        at = at + 1
+      }
+    }
+
+    // Runs every round and answers how many disagreed.
+    effect fn rounds(self: &mut Self, options: &Options, failures: &Path) -> u32
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let primed = run self.build()
+      let mut line = run Bytes.copy(b"cold start: status ")
+      run signed(&mut line, primed.status)
+      run line.append(b" in ")
+      run seconds(&mut line, primed.milliseconds)
+      run line.append(b" s")
+      run Line.say((run Line.ofBytes(line.asSlice())).view())
+      let mut buildPath = run String.copy(self.tree.view())
+      run buildPath.append("/build")
+      let mut aside = run text(&self.bench.root)
+      run aside.append("/warm-build")
+      let mut history = Bytes.make()
+      let mut failed: u32 = 0
+      let mut round: u32 = 1
+      while round <= options.iterations {
+        let applied = run self.mutate(round, &mut history)
+        let warm = run self.build()
+        run self.bench.remove(aside.view())
+        if run self.bench.exists(buildPath.view()) {
+          run self.bench.rename(buildPath.view(), aside.view())
+        }
+        let cold = run self.build()
+        let agreed = warm.status == cold.status && warm.output.asSlice() == cold.output.asSlice()
+          && warm.executable.view() == cold.executable.view()
+        let mut report = run Bytes.copy(b"round ")
+        run decimal(&mut report, u32.toU64(round))
+        if agreed {
+          run report.append(b": same status ")
+        } else {
+          run report.append(b": DIFFERENT status ")
+        }
+        run signed(&mut report, warm.status)
+        run report.append(b"/")
+        run signed(&mut report, cold.status)
+        run report.append(b", warm ")
+        run seconds(&mut report, warm.milliseconds)
+        run report.append(b" s, cold ")
+        run seconds(&mut report, cold.milliseconds)
+        run report.append(b" s; ")
+        run report.append(applied.asSlice())
+        run Line.say((run Line.ofBytes(report.asSlice())).view())
+        if !agreed {
+          failed = failed + 1
+          run self.save(failures, round, history.asSlice(), &warm, &cold)
+        }
+
+        // The next round continues from the warm build's cache.
+        run self.bench.remove(buildPath.view())
+        if run self.bench.exists(aside.view()) {
+          run self.bench.rename(aside.view(), buildPath.view())
+        }
+        if !agreed && !options.keepGoing {
+          break
+        }
+        round = round + 1
+      }
+      return failed
+    }
+
+    /// Runs the fuzzer with `options`, printing one line per round.
+    ///
+    /// # Errors
+    ///
+    /// `TaskError` when a round's warm and cold builds disagree, naming where the failures are
+    /// saved, or when an option names nothing the fuzzer knows or the package is not in the
+    /// workspace; `FileError` when the copy cannot be made.
+    pub effect fn perform(options: Options) -> ()
+      ! StepFailure
+      ? &mut HostInput | &mut Allocator | &mut FileSystem {
+      if options.command.view() != "build" && options.command.view() != "check" {
+        run Task.abort("--command takes build or check")
+      }
+      let mut kinds = List<String>.make()
+      let mut at = usize.ZERO
+      while at < Mutations.NAMES.length {
+        let mut chosen = String.byteLength(options.edits.view()) == 0
+        let mut parts = String.split(options.edits.view(), ",")
+        while let Option<string>.Some { value } = parts.next() {
+          chosen = chosen || String.trim(value) == Mutations.NAMES[at]
+        }
+        if chosen {
+          run kinds.append(run String.copy(Mutations.NAMES[at]))
+        }
+        at = at + 1
+      }
+      let mut named = String.split(options.edits.view(), ",")
+      while let Option<string>.Some { value } = named.next() {
+        let mut known = false
+        at = usize.ZERO
+        while at < Mutations.NAMES.length {
+          known = known || String.trim(value) == Mutations.NAMES[at]
+          at = at + 1
+        }
+        if !known && String.byteLength(options.edits.view()) > 0 {
+          let mut message = run String.copy("unknown edit ")
+          run message.append(value)
+          run message.append(
+            "; the edits are comment, blank, literal, swap, rename, call, uncall and duplicate",
+          )
+          run Task.abort(message.view())
+        }
+      }
+      let compiler = run Place.user(options.compiler.view())
+      let clang = run Place.user(options.clang.view())
+      let workspace = run Place.user(options.workspace.view())
+      let library = if String.byteLength(options.stdlib.view()) == 0 {
+        run Path.join(&workspace, "stdlib")
+      } else {
+        run Place.user(options.stdlib.view())
+      }
+      let work = if String.byteLength(options.work.view()) == 0 {
+        let mut name = run Bytes.copy(b"/tmp/silk-incremental-fuzz-")
+        run decimal(&mut name, u32.toU64(options.seed))
+        run Path.fromBytes(name.asSlice())
+      } else {
+        run Place.user(options.work.view())
+      }
+      if run FileSystem.exists(&work) {
+        run FileSystem.removeDirectoryRecursively(&work)
+      }
+      run FileSystem.createDirectoriesRecursively(&work)
+      let failures = run Path.join(&work, "failures")
+      let path = match move run HostInput.variable(b"PATH") {
+        Option<Bytes>.Some { value } => move value
+        Option<Bytes>.None => run Bytes.copy(b"/usr/bin:/bin")
+      }
+      Reaper.adopt()
+      let bench = run ProcessBench.open(
+        "fuzz",
+        &work,
+        &workspace,
+        &compiler,
+        &clang,
+        &library,
+        &library,
+        path.asSlice(),
+      )
+      let tree = run Path.join(&bench.root, "tree")
+      run copyTree(&workspace, &tree)
+      let stdlib = run Path.join(&tree, ".stdlib")
+      run copyTree(&library, &stdlib)
+      let own = match move run packageDirectory(&tree, options.package.view()) {
+        Option<Path>.Some { value } => move value
+        Option<Path>.None => {
+          let mut message = run String.copy("no manifest in ")
+          run message.append(options.workspace.view())
+          run message.append(" names the package ")
+          run message.append(options.package.view())
+          run Task.abort(message.view())
+        }
+      }
+      let manifest = run FileSystem.readFile(&run Path.join(&tree, "silk.toml"))
+      let manifestLines = run lines(manifest.asSlice())
+      let mut isWorkspace = false
+      at = usize.ZERO
+      while at < manifestLines.length() {
+        isWorkspace = isWorkspace || manifestLines.asSlice()[at].asSlice() == b"[workspace]"
+        at = at + 1
+      }
+      let mut paths = List<Path>.make()
+      run silkFiles(&own, &mut paths)
+      let packaged = paths.length()
+      if packaged == 0 {
+        run Task.abort("the package has no Silk source to edit")
+      }
+      if options.editStdlib {
+        run silkFiles(&stdlib, &mut paths)
+      }
+      let mut sources = List<Source>.make()
+      while let Option<Path>.Some { value } = paths.pop() {
+        let pristine = run FileSystem.readFile(&value)
+        run sources.append(Source { path: move value, pristine: move pristine })
+      }
+
+      // `pop` took the paths last first; put them back in their listed order.
+      let mut ordered = List<Source>.make()
+      while let Option<Source>.Some { value } = sources.pop() {
+        run ordered.append(move value)
+      }
+      let mut fuzz = IncrementalFuzz {
+        bench: move bench,
+        tree: run text(&tree),
+        stdlib: run text(&stdlib),
+        package: run String.copy(options.package.view()),
+        command: run String.copy(options.command.view()),
+        random: Random.make(options.seed),
+        sources: move ordered,
+        packaged: packaged,
+        kinds: move kinds,
+        workspace: isWorkspace,
+      }
+      let outcome = run Effect.result(fuzz.rounds(&options, &failures))
+      run fuzz.bench.stopLeftovers()
+      drop run Effect.result(FileSystem.removeDirectoryRecursively(&fuzz.bench.root))
+      let failed = match move outcome {
+        Result<u32, StepFailure>.Success { value } => value
+        Result<u32, StepFailure>.Failure { error } => {
+          fail move error
+        }
+      }
+      if failed > 0 {
+        let mut message = run Bytes.copy(b"")
+        run decimal(&mut message, u32.toU64(failed))
+        run message.append(b" round(s) disagreed; see ")
+        run message.append(Path.rawBytes(&failures))
+        fail TaskError {
+          message: String.fromBytes(move message)
+            |> Result<String, InvalidUtf8>.unwrapOr(String.make()),
+          status: 1,
+        }
+      }
+      run Line.say("every round agreed")
+    }
+  }
+}

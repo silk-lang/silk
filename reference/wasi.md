@@ -228,10 +228,14 @@ The bundled WASI bindings use this same foreign-call machinery.
 ## Verification
 
 ```sh
-node compiler/scripts/test-wasi.ts /path/to/silkc /path/to/clang .scratch/wasi-tools
+bash scripts/setup-wasi-tools.sh .scratch/wasi-tools
+silk task --manifest-path ci/silk.toml --stdlib stdlib cli-tests --compiler /path/to/silkc \
+  --clang /path/to/clang --wasi-tools .scratch/wasi-tools \
+  --only wasi-direct,wasi-p1,wasi-p2,wasi-components
 ```
 
-The acceptance test validates and executes both artifact formats. It covers host inputs, streams,
+The `wasi-*` groups of the `ci` package's `cli-tests` task validate and execute both artifact
+formats in the pinned Wasmtime and wasm-tools. It covers host inputs, streams,
 filesystem capabilities and cleanup, clocks, randomness, command status, `run`, `test`, `doctest`, intermediate
 artifacts, sockets, DNS, HTTP redirects and limits, repeated HTTP resource cleanup, HTTP serving,
 custom WIT composition, and preservation of an existing output when component construction fails.

@@ -11,49 +11,21 @@ empty reads, and typed input failures. Regressions such as treating broken-pipe 
 reading again after provider EOF, or decoding redirected input would fail
 these checks. No random-quality or elapsed-time assertions are used.
 
-Pure unit conversion cases extend the existing shared corpus program
-`system-clock-make-carries-nanoseconds`; no additional Linux/macOS test root or compilation is
-introduced. These cover the 1601/1970 epoch, a pre-epoch fraction, unsigned FILETIME maximum,
+Pure unit conversion cases extend the clock scenario of the shared corpus program
+`windows-host-codecs`
+(`corpus/native/windows-host-codecs/imports/windows_host/system_clock_make_carries_nanoseconds.silk`);
+no additional Linux/macOS test root or compilation is introduced. These cover the 1601/1970 epoch, a pre-epoch fraction, unsigned FILETIME maximum,
 fractional tick rounding, signed counter/frequency maxima, nominal resolution, and finite sleep
 saturation. The `WindowsTime` actor is the production timestamp/timeout conversion boundary,
 also suitable for filesystem FILETIME metadata. It exposes no injection hook.
 
 ## Cross-build integration
 
-The parent owns `cross-build.sh`, `run.ps1`, and workflow wiring. Add this fixture separately from
-the existing standalone sources because it has a native companion. From the repository root,
-with absolute `compiler` and `out` paths and `SILK_TEST_CLANG` pointing to LLVM 22.1.8:
-
-```sh
-repo=$PWD
-pkg="$out/providers-package"
-mkdir -p "$pkg/src"
-cp compiler/fixtures/windows-runtime/providers.silk "$pkg/src/main.silk"
-"$SILK_TEST_CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding \
-  -fno-stack-protector -Wall -Wextra -Werror -DSILK_PROVIDER_COMPANION \
-  -c compiler/fixtures/windows-runtime/providers-contract.c -o "$pkg/companion.obj"
-cat > "$pkg/fixture.def" <<'EOF'
-LIBRARY kernel32.dll
-EXPORTS
-CreatePipe
-CloseHandle
-SetStdHandle
-EOF
-llvm-dlltool -m i386:x86-64 -d "$pkg/fixture.def" -l "$pkg/fixture.lib"
-cat > "$pkg/silk.toml" <<'EOF'
-[package]
-name = "windows-providers-fixture"
-version = "0.0.0"
-silk-version = "0.0.0"
-[native]
-link = [{ object = "companion.obj" }, { static-archive = "fixture.lib" }]
-EOF
-"$compiler" build "$pkg/src/main.silk" -o "$out/providers.ll" --emit llvm-ir \
-  --target x86_64-pc-windows-msvc --stdlib "$repo/stdlib" --optimization none --debug false
-"$compiler" build "$pkg/src/main.silk" -o "$out/providers.exe" --target x86_64-pc-windows-msvc \
-  --stdlib "$repo/stdlib" --clang "$SILK_TEST_CLANG" --optimization none --debug false
-llvm-readobj --file-headers --coff-imports "$out/providers.exe" > "$out/providers-pe.txt"
-```
+`silk task windows build` (the ci package) builds this fixture in a package of its own: it compiles
+`providers-contract.c` with `-DSILK_PROVIDER_COMPANION` into the companion object, makes an import
+library for `CreatePipe`, `CloseHandle` and `SetStdHandle`, links both through the package's build
+plan, and checks the image's imports. It also builds the C contract alone into
+`providers-contract.exe`, which must import exactly Kernel32 and bcryptprimitives.
 
 Required production imports are `QueryPerformanceCounter`, `QueryPerformanceFrequency`,
 `GetSystemTimePreciseAsFileTime`, `ReadFile`, and `Sleep` in kernel32, plus `ProcessPrng` in
@@ -62,15 +34,8 @@ bcryptprimitives. `WindowsLink` generates these import libraries. The fixture ad
 production imports for this test. Allow kernel32, ntdll, and bcryptprimitives DLLs for this program.
 The other programs keep their existing import policy.
 
-Run the C contract and supplied cross-built Silk executable on real Windows:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File compiler/fixtures/windows-runtime/run-providers.ps1 `
-  -SilkExecutable C:\path\to\artifact\providers.exe
-```
-
-Omitting `-SilkExecutable` runs only the C contract and records the Silk fixture as `not-checked`.
-The runner writes PE inspection and `results.json` under `.scratch/windows-providers` by default.
+The `programs` group of `silk task windows verify` runs the C contract and the Silk fixture on
+real Windows; each must exit 0.
 
 ## Independent evidence
 

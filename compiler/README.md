@@ -9,7 +9,6 @@ compiles it again.
 | `src/` | Compiler source. `main.silk` is the entry point; `lexer/`, `parser/`, `hir/`, `semantic/`, `backend/` (MIR, layout, LLVM text), `diagnostic/`, `format/`, `documentation/`, `driver/` |
 | `conformance/` | Native conformance programs and runners |
 | `fixtures/` | Test inputs |
-| `scripts/` | Build, release and verification scripts used by CI |
 | `profiling/` | Measurements of the compiler's generated code |
 | `native-seed.json` | The pinned seed compiler used to build N1 |
 | `silk.toml` | Package manifest |
@@ -33,10 +32,11 @@ LSP clients must include manifest documents in their selector, for example
 `{ scheme: "file", language: "toml", pattern: "**/silk.toml" }`, alongside their Silk selector.
 No editor client implementation is maintained in this repository.
 
-Verify the schema's official metaschema, tracked manifests and boundary fixtures with:
+Verify the schema's official metaschema, tracked manifests and boundary fixtures, together with
+the JSON Schema Test Suite, with:
 
 ```sh
-integration/json-schema-conformance/check-json-schema --manifest-schema
+silk task --manifest-path ci/silk.toml --stdlib stdlib conformance json-schema --compiler /path/to/silkc --clang /path/to/clang
 ```
 
 ## Edit replay
@@ -161,6 +161,52 @@ check while every MIR answer it read is current. The escape check is one whole-p
 an edit that changes any MIR answer it reached (a trivia edit moves site labels) runs it again,
 and it is most of what a recheck costs.
 
+### Edit latency benchmark
+
+`bench edits` times the commands of an edit loop after one edit to a package: `silk build`,
+`silk check` and `silk test`. It reports the cold run, the first edit after it and the edits
+after that side by side, for the kinds of edit `leaf`, `large`, `std` (generic standard-library
+code), `signature` (a parameter renamed), `field` (an optional public field added), `comment`,
+`lines` (lines added above code) and `test`.
+CI does not run it and it asserts nothing about time: run it by hand before and after a change
+that claims to make an edit loop faster, on the same quiet machine, and compare the reports.
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib bench edits \
+  --compiler build/silkc --clang "$(command -v clang)" --packages silk-tool
+```
+
+It copies the workspace (`--workspace`, the current directory by default) and its standard
+library into `--work` (`/tmp/silk-edit-benchmark`, removed first), so the checkout is never
+edited, and runs every command with `SILK_CACHE_MODE=workspace`. `--packages` picks from
+`silk-compiler`, `silk-tool` and `the-conductor` (`--workspace examples/the-conductor --stdlib
+stdlib`), `--commands` from `build`, `check` and `test`, `--only` the edits, and `--later` how
+many edits follow the first (3). Each sample is one line of
+`<work>/samples.jsonl` and each run's output is in `<work>/logs`. The places it edits are listed
+in `ci/src/bench/EditSite.silk`; the task stops when a file no longer holds its line exactly once,
+and the place must move then. The whole matrix takes about 50 minutes on a 4-core machine, most of
+it in `silk test` on the compiler.
+
+### Incremental fuzzer
+
+`fuzz incremental` checks that an incremental build gives what a cold build gives. It copies a
+workspace, edits it at random for `--iterations` rounds (20), and after each round builds the
+package with the cache the earlier rounds left, sets that build's `build` directory aside and
+builds the same sources cold. The two must agree on the exit status, the diagnostics and the bytes
+of the executable; `--command check` compares status and diagnostics only. CI does not run it:
+run it after a change to the semantic cache, the build record or codegen units.
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib fuzz incremental \
+  --compiler build/silkc --clang "$(command -v clang)" --package silk-tool --iterations 30 --seed 7
+```
+
+`--seed` names one sequence of edits, so a failure can be run again. `--only` picks the edits
+from `comment`, `blank`, `literal`, `swap`, `rename`, `call`, `uncall` and `duplicate`;
+`--edit-stdlib` edits the standard library copy too, and `--keep-going` continues past a round
+whose builds disagree. Such a round is saved in `<work>/failures/round-<n>` with every round's
+edits up to it, both builds' status, executable digest and output, and the edited sources.
+
 ## Check roots
 
 The language server checks one module or one declaration at a time, through
@@ -177,6 +223,28 @@ runs it on every corpus program, each as its own package.
 selfhost compilation failures: it checks compiler-placed drops before MIR compaction, independently
 of source borrow checking. Lifetime facts follow only feasible edges for literal or known Boolean
 conditions; unknown conditions retain both paths.
+
+`SILK_SSA_SKIP=<pass>[,<pass>...][@<symbol text>]` leaves named passes out of a direct-backend
+build (`--backend direct`), to find the pass behind a miscompile: rebuild with one pass skipped at
+a time and see which one makes the program behave. The passes are those of
+`SsaPipeline.prepare` (`copies`, `wide-copies`, `promote`, `pack`, `cfg`, `thread`, `forward`,
+`gvn`, `dce`, `idioms`, `unroll`, `licm`, `share-indices`, `factor`, `scale`, `packed-bytes`,
+`scalarize`, `pair`, `rotate`, `pack-stores`), the wasm emitter's expression trees (`trees`), and
+the MIR inliner's speed budgets for calls in loops (`loop-inline`) and elsewhere (`wide-inline`).
+`speed` names every step a speed build runs and a size build does not (`wide-copies`, `unroll`,
+`licm`, `pair`, `loop-inline`, `wide-inline`), so `SILK_SSA_SKIP=speed` makes a speed build
+optimize as `--optimization size` does; start a bisection there. `dce` is only the dead code
+elimination of the scalar rounds; the cleanup a pass runs after itself goes with that pass. An
+`@` suffix limits the set to the functions whose symbol contains the text after it, except
+`loop-inline` and `wide-inline`, which apply to the whole build. A name that is no pass fails the
+build with the list of names; an LLVM build checks the names and ignores the set.
+
+A non-empty set is part of the semantic cache image's name, the reuse key of `silk build`, and
+the key of a project's compile steps, so a build with another set never reuses output built
+without it, and a build without the variable keeps its usual caches. Verification does not
+rerun on code a build adopts from its cache, so pair the switch with `SILK_VERIFY_MIR=1` and a
+fresh `--cache-dir` when the verifier's report matters; the report names the pass that broke the
+function.
 
 ## Wasm corpus and benchmark
 
@@ -343,7 +411,7 @@ threads used (`cpu`, in percent) are counters. `build`, `check`, `test`, `run`, 
 and `task` take it. Every process of one command writes to the same file under one trace: the
 workspace members a build copies itself for, the copy that writes the semantic cache, and the
 compiler a workspace command starts for each member. A traced `check` does its work in its own
-process and asks no check server.
+process.
 
 `silkc compile --request` takes the same from the `trace` record of its compilation request
 (`CompilerTrace` in `silk.build.request`): the `file`, the `queries` threshold, and the `parent`,

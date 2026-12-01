@@ -421,8 +421,9 @@ end the archive with [`ZipWriter.finish`](#ZipWriter.impl.finish), which writes 
 Each member goes to the `Writer` as it is added: its local header, then its data, compressed
 with DEFLATE at the best level, or stored as is when DEFLATE makes it no smaller. The writer
 keeps only the central directory in memory. Metadata is fixed: the earliest ZIP time,
-1980-01-01 00:00, a Unix mode of 644 for a file and 755 for an executable file or a directory,
-and names marked as UTF-8. The same members in the same order therefore always give the same
+1980-01-01 00:00, names marked as UTF-8, and either a Unix mode of 644 for a file and 755 for
+an executable file or a directory ([`ZipWriter.make`](#ZipWriter.impl.make)), or the MS-DOS attributes Windows tools
+write ([`ZipWriter.makeDos`](#ZipWriter.impl.makeDos)). The same members in the same order therefore always give the same
 bytes, on any host. The writer writes no ZIP64 records, so the archive holds at most 65534
 members and less than 4 GiB. [`ZipReader`](#ZipReader) reads every archive the writer makes.
 
@@ -447,7 +448,28 @@ impl ZipWriter
 pub fn make() -> ZipWriter
 ```
 
-Returns a writer with no members.
+Returns a writer with no members that records each member as made on Unix, with a Unix
+mode: 644 for a file, 755 for an executable file or a directory.
+
+<a id="ZipWriter.impl.makeDos"></a>
+
+### Associated function `makeDos`
+
+```silk
+pub fn makeDos() -> ZipWriter
+```
+
+Returns a writer with no members that records each member as made on MS-DOS, as Windows
+tools write archives: a file has no attributes and a directory has only the DOS directory
+attribute, 0x10.
+
+#### When to use
+Use it for an archive Windows programs unpack, such as a Windows release, when its reader
+refuses members whose attributes are not those of an ordinary Windows file or directory.
+
+#### Gotchas
+The archive records no Unix mode, so the `executable` argument of [`ZipWriter.file`](#ZipWriter.impl.file) changes
+nothing and [`ZipReader`](#ZipReader) reports every member as not executable.
 
 <a id="ZipWriter.impl.file"></a>
 
@@ -459,8 +481,8 @@ pub effect fn file(self: &mut Self, path: &[u8], content: &[u8], executable: boo
     ? &mut Writer | &mut Allocator
 ```
 
-Adds the regular file `path` holding `content`, with mode 755 when `executable` and 644
-otherwise.
+Adds the regular file `path` holding `content`: with mode 755 when `executable` and 644
+otherwise, or with no attributes from a [`ZipWriter.makeDos`](#ZipWriter.impl.makeDos) writer.
 
 #### Errors
 - [`ZipError`](#ZipError) with `UnsafePath` when `path` is absolute, ends in `/`, is longer than 65535
@@ -479,7 +501,8 @@ pub effect fn directory(self: &mut Self, path: &[u8]) -> ()
     ? &mut Writer | &mut Allocator
 ```
 
-Adds the directory `path`, with mode 755. Write it without a trailing `/`.
+Adds the directory `path`, with mode 755, or with only the DOS directory attribute from a
+[`ZipWriter.makeDos`](#ZipWriter.impl.makeDos) writer. Write it without a trailing `/`.
 
 #### Errors
 - [`ZipError`](#ZipError) with `UnsafePath` or `TooLarge`, as for [`ZipWriter.file`](#ZipWriter.impl.file). Nothing is

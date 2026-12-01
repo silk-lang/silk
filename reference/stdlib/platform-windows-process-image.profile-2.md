@@ -94,8 +94,9 @@ when one is given and otherwise in this process's working directory, waits for i
 its DWORD exit status.
 
 ### Details
-The executable gets duplicates of this process's standard handles and no others. While it
-runs, this process ignores Ctrl+C, so the child handles it.
+The executable gets duplicates of this process's standard handles and no others. It starts in
+the directory's normal Win32 name, such as `C:\work`, never the `\\?\` form. While it runs,
+this process ignores Ctrl+C, so the child handles it.
 
 ### Gotchas
 Returns none when setup fails, or the executable is a batch script (`.bat` or `.cmd`), which

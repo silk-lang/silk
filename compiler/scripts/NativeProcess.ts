@@ -1,7 +1,11 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { constants } from 'node:os'
+import { performance } from 'node:perf_hooks'
+import { basename, dirname } from 'node:path'
 import * as Data from 'effect/Data'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
+import * as FileSystem from 'effect/FileSystem'
 
 export class NativeProcessError extends Data.TaggedError('NativeProcessError')<{
   readonly operation: string
@@ -210,3 +214,140 @@ export const execute = Effect.fn('NativeProcess.execute')(function* (
     }),
   )
 })
+export interface Invocation {
+  readonly command: ReadonlyArray<string>
+  readonly cwd: string
+  readonly resourceFile: string
+  readonly timeCommand: string
+  readonly env?: ProcessOptions['env']
+  readonly timeoutMs?: number | undefined
+}
+export interface Measurement {
+  readonly command: ReadonlyArray<string>
+  readonly measurementCommand: ReadonlyArray<string>
+  readonly cwd: string
+  readonly linkerEnvironment: { readonly SILK_CLANG: string } | null
+  readonly exitCode: number | null
+  readonly signal: string | null
+  readonly stdout: string
+  readonly stderr: string
+  readonly error: string | null
+  readonly wallTimeMs: number
+  readonly peakRss: {
+    readonly value: number | null
+    readonly unit: 'KiB'
+    readonly metric: string
+    readonly scope: string
+  }
+}
+export interface RunEvidence {
+  readonly measurement: Measurement
+  readonly deadline: Deadline | null
+  readonly raw: { readonly stdout: Uint8Array; readonly stderr: Uint8Array }
+  readonly resources: {
+    readonly path: string
+    readonly bytes: Uint8Array | null
+    readonly error: string | null
+  }
+}
+/** GNU time reports maximum RSS including waited children, not a sum; kill may leave no record. */
+export const run = Effect.fn('NativeProcess.run')(function* ({
+  command,
+  cwd,
+  resourceFile,
+  timeCommand,
+  env,
+  timeoutMs,
+}: Invocation): Effect.fn.Return<RunEvidence, never, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem
+  const measurementCommand = [timeCommand, '-f', '%M', '-o', resourceFile, '--', ...command]
+  const started = yield* Effect.sync(() => performance.now())
+  let launched = false
+  const result = yield* Effect.gen(function* () {
+    yield* validateTimeout(timeoutMs)
+    // Directory entries include dangling symlinks, unlike exists/stat of their targets.
+    const entries = yield* fs
+      .readDirectory(dirname(resourceFile))
+      .pipe(Effect.mapError((cause) => failure('resource preflight', cause)))
+    if (entries.includes(basename(resourceFile)))
+      return yield* new NativeProcessError({
+        operation: 'resource preflight',
+        reason: 'RejectedInput',
+        message: 'GNU time resource file must be fresh',
+      })
+    launched = true
+    const outcome = yield* execute(timeCommand, measurementCommand.slice(1), {
+      cwd,
+      env,
+      timeoutMs,
+    })
+    return { ...outcome, error: null }
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.succeed({
+        ...(error.partialOutcome ?? {
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          status: null,
+          signal: null,
+          deadline: null,
+        }),
+        error: error.message,
+      }),
+    ),
+  )
+  const wallTimeMs = (yield* Effect.sync(() => performance.now())) - started
+  const record = launched
+    ? yield* fs.readFile(resourceFile).pipe(
+        Effect.map((bytes) => ({ bytes, error: null })),
+        Effect.catch((error) => Effect.succeed({ bytes: null, error: error.message })),
+      )
+    : { bytes: null, error: 'resource record unavailable: command was not launched' }
+  const lines = (record.bytes === null ? '' : Buffer.from(record.bytes).toString('utf8'))
+    .trim()
+    .split('\n')
+  const rss = lines.at(-1)
+  const validRss = rss !== undefined && /^\d+$/.test(rss) && Number.isSafeInteger(Number(rss))
+  let signal: string | null = result.signal
+  const killed = lines.find((line) => /^Command terminated by signal \d+$/.test(line))
+  if (killed !== undefined) {
+    const number = Number(killed.split(' ').at(-1))
+    signal =
+      Object.entries(constants.signals).find(([, value]) => value === number)?.[0] ??
+      `signal-${number}`
+  }
+  const linkerEnvironment = env?.SILK_CLANG === undefined ? null : { SILK_CLANG: env.SILK_CLANG }
+  return {
+    measurement: {
+      command,
+      measurementCommand,
+      cwd,
+      linkerEnvironment,
+      exitCode: result.status,
+      signal,
+      stdout: result.stdout.toString('utf8'),
+      stderr: result.stderr.toString('utf8'),
+      error: result.deadline?.expired
+        ? `process deadline exceeded (${result.deadline.timeoutMs} ms)${result.error === null ? '' : `; ${result.error}`}`
+        : (result.error ??
+          record.error ??
+          (validRss ? null : 'invalid GNU time maximum RSS record')),
+      wallTimeMs,
+      peakRss: {
+        value: validRss ? Number(rss) : null,
+        unit: 'KiB',
+        metric: 'GNU time %M / Linux ru_maxrss',
+        scope: 'maximum RSS of the command and waited children; not summed concurrent RSS',
+      },
+    },
+    deadline: result.deadline,
+    raw: { stdout: result.stdout, stderr: result.stderr },
+    resources: {
+      path: resourceFile,
+      bytes: record.bytes,
+      error: record.error ?? (validRss ? null : 'invalid GNU time maximum RSS record'),
+    },
+  }
+})
+export const succeeded = (result: Measurement): boolean =>
+  result.error === null && result.exitCode === 0 && result.signal === null
