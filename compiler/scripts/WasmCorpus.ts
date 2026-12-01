@@ -731,6 +731,7 @@ export const checkProgram = Effect.fn('WasmCorpus.checkProgram')(function* (
   toolchain: Toolchain,
   build: Build,
   name: string,
+  correctnessOnly = false,
 ) {
   const outcome = Effect.gen(function* () {
     const program = yield* loadProgram(name)
@@ -747,18 +748,17 @@ export const checkProgram = Effect.fn('WasmCorpus.checkProgram')(function* (
     if (built !== undefined) return { name, status: 'BUILD', reason: built } satisfies ProgramResult
     let ms = 0
     for (const [ordinal, invocation] of (program.outcome.runs ?? [{}]).entries()) {
-      const observed = yield* WasmEngine.run('v8-optimizing', {
-        module,
-        arguments: invocation.arguments ?? [],
-        repeat: WasmEngine.once,
-      })
+      const args = invocation.arguments ?? []
+      const observed = correctnessOnly
+        ? yield* WasmEngine.check(module, args)
+        : yield* WasmEngine.run('v8-optimizing', { module, arguments: args, repeat: WasmEngine.once })
+      if ('ms' in observed && Array.isArray(observed.ms)) ms += WasmEngine.timing(observed.ms).firstMs
       const mismatch = compareOutcome(program, invocation, observed)
       if (mismatch !== undefined)
         return { name, status: 'FAIL', reason: `run ${ordinal + 1}: ${mismatch}` } satisfies ProgramResult
-      ms += WasmEngine.timing(observed.ms).firstMs
     }
     const bytes = (yield* fs.readFile(module)).length
-    return { name, status: 'PASS', ms, bytes } satisfies ProgramResult
+    return { name, status: 'PASS', ...(correctnessOnly ? {} : { ms }), bytes } satisfies ProgramResult
   })
   return yield* Effect.scoped(outcome).pipe(
     Effect.catch((error) => Effect.succeed({ name, status: 'FAIL', reason: error.message } satisfies ProgramResult)),
@@ -1021,16 +1021,17 @@ export const corpus = Effect.fn('WasmCorpus.corpus')(function* (
   build: Build,
   names: ReadonlyArray<string>,
   jobs: number,
+  correctnessOnly = false,
 ) {
   const results = yield* Effect.forEach(
     names,
     (name) =>
-      checkProgram(toolchain, build, name).pipe(
-        Effect.tap((result) =>
-          Console.log(
-            `${result.status.padEnd(5)} ${name}  ${result.status === 'PASS' ? `${milliseconds(result.ms ?? 0)} ms ${result.bytes} bytes` : (result.reason ?? '')}`,
-          ),
-        ),
+      checkProgram(toolchain, build, name, correctnessOnly).pipe(
+        Effect.tap((result) => {
+          const elapsed = result.ms === undefined ? '' : `${milliseconds(result.ms)} ms `
+          const detail = result.status === 'PASS' ? `${elapsed}${result.bytes} bytes` : result.reason ?? ''
+          return Console.log(`${result.status.padEnd(5)} ${name}  ${detail}`)
+        }),
       ),
     { concurrency: jobs },
   )
@@ -1086,7 +1087,7 @@ const writeJson = Effect.fnUntraced(function* (path: string, value: unknown) {
 
 const usage = `usage:
   node compiler/scripts/WasmCorpus.ts corpus --compiler <silkc> [--backend direct|llvm] [--optimization none|speed|size]
-       [--only a,b] [--jobs N] [--stdlib <dir>] [--json <file>] [--baseline <earlier corpus json>]
+       [--only a,b] [--jobs N] [--stdlib <dir>] [--json <file>] [--baseline <earlier corpus json>] [--correctness-only]
   node compiler/scripts/WasmCorpus.ts bench --compiler <silkc> [--engines ${WasmEngine.engines.join(',')}]
        [--wasmtime <wasmtime>] [--passes N] [--only a,b] [--jobs N] [--stdlib <dir>] [--json <file>]
        [--baseline <earlier bench json>]
@@ -1111,6 +1112,7 @@ const names = (text: string, option: string) => {
 }
 
 const options = {
+  'correctness-only': { type: 'boolean' },
   compiler: { type: 'string' },
   stdlib: { type: 'string' },
   jobs: { type: 'string' },
@@ -1127,7 +1129,7 @@ const options = {
 } as const
 /** The options each mode reads; any other is a mistake, such as `--engine` for `--engines`. */
 const modeOptions: Readonly<Record<'corpus' | 'bench' | 'profile', ReadonlyArray<keyof typeof options>>> = {
-  corpus: ['compiler', 'stdlib', 'jobs', 'json', 'only', 'baseline', 'backend', 'optimization'],
+  corpus: ['correctness-only', 'compiler', 'stdlib', 'jobs', 'json', 'only', 'baseline', 'backend', 'optimization'],
   bench: ['compiler', 'stdlib', 'jobs', 'json', 'only', 'baseline', 'engines', 'wasmtime', 'passes'],
   profile: ['compiler', 'stdlib', 'jobs', 'json', 'only', 'optimization', 'engine', 'top'],
 }
@@ -1159,7 +1161,7 @@ const cli = Effect.gen(function* () {
     const unknown = (only ?? []).filter((name) => !all.includes(name))
     if (unknown.length > 0) return yield* reject(`not corpus programs: ${unknown.join(', ')}`)
     const before = values.baseline === undefined ? undefined : yield* readJson(values.baseline, CorpusFile)
-    const results = yield* corpus(toolchain, { backend, optimization }, only ?? all, jobs)
+    const results = yield* corpus(toolchain, { backend, optimization }, only ?? all, jobs, values['correctness-only'])
     yield* Console.log(`\nbackend=${backend} optimization=${optimization}: ${summary(results)}`)
     if (values.json !== undefined)
       yield* writeJson(values.json, { schemaVersion: 1, compiler: toolchain.compiler, backend, optimization, results })
