@@ -2015,6 +2015,21 @@ static fn spec() -> Spec<CompilerTrace>
 impl Request
 ```
 
+<a id="Request.impl.unit"></a>
+
+### Method `unit`
+
+```silk
+pub effect fn unit(self: &Self) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator
+```
+
+The unit the compiler names this request's work under in the file `SILK_EVENTS` names: the
+name of its root package, the first of `packages`, followed by ` tests` when `artifact` is
+`test`. A build without a tasks program names the same work the same way. A request with no
+packages is named by `name`.
+
 <a id="Request.impl.fileName"></a>
 
 ### Method `fileName`
