@@ -136,6 +136,7 @@ const ServeRequest = Schema.fromJsonString(
     counters: Schema.Finite,
     sample: Schema.Boolean,
     record: Schema.String,
+    captureTime: Schema.Boolean,
   }),
 )
 const Record = Schema.fromJsonString(
@@ -254,7 +255,7 @@ const serve = Effect.fnUntraced(function* (text: string) {
             const instance = new WebAssembly.Instance(module, wasi.getImportObject() as WebAssembly.Imports)
             let exit: number | null = null
             let trap: string | null = null
-            const started = performance.now()
+            const started = request.captureTime ? performance.now() : 0
             try {
               exit = wasi.start(instance) ?? 0
             } catch (cause) {
@@ -263,7 +264,7 @@ const serve = Effect.fnUntraced(function* (text: string) {
               if (!(cause instanceof WebAssembly.RuntimeError || cause instanceof RangeError)) throw cause
               trap = cause.message
             }
-            return { exit, trap, ms: performance.now() - started, exports: instance.exports }
+            return { exit, trap, ms: request.captureTime ? performance.now() - started : 0, exports: instance.exports }
           },
           catch: (cause) => external('cannot run the module', cause),
         })
@@ -302,7 +303,7 @@ const serve = Effect.fnUntraced(function* (text: string) {
   yield* fs.writeFileString(request.record, record).pipe(Effect.mapError((cause) => external('cannot write the record', cause)))
 })
 
-const runV8 = Effect.fnUntraced(function* (engine: V8Engine, request: Request) {
+const runV8 = Effect.fnUntraced(function* (engine: V8Engine, request: Request, captureTime = true) {
   const fs = yield* FileSystem.FileSystem
   const directory = yield* fs
     .makeTempDirectoryScoped({ prefix: 'silk-wasm-run-' })
@@ -317,6 +318,7 @@ const runV8 = Effect.fnUntraced(function* (engine: V8Engine, request: Request) {
     steadyMs: request.repeat.steadyMs,
     counters: request.counters ?? 0,
     sample: request.sample ?? false,
+    captureTime,
     record,
   }).pipe(Effect.mapError((cause) => external('cannot encode the request', cause)))
   const ran = yield* NativeProcess.execute(
@@ -446,6 +448,14 @@ const runWasmtime = Effect.fnUntraced(function* (engine: Wasmtime, request: Requ
     counters: [],
     samples: undefined,
   } satisfies Execution
+})
+
+/** Runs a corpus invocation once without timing or profiling the guest. */
+export const check = Effect.fn('WasmEngine.check')(function* (module: string, args: ReadonlyArray<string>) {
+  const { exit, trap, stdout, stderr } = yield* Effect.scoped(runV8(
+    'v8-optimizing', { module: resolve(module), arguments: args, repeat: once }, false,
+  ))
+  return { exit, trap, stdout, stderr } satisfies Outcome
 })
 
 /**
