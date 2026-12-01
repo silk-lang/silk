@@ -1,0 +1,774 @@
+//! The release builds: every target's release compiler `silkc`, silk tool `silk` and compiler IR
+//! are built by the verified Linux N1 from an exact snapshot ([`Release.build`]); each target's
+//! runner then checks the archive it ships ([`Release.check`]); and publishing runs first train the
+//! profile that optimizes the compilers ([`Release.train`]).
+//!
+//! Everything that reaches the bytes is fixed here: the release profile (optimized for speed,
+//! without debug information), the output names, which a link records, and the platform supply:
+//! `SDKROOT` is removed from every compiler's environment, so a Mac links against Silk's own
+//! libSystem stub as Linux does.
+
+import Line { Line }
+import Run { Run, Running }
+import bootstrap.Compilation { Commands, Compilation }
+import bootstrap.Digest
+import bootstrap.Document
+import bootstrap.FileMode { FileMode }
+import HostName
+import Place
+import bootstrap.Output
+import bootstrap.Problem { Problem, Reason }
+import bootstrap.Receipt { Provenance, Receipt }
+import bootstrap.Record { Record }
+import bootstrap.Seed
+import bootstrap.Seed { Pin }
+import bootstrap.Snapshot { Snapshot }
+import bootstrap.Stage { Stage }
+import silk.cli.command { Command, CommandLine, Opt }
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { String }
+
+/// One `release` task.
+pub union Action {
+  /// Build one target's release compiler, tool and compiler IR digest.
+  Build {
+    pub compiler: String,
+    pub target: String,
+    pub snapshot: String,
+    pub profile: String,
+    pub ir: bool,
+    pub output: String,
+  },
+  /// Check one target's unpacked release archive on that target.
+  Check {
+    pub archive: String,
+    pub target: String,
+    pub snapshot: String,
+    pub cross: String,
+    pub n1Sha256: String,
+    pub profileGuided: String,
+    pub tool: bool,
+    pub output: String,
+  },
+  /// Train the profile the release compilers are optimized by.
+  Train { pub compiler: String, pub snapshot: String, pub output: String },
+}
+
+impl CommandLine for Action {
+  static fn command() -> Command<Action> {
+    return Command<Action>.make("release", "Build, check and optimize the release compilers")
+      |> Command.variant(
+        "Build",
+        "Build one target's release compiler silkc and silk tool from an exact snapshot into a new directory; with --ir also emit the compiler's IR and write its digest compiler.ll.sha256",
+      )
+      |> Command.variant(
+        "Check",
+        "Check one target's unpacked release archive on that target: its compiler must emit the IR N1 emitted, and with --tool rebuild the archive's silk tool byte for byte; write the chain receipt and the seed candidate",
+      )
+      |> Command.variant(
+        "Train",
+        "Build an instrumented compiler, train it on a check and an IR emission of the compiler, and write the merged profile compiler.profdata into a new directory",
+      )
+      |> Command.option("compiler", Opt.about("The compiler that builds, N1") |> Opt.required)
+      |> Command.option("target", Opt.about("The target triple") |> Opt.required)
+      |> Command.option("snapshot", Opt.about("The exact snapshot directory") |> Opt.required)
+      |> Command.option(
+        "profile",
+        Opt.about(
+          "The profile (.profdata) the compiler is optimized by; none when empty. The tool is never profile guided",
+        )
+          |> Opt.default(""),
+      )
+      |> Command.option(
+        "ir",
+        Opt.about(
+          "Also emit the compiler's IR, whose digest `release check` compares on the target",
+        ),
+      )
+      |> Command.option("output", Opt.about("The new output directory") |> Opt.required)
+      |> Command.option(
+        "archive",
+        Opt.about("The unpacked archive's top directory") |> Opt.required,
+      )
+      |> Command.option(
+        "cross",
+        Opt.about("The cross job's directory, with version.txt and <target>/compiler.ll.sha256")
+          |> Opt.required,
+      )
+      |> Command.option("n1Sha256", Opt.about("N1's SHA-256") |> Opt.required)
+      |> Command.option(
+        "profileGuided",
+        Opt.about("Whether the archive's compiler is profile guided: true or false")
+          |> Opt.required,
+      )
+      |> Command.option("tool", Opt.about("Also rebuild the silk tool, which needs SILK_CLANG"))
+  }
+}
+
+/// Runs one `release` task.
+///
+/// # Errors
+///
+/// `Problem` naming the broken claim; the errors of the file system and the task runtime.
+pub effect fn perform(action: Action) -> ()
+  ! Problem | TaskError | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  match move action {
+    Action.Build { compiler, target, snapshot, profile, ir, output } => {
+      let guidance = if profile.view() == "" {
+        Option<Path>.none()
+      } else {
+        Option<Path>.some(run Place.user(profile.view()))
+      }
+      run Release.build(
+        &run Place.user(compiler.view()),
+        target.ownedUtf8Bytes(),
+        &run Place.user(snapshot.view()),
+        &guidance,
+        ir,
+        &run Place.user(output.view()),
+      )
+    }
+    Action.Check { archive, target, snapshot, cross, n1Sha256, profileGuided, tool, output } => {
+      if profileGuided.view() != "true" && profileGuided.view() != "false" {
+        fail run Problem.of(Reason.Usage, &["--profile-guided accepts true or false"])
+      }
+      run Release.check(
+        &run Place.user(archive.view()),
+        target.ownedUtf8Bytes(),
+        &run Place.user(snapshot.view()),
+        &run Place.user(cross.view()),
+        n1Sha256.ownedUtf8Bytes(),
+        profileGuided.view() == "true",
+        tool,
+        &run Place.user(output.view()),
+      )
+    }
+    Action.Train { compiler, snapshot, output } => run Release.train(
+      &run Place.user(compiler.view()),
+      &run Place.user(snapshot.view()),
+      &run Place.user(output.view()),
+    )
+  }
+}
+
+/// The release operations.
+pub struct Release {}
+
+impl Release {
+  /// Builds `target`'s release compiler `silkc` and silk tool `silk` (`.exe` on Windows) with
+  /// `compiler` from `snapshot` in the new directory `output`. With `ir`, it also emits the
+  /// compiler's LLVM IR and writes its SHA-256 to `compiler.ll.sha256` there before it removes the
+  /// IR, for [`Release.check`] on the target.
+  ///
+  /// # Details
+  ///
+  /// The compiler build and the tool build run side by side; the IR emission follows the compiler
+  /// build in the same lane, so at most two full builds share the machine's memory. With
+  /// `profile`, Clang optimizes the compiler by that profile (`SILK_PROFILE_USE`); the tool and the
+  /// IR never read it. `SILK_CLANG` names the Clang to build with. The snapshot must be unchanged
+  /// afterwards. Each stage's outputs are kept as `<stage>-stdout.bin` and `<stage>-stderr.bin`,
+  /// and a summary line reports its exit, wall time and peak memory.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.StageFailed`] naming a failed build, after it prints the build's
+  ///   last 120 lines of standard error; [`Reason.Placement`] when `output` exists; and the
+  ///   reasons of [`Snapshot.verify`].
+  /// - `FileError`. `HostInputError`. `OutOfMemoryError`.
+  pub effect fn build(
+    compiler: &Path,
+    target: &[u8],
+    snapshot: &Path,
+    profile: &Option<Path>,
+    ir: bool,
+    output: &Path,
+  ) -> ()
+    ! Problem | FileError | HostInputError | OutOfMemoryError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    let clang = run clangFromEnvironment()
+    let inputs = run Snapshot.verify(snapshot, Option<&[u8]>.none())
+    let inputsText = run inputs.encode()
+    run create(output)
+    let stdlib = run Output.below(snapshot, b"stdlib")
+    let suffix = executableSuffix(target)
+    let evidence = Option<&Path>.some(output)
+    let compilerManifest = run Output.below(snapshot, b"compiler/silk.toml")
+    let toolManifest = run Output.below(snapshot, b"tool/silk.toml")
+    let silkc = run named(output, b"silkc", suffix)
+    let tool = run named(output, b"silk", suffix)
+    let irFile = run Output.below(output, b"compiler.ll")
+    let mut compilerCommands = run (run Compilation.release(
+      &compilerManifest,
+      &silkc,
+      &stdlib,
+      Option<&[u8]>.some(target),
+      b"final",
+    )).prepare(compiler)
+    let mut irCommands = run (run Compilation.release(
+      &compilerManifest,
+      &irFile,
+      &stdlib,
+      Option<&[u8]>.some(target),
+      b"llvm-ir",
+    )).prepare(compiler)
+    let mut toolCommands = run (run Compilation.release(
+      &toolManifest,
+      &tool,
+      &stdlib,
+      Option<&[u8]>.some(target),
+      b"final",
+    )).prepare(compiler)
+    run environment(&mut compilerCommands, Option<&[u8]>.some(clang.asSlice()))
+    if let Option<Path>.Some { value } = &profile.* {
+      let profileName = run HostName.toBytes(&value)
+      run compilerCommands.resolve.setBytes("SILK_PROFILE_USE", profileName.asSlice())
+      run compilerCommands.compile.setBytes("SILK_PROFILE_USE", profileName.asSlice())
+    }
+    run environment(&mut irCommands, Option<&[u8]>.none())
+    run environment(&mut toolCommands, Option<&[u8]>.some(clang.asSlice()))
+    let mut stages = List<Stage>.make()
+
+    // The tool lane runs beside the compiler lane.
+    let toolResolved = run Stage.measure("silk-resolve", &mut toolCommands.resolve, evidence)
+    let toolOk = toolResolved.succeeded()
+    run stages.append(move toolResolved)
+    let toolLane = if toolOk {
+      run Stage.prepare(&mut toolCommands.compile, "silk", evidence)
+      Option<Running>.some(run toolCommands.compile.start())
+    } else {
+      Option<Running>.none()
+    }
+    run lane(&mut stages, "silkc", &mut compilerCommands, evidence)
+    if ir {
+      run lane(&mut stages, "compiler.ll", &mut irCommands, evidence)
+    }
+    if let Option<Running>.Some { value } = move toolLane {
+      let finished = run value.finish()
+      run stages.append(run Stage.of("silk", &toolCommands.compile, &finished))
+    }
+    run report(stages.asSlice())
+    run removeBuildState(output)
+    let failed = firstFailure(stages.asSlice())
+    if failed.length > usize.ZERO {
+      fail run Problem.of(
+        Reason.StageFailed,
+        &[(run Line.ofBytes(failed)).view(), " failed for ", (run Line.ofBytes(target)).view()],
+      )
+    }
+    if ir {
+      let mut digest = run Digest.ofFile(&irFile)
+      run digest.append(b"\n")
+      run FileSystem.createFile(&run Output.below(output, b"compiler.ll.sha256"), digest.asSlice())
+      run FileSystem.removeFile(&irFile)
+    }
+
+    // The build must leave the inputs that become the release untouched.
+    drop run Snapshot.verify(snapshot, Option<&[u8]>.some(inputsText.asSlice()))
+  }
+
+  /// Checks `target`'s unpacked release archive `archive` on that target, against `snapshot` and
+  /// the cross job's directory `cross`, and writes the chain receipt `chain-receipt.json` and the
+  /// seed candidate `candidate/` into the new directory `output`.
+  ///
+  /// # Details
+  ///
+  /// The archive's compiler emits its own LLVM IR, which must be the IR N1 emitted on Linux, whose
+  /// digest is `cross/<target>/compiler.ll.sha256`: a self-host fixpoint of the shipped bytes on
+  /// real hardware. With `tool`, it also rebuilds the silk tool, which must be the archive's bytes:
+  /// one full link on the target proves the link is deterministic and takes nothing from the
+  /// host's SDK. The candidate directory holds the compiler as `silk-compiler-<target>`, the
+  /// receipt as `chain-receipt-<target>.json`, and its pin as `native-seed-<target>.json`, for the
+  /// run `GITHUB_RUN_ID` and the tag `v` and `cross/version.txt`.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.NotReproduced`] when the IR or the tool differs, after it prints a
+  ///   GitHub error annotation for each; [`Reason.StageFailed`] when a build fails; and the reasons
+  ///   of [`Snapshot.verify`].
+  /// - `FileError`. `HostInputError`. `OutOfMemoryError`.
+  pub effect fn check(
+    archive: &Path,
+    target: &[u8],
+    snapshot: &Path,
+    cross: &Path,
+    n1Sha256: &[u8],
+    profileGuided: bool,
+    tool: bool,
+    output: &Path,
+  ) -> ()
+    ! Problem | FileError | HostInputError | OutOfMemoryError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    if !Document.isHex(n1Sha256, 64) {
+      fail run Problem.of(Reason.Usage, &["N1's SHA-256 must be 64 lowercase hex digits"])
+    }
+    let runId = match move run HostInput.variableNamed("GITHUB_RUN_ID") {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => {
+        fail run Problem.of(
+          Reason.Usage,
+          &["GITHUB_RUN_ID must name the run that publishes the candidate"],
+        )
+      }
+    }
+    let inputs = run Snapshot.verify(snapshot, Option<&[u8]>.none())
+    run create(output)
+    let suffix = executableSuffix(target)
+    let bin = run Output.below(archive, b"bin")
+    let compiler = run named(&bin, b"silkc", suffix)
+    let shippedTool = run named(&bin, b"silk", suffix)
+    let stdlib = run Output.below(snapshot, b"stdlib")
+    let evidence = Option<&Path>.some(output)
+    let ir = run Output.below(output, b"compiler.ll")
+    let mut irCommands = run (run Compilation.release(
+      &run Output.below(snapshot, b"compiler/silk.toml"),
+      &ir,
+      &stdlib,
+      Option<&[u8]>.some(target),
+      b"llvm-ir",
+    )).prepare(&compiler)
+    run environment(&mut irCommands, Option<&[u8]>.none())
+    let mut stages = List<Stage>.make()
+    run lane(&mut stages, "compiler.ll", &mut irCommands, evidence)
+    let mut differs = false
+    let mut producerIr = Bytes.make()
+    let mut outputIr = Bytes.make()
+    if firstFailure(stages.asSlice()).length == usize.ZERO {
+      let mut digestPath = run Bytes.copy(target)
+      run digestPath.append(b"/compiler.ll.sha256")
+      let recorded = run FileSystem.readFile(&run Output.below(cross, digestPath.asSlice()))
+      producerIr = run Bytes.copy(trimmed(recorded.asSlice()))
+      outputIr = run Digest.ofFile(&ir)
+      if producerIr.asSlice() != outputIr.asSlice() {
+        run Line.say(
+          (run Line.ofBytes(
+            (run joined(
+              &[
+                b"::error title=Compiler IR differs::N1 on Linux emitted ",
+                producerIr.asSlice(),
+                b" for ",
+                target,
+                b", the archive's compiler ",
+                outputIr.asSlice(),
+              ],
+            )).asSlice(),
+          )).view(),
+        )
+        differs = true
+      }
+    }
+    if tool {
+      let clang = run clangFromEnvironment()
+      let rebuilt = run named(output, b"silk", suffix)
+      let mut toolCommands = run (run Compilation.release(
+        &run Output.below(snapshot, b"tool/silk.toml"),
+        &rebuilt,
+        &stdlib,
+        Option<&[u8]>.some(target),
+        b"final",
+      )).prepare(&compiler)
+      run environment(&mut toolCommands, Option<&[u8]>.some(clang.asSlice()))
+      run lane(&mut stages, "silk", &mut toolCommands, evidence)
+      run removeBuildState(output)
+      if firstFailure(stages.asSlice()).length == usize.ZERO {
+        let ours = run FileSystem.readFile(&rebuilt)
+        let shipped = run FileSystem.readFile(&shippedTool)
+        if ours.asSlice() != shipped.asSlice() {
+          run Line.say(
+            (run Line.ofBytes(
+              (run joined(
+                &[
+                  b"::error title=Tool rebuild differs::",
+                  target,
+                  b" did not rebuild the archive's silk tool byte for byte",
+                ],
+              )).asSlice(),
+            )).view(),
+          )
+          differs = true
+        }
+      }
+    }
+    run report(stages.asSlice())
+    let failed = firstFailure(stages.asSlice())
+    if failed.length > usize.ZERO {
+      fail run Problem.of(
+        Reason.StageFailed,
+        &[(run Line.ofBytes(failed)).view(), " failed for ", (run Line.ofBytes(target)).view()],
+      )
+    }
+    drop run Snapshot.verify(snapshot, Option<&[u8]>.none())
+    if differs {
+      fail run Problem.of(
+        Reason.NotReproduced,
+        &[(run Line.ofBytes(target)).view(), " did not rebuild the cross-built bytes"],
+      )
+    }
+    run FileSystem.removeFile(&ir)
+    let version = run FileSystem.readFile(&run Output.below(cross, b"version.txt"))
+    let compilerSha256 = run Digest.ofFile(&compiler)
+    let mut receipt = Record.make()
+    run receipt.raw(b"{")
+    run receipt.field(b"schemaVersion")
+    run receipt.decimal(2)
+    run receipt.field(b"status")
+    run receipt.string(b"passed")
+    run receipt.field(b"target")
+    run receipt.string(target)
+    run receipt.field(b"profile")
+    run receipt.raw(b"{\"optimization\":\"speed\",\"debug\":false,\"profileGuided\":")
+    run receipt.boolean(profileGuided)
+    run receipt.raw(b"}")
+    run receipt.field(b"inputs")
+    run receipt.raw(b"{")
+    run receipt.field(b"sourceCommit")
+    run receipt.string(inputs.sourceCommit.asSlice())
+    run receipt.field(b"normalizedDigest")
+    run receipt.string(inputs.normalizedDigest.asSlice())
+    run receipt.field(b"archiveSha256")
+    run receipt.string(inputs.archiveSha256.asSlice())
+    run receipt.field(b"files")
+    run Receipt.writeFiles(&mut receipt, inputs.files.asSlice())
+    run receipt.field(b"projection")
+    match &inputs.projection {
+      Option<Provenance>.Some { value } => run Receipt.writeProvenance(&mut receipt, &value)
+      Option<Provenance>.None => run receipt.raw(b"null")
+    }
+    run receipt.raw(b"}")
+    run receipt.field(b"origin")
+    run receipt.string(b"linux-cross-target-ir-fixpoint")
+    run receipt.field(b"producer")
+    run receipt.raw(b"{\"generation\":\"N1\",\"sha256\":")
+    run receipt.string(n1Sha256)
+    run receipt.raw(b"}")
+    run receipt.field(b"output")
+    run receipt.raw(b"{\"generation\":\"N2\",\"sha256\":")
+    run receipt.string(compilerSha256.asSlice())
+    run receipt.raw(b"}")
+    run receipt.field(b"fixpoint")
+    run receipt.raw(b"{")
+    run receipt.field(b"producerIrSha256")
+    run receipt.string(producerIr.asSlice())
+    run receipt.field(b"outputIrSha256")
+    run receipt.string(outputIr.asSlice())
+    run receipt.raw(b"}}\n")
+    run FileSystem.createFile(&run Output.below(output, b"chain-receipt.json"), receipt.view())
+    let candidate = run Output.below(output, b"candidate")
+    run FileSystem.createDirectory(&candidate)
+    let asset = run Pin.asset(target)
+    run Output.create(
+      &run Output.below(&candidate, asset.asSlice()),
+      (run FileSystem.readFile(&compiler)).asSlice(),
+      493,
+    )
+    let mut receiptName = run Bytes.copy(b"chain-receipt-")
+    run receiptName.append(target)
+    run receiptName.append(b".json")
+    run FileSystem.createFile(&run Output.below(&candidate, receiptName.asSlice()), receipt.view())
+    let mut tag = run Bytes.copy(b"v")
+    run tag.append(trimmed(version.asSlice()))
+    let pin = run Seed.candidate(receipt.view(), runId.asSlice(), tag.asSlice())
+    let mut pinName = run Bytes.copy(b"native-seed-")
+    run pinName.append(target)
+    run pinName.append(b".json")
+    run FileSystem.createFile(
+      &run Output.below(&candidate, pinName.asSlice()),
+      (run pin.encode()).asSlice(),
+    )
+  }
+
+  /// Trains the profile the release compilers are optimized by, as rustc's release builds are,
+  /// and writes it to `compiler.profdata` in the new directory `output`.
+  ///
+  /// # Details
+  ///
+  /// `compiler` builds an instrumented compiler from `snapshot` with the release profile
+  /// (`SILK_PROFILE_GENERATE`). The instrumented compiler then checks a restored copy of the
+  /// snapshot's compiler package from a cold start, and emits the compiler's LLVM IR, recording a
+  /// profile of both; `llvm-profdata`, beside `SILK_CLANG`, merges them. Neither training run uses
+  /// Clang, and the snapshot is never written.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.StageFailed`] naming a failed build, training run or merge, and
+  ///   [`Reason.Usage`] when no `llvm-profdata` is beside `SILK_CLANG`.
+  /// - `FileError`. `HostInputError`. `OutOfMemoryError`.
+  pub effect fn train(compiler: &Path, snapshot: &Path, output: &Path) -> ()
+    ! Problem | FileError | HostInputError | OutOfMemoryError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    let clang = run clangFromEnvironment()
+    let clangPath = run HostName.fromBytes(clang.asSlice())
+    let profdata = match move run Path.parent(&clangPath) {
+      Option<Path>.Some { value } => run named(
+        &value,
+        b"llvm-profdata",
+        executableSuffix(hostTargetName()),
+      )
+      Option<Path>.None => run Path.fromBytes(b"/llvm-profdata")
+    }
+    if !(run FileMode.of(&profdata)).executable() {
+      fail run Problem.of(
+        Reason.Usage,
+        &["no llvm-profdata beside ", (run Line.ofBytes(clang.asSlice())).view()],
+      )
+    }
+    drop run Snapshot.verify(snapshot, Option<&[u8]>.none())
+    run create(output)
+    let profiles = run Output.below(output, b"profiles")
+    run FileSystem.createDirectory(&profiles)
+    let profilesName = run HostName.toBytes(&profiles)
+    let evidence = Option<&Path>.some(output)
+    let instrumented = run Output.below(output, b"instrumented")
+    let mut stages = List<Stage>.make()
+    let mut build = run (run Compilation.release(
+      &run Output.below(snapshot, b"compiler/silk.toml"),
+      &instrumented,
+      &run Output.below(snapshot, b"stdlib"),
+      Option<&[u8]>.none(),
+      b"final",
+    )).prepare(compiler)
+    run environment(&mut build, Option<&[u8]>.some(clang.asSlice()))
+    run build.resolve.setBytes("SILK_PROFILE_GENERATE", profilesName.asSlice())
+    run build.compile.setBytes("SILK_PROFILE_GENERATE", profilesName.asSlice())
+    run lane(&mut stages, "instrumented", &mut build, evidence)
+    run removeBuildState(output)
+    if firstFailure(stages.asSlice()).length == usize.ZERO {
+      // A cold check of the compiler package, in a restored copy so the snapshot stays unwritten.
+      let training = run Output.below(output, b"training")
+      drop run Snapshot.restore(snapshot, &training)
+      let trainingCompiler = run Output.below(&training, b"compiler")
+      let mut checking = run Run.make(&instrumented, &trainingCompiler)
+      run checking.add(&["check", "--stdlib", "../stdlib", "--progress", "never"])
+      run checking.inheritExcept(&["SDKROOT"])
+      run profileFile(&mut checking, &profiles, b"check-%p.profraw")
+      run stages.append(run Stage.measure("train-check", &mut checking, evidence))
+
+      // The compiler's own IR.
+      let mut emitting = run (run Compilation.release(
+        &run Output.below(snapshot, b"compiler/silk.toml"),
+        &run Output.below(output, b"training.ll"),
+        &run Output.below(snapshot, b"stdlib"),
+        Option<&[u8]>.none(),
+        b"llvm-ir",
+      )).prepare(&instrumented)
+      run environment(&mut emitting, Option<&[u8]>.none())
+      run profileFile(&mut emitting.resolve, &profiles, b"emit-%p.profraw")
+      run profileFile(&mut emitting.compile, &profiles, b"emit-%p.profraw")
+      run lane(&mut stages, "train-emit", &mut emitting, evidence)
+    }
+    if firstFailure(stages.asSlice()).length == usize.ZERO {
+      let raw = run FileSystem.listDirectory(&profiles)
+      let listed = raw.asSlice()
+      let mut merging = run Run.inheriting(&profdata, output)
+      run merging.add(&["merge", "-o"])
+      run merging.path(&run Output.below(output, b"compiler.profdata"))
+      let mut at = usize.ZERO
+      while at < listed.length {
+        run merging.path(&listed[at].path)
+        at = at + usize.ONE
+      }
+      run stages.append(run Stage.measure("merge", &mut merging, evidence))
+    }
+    run report(stages.asSlice())
+    let failed = firstFailure(stages.asSlice())
+    if failed.length > usize.ZERO {
+      fail run Problem.of(
+        Reason.StageFailed,
+        &[(run Line.ofBytes(failed)).view(), " failed while training the compiler profile"],
+      )
+    }
+  }
+}
+
+// The `SILK_CLANG` the release builds link with.
+effect fn clangFromEnvironment() -> Bytes
+  ! Problem | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator {
+  return match move run HostInput.variableNamed("SILK_CLANG") {
+    Option<Bytes>.Some { value } if value.length() > usize.ZERO => move value
+    _ => {
+      fail run Problem.of(Reason.Usage, &["SILK_CLANG must name the Clang to build with"])
+    }
+  }
+}
+
+// Gives a compilation's runs the task's environment without `SDKROOT`, and `SILK_CLANG` when
+// `clang` names one.
+effect fn environment(commands: &mut Commands, clang: Option<&[u8]>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run commands.resolve.inheritExcept(&["SDKROOT", "SILK_CLANG"])
+  run commands.compile.inheritExcept(&["SDKROOT", "SILK_CLANG"])
+  if let Option<&[u8]>.Some { value } = clang {
+    run commands.resolve.setBytes("SILK_CLANG", value)
+    run commands.compile.setBytes("SILK_CLANG", value)
+  }
+}
+
+// Sets the raw profile file a training run writes.
+effect fn profileFile(command: &mut Run, profiles: &Path, name: &[u8]) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let file = run HostName.toBytes(&run Output.below(profiles, name))
+  run command.setBytes("LLVM_PROFILE_FILE", file.asSlice())
+}
+
+// Resolves and then compiles one compilation, as stages `<name>-resolve` and `<name>`.
+effect fn lane(
+  stages: &mut List<Stage>,
+  name: string,
+  commands: &mut Commands,
+  evidence: Option<&Path>,
+) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  let mut resolveName = run String.copy(name)
+  run resolveName.append("-resolve")
+  let resolved = run Stage.measure(resolveName.view(), &mut commands.resolve, evidence)
+  let ok = resolved.succeeded()
+  run stages.append(move resolved)
+  if ok {
+    run stages.append(run Stage.measure(name, &mut commands.compile, evidence))
+  }
+}
+
+// The name of the first stage that did not succeed, or nothing.
+fn firstFailure(stages: &[Stage]) -> &[u8] {
+  let mut at = usize.ZERO
+  while at < stages.length {
+    if !stages[at].succeeded() {
+      return stages[at].name.asSlice()
+    }
+    at = at + usize.ONE
+  }
+  return b""
+}
+
+// Prints one summary line for each stage, and a failed stage's last 120 lines of standard error.
+effect fn report(stages: &[Stage]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut at = usize.ZERO
+  while at < stages.length {
+    let stage = &stages[at]
+    let mut line = Record.make()
+    run line.raw(stage.name.asSlice())
+    run line.raw(b": exit ")
+    match stage.exitCode {
+      Option<i32>.Some { value } => run line.signed(i32.toI64(value))
+      Option<i32>.None => run line.raw(b"none")
+    }
+    run line.raw(b", ")
+    run line.decimal(stage.wallTimeMs)
+    run line.raw(b" ms, peak RSS ")
+    run line.decimal(stage.peakRssKiB |> Option<u64>.unwrapOr(0))
+    run line.raw(b" KiB")
+    run Line.complain((run Line.ofBytes(line.view())).view())
+    if !stage.succeeded() {
+      if let Option<Bytes>.Some { value } = &stage.error {
+        run Line.complain((run Line.ofBytes(value.asSlice())).view())
+      }
+      let mut header = run Bytes.copy(b"--- ")
+      run header.append(stage.name.asSlice())
+      run header.append(b" stderr (last 120 lines) ---")
+      run Line.complain((run Line.ofBytes(header.asSlice())).view())
+      run Line.complain((run Line.ofBytes(stage.tail(120))).view())
+    }
+    at = at + usize.ONE
+  }
+}
+
+// Removes the compiler's incremental state beside the outputs: each `*.units` directory and
+// `*.symbols` file.
+effect fn removeBuildState(output: &Path) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  let entries = run FileSystem.listDirectory(output)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let name = match listed[at].path.name() {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    if endsWith(name, b".units") {
+      run FileSystem.removeDirectoryRecursively(&listed[at].path)
+    } else if endsWith(name, b".symbols") {
+      run FileSystem.removeFile(&listed[at].path)
+    }
+    at = at + usize.ONE
+  }
+}
+
+// Whether `text` ends with `suffix`.
+fn endsWith(text: &[u8], suffix: &[u8]) -> bool {
+  return text.length >= suffix.length
+    && Slice.view<u8>(text, text.length - suffix.length, suffix.length) == suffix
+}
+
+// Makes the new directory `output`.
+effect fn create(output: &Path) -> ()
+  ! Problem | FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  if run FileSystem.exists(output) {
+    fail run Problem.of(Reason.Placement, &["the output directory must not exist"])
+  }
+  run FileSystem.createDirectoriesRecursively(output)
+}
+
+// `.exe` for a Windows target, or nothing.
+fn executableSuffix(target: &[u8]) -> &'static [u8] {
+  if target == b"x86_64-pc-windows-msvc" {
+    return b".exe"
+  }
+  return b""
+}
+
+// The host's target name, for the suffix of a host program.
+fn hostTargetName() -> &'static [u8] {
+  if HostName.windows() {
+    return b"x86_64-pc-windows-msvc"
+  }
+  return b""
+}
+
+// `<directory>/<name><suffix>`.
+effect fn named(directory: &Path, name: &[u8], suffix: &[u8]) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut file = run Bytes.copy(name)
+  run file.append(suffix)
+  return run Output.below(directory, file.asSlice())
+}
+
+// `parts` joined.
+effect fn joined(parts: &[&[u8]]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = Bytes.make()
+  let mut at = usize.ZERO
+  while at < parts.length {
+    run text.append(parts[at])
+    at = at + usize.ONE
+  }
+  return move text
+}
+
+// `text` without white space at its end.
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut end = text.length
+  while end > usize.ZERO
+    && (text[end - usize.ONE] == 10 || text[end - usize.ONE] == 13 || text[end - usize.ONE] == 32) {
+    end = end - usize.ONE
+  }
+  return Slice.view<u8>(text, usize.ZERO, end)
+}

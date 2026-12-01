@@ -1,0 +1,368 @@
+//! Checks TRACE-001 of `reference/tracing.md`: with no reachable provider, tracing and metric
+//! observations emit no code. Each fixture under `compiler/fixtures/trace-off` is built twice at
+//! the same source and output paths, as written and with its observations erased, for native
+//! objects and WebAssembly modules in debug and release, and the two artifacts must be identical.
+//! A WebAssembly module also runs through `stdlib/host/wasm-runner.mjs`. For the tracing fixture,
+//! the reached MIR, the object symbol map and the artifact must hold no tracing code at all.
+//!
+//! Each fixture, target and profile is one cached build step, so the eight pairs run concurrently
+//! and a pair reruns only when the compiler, its Clang, the standard library, the fixture, the
+//! WebAssembly host or the `ci/src` source that judges it changed.
+
+import checks.Erasure { Erasure }
+import checks.Host { Host }
+import Run { Run }
+import silk.build.graph { Build, BuildError }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread_native { NativeThread }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput }
+import silk.text.string { String }
+import silk.num.usize
+
+/// The output of a pair's step: one line naming the pair, whether its artifacts are identical,
+/// and their sizes.
+pub const VERDICT: string<'static> = "verdict.txt"
+
+/// The fixtures, each with the observations it erases.
+pub enum Fixture {
+  /// `manual.silk`: spans, events, attributes, `@trace` and one metric, each on a line marked
+  /// `// observation`. Its reached MIR and artifacts are also searched for tracing code.
+  Trace,
+  /// `meter-main.silk`: metric updates under a provided tracer, on lines starting `  Metric.`.
+  Metric,
+}
+
+/// One pair of builds of a fixture: as written and erased, for one target and profile.
+pub struct TraceOffPair {
+  /// The programs and directories of the check.
+  pub host: Host,
+  /// The fixture.
+  pub fixture: Fixture,
+  /// Whether the pair targets WebAssembly rather than a native object.
+  pub wasm: bool,
+  /// Whether the pair builds with `--optimization speed --debug false` rather than
+  /// `--optimization none --debug true`.
+  pub release: bool,
+}
+
+/// The check of TRACE-001.
+pub struct TraceOff {}
+
+fn contains(text: &[u8], needle: &[u8]) -> bool {
+  let mut at = usize.ZERO
+  while at + needle.length <= text.length {
+    if Slice.view<u8>(text, at, needle.length) == needle {
+      return true
+    }
+    at = at + 1
+  }
+  return false
+}
+
+// Whether a line of `text` starts with `prefix`.
+fn hasLine(text: &[u8], prefix: &[u8]) -> bool {
+  let mut start = usize.ZERO
+  while start < text.length {
+    if text.length - start >= prefix.length
+      && Slice.view<u8>(text, start, prefix.length) == prefix {
+      return true
+    }
+    while start < text.length && text[start] != '\n' {
+      start = start + 1
+    }
+    start = start + 1
+  }
+  return false
+}
+
+impl Fixture {
+  /// The fixture's file below `compiler/fixtures/trace-off`.
+  pub fn file(self: Self) -> string<'static> {
+    return match self {
+      Fixture.Trace => "manual.silk"
+      Fixture.Metric => "meter-main.silk"
+    }
+  }
+
+  /// The name a report gives the fixture.
+  pub fn name(self: Self) -> string<'static> {
+    return match self {
+      Fixture.Trace => "trace"
+      Fixture.Metric => "metric"
+    }
+  }
+
+  /// `text`, the fixture's source, with its observations erased.
+  pub effect fn erased(self: Self, text: &[u8]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return match self {
+      Fixture.Trace => run Erasure.observations(text)
+      Fixture.Metric => run Erasure.meter(text)
+    }
+  }
+}
+
+impl TraceOff {
+  /// What tracing code survived in a traced build without a provider: in `reached`, its reached
+  /// MIR, a function of `silk/trace` or an ambient slot; in `symbols`, a native object's symbol
+  /// map, a `silk/trace` symbol, or no symbol at all; and in `artifact`, a `silk/trace` or
+  /// `silk.trace` name. Answers one line for each survivor, none when nothing survived.
+  pub effect fn survivors(reached: &[u8], symbols: Option<&[u8]>, artifact: &[u8]) -> List<String>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut found = List<String>.make()
+    if hasLine(reached, b"fn silk/trace/") || hasLine(reached, b"fn silk/trace.") {
+      run found.append(run String.copy("a function of silk/trace survived in the reached MIR"))
+    }
+    if contains(reached, b" = ambientSlot") {
+      run found.append(run String.copy("an ambient slot survived in the reached MIR"))
+    }
+    if let Option<&[u8]>.Some { value } = symbols {
+      if value.length == 0 {
+        run found.append(run String.copy("the object symbol map is empty"))
+      }
+      if contains(value, b"silk:silk/trace") {
+        run found.append(run String.copy("a tracing symbol survived in the object symbol map"))
+      }
+    }
+    if contains(artifact, b"silk/trace/") || contains(artifact, b"silk/trace.")
+      || contains(artifact, b"silk.trace/")
+      || contains(artifact, b"silk.trace.") {
+      run found.append(run String.copy("a tracing name survived in the artifact"))
+    }
+    return move found
+  }
+
+  /// Builds every pair of both fixtures with the compiler `compiler` and the Clang `clang`, both
+  /// written relative to the directory the task was typed in, prints one line for each pair, and
+  /// fails when a pair differs or tracing code survived.
+  ///
+  /// # Errors
+  ///
+  /// [`TaskError`] when a build or a WebAssembly run fails, a pair differs, or tracing code
+  /// survived.
+  pub effect fn check(compiler: string, clang: string) -> ()
+    ! BuildError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    if String.byteLength(clang) == 0 {
+      run Task.abort("this task needs --clang, the Clang the compiler under test links with")
+    }
+    let host = run Host.locate(compiler, clang, true)
+    let mut build = run Build.make()
+    let fixtures: [Fixture; 2] = [Fixture.Trace, Fixture.Metric]
+    let mut at = usize.ZERO
+    while at < 4 * fixtures.length {
+      let step = run Step.register(
+        TraceOffPair {
+          host: run host.copy(),
+          fixture: fixtures[at / 4],
+          wasm: at % 4 >= 2,
+          release: at % 2 == 1,
+        },
+      )
+      let current = move build
+      build = run current.addStep(move step, VERDICT)
+      at = at + 1
+    }
+    let configured = Build.parallelism(move build, NativeThread.processorCount())
+    let built = run configured.compile()
+    let mut out = StdoutWriter.make()
+    let artifacts = built.artifacts.asSlice()
+    at = usize.ZERO
+    while at < artifacts.length {
+      let verdict = run FileSystem.readFile(&artifacts[at].path)
+      run Writer.writeAll(verdict.asSlice()) |> Effect.provideMut<Writer>(&mut out)
+      at = at + 1
+    }
+  }
+}
+
+impl TraceOffPair {
+  // The pair's name in a report, such as `trace native debug`.
+  effect fn name(self: &Self) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut name = run String.copy(self.fixture.name())
+    run name.append(
+      if self.wasm {
+        " wasm"
+      } else {
+        " native"
+      },
+    )
+    run name.append(
+      if self.release {
+        " release"
+      } else {
+        " debug"
+      },
+    )
+    return move name
+  }
+
+  // The flags of `dump mir` for this pair: the standard library, the profile and the target.
+  effect fn mirFlags(self: &Self, into: &mut Run) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run into.text("--stdlib")
+    run into.text((run self.host.path("stdlib")).view())
+    if self.release {
+      run into.add(&["--optimization", "speed", "--debug", "false"])
+    } else {
+      run into.add(&["--optimization", "none", "--debug", "true"])
+    }
+    if self.wasm {
+      run into.add(&["--target", "wasm32-unknown-unknown"])
+    }
+  }
+
+  // Builds `main.silk` in `work` into `work/artifact`, runs a WebAssembly module, and answers the
+  // artifact's bytes. With `inspect`, it also fails when tracing code survived.
+  effect fn variant(self: &Self, work: &String, inspect: bool) -> Bytes
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut main = run String.copy(work.view())
+    run main.append("/main.silk")
+    let mut artifact = run String.copy(work.view())
+    run artifact.append("/artifact")
+    let mut build = run self.host.command(self.host.compiler.view(), work.view())
+    run build.add(&["build", main.view(), "-o", artifact.view()])
+    run self.mirFlags(&mut build)
+    if self.wasm {
+      run build.add(&["--backend", "direct"])
+    } else {
+      run build.add(&["--clang", self.host.clang.view(), "--emit", "object"])
+    }
+    drop run build.succeed("building the fixture")
+    if self.wasm {
+      let mut launch = run self.host.command(self.host.node.view(), work.view())
+      run launch.text((run self.host.path("stdlib/host/wasm-runner.mjs")).view())
+      run launch.text(artifact.view())
+      drop run launch.succeed("running the WebAssembly module")
+    }
+    let bytes = run FileSystem.readFile(&run Path.make(artifact.view()))
+    if inspect {
+      let mut dump = run self.host.command(self.host.compiler.view(), work.view())
+      run dump.add(&["dump", "mir", "--all", main.view()])
+      run self.mirFlags(&mut dump)
+      let reached = run dump.succeed("dumping the reached MIR")
+      let mut symbols = Bytes.make()
+      if !self.wasm {
+        let mut map = run String.copy(artifact.view())
+        run map.append(".symbols")
+        symbols = run FileSystem.readFile(&run Path.make(map.view()))
+      }
+      let survived = run TraceOff.survivors(
+        reached.stdout.asSlice(),
+        if self.wasm {
+          Option<&[u8]>.none()
+        } else {
+          Option<&[u8]>.some(symbols.asSlice())
+        },
+        bytes.asSlice(),
+      )
+      if survived.length() > 0 {
+        let mut message = run self.name()
+        run message.append(": ")
+        run message.append(survived.asSlice()[0].view())
+        fail TaskError { message: move message, status: 1 }
+      }
+    }
+    return move bytes
+  }
+
+  // Builds both variants in a scratch directory and answers the pair's verdict line.
+  effect fn judge(self: &Self) -> String
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut fixture = run String.copy("compiler/fixtures/trace-off/")
+    run fixture.append(self.fixture.file())
+    let source = run FileSystem.readFile(
+      &run Path.make((run self.host.path(fixture.view())).view()),
+    )
+    let scratch = run self.host.scratch("silk-trace-off-")
+    let work = match Path.view(&scratch.path) {
+      Option<string>.Some { value } => run String.copy(value)
+      Option<string>.None => run Task.abort("the scratch directory's path is not UTF-8")
+    }
+    let mut main = run String.copy(work.view())
+    run main.append("/main.silk")
+    let mainPath = run Path.make(main.view())
+    run FileSystem.writeFile(&mainPath, source.asSlice())
+    let traced = run self.variant(&work, self.fixture == Fixture.Trace)
+    run FileSystem.writeFile(&mainPath, (run self.fixture.erased(source.asSlice())).asSlice())
+    let control = run self.variant(&work, false)
+    run FileSystem.releaseIgnored(move scratch)
+    let mut verdict = run self.name()
+    let identical = traced.asSlice() == control.asSlice()
+    run verdict.append(
+      if identical {
+        ": identical"
+      } else {
+        ": different"
+      },
+    )
+    run verdict.append(" (control ")
+    run appendCount(&mut verdict, control.length())
+    run verdict.append(" bytes, traced ")
+    run appendCount(&mut verdict, traced.length())
+    run verdict.append(" bytes)")
+    if !identical {
+      run verdict.append(": an observation without a provider emitted code")
+      fail TaskError { message: move verdict, status: 1 }
+    }
+    run verdict.append("\n")
+    return move verdict
+  }
+}
+
+effect fn appendCount(text: &mut String, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value >= 10 {
+    run appendCount(&mut text.*, value / 10)
+  }
+  run text.append(String.slice("0123456789", value % 10, 1))
+}
+
+impl Step for TraceOffPair {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-trace-off")
+    run self.host.keyHarness(&mut key.*)
+    run key.text((run self.name()).view())
+    run self.host.keyCompiler(&mut key.*)
+    run self.host.keyStdlib(&mut key.*)
+    let mut fixture = run String.copy("compiler/fixtures/trace-off/")
+    run fixture.append(self.fixture.file())
+    run key.file(&run Deferred<Path>.external((run self.host.path(fixture.view())).view()))
+    if self.wasm {
+      run self.host.keyWasmHost(&mut key.*)
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let verdict = run self.judge() |> Effect.provideMut<FileSystem>(&mut files)
+    run make.write(VERDICT, verdict.ownedUtf8Bytes())
+  }
+
+  fn memory(self: &Self) -> u64 {
+    return 1073741824
+  }
+}

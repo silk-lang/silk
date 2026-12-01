@@ -92,8 +92,9 @@ and Crypt32. Local evidence is in `.scratch/windows-trust-native/`.
 `NativeHttp` now uses this ROOT provider by default on Windows. An explicit PEM bundle or
 `SSL_CERT_FILE` replaces it; relative environment paths resolve against the native working
 directory. The same HTTP, TLS, certificate, and socket implementations handle the request.
-`run-https.ps1` creates a temporary CA and a separate server certificate, without modifying any
-system store, then starts an independent local OpenSSL TLS 1.3 server. The actual Silk fixture
+The `programs` group of `silk task windows verify` creates a temporary CA and a separate server
+certificate, without modifying any system store, then starts an independent local OpenSSL TLS 1.3
+server. The actual Silk fixture
 passed an HTTP request through both an absolute Windows PEM path and relative `SSL_CERT_FILE`.
 The default system roots reject that unrelated issuer with the structured `NoIssuer` reason.
 An initial fixture with a CA certificate as its leaf was correctly rejected with

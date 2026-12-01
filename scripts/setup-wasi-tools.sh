@@ -6,12 +6,18 @@ if [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
   exit 1
 fi
 destination=${1:-.scratch/wasi-tools}
+# A restored install is reused; the CI cache is keyed on this file, so any pin change misses it.
+if [ -x "$destination/wasmtime" ] && [ -x "$destination/wasm-tools" ] &&
+  [ -f "$destination/wasi_snapshot_preview1.command.wasm" ] && [ -f "$destination/wasi_snapshot_preview1.reactor.wasm" ]; then
+  printf 'WASI tools already installed in %s\n' "$destination"
+  exit 0
+fi
 mkdir -p "$destination"
 temporary=$(mktemp -d "$destination/.download.XXXXXX")
 trap 'rm -rf "$temporary"' EXIT
 fetch() {
   local url=$1 name=$2 digest=$3
-  curl --fail --location --retry 3 "$url" -o "$temporary/$name"
+  curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 "$url" -o "$temporary/$name"
   echo "$digest  $temporary/$name" | sha256sum -c -
 }
 fetch https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasmtime-v50.0.0-x86_64-linux.tar.xz wasmtime.tar.xz 77c19ee0437991f9ac7837b9c269d9c7076744f85dad263fea5214cc2723c7ff

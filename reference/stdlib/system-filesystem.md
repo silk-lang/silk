@@ -923,12 +923,13 @@ Returns the direct children of the directory at `path`, sorted by path bytes.
 The listing does not include children of children. Each entry owns its path, so you can keep
 it after you drop the list. An entry that is a symbolic link has the kind
 [`FileSystem.symbolicLink`](#FileSystem.impl.symbolicLink), whatever it points to. A socket, named pipe or device has the
-kind [`FileSystem.specialFile`](#FileSystem.impl.specialFile).
+kind [`FileSystem.specialFile`](#FileSystem.impl.specialFile). A child that another process removes while the listing runs
+may be left out, and its removal does not make the listing fail.
 
 #### Errors
 
-- `FileError` with reason `NotFound`, `WrongType` (for a file), or another reason from the
-  provider.
+- `FileError` with reason `NotFound` if nothing exists at `path`, `WrongType` (for a file),
+  or another reason from the provider.
 - `OutOfMemoryError` if the `Allocator` cannot supply the list.
 
 <a id="FileSystem.createDirectory"></a>

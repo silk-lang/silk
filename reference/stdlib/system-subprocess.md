@@ -675,7 +675,9 @@ The child gets the arguments and the environment of `request`, and its working d
 the parent's when it has none. Each descriptor slot gets what [`SpawnOptions.setStdio`](#SpawnOptions.impl.setStdio) set.
 On POSIX, the child starts with every signal unblocked and with the default action for each
 signal that can be caught. On Windows, a non-detached child joins a kill-on-close Job object
-so unexpected parent exit cleans up its process tree.
+so unexpected parent exit cleans up its process tree, and starts in the working directory's
+normal Win32 name, such as `C:\work`, never the `\\?\` form, so the child reads back a
+directory every Windows program accepts.
 
 A failure to start, such as a program that does not exist, is an error of this call; no
 child is left.

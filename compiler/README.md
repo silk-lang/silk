@@ -9,7 +9,6 @@ compiles it again.
 | `src/` | Compiler source. `main.silk` is the entry point; `lexer/`, `parser/`, `hir/`, `semantic/`, `backend/` (MIR, layout, LLVM text), `diagnostic/`, `format/`, `documentation/`, `driver/` |
 | `conformance/` | Native conformance programs and runners |
 | `fixtures/` | Test inputs |
-| `scripts/` | Build, release and verification scripts used by CI |
 | `profiling/` | Measurements of the compiler's generated code |
 | `native-seed.json` | The pinned seed compiler used to build N1 |
 | `silk.toml` | Package manifest |
@@ -33,10 +32,11 @@ LSP clients must include manifest documents in their selector, for example
 `{ scheme: "file", language: "toml", pattern: "**/silk.toml" }`, alongside their Silk selector.
 No editor client implementation is maintained in this repository.
 
-Verify the schema's official metaschema, tracked manifests and boundary fixtures with:
+Verify the schema's official metaschema, tracked manifests and boundary fixtures, together with
+the JSON Schema Test Suite, with:
 
 ```sh
-integration/json-schema-conformance/check-json-schema --manifest-schema
+silk task --manifest-path ci/silk.toml --stdlib stdlib conformance json-schema --compiler /path/to/silkc --clang /path/to/clang
 ```
 
 ## Edit replay
@@ -96,34 +96,36 @@ in it.
 
 ### Replay budgets
 
-The `incremental` CI job replays both scripts and checks each step against
-`fixtures/replay/budgets.json` with `.github/scripts/check-replay-budgets.mjs`. An edit fails its
-budget when it runs more units or marks more outdated than the step allows, or when its demands
-exceed the allowed fraction of the initial check's. Those demands are the fixed cost of an
-update: the recheck walks every root again and hits nearly every unit it reaches. `update-us` is
-capped too, and the compiler script's rejection counts must match. The same job runs the
-standard library script with `--differential` and replays every corpus program with
-`.github/scripts/replay-corpus.mjs`, which adds a comment to each `main.silk` and removes it again
-and requires both stores to agree. The compiler replay runs without `--differential`, since two
-compiler stores need more memory than a CI runner has. The long standard library script's
-entry has a `retention` budget instead: its `answers` and `mir-functions` may not grow from step
-2 to the last step, so what an edit replaces is released and a long session stays the same size.
+The `incremental` CI job replays both scripts and judges each log against
+`fixtures/replay/budgets.toml` with the `replay budgets` task of the `ci` package:
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib replay budgets --workspace stdlib <log>
+```
+
+An edit fails its budget when it runs more units or marks more outdated than the step allows,
+or when its demands exceed the allowed fraction of the initial check's. Those demands are the
+fixed cost of an update: the recheck walks every root again and hits nearly every unit it
+reaches. Verified and unchanged counts are floors, and the compiler script's rejection counts
+must match. `update-us` and `check-us` are printed and never judged: they are wall-clock times.
+The same job runs the standard library script with `--differential`, which must report
+`differences=0` at every step, and replays every corpus program with the `replay corpus` task,
+which adds a comment to each `main.silk` and removes it again, concurrently and cached under
+`build/ci/replay-corpus`, and requires both stores to agree. The compiler replay runs without
+`--differential`, since two compiler stores need more memory than a CI runner has. The long
+standard library script's entry has a `retention` budget instead: its `answers` and
+`mir-functions` may not grow from step 2 to the last step, so what an edit replaces is released
+and a long session stays the same size.
 
 Most of what an edit marks outdated is the edited module's fanout: every unit that reads it,
 directly or through another unit, marked and then verified. New code that uses the module adds
-to it, so each entry measures it once, on a trivia edit (its `fanout` step), and budgets the
-module's other edits with `outdatedOverFanout`: how many more units than the trivia edit's
-limit the edit's kind may mark, or fewer when negative. Those offsets move only when the compiler's
-invalidation does, and stay exact.
-
-The fanout step's limit is a base in the top-level `fanout` object plus the ledger in
-`fixtures/replay/fanout/`. When a change adds code that reads the module and the trivia step
-fails, add one file of your own there, such as `fanout/zip-reader.txt`, with a line
-`stdlib +5` (or `compiler +5`) and a comment naming the code that added the units; the check
-prints the exact line. Each change writes its own file, so two branches never conflict, and
-their increases add up when both merge. A line may be negative to tighten the limit after a
-change that removes readers. Now and then a change of its own folds the ledger: it adds the
-files' sum to the base and deletes them.
+to it, so each entry measures it on a trivia edit (its `fanout` step), which is bounded only by a
+`ceiling`: a fraction of the initial check's `graph-units`, about three times the measured one.
+Adding modules that read the module therefore never needs a budget change, while an edit that
+invalidates a large part of the workspace fails. The module's other edits are budgeted with
+`outdated-over-fanout`: how many more units than the fanout step marked in the same log the
+edit's kind may mark, or fewer when negative. Those offsets move only when the compiler's
+invalidation does; each is the measured difference plus 10 units, so ordinary drift passes.
 
 The budgets allow twice the measured units (at least 20 more) and about two and a half times
 the largest measured demand fraction. When a change moves a step's numbers for a good reason, replay the
@@ -159,6 +161,52 @@ check while every MIR answer it read is current. The escape check is one whole-p
 an edit that changes any MIR answer it reached (a trivia edit moves site labels) runs it again,
 and it is most of what a recheck costs.
 
+### Edit latency benchmark
+
+`bench edits` times the commands of an edit loop after one edit to a package: `silk build`,
+`silk check` and `silk test`. It reports the cold run, the first edit after it and the edits
+after that side by side, for the kinds of edit `leaf`, `large`, `std` (generic standard-library
+code), `signature` (a parameter renamed), `field` (an optional public field added), `comment`,
+`lines` (lines added above code) and `test`.
+CI does not run it and it asserts nothing about time: run it by hand before and after a change
+that claims to make an edit loop faster, on the same quiet machine, and compare the reports.
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib bench edits \
+  --compiler build/silkc --clang "$(command -v clang)" --packages silk-tool
+```
+
+It copies the workspace (`--workspace`, the current directory by default) and its standard
+library into `--work` (`/tmp/silk-edit-benchmark`, removed first), so the checkout is never
+edited, and runs every command with `SILK_CACHE_MODE=workspace`. `--packages` picks from
+`silk-compiler`, `silk-tool` and `the-conductor` (`--workspace examples/the-conductor --stdlib
+stdlib`), `--commands` from `build`, `check` and `test`, `--only` the edits, and `--later` how
+many edits follow the first (3). Each sample is one line of
+`<work>/samples.jsonl` and each run's output is in `<work>/logs`. The places it edits are listed
+in `ci/src/bench/EditSite.silk`; the task stops when a file no longer holds its line exactly once,
+and the place must move then. The whole matrix takes about 50 minutes on a 4-core machine, most of
+it in `silk test` on the compiler.
+
+### Incremental fuzzer
+
+`fuzz incremental` checks that an incremental build gives what a cold build gives. It copies a
+workspace, edits it at random for `--iterations` rounds (20), and after each round builds the
+package with the cache the earlier rounds left, sets that build's `build` directory aside and
+builds the same sources cold. The two must agree on the exit status, the diagnostics and the bytes
+of the executable; `--command check` compares status and diagnostics only. CI does not run it:
+run it after a change to the semantic cache, the build record or codegen units.
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib fuzz incremental \
+  --compiler build/silkc --clang "$(command -v clang)" --package silk-tool --iterations 30 --seed 7
+```
+
+`--seed` names one sequence of edits, so a failure can be run again. `--only` picks the edits
+from `comment`, `blank`, `literal`, `swap`, `rename`, `call`, `uncall` and `duplicate`;
+`--edit-stdlib` edits the standard library copy too, and `--keep-going` continues past a round
+whose builds disagree. Such a round is saved in `<work>/failures/round-<n>` with every round's
+edits up to it, both builds' status, executable digest and output, and the edited sources.
+
 ## Check roots
 
 The language server checks one module or one declaration at a time, through
@@ -168,7 +216,8 @@ its modules again through `checkModule` (plus `Semantic.checkForeignConflicts`) 
 compares the two by module, code and span. It writes one
 `silk-check-roots only=package|roots <module> <code> <start>-<end>` line per rejection
 only one side reached, then `silk-check-roots modules=<count> rejections=<count>
-differences=<count>`, and fails the check when they differ.
+differences=<count>`, and fails the check when they differ. The `ci` task `corpus check-roots`
+runs it on every corpus program, each as its own package.
 
 `SILK_VERIFY_MIR=1` enables the mechanical MIR checks used by CI. Use it when reproducing
 selfhost compilation failures: it checks compiler-placed drops before MIR compaction, independently
@@ -362,7 +411,7 @@ threads used (`cpu`, in percent) are counters. `build`, `check`, `test`, `run`, 
 and `task` take it. Every process of one command writes to the same file under one trace: the
 workspace members a build copies itself for, the copy that writes the semantic cache, and the
 compiler a workspace command starts for each member. A traced `check` does its work in its own
-process and asks no check server.
+process.
 
 `silkc compile --request` takes the same from the `trace` record of its compilation request
 (`CompilerTrace` in `silk.build.request`): the `file`, the `queries` threshold, and the `parent`,

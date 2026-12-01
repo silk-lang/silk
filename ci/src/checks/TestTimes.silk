@@ -1,0 +1,323 @@
+//! Reads a `silk test` log and holds each test to the time budget: a test should finish within
+//! 1 s on Linux CI, and one that takes 3 s or longer fails the check. The failing limit leaves
+//! headroom, so runner noise near the target does not fail CI.
+
+import Place
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StderrWriter, StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileError, FileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.num.u8
+import silk.num.usize
+import silk.text.string { String }
+
+/// The time a test should finish within: 1 s, in microseconds.
+pub const TARGET_MICROSECONDS: usize = 1000000
+
+/// The time at which a test fails the check: 3 s, in microseconds.
+pub const LIMIT_MICROSECONDS: usize = 3000000
+
+/// The timings a `silk test` log reports.
+pub struct TestTimes {
+  /// How many tests the log gives a time for.
+  pub measured: usize,
+  /// How many tests the summary line says ran, or none without a summary line.
+  pub executed: Option<usize>,
+  /// `name: N ms` for each test at or over the target and under the limit.
+  pub overTarget: List<Bytes>,
+  /// `name: N ms` for each test at or over the limit.
+  pub slow: List<Bytes>,
+}
+
+fn space(byte: u8) -> bool {
+  return byte == ' ' || byte == '\t'
+}
+
+fn digit(byte: u8) -> bool {
+  return byte >= '0' && byte <= '9'
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  return text.length >= prefix.length && Slice.view<u8>(text, 0, prefix.length) == prefix
+}
+
+fn rest(text: &[u8], from: usize) -> &[u8] {
+  return Slice.view<u8>(text, from, text.length - from)
+}
+
+// `text` without its leading and trailing spaces and tabs.
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  let mut end = text.length
+  while start < end && space(text[start]) {
+    start = start + 1
+  }
+  while end > start && (space(text[end - 1]) || text[end - 1] == '\r') {
+    end = end - 1
+  }
+  return Slice.view<u8>(text, start, end - start)
+}
+
+// The decimal number at the start of `text` and its length.
+fn number(text: &[u8], length: &mut usize) -> usize {
+  let mut value = usize.ZERO
+  let mut at = usize.ZERO
+  while at < text.length && digit(text[at]) {
+    value = value * 10 + (u8.toUsize(text[at]) - 48)
+    at = at + 1
+  }
+  length.* = at
+  return value
+}
+
+// `text` without ANSI color sequences, `ESC [ digits-and-semicolons m`.
+effect fn plain(text: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  let mut at = usize.ZERO
+  let mut start = usize.ZERO
+  while at < text.length {
+    if text[at] == 27 && at + 1 < text.length && text[at + 1] == '[' {
+      let mut end = at + 2
+      while end < text.length && (digit(text[end]) || text[end] == ';') {
+        end = end + 1
+      }
+      if end < text.length && text[end] == 'm' {
+        run out.append(Slice.view<u8>(text, start, at - start))
+        at = end + 1
+        start = at
+        continue
+      }
+    }
+    at = at + 1
+  }
+  run out.append(Slice.view<u8>(text, start, text.length - start))
+  return move out
+}
+
+effect fn appendDecimal(text: &mut Bytes, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value >= 10 {
+    run appendDecimal(&mut text.*, value / 10)
+  }
+  let digits: [u8; 1] = [usize.toU8(value % 10) + '0']
+  run text.append(&digits)
+}
+
+// `name: N ms`, in whole milliseconds.
+effect fn timing(name: &[u8], microseconds: usize) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run Bytes.copy(name)
+  run text.append(b": ")
+  run appendDecimal(&mut text, microseconds / 1000)
+  run text.append(b" ms")
+  return move text
+}
+
+impl TestTimes {
+  /// The timings of the `silk test` log `log`.
+  ///
+  /// # Details
+  ///
+  /// A line holding only `<file>::<test>` names a test; the next `PASS` or `FAIL` line gives its
+  /// time as `<1`, or a whole number of `ms` or `us`. The line `Tests N passed, N failed
+  /// (N cached, N executed, ...)` gives the number of tests that ran. Color sequences are
+  /// ignored.
+  pub effect fn read(log: &[u8]) -> TestTimes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let text = run plain(log)
+    let bytes = text.asSlice()
+    let mut times = TestTimes {
+      measured: 0,
+      executed: Option<usize>.none(),
+      overTarget: List<Bytes>.make(),
+      slow: List<Bytes>.make(),
+    }
+    let mut pending = Slice.view<u8>(bytes, 0, 0)
+    let mut start = usize.ZERO
+    while start < bytes.length {
+      let mut end = start
+      while end < bytes.length && bytes[end] != '\n' {
+        end = end + 1
+      }
+      let raw = Slice.view<u8>(bytes, start, end - start)
+      start = end + 1
+      let line = trimmed(raw)
+      if line.length == 0 {
+        continue
+      }
+
+      // `Tests 4 passed, 0 failed (0 cached, 4 executed, ...`
+      if startsWith(raw, b"Tests") && raw.length > 5 && space(raw[5]) {
+        let mut at: usize = 5
+        while at < raw.length && space(raw[at]) {
+          at = at + 1
+        }
+        let mut length = usize.ZERO
+        drop number(rest(raw, at), &mut length)
+        let after = rest(raw, at + length)
+        if length > 0 && startsWith(after, b" passed, ") {
+          let failed = rest(after, 9)
+          drop number(failed, &mut length)
+          let cached = rest(failed, length)
+          if length > 0 && startsWith(cached, b" failed (") {
+            let counts = rest(cached, 9)
+            drop number(counts, &mut length)
+            let executed = rest(counts, length)
+            if length > 0 && startsWith(executed, b" cached, ") {
+              let value = number(rest(executed, 9), &mut length)
+              if length > 0 && startsWith(rest(executed, 9 + length), b" executed,") {
+                times.executed = Option<usize>.some(value)
+              }
+            }
+          }
+        }
+        continue
+      }
+
+      // An indented `<file>::<test>` line names the next result's test.
+      let mut separated = false
+      let mut blank = false
+      let mut at = usize.ZERO
+      while at < line.length {
+        blank = blank || space(line[at])
+        separated = separated
+          || (line[at] == ':' && at + 1 < line.length && line[at + 1] == ':' && at > 0
+            && at + 2 < line.length)
+        at = at + 1
+      }
+      if raw.length > 0 && space(raw[0]) && separated && !blank {
+        pending = line
+        continue
+      }
+
+      // `PASS  <1 ms`, `PASS  323 us` or `FAIL  12 ms`.
+      if !(raw.length > 0 && space(raw[0])) || pending.length == 0 {
+        continue
+      }
+      let result = startsWith(line, b"PASS") || startsWith(line, b"FAIL")
+      if !result || line.length < 5 || !space(line[4]) {
+        continue
+      }
+      let mut cursor: usize = 4
+      while cursor < line.length && space(line[cursor]) {
+        cursor = cursor + 1
+      }
+      let mut amount = usize.ZERO
+      if startsWith(rest(line, cursor), b"<1") {
+        cursor = cursor + 2
+      } else {
+        let mut length = usize.ZERO
+        amount = number(rest(line, cursor), &mut length)
+        if length == 0 {
+          continue
+        }
+        cursor = cursor + length
+      }
+      let unitStart = cursor
+      while cursor < line.length && space(line[cursor]) {
+        cursor = cursor + 1
+      }
+      let unit = rest(line, cursor)
+      if cursor == unitStart || (unit != b"ms" && unit != b"us") {
+        continue
+      }
+      let microseconds = if unit == b"ms" {
+        amount * 1000
+      } else {
+        amount
+      }
+      times.measured = times.measured + 1
+      if microseconds >= LIMIT_MICROSECONDS {
+        run times.slow.append(run timing(pending, microseconds))
+      } else if microseconds >= TARGET_MICROSECONDS {
+        run times.overTarget.append(run timing(pending, microseconds))
+      }
+      pending = Slice.view<u8>(bytes, 0, 0)
+    }
+    return move times
+  }
+
+  /// Reads the logs at `paths`, warns for each test over the 1 s target with a GitHub annotation,
+  /// and fails when a test of any log took 3 s or longer, after listing every such test of every
+  /// log. It fails at once when a log gives no timing, or fewer or more timings than tests ran.
+  pub effect fn checkAll(paths: &[String]) -> ()
+    ! TaskError | FileError | HostInputError | OutOfMemoryError | WriterError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    let mut fast = true
+    let mut at = usize.ZERO
+    while at < paths.length {
+      if !run TestTimes.check(paths[at].view()) {
+        fast = false
+      }
+      at = at + 1
+    }
+    if !fast {
+      run Task.abort(
+        "tests took 3 s or longer; make each one cheaper as .agents/skills/test-audit/SKILL.md describes",
+      )
+    }
+  }
+
+  /// Reads the log at `path`, warns for each test over the 1 s target with a GitHub annotation,
+  /// prints each test that took 3 s or longer, and answers whether none did. It fails when the log
+  /// gives no timing, or fewer or more timings than tests ran.
+  pub effect fn check(path: string) -> bool
+    ! TaskError | FileError | HostInputError | OutOfMemoryError | WriterError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    let file = run Place.user(path)
+    let log = run FileSystem.readFile(&file)
+    let times = run TestTimes.read(log.asSlice())
+    let mut err = StderrWriter.make()
+    let over = times.overTarget.asSlice()
+    let mut at = usize.ZERO
+    while at < over.length {
+      run Writer.writeAll(b"::warning::Selfhost test over the 1 s target: ")
+        |> Effect.provideMut<Writer>(&mut err)
+      run Writer.writeAll(over[at].asSlice()) |> Effect.provideMut<Writer>(&mut err)
+      run Writer.writeAll(b"\n") |> Effect.provideMut<Writer>(&mut err)
+      at = at + 1
+    }
+    if times.measured == 0 {
+      run Task.abort(
+        "no per-test timings in the test log; pass the log of a `silk test` run that executed tests",
+      )
+    }
+    let executed = Option<usize>.unwrapOr(times.executed, usize.MAX)
+    if executed != times.measured {
+      run Task.abort(
+        "the test log gives a different number of timings than its summary says ran; pass the whole log of one `silk test` run",
+      )
+    }
+    let slow = times.slow.asSlice()
+    if slow.length > 0 {
+      at = usize.ZERO
+      while at < slow.length {
+        run Writer.writeAll(b"test took 3 s or longer: ") |> Effect.provideMut<Writer>(&mut err)
+        run Writer.writeAll(slow[at].asSlice()) |> Effect.provideMut<Writer>(&mut err)
+        run Writer.writeAll(b"\n") |> Effect.provideMut<Writer>(&mut err)
+        at = at + 1
+      }
+      return false
+    }
+    let mut summary = run Bytes.copy(b"All ")
+    run appendDecimal(&mut summary, times.measured)
+    run summary.append(b" tests finished under 3 s (")
+    run appendDecimal(&mut summary, over.length)
+    run summary.append(b" over the 1 s target)\n")
+    let mut out = StdoutWriter.make()
+    run Writer.writeAll(summary.asSlice()) |> Effect.provideMut<Writer>(&mut out)
+    return true
+  }
+}

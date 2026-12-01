@@ -1,0 +1,487 @@
+//! Checks that the formatter is safe on every tracked Silk source: a formatter safety gate built
+//! from `compiler/src/format_gate.silk` formats each source in memory, checks that the result
+//! keeps every token and comment, parses, and formats to itself, and leaves the file unchanged.
+//!
+//! The sources are dealt by a hash of their path into a fixed number of batches. Each batch is
+//! one cached build step whose key names the gate and every source of the batch, so a batch
+//! reruns only when one of them changed; the steps run concurrently, one gate process each, with
+//! one worker for each processor. Each gate's counts of checked and parser-rejected sources must
+//! add up to the number of sources its batch was given, and the batches' counts to the number of
+//! sources dealt, so a gate that ignores its arguments fails the check and one batch cannot make
+//! up for another. A tracked path that is not UTF-8 cannot be given to a gate, so it fails the
+//! check too.
+
+import Place
+import preflight.Checkout { Checkout }
+import Run { Run }
+import silk.build.graph { Build, BuildError }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread_native { NativeThread }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StderrWriter, StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.byte_search as ByteSearch
+import silk.text.string { InvalidUtf8, String }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+
+/// How many batches the sources are dealt into: many more than a runner has processors, so a
+/// worker that frees takes the next batch and no batch is left running long after the others.
+pub const BATCHES: usize = 64
+
+/// The output of a batch step: `status=<gate exit status> sources=<count> first=<path>` on the
+/// first line, naming how many sources the batch holds and the first of them, then what the gate
+/// wrote, then `CHANGED <path>` for each source the gate changed.
+pub const VERDICT: string<'static> = "verdict.txt"
+
+/// One batch of sources and the gate that checks them.
+pub struct FormatBatch {
+  /// The absolute path of the formatter safety gate.
+  pub gate: String,
+  /// The repository root, the directory the gate runs in.
+  pub root: String,
+  /// The sources' paths from the repository root.
+  pub sources: List<String>,
+}
+
+/// The formatter check.
+pub struct FormatCheck {}
+
+effect fn absolute(root: &String, relative: &String) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run String.copy(root.view())
+  run text.append("/")
+  run text.append(relative.view())
+  return move text
+}
+
+impl Step for FormatBatch {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-format-batch")
+    run key.tree(
+      &run Deferred<Path>.external((run absolute(&self.root, &run String.copy("ci/src"))).view()),
+    )
+    run key.file(&run Deferred<Path>.external(self.gate.view()))
+    let sources = self.sources.asSlice()
+    let mut at = usize.ZERO
+    while at < sources.length {
+      run key.text(sources[at].view())
+      run key.file(&run Deferred<Path>.external((run absolute(&self.root, &sources[at])).view()))
+      at = at + 1
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let sources = self.sources.asSlice()
+
+    // What each source holds before the gate runs, to tell that the gate leaves it unchanged.
+    let mut before = List<Bytes>.make()
+    let mut at = usize.ZERO
+    while at < sources.length {
+      let path = run Path.make((run absolute(&self.root, &sources[at])).view())
+      run before.append(run FileSystem.readFile(&path) |> Effect.provideMut<FileSystem>(&mut files))
+      at = at + 1
+    }
+    let gate = run Path.make(self.gate.view())
+    let root = run Path.make(self.root.view())
+    let mut format = run Run.make(&gate, &root)
+    at = usize.ZERO
+    while at < sources.length {
+      run format.text(sources[at].view())
+      at = at + 1
+    }
+    let finished = run format.finish()
+    let mut written = run Bytes.copy(finished.stdout.asSlice())
+    run written.append(finished.stderr.asSlice())
+    let mut after = List<Bytes>.make()
+    at = usize.ZERO
+    while at < sources.length {
+      let path = run Path.make((run absolute(&self.root, &sources[at])).view())
+      run after.append(run FileSystem.readFile(&path) |> Effect.provideMut<FileSystem>(&mut files))
+      at = at + 1
+    }
+    let verdict = run FormatCheck.verdict(
+      if finished.failure.isSome() {
+        Option<i32>.none()
+      } else {
+        finished.status
+      },
+      written.asSlice(),
+      sources,
+      before.asSlice(),
+      after.asSlice(),
+    )
+    run make.write(VERDICT, verdict.asSlice())
+  }
+
+  fn memory(self: &Self) -> u64 {
+    return 67108864
+  }
+}
+
+effect fn appendDecimal(text: &mut Bytes, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value >= 10 {
+    run appendDecimal(&mut text.*, value / 10)
+  }
+  let digit: [u8; 1] = [usize.toU8(value % 10) + '0']
+  run text.append(&digit)
+}
+
+// What follows `name` in `line` to the end of the line, or nothing when `name` is absent.
+fn rest<'line>(line: &'line [u8], name: &[u8]) -> &'line [u8] {
+  return match ByteSearch.findSlice(line, name) {
+    Option<usize>.Some { value: at } => Slice.view<u8>(
+      line,
+      at + name.length,
+      line.length - at - name.length,
+    )
+    Option<usize>.None => b""
+  }
+}
+
+// The batch of `path`: its FNV-1a hash modulo the number of batches.
+fn batchOf(path: &[u8]) -> usize {
+  let mut hash: u64 = 14695981039346656037
+  let mut at = usize.ZERO
+  while at < path.length {
+    hash = u64.wrappingMultiply(hash ^ u8.toU64(path[at]), 1099511628211)
+    at = at + 1
+  }
+  return u64.toUsize(hash % usize.toU64(BATCHES))
+}
+
+// The number after `name=` in `line`, or none.
+fn field(line: &[u8], name: &[u8]) -> Option<usize> {
+  let mut at = usize.ZERO
+  while at + name.length <= line.length {
+    if Slice.view<u8>(line, at, name.length) == name && (at == 0 || line[at - 1] == ' ') {
+      let mut value = usize.ZERO
+      let mut end = at + name.length
+      let start = end
+      while end < line.length && line[end] >= '0' && line[end] <= '9' {
+        value = value * 10 + (u8.toUsize(line[end]) - 48)
+        end = end + 1
+      }
+      if end == start {
+        return Option<usize>.none()
+      }
+      return Option<usize>.some(value)
+    }
+    at = at + 1
+  }
+  return Option<usize>.none()
+}
+
+/// What the batches report together.
+pub struct FormatReport {
+  /// The parser-accepted sources the gates checked.
+  pub checked: usize,
+  /// The sources the parser rejects, which the gates skip.
+  pub rejected: usize,
+  /// A line for each failure: a gate that failed, its `FORMAT_FAILURE` line, or a source a gate
+  /// changed.
+  pub failures: List<Bytes>,
+}
+
+impl FormatCheck {
+  /// The verdict of one batch: `status=<n> sources=<count> first=<path>` on the first line, then
+  /// `written`, then `CHANGED <path>` for each source of `sources` whose text in `after` differs
+  /// from its text in `before`.
+  ///
+  /// # Details
+  ///
+  /// `status` is the gate's exit status, or none when a signal ended it; a negative or absent
+  /// status is written as 128, so that only a gate that exited cleanly gives `status=0`.
+  /// `sources=` is the number of sources of the batch and `first=` the first of them, so the
+  /// gate's counts can be checked against the batch alone.
+  /// `written` is what the gate wrote to standard output and standard error, and `before` and
+  /// `after` hold each source's bytes before and after the gate ran, in the order of `sources`.
+  pub effect fn verdict(
+    status: Option<i32>,
+    written: &[u8],
+    sources: &[String],
+    before: &[Bytes],
+    after: &[Bytes],
+  ) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let code = status |> Option<i32>.unwrapOr(-1)
+    let mut text = run Bytes.copy(b"status=")
+    run appendDecimal(
+      &mut text,
+      if code < 0 {
+        128
+      } else {
+        i32.toUsize(code)
+      },
+    )
+    run text.append(b" sources=")
+    run appendDecimal(&mut text, sources.length)
+    run text.append(b" first=")
+    if sources.length > 0 {
+      run text.append(String.utf8Bytes(sources[0].view()))
+    }
+    run text.append(b"\n")
+    run text.append(written)
+    let mut at = usize.ZERO
+    while at < sources.length {
+      if after[at].asSlice() != before[at].asSlice() {
+        run text.append(b"CHANGED ")
+        run text.append(String.utf8Bytes(sources[at].view()))
+        run text.append(b"\n")
+      }
+      at = at + 1
+    }
+    return move text
+  }
+
+  /// Adds a failure to `report` unless its batches together checked or parser-rejected exactly
+  /// the `dispatched` sources the check gave them, and checked at least one.
+  ///
+  /// # Details
+  ///
+  /// A gate that ignores its arguments, checks one source twice or skips one reports counts
+  /// that do not add up to the sources it was given, so its verdicts cannot be trusted. Each
+  /// batch's counts are checked against its own sources when its verdict is added; this checks
+  /// the whole run, which also counts the tracked sources no gate could be given.
+  pub effect fn settle(report: &mut FormatReport, dispatched: usize) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if report.checked == 0 {
+      run report.failures.append(
+        run Bytes.copy(b"the formatter safety gates checked no parser-accepted source"),
+      )
+    }
+    if report.checked + report.rejected != dispatched {
+      let mut failure = run Bytes.copy(b"the formatter safety gates checked ")
+      run appendDecimal(&mut failure, report.checked)
+      run failure.append(b" and parser-rejected ")
+      run appendDecimal(&mut failure, report.rejected)
+      run failure.append(b" sources but were given ")
+      run appendDecimal(&mut failure, dispatched)
+      run failure.append(b"; a gate must check or parser-reject each source it is given once")
+      run report.failures.append(move failure)
+    }
+  }
+
+  /// Adds the verdict `text` of one batch to `report`.
+  ///
+  /// # Details
+  ///
+  /// The verdict's first line is `status=<n> sources=<count> first=<path>`. A nonzero status adds
+  /// a failure line, as does each `FORMAT_FAILURE` line the gate wrote and each `CHANGED <path>`
+  /// line; the gate's `FORMAT_SAFETY checked=<n> parser-rejected=<n>` line adds to the counts.
+  /// When the batch's own checked and parser-rejected counts do not add up to its `sources=`, a
+  /// failure names the batch by its first path, so one batch cannot make up for another.
+  pub effect fn add(report: &mut FormatReport, text: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut start = usize.ZERO
+    let mut first = true
+    let mut reported = false
+    let mut given = Option<usize>.none()
+    let mut named = Slice.view<u8>(text, 0, 0)
+    let mut checked = usize.ZERO
+    let mut rejected = usize.ZERO
+    while start < text.length {
+      let mut end = start
+      while end < text.length && text[end] != '\n' {
+        end = end + 1
+      }
+      let line = Slice.view<u8>(text, start, end - start)
+      start = end + 1
+      if first {
+        first = false
+        given = field(line, b"sources=")
+        named = rest(line, b" first=")
+        let status = field(line, b"status=") |> Option<usize>.unwrapOr(128)
+        if status != 0 {
+          let mut failure = run Bytes.copy(b"a formatter safety gate exited with status ")
+          run appendDecimal(&mut failure, status)
+          run report.failures.append(move failure)
+        }
+        continue
+      }
+      let safety = line.length >= 14 && Slice.view<u8>(line, 0, 14) == b"FORMAT_SAFETY "
+      if safety {
+        checked = checked + (field(line, b"checked=") |> Option<usize>.unwrapOr(0))
+        rejected = rejected + (field(line, b"parser-rejected=") |> Option<usize>.unwrapOr(0))
+        reported = true
+        continue
+      }
+      let failure = line.length >= 15 && Slice.view<u8>(line, 0, 15) == b"FORMAT_FAILURE "
+      let changed = line.length >= 8 && Slice.view<u8>(line, 0, 8) == b"CHANGED "
+      if failure || changed {
+        let mut text = if changed {
+          run Bytes.copy(b"the formatter safety gate changed ")
+        } else {
+          Bytes.make()
+        }
+        run text.append(
+          if changed {
+            Slice.view<u8>(line, 8, line.length - 8)
+          } else {
+            line
+          },
+        )
+        run report.failures.append(move text)
+      }
+    }
+    report.checked = report.checked + checked
+    report.rejected = report.rejected + rejected
+    if !reported {
+      run report.failures.append(
+        run Bytes.copy(b"a formatter safety gate wrote no FORMAT_SAFETY line"),
+      )
+    }
+    match given {
+      Option<usize>.Some { value: sources } => {
+        if checked + rejected == sources {
+          return
+        }
+        let mut failure = run Bytes.copy(b"the formatter safety gate of the batch starting at ")
+        run failure.append(named)
+        run failure.append(b" checked ")
+        run appendDecimal(&mut failure, checked)
+        run failure.append(b" and parser-rejected ")
+        run appendDecimal(&mut failure, rejected)
+        run failure.append(b" sources but was given ")
+        run appendDecimal(&mut failure, sources)
+        run failure.append(b"; a gate must check or parser-reject each source it is given once")
+        run report.failures.append(move failure)
+      }
+      Option<usize>.None => run report.failures.append(
+        run Bytes.copy(b"a formatter safety batch verdict names no sources= count"),
+      )
+    }
+  }
+
+  /// Runs the gate `gate` on every tracked Silk source of the checkout and fails on any failure.
+  ///
+  /// # Errors
+  ///
+  /// [`TaskError`] naming the failures, each on its own line before it.
+  pub effect fn check(gate: string) -> ()
+    ! TaskError
+      | BuildError
+      | ProcessError
+      | HostInputError
+      | FileError
+      | OutOfMemoryError
+      | WriterError
+    ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+    let checkout = run Checkout.current()
+    let located = run Place.user(gate)
+    let gatePath = match run String.copyUtf8(Path.rawBytes(&located)) {
+      Result<String, InvalidUtf8>.Success { value } => move value
+      Result<String, InvalidUtf8>.Failure { .. } => run Task.abort("the gate's path is not UTF-8")
+    }
+    let rootPath = match run String.copyUtf8(Path.rawBytes(&checkout.root)) {
+      Result<String, InvalidUtf8>.Success { value } => move value
+      Result<String, InvalidUtf8>.Failure { .. } => run Task.abort(
+        "the repository's path is not UTF-8",
+      )
+    }
+    let mut batches = List<List<String>>.make()
+    let mut at = usize.ZERO
+    while at < BATCHES {
+      run batches.append(List<String>.make())
+      at = at + 1
+    }
+    let selected = run checkout.select(b"", b".silk")
+    let indexes = selected.asSlice()
+    let mut dispatched = usize.ZERO
+    let mut unnamed = List<Bytes>.make()
+    at = usize.ZERO
+    while at < indexes.length {
+      let path = checkout.files.asSlice()[indexes[at]].path.asSlice()
+      match run String.copyUtf8(path) {
+        Result<String, InvalidUtf8>.Success { value } => {
+          let mut slots = batches.asMutSlice()
+          run slots[batchOf(path)].append(move value)
+        }
+        Result<String, InvalidUtf8>.Failure { .. } => {
+          let mut failure = run Bytes.copy(b"the tracked path ")
+          run failure.append(path)
+          run failure.append(
+            b" is not UTF-8, so the formatter safety gate cannot be given it; rename it",
+          )
+          run unnamed.append(move failure)
+        }
+      }
+      dispatched = dispatched + 1
+      at = at + 1
+    }
+    let mut build = run Build.make()
+    let mut steps = usize.ZERO
+    while let Option<List<String>>.Some { value: sources } = batches.pop() {
+      if sources.length() == 0 {
+        continue
+      }
+      let step = run Step.register(
+        FormatBatch {
+          gate: run String.copy(gatePath.view()),
+          root: run String.copy(rootPath.view()),
+          sources: move sources,
+        },
+      )
+      let current = move build
+      build = run current.addStep(move step, VERDICT)
+      steps = steps + 1
+    }
+    let configured = Build.parallelism(move build, NativeThread.processorCount())
+    let built = run configured.compile()
+    let mut report = FormatReport { checked: 0, rejected: 0, failures: move unnamed }
+    let artifacts = built.artifacts.asSlice()
+    at = usize.ZERO
+    while at < artifacts.length {
+      let verdict = run FileSystem.readFile(&artifacts[at].path)
+      run FormatCheck.add(&mut report, verdict.asSlice())
+      at = at + 1
+    }
+    run FormatCheck.settle(&mut report, dispatched)
+    let mut err = StderrWriter.make()
+    let failures = report.failures.asSlice()
+    at = usize.ZERO
+    while at < failures.length {
+      run Writer.writeAll(failures[at].asSlice()) |> Effect.provideMut<Writer>(&mut err)
+      run Writer.writeAll(b"\n") |> Effect.provideMut<Writer>(&mut err)
+      at = at + 1
+    }
+    if failures.length > 0 {
+      run Task.abort(
+        "the formatter safety check failed for the reasons above; reproduce with the gate on a source named there, and fix the formatter or the gate",
+      )
+    }
+    let mut summary = run Bytes.copy(b"FORMAT_SAFETY checked=")
+    run appendDecimal(&mut summary, report.checked)
+    run summary.append(b" parser-rejected=")
+    run appendDecimal(&mut summary, report.rejected)
+    run summary.append(b" batches=")
+    run appendDecimal(&mut summary, steps)
+    run summary.append(b"\n")
+    let mut out = StdoutWriter.make()
+    run Writer.writeAll(summary.asSlice()) |> Effect.provideMut<Writer>(&mut out)
+  }
+}

@@ -1,28 +1,27 @@
 # Markdown conformance
 
-`check-commonmark` checks `silk.markdown.document` and `silk.markdown.html` against all
-652 examples of [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/). CI does not run it.
-All 652 examples pass with strict default syntax; there are no excluded CommonMark examples.
-
-From the repository root:
+The `ci` package's `conformance commonmark` task checks `silk.markdown.document` and
+`silk.markdown.html` against all 652 examples of
+[CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) and the 23 examples of the four GFM
+syntax extensions, comparing UTF-8 HTML byte for byte, and runs 27 pathological inputs. CI does
+not run it. From the repository root, with the compiler to test:
 
 ```sh
-SILK="$HOME/.silk/bin/silk +0.1.0-dev.68+c11c7e82c2ab" \
-  integration/markdown-conformance/check-commonmark --report /tmp/commonmark-report.json
+silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never conformance commonmark --compiler "$(command -v silkc)" --clang "$(command -v clang)"
 ```
 
-The script builds the native runner in release mode, downloads `spec.json` once into
-`build/markdown/`, verifies its SHA-256, and compares UTF-8 HTML byte for byte. It prints
-per-section counts and every failing example number. The JSON report includes inputs,
-expected and actual HTML, and exit status for every example. `SILK_STDLIB` overrides the
-checkout standard library; the default always uses this checkout's `stdlib/`.
+The task builds the runner `src/main.silk` with that compiler, downloads the pinned specifications
+once into its step cache, verifies their SHA-256, and runs every case in cached batches on every
+processor. It prints counts for each section and every failing example with its expected and
+actual HTML.
 
 The runner sets `rawHtml: true`, `unsafeLinks: true`, and `headingIds: false` for reference output.
 Its optional second argument selects `safe` (safe rendering), `parse` (strict parse only),
 `gfm` (the four GFM syntax extensions), `all` (GFM plus footnotes, frontmatter, and alerts),
-`all-safe`, `all-parse`, `text` (strict visible text), or `ids` (strict HTML with heading ids). Standard
-output uses a 64 KiB `BufferedWriter`. It accepts valid UTF-8 files and exits with status 4
-for invalid UTF-8, which the public parser's `string` input cannot contain.
+`all-safe`, `all-parse`, `text` (strict visible text), or `ids` (strict HTML with heading ids).
+A third argument, `discard`, renders as asked but prints only the number of bytes rendered.
+Standard output uses a 64 KiB `BufferedWriter`. It accepts valid UTF-8 files and exits with
+status 4 for invalid UTF-8, which the public parser's `string` input cannot contain.
 
 The pinned downloads are:
 
@@ -30,27 +29,19 @@ The pinned downloads are:
 | --- | --- |
 | `spec.json` | `d431b29d97b6f73e69d547109cf5081578fac931e72afe95639ebe766c1b2a20` |
 | `gfm-0.29-spec.txt` | `7d8e5814befec287ac116786d81ff14e0adc9b13295b4494649e995408fd871c` |
-| `spec.txt` | `bfef4ddc97276b6ab6c2a28ace48478e35b1c50e60cde9f517ab8ab030aa3b82` |
 
-A corrupt cache fails explicitly. Remove the affected file before fetching it again.
-Downloaded data stays in `build/` and is never executed. The CommonMark specification is
-licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+Downloaded data is never executed. The CommonMark specification is licensed under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 ## GFM and additional syntax
 
-```sh
-SILK="$HOME/.silk/bin/silk +0.1.0-dev.68+c11c7e82c2ab" \
-  integration/markdown-conformance/check-commonmark --gfm --report /tmp/gfm-report.json
-```
-
-This mode extracts every example in the four extension sections of
-[GFM 0.29-gfm](https://github.github.com/gfm/), from the checksum-pinned
+The extension examples come from every example in the four extension sections of
+[GFM 0.29-gfm](https://github.github.com/gfm/), in the checksum-pinned
 [cmark-gfm 0.29.0.gfm.13 specification source](https://github.com/github/cmark-gfm/blob/0.29.0.gfm.13/test/spec.txt).
-It enables `MarkdownOptions.gfm()` and compares UTF-8 HTML byte for byte. Results are tables
-8/8, task list items 2/2, strikethrough 2/2, and autolink literals 11/11: 23/23 total.
-The task-list examples permit different checkbox serialization. The harness preserves
-`specHtml` in the JSON report and uses cmark-gfm's exact `type`, `checked`, `disabled`,
-and `/>` spelling as `html` for those two examples. No example is skipped.
+They render with `MarkdownOptions.gfm()`: tables 8/8, task list items 2/2, strikethrough 2/2, and
+autolink literals 11/11. The task-list examples permit different checkbox serialization, so the
+task expects cmark-gfm's exact `type`, `checked`, `disabled`, and `/>` spelling for those two
+examples. No example is skipped.
 
 The Disallowed Raw HTML (`tagfilter`) extension is out of scope. Default rendering escapes
 all raw HTML. Enabling `rawHtml` emits it verbatim without tag filtering.
@@ -80,35 +71,16 @@ HTML declaration accepted by CommonMark 0.31.2 but rejected by the older oracle,
 same-line nested task item (`- 2) [ ] text`) that follows the GFM task-marker rule but is
 missed by that oracle. These are not excluded from the specification conformance mode.
 
-## Pathological inputs and throughput
+## Pathological inputs
 
-```sh
-SILK="$HOME/.silk/bin/silk +0.1.0-dev.68+c11c7e82c2ab" \
-  integration/markdown-conformance/check-commonmark --pathological
-SILK="$HOME/.silk/bin/silk +0.1.0-dev.68+c11c7e82c2ab" \
-  integration/markdown-conformance/check-commonmark --bench
-```
-
-The pathological mode retains the ten plain-CommonMark cases and adds seventeen cases
-with all extensions enabled: pipe and tilde storms, 10,000-column tables with 50 full rows,
-a table with many short rows, 100,000 footnote openers, 100,000 definitions and references,
-cyclic footnotes, URL/domain/email/parenthesis/entity storms, decoded email text, 256 nested
-quote/alert containers, a 10 MB unclosed frontmatter opener, and escaped extension runs.
-Each process must finish successfully within 20 seconds. All 27 pass. Corpus programs
-assert results and source/tree invariants without timing assertions.
-
-The benchmark repeats the pinned specification text to approximately 10 MB. It reports the
-best of three runs for parse-only and parse-plus-render, including file reading and process
-startup. If `cmark`, `md2html`, or `pulldown-cmark` is on PATH, it also times that command on
-the same input. It installs nothing. Comparisons use standard input and discard output;
-these are process-level measurements, not a controlled microbenchmark.
-
-On AArch64 macOS, the phase 2 baseline measured 77.81 MB/s for parsing and 68.18 MB/s
-for parsing plus rendering. With the extensions implemented and disabled, it measured
-78.67 MB/s and 69.43 MB/s. These process-level measurements are within ordinary timing
-noise; they are observations, not correctness thresholds. Installed `md2html` measured
-about 205 MB/s. cmark-gfm was built separately in a temporary directory for differential
-checks; the harness installs no oracle.
+Ten pathological inputs use plain CommonMark and seventeen enable every extension: bracket,
+emphasis, backtick, angle, quote, list, reference and link-opener storms, pipe and tilde storms,
+10,000-column tables with 50 full rows, a table with many short rows, 100,000 footnote openers,
+100,000 definitions and references, cyclic footnotes, URL/domain/email/parenthesis/entity storms,
+decoded email text, 256 nested quote/alert containers, a 10 MB unclosed frontmatter opener, and
+escaped extension runs. The runner must parse and render each and exit with status 0 within 20
+seconds, a bound only quadratic or worse behavior exceeds. Corpus programs assert results and
+source/tree invariants without time bounds.
 
 ## Representation and work limits
 

@@ -226,6 +226,10 @@ fatal trap: List.get: the index is not less than the length
   at app.pick (src/app.silk:6:10)
 ```
 
+The frames listed below the site are the callers of the function the site names, innermost first,
+each under its own name. Neither that function nor the library code its call entered is listed
+again.
+
 A call into another package carries the call's site, and a call within a package passes on the
 site it was entered with. The standard library is a dependency of every package, so its calls back
 into a program, such as a callback or a witness, carry no site: a trap there, and a trap in code

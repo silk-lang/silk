@@ -1,0 +1,876 @@
+//! Snapshots of the exact committed authored inputs: the compiler, its path dependencies and
+//! workspace manifests, the standard library and the silk tool, exported from Git objects rather
+//! than from a checkout a formatter may have changed, with their [`Receipt`] and the canonical
+//! archive `authored-inputs.tar`.
+//!
+//! A snapshot directory holds the files below the roots `changes`, `compiler`, `flows`,
+//! `silk.toml`, `stdlib`, `tomledit` and `tool`, the receipt `input-snapshot.json`, the archive,
+//! and for a projected snapshot `projection.json`. [`Snapshot.verify`] proves that the directory
+//! holds exactly the recorded bytes and modes and nothing else below the roots, and that every
+//! digest matches. The receipt and the archive alone are enough to restore the directory anywhere.
+
+import Line { Line }
+import Tool { Tool }
+import bootstrap.Archive { Archive }
+import bootstrap.Digest
+import bootstrap.Document
+import bootstrap.FileMode { FileMode }
+import HostName
+import Place
+import bootstrap.Output
+import bootstrap.Problem { Problem, Reason }
+import bootstrap.Receipt { ARCHIVE, Entry, Provenance, RECEIPT, ROOTS, Receipt, Scope }
+import bootstrap.Record { Record }
+import bootstrap.ReleaseIdentity { ReleaseIdentity }
+import silk.cli.command { Command, CommandLine, Opt }
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha1 { Sha1 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { DirectoryInfo, FileError, FileInfo, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { String }
+
+/// The metadata file a projected snapshot keeps beside its receipt.
+pub const PROJECTION: &'static [u8] = b"projection.json"
+
+/// The release snapshot metadata a projection adds.
+pub const SNAPSHOT_TOML: &'static [u8] = b"compiler/changes-snapshot.toml"
+
+/// The compiler's generated version module.
+pub const VERSION_MODULE: &'static [u8] = b"compiler/src/ReleaseVersion.silk"
+
+/// The silk tool's copy of the generated version module.
+pub const TOOL_VERSION_MODULE: &'static [u8] = b"tool/src/ReleaseVersion.silk"
+
+/// The compiler manifest.
+pub const MANIFEST: &'static [u8] = b"compiler/silk.toml"
+
+/// One `snapshot` task.
+pub union Action {
+  /// Export the inputs committed at a revision into a new snapshot directory.
+  Create { pub directory: String, pub revision: String },
+  /// Check a snapshot directory against its receipt.
+  Verify { pub snapshot: String },
+  /// Restore a snapshot directory from a receipt and its archive.
+  Restore { pub artifact: String, pub restored: String },
+  /// Write native release metadata onto a committed snapshot, as a new snapshot.
+  Project { pub base: String, pub metadata: String, pub projected: String },
+}
+
+impl CommandLine for Action {
+  static fn command() -> Command<Action> {
+    return Command<Action>.make("snapshot", "Snapshots of the exact committed authored inputs")
+      |> Command.variant(
+        "Create",
+        "Export the compiler, standard-library and tool inputs committed at a revision into a new snapshot directory, with input-snapshot.json and authored-inputs.tar",
+      )
+      |> Command.arg("directory", Opt.about("The snapshot directory; empty or new") |> Opt.required)
+      |> Command.arg("revision", Opt.about("The revision to export") |> Opt.default("HEAD"))
+      |> Command.variant(
+        "Verify",
+        "Check that a snapshot directory holds exactly the files, modes and digests its receipt records",
+      )
+      |> Command.arg("snapshot", Opt.about("The snapshot directory") |> Opt.required)
+      |> Command.variant(
+        "Restore",
+        "Restore a snapshot directory from an artifact directory holding input-snapshot.json and authored-inputs.tar, and verify it",
+      )
+      |> Command.arg(
+        "artifact",
+        Opt.about("The directory holding the receipt and the archive") |> Opt.required,
+      )
+      |> Command.arg("restored", Opt.about("The snapshot directory; empty or new") |> Opt.required)
+      |> Command.variant(
+        "Project",
+        "Write the native release identity `silk change snapshot --json` printed onto a committed snapshot, as a new snapshot that records its provenance",
+      )
+      |> Command.arg("base", Opt.about("The committed snapshot to project onto") |> Opt.required)
+      |> Command.arg(
+        "metadata",
+        Opt.about("The JSON `silk change snapshot --json` printed") |> Opt.required,
+      )
+      |> Command.arg(
+        "projected",
+        Opt.about("The projected snapshot directory; empty or new") |> Opt.required,
+      )
+  }
+}
+
+/// Runs one `snapshot` task and prints a summary line of the receipt it wrote or checked.
+///
+/// # Errors
+///
+/// `Problem` naming the broken claim; the errors of the file system, Git and the task runtime.
+pub effect fn perform(action: Action) -> ()
+  ! Problem | TaskError | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  let receipt = match move action {
+    Action.Create { directory, revision } => {
+      let git = run Snapshot.git()
+      run Snapshot.create(
+        &git,
+        String.utf8Bytes(revision.view()),
+        &run Place.user(directory.view()),
+      )
+    }
+    Action.Verify { snapshot } => run Snapshot.verify(
+      &run Place.user(snapshot.view()),
+      Option<&[u8]>.none(),
+    )
+    Action.Restore { artifact, restored } => run Snapshot.restore(
+      &run Place.user(artifact.view()),
+      &run Place.user(restored.view()),
+    )
+    Action.Project { base, metadata, projected } => run Snapshot.project(
+      &run Place.user(base.view()),
+      &run Place.user(metadata.view()),
+      &run Place.user(projected.view()),
+    )
+  }
+  let mut line = run Bytes.copy(b"snapshot of ")
+  run line.append(receipt.sourceCommit.asSlice())
+  run line.append(b": normalizedDigest ")
+  run line.append(receipt.normalizedDigest.asSlice())
+  run line.append(b", archiveSha256 ")
+  run line.append(receipt.archiveSha256.asSlice())
+  return run Line.say((run Line.ofBytes(line.asSlice())).view())
+}
+
+/// The snapshot operations.
+pub struct Snapshot {}
+
+impl Snapshot {
+  /// Git on `PATH`, run in the repository.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.Git`] when no `git` is on `PATH`.
+  /// - `TaskError` when the repository cannot be found. `FileError`. `HostInputError` when `PATH`
+  ///   cannot be read. `OutOfMemoryError`.
+  pub effect fn git() -> Tool
+    ! Problem | TaskError | FileError | HostInputError | OutOfMemoryError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    let repository = run Place.repository()
+    return match move run Effect.result(Tool.located("git", &repository)) {
+      Result<Tool, TaskError | FileError | HostInputError | OutOfMemoryError>.Success {
+        value
+      } => move value
+      Result<Tool, TaskError | FileError | HostInputError | OutOfMemoryError>.Failure {
+        error
+      } => match move error {
+        TaskError _ => {
+          fail run Problem.of(Reason.Git, &["git is not on PATH"])
+        }
+        FileError failed => {
+          fail move failed
+        }
+        HostInputError failed => {
+          fail move failed
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+  }
+
+  /// Runs `git` with `arguments` and answers its standard output.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.Git`] when Git cannot start or exits unsuccessfully, with its
+  ///   standard error.
+  /// - `OutOfMemoryError`.
+  pub effect fn gitOutput(git: &Tool, arguments: &[&[u8]]) -> Bytes
+    ! Problem | OutOfMemoryError
+    ? &mut ChildProcess | &mut Allocator {
+    return match move run Effect.result(git.outputBytes(arguments)) {
+      Result<Bytes, TaskError | ProcessError | OutOfMemoryError>.Success { value } => move value
+      Result<Bytes, TaskError | ProcessError | OutOfMemoryError>.Failure {
+        error
+      } => match move error {
+        TaskError failed => {
+          fail Problem { reason: Reason.Git, message: move failed.message }
+        }
+        ProcessError _ => {
+          fail run Problem.of(Reason.Git, &["git could not be started"])
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+  }
+
+  /// Exports the inputs committed at `revision` of `git`'s repository into the new or empty
+  /// `directory`, writes the archive and the receipt, and verifies the result.
+  ///
+  /// # Details
+  ///
+  /// Git lists the committed tree, and `git archive` exports its files in one process. Each file's
+  /// bytes must hash to the blob Git lists for it, so the export holds the committed bytes even if
+  /// an attribute could change them. Only regular files with mode `100644` or `100755` may be
+  /// committed below the roots.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.Git`] when Git fails or lists another kind of entry,
+  ///   [`Reason.IncompleteClosure`] when the commit lacks the compiler or the standard library,
+  ///   [`Reason.Placement`] when `directory` is not empty, and the reasons of [`Snapshot.verify`].
+  /// - `FileError`. `OutOfMemoryError`.
+  pub effect fn create(git: &Tool, revision: &[u8], directory: &Path) -> Receipt
+    ! Problem | FileError | OutOfMemoryError
+    ? &mut Allocator | &mut ChildProcess | &mut FileSystem {
+    let mut wanted = run Bytes.copy(revision)
+    run wanted.append(b"^{commit}")
+    let parsed = run Snapshot.gitOutput(git, &[b"rev-parse", b"--verify", wanted.asSlice()])
+    let commit = run Bytes.copy(trimmed(parsed.asSlice()))
+    let mut listArguments = List<&[u8]>.make()
+    run listArguments.append(b"ls-tree")
+    run listArguments.append(b"-r")
+    run listArguments.append(b"-z")
+    run listArguments.append(commit.asSlice())
+    run listArguments.append(b"--")
+    run rootArguments(&mut listArguments)
+    let listing = run Snapshot.gitOutput(git, listArguments.asSlice())
+
+    // While the export runs, each entry's `sha256` holds its Git object id.
+    let mut files = run listed(listing.asSlice())
+    Receipt.sort(files.asMutSlice())
+    if !Receipt.complete(files.asSlice()) {
+      fail run Problem.of(
+        Reason.IncompleteClosure,
+        &["Incomplete compiler/dependency/workspace/stdlib closure"],
+      )
+    }
+    run Output.fresh(directory, b"Snapshot export")
+    let mut archiveArguments = List<&[u8]>.make()
+    run archiveArguments.append(b"archive")
+    run archiveArguments.append(b"--format=tar")
+    run archiveArguments.append(commit.asSlice())
+    run archiveArguments.append(b"--")
+    run rootArguments(&mut archiveArguments)
+    let exported = run Snapshot.gitOutput(git, archiveArguments.asSlice())
+    let members = run Archive.members(exported.asSlice())
+    let found = members.asSlice()
+    if found.length != files.length() {
+      fail run Problem.of(Reason.Git, &["git archive exported other files than git ls-tree lists"])
+    }
+
+    // `order[i]` is the member that holds the bytes of `files[i]`.
+    let mut order = run List<usize>.makeWithCapacity(found.length)
+    let mut at = usize.ZERO
+    while at < found.length {
+      run order.append(found.length)
+      at = at + usize.ONE
+    }
+    at = usize.ZERO
+    while at < found.length {
+      let member = &found[at]
+      let index = match Receipt.find(files.asSlice(), member.path.asSlice()) {
+        Option<usize>.Some { value } => value
+        Option<usize>.None => {
+          fail run Problem.of(
+            Reason.Git,
+            &["git archive exported unlisted ", (run Line.ofBytes(member.path.asSlice())).view()],
+          )
+        }
+      }
+      let content = Slice.view<u8>(exported.asSlice(), member.start, member.length)
+      let permissions = files.asSlice()[index].permissions()
+      if order.asSlice()[index] != found.length
+        || !(run blobMatches(content, files.asSlice()[index].sha256.asSlice())) {
+        fail run Problem.of(
+          Reason.Git,
+          &[
+            "git archive changed the committed bytes of ",
+            (run Line.ofBytes(member.path.asSlice())).view(),
+          ],
+        )
+      }
+      let positions = order.asMutSlice()
+      positions[index] = at
+      let slots = files.asMutSlice()
+      slots[index].sha256 = run Digest.sha256(content)
+      run Output.create(&run Output.below(directory, member.path.asSlice()), content, permissions)
+      at = at + usize.ONE
+    }
+    let mut archive = Archive.make()
+    let entries = files.asSlice()
+    at = usize.ZERO
+    while at < entries.length {
+      let member = &found[order.asSlice()[at]]
+      run archive.add(
+        entries[at].path.asSlice(),
+        Slice.view<u8>(exported.asSlice(), member.start, member.length),
+        entries[at].executable,
+      )
+      at = at + usize.ONE
+    }
+    let tar = run archive.finish()
+    run FileSystem.createFile(
+      &run Output.below(directory, String.utf8Bytes(ARCHIVE)),
+      tar.asSlice(),
+    )
+    let receipt = Receipt {
+      sourceCommit: run Bytes.copy(commit.asSlice()),
+      normalizedDigest: run Receipt.digest(entries, Scope.All),
+      compilerDigest: run Receipt.digest(entries, Scope.Compiler),
+      stdlibDigest: run Receipt.digest(entries, Scope.Stdlib),
+      archiveSha256: run Digest.sha256(tar.asSlice()),
+      files: move files,
+      projection: Option<Provenance>.none(),
+    }
+    let text = run receipt.encode()
+    run FileSystem.createFile(
+      &run Output.below(directory, String.utf8Bytes(RECEIPT)),
+      text.asSlice(),
+    )
+    return run Snapshot.verify(directory, Option<&[u8]>.none())
+  }
+
+  /// Checks that `directory` holds exactly what its receipt records, and returns the receipt.
+  /// With `expected`, the receipt must also encode to exactly those bytes, as when a caller
+  /// checks that a snapshot it read earlier did not change.
+  ///
+  /// # Details
+  ///
+  /// Every recorded file must be a regular file with the recorded bytes and, except on Windows,
+  /// the recorded mode; no other file may lie below a root; the files must be sorted with no path
+  /// twice; and every digest must match. A projected snapshot's provenance must derive from its
+  /// `projection.json`, and an unprojected one must have none.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.InvalidRecord`] for a malformed receipt, [`Reason.ChangedInput`]
+  ///   for changed bytes or modes or a changed receipt, [`Reason.UnrecordedInput`] for an extra
+  ///   file, [`Reason.DigestMismatch`] for a digest, and [`Reason.ProjectionMismatch`] or
+  ///   [`Reason.InvalidProjection`] for a projection.
+  /// - `FileError` when a recorded file cannot be read. `OutOfMemoryError`.
+  pub effect fn verify(directory: &Path, expected: Option<&[u8]>) -> Receipt
+    ! Problem | FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let stored = run FileSystem.readFile(&run Output.below(directory, String.utf8Bytes(RECEIPT)))
+    let receipt = run Receipt.decode(stored.asSlice())
+    if let Option<&[u8]>.Some { value } = expected {
+      if (run receipt.encode()).asSlice() != value {
+        fail run Problem.of(Reason.ChangedInput, &["Snapshot receipt changed"])
+      }
+    }
+    let files = receipt.files.asSlice()
+    if !Document.isHex(receipt.sourceCommit.asSlice(), 40) || !Receipt.complete(files)
+      || !Receipt.ordered(files) {
+      fail run Problem.of(Reason.InvalidRecord, &["Invalid input snapshot receipt"])
+    }
+    let mut at = usize.ZERO
+    while at < files.length {
+      let file = &files[at]
+      let path = file.path.asSlice()
+      if !safePath(path) || !Receipt.isSnapshotInput(path)
+        || !Document.isHex(file.sha256.asSlice(), 64) {
+        fail run Problem.of(
+          Reason.InvalidRecord,
+          &["Invalid snapshot file ", (run Line.ofBytes(path)).view()],
+        )
+      }
+      let target = run Output.below(directory, path)
+      let mode = run FileMode.of(&target)
+      if !mode.regular || (!HostName.windows() && mode.permissions != file.permissions())
+        || (run Digest.ofFile(&target)).asSlice() != file.sha256.asSlice() {
+        fail run Problem.of(
+          Reason.ChangedInput,
+          &["Snapshot bytes or mode changed: ", (run Line.ofBytes(path)).view()],
+        )
+      }
+      at = at + usize.ONE
+    }
+    at = usize.ZERO
+    while at < ROOTS.length {
+      run walk(directory, String.utf8Bytes(ROOTS[at]), files)
+      at = at + usize.ONE
+    }
+    if (run Receipt.digest(files, Scope.All)).asSlice() != receipt.normalizedDigest.asSlice()
+      || (run Receipt.digest(files, Scope.Compiler)).asSlice() != receipt.compilerDigest.asSlice()
+      || (run Receipt.digest(files, Scope.Stdlib)).asSlice() != receipt.stdlibDigest.asSlice()
+      || (run Digest.ofFile(&run Output.below(directory, String.utf8Bytes(ARCHIVE)))).asSlice()
+        != receipt.archiveSha256.asSlice() {
+      fail run Problem.of(Reason.DigestMismatch, &["Snapshot digest mismatch"])
+    }
+    let metadata = run Output.below(directory, PROJECTION)
+    match &receipt.projection {
+      Option<Provenance>.Some { value } => run checkProvenance(&receipt, &value, &metadata)
+      Option<Provenance>.None => {
+        if run FileSystem.exists(&metadata) {
+          fail run Problem.of(Reason.UnrecordedInput, &["Unrecorded projection metadata"])
+        }
+      }
+    }
+    return move receipt
+  }
+
+  /// Restores the snapshot whose receipt and archive are in `artifact` into the new or empty
+  /// `directory`, and verifies it.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.DigestMismatch`] when the archive is not the one the receipt
+  ///   names, [`Reason.Placement`] when `directory` is not empty, and the reasons of
+  ///   [`Snapshot.verify`].
+  /// - `FileError`. `OutOfMemoryError`.
+  pub effect fn restore(artifact: &Path, directory: &Path) -> Receipt
+    ! Problem | FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let text = run FileSystem.readFile(&run Output.below(artifact, String.utf8Bytes(RECEIPT)))
+    let receipt = run Receipt.decode(text.asSlice())
+    let tar = run FileSystem.readFile(&run Output.below(artifact, String.utf8Bytes(ARCHIVE)))
+    if (run Digest.sha256(tar.asSlice())).asSlice() != receipt.archiveSha256.asSlice() {
+      fail run Problem.of(Reason.DigestMismatch, &["Snapshot archive digest mismatch"])
+    }
+    run Output.fresh(directory, b"Snapshot restore")
+    let members = run Archive.members(tar.asSlice())
+    let found = members.asSlice()
+    let mut at = usize.ZERO
+    while at < found.length {
+      let member = &found[at]
+      let permissions: u32 = if member.executable {
+        493
+      } else {
+        420
+      }
+      run Output.create(
+        &run Output.below(directory, member.path.asSlice()),
+        Slice.view<u8>(tar.asSlice(), member.start, member.length),
+        permissions,
+      )
+      at = at + usize.ONE
+    }
+    run FileSystem.createFile(
+      &run Output.below(directory, String.utf8Bytes(ARCHIVE)),
+      tar.asSlice(),
+    )
+    run FileSystem.createFile(
+      &run Output.below(directory, String.utf8Bytes(RECEIPT)),
+      text.asSlice(),
+    )
+    return run Snapshot.verify(directory, Option<&[u8]>.none())
+  }
+
+  /// Projects the native release identity in the file `metadata` onto the committed snapshot
+  /// `base`, into the new or empty `directory`, and verifies both snapshots.
+  ///
+  /// # Details
+  ///
+  /// The projection replaces the compiler manifest, the generated version module and the silk
+  /// tool's copy of it with the identity's, and adds `compiler/changes-snapshot.toml`. The new
+  /// receipt records the base's digests, the identity and the digest of `projection.json`, the
+  /// material [`Snapshot.verify`] derives the overlay from again. `base` is never changed.
+  ///
+  /// # Errors
+  ///
+  /// - `Problem` with [`Reason.Placement`] when `directory` overlaps `base` or holds `metadata`,
+  ///   or is not empty; [`Reason.InvalidProjection`] when `base` is already projected or holds
+  ///   release metadata, its tool version module differs from the compiler's, or the identity
+  ///   does not describe it ([`ReleaseIdentity.check`]); and the reasons of [`Snapshot.verify`].
+  /// - `FileError`. `OutOfMemoryError`.
+  pub effect fn project(base: &Path, metadata: &Path, directory: &Path) -> Receipt
+    ! Problem | FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let realBase = run Output.physical(base)
+    let realOutput = run Output.physical(directory)
+    let realMetadata = run Output.physical(metadata)
+    if Place.overlap(realBase.asSlice(), realOutput.asSlice())
+      || Place.within(realMetadata.asSlice(), realOutput.asSlice()) {
+      fail run Problem.of(
+        Reason.Placement,
+        &["Projection output must be separate from its immutable inputs"],
+      )
+    }
+    let original = run Snapshot.verify(base, Option<&[u8]>.none())
+    let originalText = run original.encode()
+    if original.projection.isSome() {
+      fail run Problem.of(
+        Reason.InvalidProjection,
+        &["Cannot project an already projected snapshot"],
+      )
+    }
+    let metadataText = run FileSystem.readFile(metadata)
+    let document = run Document.parse(metadataText.asSlice(), b"native snapshot metadata")
+    let identity = run ReleaseIdentity.decode(&document, b"native snapshot metadata")
+    let baseManifest = run FileSystem.readFile(&run Output.below(base, MANIFEST))
+    let baseVersionSource = run FileSystem.readFile(&run Output.below(base, VERSION_MODULE))
+    run identity.check(
+      original.sourceCommit.asSlice(),
+      baseManifest.asSlice(),
+      baseVersionSource.asSlice(),
+    )
+    let baseFiles = original.files.asSlice()
+    if Receipt.find(baseFiles, SNAPSHOT_TOML).isSome() {
+      fail run Problem.of(
+        Reason.InvalidProjection,
+        &["Committed base already contains release snapshot metadata"],
+      )
+    }
+    let toolVersion = Receipt.find(baseFiles, TOOL_VERSION_MODULE).isSome()
+    if toolVersion {
+      let copied = run FileSystem.readFile(&run Output.below(base, TOOL_VERSION_MODULE))
+      if copied.asSlice() != baseVersionSource.asSlice() {
+        fail run Problem.of(
+          Reason.InvalidProjection,
+          &[
+            (run Line.ofBytes(TOOL_VERSION_MODULE)).view(),
+            " must match ",
+            (run Line.ofBytes(VERSION_MODULE)).view(),
+          ],
+        )
+      }
+    }
+    let mut material = Record.make()
+    run material.raw(b"{")
+    run material.field(b"baseDigest")
+    run material.string(original.normalizedDigest.asSlice())
+    run material.field(b"baseArchiveSha256")
+    run material.string(original.archiveSha256.asSlice())
+    run material.field(b"baseManifest")
+    run material.string(baseManifest.asSlice())
+    run material.field(b"baseVersionSource")
+    run material.string(baseVersionSource.asSlice())
+    run material.field(b"snapshot")
+    run identity.write(&mut material)
+    run material.raw(b"}\n")
+    run Output.fresh(directory, b"Projection export")
+    let mut files = run List<Entry>.makeWithCapacity(baseFiles.length + usize.ONE)
+    let mut contents = run List<Bytes>.makeWithCapacity(baseFiles.length + usize.ONE)
+    let mut at = usize.ZERO
+    while at < baseFiles.length {
+      let file = &baseFiles[at]
+      let path = file.path.asSlice()
+      let content = if path == MANIFEST {
+        run Bytes.copy(identity.manifest.asSlice())
+      } else if path == VERSION_MODULE || path == TOOL_VERSION_MODULE {
+        run Bytes.copy(identity.versionSource.asSlice())
+      } else {
+        run FileSystem.readFile(&run Output.below(base, path))
+      }
+      run Output.create(&run Output.below(directory, path), content.asSlice(), file.permissions())
+      run files.append(
+        Entry {
+          path: run Bytes.copy(path),
+          executable: file.executable,
+          sha256: run Digest.sha256(content.asSlice()),
+        },
+      )
+      run contents.append(move content)
+      at = at + usize.ONE
+    }
+    run Output.create(&run Output.below(directory, SNAPSHOT_TOML), identity.toml.asSlice(), 420)
+    run files.append(
+      Entry {
+        path: run Bytes.copy(SNAPSHOT_TOML),
+        executable: false,
+        sha256: run Digest.sha256(identity.toml.asSlice()),
+      },
+    )
+    run contents.append(run Bytes.copy(identity.toml.asSlice()))
+    let unsorted = run Receipt.copies(files.asSlice())
+    Receipt.sort(files.asMutSlice())
+    run FileSystem.createFile(&run Output.below(directory, PROJECTION), material.view())
+    let mut archive = Archive.make()
+    let sorted = files.asSlice()
+    at = usize.ZERO
+    while at < sorted.length {
+      let mut index = usize.ZERO
+      while unsorted.asSlice()[index].path.asSlice() != sorted[at].path.asSlice() {
+        index = index + usize.ONE
+      }
+      run archive.add(
+        sorted[at].path.asSlice(),
+        contents.asSlice()[index].asSlice(),
+        sorted[at].executable,
+      )
+      at = at + usize.ONE
+    }
+    run archive.add(PROJECTION, material.view(), false)
+    let tar = run archive.finish()
+    run FileSystem.createFile(
+      &run Output.below(directory, String.utf8Bytes(ARCHIVE)),
+      tar.asSlice(),
+    )
+    let receipt = Receipt {
+      sourceCommit: run Bytes.copy(original.sourceCommit.asSlice()),
+      normalizedDigest: run Receipt.digest(sorted, Scope.All),
+      compilerDigest: run Receipt.digest(sorted, Scope.Compiler),
+      stdlibDigest: run Bytes.copy(original.stdlibDigest.asSlice()),
+      archiveSha256: run Digest.sha256(tar.asSlice()),
+      files: move files,
+      projection: Option<Provenance>.some(
+        Provenance {
+          baseDigest: run Bytes.copy(original.normalizedDigest.asSlice()),
+          baseArchiveSha256: run Bytes.copy(original.archiveSha256.asSlice()),
+          version: run Bytes.copy(identity.version.asSlice()),
+          tag: run Bytes.copy(identity.tag.asSlice()),
+          prerelease: identity.prerelease,
+          commit: run Bytes.copy(identity.commit.asSlice()),
+          versionFile: run Bytes.copy(identity.versionFile.asSlice()),
+          snapshotSha256: run Digest.sha256(identity.toml.asSlice()),
+          metadataSha256: run Digest.sha256(material.view()),
+          baseFiles: run Receipt.copies(baseFiles),
+        },
+      ),
+    }
+    let text = run receipt.encode()
+    run FileSystem.createFile(
+      &run Output.below(directory, String.utf8Bytes(RECEIPT)),
+      text.asSlice(),
+    )
+    drop run Snapshot.verify(base, Option<&[u8]>.some(originalText.asSlice()))
+    return run Snapshot.verify(directory, Option<&[u8]>.none())
+  }
+}
+
+// Appends the snapshot roots to Git's arguments.
+effect fn rootArguments(arguments: &mut List<&[u8]>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut at = usize.ZERO
+  while at < ROOTS.length {
+    run arguments.append(String.utf8Bytes(ROOTS[at]))
+    at = at + usize.ONE
+  }
+}
+
+// `text` without the white space at its end.
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut end = text.length
+  while end > usize.ZERO
+    && (text[end - usize.ONE] == 10 || text[end - usize.ONE] == 13 || text[end - usize.ONE] == 32) {
+    end = end - usize.ONE
+  }
+  return Slice.view<u8>(text, usize.ZERO, end)
+}
+
+// The entries of `git ls-tree -r -z` output, each `mode type object TAB path NUL`, with the Git
+// object id in place of the SHA-256.
+effect fn listed(listing: &[u8]) -> List<Entry>
+  ! Problem | OutOfMemoryError
+  ? &mut Allocator {
+  let mut files = List<Entry>.make()
+  let mut at = usize.ZERO
+  while at < listing.length {
+    let mut end = at
+    while end < listing.length && listing[end] != 0 {
+      end = end + usize.ONE
+    }
+    let entry = Slice.view<u8>(listing, at, end - at)
+    let mut tab = usize.ZERO
+    while tab < entry.length && entry[tab] != 9 {
+      tab = tab + usize.ONE
+    }
+    let header = Slice.view<u8>(entry, usize.ZERO, tab)
+    let regular = Document.startsWith(header, b"100644 blob ")
+    let executable = Document.startsWith(header, b"100755 blob ")
+    if tab == entry.length || (!regular && !executable) {
+      fail run Problem.of(
+        Reason.Git,
+        &["Unsupported snapshot entry: ", (run Line.ofBytes(entry)).view()],
+      )
+    }
+    run files.append(
+      Entry {
+        path: run Bytes.copy(
+          Slice.view<u8>(entry, tab + usize.ONE, entry.length - tab - usize.ONE),
+        ),
+        executable: executable,
+        sha256: run Bytes.copy(Slice.view<u8>(header, 12, header.length - 12)),
+      },
+    )
+    at = end + usize.ONE
+  }
+  return move files
+}
+
+// Whether `content` is the Git blob whose SHA-1 object id is `object`.
+effect fn blobMatches(content: &[u8], object: &[u8]) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if object.length != 40 {
+    return false
+  }
+  let mut header = run Bytes.copy(b"blob ")
+  let mut digits: [u8; 20] = [0; 20]
+  let mut count = usize.ZERO
+  let mut rest = content.length
+  while count == usize.ZERO || rest > usize.ZERO {
+    digits[count] = usize.toU8(48 + rest % 10)
+    rest = rest / 10
+    count = count + usize.ONE
+  }
+  while count > usize.ZERO {
+    count = count - usize.ONE
+    run header.append(&[digits[count]])
+  }
+  run header.append(b"\x00")
+  let mut hash = Sha1.make()
+  hash.update(header.asSlice())
+  hash.update(content)
+  let digest = hash.finish()
+  return (run Digest.hex(&digest)).asSlice() == object
+}
+
+// Whether `path` is relative with no empty, `.` or `..` segment.
+fn safePath(path: &[u8]) -> bool {
+  if path.length == usize.ZERO {
+    return false
+  }
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= path.length {
+    if at == path.length || path[at] == 47 {
+      let segment = Slice.view<u8>(path, start, at - start)
+      if segment.length == usize.ZERO || segment == b"." || segment == b".." {
+        return false
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+// Fails when a file below `relative` in `directory` is not one of `files`. A root that does not
+// exist has no files, as at a revision from before the root existed.
+effect fn walk(directory: &Path, relative: &[u8], files: &[Entry]) -> ()
+  ! Problem | FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  let start = run Output.below(directory, relative)
+  if !(run FileSystem.exists(&start)) {
+    return ()
+  }
+  let mut pending = List<Bytes>.make()
+  run pending.append(run Bytes.copy(relative))
+  while pending.length() > usize.ZERO {
+    let current = match move pending.pop() {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => Bytes.make()
+    }
+    let path = run Output.below(directory, current.asSlice())
+    if run isDirectory(&path) {
+      let children = run FileSystem.listDirectory(&path)
+      let listed = children.asSlice()
+      let mut at = usize.ZERO
+      while at < listed.length {
+        let name = match listed[at].path.name() {
+          Option<string>.Some { value } => String.utf8Bytes(value)
+          Option<string>.None => b""
+        }
+        let mut child = run Bytes.copy(current.asSlice())
+        run child.append(b"/")
+        run child.append(name)
+        run pending.append(move child)
+        at = at + usize.ONE
+      }
+    } else if Receipt.find(files, current.asSlice()).isNone() {
+      fail run Problem.of(
+        Reason.UnrecordedInput,
+        &["Unrecorded snapshot input: ", (run Line.ofBytes(current.asSlice())).view()],
+      )
+    }
+  }
+}
+
+// Whether `path` names a directory.
+effect fn isDirectory(path: &Path) -> bool
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  return match move run FileSystem.stat(path) {
+    FileInfo info => {
+      drop info
+      false
+    }
+    DirectoryInfo info => {
+      drop info
+      true
+    }
+  }
+}
+
+// Checks a projected receipt's provenance against `projection.json` at `metadata`.
+effect fn checkProvenance(receipt: &Receipt, projection: &Provenance, metadata: &Path) -> ()
+  ! Problem | FileError | OutOfMemoryError
+  ? &mut Allocator | &mut FileSystem {
+  let text = run FileSystem.readFile(metadata)
+  if (run Digest.sha256(text.asSlice())).asSlice() != projection.metadataSha256.asSlice() {
+    fail run Problem.of(Reason.ProjectionMismatch, &["Projection metadata digest mismatch"])
+  }
+  let name = b"projection.json"
+  let material = run Document.parse(text.asSlice(), name)
+  let baseDigest = String.utf8Bytes(run Document.text(&material, "baseDigest", name))
+  let baseArchiveSha256 = String.utf8Bytes(run Document.text(&material, "baseArchiveSha256", name))
+  let baseManifest = String.utf8Bytes(run Document.text(&material, "baseManifest", name))
+  let baseVersionSource = String.utf8Bytes(run Document.text(&material, "baseVersionSource", name))
+  let identity = run ReleaseIdentity.decode(run Document.member(&material, "snapshot", name), name)
+  run identity.check(receipt.sourceCommit.asSlice(), baseManifest, baseVersionSource)
+  let baseFiles = projection.baseFiles.asSlice()
+  let manifestSha = run Digest.sha256(baseManifest)
+  let sourceSha = run Digest.sha256(baseVersionSource)
+  let tomlSha = run Digest.sha256(identity.toml.asSlice())
+  let mut projected = run Receipt.copies(baseFiles)
+  let mut at = usize.ZERO
+  let slots = projected.asMutSlice()
+  while at < slots.length {
+    let path = slots[at].path.asSlice()
+    if path == MANIFEST {
+      slots[at].sha256 = run Digest.sha256(identity.manifest.asSlice())
+    } else if path == VERSION_MODULE || path == TOOL_VERSION_MODULE {
+      slots[at].sha256 = run Digest.sha256(identity.versionSource.asSlice())
+    }
+    at = at + usize.ONE
+  }
+  run projected.append(
+    Entry {
+      path: run Bytes.copy(SNAPSHOT_TOML),
+      executable: false,
+      sha256: run Bytes.copy(tomlSha.asSlice()),
+    },
+  )
+  Receipt.sort(projected.asMutSlice())
+  let toolVersionMatches = match Receipt.find(baseFiles, TOOL_VERSION_MODULE) {
+    Option<usize>.Some { value } => baseFiles[value].sha256.asSlice() == sourceSha.asSlice()
+    Option<usize>.None => true
+  }
+  let manifestMatches = match Receipt.find(baseFiles, MANIFEST) {
+    Option<usize>.Some { value } => baseFiles[value].sha256.asSlice() == manifestSha.asSlice()
+    Option<usize>.None => false
+  }
+  let sourceMatches = match Receipt.find(baseFiles, VERSION_MODULE) {
+    Option<usize>.Some { value } => baseFiles[value].sha256.asSlice() == sourceSha.asSlice()
+    Option<usize>.None => false
+  }
+  let consistent = Receipt.complete(baseFiles) && Receipt.ordered(baseFiles)
+    && Receipt.find(baseFiles, SNAPSHOT_TOML).isNone()
+    && manifestMatches
+    && sourceMatches
+    && toolVersionMatches
+    && (run Receipt.digest(baseFiles, Scope.All)).asSlice() == projection.baseDigest.asSlice()
+    && baseDigest == projection.baseDigest.asSlice()
+    && baseArchiveSha256 == projection.baseArchiveSha256.asSlice()
+    && Document.isHex(projection.baseArchiveSha256.asSlice(), 64)
+    && projection.commit.asSlice() == identity.commit.asSlice()
+    && projection.version.asSlice() == identity.version.asSlice()
+    && projection.tag.asSlice() == identity.tag.asSlice()
+    && projection.prerelease == identity.prerelease
+    && projection.versionFile.asSlice() == identity.versionFile.asSlice()
+    && projection.snapshotSha256.asSlice() == tomlSha.asSlice()
+    && (run Receipt.digest(projected.asSlice(), Scope.All)).asSlice()
+      == receipt.normalizedDigest.asSlice()
+  if !consistent {
+    fail run Problem.of(Reason.ProjectionMismatch, &["Projection provenance or overlay mismatch"])
+  }
+}
