@@ -11,9 +11,10 @@ empty reads, and typed input failures. Regressions such as treating broken-pipe 
 reading again after provider EOF, or decoding redirected input would fail
 these checks. No random-quality or elapsed-time assertions are used.
 
-Pure unit conversion cases extend the existing shared corpus program
-`system-clock-make-carries-nanoseconds`; no additional Linux/macOS test root or compilation is
-introduced. These cover the 1601/1970 epoch, a pre-epoch fraction, unsigned FILETIME maximum,
+Pure unit conversion cases extend the clock scenario of the shared corpus program
+`windows-host-codecs`
+(`corpus/native/windows-host-codecs/imports/windows_host/system_clock_make_carries_nanoseconds.silk`);
+no additional Linux/macOS test root or compilation is introduced. These cover the 1601/1970 epoch, a pre-epoch fraction, unsigned FILETIME maximum,
 fractional tick rounding, signed counter/frequency maxima, nominal resolution, and finite sleep
 saturation. The `WindowsTime` actor is the production timestamp/timeout conversion boundary,
 also suitable for filesystem FILETIME metadata. It exposes no injection hook.

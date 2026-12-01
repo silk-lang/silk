@@ -21,7 +21,7 @@ identical object bytes in debug and release, on native targets and WebAssembly. 
 ordinary rules for evaluating user expressions still apply. Ambient operations return
 `()` and their bodies obey the [ambient service rules](requirements-and-services.md#amb-002--running-an-ambient-operation).
 
-[Object comparison](../ci/src/checks/TraceOff.silk) · [Observations in a plain function](../corpus/native/trace-plain-fn/main.silk)
+[Object comparison](../ci/src/checks/TraceOff.silk) · [Observations in a plain function](../corpus/native/trace-recording/imports/trace/plain_fn.silk)
 
 ## TRACE-002. Function spans
 
@@ -52,7 +52,7 @@ attachment reports `SEM0236`. The `trace-directive` runtime
 capability binds `enter`, `exit`, `failed` and `cancelled` to standard library hooks.
 A missing or incompatible capability reports `SEM0270` at the directive.
 
-[Function entry and attributes](../corpus/native/trace-directive-basic/main.silk) · [Typed failure](../corpus/native/trace-directive-failure/main.silk) · [Cancellation](../corpus/native/trace-directive-cancel/main.silk)
+[Function entry and attributes](../corpus/native/trace-recording/imports/trace/directive_basic.silk) · [Typed failure](../corpus/native/trace-recording/imports/trace/directive_failure.silk) · [Cancellation](../corpus/native/trace-recording/imports/trace/directive_cancel.silk)
 
 ## TRACE-003. Manual spans and attributes
 
@@ -82,7 +82,7 @@ the ambient operation and only for sampled spans. A `Display` implementation tha
 parks, suspends or requires a service cannot supply a tracing attribute. A suspending
 formatter reports `SEM0269` at the manual tracing call or `SEM0272` at the directive.
 
-[Nested guards](../corpus/native/trace-memory-tree/main.silk) · [Out-of-order drop](../corpus/native/trace-guard-order-trap/main.silk) · [Drop under another provider](../corpus/native/trace-guard-provider-trap/main.silk) · [Rejected formatter](../corpus/invalid/trace-display-parks/main.silk)
+[Nested guards](../corpus/native/trace-recording/imports/trace/memory_tree.silk) · [Out-of-order drop](../corpus/native/trace-guard-order-trap/main.silk) · [Drop under another provider](../corpus/native/trace-guard-provider-trap/main.silk) · [Rejected formatter](../corpus/invalid/trace-display-parks/main.silk)
 
 ## TRACE-004. Context and execution lifetime
 
@@ -102,7 +102,7 @@ as a remote parent. Leaving the nested span restores the previous context, inclu
 its owner. Even two nested provides of the same recorder have separate scopes. Only
 the scope that opened a record can close it.
 
-[Fork parenting](../corpus/native/trace-fork-parent/main.silk) · [Suspension and migration](../corpus/native/trace-suspend-migrate/main.silk) · [Nested recorders](../corpus/native/trace-two-recorders/main.silk)
+[Fork parenting](../corpus/native/trace-recording/imports/trace/fork_parent.silk) · [Suspension and migration](../corpus/native/trace-suspend-migrate/main.silk) · [Nested recorders](../corpus/native/trace-recording/imports/trace/two_recorders.silk)
 
 ## TRACE-005. Sampling and capacity
 
@@ -116,7 +116,7 @@ affected data, counts the loss and lets application code continue. A dropped rec
 preserves the active span's IDs for its children. Export reports the recorder's drop
 counts as resource attributes such as `otel.dropped_spans` and as metrics.
 
-[Sampling](../corpus/native/trace-sampling/main.silk) · [Exhausted capacity](../corpus/native/trace-buffer-full/main.silk)
+[Sampling](../corpus/native/trace-recording/imports/trace/sampling.silk) · [Exhausted capacity](../corpus/native/trace-recording/imports/trace/buffer_full.silk)
 
 ## TRACE-006. Propagation between services
 
@@ -128,7 +128,7 @@ parent. To propagate over HTTP, call `silk.http.trace.inject` on the outgoing re
 and `silk.http.trace.serverSpan` on its received head. The server opens a local server
 span if the field is absent, duplicated or invalid.
 
-[Header parsing and round trip](../corpus/native/trace-traceparent/main.silk) · [HTTP propagation](../corpus/native/trace-http-propagation/main.silk)
+[Header parsing and round trip](../corpus/native/trace-encoding-off/imports/trace/traceparent.silk) · [HTTP propagation](../corpus/native/trace-export-propagation/imports/trace/http_propagation.silk)
 
 ## TRACE-007. Correlated logs and cumulative metrics
 
@@ -146,7 +146,7 @@ total since recording began. An unsigned counter saturates at `u64.MAX`. An up-d
 counter saturates at `i64.MIN` or `i64.MAX`. An update in the opposite direction can
 move it back inside the range.
 
-[Correlated logs](../corpus/native/trace-logs/main.silk) · [Metric series and overflow](../corpus/native/trace-metrics/main.silk)
+[Correlated logs](../corpus/native/trace-recording/imports/trace/logs.silk) · [Metric series and overflow](../corpus/native/trace-encoding-off/imports/trace/metrics.silk)
 
 ## TRACE-008. Export
 
@@ -170,4 +170,4 @@ written when a sequence moves to another trace. `PerfettoReader` decodes such a 
 tracks, slices, instants and samples with those IDs, from whole packets at a time, so a reader can
 follow a file that its writer still appends to.
 
-[OTLP JSON encoding](../corpus/native/trace-otlp-json/main.silk) · [Retry behavior](../corpus/native/trace-otlp-retry/main.silk) · [Perfetto round trip](../corpus/native/trace-perfetto/main.silk)
+[OTLP JSON encoding](../corpus/native/trace-encoding-off/imports/trace/otlp_json.silk) · [Retry behavior](../corpus/native/trace-export-propagation/imports/trace/otlp_retry.silk) · [Perfetto round trip](../corpus/native/trace-encoding-off/imports/trace/perfetto.silk)

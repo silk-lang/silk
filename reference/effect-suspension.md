@@ -482,7 +482,8 @@ policies. Those differences cannot change source-visible results or cleanup.
 honor the suspension contract is unavailable for that reachable executable closure.
 
 **Evidence:** [target availability](unsafe-intrinsics-and-targets.md#target-003--target-unavailability-is-a-compile-time-compatibility-error),
-native suspension depth corpus row `suspension-native-depth-and-unit-retry`,
+native suspension depth corpus program
+[`suspension-retry-and-transfer`](../corpus/native/suspension-retry-and-transfer/imports/suspension_retry/suspension_native_depth_and_unit_retry.silk),
 coroutine-frame lowering tests.
 
 ### SUSP-018 — Non-suspending call graphs pay no coroutine cost

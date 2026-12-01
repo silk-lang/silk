@@ -761,8 +761,9 @@ For a service with a declared observation default, see [AMB-001](#amb-001--ambie
 
 **Evidence:** [option standard library](../stdlib/silk/core/option.silk),
 `standardOptionIsARequirementKey` and `partialSourcePremisesAndNeverProvidersDecideProvision`
-semantic conformance cases, `optional-service-provision` and `optional-service-plain-provider`
-corpus programs.
+semantic conformance cases,
+[`service-provider-forms`](../corpus/native/service-provider-forms/imports/services/optional_service_provision.silk) and
+`optional-service-plain-provider` corpus programs.
 
 ## SERV-012 — A service operation's `self` receiver is its own requirement
 
@@ -811,8 +812,9 @@ leaves out the receiver reports `SEM0083` and names the `self` parameter to add.
 **Current compiler:** Aligned. Lowering turns the receiver into the requirement entry, so checking,
 witness matching and dispatch see one form.
 
-**Evidence:** `service-operation-receivers` corpus program, `service-call-without-receiver` and
-`service-impl-missing-receiver` invalid corpus programs.
+**Evidence:**
+[`service-provider-forms`](../corpus/native/service-provider-forms/imports/services/service_operation_receivers.silk) corpus program,
+`service-call-without-receiver` and `service-impl-missing-receiver` invalid corpus programs.
 
 ## SERV-013 — A `&mut` requirement only read is a warning
 

@@ -37,11 +37,12 @@ by-value records, including records containing them through fields or arrays, re
 ABI gap rather than silently using incompatible offsets.
 `win64CRecordsAndVectorsUseTheirOwnCallingConvention` checks the independent signatures in the
 existing semantic test root. The shared `foreign-struct-values`, `foreign-struct-vectors`,
-`foreign-c-layout-lifetime`, `foreign-nullable-callback`, and `simd-c-vectors` corpus cases
-provide separately compiled C witnesses for execution, callbacks, exports, and caller copies.
-All five passed on Windows Server 2025 with a compiler built from this implementation and
-Clang 22.1.8; `.scratch/windows-corpus-abi.log` records the focused run. The Win64 scalar and
-positive record/vector lowering assertions also passed natively. Local timings are diagnostic;
+`foreign-c-import-abi`, and `simd-c-vectors` corpus cases provide separately compiled C witnesses
+for execution, callbacks, exports, and caller copies; `foreign-c-import-abi` holds the C layout
+lifetime and nullable callback programs as modules under its `imports/foreign` directory. The
+five programs passed on Windows Server 2025, as separate cases before that merge, with a compiler
+built from this implementation and Clang 22.1.8; `.scratch/windows-corpus-abi.log` records the
+focused run. The Win64 scalar and positive record/vector lowering assertions also passed natively. Local timings are diagnostic;
 Linux CI checks their required timing budget.
 
 ## Upstream comparison

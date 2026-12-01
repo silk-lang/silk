@@ -301,7 +301,7 @@ the import path. An import in a barrel of its own directory path is a self-impor
 **Evidence:** [native package graph](../compiler/src/semantic/PackageGraph.silk),
 [native package sources](../compiler/src/driver/ModuleSources.silk),
 [barrel resolution cases](../compiler/src/semantic/SemanticSignatureCases.silk),
-[barrel corpus program](../corpus/native/barrel-module-import/main.silk),
+[barrel corpus program](../corpus/native/constants-and-modules/imports/constants/barrel_module_import.silk),
 [path dependency build tests](../ci/src/build/PathDependencies.silk).
 
 ## Import bindings
