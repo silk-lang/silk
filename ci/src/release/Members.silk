@@ -1,0 +1,420 @@
+//! The members of a release archive, in the order the archive lists them, and their encoding as a
+//! gzip-compressed ustar file or a ZIP file.
+
+import Line { Line }
+import release.ReleaseError { ReleaseError, ReleaseReason }
+import release.ReleaseError as ReleaseErrors
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.compress.deflate { EncodeError, EncodeWriter, Options as DeflateOptions }
+import silk.compress.inflate { Format }
+import silk.compress.tar { TarError, TarWriter }
+import silk.compress.zip { ZipError, ZipWriter }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.order { Order, Ordering }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError, SystemAllocator }
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.text.string { String }
+
+/// One member of a release archive. Its path is relative to the archive root and has no trailing
+/// `/`.
+pub union Member {
+  /// A directory, with mode 755.
+  Directory {
+    /// The directory's path in the archive.
+    pub path: Bytes,
+  },
+  /// A file whose content is read from `source` when the archive is encoded, with mode 755 when
+  /// `executable` and 644 otherwise.
+  File {
+    /// The file's path in the archive.
+    pub path: Bytes,
+    /// The file on disk that holds the content.
+    pub source: Path,
+    /// Whether the file is executable.
+    pub executable: bool,
+  },
+  /// A file with mode 644 whose content the task made, such as a manifest.
+  Text {
+    /// The file's path in the archive.
+    pub path: Bytes,
+    /// The file's content.
+    pub content: Bytes,
+  },
+}
+
+impl Member {
+  /// The member's path in the archive, without a trailing `/`.
+  pub fn path(self: &Member) -> &[u8] {
+    return match &self.* {
+      Member.Directory { path } => path.asSlice()
+      Member.File { path, .. } => path.asSlice()
+      Member.Text { path, .. } => path.asSlice()
+    }
+  }
+
+  /// Whether the member is a directory.
+  pub fn isDirectory(self: &Member) -> bool {
+    return match &self.* {
+      Member.Directory { .. } => true
+      _ => false
+    }
+  }
+
+  /// Whether the member is a file with mode 755.
+  pub fn isExecutable(self: &Member) -> bool {
+    return match &self.* {
+      Member.File { executable, .. } => executable
+      _ => false
+    }
+  }
+}
+
+/// Appends the directory `path` to `members`.
+///
+/// # Errors
+///
+/// `OutOfMemoryError` when the list cannot grow.
+pub effect fn directory(members: &mut List<Member>, path: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run members.append(Member.Directory { path: run Bytes.copy(path) })
+}
+
+// One entry found below a tree's root: its path relative to the root, the entry, and its kind.
+struct Found {
+  relative: Bytes,
+  entry: Path,
+  kind: i32,
+}
+
+fn compareFound(left: &Found, right: &Found) -> Ordering {
+  let a = left.relative.asSlice()
+  let b = right.relative.asSlice()
+  let mut at = usize.ZERO
+  while at < a.length && at < b.length {
+    if a[at] < b[at] {
+      return Ordering.Less
+    }
+    if a[at] > b[at] {
+      return Ordering.Greater
+    }
+    at = at + usize.ONE
+  }
+  if a.length < b.length {
+    return Ordering.Less
+  }
+  if a.length > b.length {
+    return Ordering.Greater
+  }
+  return Ordering.Equal
+}
+
+impl Order for Found {
+  compare: compareFound
+}
+
+// Adds every entry below `directory` to `found`, with its path relative to the tree's root.
+effect fn walk(directory: &Path, prefix: &[u8], found: &mut List<Found>) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = run FileSystem.listDirectory(directory)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    at = at + usize.ONE
+    let name = match entry.path.name() {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => Path.rawBytes(&entry.path)
+    }
+    let mut relative = run Bytes.copy(prefix)
+    if prefix.length > usize.ZERO {
+      run relative.append(b"/")
+    }
+    run relative.append(name)
+    let kind = entry.kind.code
+    if kind == 1 {
+      run walk(&entry.path, relative.asSlice(), &mut found.*)
+    }
+    run found.append(
+      Found {
+        relative: move relative,
+        entry: run Path.fromBytes(Path.rawBytes(&entry.path)),
+        kind: kind,
+      },
+    )
+  }
+}
+
+// Whether a `/`-separated path has the component `bin`.
+fn inBin(relative: &[u8]) -> bool {
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= relative.length {
+    if at == relative.length || relative[at] == 47 {
+      if at - start == 3 && relative[start] == 98 && relative[start + 1] == 105
+        && relative[start + 2] == 110 {
+        return true
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+/// Appends the directory `base` and every directory and file below `root` to `members`, as
+/// `<base>/<relative path>`, in byte order of the relative paths. With `executables`, a file
+/// with a `bin` directory in its relative path is executable; every other file is not.
+///
+/// # Errors
+///
+/// - `ReleaseError` with `Invalid` when the tree holds a symbolic link or a special file, which a
+///   release archive cannot carry.
+/// - `FileError` when the tree cannot be listed.
+/// - `OutOfMemoryError` when the list cannot grow.
+pub effect fn tree(members: &mut List<Member>, root: &Path, base: &[u8], executables: bool) -> ()
+  ! ReleaseError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut found = List<Found>.make()
+  run walk(root, b"", &mut found)
+  run found.sort()
+  run directory(&mut members.*, base)
+  let entries = found.asSlice()
+  let mut at = usize.ZERO
+  while at < entries.length {
+    let entry = &entries[at]
+    at = at + usize.ONE
+    let relative = entry.relative.asSlice()
+    let mut path = run Bytes.copy(base)
+    run path.append(b"/")
+    run path.append(relative)
+    if entry.kind == 1 {
+      run members.append(Member.Directory { path: move path })
+    } else if entry.kind == 0 {
+      run members.append(
+        Member.File {
+          path: move path,
+          source: run Path.fromBytes(Path.rawBytes(&entry.entry)),
+          executable: executables && inBin(relative),
+        },
+      )
+    } else {
+      run ReleaseErrors.refuse(
+        ReleaseReason.Invalid,
+        &[
+          (run Line.ofBytes(Path.rawBytes(&entry.entry))).view(),
+          " is neither a file nor a directory",
+        ],
+      )
+    }
+  }
+}
+
+// A `Writer` that keeps what it is given in memory.
+struct Collected {
+  bytes: Bytes,
+  allocator: SystemAllocator,
+}
+
+impl Writer for Collected {
+  effect fn writeAll(self: &mut Self, value: &[u8]) -> ()
+    ! WriterError
+    ? &mut Writer {
+    let appended = run Effect.result(
+      Bytes.append(&mut self.bytes, value) |> Effect.provideMut<Allocator>(&mut self.allocator),
+    )
+    match move appended {
+      Result<(), OutOfMemoryError>.Success { .. } => ()
+      Result<(), OutOfMemoryError>.Failure { .. } => {
+        fail Writer.failure()
+      }
+    }
+  }
+
+  effect fn flush(self: &mut Self) -> ()
+    ! WriterError
+    ? &mut Writer {
+    return ()
+  }
+}
+
+fn collected() -> Collected {
+  return Collected { bytes: Bytes.make(), allocator: Allocator.systemAllocatorProvider() }
+}
+
+// The content of a file member: its source's bytes, or the text the task made.
+effect fn content(member: &Member) -> Bytes
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return match &member.* {
+    Member.File { source, .. } => run FileSystem.readFile(&source)
+    Member.Text { content, .. } => run Bytes.copy(content.asSlice())
+    Member.Directory { .. } => Bytes.make()
+  }
+}
+
+effect fn tooLarge(member: &[u8]) -> never
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  run ReleaseErrors.refuse(
+    ReleaseReason.Invalid,
+    &[(run Line.ofBytes(member)).view(), " cannot be stored in the archive"],
+  )
+}
+
+/// The gzip-compressed ustar archive of `members`, in order, at the best compression level.
+///
+/// # Details
+///
+/// Every header has modification time zero and owner and group zero, and the gzip header has time
+/// zero, so the same members always give the same bytes. A path too long for the ustar name and
+/// prefix fields is stored in a pax record.
+///
+/// # Errors
+///
+/// - `ReleaseError` with `Invalid` when a path cannot be stored, such as one with a `..` segment.
+/// - `FileError` when a file cannot be read.
+/// - `OutOfMemoryError` when the archive cannot be held in memory.
+pub effect fn tarGz(members: &[Member]) -> Bytes
+  ! ReleaseError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let made = run Effect.result(
+    EncodeWriter<Collected>.make(collected(), Format.Gzip, DeflateOptions.make(6)),
+  )
+  let mut gzip = match move made {
+    Result<EncodeWriter<Collected>, OutOfMemoryError | EncodeError>.Success { value } => move value
+    Result<EncodeWriter<Collected>, OutOfMemoryError | EncodeError>.Failure {
+      error
+    } => match move error {
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+
+      // Level 9 is a valid option.
+      EncodeError _impossible => {
+        fail OutOfMemoryError {}
+      }
+    }
+  }
+  let mut writer = TarWriter.make()
+  let mut at = usize.ZERO
+  while at < members.length {
+    let member = &members[at]
+    at = at + usize.ONE
+    let path = member.path()
+    let added = if member.isDirectory() {
+      run Effect.result(
+        TarWriter.directory(&mut writer, path) |> Effect.provideMut<Writer>(&mut gzip),
+      )
+    } else {
+      let bytes = run content(member)
+      run Effect.result(
+        TarWriter.file(&mut writer, path, bytes.asSlice(), member.isExecutable())
+          |> Effect.provideMut<Writer>(&mut gzip),
+      )
+    }
+    match move added {
+      Result<(), TarError | WriterError>.Success { .. } => ()
+      Result<(), TarError | WriterError>.Failure { error } => match move error {
+        TarError _unsafe => run tooLarge(path)
+
+        // Only the in-memory stream can fail, when it cannot grow.
+        WriterError _full => {
+          fail OutOfMemoryError {}
+        }
+      }
+    }
+  }
+  let ended = run Effect.result(
+    TarWriter.finish(move writer) |> Effect.provideMut<Writer>(&mut gzip),
+  )
+  match move ended {
+    Result<(), TarError | WriterError>.Success { .. } => ()
+
+    // Every file got all its content, and only the in-memory stream can fail.
+    Result<(), TarError | WriterError>.Failure { .. } => {
+      fail OutOfMemoryError {}
+    }
+  }
+  return match move run Effect.result(EncodeWriter<Collected>.finish(move gzip)) {
+    Result<Collected, WriterError>.Success { value } => move value.bytes
+    Result<Collected, WriterError>.Failure { .. } => {
+      fail OutOfMemoryError {}
+    }
+  }
+}
+
+/// The ZIP archive of `members`, in order, each file compressed with DEFLATE at the best level
+/// or stored when that is not smaller.
+///
+/// # Details
+///
+/// Every member has the earliest ZIP time, 1980-01-01 00:00, a UTF-8 name, and the MS-DOS
+/// attributes Windows tools write: none on a file, only the directory attribute 0x10 on a
+/// directory. `install.ps1` refuses members with other attributes, such as Unix modes. The same
+/// members always give the same bytes. The archive has no ZIP64 records.
+///
+/// # Errors
+///
+/// - `ReleaseError` with `Invalid` when a path cannot be stored, or the archive would need more
+///   than 65534 members or 4 GiB.
+/// - `FileError` when a file cannot be read.
+/// - `OutOfMemoryError` when the archive cannot be held in memory.
+pub effect fn zip(members: &[Member]) -> Bytes
+  ! ReleaseError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut sink = collected()
+  let mut writer = ZipWriter.makeDos()
+  let mut at = usize.ZERO
+  while at < members.length {
+    let member = &members[at]
+    at = at + usize.ONE
+    let path = member.path()
+    let added = if member.isDirectory() {
+      run Effect.result(
+        ZipWriter.directory(&mut writer, path) |> Effect.provideMut<Writer>(&mut sink),
+      )
+    } else {
+      let bytes = run content(member)
+      run Effect.result(
+        ZipWriter.file(&mut writer, path, bytes.asSlice(), member.isExecutable())
+          |> Effect.provideMut<Writer>(&mut sink),
+      )
+    }
+    match move added {
+      Result<(), ZipError | WriterError | OutOfMemoryError>.Success { .. } => ()
+      Result<(), ZipError | WriterError | OutOfMemoryError>.Failure { error } => match move error {
+        ZipError _unsafe => run tooLarge(path)
+        WriterError _full => {
+          fail OutOfMemoryError {}
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+  }
+  let ended = run Effect.result(
+    ZipWriter.finish(move writer) |> Effect.provideMut<Writer>(&mut sink),
+  )
+  match move ended {
+    Result<(), ZipError | WriterError | OutOfMemoryError>.Success { .. } => ()
+    Result<(), ZipError | WriterError | OutOfMemoryError>.Failure { error } => match move error {
+      ZipError _large => run tooLarge(b"the central directory")
+      WriterError _full => {
+        fail OutOfMemoryError {}
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let Collected { bytes, allocator: _ } = move sink
+  return move bytes
+}

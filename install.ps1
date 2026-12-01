@@ -2,6 +2,8 @@
 #   irm https://raw.githubusercontent.com/silk-lang/silk/main/install.ps1 | iex
 # SILK_RELEASE selects an exact v<version>; SILK_CHANNEL is auto, stable, or dev.
 # SILK_HOME defaults to USERPROFILE/.silk. GITHUB_TOKEN is used only for the GitHub API.
+# SILK_RELEASE_API names a mirror of https://api.github.com/repos/silk-lang/silk; the release
+# assets it lists must then come from its own origin.
 [CmdletBinding()]
 param(
   [string]$Release = $env:SILK_RELEASE,
@@ -10,6 +12,8 @@ param(
 )
 
 $SilkMinisignPublicKey = 'RWQefAo9Dbb8LrlLPaqWdRNlX5th2l7r+4WYhxRNbe5K5URDUht1XUDs'
+$SilkReleaseApi = if ($env:SILK_RELEASE_API) { $env:SILK_RELEASE_API.TrimEnd('/') } else { 'https://api.github.com/repos/silk-lang/silk' }
+$SilkAssetOrigin = if ($env:SILK_RELEASE_API) { ([Uri]$SilkReleaseApi).GetLeftPart('Authority') } else { 'https://github.com' }
 
 function Test-SilkTag([string]$Tag) {
   if ($Tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') { return $false }
@@ -21,10 +25,10 @@ function Test-SilkTag([string]$Tag) {
 
 function Get-SilkApi([string]$Path) {
   $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'silk-windows-installer' }
-  if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
+  if ($env:GITHUB_TOKEN -and !$env:SILK_RELEASE_API) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
   # Invoke-RestMethod emits a JSON array as one pipeline object. Enumerate it on return
   # so callers collecting a release page receive releases, not a nested array.
-  $response = Invoke-RestMethod -Uri "https://api.github.com/repos/silk-lang/silk/$Path" -Headers $headers
+  $response = Invoke-RestMethod -Uri "$SilkReleaseApi/$Path" -Headers $headers
   return $response
 }
 
@@ -60,7 +64,7 @@ function Get-SilkAsset($Release, [string]$Name) {
   $found = @($Release.assets | Where-Object { $_.name -ceq $Name })
   if ($found.Count -ne 1) { throw "Release $($Release.tag_name) has no unique $Name asset" }
   $uri = [Uri]$found[0].browser_download_url
-  if ($uri.Scheme -cne 'https' -or $uri.Host -cne 'github.com') { throw 'Unexpected release asset URL' }
+  if ($uri.GetLeftPart('Authority') -cne $SilkAssetOrigin) { throw 'Unexpected release asset URL' }
   return $found[0]
 }
 

@@ -1,0 +1,1045 @@
+//! The `bench edits` task: how long the commands of an edit loop take after one edit to a package,
+//! `silk build`, `silk check` and `silk test`, for several kinds of edit. It is not a CI gate and
+//! asserts nothing about time: run it by hand before and after a change that claims to make an
+//! edit loop faster, on the same quiet machine, and compare the two reports.
+//!
+//! The task copies the workspace, without its `build`, `.git` and `node_modules` directories, and
+//! a standard library outside it, so the checkout is never edited. Every command runs with
+//! `SILK_CACHE_MODE=workspace`, so its caches live in the copy's `build` directory and nowhere
+//! else. For each package and command it
+//! removes `build` and runs the command (the cold run), keeps a copy of the `build` directory that
+//! left, and runs the command again with nothing changed. Then, for each kind of edit, it puts
+//! that copy back, so the first edit meets the state a cold run leaves, makes one edit and runs the
+//! command, then makes more edits to the same place with a run after each.
+//!
+//! No edit text is used twice in a run, and a run takes its first text from the clock, so no run
+//! finds a state its cache has seen. Before the cold run every place holds its first text, so a
+//! round changes a line where it stands; `lines` adds a line each round.
+//!
+//! After each run the task waits for the cache writer the run left behind, so no timed run waits
+//! on an earlier run's writer; that wait is the sample's `writer`, not part of its time. Every
+//! sample is one line of `<work>/samples.jsonl`, and each run's output is in `<work>/logs`.
+
+// The benchmark runs the compiler in a process bench, which names Linux and macOS host functions,
+// so it builds for those hosts only.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import Reaper
+  import ProcessBench { ProcessBench }
+  import bench.EditSite { Misplaced, Site }
+  import bench.EditSite as Sites
+  import Line { Line }
+  import Place
+  import silk.build.step { StepFailure }
+  import silk.cli.task { Task }
+  import silk.collections.bytes { Bytes }
+  import silk.collections.list { List }
+  import silk.collections.slice { Slice }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.num.i32
+  import silk.num.i64
+  import silk.num.u64
+  import silk.num.u8
+  import silk.num.usize
+  import silk.platform.native.clock { NativeClock }
+  import silk.system.executable as Executable
+  import silk.system.filesystem { FileError, FileSystem, Path }
+  import silk.system.host_input { HostInput }
+  import silk.text.string { String }
+
+  /// The options of `bench edits`.
+  pub struct Options {
+    /// The compiler to time, from the directory the task was typed in.
+    pub compiler: String,
+    /// The Clang it links with.
+    pub clang: String,
+    /// The workspace to copy.
+    pub workspace: String,
+    /// The packages to time, separated by commas.
+    pub packages: String,
+    /// The commands to time, separated by commas.
+    pub commands: String,
+    /// The edits to time, separated by commas; all of a package's when empty.
+    pub edits: String,
+    /// How many edits are timed after the first one.
+    pub rounds: u32,
+    /// The standard library to copy; the workspace's `stdlib` when empty.
+    pub stdlib: String,
+    /// Where the copy, the samples and the logs go; removed first.
+    pub work: String,
+  }
+
+  /// One command the benchmark times, with what it adds to the package, `--stdlib` and
+  /// `--progress plain`.
+  struct Timed {
+    name: string<'static>,
+    verb: string<'static>,
+    // Whether the command runs the package's tests.
+    test: bool,
+  }
+
+  const COMMANDS: [Timed; 3] = [
+    Timed { name: "build", verb: "build", test: false },
+    Timed { name: "check", verb: "check", test: false },
+    Timed { name: "test", verb: "test", test: true },
+  ]
+
+  /// One timed run: its seconds in milliseconds, the cache writer's wait, the functions its codegen
+  /// row counted, and the line that ends its output.
+  struct Sample {
+    milliseconds: u64,
+    emitted: Option<u64>,
+  }
+
+  /// A file a site edits, as the copy held it before any edit.
+  struct Pristine {
+    path: Path,
+    text: Bytes,
+  }
+
+  /// One site being edited, with the marks of its rounds so far.
+  struct Placed {
+    site: Site,
+    marks: List<u64>,
+  }
+
+  /// The state of one benchmark run.
+  pub struct EditBench {
+    bench: ProcessBench,
+    // The copy of the workspace, as an absolute path.
+    tree: String,
+    // The standard library the runs read, as an absolute path.
+    stdlib: String,
+    // Where the logs go.
+    logs: Path,
+    // The samples file.
+    samples: Path,
+    // `cp`, as an absolute path.
+    cp: String,
+    // Whether the copy's manifest is a workspace, so commands select the package.
+    workspace: bool,
+    runs: u64,
+    stamp: u64,
+    pristine: List<Pristine>,
+  }
+
+  effect fn text(path: &Path) -> String
+    ! StepFailure
+    ? &mut Allocator {
+    return match Path.view(path) {
+      Option<string>.Some { value } => run String.copy(value)
+      Option<string>.None => run Task.abort("a path of the edit benchmark is not UTF-8")
+    }
+  }
+
+  // Whether `path` is `directory` or below it.
+  fn within(path: &[u8], directory: &[u8]) -> bool {
+    if path.length < directory.length || Slice.view<u8>(path, 0, directory.length) != directory {
+      return false
+    }
+    return path.length == directory.length || path[directory.length] == '/'
+  }
+
+  // Whether `list`, names separated by commas, names `name`; an empty list names everything.
+  fn named(list: string, name: string) -> bool {
+    if String.byteLength(list) == 0 {
+      return true
+    }
+    let mut parts = String.split(list, ",")
+    while let Option<string>.Some { value } = parts.next() {
+      if String.trim(value) == name {
+        return true
+      }
+    }
+    return false
+  }
+
+  // Copies the tree `source` to `target`, leaving out `.git`, `node_modules` and every `build`
+  // directory that is not below `keep`.
+  effect fn copyTree(source: &Path, target: &Path, keep: &[u8]) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    run FileSystem.createDirectoriesRecursively(target)
+    let listed = run FileSystem.listDirectory(source)
+    let entries = listed.asSlice()
+    let mut at = usize.ZERO
+    while at < entries.length {
+      let entry = &entries[at]
+      at = at + 1
+      let name = match Path.name(&entry.path) {
+        Option<string>.Some { value } => value
+        Option<string>.None => {
+          continue
+        }
+      }
+      let into = run Path.join(target, name)
+      if entry.kind.code == 1 {
+        let skipped = name == ".git" || name == "node_modules"
+          || (name == "build" && !within(Path.rawBytes(&entry.path), keep))
+        if !skipped {
+          run copyTree(&entry.path, &into, keep)
+        }
+      } else if entry.kind.code == 0 {
+        let bytes = run FileSystem.readFile(&entry.path)
+        run FileSystem.writeFile(&into, bytes.asSlice())
+      }
+    }
+  }
+
+  // Appends `milliseconds` as seconds with two decimal places.
+  effect fn seconds(line: &mut Line, milliseconds: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let hundredths = (milliseconds + 5) / 10
+    run line.decimal(hundredths / 100)
+    run line.put(".")
+    run line.decimal(hundredths / 10 % 10)
+    run line.decimal(hundredths % 10)
+  }
+
+  // Appends `milliseconds` as seconds with three decimal places, as JSON.
+  effect fn exact(line: &mut Line, milliseconds: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run line.decimal(milliseconds / 1000)
+    run line.put(".")
+    run line.decimal(milliseconds / 100 % 10)
+    run line.decimal(milliseconds / 10 % 10)
+    run line.decimal(milliseconds % 10)
+  }
+
+  // `text` padded with spaces on the left to `width` bytes.
+  effect fn padded(line: &mut Line, text: &[u8], width: usize, left: bool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut fill = usize.ZERO
+    if text.length < width {
+      fill = width - text.length
+    }
+    if !left {
+      run line.putBytes(text)
+    }
+    while fill > 0 {
+      run line.put(" ")
+      fill = fill - 1
+    }
+    if left {
+      run line.putBytes(text)
+    }
+  }
+
+  fn digit(byte: u8) -> bool {
+    return byte >= 48 && byte <= 57
+  }
+
+  fn wordByte(byte: u8) -> bool {
+    return digit(byte) || (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || byte == 95
+  }
+
+  // One row of a plain progress report: a phase, what it covered, and its time in milliseconds,
+  // such as `  codegen   1,204 functions   0.31s`. A time is seconds (`0.28s`), milliseconds
+  // (`12ms`) or, from a minute on, `2m 05s`. `count` is the first number of what it covered.
+  struct Phase {
+    name: Bytes,
+    milliseconds: u64,
+    count: Option<u64>,
+  }
+
+  // The milliseconds of a time such as `0.28s` or `12.5ms`, or none for other text.
+  fn duration(token: &[u8]) -> Option<u64> {
+    if token.length < 2 || token[token.length - 1] != 's' {
+      return Option<u64>.none()
+    }
+    let mut end = token.length - 1
+    let milli = end > 0 && token[end - 1] == 'm'
+    if milli {
+      end = end - 1
+    }
+    let mut whole: u64 = 0
+    let mut fraction: u64 = 0
+    let mut scale: u64 = 1
+    let mut point = false
+    let mut at = usize.ZERO
+    if end == 0 {
+      return Option<u64>.none()
+    }
+    while at < end {
+      let byte = token[at]
+      if byte == '.' && !point {
+        point = true
+      } else if digit(byte) {
+        if point {
+          if scale < 1000 {
+            fraction = fraction * 10 + u8.toU64(byte - 48)
+            scale = scale * 10
+          }
+        } else {
+          whole = whole * 10 + u8.toU64(byte - 48)
+        }
+      } else {
+        return Option<u64>.none()
+      }
+      at = at + 1
+    }
+    if milli {
+      return Option<u64>.some(whole)
+    }
+    return Option<u64>.some(whole * 1000 + fraction * 1000 / scale)
+  }
+
+  // The row of a plain progress report `line` is, or none.
+  effect fn phase(line: &[u8]) -> Option<Phase>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if line.length < 4 || line[0] != ' ' || line[1] != ' ' || !wordByte(line[2]) {
+      return Option<Phase>.none()
+    }
+    let mut nameEnd: usize = 2
+    while nameEnd < line.length && wordByte(line[nameEnd]) {
+      nameEnd = nameEnd + 1
+    }
+    let mut last = line.length
+    while last > nameEnd && line[last - 1] != ' ' {
+      last = last - 1
+    }
+    if last <= nameEnd {
+      return Option<Phase>.none()
+    }
+    let mut milliseconds = match duration(Slice.view<u8>(line, last, line.length - last)) {
+      Option<u64>.Some { value } => value
+      Option<u64>.None => {
+        return Option<Phase>.none()
+      }
+    }
+
+    // `2m 05s`: the token before the seconds counts minutes.
+    let mut middleEnd = last
+    while middleEnd > nameEnd && line[middleEnd - 1] == ' ' {
+      middleEnd = middleEnd - 1
+    }
+    let mut minuteStart = middleEnd
+    while minuteStart > nameEnd && line[minuteStart - 1] != ' ' {
+      minuteStart = minuteStart - 1
+    }
+    let minuteToken = Slice.view<u8>(line, minuteStart, middleEnd - minuteStart)
+    if minuteToken.length > 1 && minuteToken[minuteToken.length - 1] == 'm' {
+      let mut minutes: u64 = 0
+      let mut all = true
+      let mut at = usize.ZERO
+      while at + 1 < minuteToken.length {
+        all = all && digit(minuteToken[at])
+        if all {
+          minutes = minutes * 10 + u8.toU64(minuteToken[at] - 48)
+        }
+        at = at + 1
+      }
+      if all {
+        milliseconds = milliseconds + minutes * 60000
+        middleEnd = minuteStart
+      }
+    }
+    let middle = Slice.view<u8>(line, nameEnd, middleEnd - nameEnd)
+    let mut count = Option<u64>.none()
+    let mut at = usize.ZERO
+    while at < middle.length && !digit(middle[at]) {
+      at = at + 1
+    }
+    if at < middle.length {
+      let mut value: u64 = 0
+      while at < middle.length && (digit(middle[at]) || middle[at] == ',') {
+        if middle[at] != ',' {
+          value = value * 10 + u8.toU64(middle[at] - 48)
+        }
+        at = at + 1
+      }
+      count = Option<u64>.some(value)
+    }
+    return Option<Phase>.some(
+      Phase {
+        name: run Bytes.copy(Slice.view<u8>(line, 2, nameEnd - 2)),
+        milliseconds: milliseconds,
+        count: count,
+      },
+    )
+  }
+
+  // Whether `line` counts a nonzero number of executed tests: a number not starting with 0
+  // followed by ` executed`.
+  fn executedSome(line: &[u8]) -> bool {
+    let word = b" executed"
+    let mut at = usize.ZERO
+    while at + word.length <= line.length {
+      if Slice.view<u8>(line, at, word.length) == word {
+        let mut start = at
+        while start > 0 && digit(line[start - 1]) {
+          start = start - 1
+        }
+        if start < at && line[start] != '0' {
+          return true
+        }
+      }
+      at = at + 1
+    }
+    return false
+  }
+
+  // The line that counts a test run's tests, the first starting with `Tests `, or else the last
+  // line of `output` that is not empty.
+  fn lastLine(output: &[u8]) -> &[u8] {
+    let mut last = Slice.view<u8>(output, 0, 0)
+    let mut start = usize.ZERO
+    let mut at = usize.ZERO
+    while at <= output.length {
+      if at == output.length || output[at] == 10 {
+        let line = Slice.view<u8>(output, start, at - start)
+        if line.length >= 6 && Slice.view<u8>(line, 0, 6) == b"Tests " {
+          return line
+        }
+        if line.length > 0 {
+          last = line
+        }
+        start = at + 1
+      }
+      at = at + 1
+    }
+    return last
+  }
+
+  fn testRoot(package: string) -> Option<string<'static>> {
+    let mut at = usize.ZERO
+    while at < Sites.TEST_ROOTS.length {
+      if Sites.TEST_ROOTS[at][0] == package {
+        return Option<string<'static>>.some(Sites.TEST_ROOTS[at][1])
+      }
+      at = at + 1
+    }
+    return Option<string<'static>>.none()
+  }
+
+  fn median(values: &[u64]) -> u64 {
+    let mut sorted: [u64; 64] = [0; 64]
+    let count = if values.length < 64 {
+      values.length
+    } else {
+      64
+    }
+    let mut at = usize.ZERO
+    while at < count {
+      let mut place = at
+      while place > 0 && sorted[place - 1] > values[at] {
+        sorted[place] = sorted[place - 1]
+        place = place - 1
+      }
+      sorted[place] = values[at]
+      at = at + 1
+    }
+    if count == 0 {
+      return 0
+    }
+    if count % 2 == 1 {
+      return sorted[count / 2]
+    }
+    return (sorted[count / 2 - 1] + sorted[count / 2]) / 2
+  }
+
+  impl EditBench {
+    // The next mark: a number no earlier round of this run used.
+    fn fresh(self: &mut Self) -> u64 {
+      self.stamp = self.stamp + 1
+      return self.stamp
+    }
+
+    // The path of a site's file in the copy.
+    effect fn pathOf(self: &Self, site: &Site) -> Path
+      ! StepFailure
+      ? &mut Allocator {
+      let base = if site.stdlib {
+        self.stdlib.view()
+      } else {
+        self.tree.view()
+      }
+      let mut path = run String.copy(base)
+      run path.append("/")
+      run path.append(site.file)
+      return run Path.make(path.view())
+    }
+
+    // The text of `path` before any edit.
+    effect fn original(self: &mut Self, path: &Path) -> Bytes
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let held = self.pristine.asSlice()
+      let mut at = usize.ZERO
+      while at < held.length {
+        if Path.rawBytes(&held[at].path) == Path.rawBytes(path) {
+          return run Bytes.copy(held[at].text.asSlice())
+        }
+        at = at + 1
+      }
+      let text = run FileSystem.readFile(path)
+      run self.pristine.append(
+        Pristine {
+          path: run Path.fromBytes(Path.rawBytes(path)),
+          text: run Bytes.copy(text.asSlice()),
+        },
+      )
+      return move text
+    }
+
+    // Writes the files of `sites` as their edits so far leave them.
+    effect fn write(self: &mut Self, sites: &[Placed]) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let mut done = List<Bytes>.make()
+      let mut at = usize.ZERO
+      while at < sites.length {
+        let path = run self.pathOf(&sites[at].site)
+        at = at + 1
+        let mut seen = false
+        let written = done.asSlice()
+        let mut index = usize.ZERO
+        while index < written.length {
+          seen = seen || written[index].asSlice() == Path.rawBytes(&path)
+          index = index + 1
+        }
+        if seen {
+          continue
+        }
+        run done.append(run Bytes.copy(Path.rawBytes(&path)))
+        let original = run self.original(&path)
+        let mut lines = run Sites.lines(original.asSlice())
+        index = usize.ZERO
+        while index < sites.length {
+          let other = run self.pathOf(&sites[index].site)
+          if Path.rawBytes(&other) == Path.rawBytes(&path) {
+            let applied = run Effect.result(
+              sites[index].site.apply(&mut lines, sites[index].marks.asSlice()),
+            )
+            if let Result<(), Misplaced | OutOfMemoryError>.Failure { error } = move applied {
+              let mut message = run String.copy(sites[index].site.file)
+              match move error {
+                Misplaced reason => {
+                  if reason == Misplaced.Line {
+                    run message.append(" must hold the line `")
+                    run message.append(sites[index].site.at)
+                    run message.append(
+                      "` exactly once; move the site in ci/src/bench/EditSite.silk",
+                    )
+                  } else {
+                    run message.append(": the function at `")
+                    run message.append(sites[index].site.at)
+                    run message.append("` has no closing line")
+                  }
+                }
+                OutOfMemoryError exhausted => {
+                  fail move exhausted
+                }
+              }
+              run Task.abort(message.view())
+            }
+          }
+          index = index + 1
+        }
+        run FileSystem.writeFile(&path, (run Sites.joined(lines.asSlice())).asSlice())
+      }
+    }
+
+    // Runs `command` on `package` and records the sample. `text` describes the edit.
+    effect fn time(
+      self: &mut Self,
+      package: string,
+      command: &Timed,
+      edit: string,
+      state: string,
+      text: &[u8],
+    ) -> Sample
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      self.runs = self.runs + 1
+      let mut arguments = List<String>.make()
+      run arguments.append(run String.copy(command.verb))
+      if self.workspace {
+        run arguments.append(run String.copy("--package"))
+        run arguments.append(run String.copy(package))
+      }
+      run arguments.append(run String.copy("--stdlib"))
+      run arguments.append(run String.copy(self.stdlib.view()))
+      run arguments.append(run String.copy("--progress"))
+      run arguments.append(run String.copy("plain"))
+      if command.test {
+        if let Option<string<'static>>.Some { value } = testRoot(package) {
+          run arguments.append(run String.copy("--root"))
+          run arguments.append(run String.copy(value))
+        }
+      }
+      let mut views = List<string>.make()
+      let owned = arguments.asSlice()
+      let mut at = usize.ZERO
+      while at < owned.length {
+        run views.append(owned[at].view())
+        at = at + 1
+      }
+      let started = run NativeClock.now()
+      let ran = run self.bench.exec(
+        "@compiler",
+        self.tree.view(),
+        views.asSlice(),
+        &["SILK_CACHE_MODE", "workspace"],
+        b"",
+      )
+      let ended = run NativeClock.now()
+      let milliseconds = i64.toU64(ended.since(started).toMilliseconds() |> Option<i64>.unwrapOr(0))
+      let mut cache = run String.copy(self.tree.view())
+      run cache.append("/build/cache")
+      let settling = run NativeClock.now()
+      run self.bench.settle(cache.view())
+      let settled = run NativeClock.now()
+      let writer = i64.toU64(settled.since(settling).toMilliseconds() |> Option<i64>.unwrapOr(0))
+
+      let mut output = run Bytes.copy(ran.out())
+      run output.append(ran.err())
+      let mut logName = Line.make()
+      let mut digits = Line.make()
+      run digits.decimal(self.runs)
+      let mut pad = String.byteLength(digits.view())
+      while pad < 4 {
+        run logName.put("0")
+        pad = pad + 1
+      }
+      run logName.put(digits.view())
+      run logName.put("-")
+      run logName.put(package)
+      run logName.put("-")
+      run logName.put(command.name)
+      run logName.put("-")
+      if String.byteLength(edit) == 0 {
+        run logName.put("none")
+      } else {
+        run logName.put(edit)
+      }
+      run logName.put("-")
+      run logName.put(state)
+      run logName.put(".txt")
+      let log = run Path.joinBytes(&self.logs, String.utf8Bytes(logName.view()))
+      run FileSystem.writeFile(&log, output.asSlice())
+
+      let mut sample = Line.make()
+      run sample.put("{\"package\":")
+      run sample.quotedJson(package)
+      run sample.put(",\"command\":")
+      run sample.quotedJson(command.name)
+      run sample.put(",\"edit\":")
+      if String.byteLength(edit) == 0 {
+        run sample.put("null")
+      } else {
+        run sample.quotedJson(edit)
+      }
+      run sample.put(",\"state\":")
+      run sample.quotedJson(state)
+      run sample.put(",\"text\":")
+      if text.length == 0 {
+        run sample.put("null")
+      } else {
+        run sample.quotedJson((run Line.ofBytes(text)).view())
+      }
+      run sample.put(",\"seconds\":")
+      run exact(&mut sample, milliseconds)
+      run sample.put(",\"writer\":")
+      run exact(&mut sample, writer)
+      run sample.put(",\"status\":")
+      run sample.signed(i32.toI64(ran.code()))
+      let mut rows = run Line.of("{")
+      let mut counts = run Line.of("{")
+      let mut emitted = Option<u64>.none()
+      let all = output.asSlice()
+      let mut start = usize.ZERO
+      at = usize.ZERO
+      while at <= all.length {
+        if at == all.length || all[at] == 10 {
+          if let Option<Phase>.Some { value } = run phase(Slice.view<u8>(all, start, at - start)) {
+            if String.byteLength(rows.view()) > 1 {
+              run rows.put(",")
+            }
+            run rows.quotedJson((run Line.ofBytes(value.name.asSlice())).view())
+            run rows.put(":")
+            run exact(&mut rows, value.milliseconds)
+            if let Option<u64>.Some { value: count } = value.count {
+              if String.byteLength(counts.view()) > 1 {
+                run counts.put(",")
+              }
+              run counts.quotedJson((run Line.ofBytes(value.name.asSlice())).view())
+              run counts.put(":")
+              run counts.decimal(count)
+              if value.name.asSlice() == b"codegen" {
+                emitted = Option<u64>.some(count)
+              }
+            }
+          }
+          start = at + 1
+        }
+        at = at + 1
+      }
+      run rows.put("}")
+      run counts.put("}")
+      let last = lastLine(all)
+      run sample.put(",\"rows\":")
+      run sample.put(rows.view())
+      run sample.put(",\"counts\":")
+      run sample.put(counts.view())
+      run sample.put(",\"last\":")
+      run sample.quotedJson((run Line.ofBytes(last)).view())
+      run sample.put(",\"log\":")
+      let mut relative = run Bytes.copy(b"logs/")
+      run relative.append(String.utf8Bytes(logName.view()))
+      run sample.quotedJson((run Line.ofBytes(relative.asSlice())).view())
+      run sample.put("}\n")
+      let mut samples = run FileSystem.readFile(&self.samples)
+      run samples.append(String.utf8Bytes(sample.view()))
+      run FileSystem.writeFile(&self.samples, samples.asSlice())
+
+      let mut progress = run Line.of(package)
+      run progress.put(" ")
+      run progress.put(command.name)
+      run progress.put(": ")
+      if String.byteLength(edit) == 0 {
+        run progress.put("no edit")
+      } else {
+        run progress.put(edit)
+      }
+      run progress.put(", ")
+      run progress.put(state)
+      run progress.put(": ")
+      run seconds(&mut progress, milliseconds)
+      run progress.put(" s")
+      run Line.say(progress.view())
+
+      if ran.code() != 0 {
+        let mut message = run Line.of("silk ")
+        run message.put(command.verb)
+        run message.put(" on ")
+        run message.put(package)
+        run message.put(" left status ")
+        run message.signed(i32.toI64(ran.code()))
+        run message.put(" after ")
+        if text.length == 0 {
+          run message.put("no edit")
+        } else {
+          run message.putBytes(text)
+        }
+        run message.put("; its output is in ")
+        run message.putBytes(Path.rawBytes(&log))
+        run Task.abort(message.view())
+      }
+      if command.test && state == "cold" && !executedSome(last) {
+        let mut message = run Line.of("silk test on ")
+        run message.put(package)
+        run message.put(" ran no test; its output is in ")
+        run message.putBytes(Path.rawBytes(&log))
+        run Task.abort(message.view())
+      }
+      return Sample { milliseconds: milliseconds, emitted: emitted }
+    }
+
+    // Copies the tree `from` to `to` with `cp -a`, which keeps modification times.
+    effect fn copyKeeping(self: &Self, from: string, to: string) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let ran = run self.bench.exec(self.cp.view(), self.tree.view(), &["-a", from, to], &[], b"")
+      if ran.code() != 0 {
+        let mut message = run String.copy("cp -a ")
+        run message.append(from)
+        run message.append(" failed")
+        run Task.abort(message.view())
+      }
+    }
+
+    // Times one package for every chosen command and edit, and appends its table to `report`.
+    effect fn package(self: &mut Self, name: string, options: &Options, report: &mut Line) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let mut sites = List<Placed>.make()
+      let mut at = usize.ZERO
+      while at < Sites.SITES.length {
+        let site = Sites.SITES[at]
+        at = at + 1
+        if site.package == name && named(options.edits.view(), site.edit) {
+          let mut marks = List<u64>.make()
+          run marks.append(self.fresh())
+          run sites.append(Placed { site: site, marks: move marks })
+        }
+      }
+      if sites.length() == 0 {
+        let mut message = run String.copy("--only names none of ")
+        run message.append(name)
+        run message.append("'s edits")
+        run Task.abort(message.view())
+      }
+      let mut build = run String.copy(self.tree.view())
+      run build.append("/build")
+      let mut snapshot = run text(&self.bench.root)
+      run snapshot.append("/cold-build")
+      let mut command = usize.ZERO
+      while command < COMMANDS.length {
+        let timed = &COMMANDS[command]
+        command = command + 1
+        if !named(options.commands.view(), timed.name) {
+          continue
+        }
+        if timed.test && testRoot(name).isNone() {
+          run report.put("\n")
+          run report.put(name)
+          run report.put(", ")
+          run report.put(timed.name)
+          run report.put(": not timed, no tests are listed for the package\n")
+          continue
+        }
+        run self.reset(&mut sites)
+        run self.bench.remove(build.view())
+        let cold = run self.time(name, timed, "", "cold", b"")
+        run self.bench.remove(snapshot.view())
+        run self.copyKeeping(build.view(), snapshot.view())
+        let unchanged = run self.time(name, timed, "", "unchanged", b"")
+        run report.put("\n")
+        run report.put(name)
+        run report.put(", ")
+        run report.put(timed.name)
+        run report.put(": cold ")
+        run seconds(&mut report.*, cold.milliseconds)
+        run report.put(" s, nothing changed ")
+        run seconds(&mut report.*, unchanged.milliseconds)
+        run report.put(" s\n  edit       first edit later edits  emitted   each later edit\n")
+        let count = sites.length()
+        let mut index = usize.ZERO
+        while index < count {
+          run self.reset(&mut sites)
+          run self.bench.remove(build.view())
+          run self.copyKeeping(snapshot.view(), build.view())
+          let edit = sites.asSlice()[index].site.edit
+          let mut first: u64 = 0
+          let mut later = List<u64>.make()
+          let mut emitted = Option<u64>.none()
+          let mut round: u32 = 0
+          while round <= options.rounds {
+            let mark = self.fresh()
+            run sites.asMutSlice()[index].marks.append(mark)
+            run self.write(sites.asSlice())
+            let site = &sites.asSlice()[index].site
+            let mut text = Line.make()
+            run text.put(site.edit)
+            run text.put(" ")
+            run text.decimal(mark)
+            run text.put(" at `")
+            run text.put(String.trim(site.at))
+            run text.put("` in ")
+            run text.put(site.file)
+            let state = if round == 0 {
+              "first edit"
+            } else {
+              "later edit"
+            }
+            let sample = run self.time(name, timed, edit, state, String.utf8Bytes(text.view()))
+            if round == 0 {
+              first = sample.milliseconds
+            } else {
+              run later.append(sample.milliseconds)
+            }
+            emitted = sample.emitted
+            round = round + 1
+          }
+          let mut cell = Line.make()
+          run seconds(&mut cell, first)
+          let mut middle = Line.make()
+          run seconds(&mut middle, median(later.asSlice()))
+          let mut functions = Line.make()
+          if let Option<u64>.Some { value } = emitted {
+            run functions.decimal(value)
+          }
+          run report.put("  ")
+          run padded(&mut report.*, String.utf8Bytes(edit), 10, false)
+          run report.put(" ")
+          run padded(&mut report.*, String.utf8Bytes(cell.view()), 10, true)
+          run report.put(" ")
+          run padded(&mut report.*, String.utf8Bytes(middle.view()), 11, true)
+          run report.put(" ")
+          run padded(&mut report.*, String.utf8Bytes(functions.view()), 8, true)
+          run report.put("  ")
+          let times = later.asSlice()
+          let mut each = usize.ZERO
+          while each < times.length {
+            run report.put(" ")
+            run seconds(&mut report.*, times[each])
+            each = each + 1
+          }
+          run report.put("\n")
+          index = index + 1
+        }
+      }
+    }
+
+    // Times every package `options` names.
+    effect fn packages(self: &mut Self, options: &Options, report: &mut Line) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let mut packages = String.split(options.packages.view(), ",")
+      while let Option<string>.Some { value } = packages.next() {
+        run self.package(String.trim(value), options, &mut report.*)
+      }
+    }
+
+    // Puts every site back to its first text.
+    effect fn reset(self: &mut Self, sites: &mut List<Placed>) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let all = sites.asMutSlice()
+      let mut at = usize.ZERO
+      while at < all.length {
+        all[at].marks.truncate(1)
+        at = at + 1
+      }
+      run self.write(sites.asSlice())
+    }
+
+    /// Runs the benchmark with `options` and prints one line per run and a table per package and
+    /// command.
+    ///
+    /// # Errors
+    ///
+    /// `TaskError` when an option names nothing the benchmark knows, the work directory would hold
+    /// what the run reads, a site's file no longer holds its line exactly once, or a run fails or
+    /// runs no test; `FileError` when the copy cannot be made.
+    pub effect fn perform(options: Options) -> ()
+      ! StepFailure
+      ? &mut HostInput | &mut Allocator | &mut FileSystem {
+      let mut known = String.split(options.packages.view(), ",")
+      while let Option<string>.Some { value } = known.next() {
+        let mut listed = false
+        let mut at = usize.ZERO
+        while at < Sites.SITES.length {
+          listed = listed || Sites.SITES[at].package == String.trim(value)
+          at = at + 1
+        }
+        if !listed {
+          let mut message = run String.copy("no edits are listed for the package ")
+          run message.append(value)
+          run message.append("; the packages are silk-compiler, silk-tool and the-conductor")
+          run Task.abort(message.view())
+        }
+      }
+      let mut commands = String.split(options.commands.view(), ",")
+      while let Option<string>.Some { value } = commands.next() {
+        let mut listed = false
+        let mut at = usize.ZERO
+        while at < COMMANDS.length {
+          listed = listed || COMMANDS[at].name == String.trim(value)
+          at = at + 1
+        }
+        if !listed {
+          let mut message = run String.copy("unknown command ")
+          run message.append(value)
+          run message.append("; the commands are build, check and test")
+          run Task.abort(message.view())
+        }
+      }
+      if options.rounds < 1 {
+        run Task.abort("--rounds takes a whole number, 1 or more")
+      }
+      let compiler = run Place.user(options.compiler.view())
+      let clang = run Place.user(options.clang.view())
+      let workspace = run Place.user(options.workspace.view())
+      let library = if String.byteLength(options.stdlib.view()) == 0 {
+        run Path.join(&workspace, "stdlib")
+      } else {
+        run Place.user(options.stdlib.view())
+      }
+      let work = run Place.user(options.work.view())
+      let reads: [&Path; 3] = [&workspace, &library, &compiler]
+      let mut at = usize.ZERO
+      while at < reads.length {
+        if within(Path.rawBytes(reads[at]), Path.rawBytes(&work)) {
+          run Task.abort(
+            "--work holds what the run reads, and is removed first; name another directory",
+          )
+        }
+        at = at + 1
+      }
+      let cp = match move run Executable.find("cp") {
+        Option<Path>.Some { value } => run text(&value)
+        Option<Path>.None => run Task.abort("cp is not on PATH; it keeps the cold build")
+      }
+      if run FileSystem.exists(&work) {
+        run FileSystem.removeDirectoryRecursively(&work)
+      }
+      let logs = run Path.join(&work, "logs")
+      run FileSystem.createDirectoriesRecursively(&logs)
+      let samples = run Path.join(&work, "samples.jsonl")
+      run FileSystem.writeFile(&samples, b"")
+      let path = match move run HostInput.variable(b"PATH") {
+        Option<Bytes>.Some { value } => move value
+        Option<Bytes>.None => run Bytes.copy(b"/usr/bin:/bin")
+      }
+      Reaper.adopt()
+      let bench = run ProcessBench.open(
+        "edits",
+        &work,
+        &workspace,
+        &compiler,
+        &clang,
+        &library,
+        &library,
+        path.asSlice(),
+      )
+      let tree = run Path.join(&bench.root, "tree")
+      run copyTree(&workspace, &tree, Path.rawBytes(&library))
+      let inside = within(Path.rawBytes(&library), Path.rawBytes(&workspace))
+      let stdlib = if inside {
+        let rest = Slice.view<u8>(
+          Path.rawBytes(&library),
+          Path.rawBytes(&workspace).length,
+          Path.rawBytes(&library).length - Path.rawBytes(&workspace).length,
+        )
+        let mut joined = run Bytes.copy(Path.rawBytes(&tree))
+        run joined.append(rest)
+        run Path.fromBytes(joined.asSlice())
+      } else {
+        let copied = run Path.join(&tree, ".stdlib")
+        run copyTree(&library, &copied, Path.rawBytes(&library))
+        move copied
+      }
+
+      let manifest = run FileSystem.readFile(&run Path.join(&tree, "silk.toml"))
+      let lines = run Sites.lines(manifest.asSlice())
+      let mut isWorkspace = false
+      at = usize.ZERO
+      while at < lines.length() {
+        isWorkspace = isWorkspace || lines.asSlice()[at].asSlice() == b"[workspace]"
+        at = at + 1
+      }
+      let started = run NativeClock.now()
+      let mut state = EditBench {
+        bench: move bench,
+        tree: run text(&tree),
+        stdlib: run text(&stdlib),
+        logs: move logs,
+        samples: run Path.fromBytes(Path.rawBytes(&samples)),
+        cp: move cp,
+        workspace: isWorkspace,
+        runs: 0,
+        stamp: i64.toU64(started.seconds() % 1000000) * 1000,
+        pristine: List<Pristine>.make(),
+      }
+      let mut report = Line.make()
+      let outcome = run Effect.result(state.packages(&options, &mut report))
+      run state.bench.stopLeftovers()
+      drop run Effect.result(FileSystem.removeDirectoryRecursively(&state.bench.root))
+      if let Result<(), StepFailure>.Failure { error } = move outcome {
+        fail move error
+      }
+      run report.put("\nSeconds of wall time; later edits is the median. Every sample is in ")
+      run report.putBytes(Path.rawBytes(&samples))
+      run report.put(".")
+      run Line.say(report.view())
+    }
+  }
+}

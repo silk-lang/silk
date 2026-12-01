@@ -1,0 +1,1035 @@
+//! The `cli-tests` task: process tests of the `silk` command line and its build forms, run against
+//! the compiler under test as a user types them.
+//!
+//! The tests come in independent groups, one registry of them: the command-line groups of `cli/`,
+//! which run in a [`ProcessBench`] of their own, and the build groups of `build/`, which run in a
+//! `BuildBench.Bench` of their own. Each bench has its own home, caches and temporary directory.
+//! Each group is a cached build step, and the groups run concurrently, up to the processor count,
+//! the longest first.
+//!
+//! A group's key names the group and the repository fixtures it reads; the runner's identity, under
+//! `ci/build/cli-tests`, names the compiler under test, the Clang and the LLVM tools beside it, the
+//! standard library tree, this harness's source, the seed pin that selects the compiler building
+//! it, the host, the search path and the programs the build groups start (`git`, `tar`, `node`,
+//! `sh`). A rerun with nothing changed reuses each group's result without running it. A group that
+//! failed leaves no cached result: the next run tries it again.
+//!
+//! # Gotchas
+//! - The command-line groups name the host target `x86_64-unknown-linux-gnu` and read `/proc`, so
+//!   they run on x86-64 Linux, as the CI job that runs them does. The build group `tool-steps` also
+//!   runs on macOS.
+//! - The `wasm` group runs its modules in the `node` on `PATH`. The `wasi-*` and `aggregates`
+//!   groups run theirs in the pinned Wasmtime that `scripts/setup-wasi-tools.sh` installs, beside
+//!   wasm-tools and the Preview 1 adapters, in the directory `--wasi-tools` names; only they need
+//!   it.
+//! - `--keep` keeps the directories of the command-line groups; a build group's directory is
+//!   always removed.
+
+import silk.cli.task { TaskError }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread_native { NativeThread, SpawnError }
+import silk.mem.allocator { Allocator }
+import silk.system.filesystem { FileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { String }
+import silk.build.step { StepFailure }
+import silk.cli.command { Command, Opt }
+
+/// The options of `silk task cli-tests`.
+pub struct Options {
+  /// The compiler under test.
+  pub compiler: String,
+  /// The Clang it links with; the LLVM tools beside it are used too.
+  pub clang: String,
+  /// The groups to run, separated by commas, with spaces around each name ignored; all of them
+  /// when empty.
+  pub only: String,
+  /// The directory the groups' directories are made in.
+  pub work: String,
+  /// Whether each group's directory is kept.
+  pub keep: bool,
+  /// The directory of the pinned WASI tools, as `scripts/setup-wasi-tools.sh` installs them.
+  pub wasiTools: String,
+}
+
+/// Adds the options of `cli-tests` to `command`.
+pub static fn describe<T>(command: Command<T>) -> Command<T> {
+  return command
+    |> Command.option("compiler", Opt.about("The compiler under test") |> Opt.required)
+    |> Command.option(
+      "clang",
+      Opt.about(
+        "The Clang the compiler links with; the network task lets the compiler find its own when empty",
+      )
+        |> Opt.default(""),
+    )
+    |> Command.option(
+      "only",
+      Opt.about("The groups or suites to run, separated by commas: all of them when empty")
+        |> Opt.default(""),
+    )
+    |> Command.option(
+      "work",
+      Opt.about("The directory outside the repository each group makes its own directory in")
+        |> Opt.default("/tmp"),
+    )
+    |> Command.option("keep", Opt.about("Keep each group's directory"))
+    |> Command.option(
+      "wasiTools",
+      Opt.about(
+        "The directory of the pinned WASI tools that scripts/setup-wasi-tools.sh installs, as a path from the directory the task was typed in",
+      )
+        |> Opt.default(".scratch/wasi-tools"),
+    )
+}
+
+/// Runs the groups `options` selects and reports each one. The groups run on Linux and macOS only.
+///
+/// # Errors
+/// `TaskError` when a group failed, the options name no group or no Clang, or the host is
+/// Windows; the step failures of the runner.
+pub effect fn runGroups(options: Options) -> ()
+  ! TaskError | StepFailure | SpawnError | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    fail TaskError { message: run String.copy("cli-tests runs on Linux and macOS"), status: 1 }
+  } else {
+    return run runOnHost(move options)
+  }
+}
+
+// The groups name Linux and macOS host functions, so they build for those hosts only.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import BuildBench
+  import BuildBench { Bench, BenchFailure, Fault, Tools }
+  import Only
+  import ProcessBench { ProcessBench }
+  import ProcessBench as Benches
+  import Reaper
+  import build.Artifacts
+  import build.BuildPlan
+  import build.CompileSettings
+  import build.EditReplay
+  import build.Embeds
+  import build.FunctionOrder
+  import build.GitDependencies
+  import build.Links
+  import build.NativeArchive
+  import build.NativeInputs
+  import build.PackBinaries
+  import build.PathDependencies
+  import build.ProjectRelease
+  import build.RootlessMembers
+  import build.SharedCache
+  import build.SharedUnits
+  import build.Siblings
+  import build.SplitUnits
+  import build.Templates
+  import build.TestRunner
+  import build.ToolSteps
+  import build.WasmRuntime
+  import build.WorkspaceDependencies
+  import build.Workspaces as BuildWorkspaces
+  import cli.Aggregates
+  import cli.Caches
+  import cli.Diagnostics
+  import cli.Graph
+  import cli.HeldNative
+  import cli.Lsp
+  import cli.LspPlans
+  import cli.Publication
+  import cli.Requests
+  import cli.SingleSource
+  import cli.Surface
+  import cli.Targets
+  import cli.Tasks as TaskGroup
+  import cli.Wasi
+  import cli.WasiComponents
+  import cli.Wasm
+  import cli.Workspaces
+  import silk.build.fingerprint as Fingerprint
+  import silk.build.step {
+    Deferred,
+    Key,
+    Make,
+    Runner,
+    Step,
+    StepError,
+    StepHandle,
+    recordDirectory
+  }
+  import silk.cli.task { Task, fileAction, fileReason }
+  import silk.collections.bytes { Bytes }
+  import Place
+  import silk.collections.list { List }
+  import silk.collections.slice { Slice }
+  import silk.concurrency.sync { Arc, Mutex }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.crypto.sha2 { Sha256 }
+  import silk.io.writer { Writer }
+  import silk.io.writer_native { StdoutWriter }
+  import silk.json.scanner { JsonError }
+  import silk.mem.allocator { OutOfMemoryError }
+  import silk.num.i32
+  import silk.num.i64
+  import silk.num.u64
+  import silk.num.usize
+  import silk.platform.native.clock { NativeClock }
+  import silk.platform.native.file { NativeFileError }
+  import silk.schema.issue { SchemaError }
+  import silk.system.executable as Executable
+  import silk.system.filesystem { FileError, Path }
+  import silk.system.filesystem_machine { MachineFileSystem }
+  import silk.text.string { InvalidUtf8 }
+
+  /// Every group, in the order they start: the longest first, by the time each took in a full run.
+  /// The runner starts a batch of as many steps as it has workers and waits for the whole batch,
+  /// so the longest groups go first, together.
+  const GROUPS: [string<'static>; 43] = [
+    "wasi-p2",
+    "wasi-p1",
+    "wasi-direct",
+    "wasi-components",
+    "graph",
+    "single-source",
+    "workspaces",
+    "tasks",
+    "pack-binaries",
+    "aggregates",
+    "shared-units",
+    "targets",
+    "artifacts",
+    "test-runner",
+    "tool-steps",
+    "requests",
+    "project-release",
+    "build-plan",
+    "rootless-members",
+    "siblings",
+    "lsp-plans",
+    "wasm-runtime",
+    "edit-replay",
+    "native-inputs",
+    "compile-settings",
+    "held-native",
+    "shared-cache",
+    "wasm",
+    "diagnostics",
+    "function-order",
+    "native-archive",
+    "caches",
+    "links",
+    "embeds",
+    "split-units",
+    "lsp",
+    "workspace-diagnostics",
+    "publication",
+    "workspace-dependencies",
+    "git-dependencies",
+    "surface",
+    "templates",
+    "path-dependencies",
+  ]
+
+  /// The groups of [`GROUPS`] that run in a `BuildBench.Bench`; the others run in a
+  /// [`ProcessBench`].
+  const BUILD_GROUPS: [string<'static>; 24] = [
+    "workspaces",
+    "pack-binaries",
+    "shared-units",
+    "artifacts",
+    "test-runner",
+    "rootless-members",
+    "tool-steps",
+    "edit-replay",
+    "build-plan",
+    "project-release",
+    "wasm-runtime",
+    "siblings",
+    "native-inputs",
+    "embeds",
+    "shared-cache",
+    "function-order",
+    "split-units",
+    "native-archive",
+    "compile-settings",
+    "links",
+    "workspace-dependencies",
+    "git-dependencies",
+    "templates",
+    "path-dependencies",
+  ]
+
+  const TOOL_STEPS_INPUTS: [string<'static>; 1] = ["compiler/fixtures/build-graph/sandbox.silk"]
+
+  const EDIT_REPLAY_INPUTS: [string<'static>; 2] = [
+    "corpus/native/ambient-logger-inheritance/main.silk",
+    "corpus/invalid/nonparking-unselected-provider/main.silk",
+  ]
+
+  const BUILD_PLAN_INPUTS: [string<'static>; 1] = ["compiler/fixtures/build-plan"]
+
+  const WASM_RUNTIME_INPUTS: [string<'static>; 1] = ["stdlib/host/wasm-runner.mjs"]
+
+  const SPLIT_UNITS_INPUTS: [string<'static>; 1] = ["stdlib/host/wasm-runner.mjs"]
+
+  /// The names of the groups that ran in this process, shared by every step of one run.
+  type Ran = Arc<Mutex<List<String>>>
+
+  /// One group of process tests as a build step.
+  pub struct GroupStep {
+    /// The group's name.
+    pub group: String,
+    /// The tools the build groups share.
+    pub tools: Tools,
+    /// The directory of this run that the build groups make their directories in.
+    pub builds: String,
+    /// The repository.
+    pub repository: Path,
+    /// The compiler under test.
+    pub compiler: Path,
+    /// The Clang.
+    pub clang: Path,
+    /// The standard library.
+    pub stdlib: Path,
+    /// The directory of the pinned WASI tools.
+    pub wasi: Path,
+    /// The task's `PATH`.
+    pub path: Bytes,
+    /// Where the group makes its directory.
+    pub work: Path,
+    /// Whether the group's directory is kept.
+    pub keep: bool,
+    /// Where the step records that it ran.
+    pub ran: Ran,
+  }
+
+  impl Step for GroupStep {
+    effect fn key(self: &Self, key: &mut Key) -> ()
+      ! StepFailure
+      ? &mut Allocator {
+      run key.text("silk-ci-cli-tests-group")
+      run key.text(self.group.view())
+      run fixtures(self.group.view(), &self.repository, &mut key.*)
+      let inputs = buildInputs(self.group.view())
+      let mut input = usize.ZERO
+      while input < inputs.length {
+        run declare(&self.repository, inputs[input], &mut key.*)
+        input = input + usize.ONE
+      }
+
+      // The WebAssembly groups run their modules in the pinned WASI tools, so their keys name them.
+      if usesWasiTools(self.group.view()) {
+        let names: [string<'static>; 4] = [
+          "wasmtime",
+          "wasm-tools",
+          "wasi_snapshot_preview1.command.wasm",
+          "wasi_snapshot_preview1.reactor.wasm",
+        ]
+        let mut at = usize.ZERO
+        while at < names.length {
+          let tool = run Path.join(&self.wasi, names[at])
+          run key.file(&run Deferred<Path>.external(run text(&tool)))
+          at = at + usize.ONE
+        }
+      }
+
+      // The wasm group's modules run in Node, so its key names that Node.
+      if self.group.view() == "wasm" {
+        let mut files = run MachineFileSystem.make()
+        let located = run Wasm.node(self.path.asSlice())
+          |> Effect.provideMut<FileSystem>(&mut files)
+        if let Option<Path>.Some { value } = &located {
+          run key.file(&run Deferred<Path>.external(run text(&value)))
+        }
+      }
+    }
+
+    effect fn make(self: &Self, make: &mut Make) -> ()
+      ! StepFailure
+      ? &mut Allocator {
+      let started = run NativeClock.now()
+      let mut files = run MachineFileSystem.make()
+      let report = if listed(&BUILD_GROUPS, self.group.view()) {
+        run self.build() |> Effect.provideMut<FileSystem>(&mut files)
+      } else {
+        run self.evaluate() |> Effect.provideMut<FileSystem>(&mut files)
+      }
+      let finished = run NativeClock.now()
+      let elapsed = finished.since(started).toMilliseconds() |> Option<i64>.unwrapOr(0)
+      let mut written = run Bytes.copy(report.asSlice())
+      run written.append(b"elapsed ")
+      run written.append((run Benches.decimalText(elapsed)).asSlice())
+      run written.append(b" ms\n")
+      run make.write("report.txt", written.asSlice())
+      let mut held = self.ran.get().lock()
+      run held.getMut().append(run String.copy(self.group.view()))
+    }
+
+    // A group runs one compiler at a time; a build of a test program stays below 2 GiB.
+    fn memory(self: &Self) -> u64 {
+      return 2147483648
+    }
+  }
+
+  impl GroupStep {
+    // Runs the build group in a bench of its own, which it closes whatever the group did; answers
+    // `pass`, or `fail` and the failure.
+    effect fn build(self: &Self) -> Bytes
+      ! StepFailure
+      ? &mut FileSystem | &mut Allocator {
+      let attempt = run Effect.result(self.buildOnBench())
+      return match move attempt {
+        Result<(), Fault>.Success { .. } => run Bytes.copy(b"pass\n")
+        Result<(), Fault>.Failure { error } => {
+          let mut report = run Bytes.copy(b"fail\n- ")
+          run report.append((run failureText(move error)).ownedUtf8Bytes())
+          run report.append(b"\n")
+          move report
+        }
+      }
+    }
+
+    effect fn buildOnBench(self: &Self) -> ()
+      ! Fault
+      ? &mut FileSystem | &mut Allocator {
+      let root = run BuildBench.joinText(self.builds.view(), self.group.view())
+      if run FileSystem.exists(&run Path.make(root.view())) {
+        run FileSystem.removeDirectoryRecursively(&run Path.make(root.view()))
+      }
+      run FileSystem.createDirectoriesRecursively(&run Path.make(root.view()))
+      let mut bench = run Bench.open(self.group.view(), root.view(), &self.tools)
+      let ran = run Effect.result(performBuild(self.group.view(), &mut bench))
+      run bench.close()
+      match move ran {
+        Result<(), Fault>.Success { .. } => {}
+        Result<(), Fault>.Failure { error } => {
+          fail move error
+        }
+      }
+    }
+
+    // Runs the command-line group in a bench of its own; answers `pass` or `fail` and one line per
+    // failure.
+    effect fn evaluate(self: &Self) -> Bytes
+      ! StepFailure
+      ? &mut FileSystem | &mut Allocator {
+      let mut bench = run ProcessBench.open(
+        self.group.view(),
+        &self.work,
+        &self.repository,
+        &self.compiler,
+        &self.clang,
+        &self.stdlib,
+        &self.wasi,
+        self.path.asSlice(),
+      )
+      let attempt = run Effect.result(checkGroup(self.group.view(), &mut bench))
+      if let Result<(), FileError | OutOfMemoryError>.Failure { error } = move attempt {
+        match move error {
+          FileError failure => {
+            let mut detail = run Bytes.copy(
+              fileAction(FileSystem.operationCode(move failure.operation)),
+            )
+            run detail.append(b": ")
+            run detail.append(fileReason(FileSystem.reasonCode(move failure.reason)))
+            run bench.record("the group stopped on a file operation", detail.asSlice())
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      let failures = bench.failed()
+      let mut report = if failures.length == usize.ZERO {
+        run Bytes.copy(b"pass\n")
+      } else {
+        run Bytes.copy(b"fail\n")
+      }
+      let mut at = usize.ZERO
+      while at < failures.length {
+        run report.append(b"- ")
+        run report.append(failures[at].ownedUtf8Bytes())
+        run report.append(b"\n")
+        at = at + usize.ONE
+      }
+      run bench.close(self.keep)
+      return move report
+    }
+  }
+
+  // Runs the claims of `group`.
+  effect fn checkGroup(group: string, bench: &mut ProcessBench) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    if group == "graph" {
+      return run Graph.check(&mut bench.*)
+    }
+    if group == "tasks" {
+      return run TaskGroup.check(&mut bench.*)
+    }
+    if group == "requests" {
+      return run Requests.check(&mut bench.*)
+    }
+    if group == "diagnostics" {
+      return run Diagnostics.check(&mut bench.*)
+    }
+    if group == "workspace-diagnostics" {
+      return run Workspaces.check(&mut bench.*)
+    }
+    if group == "held-native" {
+      return run HeldNative.check(&mut bench.*)
+    }
+    if group == "wasm" {
+      return run Wasm.check(&mut bench.*)
+    }
+    if group == "single-source" {
+      return run SingleSource.check(&mut bench.*)
+    }
+    if group == "targets" {
+      return run Targets.check(&mut bench.*)
+    }
+    if group == "caches" {
+      return run Caches.check(&mut bench.*)
+    }
+    if group == "surface" {
+      return run Surface.check(&mut bench.*)
+    }
+    if group == "lsp" {
+      return run Lsp.check(&mut bench.*)
+    }
+    if group == "lsp-plans" {
+      return run LspPlans.check(&mut bench.*)
+    }
+    if group == "publication" {
+      return run Publication.check(&mut bench.*)
+    }
+    if group == "wasi-direct" {
+      return run Wasi.direct(&mut bench.*)
+    }
+    if group == "wasi-p1" {
+      return run Wasi.command(&mut bench.*, "wasm32-wasip1")
+    }
+    if group == "wasi-p2" {
+      return run Wasi.command(&mut bench.*, "wasm32-wasip2")
+    }
+    if group == "wasi-components" {
+      return run WasiComponents.check(&mut bench.*)
+    }
+    if group == "aggregates" {
+      return run Aggregates.check(&mut bench.*)
+    }
+    run bench.record("no such group", String.utf8Bytes(group))
+  }
+
+  // Runs the build group `group` on `bench`.
+  effect fn performBuild(group: string, bench: &mut Bench) -> ()
+    ! Fault
+    ? &mut FileSystem | &mut Allocator {
+    if group == "workspaces" {
+      return run BuildWorkspaces.perform(&mut bench.*)
+    }
+    if group == "pack-binaries" {
+      return run PackBinaries.perform(&mut bench.*)
+    }
+    if group == "shared-units" {
+      return run SharedUnits.perform(&mut bench.*)
+    }
+    if group == "artifacts" {
+      return run Artifacts.perform(&mut bench.*)
+    }
+    if group == "test-runner" {
+      return run TestRunner.perform(&mut bench.*)
+    }
+    if group == "rootless-members" {
+      return run RootlessMembers.perform(&mut bench.*)
+    }
+    if group == "tool-steps" {
+      return run ToolSteps.perform(&mut bench.*)
+    }
+    if group == "edit-replay" {
+      return run EditReplay.perform(&mut bench.*)
+    }
+    if group == "build-plan" {
+      return run BuildPlan.perform(&mut bench.*)
+    }
+    if group == "project-release" {
+      return run ProjectRelease.perform(&mut bench.*)
+    }
+    if group == "wasm-runtime" {
+      return run WasmRuntime.perform(&mut bench.*)
+    }
+    if group == "siblings" {
+      return run Siblings.perform(&mut bench.*)
+    }
+    if group == "native-inputs" {
+      return run NativeInputs.perform(&mut bench.*)
+    }
+    if group == "embeds" {
+      return run Embeds.perform(&mut bench.*)
+    }
+    if group == "shared-cache" {
+      return run SharedCache.perform(&mut bench.*)
+    }
+    if group == "function-order" {
+      return run FunctionOrder.perform(&mut bench.*)
+    }
+    if group == "split-units" {
+      return run SplitUnits.perform(&mut bench.*)
+    }
+    if group == "native-archive" {
+      return run NativeArchive.perform(&mut bench.*)
+    }
+    if group == "compile-settings" {
+      return run CompileSettings.perform(&mut bench.*)
+    }
+    if group == "links" {
+      return run Links.perform(&mut bench.*)
+    }
+    if group == "workspace-dependencies" {
+      return run WorkspaceDependencies.perform(&mut bench.*)
+    }
+    if group == "git-dependencies" {
+      return run GitDependencies.perform(&mut bench.*)
+    }
+    if group == "templates" {
+      return run Templates.perform(&mut bench.*)
+    }
+    if group == "path-dependencies" {
+      return run PathDependencies.perform(&mut bench.*)
+    }
+    fail BenchFailure { message: run String.copy("no such group") }
+  }
+
+  // The repository files and directories, relative to its root, that the build group `group`
+  // reads besides the standard library.
+  fn buildInputs(group: string) -> &'static [string<'static>] {
+    if group == "tool-steps" {
+      return &TOOL_STEPS_INPUTS
+    }
+    if group == "edit-replay" {
+      return &EDIT_REPLAY_INPUTS
+    }
+    if group == "build-plan" {
+      return &BUILD_PLAN_INPUTS
+    }
+    if group == "wasm-runtime" {
+      return &WASM_RUNTIME_INPUTS
+    }
+    if group == "split-units" {
+      return &SPLIT_UNITS_INPUTS
+    }
+    return &[]
+  }
+
+  // The report line of a build group that failed with `error`: the claim, or the file operation
+  // that stopped it.
+  effect fn failureText(error: Fault) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return match move error {
+      BenchFailure { message } => move message
+      FileError failure => {
+        let mut text = run String.copy("a file operation failed: ")
+        run text.append(
+          String.fromUtf8(fileAction(FileSystem.operationCode(move failure.operation)))
+            |> Result<string, InvalidUtf8>.unwrapOr(""),
+        )
+        run text.append(", ")
+        run text.append(
+          String.fromUtf8(fileReason(FileSystem.reasonCode(move failure.reason)))
+            |> Result<string, InvalidUtf8>.unwrapOr(""),
+        )
+        move text
+      }
+      NativeFileError failure => {
+        let mut text = run String.copy("a native file operation failed: errno ")
+        run BuildBench.decimal(&mut text, i32.toI64(failure.code))
+        move text
+      }
+      SchemaError _ => run String.copy("a file of build events could not be read")
+      JsonError _ => run String.copy("a command wrote JSON that could not be read")
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+
+  // Declares the repository files and trees (ending in `/`) `group` reads, besides the standard
+  // library, in `key`.
+  effect fn fixtures(group: string, repository: &Path, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    if group == "graph" {
+      run declare(repository, "compiler/fixtures/compilation-request/", &mut key.*)
+      run declare(repository, "compiler/fixtures/build-graph/", &mut key.*)
+    } else if group == "requests" {
+      run declare(repository, "compiler/fixtures/compilation-request/", &mut key.*)
+      run declare(repository, "corpus/native/union-interface-dispatch/main.silk", &mut key.*)
+    } else if group == "tasks" {
+      run declare(repository, "compiler/fixtures/build-graph/", &mut key.*)
+    } else if group == "lsp-plans" {
+      run declare(repository, "compiler/fixtures/compilation-request/", &mut key.*)
+    } else if group == "publication" {
+      run declare(repository, "compiler/conformance/native-filesystem/", &mut key.*)
+    } else if group == "wasm" {
+      run declare(repository, "stdlib/host/wasm-runner.mjs", &mut key.*)
+    } else if group == "surface" || group == "single-source" || group == "targets" {
+      run declare(repository, "corpus/native/operator-precedence/main.silk", &mut key.*)
+    } else if group == "wasi-direct" {
+      run declare(repository, "compiler/fixtures/wasi/", &mut key.*)
+      run declare(
+        repository,
+        "corpus/native/erased-dispatch-nonparking-provider/main.silk",
+        &mut key.*,
+      )
+    } else if group == "wasi-p1" || group == "wasi-p2" {
+      run declare(repository, "compiler/fixtures/wasi/", &mut key.*)
+    } else if group == "wasi-components" {
+      run declare(repository, "compiler/fixtures/wasi-network/", &mut key.*)
+      run declare(repository, "compiler/fixtures/wasi-http-client/", &mut key.*)
+      run declare(repository, "compiler/fixtures/wasi-http-server/", &mut key.*)
+      run declare(repository, "compiler/fixtures/wasi-component/", &mut key.*)
+    } else if group == "aggregates" {
+      run declare(repository, "corpus/native/foreign-struct-values/", &mut key.*)
+      run declare(repository, "corpus/native/foreign-variadic-scalars/", &mut key.*)
+    }
+  }
+
+  // Whether a group of `names` runs its modules in the pinned WASI tools and `wasi` has no Wasmtime.
+  effect fn needsWasiTools(names: &[String], wasi: &Path) -> bool
+    ! StepFailure
+    ? &mut FileSystem | &mut Allocator {
+    let mut at = usize.ZERO
+    while at < names.length {
+      if usesWasiTools(names[at].view()) {
+        return !run FileSystem.exists(&run Path.join(wasi, "wasmtime"))
+      }
+      at = at + usize.ONE
+    }
+    return false
+  }
+
+  // Whether `group` runs its modules in the pinned WASI tools.
+  fn usesWasiTools(group: string) -> bool {
+    return group == "wasi-direct" || group == "wasi-p1" || group == "wasi-p2"
+      || group == "wasi-components"
+      || group == "aggregates"
+  }
+
+  // Whether `names` holds `name`.
+  fn listed(names: &[string<'static>], name: string) -> bool {
+    let mut at = usize.ZERO
+    while at < names.length {
+      if names[at] == name {
+        return true
+      }
+      at = at + usize.ONE
+    }
+    return false
+  }
+
+  effect fn declare(repository: &Path, relative: string, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let path = run Path.resolve(repository, relative)
+    let named = run text(&path)
+    if String.endsWith(relative, "/") {
+      run key.tree(&run Deferred<Path>.external(named))
+    } else {
+      run key.file(&run Deferred<Path>.external(named))
+    }
+  }
+
+  effect fn text(path: &Path) -> string
+    ! StepFailure
+    ? &mut Allocator {
+    return match path.view() {
+      Option<string>.Some { value } => value
+      Option<string>.None => {
+        fail StepError { message: run String.copy("a path is not UTF-8") }
+      }
+    }
+  }
+
+  // Runs the groups `options` selects and reports each one.
+  effect fn runOnHost(options: Options) -> ()
+    ! TaskError | StepFailure | SpawnError | Cancelled
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    if options.clang.view() == "" {
+      run Task.abort("cli-tests needs --clang, the Clang the compiler under test links with")
+    }
+    Reaper.adopt()
+    let repository = run Place.repository()
+    let compiler = run Place.user(options.compiler.view())
+    let clang = run Place.user(options.clang.view())
+    let stdlib = run Path.resolve(&repository, "stdlib")
+    let wasi = run Place.user(options.wasiTools.view())
+    let work = run Place.user(options.work.view())
+
+    // A group makes packages in its directory, and a package below the repository joins the
+    // repository's workspace: `silk new` there would add a member to the root manifest.
+    if Place.within(Path.rawBytes(&work), Path.rawBytes(&repository)) {
+      run Task.abort("--work must name a directory outside the repository, such as /tmp")
+    }
+    let path = match move run HostInput.variable(b"PATH") {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => run Bytes.copy(b"/usr/bin:/bin")
+    }
+    let picked = run Only.positions(options.only.view(), &GROUPS)
+    let mut builds = run BuildBench.joinText(
+      BuildBench.utf8Prefix(Path.rawBytes(&work)),
+      "silk-cli-tests-",
+    )
+    run BuildBench.decimal(&mut builds, i32.toI64(BuildBench.processId()))
+    let tools = run sharedTools(&repository, &compiler, &clang, path.asSlice(), builds.view())
+    let ran = run Arc<Mutex<List<String>>>.make(run Mutex<List<String>>.make(List<String>.make()))
+    let mut handles = List<StepHandle>.make()
+    let mut names = List<String>.make()
+    let mut at = usize.ZERO
+    while at < picked.length() {
+      let index = picked.asSlice()[at]
+      let group = GROUPS[index]
+      at = at + usize.ONE
+      run names.append(run String.copy(group))
+      run handles.append(
+        run Step.register(
+          GroupStep {
+            group: run String.copy(group),
+            tools: run tools.copy(),
+            builds: run String.copy(builds.view()),
+            repository: run Path.fromBytes(Path.rawBytes(&repository)),
+            compiler: run Path.fromBytes(Path.rawBytes(&compiler)),
+            clang: run Path.fromBytes(Path.rawBytes(&clang)),
+            stdlib: run Path.fromBytes(Path.rawBytes(&stdlib)),
+            wasi: run Path.fromBytes(Path.rawBytes(&wasi)),
+            path: run Bytes.copy(path.asSlice()),
+            work: run Path.fromBytes(Path.rawBytes(&work)),
+            keep: options.keep,
+            ran: ran.clone(),
+          },
+        ),
+      )
+    }
+    if run needsWasiTools(names.asSlice(), &wasi) {
+      run Task.abort(
+        "the WASI tools are missing: install them with scripts/setup-wasi-tools.sh into the --wasi-tools directory",
+      )
+    }
+    let runner = run makeRunner(&run Task.root(), &repository, &tools)
+    let execution = run runner.execute(handles.asSlice(), true)
+    let buildsPath = run Path.make(builds.view())
+    if run FileSystem.exists(&buildsPath) {
+      drop run Effect.result(FileSystem.removeDirectoryRecursively(&buildsPath))
+    }
+    let outputs = execution.outputs.asSlice()
+    let listed = names.asSlice()
+    let held = ran.get().lock()
+    let fresh = held.get().asSlice()
+    let mut failed = usize.ZERO
+    let mut summary = Bytes.make()
+    at = usize.ZERO
+    while at < listed.length && at < outputs.length {
+      let report = run FileSystem.readFile(&run Path.join(&outputs[at], "report.txt"))
+      let lines = report.asSlice()
+      let passed = lines.length >= 4 && Slice.view<u8>(lines, usize.ZERO, 4) == b"pass"
+      run summary.append(
+        if passed {
+          b"PASS "
+        } else {
+          b"FAIL "
+        },
+      )
+      run summary.append(listed[at].ownedUtf8Bytes())
+      run summary.append(
+        if contains(fresh, listed[at].view()) {
+          b" (ran) "
+        } else {
+          b" (cached) "
+        },
+      )
+      run summary.append(lines)
+      if !passed {
+        failed = failed + usize.ONE
+
+        // A failed group leaves nothing to reuse, so the next run tries it again.
+        drop run Effect.result(FileSystem.removeDirectoryRecursively(&outputs[at]))
+      }
+      at = at + usize.ONE
+    }
+    drop held
+    let mut out = StdoutWriter.make()
+    drop run Effect.result(
+      Writer.writeAll(summary.asSlice()) |> Effect.provideMut<Writer>(&mut out),
+    )
+    if failed > usize.ZERO {
+      run Task.abort("cli-tests: a group failed")
+    }
+  }
+
+  fn contains(names: &[String], name: string) -> bool {
+    let mut at = usize.ZERO
+    while at < names.length {
+      if names[at].view() == name {
+        return true
+      }
+      at = at + usize.ONE
+    }
+    return false
+  }
+
+  // The tools the build groups share: the compiler and its version, the Clang, the host, the
+  // programs found on `PATH`, and the search path the commands run with, Clang's directory first so
+  // they find Clang's own tools before the host's. `scratch` is a directory for asking the
+  // compiler its version.
+  effect fn sharedTools(
+    repository: &Path,
+    compiler: &Path,
+    clang: &Path,
+    path: &[u8],
+    scratch: string,
+  ) -> Tools
+    ! TaskError | StepFailure
+    ? &mut HostInput | &mut FileSystem | &mut Allocator {
+    let searchPath = BuildBench.utf8Prefix(path)
+    let mut tools = Tools {
+      repository: run String.copy(BuildBench.utf8Prefix(Path.rawBytes(repository))),
+      compiler: run String.copy(BuildBench.utf8Prefix(Path.rawBytes(compiler))),
+      clang: run String.copy(BuildBench.utf8Prefix(Path.rawBytes(clang))),
+      host: run String.copy(hostTarget()),
+      version: String.make(),
+      git: run found("git"),
+      tar: run found("tar"),
+      node: run found("node"),
+      shell: run found("sh"),
+      path: String.make(),
+    }
+    let mut searched = run BuildBench.parentText(tools.clang.view())
+    run searched.append(":")
+    run searched.append(searchPath)
+    tools.path = move searched
+    let asked = run Effect.result(versionOf(&tools, scratch))
+    tools.version = match move asked {
+      Result<String, Fault>.Success { value } => move value
+      Result<String, Fault>.Failure { error } => {
+        let mut message = run String.copy("cli-tests cannot ask the compiler its version: ")
+        run message.append((run failureText(move error)).view())
+        fail TaskError { message: move message, status: 1 }
+      }
+    }
+    return move tools
+  }
+
+  // The program `name` on `PATH`, or empty text.
+  effect fn found(name: string) -> String
+    ! HostInputError | OutOfMemoryError
+    ? &mut HostInput | &mut FileSystem | &mut Allocator {
+    return match move run Executable.find(name) {
+      Option<Path>.Some { value } => run String.copy(BuildBench.utf8Prefix(Path.rawBytes(&value)))
+      Option<Path>.None => String.make()
+    }
+  }
+
+  // The compiler's version, as `silk --version` says it after `silk v`, without build metadata,
+  // asked in a bench below `scratch`.
+  effect fn versionOf(tools: &Tools, scratch: string) -> String
+    ! Fault
+    ? &mut FileSystem | &mut Allocator {
+    let place = run BuildBench.joinText(scratch, "version")
+    run FileSystem.createDirectoriesRecursively(&run Path.make(place.view()))
+    let bench = run Bench.open("version", place.view(), tools)
+    let ran = run bench.silk("", &["--version"])
+    run bench.close()
+    let said = String.trim(ran.out())
+    if !String.startsWith(said, "silk v") {
+      fail run ran.fault("silk --version does not say `silk v<version>`")
+    }
+    let rest = String.slice(said, 6, String.byteLength(said) - 6)
+    return match String.find(rest, "+") {
+      Option<usize>.Some { value } => run String.copy(String.slice(rest, usize.ZERO, value))
+      Option<usize>.None => run String.copy(rest)
+    }
+  }
+
+  // The target this harness runs on, as a target triple.
+  fn hostTarget() -> string<'static> {
+    static if Intrinsic.targetOperatingSystem() == "darwin" {
+      static if Intrinsic.targetArchitecture() == "x86_64" {
+        return "x86_64-apple-darwin"
+      } else {
+        return "aarch64-apple-darwin"
+      }
+    } else {
+      static if Intrinsic.targetArchitecture() == "x86_64" {
+        return "x86_64-unknown-linux-gnu"
+      } else {
+        return "aarch64-unknown-linux-gnu"
+      }
+    }
+  }
+
+  // A runner caching under `ci/build/cli-tests`, whose identity names everything outside a group
+  // that can change what it does: the compiler under test, the Clang and the LLVM tools beside it,
+  // the host, the search path, the programs the build groups start, the standard library, this
+  // harness's source and the seed pin that selects the compiler building it.
+  effect fn makeRunner(package: &Path, repository: &Path, tools: &Tools) -> Runner
+    ! StepFailure
+    ? &mut FileSystem | &mut Allocator {
+    let cache = run Path.resolve(package, "build/cli-tests")
+    run FileSystem.createDirectoriesRecursively(&cache)
+    let records = run recordDirectory(&cache)
+    let mut hash = Sha256.make()
+    Fingerprint.field(&mut hash, b"silk-ci-cli-tests-v2")
+    Fingerprint.field(&mut hash, String.utf8Bytes(tools.host.view()))
+    Fingerprint.field(&mut hash, String.utf8Bytes(tools.path.view()))
+    let clang = run Path.make(tools.clang.view())
+    run Fingerprint.recorded(&mut hash, &run Path.make(tools.compiler.view()), false, &records)
+    run Fingerprint.recorded(&mut hash, &clang, false, &records)
+    if let Option<Path>.Some { value: directory } = move run Path.parent(&clang) {
+      let names: [string<'static>; 6] = [
+        "llvm-nm",
+        "llvm-dis",
+        "llvm-as",
+        "opt",
+        "llvm-dwarfdump",
+        "wasm-ld",
+      ]
+      let mut at = usize.ZERO
+      while at < names.length {
+        let tool = run Path.join(&directory, names[at])
+        if run FileSystem.exists(&tool) {
+          run Fingerprint.recorded(&mut hash, &tool, false, &records)
+        }
+        at = at + usize.ONE
+      }
+    }
+    let programs = [tools.git.view(), tools.tar.view(), tools.node.view(), tools.shell.view()]
+    let mut at = usize.ZERO
+    while at < programs.length {
+      Fingerprint.field(&mut hash, String.utf8Bytes(programs[at]))
+      if String.byteLength(programs[at]) > usize.ZERO {
+        run Fingerprint.recorded(&mut hash, &run Path.make(programs[at]), false, &records)
+      }
+      at = at + usize.ONE
+    }
+    run Fingerprint.recorded(&mut hash, &run Path.resolve(repository, "stdlib"), false, &records)
+    run Fingerprint.recorded(&mut hash, &run Path.resolve(repository, "ci/src"), false, &records)
+    run Fingerprint.recorded(
+      &mut hash,
+      &run Path.resolve(repository, "compiler/native-seed.json"),
+      false,
+      &records,
+    )
+    let digest = hash.finish()
+    let identity = run Fingerprint.name(&digest)
+    let workers = NativeThread.processorCount()
+    let made = run Runner.make(
+      run Path.fromBytes(Path.rawBytes(package)),
+      move cache,
+      identity.ownedUtf8Bytes(),
+    )
+    return made.parallelism(workers).memory(usize.toU64(workers) * 2147483648)
+  }
+}

@@ -37,11 +37,12 @@ by-value records, including records containing them through fields or arrays, re
 ABI gap rather than silently using incompatible offsets.
 `win64CRecordsAndVectorsUseTheirOwnCallingConvention` checks the independent signatures in the
 existing semantic test root. The shared `foreign-struct-values`, `foreign-struct-vectors`,
-`foreign-c-layout-lifetime`, `foreign-nullable-callback`, and `simd-c-vectors` corpus cases
-provide separately compiled C witnesses for execution, callbacks, exports, and caller copies.
-All five passed on Windows Server 2025 with a compiler built from this implementation and
-Clang 22.1.8; `.scratch/windows-corpus-abi.log` records the focused run. The Win64 scalar and
-positive record/vector lowering assertions also passed natively. Local timings are diagnostic;
+`foreign-c-import-abi`, and `simd-c-vectors` corpus cases provide separately compiled C witnesses
+for execution, callbacks, exports, and caller copies; `foreign-c-import-abi` holds the C layout
+lifetime and nullable callback programs as modules under its `imports/foreign` directory. The
+five programs passed on Windows Server 2025, as separate cases before that merge, with a compiler
+built from this implementation and Clang 22.1.8; `.scratch/windows-corpus-abi.log` records the
+focused run. The Win64 scalar and positive record/vector lowering assertions also passed natively. Local timings are diagnostic;
 Linux CI checks their required timing budget.
 
 ## Upstream comparison
@@ -78,41 +79,19 @@ and bare narrow-integer lanes. The Win64 record classifier is separate from SysV
 
 ## Foreign personality ABI and native SEH proof
 
-`seh-personality.c` independently spells Microsoft's
-[x64 exception routine](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64?view=msvc-170).
-Clang emits `i32 (ptr, i64, ptr, ptr)`: exception record, `ULONG64 EstablisherFrame`, context,
-and dispatcher context. `seh-personality.ll` retains that independent output. Regenerate it
-from this directory with Clang 22.1.8:
+Microsoft's [x64 exception routine](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64?view=msvc-170)
+is `i32 (ptr, i64, ptr, ptr)` as Clang emits it: exception record, `ULONG64 EstablisherFrame`,
+context, and dispatcher context. `LlvmCode` uses this signature both for the handler definition
+and for foreign-guard references, including reclaim guards and coroutine steps. ELF and Mach-O
+retain the five-argument Itanium signature. The existing Windows scalar lowering case checks the
+complete emitted handler signature and reclaim guard; the SysV foreign-contract case checks the
+five-argument signature. These source tests run in the existing semantic lowering root.
 
-```sh
-clang --target=x86_64-pc-windows-msvc19.33.0 -O2 -ffreestanding -fno-stack-protector \
-  -Werror -fno-ident -fno-discard-value-names '-fdebug-compilation-dir=.' \
-  -S -emit-llvm seh-personality.c -o seh-personality.ll
-```
-
-`LlvmCode` uses this signature both for the handler definition and for foreign-guard references,
-including reclaim guards and coroutine steps. ELF and Mach-O retain the five-argument Itanium
-signature. The existing Windows scalar lowering case checks the complete emitted handler
-signature and reclaim guard; the SysV foreign-contract case checks the five-argument signature.
-These source tests run in the existing semantic lowering root.
-
-Run the opt-in native proof from the repository root:
-
-```powershell
-& compiler/fixtures/windows-abi/check-seh.ps1
-```
-
-The runner needs the shared portable LLVM 22.1.8 installation, with no SDK or CRT. It compiles
-the C signature and fast-fail oracle, checks its emitted IR, and compiles the reduced handwritten
-`seh-guard.ll` separately from `seh-caller.c`. It verifies the handler's SEH relocation and
-symbol inventory, links with `/nodefaultlib`, and requires imports from only Kernel32
-and NTDLL. The unguarded `RaiseException` control reaches the outer C catch and exits 98;
-the guarded call must terminate through Windows fast fail (`0xC0000409`, signed exit
--1073740791), with reason `FAST_FAIL_FATAL_APP_EXIT` (7), before that catch.
-Both observations passed on this Windows x64 host. Three additional guarded executions
-confirmed the same exit after investigating the unstable trap control.
-Commands, Clang IR, symbols, unwind records, imports and structured results remain under
-`.scratch/windows-abi-seh`.
+The Windows corpus run proves the guard natively on Silk's own output: the
+`foreign-direct-forbidden-unwind`, `foreign-indirect-forbidden-unwind` and
+`foreign-callback-forbidden-unwind` cases raise a foreign exception through a Silk frame, and each
+must end through Windows fast fail with exactly `0xC0000409` (`windowsStatus` in its
+`outcome.json`), before the outer C catch.
 
 The native control exposed an unstable assumption in the first reduced toolchain proof:
 `llvm.trap` becomes `ud2`, which raises another dispatchable exception from inside SEH.

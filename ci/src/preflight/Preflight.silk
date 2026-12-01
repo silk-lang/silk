@@ -1,0 +1,198 @@
+//! The preflight: every static check of the checkout that needs no compiler build, so CI fails
+//! in seconds on a mistake a person can fix locally.
+//!
+//! The checks run concurrently on a pool with one worker for each processor; the link check
+//! scans its modules in one batch for each worker.
+
+import preflight.Checkout { Checkout }
+import preflight.DiagnosticCatalog { DiagnosticCatalog }
+import preflight.LinkCheck { LinkCheck, ScannedModule, ShippedFile }
+import preflight.PackageManifests { PackageManifests }
+import preflight.ReleaseTargets { ReleaseTargets }
+import preflight.ScriptModes { ScriptModes }
+import preflight.SimdModules { SimdModules }
+import preflight.StdlibRoot { StdlibRoot }
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread_native { NativeThread, SpawnError }
+import silk.concurrency.thread_pool { Pool, PoolFiber, ThreadPool }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StderrWriter, StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { InvalidUtf8, String }
+import silk.num.usize
+
+/// One of the checks that read the checkout without the link check's modules.
+enum Check {
+  Catalog,
+  Releases,
+  Scripts,
+  Manifests,
+  StdlibRoot,
+  Simd,
+}
+
+effect fn appendDecimal(text: &mut Bytes, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value >= 10 {
+    run appendDecimal(&mut text.*, value / 10)
+  }
+  let digit: [u8; 1] = [usize.toU8(value % 10) + '0']
+  run text.append(&digit)
+}
+
+// Runs `check` on `checkout` with this fiber's own providers.
+effect fn checked(check: Check, checkout: Checkout) -> List<Bytes>
+  ! FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  let found = match check {
+    Check.Catalog => run DiagnosticCatalog.check(&checkout)
+      |> Effect.provideMut<FileSystem>(&mut files)
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    Check.Releases => run ReleaseTargets.check(&checkout)
+      |> Effect.provideMut<FileSystem>(&mut files)
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    Check.Scripts => run ScriptModes.check(&checkout)
+      |> Effect.provideMut<FileSystem>(&mut files)
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    Check.Manifests => run PackageManifests.check(&checkout)
+      |> Effect.provideMut<FileSystem>(&mut files)
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    Check.StdlibRoot => run StdlibRoot.check(&checkout)
+      |> Effect.provideMut<FileSystem>(&mut files)
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    Check.Simd => run SimdModules.check(&checkout)
+      |> Effect.provideMut<FileSystem>(&mut files)
+      |> Effect.provideMut<Allocator>(&mut allocator)
+  }
+  return move found
+}
+
+// Scans the shipped modules `batch` of `checkout` with this fiber's own providers.
+effect fn scanned(checkout: Checkout, batch: List<ShippedFile>) -> List<ScannedModule>
+  ! FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  return run LinkCheck.scanAll(&checkout, batch.asSlice())
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// Every problem the checks find, from a fiber of `pool`.
+effect fn problems(pool: Pool, checkout: Checkout, workers: usize) -> List<Bytes>
+  ! FileError | OutOfMemoryError | Cancelled {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut found = List<Bytes>.make()
+  let mut checks = List<PoolFiber<List<Bytes>, FileError | OutOfMemoryError>>.make()
+  let kinds: [Check; 6] = [
+    Check.Catalog,
+    Check.Releases,
+    Check.Scripts,
+    Check.Manifests,
+    Check.StdlibRoot,
+    Check.Simd,
+  ]
+  let mut at = usize.ZERO
+  while at < kinds.length {
+    let copy = run checkout.copy() |> Effect.provideMut<Allocator>(&mut allocator)
+    let fiber = run pool.fork(checked(kinds[at], move copy))
+    run checks.append(move fiber) |> Effect.provideMut<Allocator>(&mut allocator)
+    at = at + 1
+  }
+
+  // The shipped modules, dealt round-robin into one batch for each worker.
+  let mut shipped = run LinkCheck.shipped(&checkout) |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut batches = List<List<ShippedFile>>.make()
+  at = usize.ZERO
+  while at < workers {
+    run batches.append(List<ShippedFile>.make()) |> Effect.provideMut<Allocator>(&mut allocator)
+    at = at + 1
+  }
+  at = usize.ZERO
+  while let Option<ShippedFile>.Some { value: file } = shipped.pop() {
+    let mut slots = batches.asMutSlice()
+    run slots[at % workers].append(move file) |> Effect.provideMut<Allocator>(&mut allocator)
+    at = at + 1
+  }
+  let mut scans = List<PoolFiber<List<ScannedModule>, FileError | OutOfMemoryError>>.make()
+  while let Option<List<ShippedFile>>.Some { value: batch } = batches.pop() {
+    let copy = run checkout.copy() |> Effect.provideMut<Allocator>(&mut allocator)
+    let fiber = run pool.fork(scanned(move copy, move batch))
+    run scans.append(move fiber) |> Effect.provideMut<Allocator>(&mut allocator)
+  }
+
+  let mut links = LinkCheck.make()
+  let stubProblems = run links.readStubs(&checkout)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  run found.appendList(move stubProblems) |> Effect.provideMut<Allocator>(&mut allocator)
+  while scans.length() > 0 {
+    let mut modules = run scans.remove(0).join()
+    while let Option<ScannedModule>.Some { value: module } = modules.pop() {
+      run links.add(move module) |> Effect.provideMut<Allocator>(&mut allocator)
+    }
+  }
+  let linked = run links.problems() |> Effect.provideMut<Allocator>(&mut allocator)
+  run found.appendList(move linked) |> Effect.provideMut<Allocator>(&mut allocator)
+  while checks.length() > 0 {
+    let more = run checks.remove(0).join()
+    run found.appendList(move more) |> Effect.provideMut<Allocator>(&mut allocator)
+  }
+  return move found
+}
+
+/// Runs every check, writes one line to standard error for each problem, and fails when there
+/// is one.
+///
+/// # Errors
+///
+/// [`TaskError`] naming the number of problems, or when the checkout cannot be listed.
+pub effect fn check() -> ()
+  ! TaskError
+    | ProcessError
+    | HostInputError
+    | FileError
+    | OutOfMemoryError
+    | WriterError
+    | SpawnError
+    | Cancelled
+  ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  let checkout = run Checkout.current()
+  let workers = NativeThread.processorCount()
+  let threads = run ThreadPool.make(workers)
+  let pool = threads.pool()
+  let found = run pool.block(problems(pool.clone(), move checkout, workers))
+  let mut err = StderrWriter.make()
+  let listed = found.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    run Writer.writeAll(listed[at].asSlice()) |> Effect.provideMut<Writer>(&mut err)
+    run Writer.writeAll(b"\n") |> Effect.provideMut<Writer>(&mut err)
+    at = at + 1
+  }
+  if listed.length > 0 {
+    let mut message = Bytes.make()
+    run appendDecimal(&mut message, listed.length)
+    run message.append(b" preflight problems; each line above says how to fix one")
+    let text = match String.fromBytes(move message) {
+      Result<String, InvalidUtf8>.Success { value } => move value
+      Result<String, InvalidUtf8>.Failure { .. } => run String.copy("preflight problems")
+    }
+    fail TaskError { message: move text, status: 1 }
+  }
+  let mut out = StdoutWriter.make()
+  run Writer.writeAll(b"preflight: every static check passed\n")
+    |> Effect.provideMut<Writer>(&mut out)
+}

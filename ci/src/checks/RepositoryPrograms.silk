@@ -1,0 +1,796 @@
+//! The `repository-programs` task: every program in the repository that no other check builds,
+//! the conformance programs, examples and integration programs, must build to LLVM IR with the
+//! compiler under test.
+//!
+//! A program is a tracked `.silk` file with an exported top-level `main`, outside the trees other
+//! checks own: the compiler's sources and fixtures, the corpus, the standard library (doctest
+//! builds its examples), and the `tool`, `tomledit` and `flows` packages (their own tests build
+//! them). A file whose text, outer white space aside, is one a native corpus program builds is
+//! measured by the corpus and skipped too: the program's `reference.silk` when it has one,
+//! otherwise its `main.silk`, or any module under its `imports` directory, each with its splices
+//! expanded. A merged corpus program that splices a whole example into a module thus measures it.
+//!
+//! Each program builds alone, as the root of a package whose source directory is the program's
+//! directory and holds a copy of the tracked `.silk` files below it, so it reads its sibling
+//! modules and nothing else. Each build is a cached step whose key names those files; the runner's
+//! identity names the compiler, the standard library and this harness. The steps run concurrently,
+//! one for each processor, and a rerun with nothing changed starts no compiler. A program that did
+//! not build leaves no cached result.
+
+import Place
+import Run { Run }
+import Line { Line }
+import corpus.Program { Kind, Program }
+import corpus.Splice
+import preflight.Checkout { Checkout }
+import silk.build.fingerprint as Fingerprint
+import silk.build.step {
+  Deferred,
+  Key,
+  Make,
+  Runner,
+  Step,
+  StepError,
+  StepFailure,
+  StepHandle,
+  recordDirectory
+}
+import silk.cli.task { Task, TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread_native { NativeThread, SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.text.string { InvalidUtf8, String }
+
+/// How long one build may run before it is stopped: two minutes.
+const DEADLINE_MILLISECONDS: i64 = 120000
+
+/// The file in a step's output that holds its verdict: `pass`, or `fail` and then why.
+pub const VERDICT: string<'static> = "verdict.txt"
+
+/// The manifest each program builds under, as the root of a package of its own directory.
+const MANIFEST: &'static [u8] = b"[package]\nname = \"repository-program\"\nsilk-version = \"0.0.0\"\nversion = \"0.1.0\"\nsource = \".\"\n"
+
+/// The trees other checks own, by path prefix, with no program of this check below them.
+const OWNED: [&'static [u8]; 9] = [
+  b"compiler/src/",
+  b"compiler/fixtures/",
+  b"corpus/",
+  b"stdlib/",
+  b"tool/",
+  b"tomledit/",
+  b"flows/",
+  // Built as an object and linked with its C receiver by the cli-tests `publication` group.
+  b"compiler/conformance/native-filesystem/",
+  // Built with its `changes` dependency by the native HTTPS check.
+  b"compiler/conformance/native-https/",
+]
+
+/// One program and the files its build reads.
+pub struct Found {
+  /// The program's path from the repository root.
+  pub path: String,
+  /// The tracked `.silk` files of the program's directory and below, by path from the
+  /// repository root, the program among them.
+  pub files: List<String>,
+}
+
+/// The programs of the repository.
+pub struct RepositoryPrograms {}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  return text.length >= prefix.length && Slice.view<u8>(text, 0, prefix.length) == prefix
+}
+
+fn word(byte: u8) -> bool {
+  return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+    || (byte >= '0' && byte <= '9')
+    || byte == '_'
+}
+
+fn space(byte: u8) -> bool {
+  return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
+}
+
+fn hex(byte: u8) -> bool {
+  return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')
+    || (byte >= 'A' && byte <= 'F')
+}
+
+fn at(text: &[u8], index: usize, part: &[u8]) -> bool {
+  return index + part.length <= text.length && Slice.view<u8>(text, index, part.length) == part
+}
+
+// The first index at or after `from` where `part` starts, or the length of `text`.
+fn find(text: &[u8], part: &[u8], from: usize) -> usize {
+  let mut index = from
+  while index + part.length <= text.length {
+    if Slice.view<u8>(text, index, part.length) == part {
+      return index
+    }
+    index = index + 1
+  }
+  return text.length
+}
+
+// The end of the comment or literal that starts at `index`, or `index` when none does: a line or
+// block comment, a raw or escaped triple-quoted string, a raw or escaped string, or a character.
+fn skipped(text: &[u8], index: usize) -> usize {
+  if at(text, index, b"//") {
+    return find(text, b"\n", index)
+  }
+  if at(text, index, b"/*") {
+    let end = find(text, b"*/", index + 2)
+    return if end < text.length {
+      end + 2
+    } else {
+      index
+    }
+  }
+  let boundary = index == 0 || !word(text[index - 1])
+  if boundary && at(text, index, b"r\"\"\"") {
+    let end = find(text, b"\"\"\"", index + 4)
+    if end < text.length {
+      return end + 3
+    }
+  }
+  if at(text, index, b"\"\"\"") {
+    let mut end = index + 3
+    while end < text.length && !at(text, end, b"\"\"\"") {
+      if text[end] == '\\' {
+        end = end + 2
+      } else {
+        end = end + 1
+      }
+    }
+    if end < text.length {
+      return end + 3
+    }
+  }
+  if boundary && at(text, index, b"r\"") {
+    let mut end = index + 2
+    while end < text.length && text[end] != '"' && text[end] != '\n' && text[end] != '\r' {
+      end = end + 1
+    }
+    if end < text.length && text[end] == '"' {
+      return end + 1
+    }
+  }
+  if text[index] == '"' {
+    let mut end = index + 1
+    while end < text.length && text[end] != '"' {
+      if text[end] == '\\' {
+        end = end + 2
+      } else {
+        end = end + 1
+      }
+    }
+    if end < text.length {
+      return end + 1
+    }
+  }
+  if text[index] == '\'' && index + 2 < text.length {
+    let mut end = index + 1
+    if text[end] == '\\' {
+      end = end + 1
+      if at(text, end, b"u{") {
+        end = end + 2
+        let digits = end
+        while end < text.length && hex(text[end]) {
+          end = end + 1
+        }
+        if end == digits || !at(text, end, b"}") {
+          return index
+        }
+        end = end + 1
+      } else if text[end] == 'x' && end + 2 < text.length && hex(text[end + 1])
+        && hex(text[end + 2]) {
+        end = end + 3
+      } else {
+        end = end + 1
+      }
+    } else if text[end] != '\n' && text[end] != '\r' {
+      end = end + 1
+    } else {
+      return index
+    }
+    if end < text.length && text[end] == '\'' {
+      return end + 1
+    }
+  }
+  return index
+}
+
+// Whether `pub fn main(` or `pub effect fn main(` starts at `index`, after no word character, with
+// white space between the words and allowed before the parenthesis.
+fn mainAt(text: &[u8], index: usize) -> bool {
+  if !at(text, index, b"pub") || (index > 0 && word(text[index - 1])) {
+    return false
+  }
+  let mut cursor = index + 3
+  let mut gap = cursor
+  while cursor < text.length && space(text[cursor]) {
+    cursor = cursor + 1
+  }
+  if cursor == gap {
+    return false
+  }
+  if at(text, cursor, b"effect") {
+    cursor = cursor + 6
+    gap = cursor
+    while cursor < text.length && space(text[cursor]) {
+      cursor = cursor + 1
+    }
+    if cursor == gap {
+      return false
+    }
+  }
+  if !at(text, cursor, b"fn") {
+    return false
+  }
+  cursor = cursor + 2
+  gap = cursor
+  while cursor < text.length && space(text[cursor]) {
+    cursor = cursor + 1
+  }
+  if cursor == gap || !at(text, cursor, b"main") {
+    return false
+  }
+  cursor = cursor + 4
+  while cursor < text.length && space(text[cursor]) {
+    cursor = cursor + 1
+  }
+  return at(text, cursor, b"(")
+}
+
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  let mut end = text.length
+  while start < end && space(text[start]) {
+    start = start + 1
+  }
+  while end > start && space(text[end - 1]) {
+    end = end - 1
+  }
+  return Slice.view<u8>(text, start, end - start)
+}
+
+effect fn appendDecimal(text: &mut Bytes, value: i64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value < 0 {
+    run text.append(b"-")
+    run appendDecimal(&mut text.*, 0 - value)
+    return ()
+  }
+  if value >= 10 {
+    run appendDecimal(&mut text.*, value / 10)
+  }
+  let digit: [u8; 1] = [i64.wrappingToU8(value % 10) + '0']
+  run text.append(&digit)
+}
+
+// The directory part of `path`, with its trailing `/`; empty for a file at the root.
+fn directoryOf(path: &[u8]) -> &[u8] {
+  let mut end = path.length
+  while end > 0 && path[end - 1] != '/' {
+    end = end - 1
+  }
+  return Slice.view<u8>(path, 0, end)
+}
+
+// Appends to `into` the code of each `prefix` line of `stderr`: the `code` of the JSON after the
+// prefix, or with `gaps` the `code` of each entry of its `gaps`. Answers false when a line's JSON
+// is malformed, lacks a code, or with `gaps` has no gap.
+effect fn receiptCodes(stderr: &[u8], prefix: &[u8], gaps: bool, into: &mut List<Bytes>) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut start = usize.ZERO
+  while start < stderr.length {
+    let end = find(stderr, b"\n", start)
+    let line = Slice.view<u8>(stderr, start, end - start)
+    start = end + 1
+    if !startsWith(line, prefix) {
+      continue
+    }
+    let body = Slice.view<u8>(line, prefix.length, line.length - prefix.length)
+    let parsed = run Effect.result(Json.parse(body))
+    let document = match move parsed {
+      Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+      Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+        JsonError _ => {
+          return false
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    if gaps {
+      let mut index = usize.ZERO
+      let list = Json.field(&document, "gaps")
+      while let Option<&Value>.Some { value: gap } = match list {
+        Option<&Value>.Some { value } => Json.item(value, index)
+        Option<&Value>.None => Option<&Value>.none()
+      } {
+        index = index + 1
+        if let Option<string>.Some { value } = Json.asString(Json.field(gap, "code")) {
+          run into.append(run Bytes.copy(String.utf8Bytes(value)))
+        } else {
+          return false
+        }
+      }
+      if index == 0 {
+        return false
+      }
+    } else {
+      if let Option<string>.Some { value } = Json.asString(Json.field(&document, "code")) {
+        run into.append(run Bytes.copy(String.utf8Bytes(value)))
+      } else {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/// How one build ended.
+pub union Outcome {
+  /// The build exited 0, wrote the IR and reported nothing.
+  Pass,
+  /// The compiler rejected the program: exit status 1 with `SILK_BUILD_ERROR` receipts, or exit
+  /// status 2 with `SILK_UNSUPPORTED_JSON` gap receipts and no rejection.
+  Rejected {
+    /// The diagnostic codes, then each gap code after `gap:`, in the order reported.
+    pub codes: List<Bytes>,
+  },
+  /// The run does not fit either: a crash, a signal, a lost deadline, a malformed receipt, or an
+  /// exit status that disagrees with the receipts.
+  Broken,
+}
+
+impl RepositoryPrograms {
+  /// Whether `source` declares an exported top-level `main`: `pub fn main(` or
+  /// `pub effect fn main(` outside every brace, comment, string and character literal.
+  pub fn hasMain(source: &[u8]) -> bool {
+    let mut depth: i64 = 0
+    let mut index = usize.ZERO
+    while index < source.length {
+      let after = skipped(source, index)
+      if after != index {
+        index = after
+        continue
+      }
+      let byte = source[index]
+      if byte == '{' {
+        depth = depth + 1
+      } else if byte == '}' {
+        depth = depth - 1
+      } else if depth == 0 && byte == 'p' && mainAt(source, index) {
+        return true
+      }
+      index = index + 1
+    }
+    return false
+  }
+
+  /// Whether the tracked file `path` lies in a tree another check owns.
+  pub fn owned(path: &[u8]) -> bool {
+    let mut index = usize.ZERO
+    while index < OWNED.length {
+      if startsWith(path, OWNED[index]) {
+        return true
+      }
+      index = index + 1
+    }
+    return false
+  }
+
+  /// How a build that wrote the IR when `emitted` ended: by `status` and the receipts the
+  /// compiler wrote to `stderr` under `SILK_RECEIPTS=1`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn classify(status: Option<i32>, emitted: bool, stderr: &[u8]) -> Outcome
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut diagnostics = List<Bytes>.make()
+    let mut gaps = List<Bytes>.make()
+    let rejections = run receiptCodes(stderr, b"SILK_BUILD_ERROR=", false, &mut diagnostics)
+    let unsupported = run receiptCodes(stderr, b"SILK_UNSUPPORTED_JSON=", true, &mut gaps)
+    if !rejections || !unsupported {
+      return Outcome.Broken
+    }
+    let code = match status {
+      Option<i32>.Some { value } => value
+      Option<i32>.None => {
+        return Outcome.Broken
+      }
+    }
+    if code == 0 && emitted && diagnostics.length() == 0 && gaps.length() == 0 {
+      return Outcome.Pass
+    }
+    let mut codes = List<Bytes>.make()
+    if code == 2 && gaps.length() > 0 && diagnostics.length() == 0
+      || code == 1 && diagnostics.length() > 0 {
+      run codes.appendList(move diagnostics)
+      while gaps.length() > 0 {
+        let mut named = run Bytes.copy(b"gap:")
+        run named.append(gaps.remove(0).asSlice())
+        run codes.append(move named)
+      }
+      return Outcome.Rejected { codes: move codes }
+    }
+    return Outcome.Broken
+  }
+
+  /// The programs of `checkout`, skipping each one whose text, outer white space aside, is one
+  /// of `measured`.
+  ///
+  /// # Errors
+  /// `FileError` when a tracked file cannot be read. `OutOfMemoryError`.
+  pub effect fn discover(checkout: &Checkout, measured: &[Bytes]) -> List<Found>
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let selected = run checkout.select(b"", b".silk")
+    let indexes = selected.asSlice()
+    let files = checkout.files.asSlice()
+    let mut found = List<Found>.make()
+    let mut index = usize.ZERO
+    while index < indexes.length {
+      let path = files[indexes[index]].path.asSlice()
+      index = index + 1
+      if RepositoryPrograms.owned(path) {
+        continue
+      }
+      let source = run checkout.read(path)
+      if !RepositoryPrograms.hasMain(source.asSlice()) {
+        continue
+      }
+      let text = trimmed(source.asSlice())
+      let mut copy = false
+      let mut other = usize.ZERO
+      while other < measured.length && !copy {
+        copy = trimmed(measured[other].asSlice()) == text
+        other = other + 1
+      }
+      if copy {
+        continue
+      }
+      let directory = directoryOf(path)
+      let mut sources = List<String>.make()
+      let mut sibling = usize.ZERO
+      while sibling < indexes.length {
+        let candidate = files[indexes[sibling]].path.asSlice()
+        sibling = sibling + 1
+        if startsWith(candidate, directory) {
+          if let Result<String, InvalidUtf8>.Success { value } = run String.copyUtf8(candidate) {
+            run sources.append(move value)
+          }
+        }
+      }
+      if let Result<String, InvalidUtf8>.Success { value } = run String.copyUtf8(path) {
+        run found.append(Found { path: move value, files: move sources })
+      }
+    }
+    return move found
+  }
+
+  /// The texts the native corpus programs of `repository` are measured by, with every splice
+  /// expanded: for each program, its `reference.silk` when it has one, otherwise its `main.silk`,
+  /// and then each module under its `imports` directory. A repository program whose text is one
+  /// of them is built and run by the corpus, so `discover` skips it.
+  ///
+  /// # Errors
+  /// `TaskError` when a program's `outcome.json` is malformed, a file cannot be read, or a splice
+  /// is malformed. `FileError` when a path is not valid. `OutOfMemoryError`.
+  pub effect fn measured(repository: &Path) -> List<Bytes>
+    ! TaskError | FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let corpus = run Path.resolve(repository, "corpus")
+    let names = run Program.names(&corpus, Kind.Native)
+    let listed = names.asSlice()
+    let mut texts = List<Bytes>.make()
+    let mut index = usize.ZERO
+    while index < listed.length {
+      let program = run Program.load(repository, Kind.Native, listed[index].view())
+      index = index + 1
+      let reference = run Path.join(&program.directory, "reference.silk")
+      if run FileSystem.exists(&reference) {
+        let text = run FileSystem.readFile(&reference)
+        let mut spliced = List<String>.make()
+        run texts.append(
+          run Splice.expand(
+            text.asSlice(),
+            repository,
+            (run Line.ofBytes(Path.rawBytes(&reference))).view(),
+            &mut spliced,
+          ),
+        )
+      } else {
+        run texts.append(run Bytes.copy(program.source.asSlice()))
+      }
+      let imports = program.imports.asSlice()
+      let mut module = usize.ZERO
+      while module < imports.length {
+        run texts.append(run Bytes.copy(imports[module].text.asSlice()))
+        module = module + 1
+      }
+    }
+    return move texts
+  }
+
+  /// Builds every program of the repository the task runs in with `compiler`, a path absolute or
+  /// from the directory the task was typed in, and fails unless each one builds.
+  ///
+  /// # Errors
+  /// [`TaskError`] naming the programs that did not build, after a line for each saying why.
+  pub effect fn check(compiler: string) -> ()
+    ! StepFailure | ProcessError | HostInputError | SpawnError | Cancelled
+    ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+    let checkout = run Checkout.current()
+    let compilerPath = run Place.user(compiler)
+    let stdlib = run Path.resolve(&checkout.root, "stdlib")
+    let measured = match move run Effect.result(RepositoryPrograms.measured(&checkout.root)) {
+      Result<List<Bytes>, TaskError | FileError | OutOfMemoryError>.Success { value } => move value
+      Result<List<Bytes>, TaskError | FileError | OutOfMemoryError>.Failure {
+        error
+      } => match move error {
+        TaskError failed => {
+          fail TaskError { message: move failed.message, status: 1 }
+        }
+        FileError failed => {
+          fail move failed
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let found = run RepositoryPrograms.discover(&checkout, measured.asSlice())
+    if found.length() == 0 {
+      run Task.abort("repository-programs: discovery found no program")
+    }
+    let runner = run makeRunner(&checkout.root, &compilerPath, &stdlib)
+    let mut handles = List<StepHandle>.make()
+    let mut names = List<String>.make()
+    let programs = found.asSlice()
+    let mut index = usize.ZERO
+    while index < programs.length {
+      let mut files = List<String>.make()
+      let listed = programs[index].files.asSlice()
+      let mut file = usize.ZERO
+      while file < listed.length {
+        run files.append(run String.copy(listed[file].view()))
+        file = file + 1
+      }
+      run names.append(run String.copy(programs[index].path.view()))
+      run handles.append(
+        run Step.register(
+          ProgramStep {
+            repository: run text(&checkout.root),
+            compiler: run text(&compilerPath),
+            stdlib: run text(&stdlib),
+            path: run String.copy(programs[index].path.view()),
+            files: move files,
+          },
+        ),
+      )
+      index = index + 1
+    }
+    let execution = run runner.execute(handles.asSlice(), true)
+    let outputs = execution.outputs.asSlice()
+    let mut report = Bytes.make()
+    let mut failed = List<String>.make()
+    index = usize.ZERO
+    while index < outputs.length {
+      let verdict = run FileSystem.readFile(&run Path.join(&outputs[index], VERDICT))
+      let held = verdict.asSlice()
+      if !startsWith(held, b"pass") {
+        run report.append(b"FAIL ")
+        run report.append(String.utf8Bytes(names.asSlice()[index].view()))
+        run report.append(b": ")
+        run report.append(Slice.view<u8>(held, 5, held.length - 5))
+        run failed.append(run String.copy(names.asSlice()[index].view()))
+
+        // A failed build leaves nothing to reuse, so the next run tries it again.
+        drop run Effect.result(FileSystem.removeDirectoryRecursively(&outputs[index]))
+      }
+      index = index + 1
+    }
+    run report.append(b"repository-programs: ")
+    run appendDecimal(&mut report, usize.toI64(outputs.length - failed.length()))
+    run report.append(b" of ")
+    run appendDecimal(&mut report, usize.toI64(outputs.length))
+    run report.append(b" programs built\n")
+    let mut out = StdoutWriter.make()
+    drop run Effect.result(Writer.writeAll(report.asSlice()) |> Effect.provideMut<Writer>(&mut out))
+    if failed.length() > 0 {
+      let mut message = run String.copy("programs did not build:")
+      let held = failed.asSlice()
+      index = usize.ZERO
+      while index < held.length {
+        run message.append(" ")
+        run message.append(held[index].view())
+        index = index + 1
+      }
+      fail TaskError { message: move message, status: 1 }
+    }
+  }
+}
+
+effect fn text(path: &Path) -> String
+  ! StepFailure
+  ? &mut Allocator {
+  return match run String.copyUtf8(Path.rawBytes(path)) {
+    Result<String, InvalidUtf8>.Success { value } => move value
+    Result<String, InvalidUtf8>.Failure { .. } => {
+      fail StepError { message: run String.copy("a path is not UTF-8") }
+    }
+  }
+}
+
+// A runner caching under `ci/build/repository-programs`, whose identity names the compiler under
+// test, the standard library and this harness's source, with one worker for each processor.
+effect fn makeRunner(repository: &Path, compiler: &Path, stdlib: &Path) -> Runner
+  ! StepFailure
+  ? &mut FileSystem | &mut Allocator {
+  let cache = run Path.resolve(repository, "ci/build/repository-programs")
+  run FileSystem.createDirectoriesRecursively(&cache)
+  let records = run recordDirectory(&cache)
+  let mut hash = Sha256.make()
+  Fingerprint.field(&mut hash, b"silk-ci-repository-programs-v1")
+  run Fingerprint.recorded(&mut hash, compiler, false, &records)
+  run Fingerprint.recorded(&mut hash, stdlib, false, &records)
+  run Fingerprint.recorded(&mut hash, &run Path.resolve(repository, "ci/src"), false, &records)
+  let identity = run Fingerprint.name(&hash.finish())
+  let workers = NativeThread.processorCount()
+  let made = run Runner.make(
+    run Path.fromBytes(Path.rawBytes(repository)),
+    move cache,
+    identity.ownedUtf8Bytes(),
+  )
+  return made.parallelism(workers).memory(usize.toU64(workers) * 2147483648)
+}
+
+/// One program's build as a cached step.
+pub struct ProgramStep {
+  /// The repository root.
+  pub repository: String,
+  /// The compiler under test.
+  pub compiler: String,
+  /// The standard library.
+  pub stdlib: String,
+  /// The program's path from the repository root.
+  pub path: String,
+  /// The tracked `.silk` files of its directory and below, from the repository root.
+  pub files: List<String>,
+}
+
+effect fn joined(root: string, relative: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run String.copy(root)
+  run text.append("/")
+  run text.append(relative)
+  return move text
+}
+
+impl Step for ProgramStep {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-repository-program")
+    run key.text(self.path.view())
+    let files = self.files.asSlice()
+    let mut index = usize.ZERO
+    while index < files.length {
+      run key.text(files[index].view())
+      let absolute = run joined(self.repository.view(), files[index].view())
+      run key.file(&run Deferred<Path>.external(absolute.view()))
+      index = index + 1
+    }
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let verdict = run self.build() |> Effect.provideMut<FileSystem>(&mut files)
+    run make.write(VERDICT, verdict.asSlice())
+  }
+
+  // A build stays below 2 GiB.
+  fn memory(self: &Self) -> u64 {
+    return 2147483648
+  }
+}
+
+impl ProgramStep {
+  // Builds the program in a temporary package and answers its verdict: `pass`, or `fail` and the
+  // codes, status and standard error.
+  effect fn build(self: &Self) -> Bytes
+    ! StepFailure
+    ? &mut FileSystem | &mut Allocator {
+    let path = String.utf8Bytes(self.path.view())
+    let directory = directoryOf(path)
+    let scratch = run FileSystem.temporaryDirectory(
+      &run Path.make("/tmp"),
+      "silk-repository-program-",
+    )
+    let root = run Path.join(&scratch.path, "package")
+    run FileSystem.createDirectoriesRecursively(&root)
+    let files = self.files.asSlice()
+    let mut index = usize.ZERO
+    while index < files.length {
+      let relative = String.utf8Bytes(files[index].view())
+      let absolute = run joined(self.repository.view(), files[index].view())
+      index = index + 1
+      let source = run FileSystem.readFile(&run Path.make(absolute.view()))
+      let inside = Slice.view<u8>(relative, directory.length, relative.length - directory.length)
+      run FileSystem.writeFileWithParents(&run Path.resolveBytes(&root, inside), source.asSlice())
+    }
+    run FileSystem.writeFile(&run Path.join(&root, "silk.toml"), MANIFEST)
+    let ir = run Path.join(&scratch.path, "program.ll")
+    let program = Slice.view<u8>(path, directory.length, path.length - directory.length)
+    let mut build = run Run.make(&run Path.make(self.compiler.view()), &root)
+    run build.inheritExcept(&[])
+    run build.set("SILK_RECEIPTS", "1")
+    run build.text("build")
+    run build.bytes(program)
+    run build.text("-o")
+    run build.bytes(Path.rawBytes(&ir))
+    run build.add(&["--emit", "llvm-ir", "--stdlib", self.stdlib.view()])
+    build.within(DEADLINE_MILLISECONDS)
+    let finished = run build.finish()
+    let emitted = run FileSystem.exists(&ir)
+    run FileSystem.releaseIgnored(move scratch)
+    let mut verdict = Bytes.make()
+    let outcome = if finished.failure.isSome() || finished.signal.isSome() {
+      Outcome.Broken
+    } else {
+      run RepositoryPrograms.classify(finished.status, emitted, finished.stderr.asSlice())
+    }
+    match move outcome {
+      Outcome.Pass => run verdict.append(b"pass\n")
+      Outcome.Rejected { codes } => {
+        run verdict.append(b"fail\nrejected:")
+        let held = codes.asSlice()
+        let mut code = usize.ZERO
+        while code < held.length {
+          run verdict.append(b" ")
+          run verdict.append(held[code].asSlice())
+          code = code + 1
+        }
+        run verdict.append(b"\n")
+      }
+      Outcome.Broken => {
+        // A crash or a lost deadline is the harness's to report, never a verdict to reuse.
+        let mut line = run Line.of("the build of ")
+        run line.putBytes(path)
+        run line.put(" did not end as a build ends: ")
+        run finished.describe(&mut line)
+        fail StepError { message: run String.copy(line.view()) }
+      }
+    }
+    return move verdict
+  }
+}

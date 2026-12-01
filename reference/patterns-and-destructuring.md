@@ -659,7 +659,8 @@ pattern report `SEM0259`. A covered alternative reports `SEM0043`, or `SEM0159` 
 scalar enum member.
 
 **Evidence:** `rangeLiteralAndAlternativePatterns` semantic cases,
-`match-ranges-and-alternatives` corpus program.
+[`match-scalar-patterns`](../corpus/native/match-scalar-patterns/imports/scalar/match_ranges_and_alternatives.silk)
+corpus program.
 
 ## PATT-024 — Literal and range patterns select scalar values
 
@@ -689,7 +690,8 @@ reports `SEM0002`. A range that selects no value, such as `9..=3` or `3..3`, rep
 integer literal against a scalar enum reports `SEM0162`.
 
 **Evidence:** `rangeLiteralAndAlternativePatterns` semantic cases,
-`match-ranges-and-alternatives` corpus program.
+[`match-scalar-patterns`](../corpus/native/match-scalar-patterns/imports/scalar/match_ranges_and_alternatives.silk)
+corpus program.
 
 ## PATT-025 — Covering every scalar value makes a match exhaustive
 

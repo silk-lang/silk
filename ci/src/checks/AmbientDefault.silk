@@ -1,0 +1,542 @@
+//! Runs the ambient-service programs of `compiler/fixtures/ambient-services`. Ambient services are
+//! declared only by the standard library, so the programs build against a copy of it with the
+//! fixture's test services added (`observation`, `entries`, `counter`, `configured` and
+//! `context_probe` below `silk/`, and `ownership.silk` appended to `silk/concurrency/sync.silk`).
+//! Each program is built and run natively and as a WebAssembly module; the threaded ones run as
+//! a multi-threaded module resolved from a graph definition. Every run must exit with status 0.
+//!
+//! It also checks that a program can allocate, suspend, drive and drop executions without
+//! providing a service: `corpus/native/independent-execution-endpoint-drive`, built against the
+//! repository's standard library, must compile to the same objects as with a copy of it whose
+//! capture branch in `silk/concurrency/execution.silk` is erased. That program provides no service
+//! and reaches none of the test services, so the test library would change nothing it compiles;
+//! building it against the shipped library checks the library users get, and keeps the step
+//! independent of the test library's, so it runs concurrently and is keyed only by the standard
+//! library, the compiler and the program.
+//!
+//! The test library is one cached build step, and each program and the object comparison is
+//! another, so they run concurrently and each reruns only when its inputs or the `ci/src` source
+//! that judges them changed.
+
+import checks.Erasure { Erasure }
+import checks.Host { Host }
+import silk.build.graph { Build, BuildError }
+import silk.build.step { Deferred, Key, Make, Step, StepFailure }
+import silk.cli.task { Task }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread_native { NativeThread }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { DirectoryEntry, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput }
+import silk.text.string { String }
+import silk.num.usize
+
+/// The output of each program's step and of the object comparison: one line naming what passed.
+pub const VERDICT: string<'static> = "verdict.txt"
+
+/// The directory of the fixture, from the repository root.
+pub const FIXTURE: string<'static> = "compiler/fixtures/ambient-services"
+
+/// The test services added below `silk/` of the test library.
+pub const SERVICES: [string; 5] = [
+  "observation",
+  "entries",
+  "counter",
+  "configured",
+  "context_probe",
+]
+
+/// The programs, each a file of the fixture without `.silk`, or `trace-suspend-migrate`, the
+/// corpus program of that name.
+pub const PROGRAMS: [string; 12] = [
+  "main",
+  "entries-main",
+  "ownership-main",
+  "scoped-main",
+  "table-main",
+  "same-member-main",
+  "cancellation-main",
+  "scheduler-main",
+  "thread-main",
+  "pool-main",
+  "trace-context-main",
+  "trace-suspend-migrate",
+]
+
+/// The programs that run on WebAssembly as a multi-threaded module.
+pub const THREADED: [string; 4] = [
+  "thread-main",
+  "pool-main",
+  "trace-context-main",
+  "trace-suspend-migrate",
+]
+
+/// The corpus program that drives executions without providing a service.
+pub const DRIVE: string<'static> = "corpus/native/independent-execution-endpoint-drive/main.silk"
+
+/// The step that writes the test library, as the output `stdlib`.
+pub struct TestLibrary {
+  /// The programs and directories of the check.
+  pub host: Host,
+}
+
+/// The step that builds and runs one program against the test library.
+pub struct AmbientProgram {
+  /// The programs and directories of the check.
+  pub host: Host,
+  /// The program's name, one of [`PROGRAMS`].
+  pub name: String,
+  /// The test library, the output of [`TestLibrary`].
+  pub stdlib: Deferred<Path>,
+}
+
+/// The step that compares the objects of an unprovided execution with and without the capture
+/// branch.
+///
+/// # Details
+///
+/// It builds `corpus/native/independent-execution-endpoint-drive` against the repository's
+/// standard library, not the test library of [`TestLibrary`]. The program provides no service and
+/// reaches none of the test services, so the test library would change nothing it compiles.
+/// Building it against the shipped library checks the library users get, and keeps this step
+/// independent of the test library's step: it runs concurrently with it and is keyed only by the
+/// standard library, the compiler, the program and the `ci/src` source that judges it.
+pub struct UnprovidedDrive {
+  /// The programs and directories of the check.
+  pub host: Host,
+}
+
+/// The check of the ambient-service programs.
+pub struct AmbientDefault {}
+
+effect fn joined(directory: &String, name: string) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut path = run String.copy(directory.view())
+  run path.append("/")
+  run path.append(name)
+  return move path
+}
+
+// The path of `directory`, a scratch directory, as text.
+effect fn text(directory: &Path) -> String
+  ! StepFailure
+  ? &mut Allocator {
+  return match Path.view(directory) {
+    Option<string>.Some { value } => run String.copy(value)
+    Option<string>.None => run Task.abort("a scratch directory's path is not UTF-8")
+  }
+}
+
+// Copies the files and directories below `from` to `to`, which must not exist.
+effect fn copyTree(from: &Path, to: &Path) -> ()
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  run FileSystem.createDirectoriesRecursively(to)
+  let entries = run FileSystem.listDirectory(from)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = &listed[at]
+    if let Option<string>.Some { value: name } = Path.name(&entry.path) {
+      let target = run Path.join(to, name)
+      if entry.kind.code == 0 {
+        run FileSystem.writeFile(&target, (run FileSystem.readFile(&entry.path)).asSlice())
+      } else if entry.kind.code == 1 {
+        run copyTree(&entry.path, &target)
+      }
+    }
+    at = at + 1
+  }
+}
+
+// Whether `entry` is an object file.
+fn isObject(entry: &DirectoryEntry) -> bool {
+  let path = Path.rawBytes(&entry.path)
+  return entry.kind.code == 0 && path.length > 2
+    && Slice.view<u8>(path, path.length - 2, 2) == b".o"
+}
+
+// The contents of the object files in `directory`.
+effect fn objects(directory: &Path) -> List<Bytes>
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  let mut found = List<Bytes>.make()
+  let entries = run FileSystem.listDirectory(directory)
+  let listed = entries.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if isObject(&listed[at]) {
+      run found.append(run FileSystem.readFile(&listed[at].path))
+    }
+    at = at + 1
+  }
+  return move found
+}
+
+// Whether `left` and `right` hold object files of the same contents, whatever their names, and at
+// least one.
+effect fn sameObjects(left: &Path, right: &Path) -> bool
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  let mine = run objects(left)
+  let mut theirs = run objects(right)
+  if mine.length() == 0 || mine.length() != theirs.length() {
+    return false
+  }
+  let listed = mine.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let mut matched = false
+    let mut other = usize.ZERO
+    while !matched && other < theirs.length() {
+      if theirs.asSlice()[other].asSlice() == listed[at].asSlice() {
+        drop theirs.remove(other)
+        matched = true
+      }
+      other = other + 1
+    }
+    if !matched {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+impl AmbientDefault {
+  /// Builds and runs every program and compares the unprovided execution's objects, with the
+  /// compiler `compiler` and the Clang `clang`, both written relative to the directory the task
+  /// was typed in, and prints one line for each.
+  ///
+  /// # Errors
+  ///
+  /// [`TaskError`] when a build fails, a program does not exit with status 0, or the objects
+  /// differ.
+  pub effect fn check(compiler: string, clang: string) -> ()
+    ! BuildError
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    if String.byteLength(clang) == 0 {
+      run Task.abort("this task needs --clang, the Clang the compiler under test links with")
+    }
+    let host = run Host.locate(compiler, clang, true)
+    let library = run Step.register(TestLibrary { host: run host.copy() })
+    let stdlib = run library.output("stdlib")
+    let mut build = run Build.make()
+    let mut at = usize.ZERO
+    while at < PROGRAMS.length {
+      let step = run Step.register(
+        AmbientProgram {
+          host: run host.copy(),
+          name: run String.copy(PROGRAMS[at]),
+          stdlib: run stdlib.copy(),
+        },
+      )
+      let current = move build
+      build = run current.addStep(move step, VERDICT)
+      at = at + 1
+    }
+    let drive = run Step.register(UnprovidedDrive { host: move host })
+    let current = move build
+    build = run current.addStep(move drive, VERDICT)
+    let configured = Build.parallelism(move build, NativeThread.processorCount())
+    let built = run configured.compile()
+    let mut out = StdoutWriter.make()
+    let artifacts = built.artifacts.asSlice()
+    at = usize.ZERO
+    while at < artifacts.length {
+      let verdict = run FileSystem.readFile(&artifacts[at].path)
+      run Writer.writeAll(verdict.asSlice()) |> Effect.provideMut<Writer>(&mut out)
+      at = at + 1
+    }
+  }
+}
+
+impl TestLibrary {
+  // Writes the standard library with the test services to `into`.
+  effect fn write(self: &Self, into: &Path) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run copyTree(&run Path.make((run self.host.path("stdlib")).view()), into)
+    let fixture = run self.host.path(FIXTURE)
+    let mut at = usize.ZERO
+    while at < SERVICES.length {
+      let mut file = run String.copy(SERVICES[at])
+      run file.append(".silk")
+      let source = run FileSystem.readFile(
+        &run Path.make((run joined(&fixture, file.view())).view()),
+      )
+      let mut target = run String.copy("silk/")
+      run target.append(file.view())
+      run FileSystem.writeFile(&run Path.join(into, target.view()), source.asSlice())
+      at = at + 1
+    }
+    let sync = run Path.join(into, "silk/concurrency/sync.silk")
+    let mut text = run FileSystem.readFile(&sync)
+    run text.append(
+      (run FileSystem.readFile(
+        &run Path.make((run joined(&fixture, "ownership.silk")).view()),
+      )).asSlice(),
+    )
+    run FileSystem.writeFile(&sync, text.asSlice())
+  }
+}
+
+impl Step for TestLibrary {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-ambient-test-library")
+    run self.host.keyHarness(&mut key.*)
+    run self.host.keyStdlib(&mut key.*)
+    let fixture = run self.host.path(FIXTURE)
+    let mut at = usize.ZERO
+    while at < SERVICES.length {
+      let mut file = run String.copy(SERVICES[at])
+      run file.append(".silk")
+      run key.file(&run Deferred<Path>.external((run joined(&fixture, file.view())).view()))
+      at = at + 1
+    }
+    run key.file(&run Deferred<Path>.external((run joined(&fixture, "ownership.silk")).view()))
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let into = run make.output("stdlib")
+    run self.write(&into) |> Effect.provideMut<FileSystem>(&mut files)
+  }
+}
+
+impl AmbientProgram {
+  // The program's source, from the repository root.
+  effect fn source(self: &Self) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.name.view() == "trace-suspend-migrate" {
+      return run String.copy("corpus/native/trace-suspend-migrate/main.silk")
+    }
+    let mut source = run String.copy(FIXTURE)
+    run source.append("/")
+    run source.append(self.name.view())
+    run source.append(".silk")
+    return move source
+  }
+
+  // `action` on this program, as a failure names it.
+  effect fn doing(self: &Self, action: string) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut text = run String.copy(action)
+    run text.append(" ")
+    run text.append(self.name.view())
+    return move text
+  }
+
+  fn threaded(self: &Self) -> bool {
+    let mut at = usize.ZERO
+    while at < THREADED.length {
+      if self.name.view() == THREADED[at] {
+        return true
+      }
+      at = at + 1
+    }
+    return false
+  }
+
+  // Builds and runs the program natively and on WebAssembly in `work` against `stdlib`.
+  effect fn judge(self: &Self, stdlib: &String, work: &String) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let source = run FileSystem.readFile(
+      &run Path.make((run self.host.path((run self.source()).view())).view()),
+    )
+    let main = run joined(work, "main.silk")
+    run FileSystem.writeFile(&run Path.make(main.view()), source.asSlice())
+    let native = run joined(work, "native")
+    let mut build = run self.host.command(self.host.compiler.view(), work.view())
+    run build.add(
+      &["build", main.view(), "--stdlib", stdlib.view(), "--clang", self.host.clang.view()],
+    )
+    run build.add(&["-o", native.view()])
+    drop run build.succeed((run self.doing("building the program natively")).view())
+    drop run (run self.host.command(native.view(), work.view())).succeed(
+      (run self.doing("running the native program")).view(),
+    )
+    let module = run joined(work, "program.wasm")
+    if self.threaded() {
+      let project = run joined(work, "threaded")
+      run FileSystem.writeFileWithParents(
+        &run Path.make((run joined(&project, "src/main.silk")).view()),
+        source.asSlice(),
+      )
+      let mut manifest = run String.copy("[package]\nname = \"")
+      run manifest.append(self.name.view())
+      run manifest.append("\"\nversion = \"0.0.0\"\nsilk-version = \"0.0.0\"\n")
+      let manifestPath = run joined(&project, "silk.toml")
+      run FileSystem.writeFile(&run Path.make(manifestPath.view()), manifest.ownedUtf8Bytes())
+      let mut definition = run String.copy("manifest = \"")
+      run definition.append(manifestPath.view())
+      run definition.append("\"\nname = \"threaded\"\nartifact = \"executable\"\nstdlib = \"")
+      run definition.append(stdlib.view())
+      run definition.append(
+        "\"\n[settings]\nmodules = []\n[settings.profile]\ntarget = \"wasm32-unknown-unknown\"\nthreading = \"multi\"\nmax-memory = 268435456\nbackend = \"direct\"\n[settings.native]\nsources = []\nlink = []\n",
+      )
+      let definitionPath = run joined(&project, "definition.toml")
+      run FileSystem.writeFile(&run Path.make(definitionPath.view()), definition.ownedUtf8Bytes())
+      let request = run joined(&project, "threaded.toml")
+      let mut resolve = run self.host.command(self.host.compiler.view(), project.view())
+      run resolve.add(
+        &["resolve", "--definition", definitionPath.view(), "--output", request.view()],
+      )
+      run resolve.add(&["--artifact", module.view()])
+      drop run resolve.succeed(
+        (run self.doing("resolving the multi-threaded WebAssembly definition")).view(),
+      )
+      let mut compile = run self.host.command(self.host.compiler.view(), project.view())
+      run compile.add(&["compile", "--request", request.view()])
+      drop run compile.succeed(
+        (run self.doing("compiling the multi-threaded WebAssembly module")).view(),
+      )
+    } else {
+      let mut wasm = run self.host.command(self.host.compiler.view(), work.view())
+      run wasm.add(&["build", main.view(), "--stdlib", stdlib.view()])
+      run wasm.add(
+        &["--target", "wasm32-unknown-unknown", "--backend", "direct", "-o", module.view()],
+      )
+      drop run wasm.succeed((run self.doing("building the WebAssembly module")).view())
+    }
+    let mut launch = run self.host.command(self.host.node.view(), work.view())
+    run launch.add(&[(run self.host.path("stdlib/host/wasm-runner.mjs")).view(), module.view()])
+    drop run launch.succeed((run self.doing("running the WebAssembly module")).view())
+  }
+}
+
+impl Step for AmbientProgram {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-ambient-program")
+    run self.host.keyHarness(&mut key.*)
+    run key.text(self.name.view())
+    run self.host.keyCompiler(&mut key.*)
+    run self.host.keyWasmHost(&mut key.*)
+    run key.tree(&self.stdlib)
+    run key.file(
+      &run Deferred<Path>.external((run self.host.path((run self.source()).view())).view()),
+    )
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let library = run text(&run make.path(&self.stdlib))
+    let scratch = run self.host.scratch("silk-ambient-program-")
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let work = run text(&scratch.path)
+    run self.judge(&library, &work) |> Effect.provideMut<FileSystem>(&mut files)
+    run FileSystem.releaseIgnored(move scratch) |> Effect.provideMut<FileSystem>(&mut files)
+    let mut verdict = run String.copy(self.name.view())
+    run verdict.append(": ran natively and on WebAssembly\n")
+    run make.write(VERDICT, verdict.ownedUtf8Bytes())
+  }
+
+  fn memory(self: &Self) -> u64 {
+    return 1073741824
+  }
+}
+
+impl UnprovidedDrive {
+  // Builds the drive program against `stdlib` into `output` in `work`, with its objects in
+  // `output.units`.
+  effect fn build(self: &Self, work: &String, stdlib: string, output: string) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let mut build = run self.host.command(self.host.compiler.view(), work.view())
+    run build.add(&["build", (run joined(work, "main.silk")).view(), "--cache-mode", "workspace"])
+    run build.add(&["--stdlib", stdlib, "--clang", self.host.clang.view(), "-o", output])
+    drop run build.succeed("building the unprovided execution")
+  }
+
+  // Builds the program with the standard library and with the capture branch erased, runs the
+  // first, and fails unless their objects are the same.
+  effect fn judge(self: &Self, work: &String) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let source = run FileSystem.readFile(&run Path.make((run self.host.path(DRIVE)).view()))
+    run FileSystem.writeFile(
+      &run Path.make((run joined(work, "main.silk")).view()),
+      source.asSlice(),
+    )
+    let stdlib = run self.host.path("stdlib")
+    let drive = run joined(work, "drive")
+    run self.build(work, stdlib.view(), drive.view())
+    drop run (run self.host.command(drive.view(), work.view())).succeed(
+      "running the unprovided execution",
+    )
+    let control = run joined(work, "control-stdlib")
+    let controlPath = run Path.make(control.view())
+    run copyTree(&run Path.make(stdlib.view()), &controlPath)
+    let execution = run Path.join(&controlPath, "silk/concurrency/execution.silk")
+    let erased = match move run Erasure.captureBranch(
+      (run FileSystem.readFile(&execution)).asSlice(),
+    ) {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => run Task.abort(
+        "silk/concurrency/execution.silk has no `static if Intrinsic.ambientCount() > 0 {` branch closed by `    }`",
+      )
+    }
+    run FileSystem.writeFile(&execution, erased.asSlice())
+    let without = run joined(work, "control")
+    run self.build(work, control.view(), without.view())
+    let same = run sameObjects(
+      &run Path.make((run joined(work, "drive.units")).view()),
+      &run Path.make((run joined(work, "control.units")).view()),
+    )
+    if !same {
+      run Task.abort(
+        "an execution driven without a provided service emits other objects than with the capture branch erased",
+      )
+    }
+  }
+}
+
+impl Step for UnprovidedDrive {
+  effect fn key(self: &Self, key: &mut Key) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    run key.text("silk-ci-unprovided-drive")
+    run self.host.keyHarness(&mut key.*)
+    run self.host.keyCompiler(&mut key.*)
+    run self.host.keyStdlib(&mut key.*)
+    run key.file(&run Deferred<Path>.external((run self.host.path(DRIVE)).view()))
+  }
+
+  effect fn make(self: &Self, make: &mut Make) -> ()
+    ! StepFailure
+    ? &mut Allocator {
+    let mut files = run MachineFileSystem.make()
+    let scratch = run self.host.scratch("silk-unprovided-drive-")
+      |> Effect.provideMut<FileSystem>(&mut files)
+    let work = run text(&scratch.path)
+    run self.judge(&work) |> Effect.provideMut<FileSystem>(&mut files)
+    run FileSystem.releaseIgnored(move scratch) |> Effect.provideMut<FileSystem>(&mut files)
+    run make.write(
+      VERDICT,
+      b"independent-execution-endpoint-drive: the same objects without the capture branch\n",
+    )
+  }
+
+  fn memory(self: &Self) -> u64 {
+    return 1073741824
+  }
+}

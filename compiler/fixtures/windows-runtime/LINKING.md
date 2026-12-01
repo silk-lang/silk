@@ -62,22 +62,17 @@ fixture still needs real security-cookie support and is not a passing arithmetic
 
 ## Validation
 
-Every Selfhost run cross-builds these programs with N1 on Linux in `release-cross.yml` and runs
-them on `windows-2025` in its `verify-windows` job, which gates the merge like every other target.
-On failure it uploads the per-program results.
-
-Download `windows-no-crt-programs` to Windows, then run:
-
-```powershell
-& compiler/fixtures/windows-runtime/run.ps1 -ArtifactDirectory <download>
-```
+Every Selfhost run cross-builds these programs with N1 on Linux in `release-cross.yml` with
+`silk task windows build`, which checks that each image is an AMD64 console program importing only
+its allowed system DLLs, and runs them on `windows-2025` in its `verify-windows` job with `silk task
+windows verify`, which gates the merge like every other target.
 
 `hello` checks the real Silk entry and UTF-8 redirected output. `storage` checks both adopted and
 sealed system allocation, emitted growth and release, preserved bytes, and source execution-frame
 alignment/accounting. A refused address-space-sized allocation reaches generated null deallocation;
-a refused growth must preserve the buffer count and contents. The runner checks exit status, exact output, and DLL imports and writes
-`native-results.json`. Linux cross-build results explicitly leave execution not checked. Neither
-runner claims interactive console behavior, i128 arithmetic, or Windows compiler self-hosting.
+a refused growth must preserve the buffer count and contents. The task checks exit status and
+exact output. It claims no interactive console behavior or i128 arithmetic; the release check
+proves Windows compiler self-hosting.
 
 The fixed references informing the edge cases are [Zig's compiler runtime][zig], which exports
 `_fltused` as ordinary data without libc, and [Rust's Windows allocator][rust], which keeps the
@@ -86,15 +81,9 @@ preserves the old block on reallocation failure. Silk's MIR already enforces non
 preserves the old owner on failure. Its alignment adjustment remains above the Windows heap call.
 These upstream suites were not run as Silk tests.
 
-`tls-proof.ps1` extracts the production TLS support source, compiles an LLVM definition with the
-same storage shape as `LlvmCode.activeSteps`, and drives it from separately compiled C on two
-threads. Two separately emitted units must share one state within each thread. Both threads must
-start with null state and preserve distinct values across synchronization. Floating-point operations
-in both units require the single support marker. The link runs through the production Clang flags.
-The runner inspects the PE TLS directory, object address relocations, image base relocations, and
-exact DLL imports. Without support it must fail to link on `_tls_index`; replacing TLS with a
-global must fail the worker's initial-state check. This reduced native proof passed on Windows
-10.0.26100 with LLVM 22.1.8. It does not claim to execute Silk. The layout follows the fixed
+Silk's own threads prove the TLS support on Windows: the Windows corpus run executes the
+thread and trap cases, whose diagnostic state lives in thread-local storage that every unit of a
+program shares. The layout follows the fixed
 [Zig Windows TLS implementation][zig-tls], with no callbacks because Silk needs no TLS constructors.
 
 [zig]: https://github.com/ziglang/zig/blob/738d2be9d6b6ef3ff3559130c05159ef53336224/lib/compiler_rt.zig

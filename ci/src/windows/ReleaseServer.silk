@@ -1,0 +1,238 @@
+//! A local stand-in for the GitHub releases API and its asset downloads, served over HTTP on
+//! 127.0.0.1 to one child process at a time, such as `install.ps1` run with `SILK_RELEASE_API`
+//! naming the server.
+//!
+//! Each request is answered from a fixed table of routes, or with 404 and GitHub's `Not Found`
+//! body, on a connection that closes after the response. The server records every request target
+//! in order, so a check can count the API requests a child made and see which asset it fetched.
+
+import Run { Finished, Running }
+import bootstrap.Problem { Problem, Reason }
+import Line { Line }
+import silk.collections.bytes { Bytes }
+import silk.text.string { String }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.byte_duplex { ByteDuplex, ByteIoError, ReadTransfer }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.net.address { Endpoint, IpAddress, Ipv4Address, Port }
+import silk.net.socket_native {
+  Accepted,
+  BoundAddress,
+  Connection,
+  ListenOptions,
+  Listener,
+  NativeSocketError,
+  accept,
+  listen
+}
+import silk.num.u16
+import silk.num.usize
+import silk.platform.native.clock { NativeClock }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.time.duration { Duration }
+import silk.time.mark { Mark }
+
+/// The most bytes of a request head the server reads: 64 KiB.
+const HEAD_LIMIT: usize = 65536
+
+/// How long the server waits for a request's head or for its response to be written: 30 s.
+const TRANSFER_MILLISECONDS: i64 = 30000
+
+/// One answer the server gives.
+pub struct Route {
+  /// The request target it answers, such as `/repos/silk-lang/silk/releases/latest`.
+  pub target: Bytes,
+  /// The HTTP status code.
+  pub status: u16,
+  /// The response body.
+  pub body: Bytes,
+}
+
+/// The server: its listener, its routes and the requests it answered.
+pub struct ReleaseServer {
+  /// The listener on 127.0.0.1.
+  pub listener: Listener,
+  /// The port the system chose for the listener.
+  pub port: u16,
+  /// The routes, in the order they were added; the first route for a target answers it.
+  pub routes: List<Route>,
+  /// Every request target the server answered, in order.
+  pub requests: List<Bytes>,
+}
+
+impl ReleaseServer {
+  /// A server with no routes, listening on a port of 127.0.0.1 the system chooses.
+  ///
+  /// # Errors
+  /// `Problem` with `Reason.StageFailed` when no listener can be made.
+  pub effect fn open() -> ReleaseServer
+    ! Problem | OutOfMemoryError
+    ? &mut Allocator {
+    let local = Endpoint.make(
+      IpAddress.V4 { value: Ipv4Address.fromOctets([127, 0, 0, 1]) },
+      Port.fromU16(0),
+    )
+    let made = run Effect.result(listen(local, ListenOptions.defaults()))
+    let listener = match move made {
+      Result<Listener, NativeSocketError>.Success { value } => move value
+      Result<Listener, NativeSocketError>.Failure { .. } => {
+        fail run Problem.of(Reason.StageFailed, &["the release server cannot listen on 127.0.0.1"])
+      }
+    }
+    let port = match listener.boundAddress() {
+      BoundAddress.Tcp { endpoint } => Port.value(&Endpoint.port(&endpoint))
+      _ => 0
+    }
+    return ReleaseServer {
+      listener: move listener,
+      port: port,
+      routes: List<Route>.make(),
+      requests: List<Bytes>.make(),
+    }
+  }
+
+  /// The server's origin, `http://127.0.0.1:<port>`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn origin(self: &Self) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut line = run Line.of("http://127.0.0.1:")
+    run line.decimal(u16.toU64(self.port))
+    return String.intoBytes(move line.text)
+  }
+
+  /// Answers `target` with `status` and `body` from now on.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn route(self: &mut Self, target: &[u8], status: u16, body: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run self.routes.append(
+      Route { target: run Bytes.copy(target), status: status, body: run Bytes.copy(body) },
+    )
+  }
+
+  /// Forgets every route and every recorded request.
+  pub fn reset(self: &mut Self) -> () {
+    self.routes = List<Route>.make()
+    self.requests = List<Bytes>.make()
+  }
+
+  /// Serves requests until `program` ends, or is stopped at its deadline, and answers how it
+  /// ended.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn serveUntilExit(self: &mut Self, program: Running) -> Finished
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut running = move program
+    let mut clock = OsMonotonicClock.make()
+    while !run running.wait(0) {
+      let now = run NativeClock.now()
+      let deadline = Option<Mark>.some(now + Duration.fromMilliseconds(100))
+      let accepted = run Effect.result(accept(&mut self.listener, deadline))
+        |> Effect.provideMut<MonotonicClock>(&mut clock)
+      if let Result<Accepted, NativeSocketError>.Success { value } = move accepted {
+        let mut connection = value.intoConnection()
+        drop run Effect.result(self.answer(&mut connection))
+          |> Effect.provideMut<MonotonicClock>(&mut clock)
+        drop run Effect.result(connection.close())
+      }
+    }
+    return run running.finish()
+  }
+
+  // Reads one request head from `connection` and writes the response its target's route gives.
+  effect fn answer(self: &mut Self, connection: &mut Connection) -> ()
+    ! ByteIoError | OutOfMemoryError
+    ? &mut Allocator | &mut MonotonicClock {
+    let mut head = Bytes.make()
+    let mut buffer: [u8; 4096] = [0; 4096]
+    while !ended(head.asSlice()) && head.length() < HEAD_LIMIT {
+      let now = run NativeClock.now()
+      let deadline = Option<Mark>.some(now + Duration.fromMilliseconds(TRANSFER_MILLISECONDS))
+      match run ByteDuplex.readSome(&mut buffer, deadline)
+        |> Effect.provideMut<ByteDuplex>(&mut connection.*) {
+        ReadTransfer.Data { count } => run head.append(Slice.view<u8>(&buffer, usize.ZERO, count))
+        ReadTransfer.End => {
+          return ()
+        }
+      }
+    }
+    let target = run Bytes.copy(targetOf(head.asSlice()))
+    let mut status: u16 = 404
+    let mut body = run Bytes.copy(b"{\"message\":\"Not Found\"}")
+    let routes = self.routes.asSlice()
+    let mut at = usize.ZERO
+    while at < routes.length {
+      if routes[at].target.asSlice() == target.asSlice() {
+        status = routes[at].status
+        body = run Bytes.copy(routes[at].body.asSlice())
+        break
+      }
+      at = at + usize.ONE
+    }
+    run self.requests.append(move target)
+    let mut response = run Line.of("HTTP/1.1 ")
+    run response.decimal(u16.toU64(status))
+    run response.put(
+      if status == 200 {
+        " OK"
+      } else {
+        " Error"
+      },
+    )
+    run response.put("\r\nContent-Type: application/json\r\nContent-Length: ")
+    run response.decimal(usize.toU64(body.length()))
+    run response.put("\r\nConnection: close\r\n\r\n")
+    let mut message = String.intoBytes(move response.text)
+    run message.append(body.asSlice())
+    let bytes = message.asSlice()
+    let mut written = usize.ZERO
+    while written < bytes.length {
+      let now = run NativeClock.now()
+      let deadline = Option<Mark>.some(now + Duration.fromMilliseconds(TRANSFER_MILLISECONDS))
+      written = written
+        + run ByteDuplex.writeSome(Slice.view<u8>(bytes, written, bytes.length - written), deadline)
+          |> Effect.provideMut<ByteDuplex>(&mut connection.*)
+    }
+  }
+}
+
+// Whether `head` holds a whole request head, which ends with an empty line.
+fn ended(head: &[u8]) -> bool {
+  let mut at = usize.ZERO
+  while at + 4 <= head.length {
+    if Slice.view<u8>(head, at, 4) == b"\r\n\r\n" {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// The request target of the request line `GET <target> HTTP/1.1` at the start of `head`.
+fn targetOf(head: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  while start < head.length && head[start] != 32 {
+    start = start + usize.ONE
+  }
+  start = start + usize.ONE
+  let mut end = start
+  while end < head.length && head[end] != 32 && head[end] != 13 {
+    end = end + usize.ONE
+  }
+  if start >= head.length {
+    return Slice.view<u8>(head, usize.ZERO, usize.ZERO)
+  }
+  return Slice.view<u8>(head, start, end - start)
+}

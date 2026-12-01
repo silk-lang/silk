@@ -250,7 +250,8 @@ and stable rule use an ordered prefix because provider APIs and ordinary partial
 on it.
 
 **Evidence:** current inference specification; corpus programs
-`bound-lifetime-ties-omitted-lifetime` and `bound-lifetime-ties-omitted-lifetime-live`;
+[`borrow-regions`](../corpus/native/borrow-regions/imports/regions/bound_lifetime_ties_omitted_lifetime.silk) and
+`bound-lifetime-ties-omitted-lifetime-live`;
 [call specialization](https://github.com/silk-lang/silk/blob/bbab200c9fb9c17c1611436cb031f45f4d0e8fb7/bootstrap/packages/compiler/src/CallResolution.ts),
 [provider inference](requirements-and-services.md#serv-007--provision-infers-exactly-one-compatible-requirement-key).
 

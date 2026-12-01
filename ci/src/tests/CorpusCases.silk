@@ -1,0 +1,1074 @@
+//! The judging rules of the corpus harness: how a build's report becomes a verdict, how a run is
+//! compared with its contract, which verdicts block a run, which cases a target selects, and the
+//! files a case's package is built from, how a `check --roots` run is judged, and how the track,
+//! case lists and bundles are validated. The harness's process plumbing is proven by
+//! `tests/ProcessCases` and by running the corpus itself.
+
+import corpus.BuildReport { BorrowGap, BuildDiagnostic, Gap, Location, ReasonCount, UncheckedBody }
+import corpus.BuildReport
+import corpus.Bundle
+import corpus.CheckRoots
+import corpus.CheckRoots { RootsStep }
+import corpus.Contract { Contract }
+import corpus.Glibc
+import corpus.Judge
+import Run { Finished }
+import corpus.Outcome { Component, Binding, Expected, ExpectedDiagnostic, Outcome, Profile, Run }
+import corpus.Package
+import corpus.Program { Kind, Program, Source }
+import corpus.Selection as Selections
+import corpus.Selection { Selection }
+import corpus.Toolchain { Toolchain }
+import corpus.Track { Track }
+import corpus.Verdict { Status, Verdict }
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+import tests.Scratch
+
+effect fn finished(
+  status: Option<i32>,
+  signal: Option<i32>,
+  stdout: &[u8],
+  stderr: &[u8],
+) -> Finished
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Finished {
+    status: status,
+    signal: signal,
+    stdout: run Bytes.copy(stdout),
+    stderr: run Bytes.copy(stderr),
+    failure: Option<String>.none(),
+    elapsedMilliseconds: 0,
+    peakRssKiB: Option<u64>.none(),
+  }
+}
+
+effect fn gapCodes(verdict: &Verdict) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut codes = Bytes.make()
+  let gaps = verdict.gaps.asSlice()
+  let mut at = usize.ZERO
+  while at < gaps.length {
+    if at > usize.ZERO {
+      run codes.append(b",")
+    }
+    run codes.append(gaps[at].code.ownedUtf8Bytes())
+    at = at + usize.ONE
+  }
+  return move codes
+}
+
+effect fn refusals() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let gap = b"SILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"typed-form\",\"reason\":\"deferred\",\"source\":{\"module\":\"silk/core/option.silk\",\"span\":{\"start\":12,\"end\":27}}}]}"
+  let mut twice = run Bytes.copy(gap)
+  run twice.append(b"\n")
+  run twice.append(gap)
+  run twice.append(
+    b"\nSILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"other\",\"reason\":\"later\"}]}\n",
+  )
+  let parsed = run BuildReport.unsupported(twice.asSlice())
+  let gaps = move parsed |> Option<List<Gap>>.unwrapOr(List<Gap>.make())
+  run Testing.expect(gaps.length() == 2, "repeated refusals are kept once, in order")
+  run Testing.expect(
+    match &gaps.asSlice()[0].source {
+      Option<Location>.Some { value } => value.module.view() == "silk/core/option.silk"
+        && value.start == 12
+        && value.end == 27
+      Option<Location>.None => false
+    },
+    "a refusal keeps its exact source location",
+  )
+  let rejected = [
+    b"SILK_UNSUPPORTED_JSON={\"gaps\":[]}",
+    b"unsupported: aggregates",
+    b"SILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"SEM0006\",\"reason\":\"a catalog code is not a gap\"}]}",
+    b"SILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"x\",\"reason\":\"r\",\"source\":{\"module\":\"m\",\"span\":{\"start\":27,\"end\":12}}}]}",
+    b"SILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"x\",\"reason\":\"r\",\"source\":{\"module\":\"m\",\"span\":{\"start\":12.5,\"end\":27}}}]}",
+    b"SILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"x\",\"reason\":\"r\",\"source\":{\"module\":\"\",\"span\":{\"start\":1,\"end\":2}}}]}",
+    b"SILK_UNSUPPORTED_JSON=invalid",
+  ]
+  let mut at = usize.ZERO
+  while at < rejected.length {
+    let none = run BuildReport.unsupported(rejected[at])
+    run Testing.expect(none.isNone(), "only well-formed structured refusals are gaps")
+    at = at + usize.ONE
+  }
+}
+
+test effect fn structuredRefusalsAreGapsOnlyWhenWellFormed() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run refusals() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn rejections() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let record = b"SILK_BUILD_ERROR={\"code\":\"SEM0006\",\"span\":{\"start\":28,\"end\":34},\"module\":\"main.silk\"}\n"
+  let other = b"SILK_BUILD_ERROR={\"code\":\"SEM0012\",\"span\":{\"start\":6,\"end\":9},\"module\":\"silk/uri/uri.silk\"}\n"
+  let mut text = run Bytes.copy(record)
+  run text.append(other)
+  run text.append(record)
+  let parsed = run BuildReport.diagnostics(text.asSlice())
+  let found = move parsed |> Option<List<BuildDiagnostic>>.unwrapOr(List<BuildDiagnostic>.make())
+  run Testing.expect(
+    found.length() == 2 && found.asSlice()[0].code.view() == "SEM0006"
+      && found.asSlice()[1].code.view() == "SEM0012",
+    "each distinct rejection is kept once, in order",
+  )
+  let malformed = [
+    b"SILK_BUILD_ERROR={\"code\":\"SEM0006\",\"span\":{\"start\":34,\"end\":28},\"module\":\"main.silk\"}",
+    b"SILK_BUILD_ERROR=semantic-rejection",
+    b"SILK_BUILD_ERROR={\"code\":\"SEM0006\",\"span\":{\"start\":28,\"end\":34}}",
+    b"SILK_BUILD_ERROR={\"code\":\"UnknownName\",\"span\":{\"start\":1,\"end\":4},\"module\":\"main.silk\"}",
+    b"Internal compiler error: MissingRetainedFact; this is a compiler bug, please report",
+  ]
+  let mut at = usize.ZERO
+  while at < malformed.length {
+    let none = run BuildReport.diagnostics(malformed[at])
+    run Testing.expect(
+      none.isNone(),
+      "a malformed or uncoded rejection leaves the build a process failure",
+    )
+    at = at + usize.ONE
+  }
+}
+
+test effect fn anchoredRejectionsKeepCodesAndSpans() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run rejections() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn borrowReceipts() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError
+  ? &mut Allocator {
+  let gap = run BuildReport.borrowGap(
+    b"SILK_GAP borrow-check: 3 bodies not borrow-checked (awaiting 2, captures 1; native borrow checking is roadmap step 14)\n",
+  )
+  run Testing.expect(
+    match &gap {
+      Option<BorrowGap>.Some { value } => value.total == 3 && value.reasons.length() == 2
+        && value.reasons.asSlice()[1].reason.view() == "captures"
+        && value.reasons.asSlice()[1].count == 1
+      Option<BorrowGap>.None => false
+    },
+    "a gap line keeps its total and its per-reason breakdown",
+  )
+  let bare = run BuildReport.borrowGap(
+    b"SILK_GAP borrow-check: 4 bodies not borrow-checked (native borrow checking is roadmap step 14)",
+  )
+  run Testing.expect(
+    match &bare {
+      Option<BorrowGap>.Some { value } => value.total == 4 && value.reasons.length() == usize.ZERO
+      Option<BorrowGap>.None => false
+    },
+    "a gap line without a breakdown keeps its total",
+  )
+  let absent = run BuildReport.borrowGap(b"SILK_GAP test-result-cache: off")
+  run Testing.expect(absent.isNone(), "another receipt is no borrow-check gap")
+  let malformed = run Effect.result(BuildReport.borrowGap(b"SILK_GAP borrow-check: many"))
+  run Testing.expect(
+    match &malformed {
+      Result<Option<BorrowGap>, TaskError | OutOfMemoryError>.Failure { .. } => true
+      _ => false
+    },
+    "a malformed gap line stops the case",
+  )
+  let bodies = run BuildReport.uncheckedBodies(
+    b"SILK_GAP borrow-check body: memory/driver.silk 25-43 regions OWN0019,OWN0011\nSILK_GAP borrow-check body: memory/driver.silk 65-77 regions -\n",
+  )
+  run Testing.expect(
+    bodies.length() == 2 && bodies.asSlice()[0].codes.length() == 2
+      && bodies.asSlice()[1].codes.length() == usize.ZERO
+      && bodies.asSlice()[0].location.start == 25
+      && bodies.asSlice()[0].location.end == 43,
+    "unchecked bodies keep their blocks and the codes their open checks report",
+  )
+  let broken = run Effect.result(
+    BuildReport.uncheckedBodies(b"SILK_GAP borrow-check body: memory/driver.silk 25 regions -"),
+  )
+  run Testing.expect(
+    match &broken {
+      Result<List<UncheckedBody>, TaskError | OutOfMemoryError>.Failure { .. } => true
+      _ => false
+    },
+    "a malformed unchecked body line stops the case",
+  )
+}
+
+test effect fn borrowCheckReceiptsAreRead() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run borrowReceipts() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn expected(code: string, span: string) -> List<ExpectedDiagnostic>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut list = List<ExpectedDiagnostic>.make()
+  run list.append(ExpectedDiagnostic { code: run String.copy(code), span: run String.copy(span) })
+  return move list
+}
+
+effect fn rejectedPrograms() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let source = b"fn f() -> i32 { return true }\npub fn main() -> i32 { return 0 }"
+  let wanted = run expected("SEM0001", "1:24-1:28")
+  let error = b"SILK_BUILD_ERROR={\"code\":\"SEM0001\",\"span\":{\"start\":23,\"end\":27},\"module\":\"memory/driver.silk\"}\n"
+  let exact = run Judge.rejected(
+    "rejected",
+    source,
+    wanted.asSlice(),
+    &run finished(Option<i32>.some(1), Option<i32>.none(), b"", error),
+  )
+  run Testing.expect(exact.status == Status.Pass, "the exact codes and spans, in order, pass")
+  let mut more = run Bytes.copy(error)
+  run more.append(
+    b"SILK_BUILD_ERROR={\"code\":\"SEM0002\",\"span\":{\"start\":30,\"end\":32},\"module\":\"memory/driver.silk\"}\n",
+  )
+  let parity = run Judge.rejected(
+    "rejected",
+    source,
+    wanted.asSlice(),
+    &run finished(Option<i32>.some(1), Option<i32>.none(), b"", more.asSlice()),
+  )
+  run Testing.expect(
+    parity.status == Status.Unsupported
+      && (run gapCodes(&parity)).asSlice() == b"DIAGNOSTIC_PARITY",
+    "any other list keeps the program rejected: a parity gap, not a failure",
+  )
+  let accepted = run Judge.rejected(
+    "rejected",
+    source,
+    wanted.asSlice(),
+    &run finished(Option<i32>.some(0), Option<i32>.none(), b"", b""),
+  )
+  run Testing.expect(
+    accepted.status == Status.Fail && accepted.code.view() == "ACCEPTED_INVALID",
+    "accepting an invalid program fails",
+  )
+  let crashed = run Judge.rejected(
+    "rejected",
+    source,
+    wanted.asSlice(),
+    &run finished(Option<i32>.none(), Option<i32>.some(11), b"", b""),
+  )
+  run Testing.expect(
+    crashed.status == Status.Fail && crashed.code.view() == "BUILD_PROCESS_FAILURE",
+    "a build that rejects nothing is a process failure",
+  )
+}
+
+test effect fn rejectedProgramsMatchTheirExactDiagnostics() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run rejectedPrograms() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// One accepted invalid program: its expected diagnostic, the unchecked bodies the build reported,
+// and the verdict's code.
+struct Acceptance {
+  code: string<'static>,
+  span: string<'static>,
+  bodies: &'static [u8],
+  outcome: string<'static>,
+}
+
+// An acceptance claims nothing only where the build left the offending body unchecked: inside that
+// body's block, with a code the build lists for it. `f`'s block is bytes 25-43 and `main`'s 65-77.
+effect fn uncheckedAcceptance() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let source = b"fn f(value: &i32) -> i32 { return value.* }\npub fn main() -> i32 { return 0 }"
+  let bodyF = b"SILK_GAP borrow-check body: memory/driver.silk 25-43 regions OWN0019,OWN0010,OWN0011,SEM0212\n"
+  let bodyMain = b"SILK_GAP borrow-check body: memory/driver.silk 65-77 regions OWN0019,OWN0010,OWN0011,SEM0212\n"
+  let bodyOther = b"SILK_GAP borrow-check body: other/module.silk 25-43 regions OWN0019,OWN0010,OWN0011,SEM0212\n"
+  let bodyNone = b"SILK_GAP borrow-check body: memory/driver.silk 25-43 regions -\n"
+  let cases = [
+    Acceptance { code: "OWN0011", span: "1:35-1:42", bodies: b"", outcome: "ACCEPTED_INVALID" },
+    Acceptance { code: "OWN0011", span: "1:35-1:42", bodies: bodyF, outcome: "BORROW_CHECK_GAP" },
+    // A checked offending body next to an unchecked helper is a hole, not a gap.
+    Acceptance {
+      code: "OWN0011",
+      span: "1:35-1:42",
+      bodies: bodyMain,
+      outcome: "ACCEPTED_INVALID",
+    },
+    Acceptance {
+      code: "OWN0011",
+      span: "1:35-1:42",
+      bodies: bodyOther,
+      outcome: "ACCEPTED_INVALID",
+    },
+    // A typing or move code came from checkers that ran.
+    Acceptance { code: "SEM0001", span: "1:35-1:42", bodies: bodyF, outcome: "ACCEPTED_INVALID" },
+    Acceptance { code: "OWN0003", span: "1:35-1:42", bodies: bodyF, outcome: "ACCEPTED_INVALID" },
+    Acceptance { code: "SEM0212", span: "1:35-1:42", bodies: bodyF, outcome: "BORROW_CHECK_GAP" },
+    // A body whose checks left nothing open lists no codes, so it carries nothing.
+    Acceptance {
+      code: "OWN0011",
+      span: "1:35-1:42",
+      bodies: bodyNone,
+      outcome: "ACCEPTED_INVALID",
+    },
+    // A diagnostic in the header is outside the block.
+    Acceptance { code: "OWN0011", span: "1:6-1:11", bodies: bodyF, outcome: "ACCEPTED_INVALID" },
+  ]
+  let mut at = usize.ZERO
+  while at < cases.length {
+    let wanted = run expected(cases[at].code, cases[at].span)
+    let verdict = run Judge.rejected(
+      "borrowing",
+      source,
+      wanted.asSlice(),
+      &run finished(Option<i32>.some(0), Option<i32>.none(), b"", cases[at].bodies),
+    )
+    let got = if verdict.status == Status.Fail {
+      run Bytes.copy(verdict.code.ownedUtf8Bytes())
+    } else {
+      run gapCodes(&verdict)
+    }
+    run Testing.expect(
+      verdict.status != Status.Pass && got.asSlice() == String.utf8Bytes(cases[at].outcome),
+      "an acceptance is a gap only inside an unchecked body with a listed code",
+    )
+    at = at + usize.ONE
+  }
+}
+
+test effect fn acceptedInvalidProgramsAreGapsOnlyInUncheckedBodies() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run uncheckedAcceptance() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn nativeBuilds() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let record = b"SILK_BUILD_ERROR={\"code\":\"SEM0006\",\"span\":{\"start\":28,\"end\":34},\"module\":\"memory/driver.silk\"}\n"
+  let gaps = b"SILK_UNSUPPORTED_JSON={\"gaps\":[{\"code\":\"typed-form\",\"reason\":\"not lowered\"}]}\n"
+  let mut both = run Bytes.copy(record)
+  run both.append(gaps)
+  let rejected = run Judge.buildFailure(
+    "literal",
+    "optimized",
+    &run finished(Option<i32>.some(1), Option<i32>.none(), b"", both.asSlice()),
+  )
+  run Testing.expect(
+    rejected.status == Status.Fail && rejected.code.view() == "SEM0006"
+      && rejected.diagnostics.length() == usize.ONE,
+    "a rejection fails a native build even beside gaps, under its first code",
+  )
+  let refused = run Judge.buildFailure(
+    "literal",
+    "optimized",
+    &run finished(Option<i32>.some(1), Option<i32>.none(), b"", gaps),
+  )
+  run Testing.expect(
+    refused.status == Status.Unsupported,
+    "a build with only structured gaps is unsupported",
+  )
+  let crashed = run Judge.buildFailure(
+    "literal",
+    "optimized",
+    &run finished(Option<i32>.some(2), Option<i32>.none(), b"", b"compiler crashed\n"),
+  )
+  run Testing.expect(
+    crashed.status == Status.Fail && crashed.code.view() == "BUILD_PROCESS_FAILURE",
+    "any other failed build is a process failure",
+  )
+}
+
+test effect fn failedNativeBuildsAreClassified() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run nativeBuilds() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn contract(expected: Expected, stdout: Option<Bytes>, stderr: Option<Bytes>) -> Contract
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Contract {
+    name: run String.copy("literal"),
+    expected: move expected,
+    stdout: move stdout,
+    stderr: move stderr,
+    runs: List<Run>.make(),
+    profiles: List<String>.make(),
+  }
+}
+
+effect fn runs() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let plain = Run { arguments: List<String>.make(), closeStderr: false }
+  let closed = Run { arguments: List<String>.make(), closeStderr: true }
+  let completes = run contract(
+    Expected.Completes { exitCode: 42 },
+    Option<Bytes>.some(run Bytes.copy(b"hi\n")),
+    Option<Bytes>.some(run Bytes.copy(b"")),
+  )
+  let good = run completes.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(42), Option<i32>.none(), b"hi\n", b""),
+  )
+  run Testing.expect(
+    good.length() == usize.ZERO,
+    "the expected status and outputs keep the contract",
+  )
+  let status = run completes.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(41), Option<i32>.none(), b"hi\n", b""),
+  )
+  run Testing.expect(status.length() > usize.ZERO, "another status breaks it")
+  let output = run completes.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(42), Option<i32>.none(), b"ho\n", b""),
+  )
+  run Testing.expect(output.length() > usize.ZERO, "other output breaks it")
+  let noisy = run completes.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(42), Option<i32>.none(), b"hi\n", b"warning\n"),
+  )
+  run Testing.expect(noisy.length() > usize.ZERO, "unexpected standard error breaks it")
+  let quiet = run completes.mismatch(
+    &closed,
+    &run finished(Option<i32>.some(42), Option<i32>.none(), b"hi\n", b"warning\n"),
+  )
+  run Testing.expect(
+    quiet.length() == usize.ZERO,
+    "a run that closes standard error does not compare it",
+  )
+  let signaled = run completes.mismatch(
+    &plain,
+    &run finished(Option<i32>.none(), Option<i32>.some(11), b"hi\n", b""),
+  )
+  run Testing.expect(signaled.length() > usize.ZERO, "a signal never completes")
+  let mut timedOut = run finished(Option<i32>.some(42), Option<i32>.none(), b"hi\n", b"")
+  timedOut.failure = Option<String>.some(run String.copy("timed out after 30000 ms"))
+  let late = run completes.mismatch(&plain, &timedOut)
+  run Testing.expect(late.length() > usize.ZERO, "a run past its deadline does not count")
+  let trap = run contract(
+    Expected.Trap { windowsStatus: Option<u32>.none() },
+    Option<Bytes>.none(),
+    Option<Bytes>.none(),
+  )
+  let trapped = run trap.mismatch(
+    &plain,
+    &run finished(Option<i32>.none(), Option<i32>.some(4), b"", b""),
+  )
+  let failed = run trap.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(134), Option<i32>.none(), b"", b""),
+  )
+  let clean = run trap.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(0), Option<i32>.none(), b"", b""),
+  )
+  run Testing.expect(
+    trapped.length() == usize.ZERO && failed.length() == usize.ZERO && clean.length() > usize.ZERO,
+    "a trap is a signal or a nonzero status, never exit 0",
+  )
+  let wide = run contract(
+    Expected.Completes { exitCode: 300 },
+    Option<Bytes>.none(),
+    Option<Bytes>.none(),
+  )
+  let truncated = run wide.mismatch(
+    &plain,
+    &run finished(Option<i32>.some(44), Option<i32>.none(), b"", b""),
+  )
+  run Testing.expect(
+    truncated.length() == usize.ZERO,
+    "a POSIX host compares the low 8 bits of the status",
+  )
+}
+
+test effect fn runsAreJudgedByTheirContract() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn gaps(code: string) -> List<Gap>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut list = List<Gap>.make()
+  run list.append(
+    Gap {
+      code: run String.copy(code),
+      reason: run String.copy("r"),
+      source: Option<Location>.none(),
+    },
+  )
+  return move list
+}
+
+effect fn gate() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let pass = run Verdict.pass("a", Option<BorrowGap>.none())
+  let failed = run Verdict.runnerFailure("a", "broken")
+  let gap = run Verdict.unsupported("a", run gaps("DIAGNOSTIC_PARITY"))
+  let carry = run Verdict.unsupported("a", run gaps("BORROW_CHECK_GAP"))
+  let unchecked = run Verdict.pass(
+    "a",
+    Option<BorrowGap>.some(BorrowGap { total: 2, reasons: List<ReasonCount>.make() }),
+  )
+  let checked = run Verdict.pass(
+    "a",
+    Option<BorrowGap>.some(BorrowGap { total: 0, reasons: List<ReasonCount>.make() }),
+  )
+  run Testing.expect(
+    String.byteLength(pass.blocking(true)) == usize.ZERO,
+    "a pinned pass does not block",
+  )
+  run Testing.expect(
+    String.byteLength(checked.blocking(false)) == usize.ZERO,
+    "a fully borrow-checked pass does not block",
+  )
+  run Testing.expect(
+    String.byteLength(gap.blocking(false)) == usize.ZERO,
+    "an unpinned structured gap is allowed",
+  )
+  run Testing.expect(String.byteLength(gap.blocking(true)) > usize.ZERO, "a pinned case must pass")
+  run Testing.expect(String.byteLength(failed.blocking(false)) > usize.ZERO, "a failure blocks")
+  run Testing.expect(
+    String.byteLength(carry.blocking(false)) > usize.ZERO,
+    "an acceptance carried by unchecked bodies blocks",
+  )
+  run Testing.expect(
+    String.byteLength(unchecked.blocking(false)) > usize.ZERO,
+    "a build with unchecked bodies blocks",
+  )
+}
+
+test effect fn verdictsBlockByTheGapPolicy() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run gate() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn program(kind: Kind, name: string, source: &[u8], expected: Expected) -> Program
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut runs = List<Run>.make()
+  run runs.append(Run { arguments: List<String>.make(), closeStderr: false })
+  let mut profiles = List<Profile>.make()
+  run profiles.append(
+    Profile {
+      name: run String.copy("optimized"),
+      optimization: run String.copy("speed"),
+      debug: false,
+    },
+  )
+  return Program {
+    kind: kind,
+    name: run String.copy(name),
+    directory: run Path.make("/corpus"),
+    source: run Bytes.copy(source),
+    imports: List<Source>.make(),
+    cSources: List<Source>.make(),
+    windowsImports: List<Source>.make(),
+    stdout: Option<Bytes>.none(),
+    stderr: Option<Bytes>.none(),
+    outcome: Outcome {
+      expected: move expected,
+      runs: move runs,
+      profiles: move profiles,
+      dynamicLibraries: List<String>.make(),
+      components: List<Component>.make(),
+    },
+    spliced: List<String>.make(),
+  }
+}
+
+effect fn selection() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let plain = run program(
+    Kind.Native,
+    "sum",
+    b"pub fn main() -> i32 { return 0 }",
+    Expected.Completes { exitCode: 0 },
+  )
+  run Testing.expect(!Selections.targetSensitive(&plain), "plain arithmetic is proven once")
+  let trap = run program(
+    Kind.Native,
+    "sum",
+    b"pub fn main() -> i32 { return 0 }",
+    Expected.Trap { windowsStatus: Option<u32>.none() },
+  )
+  run Testing.expect(Selections.targetSensitive(&trap), "trap mapping depends on the target")
+  let system = run program(
+    Kind.Native,
+    "sum",
+    b"import silk.system.filesystem { Path }\n",
+    Expected.Completes { exitCode: 0 },
+  )
+  run Testing.expect(Selections.targetSensitive(&system), "platform modules depend on the target")
+  let lookalike = run program(
+    Kind.Native,
+    "sum",
+    b"import silk.systematic { X }\n",
+    Expected.Completes { exitCode: 0 },
+  )
+  run Testing.expect(
+    !Selections.targetSensitive(&lookalike),
+    "a module is matched by its whole name",
+  )
+  let stack = run program(
+    Kind.Native,
+    "sum",
+    b"let buffer: [u8; 4096] = [0; 4096]",
+    Expected.Completes { exitCode: 0 },
+  )
+  run Testing.expect(
+    Selections.targetSensitive(&stack),
+    "a large stack array is probed on the target",
+  )
+  let small = run program(
+    Kind.Native,
+    "sum",
+    b"let buffer: [u8; 64] = [0; 64]",
+    Expected.Completes { exitCode: 0 },
+  )
+  run Testing.expect(!Selections.targetSensitive(&small), "a small stack array is not")
+  let invalid = run program(
+    Kind.Invalid,
+    "wasm-import-native-target",
+    b"",
+    Expected.Rejected { diagnostics: List<ExpectedDiagnostic>.make() },
+  )
+  run Testing.expect(
+    Selections.targetSensitive(&invalid),
+    "a target-dependent rejection runs on the target",
+  )
+  let ordinary = run program(
+    Kind.Invalid,
+    "type-mismatch",
+    b"",
+    Expected.Rejected { diagnostics: List<ExpectedDiagnostic>.make() },
+  )
+  run Testing.expect(
+    !Selections.targetSensitive(&ordinary),
+    "a one-module rejection is proven once",
+  )
+}
+
+test effect fn targetSelectionKeepsTargetSensitiveCases() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run selection() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn packageFiles() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut objects = List<String>.make()
+  run objects.append(run String.copy("fixture.o"))
+  let mut libraries = List<String>.make()
+  run libraries.append(run String.copy("custom"))
+  let plan = run Package.planText(objects.asSlice(), &[], libraries.asSlice())
+  run Testing.expect(
+    contains(plan.asSlice(), b"plan = Plan.linkObject(plan, sourcePath(\"fixture.o\"))")
+      && contains(
+        plan.asSlice(),
+        b"plan = Plan.linkLibrary(plan, \"custom\", Library.dynamicSearch())",
+      ),
+    "C objects and libraries link through a typed plan",
+  )
+  let none = run Package.planText(&[], &[], &[])
+  run Testing.expect(none.length() == usize.ZERO, "a program without link inputs has no plan")
+  let mut bindings = List<Binding>.make()
+  run bindings.append(
+    Binding {
+      operation: run String.copy("acquire"),
+      module: run String.copy("test/refusing"),
+      declaration: run String.copy("refuse"),
+    },
+  )
+  let mut components = List<Component>.make()
+  run components.append(
+    Component { capability: run String.copy("execution-storage"), bindings: move bindings },
+  )
+  let catalog = b"{\"runtimes\":[{\"targets\":[\"x86_64-pc-windows-msvc\"],\"libc\":\"system\",\"name\":\"hosted\",\"module\":\"silk/platform/windows/start\"},{\"targets\":[\"x86_64-unknown-linux-gnu\"],\"libc\":\"gnu\",\"name\":\"hosted\",\"module\":\"silk/platform/native/start\"}]}"
+  let composition = run Package.compositionText(
+    catalog,
+    "x86_64-unknown-linux-gnu",
+    components.asSlice(),
+  )
+  run Testing.expect(
+    composition.asSlice()
+      == b"{ runtimes = [{ name = \"hosted\", module = \"silk/platform/native/start\" }], defaults = [\"hosted\"], retention = [], components = [{ capability = \"execution-storage\", bindings = [{ operation = \"acquire\", module = \"test/refusing\", declaration = \"refuse\" }] }] }",
+    "runtime components replace the catalog's in the target's default runtime",
+  )
+  let missing = run Effect.result(
+    Package.compositionText(catalog, "aarch64-apple-darwin", components.asSlice()),
+  )
+  run Testing.expect(
+    match &missing {
+      Result<Bytes, TaskError | OutOfMemoryError>.Failure { .. } => true
+      _ => false
+    },
+    "a target the catalog has no runtime for is an error",
+  )
+  let profile = Profile {
+    name: run String.copy("debug"),
+    optimization: run String.copy("none"),
+    debug: true,
+  }
+  let cross = run Package.definitionText(
+    b"/work",
+    b"/stdlib",
+    &profile,
+    "aarch64-unknown-linux-gnu",
+    b"{ sysroot = \"/\" }",
+  )
+  run Testing.expect(
+    contains(
+      cross.asSlice(),
+      b"[settings.profile]\ntarget = \"aarch64-unknown-linux-gnu\"\noptimization = \"none\"\ndebug = true\n",
+    )
+      && contains(cross.asSlice(), b"platform = { sysroot = \"/\" }\n"),
+    "a definition names the target, profile and platform supply",
+  )
+  let host = run Package.definitionText(b"/work", b"/stdlib", &profile, "", b"")
+  run Testing.expect(
+    !contains(host.asSlice(), b"target =") && !contains(host.asSlice(), b"platform ="),
+    "a host build names neither",
+  )
+}
+
+fn contains(text: &[u8], needle: &[u8]) -> bool {
+  let mut at = usize.ZERO
+  while at + needle.length <= text.length {
+    if Slice.view<u8>(text, at, needle.length) == needle {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+test effect fn casePackagesDeclareTheirInputs() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run packageFiles() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn spansAndOutcomes() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError
+  ? &mut Allocator {
+  let span = run Judge.formatSpan(String.utf8Bytes("é = 1\nlet x"), 3, 7)
+  run Testing.expect(span.view() == "1:3-2:1", "spans count characters, not bytes")
+  let outcome = run Outcome.parse(
+    b"{\"expected\":{\"kind\":\"completes\",\"exitCode\":3},\"schemaVersion\":1}",
+    "native/x",
+  )
+  run Testing.expect(
+    outcome.runs.length() == usize.ONE && outcome.profiles.length() == usize.ONE
+      && outcome.profiles.asSlice()[0].name.view() == "optimized"
+      && outcome.profiles.asSlice()[0].optimization.view() == "speed",
+    "an outcome without runs or profiles runs once, optimized",
+  )
+  let versions = [
+    b"{\"expected\":{\"kind\":\"completes\",\"exitCode\":3},\"schemaVersion\":2}",
+    b"{\"expected\":{\"kind\":\"finishes\"},\"schemaVersion\":1}",
+    b"{\"schemaVersion\":1}",
+  ]
+  let mut at = usize.ZERO
+  while at < versions.length {
+    let refused = run Effect.result(Outcome.parse(versions[at], "native/x"))
+    run Testing.expect(
+      match &refused {
+        Result<Outcome, TaskError | OutOfMemoryError>.Failure { .. } => true
+        _ => false
+      },
+      "an outcome of another schema or kind is refused",
+    )
+    at = at + usize.ONE
+  }
+}
+
+test effect fn spansAndOutcomesAreRead() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run spansAndOutcomes() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn glibc() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let good = b"[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]\n Shared library: [libc.so.6]\n Name: GLIBC_2.2.5\n Name: GLIBC_2.28\n"
+  let fine = run Glibc.problemsOf(good, b"/lib64/ld-linux-x86-64.so.2")
+  run Testing.expect(fine.length() == usize.ZERO, "stubbed libraries and versions up to 2.28 pass")
+  let bad = b"[Requesting program interpreter: /lib/ld-linux-aarch64.so.1]\n Shared library: [libssl.so.3]\n Name: GLIBC_2.34\n Name: GLIBC_2.34\n"
+  let problems = run Glibc.problemsOf(bad, b"/lib64/ld-linux-x86-64.so.2")
+  run Testing.expect(
+    problems.asSlice() == b"interpreter needs:libssl.so.3 GLIBC_2.34",
+    "each problem is named once",
+  )
+}
+
+test effect fn glibcInspectionNamesEveryProblem() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run glibc() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn rootsVerdict(status: Option<i32>, signal: Option<i32>, stderr: &[u8]) -> Verdict
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run RootsStep.judged("roots", &run finished(status, signal, b"", stderr))
+}
+
+effect fn rootsComparisons() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let parse = b"main.silk:3:21: error[PAR0002] no cast\n"
+  let agree = run rootsVerdict(
+    Option<i32>.some(1),
+    Option<i32>.none(),
+    b"main.silk:3:21: error[PAR0002] no cast\nsilk-check-roots modules=1 rejections=1 differences=0\n",
+  )
+  run Testing.expect(agree.status == Status.Pass, "a summary with no differences passes")
+  let differ = run rootsVerdict(
+    Option<i32>.some(1),
+    Option<i32>.none(),
+    b"silk-check-roots only=roots main.silk SEM0006 28-34\nsilk-check-roots modules=1 rejections=1 differences=1\n",
+  )
+  run Testing.expect(
+    differ.status == Status.Fail && differ.code.view() == "CHECK_ROOTS_DIFFER",
+    "a summary with differences fails",
+  )
+  let rejected = run rootsVerdict(Option<i32>.some(1), Option<i32>.none(), parse)
+  run Testing.expect(
+    rejected.status == Status.Unsupported
+      && (run gapCodes(&rejected)).asSlice() == String.utf8Bytes(CheckRoots.NOT_COMPARED),
+    "a rejected program the check did not compare is a gap",
+  )
+  let crashed = run rootsVerdict(Option<i32>.none(), Option<i32>.some(11), parse)
+  let clean = run rootsVerdict(Option<i32>.some(0), Option<i32>.none(), parse)
+  let internal = run rootsVerdict(
+    Option<i32>.some(1),
+    Option<i32>.none(),
+    b"main.silk:3:21: internal compiler error[IdentityUnavailable]: this is a compiler bug, please report it\n",
+  )
+  let recovering = run rootsVerdict(
+    Option<i32>.some(1),
+    Option<i32>.none(),
+    b"main.silk:3:21: error[PAR0002] no cast\nmain.silk:3:21: internal compiler error[IdentityUnavailable]: this is a compiler bug, please report it\n",
+  )
+  let bug = run rootsVerdict(
+    Option<i32>.some(1),
+    Option<i32>.none(),
+    b"main.silk:3:21: error[PAR0002] no cast\nInternal compiler error: lowered MIR of main uses storage after its drop\n",
+  )
+  let uncoded = run rootsVerdict(
+    Option<i32>.some(1),
+    Option<i32>.none(),
+    b"error[spawn]: the member compiler cannot start\n",
+  )
+  let mut late = run finished(Option<i32>.some(1), Option<i32>.none(), b"", parse)
+  late.failure = Option<String>.some(run String.copy("timed out"))
+  let timedOut = run RootsStep.judged("roots", &late)
+  let failures = [
+    move crashed,
+    move clean,
+    move internal,
+    move recovering,
+    move bug,
+    move uncoded,
+    move timedOut,
+  ]
+  let mut at = usize.ZERO
+  while at < failures.length {
+    run Testing.expect(
+      failures[at].status == Status.Fail && failures[at].code.view() == "CORPUS_RUNNER_FAILURE",
+      "a check that crashed, timed out, exited cleanly, failed inside or printed no coded diagnostic compares nothing",
+    )
+    at = at + usize.ONE
+  }
+}
+
+test effect fn checkRootsAllowsOnlyRejectedProgramsUncompared() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run rootsComparisons() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// Whether `attempt` failed with a `TaskError`.
+fn refused<T>(attempt: &Result<T, TaskError | FileError | OutOfMemoryError>) -> bool {
+  return match &attempt.* {
+    Result<T, TaskError | FileError | OutOfMemoryError>.Failure { error } => match &error {
+      TaskError { .. } => true
+      _ => false
+    }
+    _ => false
+  }
+}
+
+effect fn tracks(root: &Path) -> ()
+  ! AssertionError<'static> | TaskError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut programs = List<String>.make()
+  run programs.append(run String.copy("a"))
+  run programs.append(run String.copy("b"))
+  run Scratch.write(root, "corpus/track.json", b"[\"b\"]")
+  let track = run Track.read(root, programs.asSlice())
+  run Testing.expect(track.pins("b") && !track.pins("a"), "the track pins the cases it names")
+  let broken = [b"[]", b"[\"a\",\"a\"]", b"[\"c\"]", b"[\"\"]", b"{}"]
+  let mut at = usize.ZERO
+  while at < broken.length {
+    run Scratch.write(root, "corpus/track.json", broken[at])
+    let attempt = run Effect.result(Track.read(root, programs.asSlice()))
+    run Testing.expect(
+      refused<Track>(&attempt),
+      "an empty track, a case named twice, an unknown or empty name, or another shape is refused",
+    )
+    at = at + usize.ONE
+  }
+}
+
+effect fn caseLists() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError
+  ? &mut Allocator {
+  let joined = run Selections.listed(b"alpha\r\nbeta\n", "@cases.txt")
+  let parsed = run Selection.parse(joined.view(), "", "")
+  run Testing.expect(
+    parsed.cases.length() == 2 && parsed.cases.asSlice()[1].view() == "beta",
+    "a case list names one case per line",
+  )
+  let empty = run Effect.result(Selections.listed(b" \n\r\n", "@cases.txt"))
+  run Testing.expect(
+    match &empty {
+      Result<String, TaskError | OutOfMemoryError>.Failure { .. } => true
+      _ => false
+    },
+    "a case list that names no case never selects every case",
+  )
+}
+
+test effect fn caseListsNameAtLeastOneCase() -> ()
+  ! AssertionError<'static> | TaskError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run caseLists() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn bundles(root: &Path) -> ()
+  ! AssertionError<'static> | TaskError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let stranger = run Path.join(root, "stranger")
+  run Scratch.write(&stranger, "keep.txt", b"mine")
+  let refusal = run Effect.result(Bundle.prepare(&stranger))
+  run Testing.expect(
+    refused<()>(&refusal) && run FileSystem.exists(&run Path.join(&stranger, "keep.txt")),
+    "a directory that is not a bundle is never removed",
+  )
+  run Scratch.write(&stranger, "a/contract.json", b"{}")
+  let unmarked = run Effect.result(Bundle.cases(&stranger))
+  run Testing.expect(refused<List<String>>(&unmarked), "a directory without cases.txt is no bundle")
+  let bundle = run Path.join(root, "bundle")
+  run FileSystem.createDirectory(&bundle)
+  run Bundle.prepare(&bundle)
+  run Scratch.write(&bundle, "a/contract.json", b"{}")
+  run Scratch.write(&bundle, "b/contract.json", b"{}")
+  let unlisted = run Effect.result(Bundle.cases(&bundle))
+  run Testing.expect(refused<List<String>>(&unlisted), "a bundle that lists no case is refused")
+  let mut names = List<String>.make()
+  run names.append(run String.copy("a"))
+  run Bundle.record(&bundle, names.asSlice())
+  let extra = run Effect.result(Bundle.cases(&bundle))
+  run Testing.expect(refused<List<String>>(&extra), "a bundle holding an unlisted case is refused")
+  run names.append(run String.copy("b"))
+  run Bundle.record(&bundle, names.asSlice())
+  let whole = run Bundle.cases(&bundle)
+  run Testing.expect(whole.length() == 2, "a bundle holding exactly its listed cases is read")
+  run Scratch.write(&bundle, "cases.txt", b"a\nb\na\n")
+  let twice = run Effect.result(Bundle.cases(&bundle))
+  run Testing.expect(refused<List<String>>(&twice), "a bundle listing a case twice is refused")
+  run names.append(run String.copy("c"))
+  run Bundle.record(&bundle, names.asSlice())
+  let partial = run Effect.result(Bundle.cases(&bundle))
+  run Testing.expect(refused<List<String>>(&partial), "a bundle missing a listed case is refused")
+  run Bundle.prepare(&bundle)
+  run Testing.expect(
+    !run FileSystem.exists(&run Path.join(&bundle, "a")),
+    "an old bundle is replaced by an empty one",
+  )
+}
+
+// Runs the file-system half of a test in a new scratch directory, then removes the directory.
+effect fn scratched(prefix: string, bundle: bool) -> ()
+  ! AssertionError<'static> | TaskError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let root = run Scratch.make(prefix)
+  let outcome = if bundle {
+    run Effect.result(bundles(&root))
+  } else {
+    run Effect.result(tracks(&root))
+  }
+  run Scratch.remove(&root)
+  match move outcome {
+    Result<(), AssertionError<'static> | TaskError | FileError | OutOfMemoryError>.Success {
+      ..
+    } => {}
+    Result<(), AssertionError<'static> | TaskError | FileError | OutOfMemoryError>.Failure {
+      error
+    } => {
+      fail move error
+    }
+  }
+}
+
+test effect fn trackNamesEachCorpusCaseOnce() -> ()
+  ! AssertionError<'static> | TaskError | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run Scratch.files() |> Effect.provideMut<Allocator>(&mut allocator)
+  return run scratched("silk-corpus-track-", false)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn bundlesHoldExactlyTheirListedCases() -> ()
+  ! AssertionError<'static> | TaskError | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run Scratch.files() |> Effect.provideMut<Allocator>(&mut allocator)
+  return run scratched("silk-corpus-bundle-", true)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// The build and the run name the program the same way: an empty target is the host's, so a host
+// build on Windows writes the `program.exe` its run starts.
+test effect fn executableNamesFollowTheTarget() -> () ! AssertionError<'static> {
+  run Testing.expect(
+    Package.executableName("") == Package.executableName(Toolchain.hostTarget()),
+    "an empty target names the host's program",
+  )
+  run Testing.expect(
+    Package.executableName("x86_64-pc-windows-msvc") == "program.exe",
+    "a Windows program ends in .exe",
+  )
+  run Testing.expect(
+    Package.executableName("aarch64-apple-darwin") == "program",
+    "a program elsewhere has no extension",
+  )
+}

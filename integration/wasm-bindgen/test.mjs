@@ -1032,8 +1032,9 @@ await test("22. TracingMode.Live builds, imports silk_trace#*, and passes tsc --
   const traceImports = WebAssembly.Module.imports(liveWasmModule).filter((i) => i.module === "silk_trace");
   assert.ok(traceImports.length > 0, "expected silk_trace imports under TracingMode.Live");
 
-  // Strict TypeScript check on generated-both, generated-result, AND generated-live (when tsc is available).
-  if (tscBin) {
+  // Strict TypeScript check on generated-both, generated-result, AND generated-live.
+  assert.ok(tscBin, "the strict TypeScript check needs tsc: run pnpm install, or set TSC_BIN");
+  {
     for (const files of [
       [path.join(genBothDir, "_core.ts"), path.join(genBothDir, "index.ts"), path.join(genBothDir, "effect.ts")],
       [path.join(genResultDir, "_core.ts"), path.join(genResultDir, "index.ts")],

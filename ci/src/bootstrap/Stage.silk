@@ -1,0 +1,272 @@
+//! One measured child process of a build, as its receipt records it: a compiler, Clang or a built
+//! program run to its end, its command, its exit, its wall time, its peak resident memory, and
+//! what it wrote when its outputs went to files beside the build's receipt.
+//!
+//! The peak is the child's `wait4` maximum resident set size on Linux and macOS, which covers the
+//! child and the descendants it waited for, such as the Clang a compiler links with; it is not a
+//! sum of processes that ran at the same time. On Windows it is the child's peak working set.
+
+import Run { Finished, Output, Run }
+import bootstrap.Document
+import bootstrap.Record { Record }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessRequest }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.text.string { String }
+
+/// How long one stage may run before it is stopped: 3 hours. No receipt asserts how long a stage
+/// took; the deadline only keeps a hung build from holding the job.
+pub const DEADLINE_MILLISECONDS: i64 = 10800000
+
+/// A process that ran, and how it ended.
+pub struct Stage {
+  /// The stage's name, such as `native-build`.
+  pub name: Bytes,
+  /// The program and its arguments, as the host spells them.
+  pub command: List<Bytes>,
+  /// The working directory.
+  pub directory: Bytes,
+  /// The `SILK_CLANG` the process ran with, if any.
+  pub clang: Option<Bytes>,
+  /// The exit status, when the process exited.
+  pub exitCode: Option<i32>,
+  /// The signal that ended the process, when one did.
+  pub signal: Option<i32>,
+  /// Why the process could not run, when it could not start.
+  pub error: Option<Bytes>,
+  /// Everything it wrote to standard output, when its outputs went to files.
+  pub stdout: Bytes,
+  /// Everything it wrote to standard error, when its outputs went to files.
+  pub stderr: Bytes,
+  /// How long it ran, in milliseconds.
+  pub wallTimeMs: u64,
+  /// Its peak resident memory, in KiB.
+  pub peakRssKiB: Option<u64>,
+}
+
+impl Stage {
+  /// Gives `command` the stage deadline and sends its outputs to `<name>-stdout.bin` and
+  /// `<name>-stderr.bin` in `evidence`, or to the task's own outputs when `evidence` is none.
+  ///
+  /// # Errors
+  ///
+  /// `FileError` when `name` makes no valid file name. `OutOfMemoryError`.
+  pub effect fn prepare(command: &mut Run, name: string, evidence: Option<&Path>) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    command.output = match evidence {
+      Option<&Path>.Some { value } => run Output.files(value, name)
+      Option<&Path>.None => Output.Shared
+    }
+    command.within(DEADLINE_MILLISECONDS)
+  }
+
+  /// Runs `command` to its end as the stage `name`, as [`Stage.prepare`] sets it up, and answers
+  /// its record.
+  ///
+  /// # Details
+  ///
+  /// A process that cannot start, or outlives the stage deadline, is a stage with an `error`, not
+  /// a failure of this call.
+  ///
+  /// # Errors
+  ///
+  /// `FileError` when an output file cannot be read back. `OutOfMemoryError`.
+  pub effect fn measure(name: string, command: &mut Run, evidence: Option<&Path>) -> Stage
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    run Stage.prepare(&mut command.*, name, evidence)
+    let finished = run command.finish()
+    return run Stage.of(name, &command.*, &finished)
+  }
+
+  /// The record of the stage `name`: `command`, which ran to `finished`.
+  ///
+  /// # Details
+  ///
+  /// The command and its working directory are spelled as the host spells them, and `SILK_CLANG`
+  /// is the value `command` sets. When the command's outputs went to files, the record holds what
+  /// they hold; when they were captured, what `finished` captured; otherwise nothing.
+  ///
+  /// # Errors
+  ///
+  /// `FileError` when an output file cannot be read back. `OutOfMemoryError`.
+  pub effect fn of(name: string, command: &Run, finished: &Finished) -> Stage
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let request = run command.request()
+    let mut stage = Stage {
+      name: run Bytes.copy(String.utf8Bytes(name)),
+      command: run commandOf(&request),
+      directory: run Bytes.copy(ChildProcess.workingDirectory(&request)),
+      clang: run variable(&request, b"SILK_CLANG"),
+      exitCode: finished.status,
+      signal: finished.signal,
+      error: match &finished.failure {
+        Option<String>.Some { value } => Option<Bytes>.some(run Bytes.copy(value.ownedUtf8Bytes()))
+        Option<String>.None => Option<Bytes>.none()
+      },
+      stdout: run Bytes.copy(finished.stdout.asSlice()),
+      stderr: run Bytes.copy(finished.stderr.asSlice()),
+      wallTimeMs: finished.elapsedMilliseconds,
+      peakRssKiB: finished.peakRssKiB,
+    }
+    if let Output.Files { output, errors } = &command.output {
+      stage.stdout = run FileSystem.readFile(&output)
+      stage.stderr = run FileSystem.readFile(&errors)
+    }
+    return move stage
+  }
+
+  /// Whether the process started, exited by itself, and exited with status 0.
+  pub fn succeeded(self: &Self) -> bool {
+    return self.error.isNone() && self.signal.isNone()
+      && (self.exitCode |> Option<i32>.unwrapOr(1)) == 0
+  }
+
+  /// The last `count` lines of the stage's standard error.
+  pub fn tail(self: &Self, count: usize) -> &[u8] {
+    let text = self.stderr.asSlice()
+    let mut start = text.length
+    let mut lines = usize.ZERO
+    while start > usize.ZERO {
+      if text[start - usize.ONE] == 10 && start < text.length {
+        lines = lines + usize.ONE
+        if lines == count {
+          break
+        }
+      }
+      start = start - usize.ONE
+    }
+    return Slice.view<u8>(text, start, text.length - start)
+  }
+
+  /// Writes the stage to `record` as a JSON object.
+  ///
+  /// # Errors
+  ///
+  /// `OutOfMemoryError`.
+  pub effect fn write(self: &Self, record: &mut Record) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run record.raw(b"{")
+    run record.field(b"name")
+    run record.string(self.name.asSlice())
+    run record.field(b"command")
+    run record.raw(b"[")
+    let words = self.command.asSlice()
+    let mut at = usize.ZERO
+    while at < words.length {
+      run record.item()
+      run record.string(words[at].asSlice())
+      at = at + usize.ONE
+    }
+    run record.raw(b"]")
+    run record.field(b"cwd")
+    run record.string(self.directory.asSlice())
+    run record.field(b"linkerEnvironment")
+    match &self.clang {
+      Option<Bytes>.Some { value } => {
+        run record.raw(b"{")
+        run record.field(b"SILK_CLANG")
+        run record.string(value.asSlice())
+        run record.raw(b"}")
+      }
+      Option<Bytes>.None => run record.raw(b"null")
+    }
+    run record.field(b"exitCode")
+    run optionalNumber(&mut record, self.exitCode)
+    run record.field(b"signal")
+    run optionalNumber(&mut record, self.signal)
+    run record.field(b"stdout")
+    run record.string(self.stdout.asSlice())
+    run record.field(b"stderr")
+    run record.string(self.stderr.asSlice())
+    run record.field(b"error")
+    match &self.error {
+      Option<Bytes>.Some { value } => run record.string(value.asSlice())
+      Option<Bytes>.None => run record.raw(b"null")
+    }
+    run record.field(b"wallTimeMs")
+    run record.decimal(self.wallTimeMs)
+    run record.field(b"peakRss")
+    run record.raw(b"{")
+    run record.field(b"value")
+    match self.peakRssKiB {
+      Option<u64>.Some { value } => run record.decimal(value)
+      Option<u64>.None => run record.raw(b"null")
+    }
+    run record.field(b"unit")
+    run record.string(b"KiB")
+    run record.field(b"metric")
+    run record.string(b"wait4 ru_maxrss, or the peak working set on Windows")
+    run record.field(b"scope")
+    run record.string(b"maximum RSS of the command and waited children; not summed concurrent RSS")
+    run record.raw(b"}")
+    return run record.raw(b"}")
+  }
+}
+
+// The program and arguments of `request`, as separate words.
+effect fn commandOf(request: &ProcessRequest) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut words = List<Bytes>.make()
+  run words.append(run Bytes.copy(ChildProcess.program(request)))
+  let packed = ChildProcess.arguments(request)
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at < packed.length {
+    if packed[at] == 0 {
+      run words.append(run Bytes.copy(Slice.view<u8>(packed, start, at - start)))
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  if start < packed.length {
+    run words.append(run Bytes.copy(Slice.view<u8>(packed, start, packed.length - start)))
+  }
+  return move words
+}
+
+// The value of the environment variable `name` in `request`.
+effect fn variable(request: &ProcessRequest, name: &[u8]) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let packed = ChildProcess.environment(request)
+  let mut found = Option<Bytes>.none()
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= packed.length {
+    if at == packed.length || packed[at] == 0 {
+      let entry = Slice.view<u8>(packed, start, at - start)
+      if entry.length > name.length && Document.startsWith(entry, name)
+        && entry[name.length] == 61 {
+        found = Option<Bytes>.some(
+          run Bytes.copy(
+            Slice.view<u8>(entry, name.length + usize.ONE, entry.length - name.length - usize.ONE),
+          ),
+        )
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return move found
+}
+
+// Writes a number, or `null`.
+effect fn optionalNumber(record: &mut Record, value: Option<i32>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match value {
+    Option<i32>.Some { value: number } => run record.signed(i32.toI64(number))
+    Option<i32>.None => run record.raw(b"null")
+  }
+}

@@ -745,7 +745,7 @@ type position receives that position's wrong-kind diagnostic.
 **Current compiler:** Aligned.
 
 **Evidence:** type alias tests, the
-`user-declared-copy` program in the native corpus.
+[`loops-and-copy-declarations`](../corpus/native/loops-and-copy-declarations/imports/loops/user_declared_copy.silk) program in the native corpus.
 
 ### INTR-007 — The operator interfaces are sealed `Intrinsic` interfaces with ordinary conformance
 

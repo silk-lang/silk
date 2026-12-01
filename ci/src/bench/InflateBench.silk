@@ -1,0 +1,884 @@
+//! The `bench inflate` task: how fast `silk.compress.inflate` decodes gzip and how fast
+//! `silk.compress.checksum` computes CRC-32, against system zlib, zlib-ng and libdeflate on the same
+//! bytes. It is not a CI gate and asserts nothing about time: run it by hand when you change the
+//! decoder, the checksums or the code the compiler generates for them.
+//!
+//! The corpus is the 306 npm tarballs `integration/inflate-benchmark/corpus.lock.json` pins by
+//! version, address and SHA-512. Each tarball is a cached download step, as are the Silk program,
+//! built by the compiler under test with `--optimization speed --debug false`, and the pinned
+//! releases of zlib-ng and libdeflate, built from source with CMake. The task packs the tarballs
+//! into one file that every program reads, and runs each implementation in each mode:
+//!
+//! - `chunk` decodes into one 64 KiB output buffer that every step reuses;
+//! - `whole` decodes into one output buffer that holds the whole output;
+//! - `crc` computes only the CRC-32 of the decoded bytes, without the decoder.
+//!
+//! libdeflate has no streaming decoder, so it has no `chunk` row. A run whose output length or
+//! CRC-32 for a tarball is not the one its gzip trailer records stops the task.
+//!
+//! A pass runs every implementation once, so a busy machine slows all of them alike. A tarball's
+//! time is its fastest round of all passes, and a group's MB/s is its output bytes over the sum of
+//! those times. Instructions per byte are a callgrind run of two rounds minus a run of one, over
+//! the decoded bytes, so they leave out start-up and reading the pack.
+
+import bench.CLibrary { CLibrary }
+import bench.CLibrary as Libraries
+import bench.NpmCorpus { NpmCorpus, Tarball }
+import bench.NpmCorpus as Corpora
+import checks.Host { Host }
+import conformance.Pinned { Pinned }
+import conformance.Pinned as Downloads
+import conformance.Runner { Runner }
+import conformance.Runner as Runners
+import Line { Line }
+import silk.build.graph { Build, BuildError }
+import silk.build.step { Step, StepFailure }
+import silk.cli.task { Task }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread_native { NativeThread }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.child_process { ChildProcess }
+import silk.system.executable as Executable
+import silk.system.filesystem { FileSystem, Path }
+import silk.system.host_input { HostInput }
+import silk.text.string { InvalidUtf8, String }
+
+/// The benchmark's package, from the repository root.
+pub const PACKAGE: string<'static> = "integration/inflate-benchmark"
+
+/// The implementations, as `--only` names them. `silk-before` runs only with `--before`.
+pub const IMPLEMENTATIONS: [string; 5] = ["silk", "silk-before", "zlib", "zlib-ng", "libdeflate"]
+
+/// The modes, as the programs name them.
+pub const MODES: [string; 3] = ["chunk", "whole", "crc"]
+
+/// The machine the benchmark runs on, as the table's first line names it.
+const MACHINE: string<'static> = Intrinsic.targetArchitecture()
+
+/// How long one run of a program may take, in milliseconds: half an hour, for a callgrind run.
+const DEADLINE_MILLISECONDS: i64 = 1800000
+
+/// The options of `bench inflate`.
+pub struct Options {
+  /// The compiler under test, which builds the Silk program.
+  pub compiler: String,
+  /// The Clang it links with.
+  pub clang: String,
+  /// How many passes run every implementation.
+  pub passes: u32,
+  /// How many rounds each run decodes every tarball.
+  pub rounds: u32,
+  /// Whether to add instructions per output byte, measured with callgrind.
+  pub callgrind: bool,
+  /// Another standard library to build the Silk program against too, or empty.
+  pub before: String,
+  /// The implementations to run, separated by commas, or empty for all of them.
+  pub only: String,
+  /// A file to write the results to as JSON, or empty.
+  pub json: String,
+  /// Whether to rebuild the corpus lock from the registry first.
+  pub relock: bool,
+}
+
+/// One program the benchmark runs: an implementation and the command that runs it, without the
+/// mode, the rounds and the pack.
+struct Program {
+  name: String,
+  command: List<String>,
+}
+
+/// One row of the table: an implementation in one mode, with each tarball's fastest round.
+struct Row {
+  program: usize,
+  mode: string<'static>,
+  best: List<u64>,
+  instructions: u64,
+}
+
+/// What the gzip trailer of each tarball records: the output length and its CRC-32.
+struct Reference {
+  name: String,
+  compressed: u64,
+  raw: u64,
+  crc: u32,
+}
+
+/// The inflate benchmark.
+pub struct InflateBench {}
+
+// `path` as text, or the task fails.
+effect fn text(path: &Path) -> String
+  ! StepFailure
+  ? &mut Allocator {
+  return match Path.view(path) {
+    Option<string>.Some { value } => run String.copy(value)
+    Option<string>.None => run Task.abort("a path of the benchmark is not UTF-8")
+  }
+}
+
+// The absolute path of `name` on `PATH`, or the task fails saying why it is needed.
+effect fn program(name: string, why: string) -> String
+  ! StepFailure
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  return match move run Executable.find(name) {
+    Option<Path>.Some { value } => run text(&value)
+    Option<Path>.None => {
+      let mut message = run String.copy(name)
+      run message.append(" is not on PATH; ")
+      run message.append(why)
+      run Task.abort(message.view())
+    }
+  }
+}
+
+// Whether `name` is selected by `only`, a list separated by commas, or by an empty one.
+fn selected(only: string, name: string) -> bool {
+  if String.byteLength(only) == 0 {
+    return name != "silk-before"
+  }
+  let mut parts = String.split(only, ",")
+  while let Option<string>.Some { value } = parts.next() {
+    if String.trim(value) == name {
+      return true
+    }
+  }
+  return false
+}
+
+// The number in the four bytes of `bytes` at `at`, least significant first.
+fn little32(bytes: &[u8], at: usize) -> u32 {
+  return u8.toU32(bytes[at]) + u8.toU32(bytes[at + 1]) * 256 + u8.toU32(bytes[at + 2]) * 65536
+    + u8.toU32(bytes[at + 3]) * 16777216
+}
+
+// Appends `value` as eight bytes, least significant first.
+effect fn put64(into: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut bytes: [u8; 8] = [0; 8]
+  let mut rest = value
+  let mut at = usize.ZERO
+  while at < 8 {
+    bytes[at] = u64.toU8(rest % 256)
+    rest = rest / 256
+    at = at + 1
+  }
+  run into.append(&bytes)
+}
+
+/// Writes the pack every program reads to `path` and answers each tarball's reference: `SILKGZ1`
+/// and a zero byte, the count as four bytes, then for each tarball the length of its name as four
+/// bytes, the name, its compressed and decoded lengths as eight bytes each and its gzip bytes, all
+/// numbers least significant byte first. The decoded length and the CRC-32 are the ones the gzip
+/// trailer records.
+///
+/// # Errors
+///
+/// `TaskError` when a tarball is not a gzip member; `FileError` when the pack cannot be written.
+effect fn pack(names: &[String], files: &[Path], path: &Path) -> List<Reference>
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  let mut out = run Bytes.copy(b"SILKGZ1\0")
+  let count = usize.toU32(names.length)
+  run out.append(
+    &[
+      u32.toU8(count % 256),
+      u32.toU8(count / 256 % 256),
+      u32.toU8(count / 65536 % 256),
+      u32.toU8(count / 16777216),
+    ],
+  )
+  let mut references = List<Reference>.make()
+  let mut at = usize.ZERO
+  while at < names.length {
+    let gzip = run FileSystem.readFile(&files[at])
+    let bytes = gzip.asSlice()
+    if bytes.length < 18 || bytes[0] != 31 || bytes[1] != 139 {
+      let mut message = run String.copy(names[at].view())
+      run message.append(" is not a gzip member")
+      run Task.abort(message.view())
+    }
+    let name = names[at].ownedUtf8Bytes()
+    let length = usize.toU32(name.length)
+    run out.append(
+      &[u32.toU8(length % 256), u32.toU8(length / 256 % 256), u32.toU8(length / 65536 % 256), 0],
+    )
+    run out.append(name)
+    let raw = u32.toU64(little32(bytes, bytes.length - 4))
+    run put64(&mut out, usize.toU64(bytes.length))
+    run put64(&mut out, raw)
+    run out.append(bytes)
+    run references.append(
+      Reference {
+        name: run String.copy(names[at].view()),
+        compressed: usize.toU64(bytes.length),
+        raw: raw,
+        crc: little32(bytes, bytes.length - 8),
+      },
+    )
+    at = at + 1
+  }
+  run FileSystem.writeFile(path, out.asSlice())
+  return move references
+}
+
+// The start of each of the five fields of one line a program writes, separated by tabs, and the
+// end of the last, or none when the line has another number of fields.
+fn fields(line: &[u8]) -> Option<[usize; 6]> {
+  let mut bounds: [usize; 6] = [0; 6]
+  let mut field = usize.ZERO
+  let mut at = usize.ZERO
+  while at < line.length {
+    if line[at] == 9 {
+      field = field + 1
+      if field == 5 {
+        return Option<[usize; 6]>.none()
+      }
+      bounds[field] = at + 1
+    }
+    at = at + 1
+  }
+  if field != 4 {
+    return Option<[usize; 6]>.none()
+  }
+  bounds[5] = line.length + 1
+  return Option<[usize; 6]>.some(bounds)
+}
+
+// The field `index` of `line`, whose fields start at `bounds`.
+fn part<'a>(line: &'a [u8], bounds: &[usize; 6], index: usize) -> &'a [u8] {
+  return Slice.view<u8>(line, bounds[index], bounds[index + 1] - 1 - bounds[index])
+}
+
+// Whether `text` is the decimal digits of `value`.
+fn says(text: &[u8], value: u64) -> bool {
+  return match decimal(text) {
+    Option<u64>.Some { value: found } => found == value
+    Option<u64>.None => false
+  }
+}
+
+fn decimal(text: &[u8]) -> Option<u64> {
+  if text.length == 0 {
+    return Option<u64>.none()
+  }
+  let mut value: u64 = 0
+  let mut at = usize.ZERO
+  while at < text.length {
+    if text[at] < 48 || text[at] > 57 {
+      return Option<u64>.none()
+    }
+    value = value * 10 + u8.toU64(text[at] - 48)
+    at = at + 1
+  }
+  return Option<u64>.some(value)
+}
+
+// Runs `command` with `arguments` and the host's environment, or fails naming `what`.
+effect fn launch(host: &Host, command: &[String], arguments: &[string], what: string) -> Bytes
+  ! StepFailure
+  ? &mut Allocator {
+  let mut invocation = run host.command(command[0].view(), host.root.view())
+  let mut at = usize.ONE
+  while at < command.length {
+    run invocation.text(command[at].view())
+    at = at + 1
+  }
+  run invocation.add(arguments)
+  invocation.within(DEADLINE_MILLISECONDS)
+  let finished = run invocation.finish()
+  if !finished.succeeded() {
+    let mut line = run Line.of(what)
+    run line.put(" failed: ")
+    run finished.describe(&mut line)
+    run Task.abort(line.view())
+  }
+  return move finished.stdout
+}
+
+// Runs `program` in `mode` for `rounds` rounds on the pack at `pack` and answers each tarball's
+// fastest round in nanoseconds, after checking its lengths and CRC-32 against `references`.
+effect fn measure(
+  host: &Host,
+  program: &Program,
+  mode: string,
+  rounds: string,
+  pack: string,
+  references: &[Reference],
+) -> List<u64>
+  ! StepFailure
+  ? &mut Allocator {
+  let mut what = run String.copy(program.name.view())
+  run what.append(" ")
+  run what.append(mode)
+  let output = run launch(host, program.command.asSlice(), &[mode, rounds, pack], what.view())
+  let mut best = List<u64>.make()
+  let mut lines = String.split(
+    String.fromUtf8(output.asSlice()) |> Result<string, InvalidUtf8>.unwrapOr(""),
+    "\n",
+  )
+  let mut at = usize.ZERO
+  while let Option<string>.Some { value: line } = lines.next() {
+    if String.byteLength(line) == 0 {
+      continue
+    }
+    let bytes = String.utf8Bytes(line)
+    let mut time = Option<u64>.none()
+    let mut agrees = false
+    if let Option<[usize; 6]>.Some { value: bounds } = fields(bytes) {
+      if at < references.length {
+        let reference = &references[at]
+        time = decimal(part(bytes, &bounds, 3))
+        agrees = part(bytes, &bounds, 0) == reference.name.ownedUtf8Bytes()
+          && says(part(bytes, &bounds, 1), reference.compressed)
+          && says(part(bytes, &bounds, 2), reference.raw)
+          && says(part(bytes, &bounds, 4), u32.toU64(reference.crc))
+          && time.isSome()
+      }
+    }
+    if !agrees {
+      let mut message = run String.copy(what.view())
+      run message.append(": the output differs from what the gzip trailer records: ")
+      run message.append(line)
+      run Task.abort(message.view())
+    }
+    run best.append(time |> Option<u64>.unwrapOr(0))
+    at = at + 1
+  }
+  if at != references.length {
+    let mut message = run String.copy(what.view())
+    run message.append(": the program did not report every tarball")
+    run Task.abort(message.view())
+  }
+  return move best
+}
+
+// The instructions callgrind counts for one run of `program` in `mode` for `rounds` rounds.
+effect fn instructions(
+  host: &Host,
+  valgrind: string,
+  out: string,
+  program: &Program,
+  mode: string,
+  rounds: string,
+  pack: string,
+) -> u64
+  ! StepFailure
+  ? &mut Allocator | &mut FileSystem {
+  let mut command = List<String>.make()
+  run command.append(run String.copy(valgrind))
+  run command.append(run String.copy("--tool=callgrind"))
+  let mut file = run String.copy("--callgrind-out-file=")
+  run file.append(out)
+  run command.append(move file)
+  let listed = program.command.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    run command.append(run String.copy(listed[at].view()))
+    at = at + 1
+  }
+  drop run launch(host, command.asSlice(), &[mode, rounds, pack], "callgrind")
+  let written = run FileSystem.readFile(&run Path.make(out))
+  let mut lines = String.split(
+    String.fromUtf8(written.asSlice()) |> Result<string, InvalidUtf8>.unwrapOr(""),
+    "\n",
+  )
+  while let Option<string>.Some { value } = lines.next() {
+    if String.startsWith(value, "summary:") {
+      let count = String.trim(String.slice(value, 8, String.byteLength(value) - 8))
+      if let Option<u64>.Some { value: total } = decimal(String.utf8Bytes(count)) {
+        return total
+      }
+    }
+  }
+  run Task.abort("callgrind wrote no summary line")
+}
+
+// Appends `numerator / denominator` with `places` decimal places, rounded.
+effect fn ratio(line: &mut Line, numerator: u64, denominator: u64, places: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut scale: u64 = 1
+  let mut at: u32 = 0
+  while at < places {
+    scale = scale * 10
+    at = at + 1
+  }
+  if denominator == 0 {
+    run line.put("-")
+    return ()
+  }
+  let scaled = (numerator * scale + denominator / 2) / denominator
+  run line.decimal(scaled / scale)
+  if places > 0 {
+    run line.put(".")
+    let mut digits = scale / 10
+    let fraction = scaled % scale
+    while digits > 0 {
+      run line.decimal(fraction / digits % 10)
+      digits = digits / 10
+    }
+  }
+}
+
+impl InflateBench {
+  /// Runs the benchmark with `options` and prints its table.
+  ///
+  /// # Errors
+  ///
+  /// `TaskError` when a download, a build or a run fails, a run's output differs from the gzip
+  /// trailers, or a program it needs is not on `PATH`; the step failures of the build runner.
+  pub effect fn perform(options: Options) -> ()
+    ! StepFailure | BuildError
+    ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+    let host = run Host.locate(options.compiler.view(), options.clang.view(), false)
+    let only = options.only.view()
+    let mut index = usize.ZERO
+    if String.byteLength(only) > 0 {
+      let mut parts = String.split(only, ",")
+      while let Option<string>.Some { value } = parts.next() {
+        let mut known = false
+        index = usize.ZERO
+        while index < IMPLEMENTATIONS.length {
+          known = known || String.trim(value) == IMPLEMENTATIONS[index]
+          index = index + 1
+        }
+        if !known {
+          let mut message = run String.copy("--only names ")
+          run message.append(value)
+          run message.append(
+            "; the implementations are silk, silk-before, zlib, zlib-ng and libdeflate",
+          )
+          run Task.abort(message.view())
+        }
+      }
+    }
+    let before = String.byteLength(options.before.view()) > 0
+    let silk = selected(only, "silk")
+    let silkBefore = before && (String.byteLength(only) == 0 || selected(only, "silk-before"))
+    let zlib = selected(only, "zlib")
+    let zlibNg = selected(only, "zlib-ng")
+    let libdeflate = selected(only, "libdeflate")
+    let curl = run program("curl", "the benchmark downloads its corpus and libraries with it")
+    let lockPath = run Path.make((run host.path(Corpora.LOCK)).view())
+    if options.relock {
+      let fresh = run NpmCorpus.relock(curl.view())
+      run FileSystem.writeFile(&lockPath, (run fresh.lock()).asSlice())
+    }
+    let corpus = run NpmCorpus.parse((run FileSystem.readFile(&lockPath)).asSlice())
+    let tarballs = corpus.tarballs.asSlice()
+
+    // The downloads and the Silk programs, then the C libraries built from their downloads.
+    let mut prepare = run Build.make()
+    index = usize.ZERO
+    while index < tarballs.length {
+      let download = run Step.register(
+        run Pinned.make(
+          tarballs[index].url.view(),
+          tarballs[index].integrity.view(),
+          (run tarballs[index].fileName()).view(),
+          false,
+        ),
+      )
+      let current = move prepare
+      prepare = run current.addStep(move download, Downloads.OUTPUT)
+      index = index + 1
+    }
+    let mut releases = List<Libraries.Release>.make()
+    if zlibNg {
+      run releases.append(Libraries.ZLIB_NG)
+    }
+    if libdeflate {
+      run releases.append(Libraries.LIBDEFLATE)
+    }
+    let built = releases.asSlice()
+    index = usize.ZERO
+    while index < built.length {
+      let mut name = run String.copy(built[index].name)
+      run name.append(".tar.gz")
+      let download = run Step.register(
+        run Pinned.make(built[index].url, built[index].sha256, name.view(), true),
+      )
+      let current = move prepare
+      prepare = run current.addStep(move download, Downloads.OUTPUT)
+      index = index + 1
+    }
+    if silk {
+      let runner = run Step.register(run Runner.make(&host, PACKAGE, "src/main.silk", "speed"))
+      let current = move prepare
+      prepare = run current.addStep(move runner, Runners.OUTPUT)
+    }
+    if silkBefore {
+      let base = run Task.invocationDirectory()
+      let written = String.utf8Bytes(options.before.view())
+      let stdlib = if written[0] == '/' {
+        run Path.fromBytes(written)
+      } else {
+        run Path.resolveBytes(&base, written)
+      }
+      let runner = run Step.register(
+        (run Runner.make(&host, PACKAGE, "src/main.silk", "speed")).against(run text(&stdlib)),
+      )
+      let current = move prepare
+      prepare = run current.addStep(move runner, Runners.OUTPUT)
+    }
+    let prepared = run Build.parallelism(move prepare, NativeThread.processorCount()).compile()
+    let artifacts = prepared.artifacts.asSlice()
+    let mut files = List<Path>.make()
+    let mut names = List<String>.make()
+    index = usize.ZERO
+    while index < tarballs.length {
+      run files.append(
+        run Path.join(&artifacts[index].path, (run tarballs[index].fileName()).view()),
+      )
+      run names.append(run String.copy(tarballs[index].name.view()))
+      index = index + 1
+    }
+    let mut next = tarballs.length
+
+    let work = run Path.join(&run Task.root(), "build/inflate-benchmark")
+    run FileSystem.createDirectoriesRecursively(&work)
+    let workText = run text(&work)
+    let cc = run program("cc", "it builds the C baselines")
+    let mut libraries = run Build.make()
+    if built.length > 0 {
+      let cmake = run program("cmake", "it builds zlib-ng and libdeflate")
+      index = usize.ZERO
+      while index < built.length {
+        let unpacked = run text(&artifacts[next + index].path)
+        let step = run Step.register(
+          run CLibrary.make(&host, &built[index], unpacked.view(), cmake.view(), cc.view()),
+        )
+        let current = move libraries
+        libraries = run current.addStep(move step, Libraries.OUTPUT)
+        index = index + 1
+      }
+      next = next + built.length
+    }
+    let installed = run Build.parallelism(move libraries, NativeThread.processorCount()).compile()
+    let prefixes = installed.artifacts.asSlice()
+
+    let mut programs = List<Program>.make()
+    if silk {
+      let mut command = List<String>.make()
+      run command.append(run text(&artifacts[next].path))
+      run programs.append(Program { name: run String.copy("silk"), command: move command })
+      next = next + 1
+    }
+    if silkBefore {
+      let mut command = List<String>.make()
+      run command.append(run text(&artifacts[next].path))
+      run programs.append(Program { name: run String.copy("silk before"), command: move command })
+    }
+    let source = run host.path("integration/inflate-benchmark/baseline.c")
+    if zlib {
+      let mut output = run String.copy(workText.view())
+      run output.append("/baseline-zlib")
+      let mut compile = List<String>.make()
+      run compile.append(run String.copy(cc.view()))
+      drop run launch(
+        &host,
+        compile.asSlice(),
+        &["-O2", "-DUSE_ZLIB", "-o", output.view(), source.view(), "-lz"],
+        "building the zlib baseline",
+      )
+      let mut command = List<String>.make()
+      run command.append(move output)
+      run programs.append(Program { name: run String.copy("zlib"), command: move command })
+    }
+    index = usize.ZERO
+    while index < built.length {
+      let prefix = run text(&prefixes[index].path)
+      let mut include = run String.copy("-I")
+      run include.append(prefix.view())
+      run include.append("/include")
+      let mut library = run String.copy(prefix.view())
+      run library.append("/")
+      run library.append(built[index].library)
+      let mut output = run String.copy(workText.view())
+      run output.append("/baseline-")
+      run output.append(built[index].name)
+      let define = if built[index].name == "zlib-ng" {
+        "-DUSE_ZLIB_NG"
+      } else {
+        "-DUSE_LIBDEFLATE"
+      }
+      let mut compile = List<String>.make()
+      run compile.append(run String.copy(cc.view()))
+      drop run launch(
+        &host,
+        compile.asSlice(),
+        &["-O2", define, include.view(), "-o", output.view(), source.view(), library.view()],
+        "building a C baseline",
+      )
+      let mut command = List<String>.make()
+      run command.append(move output)
+      run programs.append(
+        Program { name: run String.copy(built[index].name), command: move command },
+      )
+      index = index + 1
+    }
+    if programs.length() == 0 {
+      run Task.abort("--only selects no implementation")
+    }
+
+    let packPath = run Path.join(&work, "corpus.pack")
+    let packText = run text(&packPath)
+    let references = run pack(names.asSlice(), files.asSlice(), &packPath)
+    let refs = references.asSlice()
+    let mut rows = List<Row>.make()
+    let listed = programs.asSlice()
+    index = usize.ZERO
+    while index < listed.length {
+      let mut mode = usize.ZERO
+      while mode < MODES.length {
+        if !(listed[index].name.view() == "libdeflate" && MODES[mode] == "chunk") {
+          let mut best = List<u64>.make()
+          run best.appendRepeated(u64.MAX, refs.length)
+          run rows.append(
+            Row { program: index, mode: MODES[mode], best: move best, instructions: 0 },
+          )
+        }
+        mode = mode + 1
+      }
+      index = index + 1
+    }
+    let mut roundsLine = Line.make()
+    run roundsLine.decimal(u32.toU64(options.rounds))
+    let rounds = roundsLine.view()
+    let mut pass: u32 = 0
+    while pass < options.passes {
+      let all = rows.asMutSlice()
+      index = usize.ZERO
+      while index < all.length {
+        let times = run measure(
+          &host,
+          &listed[all[index].program],
+          all[index].mode,
+          rounds,
+          packText.view(),
+          refs,
+        )
+        let fastest = all[index].best.asMutSlice()
+        let measured = times.asSlice()
+        let mut at = usize.ZERO
+        while at < measured.length {
+          if measured[at] < fastest[at] {
+            fastest[at] = measured[at]
+          }
+          at = at + 1
+        }
+        index = index + 1
+      }
+      pass = pass + 1
+    }
+    let mut decoded: u64 = 0
+    index = usize.ZERO
+    while index < refs.length {
+      decoded = decoded + refs[index].raw
+      index = index + 1
+    }
+    if options.callgrind {
+      let valgrind = run program("valgrind", "--callgrind measures with it")
+      let mut out = run String.copy(workText.view())
+      run out.append("/callgrind.out")
+      let all = rows.asMutSlice()
+      index = usize.ZERO
+      while index < all.length {
+        let program = &listed[all[index].program]
+        let two = run instructions(
+          &host,
+          valgrind.view(),
+          out.view(),
+          program,
+          all[index].mode,
+          "2",
+          packText.view(),
+        )
+        let one = run instructions(
+          &host,
+          valgrind.view(),
+          out.view(),
+          program,
+          all[index].mode,
+          "1",
+          packText.view(),
+        )
+        all[index].instructions = if two > one {
+          two - one
+        } else {
+          0
+        }
+        index = index + 1
+      }
+    }
+    run report(&options, listed, rows.asSlice(), tarballs, refs, decoded)
+  }
+}
+
+// The sum of `values` at the tarballs of `group`: every tarball when `group` is empty, the small
+// ones for `small`, or the one named `group`.
+fn total(values: &[u64], tarballs: &[Tarball], group: string) -> u64 {
+  let mut sum: u64 = 0
+  let mut at = usize.ZERO
+  while at < values.length {
+    let counted = String.byteLength(group) == 0
+      || (group == "small" && tarballs[at].group.view() == "small")
+      || tarballs[at].name.view() == group
+    if counted {
+      sum = sum + values[at]
+    }
+    at = at + 1
+  }
+  return sum
+}
+
+// Prints the table, and writes the JSON file when `options` names one.
+effect fn report(
+  options: &Options,
+  programs: &[Program],
+  rows: &[Row],
+  tarballs: &[Tarball],
+  references: &[Reference],
+  decoded: u64,
+) -> ()
+  ! StepFailure
+  ? &mut HostInput | &mut Allocator | &mut FileSystem {
+  let mut raw = List<u64>.make()
+  let mut small = usize.ZERO
+  let mut at = usize.ZERO
+  while at < references.length {
+    run raw.append(references[at].raw)
+    if tarballs[at].group.view() == "small" {
+      small = small + 1
+    }
+    at = at + 1
+  }
+  let lengths = raw.asSlice()
+
+  // The groups: each large tarball, the small ones together, and all of them.
+  let mut labels = List<String>.make()
+  let mut keys = List<String>.make()
+  at = usize.ZERO
+  while at < tarballs.length {
+    if tarballs[at].group.view() == "large" {
+      run labels.append(run String.copy(tarballs[at].name.view()))
+      run keys.append(run String.copy(tarballs[at].name.view()))
+    }
+    at = at + 1
+  }
+  let mut smallLabel = Line.make()
+  run smallLabel.decimal(usize.toU64(small))
+  run smallLabel.put(" small")
+  run labels.append(move smallLabel.text)
+  run keys.append(run String.copy("small"))
+  run labels.append(run String.copy("all"))
+  run keys.append(String.make())
+
+  let mut table = Line.make()
+  run table.put(MACHINE)
+  run table.put(", ")
+  run table.decimal(usize.toU64(tarballs.length))
+  run table.put(" tarballs, ")
+  run ratio(&mut table, decoded, 1000000, 1)
+  run table.put(" MB decoded, fastest of ")
+  run table.decimal(u32.toU64(options.passes))
+  run table.put(" x ")
+  run table.decimal(u32.toU64(options.rounds))
+  run table.put(" rounds, MB/s of output\n\n|")
+  let names = labels.asSlice()
+  at = usize.ZERO
+  while at < names.length {
+    run table.put(" | ")
+    run table.put(names[at].view())
+    at = at + 1
+  }
+  if options.callgrind {
+    run table.put(" | instr/byte")
+  }
+  run table.put(" |\n|---|")
+  at = usize.ZERO
+  while at < names.length {
+    run table.put("---|")
+    at = at + 1
+  }
+  if options.callgrind {
+    run table.put("---|")
+  }
+  run table.put("\n")
+  let mut json = run Line.of("{\n \"machine\": ")
+  run json.quotedJson(MACHINE)
+  run json.put(",\n \"passes\": ")
+  run json.decimal(u32.toU64(options.passes))
+  run json.put(",\n \"rounds\": ")
+  run json.decimal(u32.toU64(options.rounds))
+  run json.put(",\n \"decodedBytes\": ")
+  run json.decimal(decoded)
+  run json.put(",\n \"results\": {")
+  let groups = keys.asSlice()
+  at = usize.ZERO
+  while at < rows.length {
+    let row = &rows[at]
+    let mut label = run String.copy(programs[row.program].name.view())
+    run label.append(" ")
+    run label.append(row.mode)
+    run table.put("| ")
+    run table.put(label.view())
+    if at > 0 {
+      run json.put(",")
+    }
+    run json.put("\n  ")
+    run json.quotedJson(label.view())
+    run json.put(": {\n   \"groups\": {")
+    let best = row.best.asSlice()
+    let mut group = usize.ZERO
+    while group < groups.length {
+      let bytes = total(lengths, tarballs, groups[group].view())
+      let nanoseconds = total(best, tarballs, groups[group].view())
+      run table.put(" | ")
+      run ratio(&mut table, bytes * 1000, nanoseconds, 0)
+      if group > 0 {
+        run json.put(",")
+      }
+      run json.put("\n    ")
+      run json.quotedJson(names[group].view())
+      run json.put(": ")
+      run ratio(&mut json, bytes * 1000, nanoseconds, 3)
+      group = group + 1
+    }
+    run json.put("\n   }")
+    if options.callgrind {
+      run table.put(" | ")
+      run ratio(&mut table, row.instructions, decoded, 2)
+      run json.put(",\n   \"instructionsPerByte\": ")
+      run ratio(&mut json, row.instructions, decoded, 3)
+    }
+    run json.put("\n  }")
+    run table.put(" |\n")
+    at = at + 1
+  }
+  run json.put("\n }\n}\n")
+  let mut out = StdoutWriter.make()
+  run Writer.writeAll(String.utf8Bytes(table.view())) |> Effect.provideMut<Writer>(&mut out)
+  if String.byteLength(options.json.view()) > 0 {
+    let base = run Task.invocationDirectory()
+    let written = String.utf8Bytes(options.json.view())
+    let path = if written[0] == '/' {
+      run Path.fromBytes(written)
+    } else {
+      run Path.resolveBytes(&base, written)
+    }
+    run FileSystem.writeFile(&path, String.utf8Bytes(json.view()))
+  }
+}

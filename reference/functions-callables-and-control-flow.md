@@ -865,7 +865,8 @@ ending in a statement such as `let` produces `()`, and a branch that does not ma
 ordinary mismatch for that position.
 
 **Evidence:** conditional expression parser, conditional expression checking in the semantic
-pass, native corpus program `if-expression-values`.
+pass, native corpus program
+[`control-flow-values`](../corpus/native/control-flow-values/imports/flow/if_expression_values.silk).
 
 ### BLOCK-001 — A value block yields its last expression
 
@@ -904,7 +905,7 @@ value or dropping the value. A yielded borrow of a
 block local reports `OWN0019` at the use of the borrow.
 
 **Evidence:** value block checking in the semantic pass, block value lowering in MIR, native corpus
-program `if-expression-values`.
+program [`control-flow-values`](../corpus/native/control-flow-values/imports/flow/if_expression_values.silk).
 
 ### LOOP-001 — `while` is a boolean pre-test loop
 

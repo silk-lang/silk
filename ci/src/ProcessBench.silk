@@ -1,0 +1,1331 @@
+//! The world of one group of process tests: a temporary directory with its own home, caches and
+//! temporary files, where the compiler under test and other programs run to their end.
+//!
+//! A [`ProcessBench`] runs each command with a fixed environment: `PATH` from the task's own,
+//! `HOME`, `SILK_HOME`, `SILK_CACHE_DIR` and `TMPDIR` below the group's directory, `SILK_CLANG`
+//! naming the Clang under test, and `SILK_CI_GROUP` naming the group. A command that outlives its
+//! deadline is stopped. A program the compiler leaves behind, such as a copy that finishes a cache
+//! write, carries the group's `SILK_CI_GROUP`; [`ProcessBench.close`] kills and reaps every such
+//! process before the group's directory is removed.
+//!
+//! Arguments, environment values and the program of a command are text in which these words stand
+//! for paths: `@compiler`, `@clang`, `@tools` (the directory of the Clang, which holds the LLVM
+//! tools), `@wasi` (the directory of the pinned WASI tools: Wasmtime, wasm-tools and the Preview 1
+//! adapters), `@stdlib`, `@repo` (the repository), `@root` (the group's directory) and `@path`
+//! (the task's `PATH`). A directory written without a leading `/` or `@` is below `@root`.
+//!
+//! # Gotchas
+//! The module names host functions of Linux and macOS: it builds for those hosts only.
+
+// This module names Linux and macOS host functions, so it builds for those hosts only.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import Reaper
+  import Run { Ending, Output, Run, Running }
+  import Run as Runs
+  import silk.collections.bytes { Bytes }
+  import silk.collections.list { List }
+  import silk.collections.slice { Slice }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.mem.pointer { Pointer }
+  import silk.num.i32
+  import silk.num.i64
+  import silk.num.u8
+  import silk.num.usize
+  import silk.platform.native.file { NativeFile, NativeFileError }
+  import silk.system.filesystem { DirectoryInfo, FileError, FileSystem, Path }
+  import silk.text.regex { Match, Pattern, Regex, RegexError }
+  import silk.text.string { InvalidUtf8, String }
+
+  @foreign(noCapture: .("path"))
+  unsafe extern "C" fn chmod(path: ?[*]const u8, mode: u32) -> i32
+
+  @foreign(noCapture: ("target", "path"))
+  unsafe extern "C" fn symlink(target: ?[*]const u8, path: ?[*]const u8) -> i32
+
+  @foreign(noCapture: ("from", "to"))
+  unsafe extern "C" fn rename(from: ?[*]const u8, to: ?[*]const u8) -> i32
+
+  unsafe extern "C" fn flock(descriptor: i32, operation: i32) -> i32
+
+  unsafe extern "C" fn getpid() -> i32
+
+  /// How long one command may run before it is stopped: 10 minutes. A test never asserts how long a
+  /// command took; the deadline only keeps a hung command from holding the run.
+  pub const DEADLINE_MILLISECONDS: i64 = 600000
+
+  /// How many bytes of a command's standard error a failure report keeps.
+  const REPORTED_BYTES: usize = 3000
+
+  /// One environment variable a command runs with.
+  pub struct Variable {
+    /// The variable's name.
+    pub name: Bytes,
+    /// The variable's value.
+    pub value: Bytes,
+  }
+
+  /// How a command ended and what it wrote.
+  pub struct Ran {
+    /// The command line, for a failure report.
+    pub line: Bytes,
+    /// The exit status, when the command exited.
+    pub status: Option<i32>,
+    /// Everything the command wrote to standard output.
+    pub stdout: Bytes,
+    /// Everything the command wrote to standard error.
+    pub stderr: Bytes,
+    /// Why the command does not count: it could not start, or outlived its deadline. Empty when it
+    /// ended on its own.
+    pub failure: Option<String>,
+    /// Whether the command waited for the lock [`ProcessBench.execHolding`] held, which was then
+    /// released.
+    pub waited: bool,
+  }
+
+  impl Ran {
+    /// The exit status, or -1 when the command did not exit on its own.
+    pub fn code(self: &Self) -> i32 {
+      if self.failure.isSome() {
+        return -1
+      }
+      return self.status |> Option<i32>.unwrapOr(-1)
+    }
+
+    /// Standard output.
+    pub fn out(self: &Self) -> &[u8] {
+      return self.stdout.asSlice()
+    }
+
+    /// Standard error.
+    pub fn err(self: &Self) -> &[u8] {
+      return self.stderr.asSlice()
+    }
+  }
+
+  /// The world of one group of process tests: a temporary directory where the group's commands run
+  /// and what failed in them.
+  ///
+  /// # Details
+  /// Every command runs with `PATH` from the task's own, `HOME`, `SILK_HOME`, `SILK_CACHE_DIR` and
+  /// `TMPDIR` below the group's directory, `SILK_CLANG` naming the Clang under test and
+  /// `SILK_CI_GROUP` naming the group and the task's process. In a command's program, arguments and
+  /// environment values, `@compiler`, `@clang`, `@tools` (the Clang's directory), `@wasi` (the WASI
+  /// tools' directory), `@stdlib`, `@repo`, `@root` (the group's directory) and `@path` (the task's
+  /// `PATH`) stand for those paths. A place written without a leading `/` or `@` is below the
+  /// group's directory.
+  ///
+  /// A failed claim is recorded, not thrown, so one group reports every claim that failed.
+  /// [`ProcessBench.close`] kills and reaps the processes the group's commands left behind, then
+  /// removes the directory.
+  pub struct ProcessBench {
+    /// The group's name.
+    pub group: String,
+    /// The group's own directory, removed by [`ProcessBench.close`].
+    pub root: Path,
+    /// The repository the fixtures are read from.
+    pub repository: Path,
+    /// The compiler under test.
+    pub compiler: Path,
+    /// The Clang the compiler links with.
+    pub clang: Path,
+    /// The standard library the compiler builds against.
+    pub stdlib: Path,
+    /// The directory of the pinned WASI tools: `wasmtime`, `wasm-tools` and the Preview 1 adapters.
+    pub wasi: Path,
+    // The task's `PATH`.
+    path: Bytes,
+    // The value of `SILK_CI_GROUP` in every command of the group: its name and the task's process
+    // ID.
+    tag: Bytes,
+    // What failed, one line each.
+    failures: List<String>,
+  }
+
+  impl ProcessBench {
+    /// A bench for `group` in a new directory below `work`.
+    ///
+    /// # Errors
+    /// `FileError` when the directories cannot be made. `OutOfMemoryError`.
+    pub effect fn open(
+      group: string,
+      work: &Path,
+      repository: &Path,
+      compiler: &Path,
+      clang: &Path,
+      stdlib: &Path,
+      wasi: &Path,
+      path: &[u8],
+    ) -> ProcessBench
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      run FileSystem.createDirectoriesRecursively(work)
+      let mut prefix = run String.copy(group)
+      run prefix.append("-")
+      let root = run FileSystem.createTemporaryDirectory(work, prefix.ownedUtf8Bytes())
+      run FileSystem.createDirectoriesRecursively(&run Path.join(&root, "home/.silk"))
+      run FileSystem.createDirectoriesRecursively(&run Path.join(&root, "tmp"))
+      let mut tag = run Bytes.copy(String.utf8Bytes(group))
+      run tag.append(b"-")
+      run tag.append((run decimalText(i32.toI64(unsafe getpid()))).asSlice())
+      return ProcessBench {
+        group: run String.copy(group),
+        root: move root,
+        repository: run copied(repository),
+        compiler: run copied(compiler),
+        clang: run copied(clang),
+        stdlib: run copied(stdlib),
+        wasi: run copied(wasi),
+        path: run Bytes.copy(path),
+        tag: move tag,
+        failures: List<String>.make(),
+      }
+    }
+
+    /// The search path every command runs with: the task's own `PATH`.
+    pub fn searchPath(self: &Self) -> &[u8] {
+      return self.path.asSlice()
+    }
+
+    /// What failed so far, one line each.
+    pub fn failed(self: &Self) -> &[String] {
+      return self.failures.asSlice()
+    }
+
+    /// Records a failure of `claim`, with `detail`.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn record(self: &mut Self, claim: string, detail: &[u8]) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut line = run String.copy(claim)
+      if detail.length > usize.ZERO {
+        run line.append("\n")
+        run line.appendOwned(run lossy(detail))
+      }
+      run self.failures.append(move line)
+    }
+
+    /// Records a failure of `claim` unless `holds`.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn expect(self: &mut Self, holds: bool, claim: string) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if !holds {
+        run self.record(claim, b"")
+      }
+    }
+
+    /// Records a failure of `claim` unless `ran` exited with `status`.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn exit(self: &mut Self, ran: &Ran, status: i32, claim: string) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if ran.code() != status {
+        run self.reject(ran, claim)
+      }
+    }
+
+    /// Records a failure of `claim` unless `ran` ended on its own, by a status other than 0 or by a
+    /// signal.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn refused(self: &mut Self, ran: &Ran, claim: string) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if ran.failure.isSome() || (ran.status |> Option<i32>.unwrapOr(1)) == 0 {
+        run self.reject(ran, claim)
+      }
+    }
+
+    /// Records a failure of `claim` unless `text` has a match of `pattern`, an ECMAScript regular
+    /// expression; `ran` is the command that wrote `text`, for the report.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn has(self: &mut Self, ran: &Ran, text: &[u8], pattern: string, claim: string) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if (run self.count(text, pattern)) == usize.ZERO {
+        run self.reject(ran, claim)
+      }
+    }
+
+    /// Records a failure of `claim` when `text` has a match of `pattern`.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn lacks(
+      self: &mut Self,
+      ran: &Ran,
+      text: &[u8],
+      pattern: string,
+      claim: string,
+    ) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if (run self.count(text, pattern)) != usize.ZERO {
+        run self.reject(ran, claim)
+      }
+    }
+
+    /// How many matches of `pattern` `text` has, none overlapping. Text that is not UTF-8, or a
+    /// pattern that does not compile, records a failure and counts none.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn count(self: &mut Self, text: &[u8], pattern: string) -> usize
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let decoded = match String.fromUtf8(text) {
+        Result<string, InvalidUtf8>.Success { value } => value
+        Result<string, InvalidUtf8>.Failure { .. } => {
+          run self.record("output is not UTF-8", b"")
+          return usize.ZERO
+        }
+      }
+      let compiled = match move run Effect.result(Regex.compile(pattern)) {
+        Result<Pattern, RegexError | OutOfMemoryError>.Success { value } => move value
+        Result<Pattern, RegexError | OutOfMemoryError>.Failure { error } => match move error {
+          RegexError { .. } => {
+            run self.record("a pattern does not compile", String.utf8Bytes(pattern))
+            return usize.ZERO
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+
+      // A search's work budget is about a million steps, which a long output exhausts, so a pattern
+      // that cannot span lines searches each line on its own. One that names a line feed, spans any
+      // character or anchors at the start of the text searches the whole text.
+      let written = String.utf8Bytes(pattern)
+      let whole = contains(written, b"\\n") || contains(written, b"[\\s\\S]")
+        || (written.length > usize.ZERO && written[0] == 94)
+      let bytes = String.utf8Bytes(decoded)
+      let length = bytes.length
+      let mut found = usize.ZERO
+      let mut start = usize.ZERO
+      while start <= length {
+        let mut end = length
+        if !whole {
+          end = start
+          while end < length && bytes[end] != 10 {
+            end = end + usize.ONE
+          }
+        }
+        let segment = String.slice(decoded, start, end - start)
+        found = found + run self.matchesIn(&compiled, segment, pattern)
+        if whole {
+          break
+        }
+        start = end + usize.ONE
+      }
+      return found
+    }
+
+    // How many matches of `compiled` `segment` has, none overlapping.
+    effect fn matchesIn(
+      self: &mut Self,
+      compiled: &Pattern,
+      segment: string,
+      pattern: string,
+    ) -> usize
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut found = usize.ZERO
+      let mut at = usize.ZERO
+      let length = String.byteLength(segment)
+      while at <= length {
+        let tail = String.slice(segment, at, length - at)
+        let searched = match move run Effect.result(Regex.find(compiled, tail)) {
+          Result<Option<Match>, RegexError | OutOfMemoryError>.Success { value } => move value
+          Result<Option<Match>, RegexError | OutOfMemoryError>.Failure {
+            error
+          } => match move error {
+            RegexError { .. } => {
+              run self.record("a search exhausted its budget", String.utf8Bytes(pattern))
+              return found
+            }
+            OutOfMemoryError exhausted => {
+              fail move exhausted
+            }
+          }
+        }
+        match move searched {
+          Option<Match>.Some { value } => {
+            found = found + usize.ONE
+            let end = value.end()
+
+            // An empty match counts once: stepping past it could split a character.
+            if end == value.start() {
+              return found
+            }
+            at = at + end
+          }
+          Option<Match>.None => {
+            return found
+          }
+        }
+      }
+      return found
+    }
+
+    /// The text of the first capture group of the first match of `pattern` in `text`, or empty
+    /// bytes when nothing matches. Text that is not UTF-8, or a pattern that does not compile,
+    /// records a failure.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn capture(self: &mut Self, text: &[u8], pattern: string) -> Bytes
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let decoded = match String.fromUtf8(text) {
+        Result<string, InvalidUtf8>.Success { value } => value
+        Result<string, InvalidUtf8>.Failure { .. } => {
+          run self.record("output is not UTF-8", b"")
+          return Bytes.make()
+        }
+      }
+      let compiled = match move run Effect.result(Regex.compile(pattern)) {
+        Result<Pattern, RegexError | OutOfMemoryError>.Success { value } => move value
+        Result<Pattern, RegexError | OutOfMemoryError>.Failure { error } => match move error {
+          RegexError { .. } => {
+            run self.record("a pattern does not compile", String.utf8Bytes(pattern))
+            return Bytes.make()
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      let searched = match move run Effect.result(Regex.find(&compiled, decoded)) {
+        Result<Option<Match>, RegexError | OutOfMemoryError>.Success { value } => move value
+        Result<Option<Match>, RegexError | OutOfMemoryError>.Failure { error } => match move error {
+          RegexError { .. } => {
+            return Bytes.make()
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      if let Option<Match>.Some { value } = &searched {
+        if let Option<string>.Some { value: group } = value.group(usize.ONE) {
+          return run Bytes.copy(String.utf8Bytes(group))
+        }
+      }
+      return Bytes.make()
+    }
+
+    // Records a failure of `claim` with `ran`'s command line, status and standard error.
+    effect fn reject(self: &mut Self, ran: &Ran, claim: string) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut detail = run Bytes.copy(b"  $ ")
+      run detail.append(ran.line.asSlice())
+      run detail.append(b"\n  status ")
+      run detail.append((run decimalText(i32.toI64(ran.code()))).asSlice())
+      if let Option<String>.Some { value } = &ran.failure {
+        run detail.append(b" (")
+        run detail.append(value.ownedUtf8Bytes())
+        run detail.append(b")")
+      }
+      let errors = ran.err()
+      let start = if errors.length > REPORTED_BYTES {
+        errors.length - REPORTED_BYTES
+      } else {
+        usize.ZERO
+      }
+      run detail.append(b"\n")
+      run detail.append(Slice.view<u8>(errors, start, errors.length - start))
+      let output = ran.out()
+      if output.length > usize.ZERO {
+        run detail.append(b"\n  stdout: ")
+        let shown = if output.length > REPORTED_BYTES {
+          REPORTED_BYTES
+        } else {
+          output.length
+        }
+        run detail.append(Slice.view<u8>(output, usize.ZERO, shown))
+      }
+      run self.record(claim, detail.asSlice())
+    }
+
+    /// `text` with each path word replaced by its path.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn expand(self: &Self, text: string) -> Bytes
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let bytes = String.utf8Bytes(text)
+      let mut expanded = Bytes.make()
+      let mut at = usize.ZERO
+      while at < bytes.length {
+        if bytes[at] != 64 {
+          run expanded.append(Slice.view<u8>(bytes, at, usize.ONE))
+          at = at + usize.ONE
+          continue
+        }
+        let mut end = at + usize.ONE
+        while end < bytes.length && isWordByte(bytes[end]) {
+          end = end + usize.ONE
+        }
+        let word = Slice.view<u8>(bytes, at + usize.ONE, end - at - usize.ONE)
+        if word == b"compiler" {
+          run expanded.append(Path.rawBytes(&self.compiler))
+        } else if word == b"clang" {
+          run expanded.append(Path.rawBytes(&self.clang))
+        } else if word == b"tools" {
+          run expanded.append(Path.rawBytes(&run toolDirectory(&self.clang)))
+        } else if word == b"wasi" {
+          run expanded.append(Path.rawBytes(&self.wasi))
+        } else if word == b"stdlib" {
+          run expanded.append(Path.rawBytes(&self.stdlib))
+        } else if word == b"repo" {
+          run expanded.append(Path.rawBytes(&self.repository))
+        } else if word == b"root" {
+          run expanded.append(Path.rawBytes(&self.root))
+        } else if word == b"path" {
+          run expanded.append(self.path.asSlice())
+        } else {
+          run expanded.append(Slice.view<u8>(bytes, at, end - at))
+        }
+        at = end
+      }
+      return move expanded
+    }
+
+    /// The path `place` names: an expanded absolute path, or a path below the group's directory.
+    ///
+    /// # Errors
+    /// `FileError` for a path that is not valid. `OutOfMemoryError`.
+    pub effect fn at(self: &Self, place: string) -> Path
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let bytes = String.utf8Bytes(place)
+      if bytes.length > usize.ZERO && (bytes[0] == 47 || bytes[0] == 64) {
+        let expanded = run self.expand(place)
+        return run Path.fromBytes(expanded.asSlice())
+      }
+      if bytes.length == usize.ZERO {
+        return run copied(&self.root)
+      }
+      return run Path.join(&self.root, place)
+    }
+
+    /// Writes `text` to the file `place`, making its directories.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn write(self: &Self, place: string, text: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run self.writeBytes(place, String.utf8Bytes(text))
+    }
+
+    /// Writes `text` with its path words expanded to the file `place`, making its directories.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn writeExpanded(self: &Self, place: string, text: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let expanded = run self.expand(text)
+      return run self.writeBytes(place, expanded.asSlice())
+    }
+
+    /// Writes `bytes` to the file `place`, making its directories.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn writeBytes(self: &Self, place: string, bytes: &[u8]) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let path = run self.at(place)
+      if let Option<Path>.Some { value } = move run Path.parent(&path) {
+        run FileSystem.createDirectoriesRecursively(&value)
+      }
+      return run FileSystem.writeFile(&path, bytes)
+    }
+
+    /// Writes the shell script `text`, with its path words expanded, to `place` and makes it
+    /// executable.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn script(self: &Self, place: string, text: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      run self.writeExpanded(place, text)
+      return run self.executable(place)
+    }
+
+    /// Makes the file `place` executable.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn executable(self: &Self, place: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let path = run self.at(place)
+      let native = run terminated(Path.rawBytes(&path))
+      if unsafe chmod(Pointer.fromSlice<u8>(native.asSlice()), 493) != 0 {
+        fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.other())
+      }
+    }
+
+    /// Makes `place` a symbolic link to `target`.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn link(self: &Self, target: string, place: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let from = run terminated(Path.rawBytes(&run self.at(target)))
+      let to = run terminated(Path.rawBytes(&run self.at(place)))
+      if unsafe symlink(Pointer.fromSlice<u8>(from.asSlice()), Pointer.fromSlice<u8>(to.asSlice()))
+        != 0 {
+        fail FileSystem.error(FileSystem.createFileOperation(), FileSystem.other())
+      }
+    }
+
+    /// Renames `from` to `to`.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn rename(self: &Self, from: string, to: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let old = run terminated(Path.rawBytes(&run self.at(from)))
+      let new = run terminated(Path.rawBytes(&run self.at(to)))
+      if unsafe rename(Pointer.fromSlice<u8>(old.asSlice()), Pointer.fromSlice<u8>(new.asSlice()))
+        != 0 {
+        fail FileSystem.error(FileSystem.pathOperation(), FileSystem.other())
+      }
+    }
+
+    /// Copies the file or directory tree `from` to `to`, making `to`'s directories.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn copy(self: &Self, from: string, to: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let source = run self.at(from)
+      let target = run self.at(to)
+      if let Option<Path>.Some { value } = move run Path.parent(&target) {
+        run FileSystem.createDirectoriesRecursively(&value)
+      }
+      return run copyTree(&source, &target)
+    }
+
+    /// The contents of the file `place`.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn read(self: &Self, place: string) -> Bytes
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run FileSystem.readFile(&run self.at(place))
+    }
+
+    /// Whether `place` exists.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn exists(self: &Self, place: string) -> bool
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run FileSystem.exists(&run self.at(place))
+    }
+
+    /// Removes the file or directory tree `place`, when it exists.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn remove(self: &Self, place: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let path = run self.at(place)
+      if !run FileSystem.exists(&path) {
+        return ()
+      }
+      return match move run FileSystem.stat(&path) {
+        DirectoryInfo { .. } => run FileSystem.removeDirectoryRecursively(&path)
+        _ => run FileSystem.removeFile(&path)
+      }
+    }
+
+    /// The names of the entries of the directory `place`, in the order the host lists them.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn names(self: &Self, place: string) -> List<String>
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let listed = run FileSystem.listDirectory(&run self.at(place))
+      let entries = listed.asSlice()
+      let mut names = List<String>.make()
+      let mut at = usize.ZERO
+      while at < entries.length {
+        if let Option<string>.Some { value } = Path.name(&entries[at].path) {
+          run names.append(run String.copy(value))
+        }
+        at = at + usize.ONE
+      }
+      return move names
+    }
+
+    /// The directory of the compiler that used the package cache `place` last: the first one its
+    /// `compilers` file names, below `place`.
+    ///
+    /// # Errors
+    /// `FileError` when the file cannot be read. `OutOfMemoryError`.
+    pub effect fn compilerCache(self: &Self, place: string) -> String
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let mut file = run String.copy(place)
+      run file.append("/compilers")
+      let compilers = run self.read(file.view())
+      let text = compilers.asSlice()
+      let mut end = usize.ZERO
+      while end < text.length && text[end] != 10 {
+        end = end + usize.ONE
+      }
+      let mut directory = run String.copy(place)
+      run directory.append("/")
+      if let Result<String, InvalidUtf8>.Success { value } = move run String.copyUtf8(
+        Slice.view<u8>(text, usize.ZERO, end),
+      ) {
+        run directory.appendOwned(move value)
+      }
+      return move directory
+    }
+
+    /// Waits until no process holds an exclusive lock on a `.lock` file below `place`: the copies
+    /// that finish a build's cache writes hold one until they are done.
+    ///
+    /// # Errors
+    /// `FileError`. `OutOfMemoryError`.
+    pub effect fn settle(self: &Self, place: string) -> ()
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let path = run self.at(place)
+      if run FileSystem.exists(&path) {
+        run awaitLocks(&path)
+      }
+    }
+
+    /// Runs the compiler under test in `directory` with `arguments`.
+    ///
+    /// # Details
+    /// The path words `@compiler`, `@clang`, `@tools`, `@wasi`, `@stdlib`, `@repo`, `@root` and
+    /// `@path` in the program, the arguments and the values stand for their paths; a directory
+    /// without a leading `/` or `@` is below the group's directory. The command runs to its end, or
+    /// is killed after `DEADLINE_MILLISECONDS`, and is reaped either way.
+    ///
+    /// # Errors
+    /// `FileError` when a path is not valid or the input cannot be written. `OutOfMemoryError`.
+    pub effect fn silk(self: &Self, directory: string, arguments: &[string]) -> Ran
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run self.exec("@compiler", directory, arguments, &[], &[])
+    }
+
+    /// Runs the compiler under test in `directory` with `arguments` and the environment changes
+    /// `settings`: names and values in turn, where the value `@unset` removes the variable.
+    ///
+    /// # Details
+    /// The path words `@compiler`, `@clang`, `@tools`, `@wasi`, `@stdlib`, `@repo`, `@root` and
+    /// `@path` in the program, the arguments and the values stand for their paths; a directory
+    /// without a leading `/` or `@` is below the group's directory. The command runs to its end, or
+    /// is killed after `DEADLINE_MILLISECONDS`, and is reaped either way.
+    ///
+    /// # Errors
+    /// `FileError` when a path is not valid or the input cannot be written. `OutOfMemoryError`.
+    pub effect fn silkWith(
+      self: &Self,
+      directory: string,
+      arguments: &[string],
+      settings: &[string],
+    ) -> Ran
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run self.exec("@compiler", directory, arguments, settings, &[])
+    }
+
+    /// Runs `program` in `directory` with `arguments`, the environment changes `settings` (names and
+    /// values in turn, where `@unset` removes a variable) and `input` on standard input.
+    ///
+    /// # Details
+    /// The path words `@compiler`, `@clang`, `@tools`, `@wasi`, `@stdlib`, `@repo`, `@root` and
+    /// `@path` in the program, the arguments and the values stand for their paths; a directory
+    /// without a leading `/` or `@` is below the group's directory. The command runs to its end, or
+    /// is killed after `DEADLINE_MILLISECONDS`, and is reaped either way.
+    ///
+    /// # Errors
+    /// `FileError` when a path is not valid or the input cannot be written. `OutOfMemoryError`.
+    pub effect fn exec(
+      self: &Self,
+      program: string,
+      directory: string,
+      arguments: &[string],
+      settings: &[string],
+      input: &[u8],
+    ) -> Ran
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run self.execute(program, directory, arguments, settings, input, -1)
+    }
+
+    /// Runs the compiler under test in `directory` with `arguments` while this process holds an
+    /// exclusive `flock` on the file `place`. Once the command blocks on that lock, the lock is
+    /// released and the command goes on; [`Ran.waited`] says whether it did. A command that never
+    /// blocks runs to its end with the lock held.
+    ///
+    /// # Errors
+    /// `FileError` when the lock file cannot be opened or locked. `OutOfMemoryError`.
+    pub effect fn execHolding(
+      self: &Self,
+      place: string,
+      directory: string,
+      arguments: &[string],
+    ) -> Ran
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let path = run self.at(place)
+      let descriptor = match move run Effect.result(NativeFile.open(Path.rawBytes(&path), 0, 0)) {
+        Result<i32, NativeFileError>.Success { value } => value
+        Result<i32, NativeFileError>.Failure { .. } => {
+          fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+        }
+      }
+
+      // 2 is LOCK_EX on Linux and macOS.
+      if unsafe flock(descriptor, 2) != 0 {
+        drop run Effect.result(NativeFile.close(descriptor))
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+      }
+      let ran = run self.execute("@compiler", directory, arguments, &[], &[], descriptor)
+      if !ran.waited {
+        drop run Effect.result(NativeFile.close(descriptor))
+      }
+      return move ran
+    }
+
+    /// A run of `program` in `directory` with `arguments` and the group's environment with the
+    /// changes `settings`: names and values in turn, where the value `@unset` removes the
+    /// variable. It is for a command the caller drives itself, such as a server it talks to.
+    ///
+    /// # Details
+    /// The path words `@compiler`, `@clang`, `@tools`, `@wasi`, `@stdlib`, `@repo`, `@root` and
+    /// `@path` in the program, the arguments and the values stand for their paths; a directory
+    /// without a leading `/` or `@` is below the group's directory. The command's outputs end when
+    /// it exits, and it is stopped after [`DEADLINE_MILLISECONDS`]. A process the command leaves
+    /// behind is killed by [`ProcessBench.close`], as every command's is.
+    ///
+    /// # Errors
+    /// `FileError` when a path is not valid. `OutOfMemoryError`.
+    pub effect fn command(
+      self: &Self,
+      program: string,
+      directory: string,
+      arguments: &[string],
+      settings: &[string],
+    ) -> Run
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let mut command = run Run.make(&run self.at(program), &run self.at(directory))
+      let mut at = usize.ZERO
+      while at < arguments.length {
+        run command.bytes((run self.expand(arguments[at])).asSlice())
+        at = at + usize.ONE
+      }
+      let mut variables = run self.environment()
+      at = usize.ZERO
+      while at + usize.ONE < settings.length {
+        let name = String.utf8Bytes(settings[at])
+        let value = settings[at + usize.ONE]
+        run unset(&mut variables, name)
+        if value != "@unset" {
+          run variables.append(
+            Variable { name: run Bytes.copy(name), value: run self.expand(value) },
+          )
+        }
+        at = at + 2
+      }
+      let held = variables.asSlice()
+      at = usize.ZERO
+      while at < held.length {
+        run command.setBytes(
+          String.fromUtf8(held[at].name.asSlice()) |> Result<string, InvalidUtf8>.unwrapOr(""),
+          held[at].value.asSlice(),
+        )
+        at = at + usize.ONE
+      }
+      command.ending = Ending.Exit
+      command.within(DEADLINE_MILLISECONDS)
+      return move command
+    }
+
+    /// Starts `program` in `directory` with `arguments` and the environment changes `settings`, as
+    /// `exec` describes, and returns at once with the running program. Its standard output and
+    /// error go to the file `log`, and its standard input is empty.
+    ///
+    /// # Details
+    /// The program carries the group's `SILK_CI_GROUP`, so [`ProcessBench.close`] kills and reaps it
+    /// if [`ProcessBench.stop`] did not. It is stopped after [`DEADLINE_MILLISECONDS`].
+    ///
+    /// # Errors
+    /// `FileError` when a path is not valid or the log cannot be made. `OutOfMemoryError`.
+    pub effect fn start(
+      self: &mut Self,
+      program: string,
+      directory: string,
+      arguments: &[string],
+      settings: &[string],
+      log: string,
+    ) -> Running
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let mut command = run self.command(program, directory, arguments, settings)
+      let logged = run self.at(log)
+      run FileSystem.writeFile(&logged, b"")
+      command.output = Output.Log { path: move logged }
+      let running = run command.start()
+      if running.pid() < 0 {
+        run self.record("a program could not start", Path.rawBytes(&command.program))
+      }
+      return move running
+    }
+
+    /// Stops `running`, a program [`ProcessBench.start`] started, unless it has ended, and reaps
+    /// it.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn stop(self: &Self, running: Running) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      drop run running.stop()
+    }
+
+    // Runs `program` as `exec` describes, releasing the lock `lockHeld` (or none, -1) once the program
+    // blocks on it.
+    effect fn execute(
+      self: &Self,
+      program: string,
+      directory: string,
+      arguments: &[string],
+      settings: &[string],
+      input: &[u8],
+      lockHeld: i32,
+    ) -> Ran
+      ! FileError | OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let mut command = run self.command(program, directory, arguments, settings)
+      let mut line = run Bytes.copy(Path.rawBytes(&command.program))
+      let mut at = usize.ZERO
+      while at < arguments.length {
+        run line.append(b" ")
+        run line.append((run self.expand(arguments[at])).asSlice())
+        at = at + usize.ONE
+      }
+      if input.length > usize.ZERO {
+        run command.feed(input)
+      }
+      let mut running = run command.start()
+      let mut lock = lockHeld
+      let mut waited = false
+      while lock >= 0 && !running.ended() {
+        // A command blocked on the held lock shows that it waits for it; releasing the lock lets it
+        // go on.
+        if run blockedOn(running.pid()) {
+          waited = true
+          drop run Effect.result(NativeFile.close(lock))
+          lock = -1
+        } else {
+          drop run running.pump(10)
+        }
+      }
+      let finished = run running.finish()
+      return Ran {
+        line: move line,
+        status: finished.status,
+        stdout: move finished.stdout,
+        stderr: move finished.stderr,
+        failure: move finished.failure,
+        waited: waited,
+      }
+    }
+
+    // The base environment of every command of the group.
+    effect fn environment(self: &Self) -> List<Variable>
+      ! FileError | OutOfMemoryError
+      ? &mut Allocator {
+      let mut variables = List<Variable>.make()
+      run add(&mut variables, b"PATH", self.path.asSlice())
+      run add(&mut variables, b"HOME", Path.rawBytes(&run Path.join(&self.root, "home")))
+      run add(&mut variables, b"SILK_HOME", Path.rawBytes(&run Path.join(&self.root, "home/.silk")))
+      run add(
+        &mut variables,
+        b"SILK_CACHE_DIR",
+        Path.rawBytes(&run Path.join(&self.root, "shared-cache")),
+      )
+      run add(&mut variables, b"TMPDIR", Path.rawBytes(&run Path.join(&self.root, "tmp")))
+      run add(&mut variables, b"SILK_CLANG", Path.rawBytes(&self.clang))
+      run add(&mut variables, String.utf8Bytes(Runs.GROUP_VARIABLE), self.tag.asSlice())
+      return move variables
+    }
+
+    /// Kills and reaps every process the group's commands left behind so far, such as a copy of
+    /// the compiler that finishes a cache write, and keeps the group's directory.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn stopLeftovers(self: &Self) -> ()
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      run Reaper.sweep(
+        String.fromUtf8(self.tag.asSlice()) |> Result<string, InvalidUtf8>.unwrapOr(""),
+      )
+    }
+
+    /// Kills and reaps every process the group's commands left behind, then removes the group's
+    /// directory unless `keep`.
+    ///
+    /// # Errors
+    /// `OutOfMemoryError`.
+    pub effect fn close(self: ProcessBench, keep: bool) -> ()
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      run Reaper.sweep(
+        String.fromUtf8(self.tag.asSlice()) |> Result<string, InvalidUtf8>.unwrapOr(""),
+      )
+      if !keep {
+        drop run Effect.result(FileSystem.removeDirectoryRecursively(&self.root))
+      }
+      drop self
+    }
+  }
+
+  fn isWordByte(byte: u8) -> bool {
+    return byte >= 97 && byte <= 122
+  }
+
+  effect fn copied(path: &Path) -> Path
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    return run Path.fromBytes(Path.rawBytes(path))
+  }
+
+  effect fn toolDirectory(clang: &Path) -> Path
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    return match move run Path.parent(clang) {
+      Option<Path>.Some { value } => move value
+      Option<Path>.None => run copied(clang)
+    }
+  }
+
+  effect fn add(variables: &mut List<Variable>, name: &[u8], value: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run variables.append(Variable { name: run Bytes.copy(name), value: run Bytes.copy(value) })
+  }
+
+  effect fn unset(variables: &mut List<Variable>, name: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut kept = List<Variable>.make()
+    let held = variables.asSlice()
+    let mut at = usize.ZERO
+    while at < held.length {
+      if held[at].name.asSlice() != name {
+        run add(&mut kept, held[at].name.asSlice(), held[at].value.asSlice())
+      }
+      at = at + usize.ONE
+    }
+    variables.* = move kept
+  }
+
+  effect fn terminated(bytes: &[u8]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut owned = run Bytes.copy(bytes)
+    run owned.append(&[0])
+    return move owned
+  }
+
+  /// `value` in decimal.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn decimalText(value: i64) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut digits = Bytes.make()
+    let negative = value < 0
+    let mut rest = if negative {
+      0 - value
+    } else {
+      value
+    }
+    if rest == 0 {
+      run digits.append(b"0")
+    }
+    let mut reversed = Bytes.make()
+    while rest > 0 {
+      run reversed.append(&[i64.wrappingToU8(48 + rest % 10)])
+      rest = rest / 10
+    }
+    if negative {
+      run digits.append(b"-")
+    }
+    let held = reversed.asSlice()
+    let mut at = held.length
+    while at > usize.ZERO {
+      at = at - usize.ONE
+      run digits.append(Slice.view<u8>(held, at, usize.ONE))
+    }
+    return move digits
+  }
+
+  effect fn lossy(bytes: &[u8]) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut clean = Bytes.make()
+    let mut at = usize.ZERO
+    while at < bytes.length {
+      let byte = bytes[at]
+      if byte < 128 {
+        run clean.append(&[byte])
+      } else {
+        run clean.append(b"?")
+      }
+      at = at + usize.ONE
+    }
+    return match move run String.copyUtf8(clean.asSlice()) {
+      Result<String, InvalidUtf8>.Success { value } => move value
+      Result<String, InvalidUtf8>.Failure { .. } => String.make()
+    }
+  }
+
+  effect fn copyTree(source: &Path, target: &Path) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    match move run FileSystem.stat(source) {
+      DirectoryInfo { .. } => {
+        run FileSystem.createDirectoriesRecursively(target)
+        let listed = run FileSystem.listDirectory(source)
+        let entries = listed.asSlice()
+        let mut at = usize.ZERO
+        while at < entries.length {
+          if let Option<string>.Some { value } = Path.name(&entries[at].path) {
+            run copyTree(&entries[at].path, &run Path.join(target, value))
+          }
+          at = at + usize.ONE
+        }
+      }
+      _ => {
+        let bytes = run FileSystem.readFile(source)
+        run FileSystem.writeFile(target, bytes.asSlice())
+      }
+    }
+  }
+
+  // Waits for every `.lock` file below `directory` that a process holds exclusively.
+  effect fn awaitLocks(directory: &Path) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let listed = run FileSystem.listDirectory(directory)
+    let entries = listed.asSlice()
+    let mut at = usize.ZERO
+    while at < entries.length {
+      let entry = &entries[at]
+      at = at + usize.ONE
+      let path = Path.rawBytes(&entry.path)
+      if entry.kind.code == 1 {
+        run awaitLocks(&entry.path)
+      } else if entry.kind.code == 0 && path.length > 5
+        && Slice.view<u8>(path, path.length - 5, 5) == b".lock" {
+        // 1 is LOCK_SH on Linux and macOS: it waits for an exclusive holder only.
+        if let Result<i32, NativeFileError>.Success { value: descriptor } = move run Effect.result(
+          NativeFile.open(path, 0, 0),
+        ) {
+          let _locked = unsafe flock(descriptor, 1)
+          drop run Effect.result(NativeFile.close(descriptor))
+        }
+      }
+    }
+  }
+
+  // The process ID `text` spells, or -1 when it is not a number.
+  fn number(text: &[u8]) -> i32 {
+    if text.length == usize.ZERO || text.length > 9 {
+      return -1
+    }
+    let mut value: i32 = 0
+    let mut at = usize.ZERO
+    while at < text.length {
+      if text[at] < 48 || text[at] > 57 {
+        return -1
+      }
+      value = value * 10 + u8.toI32(text[at]) - 48
+      at = at + usize.ONE
+    }
+    return value
+  }
+
+  /// `text` with every occurrence of `from` replaced by `to`.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn replaced(text: &[u8], from: &[u8], to: &[u8]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut result = Bytes.make()
+    let mut at = usize.ZERO
+    while at < text.length {
+      if from.length > usize.ZERO && at + from.length <= text.length
+        && Slice.view<u8>(text, at, from.length) == from {
+        run result.append(to)
+        at = at + from.length
+      } else {
+        run result.append(Slice.view<u8>(text, at, usize.ONE))
+        at = at + usize.ONE
+      }
+    }
+    return move result
+  }
+
+  /// Where one line of a text is, without its line feed.
+  pub struct LineSpan {
+    /// The offset of its first byte.
+    pub start: usize,
+    /// Its length in bytes.
+    pub length: usize,
+  }
+
+  /// The lines of `text`, without their line feeds.
+  ///
+  /// # Errors
+  /// `OutOfMemoryError`.
+  pub effect fn lineSpans(text: &[u8]) -> List<LineSpan>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut spans = List<LineSpan>.make()
+    let mut start = usize.ZERO
+    let mut at = usize.ZERO
+    while at < text.length {
+      if text[at] == 10 {
+        run spans.append(LineSpan { start: start, length: at - start })
+        start = at + usize.ONE
+      }
+      at = at + usize.ONE
+    }
+    if start < text.length {
+      run spans.append(LineSpan { start: start, length: text.length - start })
+    }
+    return move spans
+  }
+
+  /// Whether `text` holds `part`.
+  pub fn contains(text: &[u8], part: &[u8]) -> bool {
+    if part.length == usize.ZERO {
+      return true
+    }
+    let mut at = usize.ZERO
+    while at + part.length <= text.length {
+      if Slice.view<u8>(text, at, part.length) == part {
+        return true
+      }
+      at = at + usize.ONE
+    }
+    return false
+  }
+
+  /// Whether `text` ends with `suffix`.
+  pub fn endsWith(text: &[u8], suffix: &[u8]) -> bool {
+    return text.length >= suffix.length
+      && Slice.view<u8>(text, text.length - suffix.length, suffix.length) == suffix
+  }
+
+  // Whether the process `pid` waits for a `flock`: `/proc/locks` lists a blocked request as
+  // `N: -> FLOCK  ADVISORY  WRITE <pid> ...`. Elsewhere than Linux it answers false.
+  effect fn blockedOn(pid: i32) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    static if Intrinsic.targetOperatingSystem() == "linux" {
+      let descriptor = match move run Effect.result(NativeFile.open(b"/proc/locks", 0, 0)) {
+        Result<i32, NativeFileError>.Success { value } => value
+        Result<i32, NativeFileError>.Failure { .. } => {
+          return false
+        }
+      }
+      let mut text = Bytes.make()
+      let mut buffer: [u8; 4096] = [0; 4096]
+      while true {
+        let read = match move run Effect.result(
+          NativeFile.read(descriptor, &mut buffer, Option<u64>.none()),
+        ) {
+          Result<usize, NativeFileError>.Success { value } => value
+          Result<usize, NativeFileError>.Failure { .. } => usize.ZERO
+        }
+        if read == usize.ZERO {
+          break
+        }
+        run text.append(Slice.view<u8>(&buffer, usize.ZERO, read))
+      }
+      drop run Effect.result(NativeFile.close(descriptor))
+      let spans = run lineSpans(text.asSlice())
+      let lines = spans.asSlice()
+      let mut at = usize.ZERO
+      while at < lines.length {
+        let line = Slice.view<u8>(text.asSlice(), lines[at].start, lines[at].length)
+        at = at + usize.ONE
+        if !contains(line, b" -> FLOCK ") {
+          continue
+        }
+
+        // The fields after `->`: FLOCK, ADVISORY, WRITE, then the pid.
+        let mut field = usize.ZERO
+        let mut start = usize.ZERO
+        let mut position = usize.ZERO
+        let mut after = false
+        while position <= line.length {
+          if position == line.length || line[position] == 32 {
+            if position > start {
+              let word = Slice.view<u8>(line, start, position - start)
+              if after {
+                field = field + usize.ONE
+                if field == 4 {
+                  if number(word) == pid {
+                    return true
+                  }
+                }
+              }
+              if word == b"->" {
+                after = true
+              }
+            }
+            start = position + usize.ONE
+          }
+          position = position + usize.ONE
+        }
+      }
+    }
+    return false
+  }
+}

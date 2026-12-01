@@ -1,0 +1,539 @@
+//! The publication of a compiler release: its tag, its GitHub release with the install commands
+//! and notes, and its immutable assets, resumed safely after any interruption.
+
+import Line { Line }
+import release.GitHub { GitHub }
+import release.JsonText { JsonText }
+import release.ManagedRelease as ManagedReleases
+import release.ReleaseError { ReleaseError, ReleaseReason }
+import release.ReleaseError as ReleaseErrors
+import release.ReleaseNotes
+import release.UriComponent
+import silk.cli.task { TaskError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { WriterError }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, JsonEntry, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.text.string { String }
+
+// Parses `bytes` as JSON, or answers none.
+effect fn document(bytes: &[u8]) -> Option<Value>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match move run Effect.result(Json.parse(bytes)) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => Option<Value>.some(move value)
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError _malformed => Option<Value>.none()
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+// Whether two optional JSON values are both absent, or both present and equal.
+fn equalAt(left: Option<&Value>, right: Option<&Value>) -> bool {
+  return match left {
+    Option<&Value>.Some { value: a } => match right {
+      Option<&Value>.Some { value: b } => Json.equal(a, b)
+      Option<&Value>.None => false
+    }
+    Option<&Value>.None => right.isNone()
+  }
+}
+
+// The members of an object, or none for another value.
+fn members(value: &Value) -> Option<&[JsonEntry]> {
+  return match &value.* {
+    Value.Object { entries } => Option<&[JsonEntry]>.some(entries.asSlice())
+    _ => Option<&[JsonEntry]>.none()
+  }
+}
+
+// The number of members of `entries` other than `ignored`.
+fn counted(entries: &[JsonEntry], ignored: string) -> usize {
+  let mut count = usize.ZERO
+  let mut at = usize.ZERO
+  while at < entries.length {
+    if entries[at].key.view() != ignored {
+      count = count + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return count
+}
+
+// Whether two objects have the same members, apart from `ignored`, each with an equal value.
+fn sameMembers(left: &Value, right: &Value, ignored: string) -> bool {
+  let a = match members(left) {
+    Option<&[JsonEntry]>.Some { value } => value
+    Option<&[JsonEntry]>.None => {
+      return false
+    }
+  }
+  let b = match members(right) {
+    Option<&[JsonEntry]>.Some { value } => value
+    Option<&[JsonEntry]>.None => {
+      return false
+    }
+  }
+  if counted(a, ignored) != counted(b, ignored) {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < a.length {
+    let key = a[at].key.view()
+    at = at + usize.ONE
+    if key != ignored && !equalAt(Json.field(left, key), Json.field(right, key)) {
+      return false
+    }
+  }
+  return true
+}
+
+// Whether two `native-seed.json` documents pin the same targets, each pin equal apart from its
+// run id.
+fn samePins(local: &Value, remote: &Value) -> bool {
+  let seeds = match Json.field(local, "seeds") {
+    Option<&Value>.Some { value } => value
+    Option<&Value>.None => {
+      return false
+    }
+  }
+  let others = match Json.field(remote, "seeds") {
+    Option<&Value>.Some { value } => value
+    Option<&Value>.None => {
+      return false
+    }
+  }
+  let targets = match members(seeds) {
+    Option<&[JsonEntry]>.Some { value } => value
+    Option<&[JsonEntry]>.None => {
+      return false
+    }
+  }
+  let remoteTargets = match members(others) {
+    Option<&[JsonEntry]>.Some { value } => value
+    Option<&[JsonEntry]>.None => {
+      return false
+    }
+  }
+  if targets.length != remoteTargets.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < targets.length {
+    let pin = &targets[at]
+    at = at + usize.ONE
+    match Json.field(others, pin.key.view()) {
+      Option<&Value>.Some { value: other } => {
+        if !sameMembers(&pin.value, other, "runId") {
+          return false
+        }
+      }
+      Option<&Value>.None => {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+// Whether two chain receipts name the same target, inputs, output and fixpoint.
+fn sameReceipt(local: &Value, remote: &Value) -> bool {
+  return equalAt(Json.field(local, "target"), Json.field(remote, "target"))
+    && equalAt(Json.field(local, "inputs"), Json.field(remote, "inputs"))
+    && equalAt(
+      Json.fieldAt(Json.field(local, "output"), "sha256"),
+      Json.fieldAt(Json.field(remote, "output"), "sha256"),
+    )
+    && equalAt(Json.field(local, "fixpoint"), Json.field(remote, "fixpoint"))
+}
+
+/// Whether the published asset `name` with the bytes `remote` is the asset this run would publish
+/// as `local`.
+///
+/// # Details
+///
+/// Every source, compiler and IR identity must be equal, but the fields that only observe a run
+/// are not compared: `native-seed.json` is compared without each pin's `runId`, and a
+/// `chain-receipt-<target>.json` by its `target`, `inputs`, `output.sha256` and `fixpoint` only,
+/// without its timings. Every other asset is compared byte for byte.
+///
+/// # Errors
+///
+/// `ReleaseError` with `Conflict` when a pin list or receipt is not JSON.
+pub effect fn sameAsset(name: string, local: &[u8], remote: &[u8]) -> bool
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  let pins = name == "native-seed.json"
+  let receipt = String.startsWith(name, "chain-receipt-") && String.endsWith(name, ".json")
+  if !pins && !receipt {
+    if local.length != remote.length {
+      return false
+    }
+    let mut at = usize.ZERO
+    while at < local.length {
+      if local[at] != remote[at] {
+        return false
+      }
+      at = at + usize.ONE
+    }
+    return true
+  }
+  let mine = match move run document(local) {
+    Option<Value>.Some { value } => move value
+    Option<Value>.None => run malformed(name)
+  }
+  let theirs = match move run document(remote) {
+    Option<Value>.Some { value } => move value
+    Option<Value>.None => run malformed(name)
+  }
+  if pins {
+    return samePins(&mine, &theirs)
+  }
+  return sameReceipt(&mine, &theirs)
+}
+
+effect fn malformed(name: string) -> never
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  run ReleaseErrors.refuse(
+    ReleaseReason.Conflict,
+    &["the immutable release asset ", name, " is malformed"],
+  )
+}
+
+effect fn conflict(parts: &[string]) -> never
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  run ReleaseErrors.refuse(ReleaseReason.Conflict, parts)
+}
+
+/// The release to publish, as `silk change snapshot --json` describes it in `compiler-release.json`.
+pub struct Metadata {
+  /// The version, such as `0.1.0-dev.7+aaaaaaaaaaaa`.
+  pub version: String,
+  /// The tag, `v<version>`.
+  pub tag: String,
+  /// The full commit the release is made from.
+  pub commit: String,
+  /// The release notes.
+  pub notes: String,
+  /// Whether the release is a prerelease.
+  pub prerelease: bool,
+}
+
+/// Reads the release metadata `text`.
+///
+/// # Errors
+///
+/// `ReleaseError` with `Invalid` unless it is JSON naming the package `silk-compiler`, a version,
+/// the tag `v<version>`, a full lowercase commit, notes and whether it is a prerelease.
+pub effect fn metadata(text: &[u8]) -> Metadata
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  let parsed = run document(text)
+  let value = match &parsed {
+    Option<Value>.Some { value } => &value
+    Option<Value>.None => run invalid()
+  }
+  let some = Option<&Value>.some(value)
+  let version = ManagedReleases.text(some, "version")
+  let tag = ManagedReleases.text(some, "tag")
+  let commit = ManagedReleases.text(some, "commit")
+  let prerelease = match Json.field(value, "prerelease") {
+    Option<&Value>.Some { value: flag } => match &flag.* {
+      Value.Bool { value: set } => set
+      _ => run invalid()
+    }
+    Option<&Value>.None => run invalid()
+  }
+  let notes = match Json.asString(Json.field(value, "notes")) {
+    Option<string>.Some { value: written } => written
+    Option<string>.None => run invalid()
+  }
+  let hex = String.utf8Bytes(commit)
+  let mut full = hex.length == 40
+  let mut at = usize.ZERO
+  while at < hex.length {
+    if !((hex[at] >= 48 && hex[at] <= 57) || (hex[at] >= 97 && hex[at] <= 102)) {
+      full = false
+    }
+    at = at + usize.ONE
+  }
+  if ManagedReleases.text(some, "package") != "silk-compiler" || version == "" || !full
+    || !String.startsWith(tag, "v")
+    || String.slice(tag, usize.ONE, String.byteLength(tag) - usize.ONE) != version {
+    run invalid()
+  }
+  return Metadata {
+    version: run String.copy(version),
+    tag: run String.copy(tag),
+    commit: run String.copy(commit),
+    notes: run String.copy(notes),
+    prerelease: prerelease,
+  }
+}
+
+effect fn invalid() -> never
+  ! ReleaseError | OutOfMemoryError
+  ? &mut Allocator {
+  run ReleaseErrors.refuse(
+    ReleaseReason.Invalid,
+    &["the release metadata is not valid native publication metadata"],
+  )
+}
+
+fn flag(value: &Value, key: string) -> bool {
+  return match Json.field(value, key) {
+    Option<&Value>.Some { value: found } => match &found.* {
+      Value.Bool { value: set } => set
+      _ => false
+    }
+    Option<&Value>.None => false
+  }
+}
+
+/// Publishes the release `metadata` describes with the asset files `files` of `directory`, each
+/// named by its file name, and ends with the release published.
+///
+/// # Details
+///
+/// Every step is checked against what GitHub already has, so a rerun resumes an interrupted
+/// publication and a completed one is only read:
+///
+/// 1. The tag `v<version>` is created at the release commit, or must already point there.
+/// 2. The draft release is created with the install commands and notes, or the existing release
+///    must have the same commit, body and prerelease flag.
+/// 3. The release may hold no asset outside `files`. An asset GitHub left unfinished in a draft is
+///    deleted. Every published asset must equal the local file, compared as
+///    [`sameAsset`] compares it; a missing asset is uploaded, never replacing one.
+/// 4. The draft is published, as the latest release unless it is a prerelease.
+///
+/// With the transport's `dryRun`, every read and comparison runs, and each change is printed
+/// instead of made.
+///
+/// # Errors
+///
+/// - `ReleaseError` with `Conflict`, before changing anything more, when the tag points elsewhere,
+///   the release differs, an asset is unexpected or differs, or a published release lacks an asset.
+/// - `ReleaseError` with `Invalid` when an asset name is not a file name.
+/// - `FileError` when a local file cannot be read.
+pub effect fn publish(
+  github: &GitHub,
+  metadata: &Metadata,
+  directory: &Path,
+  files: &[String],
+) -> ()
+  ! ReleaseError | TaskError | ProcessError | FileError | WriterError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let tag = metadata.tag.view()
+  let commit = metadata.commit.view()
+  let body = run ReleaseNotes.body(github.repository.view(), tag, commit, metadata.notes.view())
+  let mut refPath = run Bytes.copy(b"git/matching-refs/tags/")
+  run UriComponent.append(&mut refPath, tag)
+  run refPath.append(b"?per_page=100")
+  let refs = run github.pages(
+    (run String.copy((run Line.ofBytes(refPath.asSlice())).view())).view(),
+  )
+  let mut wanted = run String.copy("refs/tags/")
+  run wanted.append(tag)
+  let mut tagged = false
+  let listedRefs = refs.asSlice()
+  let mut at = usize.ZERO
+  while at < listedRefs.length {
+    let entry = &listedRefs[at]
+    at = at + usize.ONE
+    if ManagedReleases.text(Option<&Value>.some(entry), "ref") != wanted.view() {
+      continue
+    }
+    let object = Json.field(entry, "object")
+    if ManagedReleases.text(object, "type") != "commit"
+      || ManagedReleases.text(object, "sha") != commit {
+      run conflict(&["the release tag ", tag, " points at other source"])
+    }
+    tagged = true
+  }
+  if !tagged {
+    let mut json = JsonText.make(usize.ZERO)
+    run json.openObject()
+    run json.key("ref")
+    run json.string(wanted.view())
+    run json.key("sha")
+    run json.string(commit)
+    run json.closeObject()
+    drop run github.change("POST", "git/refs", (run json.finish(false)).asSlice())
+  }
+  let releases = run github.pages("releases?per_page=100")
+  let mut release = Option<Value>.none()
+  let shown = releases.asSlice()
+  at = usize.ZERO
+  while at < shown.length {
+    if ManagedReleases.text(Option<&Value>.some(&shown[at]), "tag_name") == tag {
+      release = Option<Value>.some(run Json.copy(&shown[at]))
+    }
+    at = at + usize.ONE
+  }
+  if release.isNone() {
+    let mut name = run String.copy("Silk ")
+    run name.append(metadata.version.view())
+    let mut json = JsonText.make(usize.ZERO)
+    run json.openObject()
+    run json.key("tag_name")
+    run json.string(tag)
+    run json.key("target_commitish")
+    run json.string(commit)
+    run json.key("name")
+    run json.string(name.view())
+    run json.key("body")
+    run json.string(body.view())
+    run json.key("draft")
+    run json.boolean(true)
+    run json.key("prerelease")
+    run json.boolean(metadata.prerelease)
+    run json.key("make_latest")
+    run json.string("false")
+    run json.closeObject()
+    release = run github.change("POST", "releases", (run json.finish(false)).asSlice())
+  }
+
+  // Without a release, as in a dry run before its creation, every asset is uploaded to the draft.
+  let mut draft = true
+  let mut releasePath = String.make()
+  let mut assets = List<Value>.make()
+  if let Option<Value>.Some { value: found } = &release {
+    let value = &found
+    let some = Option<&Value>.some(value)
+    if ManagedReleases.text(some, "target_commitish") != commit
+      || ManagedReleases.text(some, "body") != body.view()
+      || flag(value, "prerelease") != metadata.prerelease {
+      run conflict(&["the existing release ", tag, " differs from this publication"])
+    }
+    draft = flag(value, "draft")
+    let mut release = run Line.of("releases/")
+    run release.decimal(Json.asU64(Json.field(value, "id")).unwrapOr(0))
+    releasePath = move release.text
+    let mut assetPath = run String.copy(releasePath.view())
+    run assetPath.append("/assets?per_page=100")
+    assets = run github.pages(assetPath.view())
+  }
+  let uploaded = assets.asSlice()
+  at = usize.ZERO
+  while at < uploaded.length {
+    let name = ManagedReleases.text(Option<&Value>.some(&uploaded[at]), "name")
+    let mut expected = false
+    let mut index = usize.ZERO
+    while index < files.length {
+      if files[index].view() == name {
+        expected = true
+      }
+      index = index + usize.ONE
+    }
+    if !expected {
+      run conflict(&["the release holds the unexpected asset ", name])
+    }
+    at = at + usize.ONE
+  }
+  let mut index = usize.ZERO
+  while index < files.length {
+    let name = files[index].view()
+    index = index + usize.ONE
+    if name == "" || String.contains(name, "/") {
+      run ReleaseErrors.refuse(
+        ReleaseReason.Invalid,
+        &["an asset name must be a file name: ", name],
+      )
+    }
+    let path = run Path.join(directory, name)
+    let local = match move run Effect.result(FileSystem.readFile(&path)) {
+      Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _unreadable => run ReleaseErrors.refuse(
+          ReleaseReason.Invalid,
+          &["cannot read the asset ", (run Line.ofBytes(Path.rawBytes(&path))).view()],
+        )
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let mut existing = Option<u64>.none()
+    at = usize.ZERO
+    while at < uploaded.length {
+      let asset = &uploaded[at]
+      at = at + usize.ONE
+      let some = Option<&Value>.some(asset)
+      if ManagedReleases.text(some, "name") != name {
+        continue
+      }
+      let id = Json.asU64(Json.field(asset, "id")).unwrapOr(0)
+
+      // GitHub leaves an unfinished placeholder after some interrupted uploads. Only that
+      // placeholder of a draft may be removed; an uploaded asset is immutable.
+      if ManagedReleases.text(some, "state") == "starter" && draft {
+        let mut assetPath = run Line.of("releases/assets/")
+        run assetPath.decimal(id)
+        run github.delete(assetPath.view())
+      } else {
+        existing = Option<u64>.some(id)
+      }
+    }
+    match existing {
+      Option<u64>.Some { value: id } => {
+        let remote = run github.download(id)
+        if !(run sameAsset(name, local.asSlice(), remote.asSlice())) {
+          run conflict(&["the immutable release asset ", name, " differs"])
+        }
+        if github.dryRun {
+          let mut line = run Bytes.copy(b"dry run: ")
+          run line.append(String.utf8Bytes(name))
+          run line.append(b" is published with the same content")
+          run Line.say((run Line.ofBytes(line.asSlice())).view())
+        }
+      }
+      Option<u64>.None => {
+        if !draft {
+          run conflict(&["the published release lacks ", name, "; refusing to change it"])
+        }
+        run github.upload(tag, &path)
+      }
+    }
+  }
+  if draft {
+    let mut json = JsonText.make(usize.ZERO)
+    run json.openObject()
+    run json.key("draft")
+    run json.boolean(false)
+    run json.key("make_latest")
+    run json.string(
+      if metadata.prerelease {
+        "false"
+      } else {
+        "true"
+      },
+    )
+    run json.closeObject()
+    let mut path = releasePath.view()
+    if path == "" {
+      path = "releases/<new>"
+    }
+    drop run github.change("PATCH", path, (run json.finish(false)).asSlice())
+  }
+  let mut line = run Bytes.copy(b"Published immutable ")
+  run line.append(String.utf8Bytes(tag))
+  run line.append(b" from ")
+  run line.append(String.utf8Bytes(commit))
+  if github.dryRun {
+    line = run Bytes.copy(b"dry run: nothing was published")
+  }
+  run Line.say((run Line.ofBytes(line.asSlice())).view())
+}

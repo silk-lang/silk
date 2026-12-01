@@ -1,0 +1,995 @@
+//! Checks the native diagnostic catalog against its producers and the recorded coverage gaps.
+//!
+//! The catalog functions have a deliberately closed form: each is one exhaustive `return match`
+//! whose arms map a member to a literal or to an `Option<Code>`. A function in any other form is
+//! reported instead of interpreted.
+
+import preflight.Checkout { Checkout }
+import preflight.Token { Token, TokenKind }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.system.filesystem { FileError, FileSystem }
+import silk.text.string { String }
+import silk.num.u8
+import silk.num.usize
+
+/// The sources the catalog check reads, as bytes.
+pub struct CatalogSources<'a> {
+  /// `compiler/src/diagnostic/Catalog.silk`: `enum Code`, `spelling`, `meaning` and `template`.
+  pub catalog: &'a [u8],
+  /// `compiler/src/semantic/Rejection.silk`: `enum RejectionCode` and `catalogCode`.
+  pub rejection: &'a [u8],
+  /// `compiler/src/lexer/LexicalDiagnostic.silk`: `union LexicalDiagnostic` and its `writeLine`
+  /// calls.
+  pub lexical: &'a [u8],
+  /// `compiler/src/semantic/StaticExecution.silk`: `enum Fault` and `faultCatalogCode`.
+  pub staticExecution: &'a [u8],
+  /// The headings of the reference pages, which name the rules such as `TYPE-001`.
+  pub references: &'a [u8],
+  /// `compiler/diagnostic-coverage.json`: the codes with no native producer yet, each with the
+  /// reference rules it belongs to and the reason.
+  pub coverage: &'a [u8],
+}
+
+/// The check of the diagnostic catalog.
+pub struct DiagnosticCatalog {}
+
+// One `Code` member and what the catalog functions give it.
+struct Entry<'a> {
+  member: &'a [u8],
+  spelling: &'a [u8],
+  spelled: bool,
+  meaning: bool,
+  templates: usize,
+  blankTemplate: bool,
+}
+
+// One entry of the coverage file; `valid` is false when it is not `{code, rules, reason}` with
+// text values and a list of text rules.
+struct Gap {
+  code: Bytes,
+  rules: List<Bytes>,
+  reason: Bytes,
+  valid: bool,
+}
+
+// The entries of the coverage file `text`, a JSON array.
+effect fn gapsOf(text: &[u8]) -> List<Gap>
+  ! JsonError | OutOfMemoryError
+  ? &mut Allocator {
+  let document = run Json.parse(text)
+  let mut gaps = List<Gap>.make()
+  let mut entry = usize.ZERO
+  while true {
+    let item = match Json.item(&document, entry) {
+      Option<&Value>.Some { value } => value
+      Option<&Value>.None => {
+        break
+      }
+    }
+    entry = entry + 1
+    let code = Json.asString(Json.field(item, "code"))
+    let reason = Json.asString(Json.field(item, "reason"))
+    let mut gap = Gap {
+      code: run Bytes.copy(String.utf8Bytes(Option<string>.unwrapOr(code, ""))),
+      rules: List<Bytes>.make(),
+      reason: run Bytes.copy(String.utf8Bytes(Option<string>.unwrapOr(reason, ""))),
+      valid: Option<string>.isSome(&code) && Option<string>.isSome(&reason),
+    }
+    match Json.field(item, "rules") {
+      Option<&Value>.Some { value: list } => {
+        let mut rule = usize.ZERO
+        while true {
+          let name = match Json.item(list, rule) {
+            Option<&Value>.Some { value } => value
+            Option<&Value>.None => {
+              break
+            }
+          }
+          rule = rule + 1
+          match Json.asString(Option<&Value>.some(name)) {
+            Option<string>.Some { value } => run gap.rules.append(
+              run Bytes.copy(String.utf8Bytes(value)),
+            )
+            Option<string>.None => {
+              gap.valid = false
+            }
+          }
+        }
+      }
+      Option<&Value>.None => {
+        gap.valid = false
+      }
+    }
+    run gaps.append(move gap)
+  }
+  return move gaps
+}
+
+// One arm of a function that maps an enum to `Option<Code>`.
+struct Arm<'a> {
+  member: &'a [u8],
+  code: &'a [u8],
+  some: bool,
+}
+
+// A source and its tokens.
+struct Scanned<'a> {
+  source: &'a [u8],
+  tokens: List<Token>,
+}
+
+impl<'a> Scanned<'a> {
+  fn word(self: &Self, at: usize, word: &[u8]) -> bool {
+    return at < self.tokens.length() && self.tokens.asSlice()[at].isWord(self.source, word)
+  }
+
+  fn symbol(self: &Self, at: usize, symbol: &[u8]) -> bool {
+    return at < self.tokens.length() && self.tokens.asSlice()[at].isSymbol(self.source, symbol)
+  }
+
+  fn kind(self: &Self, at: usize, kind: TokenKind) -> bool {
+    return at < self.tokens.length() && self.tokens.asSlice()[at].kind == kind
+  }
+
+  fn text(self: &Self, at: usize) -> &'a [u8] {
+    return self.tokens.asSlice()[at].text(self.source)
+  }
+
+  fn body(self: &Self, at: usize) -> &'a [u8] {
+    return self.tokens.asSlice()[at].body(self.source)
+  }
+
+  // The index of the brace that closes the one opened at `open`.
+  fn closing(self: &Self, open: usize) -> usize {
+    let mut depth = usize.ZERO
+    let mut at = open
+    while at < self.tokens.length() {
+      if self.symbol(at, b"{") {
+        depth = depth + 1
+      } else if self.symbol(at, b"}") {
+        depth = depth - 1
+        if depth == 0 {
+          return at
+        }
+      }
+      at = at + 1
+    }
+    return at
+  }
+
+  // The opening brace of `enum <name>` or `union <name>` (after an optional `(u16)`), or none.
+  fn declaration(self: &Self, keyword: &[u8], name: &[u8]) -> Option<usize> {
+    let mut at = usize.ZERO
+    while at < self.tokens.length() {
+      if self.word(at, keyword) {
+        let mut next = at + 1
+        if self.symbol(next, b"(") {
+          while next < self.tokens.length() && !self.symbol(next, b")") {
+            next = next + 1
+          }
+          next = next + 1
+        }
+        if self.word(next, name) && self.symbol(next + 1, b"{") {
+          return Option<usize>.some(next + 1)
+        }
+      }
+      at = at + 1
+    }
+    return Option<usize>.none()
+  }
+
+  // The tokens between the braces of the one `return match <value> { ... }` that is the whole
+  // body of `fn <name>`, as the indexes of the match's braces, or none.
+  fn matchOf(self: &Self, name: &[u8]) -> Option<usize> {
+    let mut at = usize.ZERO
+    while at + 2 < self.tokens.length() {
+      if self.word(at, b"fn") && self.word(at + 1, name) && self.symbol(at + 2, b"(") {
+        let mut open = at + 3
+        while open < self.tokens.length() && !self.symbol(open, b"{") {
+          open = open + 1
+        }
+        let close = self.closing(open)
+        if self.word(open + 1, b"return") && self.word(open + 2, b"match")
+          && self.kind(open + 3, TokenKind.Word)
+          && self.symbol(open + 4, b"{")
+          && self.closing(open + 4) + 1 == close {
+          return Option<usize>.some(open + 4)
+        }
+        return Option<usize>.none()
+      }
+      at = at + 1
+    }
+    return Option<usize>.none()
+  }
+}
+
+// The members of an enum body: each word followed by `,` or by the closing brace.
+effect fn members<'a>(scanned: &Scanned<'a>, name: &[u8]) -> List<&'a [u8]>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut found = List<&'a [u8]>.make()
+  if let Option<usize>.Some { value: open } = scanned.declaration(b"enum", name) {
+    let close = scanned.closing(open)
+    let mut at = open + 1
+    while at < close {
+      if scanned.kind(at, TokenKind.Word) && (scanned.symbol(at + 1, b",") || at + 1 == close) {
+        run found.append(scanned.text(at))
+      }
+      at = at + 1
+    }
+  }
+  return move found
+}
+
+fn upper(byte: u8) -> bool {
+  return byte >= 'A' && byte <= 'Z'
+}
+
+fn digit(byte: u8) -> bool {
+  return byte >= '0' && byte <= '9'
+}
+
+fn wordByte(byte: u8) -> bool {
+  return upper(byte) || digit(byte) || (byte >= 'a' && byte <= 'z') || byte == '_'
+}
+
+// Whether `text` is a stable code spelling: three capital letters and four digits.
+fn stable(text: &[u8]) -> bool {
+  if text.length != 7 {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < 7 {
+    if (at < 3 && !upper(text[at])) || (at >= 3 && !digit(text[at])) {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+// Whether the literal body `text` decodes to whitespace only.
+fn blank(text: &[u8]) -> bool {
+  let mut at = usize.ZERO
+  while at < text.length {
+    let byte = text[at]
+    if byte == '\\' && at + 1 < text.length
+      && (text[at + 1] == 'n' || text[at + 1] == 't' || text[at + 1] == 'r') {
+      at = at + 2
+      continue
+    }
+    if byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r' {
+      return false
+    }
+    at = at + 1
+  }
+  return true
+}
+
+// Adds the line `diagnostic catalog: <parts>; <remedy>` to `issues`.
+effect fn issue<'p, 'q>(issues: &mut List<Bytes>, parts: &'p [&'q [u8]], remedy: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut text = run Bytes.copy(b"diagnostic catalog: ")
+  let mut at = usize.ZERO
+  while at < parts.length {
+    run text.append(parts[at])
+    at = at + 1
+  }
+  run text.append(b"; ")
+  run text.append(remedy)
+  run issues.append(move text)
+}
+
+// The remedies of the problems, each naming the file to change.
+const CATALOG_FORM: &'static [u8] = b"keep `spelling`, `meaning` and `template` in compiler/src/diagnostic/Catalog.silk each one exhaustive `return match` with an arm for each `Code` member"
+
+const CATALOG_MEMBERS: &'static [u8] = b"keep `enum Code` in compiler/src/diagnostic/Catalog.silk with a member for each code, and remove arms for members it lacks"
+
+const CATALOG_SPELLING: &'static [u8] = b"give each `Code` member its own spelling of three capitals and four digits in `spelling` of compiler/src/diagnostic/Catalog.silk"
+
+const CATALOG_MEANING: &'static [u8] = b"describe the code in `meaning` of compiler/src/diagnostic/Catalog.silk"
+
+const CATALOG_TEMPLATE: &'static [u8] = b"give the code a nonempty message, with choices numbered 1, 2, ... and a fallback, in `template` of compiler/src/diagnostic/Catalog.silk"
+
+const CATALOG_DOCS: &'static [u8] = b"open each `Code` member's `///` comment in compiler/src/diagnostic/Catalog.silk with that member's own spelling"
+
+const REJECTION_TABLE: &'static [u8] = b"keep `enum RejectionCode` in compiler/src/semantic/Rejection.silk, and map each member exactly once in its `catalogCode` match to `Option<Code>.some(Code.<member>)` or `Option<Code>.none()`"
+
+const FAULT_TABLE: &'static [u8] = b"keep `enum Fault` in compiler/src/semantic/StaticExecution.silk, and map each member exactly once in its `faultCatalogCode` match to `Option<Code>.some(Code.<member>)` or `Option<Code>.none()`"
+
+const LEXICAL_TABLE: &'static [u8] = b"report each `LexicalDiagnostic` variant once in compiler/src/lexer/LexicalDiagnostic.silk, as `run writeLine(Code.<variant>, \"<variant>\", ...)` with a `Code` member of the same name"
+
+const UNKNOWN_CODE: &'static [u8] = b"report a member of `enum Code` in compiler/src/diagnostic/Catalog.silk, or add the member there"
+
+const COVERAGE_ENTRY: &'static [u8] = b"make each entry of compiler/diagnostic-coverage.json one `{\"code\", \"rules\", \"reason\"}` object for a catalog code that no producer reports"
+
+const COVERAGE_COVERED: &'static [u8] = b"remove the code's entry from compiler/diagnostic-coverage.json, since a producer reports it"
+
+const COVERAGE_RULES: &'static [u8] = b"list in the code's entry of compiler/diagnostic-coverage.json the rules, such as `TYPE-001`, that headings of the reference/*.md pages name"
+
+const COVERAGE_REASON: &'static [u8] = b"say in the code's entry of compiler/diagnostic-coverage.json why no producer reports it yet"
+
+const UNPRODUCED: &'static [u8] = b"report the code from `catalogCode` in compiler/src/semantic/Rejection.silk, `faultCatalogCode` in compiler/src/semantic/StaticExecution.silk or the writer in compiler/src/lexer/LexicalDiagnostic.silk, or record it in compiler/diagnostic-coverage.json"
+
+fn contains(list: &[&[u8]], value: &[u8]) -> bool {
+  let mut at = usize.ZERO
+  while at < list.length {
+    if list[at] == value {
+      return true
+    }
+    at = at + 1
+  }
+  return false
+}
+
+fn position(entries: &[Entry<'_>], member: &[u8]) -> usize {
+  let mut at = usize.ZERO
+  while at < entries.length {
+    if entries[at].member == member {
+      return at
+    }
+    at = at + 1
+  }
+  return usize.MAX
+}
+
+// The arms of `fn <name>` that map `<enumName>.Member` to `Option<Code>.some(Code.X)` or
+// `Option<Code>.none()`; any other arm is an issue.
+effect fn optionArms<'a>(
+  scanned: &Scanned<'a>,
+  name: &[u8],
+  enumName: &[u8],
+  remedy: &[u8],
+  issues: &mut List<Bytes>,
+) -> List<Arm<'a>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut arms = List<Arm<'a>>.make()
+  let open = match scanned.matchOf(name) {
+    Option<usize>.Some { value } => value
+    Option<usize>.None => {
+      run issue(&mut issues.*, &[name, b": expected one exhaustive return match"], remedy)
+      return move arms
+    }
+  }
+  let close = scanned.closing(open)
+  let mut at = open + 1
+  while at < close {
+    let head = scanned.word(at, enumName) && scanned.symbol(at + 1, b".")
+      && scanned.kind(at + 2, TokenKind.Word)
+      && scanned.symbol(at + 3, b"=>")
+      && scanned.word(at + 4, b"Option")
+      && scanned.symbol(at + 5, b"<")
+      && scanned.word(at + 6, b"Code")
+      && scanned.symbol(at + 7, b">")
+      && scanned.symbol(at + 8, b".")
+    if head && scanned.word(at + 9, b"none") && scanned.symbol(at + 10, b"(")
+      && scanned.symbol(at + 11, b")") {
+      run arms.append(Arm<'a> { member: scanned.text(at + 2), code: b"", some: false })
+      at = at + 12
+      continue
+    }
+    if head && scanned.word(at + 9, b"some") && scanned.symbol(at + 10, b"(")
+      && scanned.word(at + 11, b"Code")
+      && scanned.symbol(at + 12, b".")
+      && scanned.kind(at + 13, TokenKind.Word) {
+      let mut end = at + 14
+      if scanned.symbol(end, b",") {
+        end = end + 1
+      }
+      if scanned.symbol(end, b")") {
+        run arms.append(
+          Arm<'a> { member: scanned.text(at + 2), code: scanned.text(at + 13), some: true },
+        )
+        at = end + 1
+        continue
+      }
+    }
+    run issue(&mut issues.*, &[name, b": default or non-catalog arm"], remedy)
+    return move arms
+  }
+  return move arms
+}
+
+impl DiagnosticCatalog {
+  /// Reads the catalog's sources from `checkout` and answers [`DiagnosticCatalog.verify`].
+  pub effect fn check(checkout: &Checkout) -> List<Bytes>
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator | &mut FileSystem {
+    let catalog = run checkout.read(b"compiler/src/diagnostic/Catalog.silk")
+    let rejection = run checkout.read(b"compiler/src/semantic/Rejection.silk")
+    let lexical = run checkout.read(b"compiler/src/lexer/LexicalDiagnostic.silk")
+    let execution = run checkout.read(b"compiler/src/semantic/StaticExecution.silk")
+    let coverage = run checkout.read(b"compiler/diagnostic-coverage.json")
+    let mut references = Bytes.make()
+    let pages = run checkout.select(b"reference", b".md")
+    let selected = pages.asSlice()
+    let mut at = usize.ZERO
+    while at < selected.length {
+      let path = checkout.files.asSlice()[selected[at]].path.asSlice()
+      let mut nested = false
+      let mut index = b"reference/".length
+      while index < path.length {
+        nested = nested || path[index] == '/'
+        index = index + 1
+      }
+      if !nested {
+        let page = run checkout.read(path)
+        run references.append(page.asSlice())
+        run references.append(b"\n")
+      }
+      at = at + 1
+    }
+    return run DiagnosticCatalog.verify(
+      &CatalogSources {
+        catalog: catalog.asSlice(),
+        rejection: rejection.asSlice(),
+        lexical: lexical.asSlice(),
+        staticExecution: execution.asSlice(),
+        references: references.asSlice(),
+        coverage: coverage.asSlice(),
+      },
+    )
+  }
+
+  /// Every way the catalog is incomplete or disagrees with its producers and gaps, one line each
+  /// that ends, after `; `, with what to change and in which file.
+  ///
+  /// # Details
+  ///
+  /// - Every `Code` member has a unique `XXX0000` spelling, a nonempty meaning and nonempty
+  ///   templates; a `///` comment that opens with a code documents the member that spells it.
+  /// - `catalogCode` maps each `RejectionCode` and `faultCatalogCode` each static `Fault` exactly
+  ///   once, to a known code or to none; the lexical writer reports each `LexicalDiagnostic`
+  ///   variant under the code of the same name.
+  /// - A template that chooses among several numbers its choices 1, 2, ... without a gap.
+  /// - Every code has a producer or a coverage gap, never both; each gap names reference rules
+  ///   that exist and a reason.
+  pub effect fn verify<'a>(sources: &CatalogSources<'a>) -> List<Bytes>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut issues = List<Bytes>.make()
+    let catalog = Scanned { source: sources.catalog, tokens: run Token.scan(sources.catalog) }
+
+    // The catalog's members and what spelling, meaning and template give each.
+    let names = run members(&catalog, b"Code")
+    let mut entries = List<Entry>.make()
+    let listed = names.asSlice()
+    let mut at = usize.ZERO
+    while at < listed.length {
+      run entries.append(
+        Entry {
+          member: listed[at],
+          spelling: b"",
+          spelled: false,
+          meaning: false,
+          templates: 0,
+          blankTemplate: false,
+        },
+      )
+      at = at + 1
+    }
+    if entries.length() == 0 {
+      run issue(&mut issues, &[b"native catalog is empty"], CATALOG_MEMBERS)
+    }
+    let mut field = usize.ZERO
+    while field < 2 {
+      let function: &[u8] = if field == 0 {
+        b"spelling"
+      } else {
+        b"meaning"
+      }
+      field = field + 1
+      let open = match catalog.matchOf(function) {
+        Option<usize>.Some { value } => value
+        Option<usize>.None => {
+          run issue(
+            &mut issues,
+            &[function, b": expected one exhaustive return match"],
+            CATALOG_FORM,
+          )
+          continue
+        }
+      }
+      let close = catalog.closing(open)
+      at = open + 1
+      while at < close {
+        if catalog.word(at, b"Code") && catalog.symbol(at + 1, b".")
+          && catalog.symbol(at + 3, b"=>")
+          && catalog.kind(at + 4, TokenKind.Text) {
+          let index = position(entries.asSlice(), catalog.text(at + 2))
+          if index == usize.MAX {
+            run issue(
+              &mut issues,
+              &[function, b": unknown member ", catalog.text(at + 2)],
+              CATALOG_MEMBERS,
+            )
+          } else {
+            let mut slots = entries.asMutSlice()
+            if function == b"spelling" {
+              slots[index].spelling = catalog.body(at + 4)
+              slots[index].spelled = true
+            } else {
+              slots[index].meaning = !blank(catalog.body(at + 4))
+            }
+          }
+          at = at + 5
+          continue
+        }
+        at = at + 1
+      }
+    }
+    if let Option<usize>.Some { value: open } = catalog.matchOf(b"template") {
+      let close = catalog.closing(open)
+      at = open + 1
+      while at < close {
+        if !(catalog.word(at, b"Code") && catalog.symbol(at + 1, b".")
+          && catalog.symbol(at + 3, b"=>")) {
+          at = at + 1
+          continue
+        }
+        let member = catalog.text(at + 2)
+        let index = position(entries.asSlice(), member)
+        if index == usize.MAX {
+          run issue(&mut issues, &[b"template: unknown member ", member], CATALOG_MEMBERS)
+          at = at + 4
+          continue
+        }
+        let mut slots = entries.asMutSlice()
+        if catalog.kind(at + 4, TokenKind.Text) {
+          slots[index].templates = 1
+          slots[index].blankTemplate = blank(catalog.body(at + 4))
+          at = at + 5
+          continue
+        }
+        if !catalog.symbol(at + 4, b"{") {
+          at = at + 4
+          continue
+        }
+
+        // `if choice == N { return "..." }` for each choice, then the fallback `return "..."`.
+        let end = catalog.closing(at + 4)
+        let mut ordinals = List<usize>.make()
+        let mut fallback = false
+        let mut inner = at + 5
+        while inner < end {
+          let chosen = catalog.word(inner, b"if") && catalog.word(inner + 1, b"choice")
+            && catalog.symbol(inner + 2, b"==")
+            && catalog.kind(inner + 3, TokenKind.Word)
+            && catalog.symbol(inner + 4, b"{")
+            && catalog.word(inner + 5, b"return")
+            && catalog.kind(inner + 6, TokenKind.Text)
+            && catalog.symbol(inner + 7, b"}")
+          if chosen {
+            let digits = catalog.text(inner + 3)
+            let mut ordinal = usize.ZERO
+            let mut place = usize.ZERO
+            while place < digits.length {
+              ordinal = ordinal * 10 + (u8.toUsize(digits[place]) - 48)
+              place = place + 1
+            }
+            run ordinals.append(ordinal)
+            slots[index].blankTemplate = slots[index].blankTemplate
+              || blank(catalog.body(inner + 6))
+            inner = inner + 8
+            continue
+          }
+          if catalog.word(inner, b"return") && catalog.kind(inner + 1, TokenKind.Text) {
+            fallback = true
+            slots[index].blankTemplate = slots[index].blankTemplate
+              || blank(catalog.body(inner + 1))
+          }
+          inner = inner + 1
+        }
+        let extra: usize = if fallback {
+          1
+        } else {
+          0
+        }
+        slots[index].templates = ordinals.length() + extra
+        slots[index].blankTemplate = slots[index].blankTemplate || !fallback
+        run ordinals.sort()
+        let sorted = ordinals.asSlice()
+        let mut choice = usize.ZERO
+        while choice < sorted.length {
+          if sorted[choice] != choice + 1 {
+            let mut skipped = Bytes.make()
+            run appendDecimal(&mut skipped, choice + 1)
+            run issue(
+              &mut issues,
+              &[b"template: ", member, b" skips choice ", skipped.asSlice()],
+              CATALOG_TEMPLATE,
+            )
+          }
+          choice = choice + 1
+        }
+        at = end + 1
+      }
+    } else {
+      run issue(&mut issues, &[b"template: expected one exhaustive return match"], CATALOG_FORM)
+    }
+
+    // Spellings, meanings and templates.
+    let mut holders = List<&[u8]>.make()
+    let known = entries.asSlice()
+    at = usize.ZERO
+    while at < known.length {
+      let entry = &known[at]
+      at = at + 1
+      if !entry.spelled || !stable(entry.spelling) {
+        run issue(&mut issues, &[b"Code.", entry.member, b": no stable spelling"], CATALOG_SPELLING)
+        continue
+      }
+      if contains(holders.asSlice(), entry.spelling) {
+        run issue(&mut issues, &[b"duplicate catalog code ", entry.spelling], CATALOG_SPELLING)
+      }
+      run holders.append(entry.spelling)
+      if !entry.meaning {
+        run issue(&mut issues, &[b"Code.", entry.member, b": no meaning"], CATALOG_MEANING)
+      }
+      if entry.templates == 0 || entry.blankTemplate {
+        run issue(
+          &mut issues,
+          &[b"Code.", entry.member, b": missing nonempty message template"],
+          CATALOG_TEMPLATE,
+        )
+      }
+    }
+
+    // A doc comment that opens with a code documents the member it precedes, which spells it.
+    if let Option<usize>.Some { value: open } = catalog.declaration(b"enum", b"Code") {
+      let close = catalog.closing(open)
+      let mut documented: &'a [u8] = b""
+      at = open + 1
+      while at < close {
+        if catalog.kind(at, TokenKind.Doc) {
+          let text = catalog.body(at)
+          let mut start = usize.ZERO
+          while start < text.length && text[start] == ' ' {
+            start = start + 1
+          }
+          let named = start + 7 <= text.length && stable(Slice.view<u8>(text, start, 7))
+            && (start + 7 == text.length || !wordByte(text[start + 7]))
+          if named {
+            if documented.length > 0 {
+              run issue(
+                &mut issues,
+                &[documented, b": doc comment documents no Code member"],
+                CATALOG_DOCS,
+              )
+            }
+            documented = Slice.view<u8>(text, start, 7)
+          }
+        } else if catalog.kind(at, TokenKind.Word)
+          && (catalog.symbol(at + 1, b",") || at + 1 == close) {
+          if documented.length > 0 {
+            let index = position(known, catalog.text(at))
+            if index == usize.MAX || known[index].spelling != documented {
+              run issue(
+                &mut issues,
+                &[b"Code.", catalog.text(at), b": doc comment names ", documented],
+                CATALOG_DOCS,
+              )
+            }
+          }
+          documented = b""
+        }
+        at = at + 1
+      }
+      if documented.length > 0 {
+        run issue(
+          &mut issues,
+          &[documented, b": doc comment documents no Code member"],
+          CATALOG_DOCS,
+        )
+      }
+    }
+
+    // The producers: rejections, lexical reasons and static faults.
+    let mut used = List<&[u8]>.make()
+    let rejection = Scanned { source: sources.rejection, tokens: run Token.scan(sources.rejection) }
+    let rejectionMembers = run members(&rejection, b"RejectionCode")
+    if rejectionMembers.length() == 0 {
+      run issue(&mut issues, &[b"RejectionCode enum is empty or absent"], REJECTION_TABLE)
+    }
+    run reported(
+      &rejection,
+      b"catalogCode",
+      b"RejectionCode",
+      REJECTION_TABLE,
+      rejectionMembers.asSlice(),
+      known,
+      &mut used,
+      &mut issues,
+    )
+
+    let lexical = Scanned { source: sources.lexical, tokens: run Token.scan(sources.lexical) }
+    let mut reasons = List<&[u8]>.make()
+    at = usize.ZERO
+    while at + 7 < lexical.tokens.length() {
+      let call = lexical.word(at, b"run") && lexical.word(at + 1, b"writeLine")
+        && lexical.symbol(at + 2, b"(")
+        && lexical.word(at + 3, b"Code")
+        && lexical.symbol(at + 4, b".")
+        && lexical.kind(at + 5, TokenKind.Word)
+        && lexical.symbol(at + 6, b",")
+        && lexical.kind(at + 7, TokenKind.Text)
+      if call {
+        let member = lexical.text(at + 5)
+        let reason = lexical.body(at + 7)
+        if contains(reasons.asSlice(), reason) {
+          run issue(&mut issues, &[b"duplicate lexical reason ", reason], LEXICAL_TABLE)
+        }
+        if member != reason {
+          run issue(
+            &mut issues,
+            &[b"lexical reason ", reason, b" reports Code.", member],
+            LEXICAL_TABLE,
+          )
+        }
+        run reasons.append(reason)
+        run produced(known, member, reason, &mut used, &mut issues)
+      }
+      at = at + 1
+    }
+    if reasons.length() == 0 {
+      run issue(&mut issues, &[b"lexical code table is empty"], LEXICAL_TABLE)
+    }
+    match lexical.declaration(b"union", b"LexicalDiagnostic") {
+      Option<usize>.Some { value: open } => {
+        let close = lexical.closing(open)
+        at = open + 1
+        while at < close {
+          if lexical.kind(at, TokenKind.Word) && lexical.symbol(at + 1, b"{") {
+            if !contains(reasons.asSlice(), lexical.text(at)) {
+              run issue(&mut issues, &[b"missing lexical reason ", lexical.text(at)], LEXICAL_TABLE)
+            }
+            at = lexical.closing(at + 1)
+          }
+          at = at + 1
+        }
+      }
+      Option<usize>.None => run issue(
+        &mut issues,
+        &[b"LexicalDiagnostic union is absent"],
+        LEXICAL_TABLE,
+      )
+    }
+
+    let execution = Scanned {
+      source: sources.staticExecution,
+      tokens: run Token.scan(sources.staticExecution),
+    }
+    let faults = run members(&execution, b"Fault")
+    if faults.length() == 0 {
+      run issue(&mut issues, &[b"static Fault enum is empty or absent"], FAULT_TABLE)
+    }
+    run reported(
+      &execution,
+      b"faultCatalogCode",
+      b"Fault",
+      FAULT_TABLE,
+      faults.asSlice(),
+      known,
+      &mut used,
+      &mut issues,
+    )
+
+    // The rules the reference headings name, and the coverage gaps.
+    let rules = run ruleNames(sources.references)
+    let recorded = match move run Effect.result(gapsOf(sources.coverage)) {
+      Result<List<Gap>, JsonError | OutOfMemoryError>.Success { value } => move value
+      Result<List<Gap>, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+        JsonError invalid => {
+          drop invalid
+          run issue(
+            &mut issues,
+            &[b"compiler/diagnostic-coverage.json is not JSON"],
+            COVERAGE_ENTRY,
+          )
+          return move issues
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let listedGaps = recorded.asSlice()
+    let mut gaps = List<&[u8]>.make()
+    let mut entry = usize.ZERO
+    while entry < listedGaps.length {
+      let gap = &listedGaps[entry]
+      entry = entry + 1
+      if !gap.valid {
+        let mut number = Bytes.make()
+        run appendDecimal(&mut number, entry)
+        run issue(
+          &mut issues,
+          &[b"coverage entry ", number.asSlice(), b" is not {code, rules, reason}"],
+          COVERAGE_ENTRY,
+        )
+        continue
+      }
+      let spelling = gap.code.asSlice()
+      if contains(gaps.asSlice(), spelling) {
+        run issue(&mut issues, &[b"duplicate coverage gap ", spelling], COVERAGE_ENTRY)
+      }
+      if !contains(holders.asSlice(), spelling) {
+        run issue(&mut issues, &[b"coverage gap has unknown code ", spelling], COVERAGE_ENTRY)
+      }
+      if contains(used.asSlice(), spelling) {
+        run issue(
+          &mut issues,
+          &[b"covered code still listed as a gap: ", spelling],
+          COVERAGE_COVERED,
+        )
+      }
+      let names = gap.rules.asSlice()
+      let mut emptyRule = false
+      let mut rule = usize.ZERO
+      while rule < names.length {
+        let name = names[rule].asSlice()
+        rule = rule + 1
+        if blank(name) {
+          emptyRule = true
+          continue
+        }
+        if !contains(rules.asSlice(), name) {
+          run issue(&mut issues, &[spelling, b": unknown reference rule ", name], COVERAGE_RULES)
+        }
+      }
+      if names.length == 0 || emptyRule {
+        run issue(&mut issues, &[spelling, b": coverage gap has no reference rule"], COVERAGE_RULES)
+      }
+      if blank(gap.reason.asSlice()) {
+        run issue(&mut issues, &[spelling, b": coverage gap has no explanation"], COVERAGE_REASON)
+      }
+      run gaps.append(spelling)
+    }
+    let codes = holders.asSlice()
+    at = usize.ZERO
+    while at < codes.length {
+      if !contains(used.asSlice(), codes[at]) && !contains(gaps.asSlice(), codes[at]) {
+        run issue(&mut issues, &[codes[at], b": no native producer or explicit gap"], UNPRODUCED)
+      }
+      at = at + 1
+    }
+    return move issues
+  }
+}
+
+effect fn appendDecimal(text: &mut Bytes, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value >= 10 {
+    run appendDecimal(&mut text.*, value / 10)
+  }
+  let digit: [u8; 1] = [usize.toU8(value % 10) + '0']
+  run text.append(&digit)
+}
+
+// Records that `owner` produces `Code.<member>`, or reports an unknown member.
+effect fn produced<'a>(
+  entries: &[Entry<'a>],
+  member: &[u8],
+  owner: &[u8],
+  used: &mut List<&'a [u8]>,
+  issues: &mut List<Bytes>,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let index = position(entries, member)
+  if index == usize.MAX || !entries[index].spelled {
+    run issue(&mut issues.*, &[owner, b": unknown catalog code Code.", member], UNKNOWN_CODE)
+    return ()
+  }
+  run used.append(entries[index].spelling)
+}
+
+// Checks the `Option<Code>` table `function` maps every member of `enumName` exactly once.
+effect fn reported<'a>(
+  scanned: &Scanned<'_>,
+  function: &[u8],
+  enumName: &[u8],
+  remedy: &[u8],
+  names: &[&[u8]],
+  entries: &[Entry<'a>],
+  used: &mut List<&'a [u8]>,
+  issues: &mut List<Bytes>,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let arms = run optionArms(scanned, function, enumName, remedy, &mut issues.*)
+  if arms.length() == 0 {
+    run issue(&mut issues.*, &[function, b": code table is empty"], remedy)
+  }
+  let mut named = List<&[u8]>.make()
+  let list = arms.asSlice()
+  let mut at = usize.ZERO
+  while at < list.length {
+    let arm = &list[at]
+    if contains(named.asSlice(), arm.member) {
+      run issue(&mut issues.*, &[function, b": duplicate arm ", arm.member], remedy)
+    }
+    if !contains(names, arm.member) {
+      run issue(&mut issues.*, &[function, b": unknown arm ", arm.member], remedy)
+    }
+    run named.append(arm.member)
+    if arm.some {
+      let mut owner = run Bytes.copy(enumName)
+      run owner.append(b".")
+      run owner.append(arm.member)
+      run produced(entries, arm.code, owner.asSlice(), &mut used.*, &mut issues.*)
+    }
+    at = at + 1
+  }
+  at = usize.ZERO
+  while at < names.length {
+    if !contains(named.asSlice(), names[at]) {
+      run issue(&mut issues.*, &[function, b": missing arm ", names[at]], remedy)
+    }
+    at = at + 1
+  }
+}
+
+// The rule names the reference headings give, such as `TYPE-001` and `ACTOR-STATE-002`, and
+// `reference/index.md`.
+effect fn ruleNames(references: &[u8]) -> List<&[u8]>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut rules = List<&[u8]>.make()
+  run rules.append(b"reference/index.md")
+  let mut start = usize.ZERO
+  while start < references.length {
+    let mut end = start
+    while end < references.length && references[end] != '\n' {
+      end = end + 1
+    }
+    let line = Slice.view<u8>(references, start, end - start)
+    start = end + 1
+    if line.length == 0 || line[0] != '#' {
+      continue
+    }
+    let mut at = usize.ZERO
+    while at < line.length {
+      if !upper(line[at]) || (at > 0 && wordByte(line[at - 1])) {
+        at = at + 1
+        continue
+      }
+
+      // Segments of capitals and digits joined by `-`; a rule ends after a segment of three
+      // digits that no word byte follows.
+      let mut cursor = at
+      while cursor < line.length && (upper(line[cursor]) || digit(line[cursor])) {
+        cursor = cursor + 1
+      }
+      while cursor < line.length && line[cursor] == '-' {
+        let segment = cursor + 1
+        let mut after = segment
+        while after < line.length && (upper(line[after]) || digit(line[after])) {
+          after = after + 1
+        }
+        if after == segment {
+          break
+        }
+        let threeDigits = after - segment == 3 && digit(line[segment]) && digit(line[segment + 1])
+          && digit(line[segment + 2])
+        if threeDigits && (after == line.length || !wordByte(line[after])) {
+          run rules.append(Slice.view<u8>(line, at, after - at))
+        }
+        cursor = after
+      }
+      at = cursor + 1
+    }
+  }
+  return move rules
+}
