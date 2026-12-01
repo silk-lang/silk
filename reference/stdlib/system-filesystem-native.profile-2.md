@@ -37,7 +37,7 @@ synchronization support.
 
 On Windows, roots are normalized absolute drive or UNC paths, such as `C:\work` or
 `\\server\share`, separate from portable `Path` values. Root bytes and path bytes must be
-canonical WTF-8. Device roots are unsupported. The provider requires NTFS, preserves case, and
+canonical WTF-8. Device roots are unsupported. The provider requires NTFS or ReFS, preserves case, and
 inherits permissions for new files. UNC supports ordinary reads, writes, creation, inspection,
 and listing. Remote atomic publication is refused before staging; deletion requires server
 support for POSIX disposition and otherwise fails. Buffered publication uses one handle rename;

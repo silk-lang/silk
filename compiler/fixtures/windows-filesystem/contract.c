@@ -117,7 +117,7 @@ void mainCRTStartup(void) {
   CHECK(NtQueryVolumeInformationFile(directory,&io,volume,sizeof(volume),4)==0);
   report_status("device type=",volume[0]);report_status("device characteristics=",volume[1]);
   CHECK(NtQueryVolumeInformationFile(directory,&io,volume,sizeof(volume),5)==0);
-  CHECK(volume[2]==8&&volume[3]==0x0054004e&&volume[4]==0x00530046);
+  CHECK(volume[2]==8&&(volume[3]==0x0054004e||volume[3]==0x00650052)&&volume[4]==0x00530046);
   HANDLE old=0,stage=0;
   CHECK(nt_open(directory,(const WCHAR *)L"old",131,7,2,64,&old)==0);
   CHECK(NtWriteFile(old,0,0,0,&io,"A",1,0,0)==0&&io.Information==1);
@@ -127,7 +127,7 @@ void mainCRTStartup(void) {
   report_status("POSIX replace rename NTSTATUS=",(uint32_t)rename_to(stage,directory,(const WCHAR *)L"old",3));
   report_status("POSIX dispose NTSTATUS=",(uint32_t)dispose(stage));
   CHECK(NtClose(stage)==0&&NtClose(old)==0&&NtClose(directory)==0);
-  report("OBSERVED remote NTFS capabilities; no provider parity assertion\n");
+  report("OBSERVED remote NTFS/ReFS capabilities; no provider parity assertion\n");
   ExitProcess(0);
 }
 #endif
@@ -220,9 +220,9 @@ void mainCRTStartup(void) {
   CHECK(NtQueryVolumeInformationFile(ntroot,&io,storage,sizeof(storage),4)==0);
   CHECK(word((uint8_t *)storage)==7 && !(word((uint8_t *)storage+4)&16));
   CHECK(NtQueryVolumeInformationFile(ntroot,&io,storage,sizeof(storage),5)==0);
-  CHECK(word((uint8_t *)storage+8)==8 && word((uint8_t *)storage+12)==5505102 && word((uint8_t *)storage+16)==5439558);
+  CHECK(word((uint8_t *)storage+8)==8 && (word((uint8_t *)storage+12)==5505102 || word((uint8_t *)storage+12)==6619218) && word((uint8_t *)storage+16)==5439558);
   CHECK(NtClose(ntroot)==0);
-  report("PASS native root, synchronous no-follow opens, local NTFS queries\n");
+  report("PASS native root, synchronous no-follow opens, local NTFS/ReFS queries\n");
   HANDLE minimal=0; CHECK(nt_open(root,(const WCHAR *)L"minimal",130,7,2,64,&minimal)==0);
   CHECK(NtWriteFile(minimal,0,0,0,&io,"data",4,0,0)==0&&io.Information==4);
   int64_t eof=0; CHECK(NtSetInformationFile(minimal,&io,&eof,8,20)==0); CHECK(NtClose(minimal)==0);
@@ -292,7 +292,7 @@ void mainCRTStartup(void) {
   write_byte(upper,'U'); write_byte(lower,'L');
   CHECK(read_byte(upper)=='U'&&read_byte(lower)=='L');
   CHECK(NtClose(upper)==0&&NtClose(lower)==0&&CloseHandle(cases));
-  report("PASS case-sensitive NTFS directory keeps differently cased names distinct\n");
+  report("PASS case-sensitive directory keeps differently cased names distinct\n");
   CHECK(CloseHandle(root));
   report("PASS counted directory records preserve lone surrogates and distinguish directory links\n");
   ExitProcess(0);

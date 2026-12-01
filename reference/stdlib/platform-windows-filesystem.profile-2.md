@@ -12,7 +12,7 @@ resolve through retained directory handles; `..` stops at the provider root. Abs
 links and junctions must name that native root or a descendant, with matching component spelling
 except drive-letter case. Other absolute targets and unknown tags are unsupported. At most 40
 links resolve per path. Listings classify symbolic links and junctions as links; final removal
-and replacement act on the link. Operations require NTFS. Remote publication is refused before
+and replacement act on the link. Operations require NTFS or ReFS. Remote publication is refused before
 staging; deletion reports `Unsupported` when the server lacks POSIX disposition. Directory
 synchronization is unsupported.
 
@@ -48,7 +48,7 @@ An owned directory handle with one pending counted name. Drop closes it once.
 pub struct WindowsFileSystem
 ```
 
-Handle-relative NTFS operations for `OsFileSystem`, with no C runtime dependency.
+Handle-relative NTFS and ReFS operations for `OsFileSystem`, with no C runtime dependency.
 
 ### Details
 

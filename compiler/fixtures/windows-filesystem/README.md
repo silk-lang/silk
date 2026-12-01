@@ -6,8 +6,8 @@ listing, directory creation/removal, temporary directories, and buffered atomic 
 Relative symbolic links resolve within the provider root. Absolute symbolic links and junctions
 resolve only when their native target names that root or a descendant.
 
-The intended floor is Windows 10 1809 with NTFS. The native oracle has passed on
-**Windows Server 2025 Datacenter Evaluation, 10.0.26100, x86-64**, with stock LLVM 22.1.8.
+The intended floor is Windows 10 1809 with NTFS (and Windows Server 2025 ReFS). The native oracle has passed on
+**Windows Server 2025 Datacenter Evaluation, 10.0.26100, x86-64**, on both NTFS and ReFS volumes, with stock LLVM 22.1.8.
 The Windows 10 floor itself and other Windows versions remain **not checked**. The Silk provider
 has compiled and executed on Server 2025. No security, Developer Mode, or antivirus settings were changed.
 
@@ -26,7 +26,7 @@ has compiled and executed on Server 2025. No security, Developer Mode, or antivi
   fail with `InvalidPath`. Trailing dots/spaces use counted NT-name semantics, not Win32 trimming.
 - The root and its ancestors are trusted, as in the existing provider. Each operation opens
   and holds the root and traverses below it with one-component `NtCreateFile` calls relative
-  to parent handles. Root-volume queries reject filesystem names other than NTFS. Remote roots
+  to parent handles. Root-volume queries reject filesystem names other than NTFS or ReFS. Remote roots
   permit ordinary operations; atomic publication is refused before staging, and deletion requires
   POSIX server support. Names are never lowercased; `OBJ_CASE_INSENSITIVE` is absent.
 - All opens share read, write, and delete access. Access rights depend on the operation.

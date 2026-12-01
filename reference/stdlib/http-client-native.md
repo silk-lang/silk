@@ -346,7 +346,7 @@ pub fn trustBundle(self: Self, path: string<'config>) -> NativeHttp<'config>
 
 Uses the PEM bundle at the absolute path `path`, such as `"/etc/ssl/cert.pem"`, instead of
 platform trust. On Windows, use an absolute native drive path or `/C:/...` machine path;
-the bundle is opened on local NTFS without following reparse points.
+the bundle is opened on local NTFS or ReFS without following reparse points.
 
 <a id="NativeHttp.impl.Http"></a>
 
