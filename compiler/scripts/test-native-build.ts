@@ -130,7 +130,7 @@ const program = Effect.gen(function* () {
     assert.deepEqual(ordinaryBytes, yield* unionObject(resolve(process.env.SILK_TEST_BASELINE), 'baseline.o'))
   }
   yield* fs.writeFileString(join(ordinaryUnion, 'main.silk'), unionSource +
-    '\ninterface Unused { fn read(self: &Self) -> i32 }\nfn unused(p: &any Unused) -> i32 { return p.read() }\n')
+    '\ninterface Unused { fn read(self: &Self) -> i32 }\nfn _unused(p: &any Unused) -> i32 { return p.read() }\n')
   assert.deepEqual(yield* unionObject(silk, 'unused.o'), ordinaryBytes)
   // Exercise the public definition -> request -> compiler boundary for non-default settings.
   const compilationPath = (root: string, name: string) => join(root, 'build/definitions', name, 'artifact')

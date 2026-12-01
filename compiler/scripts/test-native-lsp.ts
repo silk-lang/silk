@@ -301,7 +301,7 @@ const program = Effect.gen(function* () {
       params: { textDocument: { uri, version }, contentChanges: [{ text }] },
     })
   }
-  yield* session.send({ jsonrpc: '2.0', id: 3, method: 'textDocument/codeLens' })
+  yield* session.send({ jsonrpc: '2.0', id: 3, method: 'textDocument/documentColor' })
   const edited = yield* notificationsUntil(session, 3)
   assert.equal((edited.response['error'] as Record<string, unknown>)['code'], -32601)
   const clean = yield* diagnosticsFor(session, uri, 3, edited.notifications)
@@ -338,6 +338,12 @@ const program = Effect.gen(function* () {
   yield* change(session, uri, 6, navigated)
   const navigable = yield* diagnosticsFor(session, uri, 6, [])
   assert.deepEqual(navigable.diagnostics, [], JSON.stringify(navigable))
+  const lenses = yield* request(session, 710, 'textDocument/codeLens', { textDocument: { uri } })
+  const commands = (lenses['result'] as Array<{ command: { title: string; command: string } }>).map(({ command }) => command)
+  assert.deepEqual(commands, [
+    { title: '1 reference', command: '' },
+    { title: '0 references', command: '' },
+  ])
   const call = { textDocument: { uri }, position: { line: 5, character: 17 } }
   const hovered = yield* request(session, 10, 'textDocument/hover', call)
   const shown = (hovered['result'] as { contents: { kind: string; value: string } }).contents
