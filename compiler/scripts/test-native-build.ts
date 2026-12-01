@@ -6501,8 +6501,9 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
   yield* fs.makeDirectory(proofProject)
   yield* fs.writeFileString(join(proofProject, 'silk.toml'),
     '[package]\nname = "nonparking-proof"\nversion = "0.1.0"\nsilk-version = "0.0.0"\nsource = "."\n')
-  const unselected = yield* fs.readFileString(join(repository, 'corpus/invalid/nonparking-unselected-provider/main.silk'))
-  const unconstrained = unselected.replace('hold(closing())', 'closing()')
+  const proof = yield* fs.readFileString(join(repository, 'corpus/invalid/nonparking-unselected-provider/main.silk'))
+  const unselected = proof.replaceAll('hold', '_hold')
+  const unconstrained = unselected.replace('_hold(closing())', 'closing()')
   for (const source of [unconstrained, unselected, unselected, unconstrained]) {
     yield* fs.writeFileString(join(proofProject, 'main.silk'), source)
     const checked = yield* invoke(silk, ['check', '--roots', '--stdlib', standardLibrary], proofProject, splitEnvironment)
@@ -6563,10 +6564,10 @@ pub fn first() -> i32 { let member = First {} return read(&member) }
     // Leave a cache for the next edit.
     yield* invoke(silk, ['check', '--stdlib', standardLibrary], escapes, splitEnvironment)
   })
-  const computing = (body: string) => `effect fn tick() -> () {\n  return ()\n}\n\npub fn compute() -> i32 {\n${body}}\n`
+  const computing = (body: string) => `effect fn _tick() -> () {\n  return ()\n}\n\npub fn compute() -> i32 {\n${body}}\n`
   yield* escapeCheck(computing('  return 1\n'), '^$')
   yield* escapeCheck(computing('  return 2\n'), '^$')
-  yield* escapeCheck(computing('  run tick()\n  return 1\n'), 'helper\\.silk:6:3: error\\[OWN0016\\]')
+  yield* escapeCheck(computing('  run _tick()\n  return 1\n'), 'helper\\.silk:6:3: error\\[OWN0016\\]')
   yield* escapeCheck(computing('  return 3\n'), '^$')
   // `Source.read` and `Source.text` embed files of the package at compile time. An edit to an
   // embedded file rebuilds with its new contents, an edit replay reruns only the units that read
