@@ -1,12 +1,12 @@
 # Edit benchmark
 
-`bench.mjs` times the commands of an edit loop after one edit to a package: `silk build`, `silk check` asking the check server, `silk check --no-server`, and `silk test`. It reports the cold run, the first edit after it and the edits after that side by side, for several kinds of edit.
+`bench.mjs` times the commands of an edit loop after one edit to a package: `silk build`, `silk check`, and `silk test`. It reports the cold run, the first edit after it and the edits after that side by side, for several kinds of edit.
 
 CI does not run it. Run it by hand before and after a change that claims to make an edit loop faster, on the same machine, and compare the two reports.
 
 ## Running
 
-You need Node 22 or newer, Python 3 (to wait on the cache writers a build leaves running), `pkill` and `pgrep` (to end the check servers it starts), and Clang (on `PATH` or in `SILK_CLANG`, or the one a release bundles). From the repository root:
+You need Node 22 or newer, Python 3 (to wait on the cache writers a build leaves running), and Clang (on `PATH` or in `SILK_CLANG`, or the one a release bundles). From the repository root:
 
 ```sh
 node integration/edit-benchmark/bench.mjs --silk build/silkc
@@ -17,7 +17,7 @@ node integration/edit-benchmark/bench.mjs --silk build/silkc
 | `--silk` | The compiler to run. |
 | `--workspace` | The workspace to copy. Default: the current folder. Its `build`, `.git` and `node_modules` folders are left out. |
 | `--packages` | The packages to time, separated by commas. Default: `silk-compiler,silk-tool`. |
-| `--commands` | Picks from `build`, `check`, `check-no-server`, `test`. Default: all of them. |
+| `--commands` | Picks from `build`, `check`, `test`. Default: all of them. |
 | `--edits` | Picks from the edits below. Default: all of them. |
 | `--rounds` | How many edits to time after the first one. Default 3. |
 | `--stdlib` | The standard library to use. Default: `<workspace>/stdlib`. |
@@ -39,7 +39,7 @@ The script copies the workspace, and a standard library outside it, so the check
 2. Keeps a copy of the `build` folder the cold run left, and runs the command again with nothing changed.
 3. For each kind of edit: puts the copy of `build` back, makes one edit and runs the command (the first edit), then makes `--rounds` more edits to the same place with a run after each (the later edits).
 
-So every first edit meets the state a cold run leaves, and the later edits meet the state an edit build leaves. For `check`, each kind of edit starts with a new check server: the script ends the last one, puts `build` back and runs one check with nothing changed, which is listed in the samples as `server start`.
+So every first edit meets the state a cold run leaves, and the later edits meet the state an edit build leaves.
 
 No edit text is used twice in a run, and each run starts its texts from the clock, so no run finds a state its cache has seen. Before the cold run each place already holds its first text, so every round changes a line where it stands. The exception is `lines`, which adds a line each round.
 

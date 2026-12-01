@@ -223,12 +223,9 @@ function mutate(round) {
   return done;
 }
 
-// A warm check is answered by the check server the last one left behind; a cold one checks in its
-// own process.
-function run(cold = false) {
+function run() {
   const started = Date.now();
-  const flags = cold && options.command === 'check' ? ['--no-server'] : [];
-  const ran = spawnSync(options.silk, [options.command, '--package', options.package, '--stdlib', stdlib, '--progress', 'never', ...flags], {
+  const ran = spawnSync(options.silk, [options.command, '--package', options.package, '--stdlib', stdlib, '--progress', 'never'], {
     cwd: tree,
     encoding: 'utf8',
     maxBuffer: 1 << 28,
@@ -270,7 +267,7 @@ for (let round = 1; round <= Number(options.iterations); round += 1) {
   history.push({ round, applied });
   const warm = run();
   renameSync(join(tree, 'build'), aside);
-  const cold = run(true);
+  const cold = run();
   const agreed = warm.status === cold.status && warm.output === cold.output && warm.executable === cold.executable;
   console.log(`round ${round}: ${agreed ? 'same' : 'DIFFERENT'} status ${warm.status}/${cold.status}, warm ${warm.seconds.toFixed(1)} s, cold ${cold.seconds.toFixed(1)} s; ${applied.map((edit) => `${edit.file}: ${edit.edit}`).join('; ')}`);
   if (!agreed) {

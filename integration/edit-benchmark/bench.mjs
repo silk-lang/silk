@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Times `silk build`, `silk check` (asking the check server, and without it) and `silk test` after
-// one edit to a copy of a package, for several kinds of edit, and reports the cold run, the first
-// edit after it and the edits after that side by side.
+// Times `silk build`, `silk check` and `silk test` after one edit to a copy of a package, for
+// several kinds of edit, and reports the cold run, the first edit after it and the edits after
+// that side by side.
 //
 // Usage: node integration/edit-benchmark/bench.mjs --silk <silkc> [--workspace <dir>]
 //          [--packages <name,...>] [--commands <name,...>] [--edits <name,...>] [--rounds <n>]
@@ -15,7 +15,7 @@
 // twice, so no run finds a state the cache has seen. Every sample is written to
 // `<work>/samples.jsonl` and each run's output to `<work>/logs`.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 
@@ -72,8 +72,7 @@ const packages = {
 // The commands, with the options each adds to the package, `--stdlib` and `--progress plain`.
 const commands = {
   build: { verb: 'build', options: [] },
-  check: { verb: 'check', options: [], served: true },
-  'check-no-server': { verb: 'check', options: ['--no-server'] },
+  check: { verb: 'check', options: [] },
   test: { verb: 'test', options: [], test: true },
 };
 
@@ -117,11 +116,7 @@ cpSync(workspace, tree, {
   filter: (path) => !/[\\/](\.git|node_modules)$/.test(path) && (!/[\\/]build$/.test(path) || path.startsWith(library)),
 });
 if (!inside) cpSync(library, stdlib, { recursive: true });
-// A check server's socket goes in a folder of this run's own, with a short name: a socket's path
-// has a length limit. No check outside this run asks a server here.
-const sockets = mkdtempSync(join(tmpdir(), 'silk-eb-'));
-const environment = { ...process.env, XDG_RUNTIME_DIR: sockets };
-process.on('exit', () => rmSync(sockets, { recursive: true, force: true }));
+const environment = { ...process.env };
 
 // Edit texts carry a number no earlier round of this run used, and a run starts from a number
 // taken from the clock.
@@ -192,22 +187,13 @@ function settle() {
   return Number(process.hrtime.bigint() - started) / 1e9;
 }
 
-// Ends the check servers this run left: the copies of the compiler whose command line names this
-// run's standard library.
-function endServers() {
-  const pattern = stdlib.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  spawnSync('pkill', ['-f', pattern]);
-  for (let tries = 0; tries < 100 && spawnSync('pgrep', ['-f', pattern]).status === 0; tries += 1) spawnSync('sleep', ['0.1']);
-  for (const name of readdirSync(sockets)) rmSync(join(sockets, name), { force: true });
-}
-
 // A workspace's members are selected by name; a package that is the whole tree needs no selection.
 const selection = (name) => (/^\[workspace\]/m.test(readFileSync(join(tree, 'silk.toml'), 'utf8')) ? ['--package', name] : []);
 
 let runs = 0;
 // Runs `command` on `name` and keeps the sample. The output goes to a file, never a pipe: the
-// copies a run leaves behind (the cache writer, the check server) would hold a pipe open and the
-// run would seem to last as long as they do.
+// cache writer a run leaves behind would hold a pipe open and the run would seem to last as long
+// as it does.
 function run(name, command, edit, state, text) {
   runs += 1;
   const log = join(logs, `${String(runs).padStart(4, '0')}-${name}-${command}-${edit ?? 'none'}-${state}.txt`);
@@ -236,7 +222,6 @@ function run(name, command, edit, state, text) {
   appendFileSync(samples, `${JSON.stringify(sample)}\n`);
   console.log(`${name} ${command}: ${edit ?? 'no edit'}, ${state}: ${seconds.toFixed(2)} s`);
   if (ran.status !== 0) {
-    endServers();
     stop(`${silk} ${args.join(' ')} left status ${ran.status} after ${text ?? 'no edit'}; its output is in ${log}`);
   }
   if (test && state === 'cold' && !/[1-9]\d* executed/.test(last)) stop(`${silk} ${args.join(' ')} ran no test; its output is in ${log}`);
@@ -275,12 +260,9 @@ for (const name of chosenPackages) {
     report.push(`\n${name}, ${command}: cold ${cold.seconds.toFixed(2)} s, nothing changed ${unchanged.seconds.toFixed(2)} s`);
     report.push(`  ${'edit'.padEnd(10)} ${'first edit'.padStart(10)} ${'later edits'.padStart(11)} ${'emitted'.padStart(8)}   each later edit`);
     for (const site of sites) {
-      if (commands[command].served) endServers();
       reset();
       rmSync(join(tree, 'build'), { recursive: true, force: true });
       cpSync(snapshot, join(tree, 'build'), { recursive: true, preserveTimestamps: true });
-      // A check that asks a server needs one: this run starts it from the cold run's cache.
-      if (commands[command].served) run(name, command, site.edit, 'server start');
       const timed = [];
       for (let round = 0; round <= rounds; round += 1) {
         site.marks.push(fresh());
@@ -293,7 +275,6 @@ for (const name of chosenPackages) {
       const emitted = String(timed.at(-1).counts.codegen ?? '');
       report.push(`  ${site.edit.padEnd(10)} ${timed[0].seconds.toFixed(2).padStart(10)} ${median(later).toFixed(2).padStart(11)} ${emitted.padStart(8)}   ${later.map((seconds) => seconds.toFixed(2)).join(' ')}`);
     }
-    if (commands[command].served) endServers();
   }
 }
 console.log(`${report.join('\n')}\n\nSeconds of wall time; later edits is the median. Every sample is in ${samples}.`);
