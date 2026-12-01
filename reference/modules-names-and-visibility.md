@@ -678,8 +678,14 @@ complete member set; individual enum members have no separate visibility marker.
 re-export it from an importing module, execute it, or weaken its type, Effect, ownership, or target
 contract.
 
-**Diagnostics:** No diagnostic applies merely because a declaration is private or unused. An
-external attempt to select or qualify it reports `SEM0015` at that use.
+An unused private function or inherent method produces warning `SEM0273`. An unused private
+constant or static produces `SEM0274`. A use must come from outside the declaration itself.
+The compiler checks spellings conservatively across both arms of a module-level `static if`
+and reports warnings only for the selected arm. Public declarations, C exports, tests,
+benchmarks, interface and service implementations, and functions retained by the selected
+composition are exempt. A leading underscore or `@allow("unused")` marks an intentional declaration.
+
+An external attempt to select or qualify a private declaration reports `SEM0015` at that use.
 
 **Evidence:** visibility lookup,
 [struct visibility](values-and-types.md#struct-001--a-struct-declaration-creates-one-nominal-type),
@@ -1353,7 +1359,7 @@ wherever it is written outside import declarations, in a type, an expression, a 
 a module condition, except an identifier that resolves to a local binding of the same spelling.
 Import declarations and comments are not uses. A `pub import` publishes its bindings and is never
 reported, and neither is a binding whose name starts with `_`, such as an import kept only to load
-a module of test cases: `import hir.UnusedCases as _cases`. A module whose top-level declarations
+a module of test cases: `import hir.UsageCases as _cases`. A module whose top-level declarations
 are all imports, such as a `silk test` discovery root, reports none of its imports: such a module
 imports only to load the modules it names. An import of an interface, or of a namespace whose module
 publishes one, is not reported either, because method syntax and `Type.operation` calls find the
@@ -1365,3 +1371,21 @@ which is the author's own code; a git or archive dependency's modules are not. A
 errors reports none, `silk build` reports them only when the build succeeds, and a binding inside an
 error's span, such as an import of a missing module, reports only the error. The language server
 marks the binding unnecessary, which editors show faded. Imports themselves have no runtime behavior.
+
+### Usage reports
+
+`silk usage` lists active functions, methods, operations, constants, statics, local bindings,
+and body-owning parameters with their source locations. Each written reference counts once per
+target, including a reference evaluated at compile time. Import declarations do not add a use.
+A public declaration is counted across the selected package. Private declarations are counted
+within their module, and locals within their binding's scope. Interface implementation methods
+show direct references, including calls whose implementation the compiler selected statically.
+
+`silk usage --json` emits `schemaVersion: 1`, the package name, and an `entries` array. Each
+entry carries `module`, `path`, one-based `line` and UTF-8 byte `column`, `name`, `kind`,
+`visibility`, `scope`, `references`, `completeness`, and `suppressed`. An exact count covers
+all checked sites in scope. A partial count is a lower bound, displayed as `N+` when some
+bodies are deferred or could not be fully checked. An unknown count has no usable estimate.
+
+The language server shows counts on hover and as display-only CodeLens above functions, methods,
+and operations. A quick fix on an unused private declaration adds `@allow("unused")`.

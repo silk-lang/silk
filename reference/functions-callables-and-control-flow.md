@@ -166,6 +166,11 @@ function is not supported.
 **Evidence:** `corpus/native/function-inline-clauses`, `corpus/invalid/function-inline-clauses-invalid`,
 `failureSlotsEndOnTheirCallsSuccessEdge`.
 
+A function, including a `static fn` or a linked function, can carry `@allow("unused")` to
+suppress its unused-declaration warning. Constants and linked statics also accept it. An unknown
+warning name, an empty list, or a repeated warning name reports `SEM0235`. Repeating the
+directive reports `SEM0250`. Writing it on an operation or an `impl` reports `SEM0236`.
+
 ### FUNC-004. A trace directive observes the execution of a function body
 
 **Status** Candidate
