@@ -48,6 +48,8 @@ const i32 = 0x7f
 const wasi = {
   fd_write: [[i32, i32, i32, i32], [i32]],
   proc_exit: [[i32], []],
+  environ_sizes_get: [[i32, i32], [i32]],
+  fd_prestat_get: [[i32, i32], [i32]],
   random_get: [[i32, i32], [i32]],
 }
 /** @param {number} value */
@@ -201,6 +203,34 @@ it('wasmtimeOutcome reports a Wasmtime killed by a signal as a trap', () => {
 })
 
 it.layer(NodeServices.layer)((it) => {
+  // environ_sizes_get writes the byte count at 4. fd_prestat_get writes the directory name length at 12.
+  const configured = command({
+    imports: ['environ_sizes_get', 'fd_prestat_get', 'proc_exit'],
+    code: (call) => [
+      ...constant(0), ...constant(4), 0x10, call.environ_sizes_get, 0x1a,
+      ...constant(3), ...constant(8), 0x10, call.fd_prestat_get, 0x1a,
+      ...constant(4), 0x28, 2, 0, ...constant(12), 0x28, 2, 0, 0x6a, 0x10, call.proc_exit,
+    ],
+  })
+  for (const runner of ['v8-baseline', 'wasmtime'])
+    it.effect(`${runner} passes the guest environment and directory, including after replacing a module`, () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const engine = runner === 'wasmtime' ? yield* WasmEngine.wasmtime(process.env.WASMTIME ?? 'wasmtime') : 'v8-baseline'
+        const module = yield* moduleFile(configured.bytes)
+        const request = { module, arguments: [], repeat: WasmEngine.once, env: { SILK: 'yes' }, preopens: { '/data': dirname(module) } }
+        const first = yield* WasmEngine.run(engine, request)
+        assert.strictEqual(first.exit, 14) // "SILK=yes" and NUL, plus "/data".
+        if (runner === 'wasmtime') {
+          yield* fs.writeFile(module, hello.bytes)
+          const second = yield* WasmEngine.run(engine, request)
+          assert.strictEqual(second.exit, 7)
+          assert.strictEqual(second.stdout, 'hello\n')
+        }
+      }),
+      { skip: runner === 'wasmtime' && !process.env.WASMTIME },
+    )
+
   for (const engine of WasmEngine.v8Engines)
     it.effect(`${engine} runs a module as often as asked and reports its output and exit`, () =>
       Effect.gen(function* () {
