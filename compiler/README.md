@@ -164,10 +164,10 @@ and it is most of what a recheck costs.
 ### Edit latency benchmark
 
 `bench edits` times the commands of an edit loop after one edit to a package: `silk build`,
-`silk check` asking the check server, `silk check --no-server` and `silk test`. It reports the
-cold run, the first edit after it and the edits after that side by side, for the kinds of edit
-`leaf`, `large`, `std` (generic standard-library code), `signature` (a parameter renamed),
-`field` (an optional public field added), `comment`, `lines` (lines added above code) and `test`.
+`silk check` and `silk test`. It reports the cold run, the first edit after it and the edits
+after that side by side, for the kinds of edit `leaf`, `large`, `std` (generic standard-library
+code), `signature` (a parameter renamed), `field` (an optional public field added), `comment`,
+`lines` (lines added above code) and `test`.
 CI does not run it and it asserts nothing about time: run it by hand before and after a change
 that claims to make an edit loop faster, on the same quiet machine, and compare the reports.
 
@@ -180,8 +180,8 @@ It copies the workspace (`--workspace`, the current directory by default) and it
 library into `--work` (`/tmp/silk-edit-benchmark`, removed first), so the checkout is never
 edited, and runs every command with `SILK_CACHE_MODE=workspace`. `--packages` picks from
 `silk-compiler`, `silk-tool` and `the-conductor` (`--workspace examples/the-conductor --stdlib
-stdlib`), `--commands` from `build`, `check`, `check-no-server` and `test`, `--only` the edits,
-and `--later` how many edits follow the first (3). Each sample is one line of
+stdlib`), `--commands` from `build`, `check` and `test`, `--only` the edits, and `--later` how
+many edits follow the first (3). Each sample is one line of
 `<work>/samples.jsonl` and each run's output is in `<work>/logs`. The places it edits are listed
 in `ci/src/bench/EditSite.silk`; the task stops when a file no longer holds its line exactly once,
 and the place must move then. The whole matrix takes about 50 minutes on a 4-core machine, most of
@@ -411,7 +411,7 @@ threads used (`cpu`, in percent) are counters. `build`, `check`, `test`, `run`, 
 and `task` take it. Every process of one command writes to the same file under one trace: the
 workspace members a build copies itself for, the copy that writes the semantic cache, and the
 compiler a workspace command starts for each member. A traced `check` does its work in its own
-process and asks no check server.
+process.
 
 `silkc compile --request` takes the same from the `trace` record of its compilation request
 (`CompilerTrace` in `silk.build.request`): the `file`, the `queries` threshold, and the `parent`,

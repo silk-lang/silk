@@ -6,10 +6,10 @@ What a `silk` command did, as a file of events: [`BuildEvent`](#BuildEvent) and 
 
 ## When to use
 Use this module in a tool that must know what a build or a check really did: whether it
-compiled or found the program already built, whether it ran the linker, whether it asked the
-network, whether a check server answered. Files and timings cannot tell these apart. Set the
-environment variable `SILK_EVENTS` to the path of a file before a `silk` command, and read the
-file with [`BuildEvents.read`](#BuildEvents.impl.read) after it.
+compiled or found the program already built, whether it ran the linker, or whether it asked
+the network. Files and timings cannot tell these apart. Set the environment variable
+`SILK_EVENTS` to the path of a file before a `silk` command, and read the file with
+[`BuildEvents.read`](#BuildEvents.impl.read) after it.
 
 ## Details
 With `SILK_EVENTS` set, the compiler appends one MessagePack value to the file for each
@@ -256,26 +256,6 @@ there when the fetch fails.
 ```silk
 pub source: Fetch
 ```
-
-<a id="BuildEvent.ServerStarted"></a>
-
-### `ServerStarted`
-
-```silk
-ServerStarted
-```
-
-The check left a check server behind, which answers the next checks of the project.
-
-<a id="BuildEvent.ServerAnswered"></a>
-
-### `ServerAnswered`
-
-```silk
-ServerAnswered
-```
-
-A check server that an earlier check left behind answered this check.
 
 <a id="Work.impl.Schema"></a>
 
