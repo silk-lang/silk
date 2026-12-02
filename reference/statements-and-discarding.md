@@ -60,7 +60,10 @@ Active loans and whole-value user `Drop` boundaries still apply; a second drop i
 `silk check`, `silk build` and the language server report the `SEM0255` warning at a `let` or
 `const` name, a `static for` name, or a name a pattern binds, when no identifier in its scope names
 it. Assigning to the binding counts as naming it. Parameters are not reported, because an
-implementation must accept every parameter its interface or service declares.
+implementation must accept every parameter its interface or service declares. Variable usage
+counts include reads of parameters in a body and parameter names selected by `@trace(args: ...)`.
+A declaration's `@allow("unused")` applies to its own name. A local uses the leading underscore
+convention below.
 
 ```silk,ignore
 pub fn main() -> i32 {
