@@ -1,20 +1,27 @@
-//! Unit checks for `MachOIncremental` (`O(dirty)` `.machostate` v2 sidecar, APFS `clonefile`
+//! Unit checks for `MachOIncremental` (`O(dirty)` `.machostate` v3 sidecar, APFS `clonefile`
 //! CoW patching, incremental 4 KB SHA-256 code-signature updates, 12-byte ARM64 thunk updates,
 //! bump-only `__DATA` headroom + `LC_DYLD_CHAINED_FIXUPS` threading, `silk_seen` in-place
 //! patching, and CS-cache-safe repeated native execution on Apple Silicon).
 
 import backend.AArch64Emit
+import backend.AArch64MachOObject
 import backend.AArch64Object {Fragment, Function, Object, Pointer as ObjectPointer, Unsupported as AArch64Unsupported}
 import backend.SsaFunction {AbiExtension, Binary, CallingConvention, Kind, SsaFunction}
 import driver.MachODebug {DebugLineMap}
+import driver.HostRename
+import driver.HostRename {FilePatch}
 import driver.MachOIncremental
 import driver.MachOIncremental {LinkMode}
 import driver.MachOInput {LinkError}
-import driver.MachOLink {IncrementalState, LinkOptions}
+import driver.MachOInput
+import driver.MachOResolve
+import driver.NativeLinkInput {NativeLinkInput}
+import driver.MachOLink {IncObjRecord, IncrementalState, LinkOptions}
 import silk.collections.bytes {Bytes}
 import silk.collections.list {List}
 import silk.core.effect {Effect}
 import silk.core.option {Option}
+import silk.io.writer {WriterError}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.u64
 import silk.num.u8
@@ -22,7 +29,7 @@ import silk.num.usize
 import silk.system.filesystem {FileError, FileSystem, Path}
 import silk.system.filesystem_native {OsFileSystem}
 import silk.testing.testing {AssertionError, Testing}
-static if Intrinsic.targetOperatingSystem() == "macos" && Intrinsic.targetArchitecture() == "aarch64" {
+static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
   import silk.core.result {Result}
   import silk.system.child_process {ChildProcess, ProcessError}
   import silk.system.child_process_native {OsChildProcess}
@@ -80,6 +87,7 @@ effect fn makeValObj(sym: &[u8], val: u8, readonly: bool) -> Object ! OutOfMemor
     local: false,
     readonly: readonly,
     seen: false,
+    exported: false,
   }
 }
 
@@ -100,6 +108,7 @@ effect fn makePtrObj(sym: &[u8], targetSym: &[u8]) -> Object ! OutOfMemoryError 
     local: false,
     readonly: false,
     seen: false,
+    exported: false,
   }
 }
 
@@ -116,14 +125,16 @@ effect fn makeSeenObj(sym: &[u8], tag: u8) -> Object ! OutOfMemoryError ? &mut A
     local: false,
     readonly: false,
     seen: true,
+    exported: false,
   }
 }
 
-static if Intrinsic.targetOperatingSystem() == "macos" && Intrinsic.targetArchitecture() == "aarch64" {
+static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
   effect fn expectNativeExitAndCodesign(binPath: &Path, expectedCode: i32) -> ()
-  ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  ! FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
     let mut proc = OsChildProcess.make()
-    let ok = match move run Effect.result(runAndCheckCodesign(binPath, expectedCode))
+    let codesign = run Path.make("/usr/bin/codesign")
+    let ok = match move run Effect.result(runAndCheckCodesign(binPath, &codesign, expectedCode))
       |> Effect.provideMut<ChildProcess>(&mut proc) {
       Result<bool, ProcessError | OutOfMemoryError>.Success {value} => value
       Result<bool, ProcessError | OutOfMemoryError>.Failure {error} => match move error {
@@ -137,18 +148,19 @@ static if Intrinsic.targetOperatingSystem() == "macos" && Intrinsic.targetArchit
     run Testing.expect(ok, "patched Apple Silicon Mach-O executes with expected code (no CS-cache SIGKILL) and passes codesign")
   }
 
-  effect fn runAndCheckCodesign(binPath: &Path, expectedCode: i32) -> bool
+  effect fn runAndCheckCodesign(binPath: &Path, codesign: &Path, expectedCode: i32) -> bool
   ! ProcessError | OutOfMemoryError ? &mut ChildProcess | &mut Allocator {
-    let runReq = run ChildProcess.requestBytes(Path.rawBytes(binPath))
-    let runRes = run ChildProcess.submit(move runReq)
+    let runReq = run ChildProcess.request(binPath)
+    let runRes = run ChildProcess.submit(&runReq)
     let code = Option<i32>.unwrapOr(ChildProcess.exitCode(&runRes), -1)
     if code != expectedCode { return false }
 
-    let mut csReq = run ChildProcess.request("/usr/bin/codesign")
+    let mut csReq = run ChildProcess.request(codesign)
     run ChildProcess.addArgument(&mut csReq, "--verify")
     run ChildProcess.addArgument(&mut csReq, "--strict")
+    run ChildProcess.addArgument(&mut csReq, "--deep")
     run ChildProcess.addArgumentBytes(&mut csReq, Path.rawBytes(binPath))
-    let csRes = run ChildProcess.submit(move csReq)
+    let csRes = run ChildProcess.submit(&csReq)
     return Option<i32>.unwrapOr(ChildProcess.exitCode(&csRes), -1) == 0
   }
 }
@@ -165,7 +177,8 @@ test effect fn patchesIncrementalMachOEndToEndWithCowCodesignAndChainedFixups() 
 effect fn machoIncClaims() -> ()
 ! LinkError | AArch64Unsupported | FileError | OutOfMemoryError | AssertionError<'static>
 ? &mut FileSystem | &mut Allocator {
-  let outPath = run Path.make("/tmp/silk_macho_incremental_unit_test_bin")
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/tmp"), b"silk-macho-incremental-")
+  let outPath = run Path.join(&root, "bin")
   let statePath = run MachOIncremental.statePathFor(&outPath)
   drop run Effect.result(FileSystem.removeFile(&outPath))
   drop run Effect.result(FileSystem.removeFile(&statePath))
@@ -195,8 +208,9 @@ effect fn machoIncClaims() -> ()
   // 1. Initial Full build (returns 40 + 2 = 42).
   let rFull = run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&prog1), &opts, &emptyDbg)
   run Testing.expect(rFull.mode == LinkMode.Full, "initial incremental Mach-O build performs Full link")
+  let generationA = run FileSystem.readFile(&outPath)
 
-  // Verify `.machostate` v2 sidecar round-trips losslessly.
+  // Verify `.machostate` v3 sidecar round-trips losslessly.
   let rawSt = run FileSystem.readFile(&statePath)
   let stRoundTripOk = match move run MachOIncremental.decodeState(Bytes.asSlice(&rawSt)) {
     Option<IncrementalState>.Some {value: st} => st.thunksCount == 3
@@ -204,9 +218,18 @@ effect fn machoIncClaims() -> ()
       && List<u64>.length(&st.dataPageLastOff) == u64.toUsize(st.dataSegPageCount)
     Option<IncrementalState>.None => false
   }
-  run Testing.expect(stRoundTripOk, ".machostate v2 sidecar round-trips chunk hashes and chained-fixup tails")
+  run Testing.expect(stRoundTripOk, ".machostate v3 sidecar round-trips chunk hashes and chained-fixup tails")
 
-  static if Intrinsic.targetOperatingSystem() == "macos" && Intrinsic.targetArchitecture() == "aarch64" {
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    let st = match move run MachOIncremental.decodeState(Bytes.asSlice(&rawSt)) {
+      Option<IncrementalState>.Some {value} => move value
+      Option<IncrementalState>.None => {
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+      }
+    }
+    let emptyPatches = List<FilePatch>.make()
+    let cloned = run HostRename.cloneAndPatchSigned(&outPath, List<FilePatch>.asSlice(&emptyPatches), st.csDataOff, st.csHashTableFileOff)
+    run Testing.expect(cloned.isSome(), "APFS clone path returns the refreshed CodeDirectory digest")
     run expectNativeExitAndCodesign(&outPath, 42)
   }
 
@@ -233,9 +256,16 @@ effect fn machoIncClaims() -> ()
   run Testing.expect(rPatch1.mode == LinkMode.Patched && rPatch1.patchedCount == usize.ONE,
     "same-size helper edit + in-place silk_seen update + removed dead function patches incrementally")
 
-  static if Intrinsic.targetOperatingSystem() == "macos" && Intrinsic.targetArchitecture() == "aarch64" {
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
     run expectNativeExitAndCodesign(&outPath, 52)
   }
+  let mut restoreBytes = run Bytes.copy(Path.rawBytes(&outPath))
+  run Bytes.append(&mut restoreBytes, b".restore")
+  let restore = run Path.fromBytes(Bytes.asSlice(&restoreBytes))
+  run FileSystem.writeFile(&restore, Bytes.asSlice(&generationA))
+  run MachOIncremental.publishStaged(&restore, &outPath)
+  let restored = run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&prog2), &opts, &emptyDbg)
+  run Testing.expect(restored.mode == LinkMode.Full, "same-size cross-generation restore cannot reuse a newer sidecar")
 
   // 4. Grow `silk_helper` past `bodyCap` (cold-append + 12-byte ARM64 thunk update) AND add a
   //    brand-new pointer-bearing `__DATA` global `silk_ptr_1 = &silk_target_1` (threaded into
@@ -259,10 +289,150 @@ effect fn machoIncClaims() -> ()
   run Testing.expect(rPatch2.mode == LinkMode.Patched && rPatch2.patchedCount == 2,
     "grown function relocation + thunk update + new chained-fixup __DATA pointer patches incrementally")
 
-  static if Intrinsic.targetOperatingSystem() == "macos" && Intrinsic.targetArchitecture() == "aarch64" {
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
     run expectNativeExitAndCodesign(&outPath, 97)
   }
+  let mut scalarProgram = Fragment.make()
+  let mut scalarMain = run emitHelperFn(b"silk_inc_main", 0, usize.ZERO)
+  scalarMain.exported = run Bytes.copy(b"main")
+  run List<Function>.append(&mut scalarProgram.functions, move scalarMain)
+  run List<Object>.append(&mut scalarProgram.objects, run makeValObj(b"silk_ptr_1", 0, false))
+  run List<Object>.append(&mut scalarProgram.objects, run makeValObj(b"silk_other_scalar", 0, false))
+  let scalarBytes = run scalarProgram.encode()
+  let scalar = run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&scalarBytes), &opts, &emptyDbg)
+  run Testing.expect(scalar.mode == LinkMode.Full, "pointer-to-scalar edits discard obsolete chained fixups")
+  let scalarStateBytes = run FileSystem.readFile(&statePath)
+  let scalarState = match move run MachOIncremental.decodeState(Bytes.asSlice(&scalarStateBytes)) {
+    Option<IncrementalState>.Some {value} => move value
+    Option<IncrementalState>.None => {
+      fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+    }
+  }
+  let oldObjects = List<IncObjRecord>.asSlice(&scalarState.objs)
+  let alignmentTarget = if oldObjects[0].vaddr % 32 != 0 { usize.ZERO } else { usize.ONE }
+  run Testing.expect(oldObjects[alignmentTarget].vaddr % 32 != 0,
+    "alignment regression starts from an address not aligned to 32 bytes")
+
+  let mut alignedProgram = Fragment.make()
+  let mut alignedMain = run emitHelperFn(b"silk_inc_main", 0, usize.ZERO)
+  alignedMain.exported = run Bytes.copy(b"main")
+  run List<Function>.append(&mut alignedProgram.functions, move alignedMain)
+  let mut alignedObject = run makeValObj(b"silk_ptr_1", 1, false)
+  alignedObject.alignment = if alignmentTarget == usize.ZERO { 32 } else { 8 }
+  run List<Object>.append(&mut alignedProgram.objects, move alignedObject)
+  let mut otherAligned = run makeValObj(b"silk_other_scalar", 0, false)
+  otherAligned.alignment = if alignmentTarget == usize.ONE { 32 } else { 8 }
+  run List<Object>.append(&mut alignedProgram.objects, move otherAligned)
+  let alignedBytes = run alignedProgram.encode()
+  let aligned = run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&alignedBytes), &opts, &emptyDbg)
+  let alignedStateBytes = run FileSystem.readFile(&statePath)
+  let alignedState = match move run MachOIncremental.decodeState(Bytes.asSlice(&alignedStateBytes)) {
+    Option<IncrementalState>.Some {value} => move value
+    Option<IncrementalState>.None => {
+      fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+    }
+  }
+  let objects = List<IncObjRecord>.asSlice(&alignedState.objs)
+  run Testing.expect(aligned.mode == LinkMode.Full && objects[alignmentTarget].vaddr % 32 == 0,
+    "increased object alignment forces a correctly aligned full layout")
+
+  let mut exportProgram = Fragment.make()
+  let mut exportMain = run emitHelperFn(b"silk_inc_main", 0, usize.ZERO)
+  exportMain.exported = run Bytes.copy(b"main")
+  run List<Function>.append(&mut exportProgram.functions, move exportMain)
+  let mut visibleObject = run makeValObj(b"silk_visible", 3, true)
+  visibleObject.exported = true
+  run List<Object>.append(&mut exportProgram.objects, move visibleObject)
+  let visibleBytes = run exportProgram.encode()
+  drop run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&visibleBytes), &opts, &emptyDbg)
+  let exportedObjects = List<Object>.asMutSlice(&mut exportProgram.objects)
+  exportedObjects[0].exported = false
+  let hiddenBytes = run exportProgram.encode()
+  let hidden = run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&hiddenBytes), &opts, &emptyDbg)
+  run Testing.expect(hidden.mode == LinkMode.Full, "removing an exported data symbol rebuilds the export trie")
+
+  let mut debugA = DebugLineMap.make()
+  let sourceA = run debugA.addFile(b"incremental.silk")
+  run debugA.addSymbol(b"silk_inc_main", sourceA, 16777217)
+  drop run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&hiddenBytes), &opts, &debugA)
+  let mut debugB = DebugLineMap.make()
+  let sourceB = run debugB.addFile(b"incremental.silk")
+  run debugB.addSymbol(b"silk_inc_main", sourceB, 33554433)
+  let debugChanged = run MachOIncremental.linkOrPatch(&outPath, Bytes.asSlice(&hiddenBytes), &opts, &debugB)
+  run Testing.expect(debugChanged.mode == LinkMode.Full, "changed debug declaration origins invalidate the no-edit skip")
 
   drop run Effect.result(FileSystem.removeFile(&outPath))
   drop run Effect.result(FileSystem.removeFile(&statePath))
+  run FileSystem.removeDirectory(&root)
+}
+
+effect fn emitCallingFn(symbol: &[u8], callee: &[u8], exported: &[u8]) -> Function
+! AArch64Unsupported | OutOfMemoryError ? &mut Allocator {
+  let mut function = run SsaFunction.make(symbol, 64)
+  function.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  function.setResult(Kind.integer(32))
+  let block = run function.newBlock()
+  function.startBlock(block)
+  let value = run function.call(callee, &[], Kind.integer(32))
+  run function.ret(value)
+  run function.finish()
+  return run AArch64Emit.emit(&function, symbol, exported)
+}
+
+test effect fn patchesMixedMachOOnlyWithStableNativeResolution() -> ()
+! LinkError | AArch64Unsupported | FileError | WriterError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  return run mixedClaims()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn mixedClaims() -> ()
+! LinkError | AArch64Unsupported | FileError | WriterError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/tmp"), b"silk-macho-mixed-")
+  let nativePath = run Path.join(&root, "native.o")
+  let output = run Path.join(&root, "bin")
+  let mut native = Fragment.make()
+  run List<Function>.append(&mut native.functions, run emitCallingFn(b"native_entry", b"silk_helper", b"native_entry"))
+  run List<Object>.append(&mut native.objects, run makePtrObj(b"native_silk_pointer", b"silk_helper"))
+  let nativeBytes = run native.encode()
+  let nativeObject = run AArch64MachOObject.pack(Bytes.asSlice(&nativeBytes), 0x000C0000)
+  run FileSystem.writeFile(&nativePath, Bytes.asSlice(&nativeObject))
+  let mut inputs = List<NativeLinkInput>.make()
+  run List<NativeLinkInput>.append(&mut inputs, NativeLinkInput.Object {
+    path: run Path.join(&root, "native.o"), memberName: Bytes.make(),
+  })
+  let mut options = LinkOptions.executable()
+  options.incremental = true
+  let debug = DebugLineMap.make()
+  let mut silkA = Fragment.make()
+  run List<Function>.append(&mut silkA.functions, run emitCallingFn(b"silk_inc_main", b"native_entry", b"main"))
+  run List<Function>.append(&mut silkA.functions, run emitHelperFn(b"silk_helper", 42, usize.ZERO))
+  let bytesA = run silkA.encode()
+  let preparedA = run MachOResolve.prepare(run MachOInput.fromAArch64Fragments(Bytes.asSlice(&bytesA), false),
+    List<NativeLinkInput>.asSlice(&inputs), b"", 0x000C0000)
+  let first = run MachOIncremental.linkOrPatchPrepared(&output, Bytes.asSlice(&bytesA), &options, &debug, &preparedA)
+  run Testing.expect(first.mode == LinkMode.Full, "initial mixed native input creates a complete image")
+  let mut silkB = Fragment.make()
+  run List<Function>.append(&mut silkB.functions, run emitCallingFn(b"silk_inc_main", b"native_entry", b"main"))
+  run List<Function>.append(&mut silkB.functions, run emitHelperFn(b"silk_helper", 50, usize.ZERO))
+  let bytesB = run silkB.encode()
+  let preparedB = run MachOResolve.prepare(run MachOInput.fromAArch64Fragments(Bytes.asSlice(&bytesB), false),
+    List<NativeLinkInput>.asSlice(&inputs), b"", 0x000C0000)
+  let changed = run MachOIncremental.linkOrPatchPrepared(&output, Bytes.asSlice(&bytesB), &options, &debug, &preparedB)
+  run Testing.expect(changed.mode == LinkMode.Patched, "same-size Silk code edits preserve mixed native resolution and unwind layout")
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    run expectNativeExitAndCodesign(&output, 50)
+  }
+  let mut changedOptions = LinkOptions.executable()
+  changedOptions.incremental = true
+  changedOptions.nativeFingerprintHigh = 1
+  let supplyChanged = run MachOIncremental.linkOrPatchPrepared(&output, Bytes.asSlice(&bytesB), &changedOptions, &debug, &preparedB)
+  run Testing.expect(supplyChanged.mode == LinkMode.Full, "changed SDK supply digests invalidate mixed input state")
+  run FileSystem.removeFile(&nativePath)
+  run FileSystem.removeFile(&output)
+  run MachOIncremental.discardState(&output)
+  run FileSystem.removeDirectory(&root)
 }

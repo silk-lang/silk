@@ -1,0 +1,526 @@
+//! Objective-C section placement, coalescing, image metadata, and ARM64 message-send stubs.
+
+import backend.AArch64Encode
+import driver.MachOInput
+import driver.MachOInput {InputUnit, InputSection, InputSymbol, InputReloc, SectionKind, LinkError}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.collections.slice {Slice}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn prefix(value: &[u8], start: &[u8]) -> bool {
+  return value.length >= start.length && equal(Slice.view<u8>(value, 0, start.length), start)
+}
+
+/// Returns the Darwin output segment, keeping runtime-mutated Objective-C metadata writable.
+pub fn classifySegment(segment: &[u8], name: &[u8]) -> &'static [u8] {
+  if equal(name, b"__objc_methname") || equal(name, b"__objc_classname")
+    || equal(name, b"__objc_methtype") || equal(name, b"__objc_methlist")
+    || equal(name, b"__objc_stubs") { return b"__TEXT" }
+  if equal(name, b"__objc_classlist") || equal(name, b"__objc_nlclslist")
+    || equal(name, b"__objc_catlist") || equal(name, b"__objc_nlcatlist")
+    || equal(name, b"__objc_protolist") || equal(name, b"__cfstring")
+    || equal(name, b"__objc_imageinfo") { return b"__DATA_CONST" }
+  if prefix(name, b"__objc_") { return b"__DATA" }
+  if equal(segment, b"__TEXT") { return b"__TEXT" }
+  if equal(name, b"__const") || equal(name, b"__mod_init_func") { return b"__DATA_CONST" }
+  return b"__DATA"
+}
+
+/// Returns the record size of runtime-scanned tables that cannot contain inter-unit holes.
+pub fn pointerStride(name: &[u8]) -> u64 {
+  if equal(name, b"__cfstring") { return 32 }
+  if equal(name, b"__objc_classlist") || equal(name, b"__objc_nlclslist")
+    || equal(name, b"__objc_selrefs") || equal(name, b"__objc_classrefs")
+    || equal(name, b"__objc_superrefs") || equal(name, b"__objc_protorefs")
+    || equal(name, b"__objc_catlist") || equal(name, b"__objc_nlcatlist")
+    || equal(name, b"__objc_protolist") { return 8 }
+  return 0
+}
+
+struct Cut {
+  section: usize,
+  start: u64,
+  end: u64,
+  targetSection: usize,
+  targetOffset: u64,
+  discardSymbols: bool,
+}
+
+fn containing(cuts: &[Cut], section: usize, offset: u64) -> usize {
+  let mut i = usize.ZERO
+  while i < cuts.length {
+    if cuts[i].section == section && offset >= cuts[i].start && offset < cuts[i].end { return i }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+fn shifted(cuts: &[Cut], section: usize, offset: u64) -> u64 {
+  let mut removed: u64 = 0
+  let mut i = usize.ZERO
+  while i < cuts.length {
+    if cuts[i].section == section && cuts[i].end <= offset {
+      removed = removed + cuts[i].end - cuts[i].start
+    }
+    i = i + usize.ONE
+  }
+  return offset - removed
+}
+
+struct Address { section: usize, offset: u64 }
+
+fn remap(cuts: &[Cut], section: usize, offset: u64) -> Address {
+  let at = containing(cuts, section, offset)
+  if at == usize.MAX { return Address {section: section, offset: shifted(cuts, section, offset)} }
+  let cut = &cuts[at]
+  return Address {
+    section: cut.targetSection,
+    offset: shifted(cuts, cut.targetSection, cut.targetOffset + offset - cut.start),
+  }
+}
+
+effect fn collectWeakCuts(unit: &InputUnit, cuts: &mut List<Cut>) -> ()
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let symbols = List<InputSymbol>.asSlice(&unit.symbols)
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  let mut i = usize.ZERO
+  while i < symbols.length {
+    let symbol = &symbols[i]
+    if !symbol.weak || !symbol.privateExtern || symbol.local || symbol.common {
+      i = i + usize.ONE
+      continue
+    }
+    let mut winner = i
+    let mut j = usize.ZERO
+    while j < symbols.length {
+      let other = &symbols[j]
+      if !other.local && !other.common && equal(Bytes.asSlice(&other.name), Bytes.asSlice(&symbol.name)) {
+        if !other.weak {
+          winner = j
+          break
+        }
+        if j < winner { winner = j }
+      }
+      j = j + usize.ONE
+    }
+    if winner != i && (symbols[winner].section != symbol.section || symbols[winner].offset != symbol.offset) {
+      let section = &sections[symbol.section]
+      let mut end = symbol.offset + symbol.size
+      if symbol.size == 0 {
+        end = section.memSize
+        j = usize.ZERO
+        while j < symbols.length {
+          if symbols[j].section == symbol.section && symbols[j].offset > symbol.offset && symbols[j].offset < end {
+            end = symbols[j].offset
+          }
+          j = j + usize.ONE
+        }
+      }
+      if end > section.memSize || end <= symbol.offset {
+        return run MachOInput.linkError(b"invalid coalesced Objective-C atom extent")
+      }
+      let old = containing(List<Cut>.asSlice(&cuts.*), symbol.section, symbol.offset)
+      if old == usize.MAX {
+        run List<Cut>.append(&mut cuts.*, Cut {
+          section: symbol.section, start: symbol.offset, end: end,
+          targetSection: symbols[winner].section, targetOffset: symbols[winner].offset, discardSymbols: true,
+        })
+      }
+    }
+    i = i + usize.ONE
+  }
+}
+
+fn read32(data: &[u8], offset: usize) -> u64 {
+  return u8.toU64(data[offset]) | u64.shiftLeft(u8.toU64(data[offset + 1]), 8)
+    | u64.shiftLeft(u8.toU64(data[offset + 2]), 16) | u64.shiftLeft(u8.toU64(data[offset + 3]), 24)
+}
+
+effect fn collectImageInfo(unit: &mut InputUnit, cuts: &mut List<Cut>) -> ()
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let sections = List<InputSection>.asMutSlice(&mut unit.sections)
+  let mut first = usize.MAX
+  let mut flags: u64 = 0
+  let mut i = usize.ZERO
+  while i < sections.length {
+    let section = &sections[i]
+    if !equal(Bytes.asSlice(&section.name), b"__objc_imageinfo") {
+      i = i + usize.ONE
+      continue
+    }
+    if Bytes.length(&section.data) != 8 || section.memSize != 8 || List<InputReloc>.length(&section.relocs) != usize.ZERO {
+      return run MachOInput.linkError(b"Objective-C imageinfo must be one unrelocated 8-byte record")
+    }
+    let data = Bytes.asSlice(&section.data)
+    let incoming = read32(data, 4)
+    if read32(data, 0) != 0 || (incoming & 6) != 0 {
+      return run MachOInput.linkError(b"unsupported Objective-C imageinfo ABI or garbage collection")
+    }
+    if first == usize.MAX {
+      first = i
+      flags = incoming
+    }
+    else {
+      // A zero Swift ABI field denotes a non-Swift object and does not constrain Swift inputs.
+      // Category-class-properties is promised only when every object has the extended layout.
+      let swift = flags & 0x00FFFF00
+      let incomingSwift = incoming & 0x00FFFF00
+      if ((flags ^ incoming) & 0xFF000020) != 0
+        || (swift != 0 && incomingSwift != 0 && swift != incomingSwift) {
+        return run MachOInput.linkError(b"incompatible Objective-C imageinfo flags")
+      }
+      flags = ((flags | incoming) & 0xFFFFFFBF) | (flags & incoming & 64)
+      run List<Cut>.append(&mut cuts.*, Cut {
+        section: i, start: 0, end: 8, targetSection: first, targetOffset: 0, discardSymbols: false,
+      })
+    }
+    i = i + usize.ONE
+  }
+  if first != usize.MAX { AArch64Encode.patchU32(&mut sections[first].data, 4, flags) }
+}
+
+effect fn compact(unit: &mut InputUnit, cuts: &[Cut]) -> ()
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if cuts.length == usize.ZERO { return () }
+  let sections = List<InputSection>.asMutSlice(&mut unit.sections)
+  let mut s = usize.ZERO
+  while s < sections.length {
+    let section = &mut sections[s]
+    let mut r = usize.ZERO
+    while r < List<InputReloc>.length(&section.relocs) {
+      let rel = &mut List<InputReloc>.asMutSlice(&mut section.relocs)[r]
+      if containing(cuts, s, rel.offset) != usize.MAX {
+        drop rel
+        let removed = List<InputReloc>.remove(&mut section.relocs, r)
+        drop removed
+        continue
+      }
+      rel.offset = shifted(cuts, s, rel.offset)
+      if rel.targetLocal {
+        let address = remap(cuts, rel.localSection, rel.localOffset)
+        rel.localSection = address.section
+        rel.localOffset = address.offset
+      }
+      if rel.subtractLocalSection != usize.MAX {
+        let address = remap(cuts, rel.subtractLocalSection, rel.subtractLocalOffset)
+        rel.subtractLocalSection = address.section
+        rel.subtractLocalOffset = address.offset
+      }
+      r = r + usize.ONE
+    }
+    let newSize = shifted(cuts, s, section.memSize)
+    if newSize != section.memSize {
+      let data = Bytes.asMutSlice(&mut section.data)
+      let mut source = usize.ZERO
+      let mut destination = usize.ZERO
+      while source < data.length {
+        if containing(cuts, s, usize.toU64(source)) == usize.MAX {
+          if destination != source { data[destination] = data[source] }
+          destination = destination + usize.ONE
+        }
+        source = source + usize.ONE
+      }
+      drop data
+      Bytes.truncate(&mut section.data, destination)
+      section.memSize = newSize
+    }
+    s = s + usize.ONE
+  }
+  let mut i = usize.ZERO
+  while i < List<InputSymbol>.length(&unit.symbols) {
+    let symbol = &mut List<InputSymbol>.asMutSlice(&mut unit.symbols)[i]
+    let at = containing(cuts, symbol.section, symbol.offset)
+    if at != usize.MAX && cuts[at].discardSymbols {
+      drop symbol
+      let removed = List<InputSymbol>.remove(&mut unit.symbols, i)
+      drop removed
+      continue
+    }
+    let address = remap(cuts, symbol.section, symbol.offset)
+    symbol.section = address.section
+    symbol.offset = address.offset
+    i = i + usize.ONE
+  }
+}
+
+fn relocation(offset: u64, kind: u64, section: usize, target: u64) -> InputReloc {
+  return InputReloc {
+    offset: offset, relType: kind, addend: 0, targetLocal: true,
+    localSection: section, localOffset: target, symbol: Bytes.make(),
+    subtractSymbol: Bytes.make(), subtractLocalSection: usize.MAX, subtractLocalOffset: 0,
+  }
+}
+
+effect fn section(name: &[u8], segment: &[u8], alignment: u64, flags: u64) -> InputSection
+! OutOfMemoryError ? &mut Allocator {
+  return InputSection {
+    kind: if flags & 0x80000400 != 0 { SectionKind.Text }
+      else if equal(segment, b"__TEXT") { SectionKind.Const } else { SectionKind.Data },
+    name: run Bytes.copy(name), segment: run Bytes.copy(segment), alignment: alignment,
+    flags: flags, data: Bytes.make(), memSize: 0, relocs: List<InputReloc>.make(),
+  }
+}
+
+struct Reference {
+  name: Bytes,
+  section: usize,
+  offset: u64,
+}
+
+fn findReference(refs: &[Reference], name: &[u8]) -> usize {
+  let mut i = usize.ZERO
+  while i < refs.length {
+    if equal(Bytes.asSlice(&refs[i].name), name) { return i }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+fn defined(unit: &InputUnit, name: &[u8]) -> bool {
+  let symbols = List<InputSymbol>.asSlice(&unit.symbols)
+  let mut i = usize.ZERO
+  while i < symbols.length {
+    if !symbols[i].local && equal(Bytes.asSlice(&symbols[i].name), name) { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn collectStubNames(unit: &InputUnit) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let mut names = List<Bytes>.make()
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  let mut s = usize.ZERO
+  while s < sections.length {
+    let relocs = List<InputReloc>.asSlice(&sections[s].relocs)
+    let mut r = usize.ZERO
+    while r < relocs.length {
+      let name = Bytes.asSlice(&relocs[r].symbol)
+      if !relocs[r].targetLocal && (prefix(name, b"_objc_msgSend$") || prefix(name, b"_objc_msgSendClass$"))
+        && !defined(unit, name) {
+        let entries = List<Bytes>.asSlice(&names)
+        let mut i = usize.ZERO
+        while i < entries.length && !equal(Bytes.asSlice(&entries[i]), name) { i = i + usize.ONE }
+        if i == entries.length { run List<Bytes>.append(&mut names, run Bytes.copy(name)) }
+      }
+      r = r + usize.ONE
+    }
+    s = s + usize.ONE
+  }
+  let undefineds = List<Bytes>.asSlice(&unit.undefineds)
+  let mut u = usize.ZERO
+  while u < undefineds.length {
+    let name = Bytes.asSlice(&undefineds[u])
+    if (prefix(name, b"_objc_msgSend$") || prefix(name, b"_objc_msgSendClass$")) && !defined(unit, name) {
+      let entries = List<Bytes>.asSlice(&names)
+      let mut i = usize.ZERO
+      while i < entries.length && !equal(Bytes.asSlice(&entries[i]), name) { i = i + usize.ONE }
+      if i == entries.length { run List<Bytes>.append(&mut names, run Bytes.copy(name)) }
+    }
+    u = u + usize.ONE
+  }
+  return move names
+}
+
+fn target(unit: &InputUnit, rel: &InputReloc) -> Address {
+  if rel.targetLocal { return Address {section: rel.localSection, offset: rel.localOffset} }
+  let symbols = List<InputSymbol>.asSlice(&unit.symbols)
+  let mut i = usize.ZERO
+  while i < symbols.length {
+    if equal(Bytes.asSlice(&symbols[i].name), Bytes.asSlice(&rel.symbol)) {
+      return Address {section: symbols[i].section, offset: symbols[i].offset}
+    }
+    i = i + usize.ONE
+  }
+  return Address {section: usize.MAX, offset: 0}
+}
+
+effect fn existingReferences(unit: &InputUnit, selectors: &mut List<Reference>, classes: &mut List<Reference>) -> ()
+! OutOfMemoryError ? &mut Allocator {
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  let mut s = usize.ZERO
+  while s < sections.length {
+    let selrefs = equal(Bytes.asSlice(&sections[s].name), b"__objc_selrefs")
+    let classrefs = equal(Bytes.asSlice(&sections[s].name), b"__objc_classrefs")
+    if !selrefs && !classrefs {
+      s = s + usize.ONE
+      continue
+    }
+    let relocs = List<InputReloc>.asSlice(&sections[s].relocs)
+    let mut r = usize.ZERO
+    while r < relocs.length {
+      let rel = &relocs[r]
+      if rel.relType != MachOInput.rAbs64() || rel.addend != 0 {
+        r = r + usize.ONE
+        continue
+      }
+      if classrefs && !rel.targetLocal && prefix(Bytes.asSlice(&rel.symbol), b"_OBJC_CLASS_$_") {
+        let name = Bytes.asSlice(&rel.symbol)
+        if findReference(List<Reference>.asSlice(&classes.*), name) == usize.MAX {
+          run List<Reference>.append(&mut classes.*, Reference {name: run Bytes.copy(name), section: s, offset: rel.offset})
+        }
+      }
+      if selrefs {
+        let address = target(unit, rel)
+        if address.section < sections.length
+          && address.offset < usize.toU64(Bytes.length(&sections[address.section].data)) {
+          let data = Bytes.asSlice(&sections[address.section].data)
+          let start = u64.toUsize(address.offset)
+          let mut end = start
+          while end < data.length && data[end] != 0 { end = end + usize.ONE }
+          if end < data.length {
+            let name = Slice.view<u8>(data, start, end - start)
+            if findReference(List<Reference>.asSlice(&selectors.*), name) == usize.MAX {
+              run List<Reference>.append(&mut selectors.*, Reference {name: run Bytes.copy(name), section: s, offset: rel.offset})
+            }
+          }
+        }
+      }
+      r = r + usize.ONE
+    }
+    s = s + usize.ONE
+  }
+}
+
+effect fn loadReference(stubs: &mut InputSection, reg: u8, sectionIndex: usize, offset: u64) -> ()
+! OutOfMemoryError ? &mut Allocator {
+  let site = usize.toU64(Bytes.length(&stubs.data))
+  let _adrp = run AArch64Encode.adrp(&mut stubs.data, reg)
+  run AArch64Encode.ldr64Imm(&mut stubs.data, reg, reg, 0)
+  run List<InputReloc>.append(&mut stubs.relocs, relocation(site, MachOInput.rPage21(), sectionIndex, offset))
+  run List<InputReloc>.append(&mut stubs.relocs, relocation(site + 4, MachOInput.rPageOff12(), sectionIndex, offset))
+}
+
+/// Index of the delimiter preceding Clang's canonical class symbol, or the length if absent.
+pub fn classDelimiter(stub: &[u8]) -> usize {
+  let mut at: usize = 19
+  while at < stub.length && stub[at] != 36 { at = at + usize.ONE }
+  return at
+}
+
+effect fn synthesize(unit: &mut InputUnit) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let names = run collectStubNames(&unit.*)
+  if List<Bytes>.length(&names) == usize.ZERO { return () }
+  let base = List<InputSection>.length(&unit.sections)
+  let mut stubs = run section(b"__objc_stubs", b"__TEXT", 32, 0x80000400)
+  let mut methods = run section(b"__objc_methname", b"__TEXT", 1, 2)
+  // Match Clang's NO_DEAD_STRIP reference tables; selectors are literal pointers, classes are regular data.
+  let mut selectors = run section(b"__objc_selrefs", b"__DATA", 8, 0x10000005)
+  let mut classes = run section(b"__objc_classrefs", b"__DATA", 8, 0x10000000)
+  let mut selectorRefs = List<Reference>.make()
+  let mut classRefs = List<Reference>.make()
+  run existingReferences(&unit.*, &mut selectorRefs, &mut classRefs)
+  let entries = List<Bytes>.asSlice(&names)
+  let mut i = usize.ZERO
+  while i < entries.length {
+    let name = Bytes.asSlice(&entries[i])
+    let classSend = prefix(name, b"_objc_msgSendClass$")
+    let start: usize = if classSend { 19 } else { 14 }
+    let mut end = name.length
+    if classSend {
+      end = classDelimiter(name)
+      if end == name.length || end + usize.ONE == name.length {
+        return run MachOInput.linkError(b"malformed Objective-C class message-send symbol")
+      }
+    }
+    if end == start { return run MachOInput.linkError(b"empty Objective-C message selector") }
+    let selector = Slice.view<u8>(name, start, end - start)
+    let mut sel = findReference(List<Reference>.asSlice(&selectorRefs), selector)
+    if sel == usize.MAX {
+      let methodOffset = usize.toU64(Bytes.length(&methods.data))
+      run Bytes.append(&mut methods.data, selector)
+      run Bytes.append(&mut methods.data, b"\0")
+      let offset = usize.toU64(Bytes.length(&selectors.data))
+      run AArch64Encode.u64Le(&mut selectors.data, 0)
+      run List<InputReloc>.append(&mut selectors.relocs, relocation(offset, MachOInput.rAbs64(), base + 1, methodOffset))
+      sel = List<Reference>.length(&selectorRefs)
+      run List<Reference>.append(&mut selectorRefs, Reference {name: run Bytes.copy(selector), section: base + 2, offset: offset})
+    }
+    let stubOffset = usize.toU64(Bytes.length(&stubs.data))
+    if classSend {
+      let className = Slice.view<u8>(name, end + usize.ONE, name.length - end - usize.ONE)
+      if !prefix(className, b"_OBJC_CLASS_$_") || className.length == 14 {
+        return run MachOInput.linkError(b"Objective-C class message-send symbol has no canonical class operand")
+      }
+      let mut cls = findReference(List<Reference>.asSlice(&classRefs), className)
+      if cls == usize.MAX {
+        let offset = usize.toU64(Bytes.length(&classes.data))
+        run AArch64Encode.u64Le(&mut classes.data, 0)
+        let mut rel = relocation(offset, MachOInput.rAbs64(), usize.ZERO, 0)
+        rel.targetLocal = false
+        rel.symbol = run Bytes.copy(className)
+        run List<InputReloc>.append(&mut classes.relocs, move rel)
+        cls = List<Reference>.length(&classRefs)
+        run List<Reference>.append(&mut classRefs, Reference {name: run Bytes.copy(className), section: base + 3, offset: offset})
+      }
+      let reference = &List<Reference>.asSlice(&classRefs)[cls]
+      run loadReference(&mut stubs, 0, reference.section, reference.offset)
+    }
+    let reference = &List<Reference>.asSlice(&selectorRefs)[sel]
+    run loadReference(&mut stubs, 1, reference.section, reference.offset)
+    let site = usize.toU64(Bytes.length(&stubs.data))
+    let _adrp = run AArch64Encode.adrp(&mut stubs.data, 16)
+    run AArch64Encode.ldr64Imm(&mut stubs.data, 16, 16, 0)
+    let mut page = relocation(site, MachOInput.rGotLoadPage21(), usize.ZERO, 0)
+    page.targetLocal = false
+    page.symbol = run Bytes.copy(b"_objc_msgSend")
+    run List<InputReloc>.append(&mut stubs.relocs, move page)
+    let mut low = relocation(site + 4, MachOInput.rGotLoadPageOff12(), usize.ZERO, 0)
+    low.targetLocal = false
+    low.symbol = run Bytes.copy(b"_objc_msgSend")
+    run List<InputReloc>.append(&mut stubs.relocs, move low)
+    run AArch64Encode.br(&mut stubs.data, 16)
+    while usize.toU64(Bytes.length(&stubs.data)) < stubOffset + 32 { run AArch64Encode.brk(&mut stubs.data, 1) }
+    run List<InputSymbol>.append(&mut unit.symbols, InputSymbol {
+      name: run Bytes.copy(name), section: base, offset: stubOffset, size: 32, alignment: 32,
+      isFunc: true, isTls: false, weak: false, exported: false, privateExtern: true, local: false, common: false,
+    })
+    i = i + usize.ONE
+  }
+  stubs.memSize = usize.toU64(Bytes.length(&stubs.data))
+  methods.memSize = usize.toU64(Bytes.length(&methods.data))
+  selectors.memSize = usize.toU64(Bytes.length(&selectors.data))
+  classes.memSize = usize.toU64(Bytes.length(&classes.data))
+  run List<InputSection>.append(&mut unit.sections, move stubs)
+  run List<InputSection>.append(&mut unit.sections, move methods)
+  run List<InputSection>.append(&mut unit.sections, move selectors)
+  run List<InputSection>.append(&mut unit.sections, move classes)
+}
+
+/// Prepares the selected, append-merged input once, before final symbol resolution and layout.
+pub effect fn prepare(unit: &mut InputUnit) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut cuts = List<Cut>.make()
+  run collectWeakCuts(&unit.*, &mut cuts)
+  run collectImageInfo(&mut unit.*, &mut cuts)
+  run compact(&mut unit.*, List<Cut>.asSlice(&cuts))
+  let sections = List<InputSection>.asMutSlice(&mut unit.sections)
+  let mut i = usize.ZERO
+  while i < sections.length {
+    if equal(Bytes.asSlice(&sections[i].name), b"__objc_stubs") {
+      sections[i].alignment = 32
+      sections[i].flags = 0x80000400
+      sections[i].kind = SectionKind.Text
+    }
+    let stride = pointerStride(Bytes.asSlice(&sections[i].name))
+    if stride != 0 && (sections[i].memSize % stride != 0
+      || usize.toU64(Bytes.length(&sections[i].data)) != sections[i].memSize) {
+      return run MachOInput.linkError(b"Objective-C pointer table contains a partial record")
+    }
+    i = i + usize.ONE
+  }
+  drop sections
+  return run synthesize(&mut unit.*)
+}

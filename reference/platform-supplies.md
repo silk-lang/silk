@@ -60,7 +60,10 @@ GNU/Linux. When linking through Clang, the compiler passes it the target triple.
 link through Clang uses the `ld.lld` beside it; a macOS link through Clang against Silk's
 libSystem stub, or for another architecture or host, uses `ld64.lld`, and a native one against
 an SDK uses Apple's `ld`. A Windows link passes `/Brepro`, so its image carries a content hash
-in place of the link time. An explicit supply's `linker` wins over automatic tool selection.
+in place of the link time. An explicit supply's `linker` selects the external linker when one is
+needed. Direct Mach-O links validate the declared supply without invoking its linker. When Clang
+compiles native sources for a final direct link, its target runtime archive supplies compiler
+builtins such as macOS availability checks; only referenced members enter the image.
 The link stamp covers the supply's root, linker, deployment and the digests of the SDK files it
 read, so a replaced SDK relinks.
 

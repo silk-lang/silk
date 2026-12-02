@@ -209,7 +209,14 @@ Commands select settings through `Compilation`; built-in commands expose `--targ
 `--optimization none|speed|size`, `--release`, and `--debug`. The default is host-target development:
 unoptimized with debug information. Release selects speed with debug information disabled unless
 explicitly requested. Requests carry the complete normalized profile, using kebab-case schema keys.
-`backend` selects LLVM or the direct WebAssembly backend. Preview 2 components also need wasm-tools.
+`backend` selects LLVM or a direct backend for the target. Preview 2 components also need wasm-tools.
+On `aarch64-apple-darwin`, direct builds write Mach-O objects and indexed static archives.
+The direct linker builds executables and shared libraries for macOS 12 and newer. An explicit
+earlier deployment or a function-order file selects the platform linker before the link starts;
+an error from the direct linker does not trigger a retry with the platform linker.
+Native source inputs still require Clang, and named libraries and frameworks use the declared
+search paths and resolved SDK. Entitlements signing requires a Darwin host; signing failure
+leaves the previous output in place.
 The `SILK_SSA_SKIP` environment variable, a comma-separated list of the direct backend's pass
 names, leaves those passes out of a direct build so a developer can find the pass behind a
 miscompile; an unknown name fails the build with the list of names, and an LLVM build ignores the

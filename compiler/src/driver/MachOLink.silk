@@ -1,22 +1,11 @@
-//! In-process macOS ARM64 (`aarch64-apple-darwin`) direct Mach-O (`MH_EXECUTE`) linker and
-//! pure-Silk ad-hoc SHA-256 code signer.
+//! Links Apple Silicon executables and shared libraries and embeds an ad-hoc SHA-256 signature.
 //!
-//! # When to use
-//! Links Silk [`AArch64Object.Fragment`] streams directly from memory against built-in
-//! `/usr/lib/libSystem.B.dylib` (from [`DarwinLink.libSystem`]) and optional SDK `.tbd` stubs into
-//! a directly runnable Apple Silicon `MH_EXECUTE` binary — with zero `clang`, `ld`, `dsymutil`, or
-//! `codesign` subprocesses on pure-Silk builds.
+//! [`linkWithOptions`] consumes Silk fragments; [`linkPrepared`] also accepts native objects,
+//! selected archive members and dylibs resolved against the target SDK. Both lay out the image
+//! on 16 KiB segment boundaries, write the exports and chained fixups, and record the deployment
+//! and SDK from [`LinkOptions`].
 //!
 //! # Details
-//! - Emits 16 KB (`0x4000`) aligned segments: `__PAGEZERO` (4 GB), `__TEXT` (`__text`, `__stubs`,
-//!   `__const`), `__DATA_CONST` (`__got`), `__DATA` (`__data`, `__thread_vars`, `__thread_data`,
-//!   `__silk_frames`, `__silk_seen`), optional `__DWARF` (`__debug_line`, `__debug_info`,
-//!   `__debug_abbrev`, `__debug_str`), and `__LINKEDIT`.
-//! - Encodes `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64_OFFSET` format 6),
-//!   `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER` (`/usr/lib/dyld`),
-//!   `LC_UUID`, `LC_BUILD_VERSION` (macOS 14.0), `LC_SOURCE_VERSION`, `LC_MAIN`, `LC_LOAD_DYLIB`
-//!   (`/usr/lib/libSystem.B.dylib`), and pure-Silk SHA-256 `LC_CODE_SIGNATURE`
-//!   (`CSMAGIC_EMBEDDED_SIGNATURE` + `CSMAGIC_CODEDIRECTORY` v`0x20400`, `CS_ADHOC | CS_LINKER_SIGNED`).
 //! - When `LinkOptions.incremental` is true, reserves 12-byte fixed Silk call thunks, padded
 //!   function slots, `__text`/`__const`/`__data` headroom, and pre-allocated chained-fixup page
 //!   entries covering the entire `__DATA` headroom so [`MachOIncremental`] can patch binaries in
@@ -26,6 +15,11 @@ import backend.AArch64Encode
 import driver.MachODebug
 import driver.MachODebug {DebugLineMap, DwarfSections, FunctionDebugSpan}
 import driver.MachOInput
+import driver.MachOResolve
+import driver.MachOChainImports
+import driver.MachOExports
+import driver.MachOImageLayout
+import driver.MachOUnwind
 import driver.MachOInput {
   InputReloc,
   InputSection,
@@ -65,6 +59,19 @@ pub struct LinkOptions {
   pub identifier: Bytes,
   /// Optional additional TAPI v4 `.tbd` stub texts loaded alongside `/usr/lib/libSystem.B.dylib`.
   pub extraTbdTexts: List<Bytes>,
+  /// Emit an `MH_DYLIB` without an executable entry point.
+  pub shared: bool,
+  /// Logical dylib install name, independent of staging paths.
+  pub installName: Bytes,
+  /// Packed macOS minimum deployment version.
+  pub deploymentVersion: u32,
+  /// Packed SDK version recorded in `LC_BUILD_VERSION`.
+  pub sdkVersion: u32,
+  /// Ordered runtime library search paths.
+  pub rpaths: List<Bytes>,
+  /// Native input fingerprint used by incremental validation.
+  pub nativeFingerprintHigh: u64,
+  pub nativeFingerprintLow: u64,
 }
 
 impl LinkOptions {
@@ -74,6 +81,13 @@ impl LinkOptions {
       incremental: false,
       identifier: Bytes.make(),
       extraTbdTexts: List<Bytes>.make(),
+      shared: false,
+      installName: Bytes.make(),
+      deploymentVersion: 0x000C0000,
+      sdkVersion: 0x000C0000,
+      rpaths: List<Bytes>.make(),
+      nativeFingerprintHigh: 0,
+      nativeFingerprintLow: 0,
     }
   }
 }
@@ -121,6 +135,8 @@ pub struct IncFuncRecord {
   pub silkFrameFileOff: u64,
   /// Chained-fixup `next` 4-byte stride preserved at `silkFrameFileOff`.
   pub silkFrameNextStride: u64,
+  /// File offset of this function's `n_value` in the final symbol table.
+  pub symtabValueFileOff: u64,
 }
 
 /// Tracked placement and digest of one Silk data object in an incremental-ready `MH_EXECUTE` binary.
@@ -143,6 +159,10 @@ pub struct IncObjRecord {
   pub isFramed: bool,
   /// True for `__silk_seen` test-coverage records.
   pub isSeen: bool,
+  /// Whether the object's image contains pointer relocations.
+  pub hasPointers: bool,
+  /// Whether the object belongs to read-only storage.
+  pub isConst: bool,
 }
 
 /// Resolved address entry for every global symbol in an incremental-ready `MH_EXECUTE` binary.
@@ -173,6 +193,11 @@ pub struct IncrementalState {
   pub inputsHashLow: u64,
   /// Exact byte size of the linked Mach-O executable.
   pub binarySize: u64,
+  /// SHA-256 digest of the complete code-directory blob.
+  pub cdHash: [u8; 32],
+  /// Definition and visibility fingerprint checked before incremental patching.
+  pub symbolHashHigh: u64,
+  pub symbolHashLow: u64,
   /// Base virtual address of the 12-byte Silk thunk table inside `__TEXT,__text`.
   pub thunksVaddr: u64,
   /// Base file offset of the 12-byte Silk thunk table.
@@ -284,21 +309,6 @@ effect fn writeU64Be(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mu
   return run writeU32Be(&mut out.*, value & 0xFFFFFFFF)
 }
 
-effect fn writeUleb128(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
-  let mut v = value
-  while true {
-    let mut b = u64.wrappingToU8(v & 0x7F)
-    v = u64.shiftRight(v, 7)
-    if v != 0 {
-      b = b | 0x80
-      run AArch64Encode.byte(&mut out.*, b)
-    } else {
-      run AArch64Encode.byte(&mut out.*, b)
-      return ()
-    }
-  }
-}
-
 effect fn writeFixed16(out: &mut Bytes, text: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   let mut i = usize.ZERO
   while i < 16 {
@@ -311,9 +321,12 @@ effect fn writeFixed16(out: &mut Bytes, text: &[u8]) -> () ! OutOfMemoryError ? 
 
 /// Patches an ARM64 `b` or `bl` instruction at `at` (located at virtual address `instrVa`) to
 /// branch to `targetVa`.
-pub fn patchBranch26Va(buf: &mut Bytes, at: usize, instrVa: u64, targetVa: u64) -> () {
+pub effect fn patchBranch26Va(buf: &mut Bytes, at: usize, instrVa: u64, targetVa: u64) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
   let orig = readU32Le(Bytes.asSlice(&buf.*), at)
   let delta = u64.wrappingToI64(targetVa) - u64.wrappingToI64(instrVa)
+  if (delta & 3) != 0 || delta < -134217728 || delta > 134217724 {
+    return run MachOInput.linkError(b"ARM64 BRANCH26 target is outside aligned 128 MiB reach")
+  }
   let imm26 = u32.bitAnd(i64.wrappingToU32(i64.shiftRight(delta, 2)), 0x03FFFFFF)
   let word = (orig & 0xFC000000) | imm26
   AArch64Encode.patchU32(&mut buf.*, at, u32.toU64(word))
@@ -342,15 +355,16 @@ pub fn relaxGotLdrToAdd12(buf: &mut Bytes, at: usize, targetVa: u64) -> () {
 
 /// Emits a 12-byte ARM64 thunk at `buf` (located at `thunkVa`) jumping to `targetVa`:
 /// uses `b target; brk #0; brk #0` when within `±128 MB`, else `adrp x16; add x16; br x16`.
-pub effect fn emitThunk12(buf: &mut Bytes, thunkVa: u64, targetVa: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+pub effect fn emitThunk12(buf: &mut Bytes, thunkVa: u64, targetVa: u64) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
   let delta = u64.wrappingToI64(targetVa) - u64.wrappingToI64(thunkVa)
   if delta >= -134217728 && delta <= 134217724 && (delta & 3) == 0 {
     let bAt = run AArch64Encode.b(&mut buf.*)
-    patchBranch26Va(&mut buf.*, bAt, thunkVa, targetVa)
+    run patchBranch26Va(&mut buf.*, bAt, thunkVa, targetVa)
     run AArch64Encode.brk(&mut buf.*, 0)
     return run AArch64Encode.brk(&mut buf.*, 0)
   }
   let x16 = AArch64Encode.x16()
+  run checkAdrpReach(thunkVa, targetVa)
   let pAt = run AArch64Encode.adrp(&mut buf.*, x16)
   let oAt = Bytes.length(&buf.*)
   run AArch64Encode.addImm(&mut buf.*, true, x16, x16, 0, false)
@@ -362,7 +376,8 @@ pub effect fn emitThunk12(buf: &mut Bytes, thunkVa: u64, targetVa: u64) -> () ! 
 
 /// Encodes a 12-byte ARM64 stub (`adrp x16, got@PAGE; ldr x16, [x16, got@PAGEOFF]; br x16`)
 /// targeting `gotSlotVa` from `stubVa`.
-effect fn emitDylibStub12(buf: &mut Bytes, stubVa: u64, gotSlotVa: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn emitDylibStub12(buf: &mut Bytes, stubVa: u64, gotSlotVa: u64) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  run checkAdrpReach(stubVa, gotSlotVa)
   let x16 = AArch64Encode.x16()
   let pAt = run AArch64Encode.adrp(&mut buf.*, x16)
   let oAt = Bytes.length(&buf.*)
@@ -397,6 +412,7 @@ pub effect fn encodeAdHocCodeSignature(
   imagePrefix: &[u8],
   textFileSize: u64,
   identifier: &[u8],
+  shared: bool,
 ) -> Bytes ! OutOfMemoryError ? &mut Allocator {
   let ident = if identifier.length > usize.ZERO { identifier } else { b"silk-direct" }
   let codeLimit = usize.toU64(imagePrefix.length)
@@ -437,7 +453,7 @@ pub effect fn encodeAdHocCodeSignature(
   run writeU64Be(&mut out, 0)          // codeLimit64
   run writeU64Be(&mut out, 0)          // execSegBase (__TEXT fileoff = 0)
   run writeU64Be(&mut out, textFileSize) // execSegLimit (__TEXT filesize)
-  run writeU64Be(&mut out, 1)          // execSegFlags (CS_EXECSEG_MAIN_BINARY = 1)
+  run writeU64Be(&mut out, if shared { 0 } else { 1 })
 
   // Identifier C-string.
   run Bytes.append(&mut out, ident)
@@ -468,14 +484,21 @@ enum SynthKind {
   StopSilkFrames,
   StartSilkSeen,
   StopSilkSeen,
+  SectionStart,
+  SectionEnd,
+  SegmentStart,
+  SegmentEnd,
 }
 
 struct LinkSym {
   name: Bytes,
-  machoName: Bytes,
   defined: bool,
   isFunc: bool,
   isTls: bool,
+  exported: bool,
+  privateExtern: bool,
+  weak: bool,
+  local: bool,
   isDynamic: bool,
   weakRef: bool,
   synth: SynthKind,
@@ -485,7 +508,7 @@ struct LinkSym {
   vaddr: u64,        // final runtime address (or thunk vaddr in incremental mode)
   bodyVaddr: u64,    // actual function body vaddr (differs from vaddr when thunked)
   thunkSlot: usize,  // `usize.MAX` if not thunked
-  dylibOrdinal: u8,  // 1-based ordinal into `LC_LOAD_DYLIB` (1 = libSystem.B.dylib)
+  dylibOrdinal: i64,
   bindOrdinal: u64,  // `u64.MAX` if not dynamically bound
   gotSlotIdx: usize, // `usize.MAX` if no `__got` slot
   stubIdx: usize,    // `usize.MAX` if no `__stubs` entry
@@ -522,12 +545,53 @@ fn isStopSeenName(name: &[u8]) -> bool {
     || sameBytes(name, b"__stop_silk_seen")
 }
 
+fn hasPrefix(name: &[u8], prefix: &[u8]) -> bool {
+  return name.length > prefix.length && sameBytes(Slice.view<u8>(name, 0, prefix.length), prefix)
+}
+
 fn classifySynth(name: &[u8]) -> SynthKind {
   if isStartFramesName(name) { return SynthKind.StartSilkFrames }
   if isStopFramesName(name) { return SynthKind.StopSilkFrames }
   if isStartSeenName(name) { return SynthKind.StartSilkSeen }
   if isStopSeenName(name) { return SynthKind.StopSilkSeen }
+  if hasPrefix(name, b"section$start$") { return SynthKind.SectionStart }
+  if hasPrefix(name, b"section$end$") { return SynthKind.SectionEnd }
+  if hasPrefix(name, b"segment$start$") { return SynthKind.SegmentStart }
+  if hasPrefix(name, b"segment$end$") { return SynthKind.SegmentEnd }
   return SynthKind.None
+}
+
+effect fn boundaryAddress(plan: &MachOImageLayout.Plan, kind: SynthKind, name: &[u8]) -> u64
+  ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let start = kind == SynthKind.SegmentStart || kind == SynthKind.SectionStart
+  let off: usize = if start { 14 } else { 12 }
+  let bounds = Slice.view<u8>(name, off, name.length - off)
+  if kind == SynthKind.SegmentStart || kind == SynthKind.SegmentEnd {
+    if sameBytes(bounds, b"__PAGEZERO") && plan.text.vaddr != 0 {
+      return if start { 0 } else { plan.text.vaddr }
+    }
+    let segment = if sameBytes(bounds, b"__TEXT") { plan.text }
+      else if sameBytes(bounds, b"__DATA_CONST") { plan.dataConst }
+      else if sameBytes(bounds, b"__DATA") { plan.data }
+      else { return run MachOInput.linkError2(b"unknown segment boundary: ", name) }
+    return if start { segment.vaddr } else { segment.vaddr + segment.vmSize }
+  }
+  let mut split = usize.ZERO
+  while split < bounds.length && bounds[split] != 36 { split = split + 1 }
+  if split < bounds.length {
+    let seg = Slice.view<u8>(bounds, 0, split)
+    let sect = Slice.view<u8>(bounds, split + 1, bounds.length - split - 1)
+    let outputs = plan.sections.asSlice()
+    let mut i = usize.ZERO
+    while i < outputs.length {
+      let s = &outputs[i]
+      if sameBytes(seg, s.segment.asSlice()) && sameBytes(sect, s.name.asSlice()) {
+        return if start { s.vaddr } else { s.vaddr + s.size }
+      }
+      i = i + 1
+    }
+  }
+  return run MachOInput.linkError2(b"unknown section boundary: ", name)
 }
 
 effect fn symTabIntern(tab: &mut LinkSymTab, name: &[u8]) -> usize ! OutOfMemoryError ? &mut Allocator {
@@ -542,10 +606,13 @@ effect fn symTabIntern(tab: &mut LinkSymTab, name: &[u8]) -> usize ! OutOfMemory
   let synth = classifySynth(name)
   run List<LinkSym>.append(&mut tab.entries, LinkSym {
     name: run Bytes.copy(name),
-    machoName: run MachOInput.toMachOSymbol(name),
     defined: synth != SynthKind.None,
     isFunc: false,
     isTls: false,
+    exported: false,
+    privateExtern: false,
+    weak: false,
+    local: false,
     isDynamic: false,
     weakRef: false,
     synth: synth,
@@ -603,18 +670,13 @@ fn sortFixupsByOff(sites: &mut [ChainedFixupSite]) -> () {
 
 /// Encodes a single `DYLD_CHAINED_PTR_64_OFFSET` (format 6) 64-bit word.
 pub fn encodeChainedRebase(targetVmAddr: u64, nextStride4: u64) -> u64 {
-  let targetOff = (targetVmAddr - textBaseVm()) & 0xFFFFFFFFF // 36 bits
+  let targetOff = targetVmAddr - textBaseVm()
   return targetOff | u64.shiftLeft(nextStride4 & 0xFFF, 51)
 }
 
 /// Encodes a single `DYLD_CHAINED_PTR_64_OFFSET` (format 6) 64-bit bind word.
-pub fn encodeChainedBind(ordinal: u64, addend: i64, nextStride4: u64) -> u64 {
-  let ord24 = ordinal & 0xFFFFFF
-  let add8 = i64.wrappingToU64(addend) & 0xFF
-  return u64.shiftLeft(1, 63)
-    | u64.shiftLeft(nextStride4 & 0xFFF, 51)
-    | u64.shiftLeft(add8, 24)
-    | ord24
+pub fn encodeChainedBind(ordinal: u64, nextStride4: u64) -> u64 {
+  return u64.shiftLeft(1, 63) | u64.shiftLeft(nextStride4, 51) | ordinal
 }
 
 struct ChainedFixupsResult {
@@ -625,6 +687,8 @@ struct ChainedFixupsResult {
 }
 
 effect fn buildChainedFixups(
+  imageBaseVm: u64,
+  dylibCount: usize,
   segCount: usize,
   dataConstSegIdx: usize,
   dataConstVmAddr: u64,
@@ -636,10 +700,14 @@ effect fn buildChainedFixups(
   dataBuf: &mut Bytes,
   sites: &mut List<ChainedFixupSite>,
   importNames: &[Bytes],
-  importDylibs: &[u8],
+  importDylibs: &[i64],
   importWeaks: &[bool],
-) -> ChainedFixupsResult ! OutOfMemoryError ? &mut Allocator {
+) -> ChainedFixupsResult ! LinkError | OutOfMemoryError ? &mut Allocator {
   sortFixupsByOff(List<ChainedFixupSite>.asMutSlice(&mut sites.*))
+  let mut imports = MachOChainImports.make(importNames.length)
+  if dataConstPageCount > 0xFFFF || dataPageCount > 0xFFFF {
+    return run MachOInput.linkError(b"chained segment exceeds 65535 pages")
+  }
   let sSlice = List<ChainedFixupSite>.asSlice(&sites.*)
 
   // Build `page_start` arrays for `__DATA_CONST` and `__DATA` and patch chained words into segment buffers!
@@ -670,6 +738,14 @@ effect fn buildChainedFixups(
     let cur = sSlice[i]
     let pageIdx = u64.toUsize(cur.segOff / pageSize())
     let pageOff = cur.segOff % pageSize()
+    let fileBytes = if cur.segIdx == 0 { dataConstBuf.length() } else { dataBuf.length() }
+    if cur.segOff % 4 != 0 || pageOff > pageSize() - 8 || usize.toU64(fileBytes) < 8
+      || cur.segOff > usize.toU64(fileBytes) - 8 {
+      return run MachOInput.linkError(b"chained pointer misaligned, crosses a page, or lies outside file-backed data")
+    }
+    if i != 0 && sSlice[i - 1].segIdx == cur.segIdx && cur.segOff - sSlice[i - 1].segOff < 8 {
+      return run MachOInput.linkError(b"overlapping chained pointers")
+    }
     let mut isFirst = true
     if i > usize.ZERO {
       let prev = sSlice[i - usize.ONE]
@@ -692,9 +768,13 @@ effect fn buildChainedFixups(
       }
     }
     let word = if cur.isBind {
-      encodeChainedBind(cur.bindOrdinal, cur.addend, nextStride)
+      let ordinal = run MachOChainImports.ordinal(&mut imports, cur.bindOrdinal, cur.addend)
+      encodeChainedBind(ordinal, nextStride)
     } else {
-      encodeChainedRebase(cur.targetVmAddr, nextStride)
+      if cur.targetVmAddr < imageBaseVm || cur.targetVmAddr - imageBaseVm >= 0x1000000000 {
+        return run MachOInput.linkError(b"chained rebase exceeds 36-bit image offset")
+      }
+      (cur.targetVmAddr - imageBaseVm) | u64.shiftLeft(nextStride, 51)
     }
     if cur.segIdx == 0 {
       patchU64Le(&mut dataConstBuf.*, u64.toUsize(cur.segOff), word)
@@ -715,7 +795,7 @@ effect fn buildChainedFixups(
     run AArch64Encode.u32Le(&mut dcSegStruct, structSize)
     run AArch64Encode.u16Le(&mut dcSegStruct, pageSize())
     run AArch64Encode.u16Le(&mut dcSegStruct, 6) // DYLD_CHAINED_PTR_64_OFFSET
-    run AArch64Encode.u64Le(&mut dcSegStruct, dataConstVmAddr - textBaseVm())
+    run AArch64Encode.u64Le(&mut dcSegStruct, dataConstVmAddr - imageBaseVm)
     run AArch64Encode.u32Le(&mut dcSegStruct, 0) // max_valid_pointer
     run AArch64Encode.u16Le(&mut dcSegStruct, usize.toU64(dataConstPageCount))
     let dcS = List<u16>.asSlice(&dcStarts)
@@ -735,7 +815,7 @@ effect fn buildChainedFixups(
     run AArch64Encode.u32Le(&mut dSegStruct, structSize)
     run AArch64Encode.u16Le(&mut dSegStruct, pageSize())
     run AArch64Encode.u16Le(&mut dSegStruct, 6) // DYLD_CHAINED_PTR_64_OFFSET
-    run AArch64Encode.u64Le(&mut dSegStruct, dataSegVmAddr - textBaseVm())
+    run AArch64Encode.u64Le(&mut dSegStruct, dataSegVmAddr - imageBaseVm)
     run AArch64Encode.u32Le(&mut dSegStruct, 0)
     run AArch64Encode.u16Le(&mut dSegStruct, usize.toU64(dataPageCount))
     let dS = List<u16>.asSlice(&dStarts)
@@ -782,41 +862,27 @@ effect fn buildChainedFixups(
     run AArch64Encode.byte(&mut startsInImage, 0)
   }
 
-  // Build imports array and symbol string pool (`DYLD_CHAINED_IMPORT = 1`).
-  let mut symPool = Bytes.make()
-  run AArch64Encode.byte(&mut symPool, 0) // leading NUL
-  let mut importsBuf = Bytes.make()
-  i = usize.ZERO
-  while i < importNames.length {
-    let nameOff = usize.toU64(Bytes.length(&symPool))
-    run Bytes.append(&mut symPool, Bytes.asSlice(&importNames[i]))
-    run AArch64Encode.byte(&mut symPool, 0)
-    let libOrd = u8.toU64(importDylibs[i]) & 0xFF
-    let weakBit: u64 = if importWeaks[i] { u64.shiftLeft(1, 8) } else { 0 }
-    let entry = libOrd | weakBit | u64.shiftLeft(nameOff & 0x7FFFFF, 9)
-    run AArch64Encode.u32Le(&mut importsBuf, entry)
-    i = i + usize.ONE
-  }
-  while Bytes.length(&symPool) % 8 != usize.ZERO {
-    run AArch64Encode.byte(&mut symPool, 0)
-  }
+  let encoded = run MachOChainImports.encode(&imports, dylibCount, importNames, importDylibs, importWeaks)
 
   // Assemble full `LC_DYLD_CHAINED_FIXUPS` payload.
   let startsOff: u64 = 32
   let importsOff = startsOff + usize.toU64(Bytes.length(&startsInImage))
-  let symbolsOff = importsOff + usize.toU64(Bytes.length(&importsBuf))
+  let symbolsOff = importsOff + usize.toU64(encoded.entries.length())
+  if symbolsOff + usize.toU64(encoded.names.length()) > 0xFFFFFFFF {
+    return run MachOInput.linkError(b"chained fixup payload exceeds 32-bit offsets")
+  }
   let mut blob = Bytes.make()
   run AArch64Encode.u32Le(&mut blob, 0) // fixups_version = 0
   run AArch64Encode.u32Le(&mut blob, startsOff)
   run AArch64Encode.u32Le(&mut blob, importsOff)
   run AArch64Encode.u32Le(&mut blob, symbolsOff)
-  run AArch64Encode.u32Le(&mut blob, usize.toU64(importNames.length))
-  run AArch64Encode.u32Le(&mut blob, 1) // DYLD_CHAINED_IMPORT
+  run AArch64Encode.u32Le(&mut blob, encoded.count)
+  run AArch64Encode.u32Le(&mut blob, encoded.format)
   run AArch64Encode.u32Le(&mut blob, 0) // symbols_format = uncompressed
   run AArch64Encode.u32Le(&mut blob, 0) // pad to 32 bytes
   run Bytes.append(&mut blob, Bytes.asSlice(&startsInImage))
-  run Bytes.append(&mut blob, Bytes.asSlice(&importsBuf))
-  run Bytes.append(&mut blob, Bytes.asSlice(&symPool))
+  run Bytes.append(&mut blob, encoded.entries.asSlice())
+  run Bytes.append(&mut blob, encoded.names.asSlice())
   while Bytes.length(&blob) % 8 != usize.ZERO {
     run AArch64Encode.byte(&mut blob, 0)
   }
@@ -832,29 +898,23 @@ effect fn buildChainedFixups(
 
 // ---- `LC_DYLD_EXPORTS_TRIE` builder ----
 
-effect fn encodeExportsTrie(mainVmAddr: u64) -> Bytes ! OutOfMemoryError ? &mut Allocator {
-  // Exports `_main` (`EXPORT_SYMBOL_FLAGS_KIND_REGULAR = 0`, offset = `mainVmAddr - textBaseVm()`).
-  let mut termPayload = Bytes.make()
-  run writeUleb128(&mut termPayload, 0) // flags = regular
-  run writeUleb128(&mut termPayload, mainVmAddr - textBaseVm())
-  let termLen = usize.toU64(Bytes.length(&termPayload))
-
-  // Root node: `[0 (terminal_size), 1 (child_count), "_main\0", childOff (ULEB128)]`.
-  // Child node starts at offset `2 + 6 + 1 = 9`.
-  let mut out = Bytes.make()
-  run AArch64Encode.byte(&mut out, 0) // root terminal_size = 0
-  run AArch64Encode.byte(&mut out, 1) // 1 child
-  run Bytes.append(&mut out, b"_main")
-  run AArch64Encode.byte(&mut out, 0)
-  run writeUleb128(&mut out, 9)       // offset of child node
-  // Child node at offset 9:
-  run writeUleb128(&mut out, termLen)
-  run Bytes.append(&mut out, Bytes.asSlice(&termPayload))
-  run AArch64Encode.byte(&mut out, 0) // 0 children
-  while Bytes.length(&out) % 8 != usize.ZERO {
-    run AArch64Encode.byte(&mut out, 0)
+effect fn encodeExportsTrie(symbols: &[LinkSym], imageBase: u64) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut exports = List<MachOExports.Export>.make()
+  let mut i = usize.ZERO
+  while i < symbols.length {
+    let symbol = &symbols[i]
+    if symbol.defined && symbol.exported {
+      let kindFlag: u64 = if symbol.isTls { 1 } else { 0 }
+      let weakFlag: u64 = if symbol.weak { 4 } else { 0 }
+      run List<MachOExports.Export>.append(&mut exports, MachOExports.Export {
+        name: run Bytes.copy(Bytes.asSlice(&symbol.name)),
+        offset: symbol.vaddr - imageBase,
+        flags: kindFlag | weakFlag,
+      })
+    }
+    i = i + usize.ONE
   }
-  return move out
+  return run MachOExports.encode(List<MachOExports.Export>.asSlice(&exports))
 }
 
 // ---- Section/Segment Command Writers ----
@@ -910,6 +970,13 @@ effect fn emitExecSection64(
   return run AArch64Encode.u32Le(&mut out.*, 0) // reserved3
 }
 
+effect fn checkAdrpReach(site: u64, target: u64) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let delta = u64.wrappingToI64(target & 0xFFFFFFFFFFFFF000) - u64.wrappingToI64(site & 0xFFFFFFFFFFFFF000)
+  if delta < -4294967296 || delta > 4294963200 {
+    return run MachOInput.linkError(b"ARM64 ADRP target is outside 4 GiB reach")
+  }
+  return ()
+}
 // ---- Main Direct Mach-O Linker ----
 
 /// Links back-to-back encoded [`AArch64Object.Fragment`]s into a directly runnable, ad-hoc signed
@@ -929,24 +996,7 @@ pub effect fn linkWithOptions(
   options: &LinkOptions,
   debugMap: &DebugLineMap,
 ) -> LinkOutput ! LinkError | OutOfMemoryError ? &mut Allocator {
-  // 1. Record raw chunk hashes (for O(dirty) skipping in `MachOIncremental`) and decode input unit.
-  let mut chunkHashHigh = List<u64>.make()
-  let mut chunkHashLow = List<u64>.make()
-  if options.incremental {
-    let mut scan = usize.ZERO
-    while scan + 8 <= fragments.length {
-      let magic = u32.toU64(readU32Le(fragments, scan))
-      if magic != 0x34366100 { break }
-      let cLen = u32.toUsize(readU32Le(fragments, scan + 4))
-      if cLen < 8 || scan + cLen > fragments.length { break }
-      let h = MachOInput.hashRawChunk(Slice.view<u8>(fragments, scan, cLen))
-      run List<u64>.append(&mut chunkHashHigh, h.high)
-      run List<u64>.append(&mut chunkHashLow, h.low)
-      scan = scan + cLen
-    }
-  }
-
-  let unit = run MachOInput.fromAArch64Fragments(fragments)
+  let unit = run MachOInput.fromAArch64Fragments(fragments, options.shared)
 
   // 2. Load TAPI v4 dynamic libraries (`libSystem.B.dylib` first at ordinal 1, plus any extra TBDs).
   let mut tbdLibs = List<TbdLibrary>.make()
@@ -957,6 +1007,46 @@ pub effect fn linkWithOptions(
     run List<TbdLibrary>.append(&mut tbdLibs, run MachOInput.parseTbdV4(Bytes.asSlice(&extraTbds[ti])))
     ti = ti + usize.ONE
   }
+  return run linkUnit(fragments, &unit, List<TbdLibrary>.asSlice(&tbdLibs), options, debugMap, false)
+}
+
+/// Emits a resolved native/Silk input set without an external linker.
+pub effect fn linkPrepared(
+  fragments: &[u8],
+  prepared: &MachOResolve.Prepared,
+  options: &LinkOptions,
+  debugMap: &DebugLineMap,
+) -> LinkOutput ! LinkError | OutOfMemoryError ? &mut Allocator {
+  return run linkUnit(fragments, &prepared.unit, List<TbdLibrary>.asSlice(&prepared.dylibs), options, debugMap, true)
+}
+
+effect fn linkUnit(
+  fragments: &[u8],
+  unit: &MachOInput.InputUnit,
+  tbdSlice: &[TbdLibrary],
+  options: &LinkOptions,
+  debugMap: &DebugLineMap,
+  native: bool,
+) -> LinkOutput ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let imageBaseVm: u64 = if options.shared { 0 } else { textBaseVm() }
+  let incremental = options.incremental && !options.shared
+  if options.shared && Bytes.length(&options.installName) == usize.ZERO {
+    return run MachOInput.linkError(b"direct Mach-O dylib requires a logical install name")
+  }
+  let mut chunkHashHigh = List<u64>.make()
+  let mut chunkHashLow = List<u64>.make()
+  if incremental {
+    let mut scan = usize.ZERO
+    while scan + 8 <= fragments.length {
+      let cLen = u32.toUsize(readU32Le(fragments, scan + 4))
+      if cLen < 8 || cLen > fragments.length - scan { return run MachOInput.linkError(b"invalid Silk fragment length") }
+      let hash = MachOInput.hashRawChunk(Slice.view<u8>(fragments, scan, cLen))
+      run List<u64>.append(&mut chunkHashHigh, hash.high)
+      run List<u64>.append(&mut chunkHashLow, hash.low)
+      scan = scan + cLen
+    }
+  }
+  let mut ti = usize.ZERO
 
   // 3. Populate global symbol table from defined symbols and weak refs.
   let mut symtab = LinkSymTab {entries: List<LinkSym>.make(), index: InternIndex.make()}
@@ -964,12 +1054,23 @@ pub effect fn linkWithOptions(
   let mut i = usize.ZERO
   while i < unitSyms.length {
     let s = &unitSyms[i]
+    if s.local {
+      i = i + usize.ONE
+      continue
+    }
     let idx = run symTabIntern(&mut symtab, Bytes.asSlice(&s.name))
     let e = &mut List<LinkSym>.asMutSlice(&mut symtab.entries)[idx]
-    if !e.defined || !s.weak {
+    if e.defined && !e.weak && !s.weak && !s.common && e.section != s.section {
+      return run MachOInput.linkError2(b"duplicate strong Mach-O symbol: ", Bytes.asSlice(&s.name))
+    }
+    if !e.defined || (e.weak && !s.weak) {
       e.defined = true
       e.isFunc = s.isFunc
       e.isTls = s.isTls
+      e.exported = s.exported
+      e.privateExtern = s.privateExtern
+      e.weak = s.weak
+      e.local = s.local
       e.section = s.section
       e.offset = s.offset
       e.size = s.size
@@ -990,11 +1091,11 @@ pub effect fn linkWithOptions(
   let mut gotSyms = List<usize>.make()
   let mut stubSyms = List<usize>.make()
   let mut importNames = List<Bytes>.make()
-  let mut importDylibs = List<u8>.make()
+  let mut importDylibs = List<i64>.make()
   let mut importWeaks = List<bool>.make()
+  let mut localGots = List<LocalGot>.make()
 
   let unitSecs = List<InputSection>.asSlice(&unit.sections)
-  let tbdSlice = List<TbdLibrary>.asSlice(&tbdLibs)
   let mut si = usize.ZERO
   while si < unitSecs.length {
     let rels = List<InputReloc>.asSlice(&unitSecs[si].relocs)
@@ -1003,54 +1104,54 @@ pub effect fn linkWithOptions(
       let rel = &rels[ri]
       if !rel.targetLocal {
         let symIdx = run symTabIntern(&mut symtab, Bytes.asSlice(&rel.symbol))
-        let isUndef = !List<LinkSym>.asSlice(&symtab.entries)[symIdx].defined
-        if isUndef {
+        let current = &List<LinkSym>.asSlice(&symtab.entries)[symIdx]
+        if !current.defined && !current.isDynamic {
           // Resolve against loaded TAPI v4 `.tbd` libraries.
-          let mut foundLib: u8 = 0
-          let mName = Bytes.asSlice(&List<LinkSym>.asSlice(&symtab.entries)[symIdx].machoName)
+          let mut foundLib: i64 = 0
+          let mName = current.name.asSlice()
           let mut li = usize.ZERO
           while li < tbdSlice.length {
             if tbdSlice[li].contains(mName) {
-              foundLib = usize.toU8(li + usize.ONE)
+              foundLib = u64.wrappingToI64(usize.toU64(li + usize.ONE))
               break
             }
             li = li + usize.ONE
           }
           let isWeak = List<LinkSym>.asSlice(&symtab.entries)[symIdx].weakRef
           if foundLib == 0 && !isWeak {
-            // Check raw name without leading underscore (e.g. `dyld_stub_binder`).
-            let rawN = Bytes.asSlice(&List<LinkSym>.asSlice(&symtab.entries)[symIdx].name)
-            li = usize.ZERO
-            while li < tbdSlice.length {
-              if tbdSlice[li].contains(rawN) {
-                foundLib = usize.toU8(li + usize.ONE)
-                break
-              }
-              li = li + usize.ONE
-            }
-          }
-          if foundLib == 0 && !isWeak {
             return run MachOInput.linkError2(b"undefined macOS ARM64 symbol: ", Bytes.asSlice(&rel.symbol))
           }
           let e = &mut List<LinkSym>.asMutSlice(&mut symtab.entries)[symIdx]
-          if !e.isDynamic && foundLib > 0 {
+          if foundLib > 0 {
             e.isDynamic = true
             e.dylibOrdinal = foundLib
             e.bindOrdinal = usize.toU64(List<Bytes>.length(&importNames))
-            run List<Bytes>.append(&mut importNames, run Bytes.copy(Bytes.asSlice(&e.machoName)))
-            run List<u8>.append(&mut importDylibs, foundLib)
+            run List<Bytes>.append(&mut importNames, run Bytes.copy(e.name.asSlice()))
+            if tbdSlice[u64.toUsize(i64.wrappingToU64(foundLib - 1))].weak { e.weakRef = true }
+            run List<i64>.append(&mut importDylibs, foundLib)
             run List<bool>.append(&mut importWeaks, e.weakRef)
           }
         }
 
         // Allocate `__got`, `__stubs`, or TLVP slot as required by relocation kind.
         let needGot = rel.relType == MachOInput.rGotLoadPage21() || rel.relType == MachOInput.rGotLoadPageOff12()
+        let forceGot = rel.relType == MachOInput.rPointerToGot32() || rel.relType == MachOInput.rPointerToGot64()
+          || (sameBytes(Bytes.asSlice(&unitSecs[si].name), b"__compact_unwind") && rel.offset % 32 == 16)
+        let weakPublic = List<LinkSym>.asSlice(&symtab.entries)[symIdx].weak && !List<LinkSym>.asSlice(&symtab.entries)[symIdx].privateExtern
+        if weakPublic && List<LinkSym>.asSlice(&symtab.entries)[symIdx].bindOrdinal == u64.MAX {
+          let e = &mut List<LinkSym>.asMutSlice(&mut symtab.entries)[symIdx]
+          e.bindOrdinal = usize.toU64(List<Bytes>.length(&importNames))
+          e.dylibOrdinal = -3
+          run List<Bytes>.append(&mut importNames, run Bytes.copy(Bytes.asSlice(&e.name)))
+          run List<i64>.append(&mut importDylibs, -3)
+          run List<bool>.append(&mut importWeaks, false)
+        }
         let needTlvp = rel.relType == MachOInput.rTlvpLoadPage21() || rel.relType == MachOInput.rTlvpLoadPageOff12()
         let isBranch = rel.relType == MachOInput.rBranch26()
         let eDyn = List<LinkSym>.asSlice(&symtab.entries)[symIdx].isDynamic
         let eDef = List<LinkSym>.asSlice(&symtab.entries)[symIdx].defined
         // Relax local defined `GOT_LOAD` references to `ADRP + ADD` (no `__got` slot needed).
-        if (needGot && (eDyn || !eDef)) || (isBranch && eDyn) {
+        if forceGot || (needGot && (eDyn || !eDef || weakPublic)) || (isBranch && (eDyn || !eDef || weakPublic)) {
           if List<LinkSym>.asSlice(&symtab.entries)[symIdx].gotSlotIdx == usize.MAX {
             let slot = List<usize>.length(&gotSyms)
             run List<usize>.append(&mut gotSyms, symIdx)
@@ -1058,7 +1159,7 @@ pub effect fn linkWithOptions(
             e.gotSlotIdx = slot
           }
         }
-        if isBranch && eDyn {
+        if isBranch && (eDyn || !eDef || weakPublic) {
           if List<LinkSym>.asSlice(&symtab.entries)[symIdx].stubIdx == usize.MAX {
             let stIdx = List<usize>.length(&stubSyms)
             run List<usize>.append(&mut stubSyms, symIdx)
@@ -1075,6 +1176,14 @@ pub effect fn linkWithOptions(
           }
         }
       }
+      if rel.targetLocal && (rel.relType == MachOInput.rPointerToGot32() || rel.relType == MachOInput.rPointerToGot64()
+        || (sameBytes(Bytes.asSlice(&unitSecs[si].name), b"__compact_unwind") && rel.offset % 32 == 16)) {
+        if findLocalGot(List<LocalGot>.asSlice(&localGots), rel.localSection, rel.localOffset) == usize.MAX {
+          let slot = List<usize>.length(&gotSyms)
+          run List<usize>.append(&mut gotSyms, usize.MAX)
+          run List<LocalGot>.append(&mut localGots, LocalGot {section: rel.localSection, offset: rel.localOffset, slot: slot})
+        }
+      }
       ri = ri + usize.ONE
     }
     si = si + usize.ONE
@@ -1084,7 +1193,7 @@ pub effect fn linkWithOptions(
   let mut tlsSyms = List<usize>.make()
   i = usize.ZERO
   while i < List<LinkSym>.length(&symtab.entries) {
-    if List<LinkSym>.asSlice(&symtab.entries)[i].defined && List<LinkSym>.asSlice(&symtab.entries)[i].isTls {
+    if List<LinkSym>.asSlice(&symtab.entries)[i].defined && List<LinkSym>.asSlice(&symtab.entries)[i].isTls && List<LinkSym>.asSlice(&symtab.entries)[i].section == 3 {
       let off = usize.toU64(List<usize>.length(&tlsSyms)) * 24
       let e = &mut List<LinkSym>.asMutSlice(&mut symtab.entries)[i]
       e.tlvDescOff = off
@@ -1095,10 +1204,14 @@ pub effect fn linkWithOptions(
   let hasTls = List<usize>.length(&tlsSyms) > usize.ZERO
   let mut tlvBootstrapBindOrd = u64.MAX
   if hasTls {
-    tlvBootstrapBindOrd = usize.toU64(List<Bytes>.length(&importNames))
-    run List<Bytes>.append(&mut importNames, run Bytes.copy(b"__tlv_bootstrap"))
-    run List<u8>.append(&mut importDylibs, 1) // libSystem.B.dylib
-    run List<bool>.append(&mut importWeaks, false)
+    let existing = symFind(&symtab, b"__tlv_bootstrap")
+    if existing != usize.MAX { tlvBootstrapBindOrd = symtab.entries.asSlice()[existing].bindOrdinal }
+    if tlvBootstrapBindOrd == u64.MAX {
+      tlvBootstrapBindOrd = usize.toU64(List<Bytes>.length(&importNames))
+      run List<Bytes>.append(&mut importNames, run Bytes.copy(b"__tlv_bootstrap"))
+      run List<i64>.append(&mut importDylibs, 1)
+      run List<bool>.append(&mut importWeaks, false)
+    }
   }
 
   // 5. Incremental layout preparation: per-function padding + fixed 12-byte thunk table.
@@ -1112,7 +1225,7 @@ pub effect fn linkWithOptions(
   let mut textHeadroomStart: u64 = 0
   let mut textHeadroomEnd: u64 = 0
 
-  if options.incremental {
+  if incremental {
     // Emit each function padded to at least `alignUp(max(codeSize + 16, 64), 16)` so minor edits fit in place.
     let rawText = Bytes.asSlice(&unitSecs[0].data)
     i = usize.ZERO
@@ -1128,6 +1241,10 @@ pub effect fn linkWithOptions(
       run List<u64>.append(&mut funcBodyOffs, off)
       run List<u64>.append(&mut funcBodyCaps, cap)
       i = i + usize.ONE
+    }
+    let rawTail = if silkFuncs.length == usize.ZERO { 0 } else { silkFuncs[silkFuncs.length - usize.ONE].textOff + silkFuncs[silkFuncs.length - usize.ONE].codeSize }
+    if rawTail < usize.toU64(rawText.length) {
+      run Bytes.append(&mut textBuf, Slice.view<u8>(rawText, u64.toUsize(rawTail), rawText.length - u64.toUsize(rawTail)))
     }
     // Fixed 12-byte thunk table right after function bodies (16-byte aligned).
     while Bytes.length(&textBuf) % 16 != usize.ZERO { run AArch64Encode.nop(&mut textBuf) }
@@ -1165,7 +1282,7 @@ pub effect fn linkWithOptions(
   let mut constBuf = run Bytes.copy(Bytes.asSlice(&unitSecs[1].data))
   let mut constHeadroomStart = usize.toU64(Bytes.length(&constBuf))
   let mut constHeadroomEnd = constHeadroomStart
-  if options.incremental {
+  if incremental {
     while Bytes.length(&constBuf) % 16 != usize.ZERO { run AArch64Encode.byte(&mut constBuf, 0) }
     constHeadroomStart = usize.toU64(Bytes.length(&constBuf))
     let extraConst = if constHeadroomStart > 32768 { constHeadroomStart } else { 32768 }
@@ -1177,7 +1294,7 @@ pub effect fn linkWithOptions(
   let mut dataSecBuf = run Bytes.copy(Bytes.asSlice(&unitSecs[2].data))
   let mut dataHeadroomStart = usize.toU64(Bytes.length(&dataSecBuf))
   let mut dataHeadroomEnd = dataHeadroomStart
-  if options.incremental {
+  if incremental {
     while Bytes.length(&dataSecBuf) % 16 != usize.ZERO { run AArch64Encode.byte(&mut dataSecBuf, 0) }
     dataHeadroomStart = usize.toU64(Bytes.length(&dataSecBuf))
     let extraData = if dataHeadroomStart > 65536 { dataHeadroomStart } else { 65536 }
@@ -1186,114 +1303,97 @@ pub effect fn linkWithOptions(
     dataHeadroomEnd = usize.toU64(Bytes.length(&dataSecBuf))
   }
 
-  let threadDataBuf = Bytes.asSlice(&unitSecs[3].data)
-  let mut framesBuf = run Bytes.copy(Bytes.asSlice(&unitSecs[4].data))
-  let seenBuf = Bytes.asSlice(&unitSecs[5].data)
-
-  // 6. Compute exact Mach-O segment & section virtual addresses and file offsets (16 KB aligned).
-  let hasStubs = List<usize>.length(&stubSyms) > usize.ZERO
-  let hasConst = Bytes.length(&constBuf) > usize.ZERO
-  let hasGot = List<usize>.length(&gotSyms) > usize.ZERO
-  let hasFrames = Bytes.length(&framesBuf) > usize.ZERO
-  let hasSeen = seenBuf.length > usize.ZERO
+  // A single output plan owns every file offset, VM address and section ordinal.
   let hasDwarf = !debugMap.isEmpty()
-
-  let mut textSects: usize = 1 // __text
-  if hasStubs { textSects = textSects + usize.ONE }
-  if hasConst { textSects = textSects + usize.ONE }
-
-  let dataConstSects: usize = if hasGot { 1 } else { 0 }
-
-  let mut dataSects: usize = 1 // __data (always present so __DATA exists for incremental headroom)
-  if hasTls { dataSects = dataSects + 2 } // __thread_vars + __thread_data
-  if hasFrames { dataSects = dataSects + usize.ONE }
-  if hasSeen { dataSects = dataSects + usize.ONE }
-
-  let dwarfSects: usize = if hasDwarf { 4 } else { 0 }
-
-  // Count load commands & compute exact `sizeofcmds`.
-  // Segments: __PAGEZERO (0), __TEXT (1), __DATA_CONST (2), __DATA (3), [__DWARF (4)], __LINKEDIT (4 or 5)
-  let numSegs: usize = if hasDwarf { 6 } else { 5 }
-  let dataConstSegIdx: usize = 2
-  let dataSegIdx: usize = 3
-
-  let mut sizeofCmds: u64 = 0
-  sizeofCmds = sizeofCmds + 72                                    // __PAGEZERO
-  sizeofCmds = sizeofCmds + 72 + usize.toU64(textSects) * 80      // __TEXT
-  sizeofCmds = sizeofCmds + 72 + usize.toU64(dataConstSects) * 80 // __DATA_CONST
-  sizeofCmds = sizeofCmds + 72 + usize.toU64(dataSects) * 80      // __DATA
-  if hasDwarf {
-    sizeofCmds = sizeofCmds + 72 + usize.toU64(dwarfSects) * 80   // __DWARF
+  let mut sectionSizes = List<u64>.make()
+  si = usize.ZERO
+  while si < unitSecs.length {
+    let size = if si == 0 { usize.toU64(Bytes.length(&textBuf)) }
+      else if si == 1 { usize.toU64(Bytes.length(&constBuf)) }
+      else if si == 2 { usize.toU64(Bytes.length(&dataSecBuf)) }
+      else { unitSecs[si].memSize }
+    run List<u64>.append(&mut sectionSizes, size)
+    si = si + usize.ONE
   }
-  sizeofCmds = sizeofCmds + 72 // __LINKEDIT
-  sizeofCmds = sizeofCmds + 16 // LC_DYLD_CHAINED_FIXUPS
-  sizeofCmds = sizeofCmds + 16 // LC_DYLD_EXPORTS_TRIE
-  sizeofCmds = sizeofCmds + 24 // LC_SYMTAB
-  sizeofCmds = sizeofCmds + 80 // LC_DYSYMTAB
-  sizeofCmds = sizeofCmds + 32 // LC_LOAD_DYLINKER ("/usr/lib/dyld\0" padded to 8)
-  sizeofCmds = sizeofCmds + 24 // LC_UUID
-  sizeofCmds = sizeofCmds + 24 // LC_BUILD_VERSION
-  sizeofCmds = sizeofCmds + 16 // LC_SOURCE_VERSION
-  sizeofCmds = sizeofCmds + 24 // LC_MAIN
-  let mut dylibCmdSizes = List<u64>.make()
+  let gotSize = usize.toU64(List<usize>.length(&gotSyms)) * 8
+  let stubsSize = usize.toU64(List<usize>.length(&stubSyms)) * 12
+  let tvSize = usize.toU64(List<usize>.length(&tlsSyms)) * 24
+  let unwindSize = run MachOUnwind.estimate(unit)
+  let mut plan = run MachOImageLayout.make(unit, List<u64>.asSlice(&sectionSizes), gotSize, stubsSize, tvSize, unwindSize)
+  let sections = List<MachOImageLayout.Section>.asSlice(&plan.sections)
+  let baseSegs: usize = if hasDwarf { 6 } else { 5 }
+  let numSegs = baseSegs - (if options.shared { usize.ONE } else { usize.ZERO })
+  let dataConstSegIdx: usize = if options.shared { 1 } else { 2 }
+  let dataSegIdx = dataConstSegIdx + usize.ONE
+  let dwarfSectionCount: usize = if hasDwarf { 4 } else { 0 }
+  let mut sizeofCmds: u64 = usize.toU64(numSegs) * 72 + usize.toU64(sections.length + dwarfSectionCount) * 80
+  sizeofCmds = sizeofCmds + 16 + 16 + 24 + 80 + 24 + 24 + 16 + 16
+  if !options.shared { sizeofCmds = sizeofCmds + 32 + 24 }
+  if options.shared { sizeofCmds = sizeofCmds + alignUp(25 + usize.toU64(Bytes.length(&options.installName)), 8) }
+  let mut rpaths = List<Bytes>.make()
+  let paths = List<Bytes>.asSlice(&options.rpaths)
   ti = usize.ZERO
-  while ti < tbdSlice.length {
-    let nameLen = usize.toU64(Bytes.length(&tbdSlice[ti].installName)) + 1
-    let cmdSz = alignUp(24 + nameLen, 8)
-    run List<u64>.append(&mut dylibCmdSizes, cmdSz)
-    sizeofCmds = sizeofCmds + cmdSz
+  while ti < paths.length {
+    let path = Bytes.asSlice(&paths[ti])
+    let existing = List<Bytes>.asSlice(&rpaths)
+    let mut duplicate = false
+    let mut pi = usize.ZERO
+    while pi < existing.length {
+      if sameBytes(path, Bytes.asSlice(&existing[pi])) {
+        duplicate = true
+        break
+      }
+      pi = pi + usize.ONE
+    }
+    if !duplicate {
+      run List<Bytes>.append(&mut rpaths, run Bytes.copy(path))
+      sizeofCmds = sizeofCmds + alignUp(13 + usize.toU64(path.length), 8)
+    }
     ti = ti + usize.ONE
   }
-  sizeofCmds = sizeofCmds + 16 // LC_CODE_SIGNATURE
-  let ncmds = numSegs + 10 + tbdSlice.length
-
-  // `__TEXT` layout starting at file offset `alignUp(32 + sizeofCmds, 16)`.
-  let textSectFileOff = alignUp(32 + sizeofCmds, 16)
-  let textSectVmAddr = textBaseVm() + textSectFileOff
-  let textSectSize = usize.toU64(Bytes.length(&textBuf))
-
-  let stubsFileOff = alignUp(textSectFileOff + textSectSize, 16)
-  let stubsVmAddr = textBaseVm() + stubsFileOff
-  let stubsSize = usize.toU64(List<usize>.length(&stubSyms)) * 12
-
-  let constFileOff = alignUp(stubsFileOff + stubsSize, 16)
-  let constVmAddr = textBaseVm() + constFileOff
-  let constSize = usize.toU64(Bytes.length(&constBuf))
-
-  let textSegSize = alignUp(constFileOff + constSize, pageSize())
-
-  // `__DATA_CONST` layout.
-  let dataConstFileOff = textSegSize
-  let dataConstVmAddr = textBaseVm() + dataConstFileOff
-  let gotSize = usize.toU64(List<usize>.length(&gotSyms)) * 8
-  let dataConstSegSize = alignUp(if gotSize > 0 { gotSize } else { 16 }, pageSize())
+  ti = usize.ZERO
+  while ti < tbdSlice.length {
+    let size = alignUp(25 + usize.toU64(Bytes.length(&tbdSlice[ti].installName)), 8)
+    sizeofCmds = sizeofCmds + size
+    ti = ti + usize.ONE
+  }
+  let fixedCommandCount: usize = if options.shared { 9 } else { 10 }
+  let ncmds = numSegs + fixedCommandCount + tbdSlice.length + List<Bytes>.length(&rpaths)
+  run MachOImageLayout.place(&mut plan, 32 + sizeofCmds, imageBaseVm)
+  let mut sectionVaddrs = List<u64>.make()
+  si = usize.ZERO
+  while si < unitSecs.length {
+    run List<u64>.append(&mut sectionVaddrs, MachOImageLayout.inputVaddr(&plan, si))
+    si = si + usize.ONE
+  }
+  let textSectVmAddr = MachOImageLayout.inputVaddr(&plan, 0)
+  let textSectFileOff = textSectVmAddr - imageBaseVm
+  let constVmAddr = MachOImageLayout.inputVaddr(&plan, 1)
+  let constFileOff = if constVmAddr == 0 { 0 } else { constVmAddr - imageBaseVm }
+  let textSegSize = plan.text.fileSize
+  let dataConstVmAddr = plan.dataConst.vaddr
+  let dataConstFileOff = plan.dataConst.fileOff
+  let dataConstSegSize = plan.dataConst.fileSize
   let dataConstPageCount = u64.toUsize(dataConstSegSize / pageSize())
-
-  // `__DATA` layout: fixed sections first (`__thread_vars`, `__thread_data`, `__silk_frames`,
-  // `__silk_seen`), and `__data` (with incremental bump-only headroom) LAST so every bump-allocated
-  // pointer in `__data` headroom sits at a strictly higher segment offset than all earlier fixups.
-  let dataSegFileOff = dataConstFileOff + dataConstSegSize
-  let dataSegVmAddr = textBaseVm() + dataSegFileOff
-
-  let tvRelOff: u64 = 0
-  let tvSize = usize.toU64(List<usize>.length(&tlsSyms)) * 24
-
-  let tdRelOff = alignUp(tvRelOff + tvSize, 16)
-  let tdSize = usize.toU64(threadDataBuf.length)
-
-  let framesRelOff = alignUp(tdRelOff + tdSize, 8)
-  let framesSize = usize.toU64(Bytes.length(&framesBuf))
-
-  let seenRelOff = alignUp(framesRelOff + framesSize, 8)
-  let seenSize = usize.toU64(seenBuf.length)
-
-  let dataRelOff = alignUp(seenRelOff + seenSize, 16)
-  let dataSize = usize.toU64(Bytes.length(&dataSecBuf))
-
-  let dataSegRawSize = dataRelOff + dataSize
-  let dataSegSize = alignUp(if dataSegRawSize > 0 { dataSegRawSize } else { 16 }, pageSize())
-  let dataPageCount = u64.toUsize(dataSegSize / pageSize())
-
+  let dataSegVmAddr = plan.data.vaddr
+  let dataSegFileOff = plan.data.fileOff
+  let dataSegSize = plan.data.vmSize
+  let dataFileSize = plan.data.fileSize
+  let dataPageCount = u64.toUsize(dataFileSize / pageSize())
+  let dataRelOff = MachOImageLayout.inputVaddr(&plan, 2) - dataSegVmAddr
+  let initialTemplateAddress = MachOImageLayout.inputVaddr(&plan, 3)
+  let tdAddress = if initialTemplateAddress != 0 { initialTemplateAddress } else { findSectionVaddr(&plan, b"__DATA", b"__thread_bss") }
+  let tdRelOff = if tdAddress == 0 { 0 } else { tdAddress - dataSegVmAddr }
+  let framesAddress = MachOImageLayout.inputVaddr(&plan, 4)
+  let framesRelOff = if framesAddress == 0 { 0 } else { framesAddress - dataSegVmAddr }
+  let framesSize = unitSecs[4].memSize
+  let seenAddress = MachOImageLayout.inputVaddr(&plan, 5)
+  let seenRelOff = if seenAddress == 0 { 0 } else { seenAddress - dataSegVmAddr }
+  let seenSize = unitSecs[5].memSize
+  let tvAddress = findSectionVaddr(&plan, b"__DATA", b"__thread_vars")
+  let tvRelOff = if tvAddress == 0 { 0 } else { tvAddress - dataSegVmAddr }
+  let stubsVmAddr = MachOImageLayout.syntheticVaddr(&plan, 2)
+  let gotVmAddr = MachOImageLayout.syntheticVaddr(&plan, 1)
   // 7. Assign final virtual addresses to every symbol & build function body -> padded offset map.
   let funcCount = silkFuncs.length
 
@@ -1306,10 +1406,10 @@ pub effect fn linkWithOptions(
   i = usize.ZERO
   while i < funcCount {
     let fm = &silkFuncs[i]
-    let slot = if options.incremental { i } else { usize.MAX }
+    let slot = if incremental { i } else { usize.MAX }
     run List<usize>.append(&mut funcThunkSlot, slot)
     let bodyVa = textSectVmAddr + bodyOffsSlice[i]
-    let symVa = if options.incremental { thunksBaseVm + usize.toU64(i) * 12 } else { bodyVa }
+    let symVa = if incremental { thunksBaseVm + usize.toU64(i) * 12 } else { bodyVa }
 
     let sIdx = run symTabIntern(&mut symtab, Bytes.asSlice(&fm.symbol))
     let e = &mut List<LinkSym>.asMutSlice(&mut symtab.entries)[sIdx]
@@ -1347,27 +1447,28 @@ pub effect fn linkWithOptions(
       e.vaddr = seenVmStart
     } else if e.synth == SynthKind.StopSilkSeen {
       e.vaddr = seenVmStop
-    } else if e.defined && !e.isFunc {
-      if e.section == 1 { e.vaddr = constVmAddr + e.offset }
-      else if e.section == 2 { e.vaddr = dataSegVmAddr + dataRelOff + e.offset }
-      else if e.section == 3 { e.vaddr = dataSegVmAddr + tvRelOff + e.tlvDescOff }
-      else if e.section == 4 { e.vaddr = framesVmStart + e.offset }
-      else if e.section == 5 { e.vaddr = seenVmStart + e.offset }
+    } else if e.synth != SynthKind.None {
+      e.vaddr = run boundaryAddress(&plan, e.synth, e.name.asSlice())
+    } else if e.defined && (e.bodyVaddr == 0 || !e.isFunc) {
+      if e.section < unitSecs.length {
+        e.vaddr = MachOImageLayout.inputVaddr(&plan, e.section) + (if e.section == 0 { mapTextOff(e.offset, silkFuncs, bodyOffsSlice, incremental) } else { e.offset })
+      }
+      if e.section == 3 && e.isTls { e.vaddr = tvAddress + e.tlvDescOff }
       e.bodyVaddr = e.vaddr
     }
     i = i + usize.ONE
   }
 
   // Locate entry point (`main`).
-  let mainIdx = run symTabIntern(&mut symtab, b"main")
-  if !List<LinkSym>.asSlice(&symtab.entries)[mainIdx].defined {
+  let mainIdx = run symTabIntern(&mut symtab, b"_main")
+  if !options.shared && !List<LinkSym>.asSlice(&symtab.entries)[mainIdx].defined {
     return run MachOInput.linkError(b"entry point `main` is not defined")
   }
   let mainVmAddr = List<LinkSym>.asSlice(&symtab.entries)[mainIdx].vaddr
-  let mainEntryOff = mainVmAddr - textBaseVm()
+  let mainEntryOff = if options.shared { 0 } else { mainVmAddr - imageBaseVm }
 
   // Populate fixed 12-byte Silk call thunks when incremental.
-  if options.incremental {
+  if incremental {
     i = usize.ZERO
     while i < funcCount {
       let thunkVa = thunksBaseVm + usize.toU64(i) * 12
@@ -1405,9 +1506,13 @@ pub effect fn linkWithOptions(
   i = usize.ZERO
   while i < gotList.length {
     let sIdx = gotList[i]
+    if sIdx == usize.MAX {
+      i = i + usize.ONE
+      continue
+    }
     let e = &List<LinkSym>.asSlice(&symtab.entries)[sIdx]
     let slotOff = usize.toU64(i) * 8
-    if e.isDynamic {
+    if e.isDynamic || (e.weak && !e.privateExtern) {
       run List<ChainedFixupSite>.append(&mut chainedSites, ChainedFixupSite {
         segIdx: 0, segOff: slotOff, isBind: true, bindOrdinal: e.bindOrdinal, targetVmAddr: 0, addend: 0,
       })
@@ -1420,14 +1525,39 @@ pub effect fn linkWithOptions(
     // Undefined weak ref leaves 0 in GOT slot (no fixup).
     i = i + usize.ONE
   }
+  let localSlots = List<LocalGot>.asSlice(&localGots)
+  i = usize.ZERO
+  while i < localSlots.length {
+    let local = localSlots[i]
+    if local.section >= unitSecs.length { return run MachOInput.linkError(b"invalid local GOT target section") }
+    let address = List<u64>.asSlice(&sectionVaddrs)[local.section] + (if local.section == 0 { mapTextOff(local.offset, silkFuncs, bodyOffsSlice, incremental) } else { local.offset })
+    run List<ChainedFixupSite>.append(&mut chainedSites, ChainedFixupSite {
+      segIdx: 0, segOff: usize.toU64(local.slot) * 8, isBind: false,
+      bindOrdinal: 0, targetVmAddr: address, addend: 0,
+    })
+    i = i + usize.ONE
+  }
 
-  // Build full `__DATA` segment buffer (`__data` + `__thread_vars` + `__thread_data` + `__silk_frames` + `__silk_seen`).
-  let mut fullDataBuf = run Bytes.zeroed(u64.toUsize(dataSegSize))
-  // Copy `__data`, `__thread_data`, `__silk_frames`, `__silk_seen` into `fullDataBuf`.
-  copySliceInto(&mut fullDataBuf, u64.toUsize(dataRelOff), Bytes.asSlice(&dataSecBuf))
-  copySliceInto(&mut fullDataBuf, u64.toUsize(tdRelOff), threadDataBuf)
-  copySliceInto(&mut fullDataBuf, u64.toUsize(framesRelOff), Bytes.asSlice(&framesBuf))
-  copySliceInto(&mut fullDataBuf, u64.toUsize(seenRelOff), seenBuf)
+  let mut fullTextBuf = run Bytes.zeroed(u64.toUsize(textSegSize))
+  let mut fullDataBuf = run Bytes.zeroed(u64.toUsize(dataFileSize))
+  si = usize.ZERO
+  while si < unitSecs.length {
+    let placement = List<MachOImageLayout.Placement>.asSlice(&plan.placements)[si]
+    if placement.output != usize.MAX {
+      let output = &List<MachOImageLayout.Section>.asSlice(&plan.sections)[placement.output]
+      if output.fileSize > 0 {
+        let bytes = if si == 0 { Bytes.asSlice(&textBuf) } else if si == 1 { Bytes.asSlice(&constBuf) }
+          else if si == 2 { Bytes.asSlice(&dataSecBuf) } else { Bytes.asSlice(&unitSecs[si].data) }
+        let at = u64.toUsize(output.segOff + placement.bias)
+        let segment = MachOImageLayout.segmentIndex(Bytes.asSlice(&output.segment))
+        if segment == 0 { copySliceInto(&mut fullTextBuf, at, bytes) }
+        else if segment == 1 { copySliceInto(&mut dataConstBuf, at, bytes) }
+        else { copySliceInto(&mut fullDataBuf, at, bytes) }
+      }
+    }
+    si = si + usize.ONE
+  }
+  if stubsSize > 0 { copySliceInto(&mut fullTextBuf, u64.toUsize(stubsVmAddr - imageBaseVm), Bytes.asSlice(&stubsBuf)) }
 
   // Write 24-byte `tlv_descriptor` entries in `__DATA,__thread_vars`:
   // `+0`: chained bind to `__tlv_bootstrap`, `+8`: 0, `+16`: offset in `__thread_data`.
@@ -1443,122 +1573,33 @@ pub effect fn linkWithOptions(
     i = i + usize.ONE
   }
 
-  // 9. Apply all relocations in `__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, and `__DATA,__silk_frames`.
-  // Map raw Silk text offset -> padded text offset when incremental.
-  let textRelocs = List<InputReloc>.asSlice(&unitSecs[0].relocs)
-  i = usize.ZERO
-  while i < textRelocs.length {
-    let rel = &textRelocs[i]
-    let mappedOff = mapTextOff(rel.offset, silkFuncs, bodyOffsSlice, options.incremental)
-    let instrVa = textSectVmAddr + mappedOff
-    let patchAt = u64.toUsize(mappedOff)
-
-    let mut targetVa: u64 = 0
-    let mut relaxGot = false
-    if rel.targetLocal {
-      if rel.localSection == 0 {
-        targetVa = textSectVmAddr + mapTextOff(rel.localOffset, silkFuncs, bodyOffsSlice, options.incremental)
-      } else if rel.localSection == 1 {
-        targetVa = constVmAddr + rel.localOffset
-      }
-    } else {
-      let sIdx = run symTabIntern(&mut symtab, Bytes.asSlice(&rel.symbol))
-      let e = &List<LinkSym>.asSlice(&symtab.entries)[sIdx]
-      if rel.relType == MachOInput.rGotLoadPage21() || rel.relType == MachOInput.rGotLoadPageOff12() {
-        if !e.isDynamic && e.defined && e.gotSlotIdx == usize.MAX {
-          relaxGot = true
-          targetVa = e.vaddr
-        } else {
-          targetVa = dataConstVmAddr + usize.toU64(e.gotSlotIdx) * 8
-        }
-      } else if rel.relType == MachOInput.rTlvpLoadPage21() || rel.relType == MachOInput.rTlvpLoadPageOff12() {
-        targetVa = dataConstVmAddr + usize.toU64(e.tlvpSlotIdx) * 8
-      } else if rel.relType == MachOInput.rBranch26() && e.isDynamic {
-        targetVa = stubsVmAddr + usize.toU64(e.stubIdx) * 12
-      } else {
-        targetVa = u64.wrappingAdd(e.vaddr, i64.wrappingToU64(rel.addend))
-      }
-    }
-
-    if rel.relType == MachOInput.rBranch26() {
-      patchBranch26Va(&mut textBuf, patchAt, instrVa, targetVa)
-    } else if rel.relType == MachOInput.rPage21()
-      || rel.relType == MachOInput.rGotLoadPage21()
-      || rel.relType == MachOInput.rTlvpLoadPage21() {
-      AArch64Encode.patchAdrp21(&mut textBuf, patchAt, instrVa, targetVa)
-    } else if rel.relType == MachOInput.rGotLoadPageOff12() && relaxGot {
-      relaxGotLdrToAdd12(&mut textBuf, patchAt, targetVa)
-    } else if rel.relType == MachOInput.rPageOff12()
-      || rel.relType == MachOInput.rGotLoadPageOff12()
-      || rel.relType == MachOInput.rTlvpLoadPageOff12() {
-      patchPageOff12Auto(&mut textBuf, patchAt, targetVa)
-    } else if rel.relType == MachOInput.rAbs64() {
-      patchU64Le(&mut textBuf, patchAt, targetVa)
-    }
-    i = i + usize.ONE
-  }
-
-  // Apply jump-table relocations in `__TEXT,__const`: `(targetCodeVa - tableBaseVa)` as 32-bit signed offset.
-  let constRelocs = List<InputReloc>.asSlice(&unitSecs[1].relocs)
-  i = usize.ZERO
-  while i < constRelocs.length {
-    let rel = &constRelocs[i]
-    if rel.relType == MachOInput.rJumpTable32() {
-      let targetCodeOff = mapTextOff(rel.localOffset, silkFuncs, bodyOffsSlice, options.incremental)
-      let targetVa = textSectVmAddr + targetCodeOff
-      let tableVa = constVmAddr + i64.wrappingToU64(rel.addend)
-      let diff = u64.wrappingToI64(targetVa) - u64.wrappingToI64(tableVa)
-      AArch64Encode.patchU32(&mut constBuf, u64.toUsize(rel.offset), i64.wrappingToU64(diff) & 0xFFFFFFFF)
-    }
-    i = i + usize.ONE
-  }
-
-  // Apply pointer relocations in `__DATA,__data` and `__DATA,__silk_frames` via `LC_DYLD_CHAINED_FIXUPS`!
-  let dataRelocs = List<InputReloc>.asSlice(&unitSecs[2].relocs)
-  i = usize.ZERO
-  while i < dataRelocs.length {
-    let rel = &dataRelocs[i]
-    let sIdx = run symTabIntern(&mut symtab, Bytes.asSlice(&rel.symbol))
-    let e = &List<LinkSym>.asSlice(&symtab.entries)[sIdx]
-    let segOff = dataRelOff + rel.offset
-    if e.isDynamic {
-      run List<ChainedFixupSite>.append(&mut chainedSites, ChainedFixupSite {
-        segIdx: 1, segOff: segOff, isBind: true, bindOrdinal: e.bindOrdinal, targetVmAddr: 0, addend: rel.addend,
-      })
-    } else if e.defined {
-      let targetVa = u64.wrappingAdd(e.vaddr, i64.wrappingToU64(rel.addend))
-      run List<ChainedFixupSite>.append(&mut chainedSites, ChainedFixupSite {
-        segIdx: 1, segOff: segOff, isBind: false, bindOrdinal: 0, targetVmAddr: targetVa, addend: 0,
-      })
-    }
-    i = i + usize.ONE
-  }
-
   let mut funcFrameSegOff = run List<u64>.makeWithCapacity(funcCount)
   i = usize.ZERO
   while i < funcCount {
     run List<u64>.append(&mut funcFrameSegOff, 0xFFFFFFFF)
     i = i + usize.ONE
   }
-  let framesRelocs = List<InputReloc>.asSlice(&unitSecs[4].relocs)
-  i = usize.ZERO
-  while i < framesRelocs.length {
-    let rel = &framesRelocs[i]
-    let sIdx = run symTabIntern(&mut symtab, Bytes.asSlice(&rel.symbol))
-    let e = &List<LinkSym>.asSlice(&symtab.entries)[sIdx]
-    let segOff = framesRelOff + rel.offset
-    if e.defined {
-      // Trap-frame descriptors record the actual function body address for stack-unwind matching.
-      let targetVa = u64.wrappingAdd(if e.bodyVaddr != 0 { e.bodyVaddr } else { e.vaddr }, i64.wrappingToU64(rel.addend))
-      run List<ChainedFixupSite>.append(&mut chainedSites, ChainedFixupSite {
-        segIdx: 1, segOff: segOff, isBind: false, bindOrdinal: 0, targetVmAddr: targetVa, addend: 0,
-      })
-      if e.isFunc && e.thunkSlot < funcCount && rel.addend == 0 {
-        let ffMut = List<u64>.asMutSlice(&mut funcFrameSegOff)
-        ffMut[e.thunkSlot] = segOff
+  let addresses = List<u64>.asSlice(&sectionVaddrs)
+  si = usize.ZERO
+  while si < unitSecs.length {
+    let placement = List<MachOImageLayout.Placement>.asSlice(&plan.placements)[si]
+    if placement.output != usize.MAX {
+      let segment = MachOImageLayout.segmentIndex(Bytes.asSlice(&unitSecs[si].segment))
+      if segment == 0 {
+        run applySectionRelocs(&mut fullTextBuf, imageBaseVm, si, &unitSecs[si], addresses, &symtab, localSlots, gotVmAddr, stubsVmAddr, tdAddress, silkFuncs, bodyOffsSlice, incremental, &mut chainedSites, &mut funcFrameSegOff)
+      } else if segment == 1 {
+        run applySectionRelocs(&mut dataConstBuf, dataConstVmAddr, si, &unitSecs[si], addresses, &symtab, localSlots, gotVmAddr, stubsVmAddr, tdAddress, silkFuncs, bodyOffsSlice, incremental, &mut chainedSites, &mut funcFrameSegOff)
+      } else {
+        run applySectionRelocs(&mut fullDataBuf, dataSegVmAddr, si, &unitSecs[si], addresses, &symtab, localSlots, gotVmAddr, stubsVmAddr, tdAddress, silkFuncs, bodyOffsSlice, incremental, &mut chainedSites, &mut funcFrameSegOff)
       }
     }
-    i = i + usize.ONE
+    si = si + usize.ONE
+  }
+  if unwindSize > 0 {
+    let unwind = run encodeUnwind(unit, addresses, &symtab, localSlots, gotVmAddr, silkFuncs, bodyOffsSlice, incremental, imageBaseVm, Bytes.asSlice(&fullTextBuf))
+    if usize.toU64(Bytes.length(&unwind)) > unwindSize { return run MachOInput.linkError(b"compact unwind exceeded reserved section") }
+    let unwindVa = MachOImageLayout.syntheticVaddr(&plan, 4)
+    copySliceInto(&mut fullTextBuf, u64.toUsize(unwindVa - imageBaseVm), Bytes.asSlice(&unwind))
   }
 
   // 10. Build optional embedded `__DWARF` segment sections (when `--debug true`).
@@ -1591,8 +1632,8 @@ pub effect fn linkWithOptions(
     dwarf = run MachODebug.encodeDwarf(debugMap.filePaths(), List<FunctionDebugSpan>.asSlice(&spans))
   }
 
-  let dwarfFileOff = dataSegFileOff + dataSegSize
-  let dwarfVmAddr = textBaseVm() + dwarfFileOff
+  let dwarfFileOff = dataSegFileOff + dataFileSize
+  let dwarfVmAddr = dataSegVmAddr + dataSegSize
   let dLineOff: u64 = 0
   let dLineSize = usize.toU64(Bytes.length(&dwarf.debugLine))
   let dInfoOff = alignUp(dLineOff + dLineSize, 4)
@@ -1605,18 +1646,19 @@ pub effect fn linkWithOptions(
 
   // 11. Build `__LINKEDIT` payloads: chained fixups, exports trie, symtab + strtab + indirectsymtab, and ad-hoc codesign!
   let linkeditFileOff = dwarfFileOff + dwarfSegSize
-  let linkeditVmAddr = textBaseVm() + linkeditFileOff
+  let linkeditVmAddr = dwarfVmAddr + dwarfSegSize
 
   let chained = run buildChainedFixups(
+    imageBaseVm, tbdSlice.length,
     numSegs, dataConstSegIdx, dataConstVmAddr, dataConstPageCount,
     dataSegIdx, dataSegVmAddr, dataPageCount,
     &mut dataConstBuf, &mut fullDataBuf, &mut chainedSites,
-    List<Bytes>.asSlice(&importNames), List<u8>.asSlice(&importDylibs), List<bool>.asSlice(&importWeaks),
+    List<Bytes>.asSlice(&importNames), List<i64>.asSlice(&importDylibs), List<bool>.asSlice(&importWeaks),
   )
   let chainedOff = linkeditFileOff
   let chainedSize = usize.toU64(Bytes.length(&chained.blob))
 
-  let exportsTrie = run encodeExportsTrie(mainVmAddr)
+  let exportsTrie = run encodeExportsTrie(List<LinkSym>.asSlice(&symtab.entries), imageBaseVm)
   let exportsOff = alignUp(chainedOff + chainedSize, 8)
   let exportsSize = usize.toU64(Bytes.length(&exportsTrie))
 
@@ -1635,37 +1677,64 @@ pub effect fn linkWithOptions(
     i = i + usize.ONE
   }
   let symOutMut = List<u32>.asMutSlice(&mut symOutIdx)
-  let mut nExtDef: usize = 0
-  // Defined globals (functions + data objects).
+  let mut nLocal: usize = 0
   i = usize.ZERO
-  while i < symSlice.length {
-    let e = &symSlice[i]
-    if e.defined && e.synth == SynthKind.None {
-      symOutMut[i] = usize.toU32(nExtDef)
-      let strx = usize.toU64(Bytes.length(&strtabBuf))
-      run Bytes.append(&mut strtabBuf, Bytes.asSlice(&e.machoName))
-      run AArch64Encode.byte(&mut strtabBuf, 0)
-      let nSect: u8 = if e.isFunc { 1 } else { 2 }
-      run AArch64Encode.u32Le(&mut symtabBuf, strx)
-      run AArch64Encode.byte(&mut symtabBuf, 0x0F) // N_SECT | N_EXT
-      run AArch64Encode.byte(&mut symtabBuf, nSect)
-      run AArch64Encode.u16Le(&mut symtabBuf, 0)
-      run AArch64Encode.u64Le(&mut symtabBuf, if e.bodyVaddr != 0 { e.bodyVaddr } else { e.vaddr })
-      nExtDef = nExtDef + usize.ONE
+  while i < unitSyms.length {
+    let symbol = &unitSyms[i]
+    if symbol.local && symbol.section < unitSecs.length {
+      let placement = List<MachOImageLayout.Placement>.asSlice(&plan.placements)[symbol.section]
+      if placement.output != usize.MAX {
+        let output = &List<MachOImageLayout.Section>.asSlice(&plan.sections)[placement.output]
+        run AArch64Encode.u32Le(&mut symtabBuf, usize.toU64(Bytes.length(&strtabBuf)))
+        run Bytes.append(&mut strtabBuf, Bytes.asSlice(&symbol.name))
+        run AArch64Encode.byte(&mut strtabBuf, 0)
+        run AArch64Encode.byte(&mut symtabBuf, 0x0E)
+        run AArch64Encode.byte(&mut symtabBuf, u64.wrappingToU8(output.ordinal))
+        run AArch64Encode.u16Le(&mut symtabBuf, 0)
+        let offset = if symbol.section == 0 { mapTextOff(symbol.offset, silkFuncs, bodyOffsSlice, incremental) } else { symbol.offset }
+        run AArch64Encode.u64Le(&mut symtabBuf, MachOImageLayout.inputVaddr(&plan, symbol.section) + offset)
+        nLocal = nLocal + usize.ONE
+      }
     }
     i = i + usize.ONE
+  }
+  let mut nExtDef: usize = 0
+  let mut group = usize.ZERO
+  while group < 2 {
+    i = usize.ZERO
+    while i < symSlice.length {
+      let e = &symSlice[i]
+      let local = e.privateExtern || e.local
+      if e.defined && e.synth == SynthKind.None && e.section < unitSecs.length && local == (group == 0) {
+        symOutMut[i] = usize.toU32(nLocal + nExtDef)
+        let strx = usize.toU64(Bytes.length(&strtabBuf))
+        run Bytes.append(&mut strtabBuf, e.name.asSlice())
+        run AArch64Encode.byte(&mut strtabBuf, 0)
+        let place = List<MachOImageLayout.Placement>.asSlice(&plan.placements)[e.section]
+        let ordinal = if e.section == 3 && e.isTls { findSectionOrdinal(&plan, b"__DATA", b"__thread_vars") }
+          else if place.output == usize.MAX { 0 } else { List<MachOImageLayout.Section>.asSlice(&plan.sections)[place.output].ordinal }
+        run AArch64Encode.u32Le(&mut symtabBuf, strx)
+        run AArch64Encode.byte(&mut symtabBuf, if e.local { 0x0E } else if e.privateExtern { 0x1F } else { 0x0F })
+        run AArch64Encode.byte(&mut symtabBuf, u64.wrappingToU8(ordinal))
+        run AArch64Encode.u16Le(&mut symtabBuf, if e.weak { 0x80 } else { 0 })
+        run AArch64Encode.u64Le(&mut symtabBuf, if e.bodyVaddr != 0 { e.bodyVaddr } else { e.vaddr })
+        if local { nLocal = nLocal + usize.ONE } else { nExtDef = nExtDef + usize.ONE }
+      }
+      i = i + usize.ONE
+    }
+    group = group + usize.ONE
   }
   let mut nUndef: usize = 0
   i = usize.ZERO
   while i < symSlice.length {
     let e = &symSlice[i]
     if e.isDynamic {
-      symOutMut[i] = usize.toU32(nExtDef + nUndef)
+      symOutMut[i] = usize.toU32(nLocal + nExtDef + nUndef)
       let strx = usize.toU64(Bytes.length(&strtabBuf))
-      run Bytes.append(&mut strtabBuf, Bytes.asSlice(&e.machoName))
+      run Bytes.append(&mut strtabBuf, e.name.asSlice())
       run AArch64Encode.byte(&mut strtabBuf, 0)
       let weakFlag: u64 = if e.weakRef { 0x0040 } else { 0 }
-      let nDesc: u64 = u64.shiftLeft(u8.toU64(e.dylibOrdinal), 8) | weakFlag
+      let nDesc: u64 = u64.shiftLeft(i64.wrappingToU64(e.dylibOrdinal) & 255, 8) | weakFlag
       run AArch64Encode.u32Le(&mut symtabBuf, strx)
       run AArch64Encode.byte(&mut symtabBuf, 0x01) // N_UNDF | N_EXT
       run AArch64Encode.byte(&mut symtabBuf, 0)
@@ -1689,8 +1758,8 @@ pub effect fn linkWithOptions(
   }
   i = usize.ZERO
   while i < gotList.length {
-    let gSym = &symSlice[gotList[i]]
-    let indVal: u64 = if gSym.isDynamic { u32.toU64(symOutS[gotList[i]]) } else { 0x80000000 } // INDIRECT_SYMBOL_LOCAL
+    let index = gotList[i]
+    let indVal: u64 = if index != usize.MAX && symSlice[index].isDynamic { u32.toU64(symOutS[index]) } else { 0x80000000 }
     run AArch64Encode.u32Le(&mut indirectBuf, indVal)
     i = i + usize.ONE
   }
@@ -1727,49 +1796,29 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, 0xFEEDFACF) // MH_MAGIC_64
   run AArch64Encode.u32Le(&mut bin, 0x0100000C) // CPU_TYPE_ARM64
   run AArch64Encode.u32Le(&mut bin, 0)          // CPU_SUBTYPE_ARM64_ALL
-  run AArch64Encode.u32Le(&mut bin, 2)          // MH_EXECUTE
+  run AArch64Encode.u32Le(&mut bin, if options.shared { 6 } else { 2 })
   run AArch64Encode.u32Le(&mut bin, usize.toU64(ncmds))
   run AArch64Encode.u32Le(&mut bin, sizeofCmds)
-  let tlvFlag: u64 = if hasTls { 0x00800000 } else { 0 } // MH_HAS_TLV_DESCRIPTORS
-  run AArch64Encode.u32Le(&mut bin, 0x00200085 | tlvFlag) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE [| MH_HAS_TLV_DESCRIPTORS]
+  let tlvFlag: u64 = if tvAddress != 0 { 0x00800000 } else { 0 }
+  let mut weakFlags: u64 = 0
+  i = usize.ZERO
+  while i < symSlice.length {
+    if symSlice[i].weak { weakFlags = weakFlags | 0x18000 }
+    if symSlice[i].weakRef { weakFlags = weakFlags | 0x10000 }
+    i = i + usize.ONE
+  }
+  let baseFlags: u64 = if options.shared { 0x00100085 } else { 0x00200085 }
+  run AArch64Encode.u32Le(&mut bin, baseFlags | tlvFlag | weakFlags)
   run AArch64Encode.u32Le(&mut bin, 0)
 
-  // Segment 0: `__PAGEZERO`
-  run emitSegmentCmd(&mut bin, b"__PAGEZERO", 0, textBaseVm(), 0, 0, 0, 0, 0, 0)
-
-  // Segment 1: `__TEXT`
-  run emitSegmentCmd(&mut bin, b"__TEXT", textBaseVm(), textSegSize, 0, textSegSize, 5, 5, textSects, 0)
-  run emitExecSection64(&mut bin, b"__text", b"__TEXT", textSectVmAddr, textSectSize, textSectFileOff, 4, 0x80000400, 0, 0)
-  if hasStubs {
-    run emitExecSection64(&mut bin, b"__stubs", b"__TEXT", stubsVmAddr, stubsSize, stubsFileOff, 2, 0x80000408, 0, 12)
-  }
-  if hasConst {
-    run emitExecSection64(&mut bin, b"__const", b"__TEXT", constVmAddr, constSize, constFileOff, 4, 0, 0, 0)
-  }
-
-  // Segment 2: `__DATA_CONST`
-  run emitSegmentCmd(&mut bin, b"__DATA_CONST", dataConstVmAddr, dataConstSegSize, dataConstFileOff, dataConstSegSize, 3, 3, dataConstSects, 0x10)
-  if hasGot {
-    run emitExecSection64(&mut bin, b"__got", b"__DATA_CONST", dataConstVmAddr, gotSize, dataConstFileOff, 3, 0x06, usize.toU64(stubList.length), 0)
-  }
-
-  // Segment 3: `__DATA` (section order matches offset order: fixed sections first, `__data` last)
-  run emitSegmentCmd(&mut bin, b"__DATA", dataSegVmAddr, dataSegSize, dataSegFileOff, dataSegSize, 3, 3, dataSects, 0)
-  if hasTls {
-    run emitExecSection64(&mut bin, b"__thread_vars", b"__DATA", dataSegVmAddr + tvRelOff, tvSize, dataSegFileOff + tvRelOff, 3, 0x13, 0, 0)
-    run emitExecSection64(&mut bin, b"__thread_data", b"__DATA", dataSegVmAddr + tdRelOff, tdSize, dataSegFileOff + tdRelOff, 4, 0x11, 0, 0)
-  }
-  if hasFrames {
-    run emitExecSection64(&mut bin, b"__silk_frames", b"__DATA", dataSegVmAddr + framesRelOff, framesSize, dataSegFileOff + framesRelOff, 3, 0, 0, 0)
-  }
-  if hasSeen {
-    run emitExecSection64(&mut bin, b"__silk_seen", b"__DATA", dataSegVmAddr + seenRelOff, seenSize, dataSegFileOff + seenRelOff, 0, 0, 0, 0)
-  }
-  run emitExecSection64(&mut bin, b"__data", b"__DATA", dataSegVmAddr + dataRelOff, dataSize, dataSegFileOff + dataRelOff, 4, 0, 0, 0)
+  if !options.shared { run emitSegmentCmd(&mut bin, b"__PAGEZERO", 0, imageBaseVm, 0, 0, 0, 0, 0, 0) }
+  run emitPlannedSegment(&mut bin, &plan, b"__TEXT", plan.text, usize.toU64(stubList.length))
+  run emitPlannedSegment(&mut bin, &plan, b"__DATA_CONST", plan.dataConst, usize.toU64(stubList.length))
+  run emitPlannedSegment(&mut bin, &plan, b"__DATA", plan.data, usize.toU64(stubList.length))
 
   // Optional Segment 4: `__DWARF` (non-mapped `maxprot=0, initprot=0`, read by `lldb`/`atos`/`llvm-dwarfdump`).
   if hasDwarf {
-    run emitSegmentCmd(&mut bin, b"__DWARF", dwarfVmAddr, dwarfSegSize, dwarfFileOff, dwarfSegSize, 0, 0, dwarfSects, 0)
+    run emitSegmentCmd(&mut bin, b"__DWARF", dwarfVmAddr, dwarfSegSize, dwarfFileOff, dwarfSegSize, 0, 0, 4, 0)
     run emitExecSection64(&mut bin, b"__debug_line", b"__DWARF", dwarfVmAddr + dLineOff, dLineSize, dwarfFileOff + dLineOff, 0, 0x02000000, 0, 0)
     run emitExecSection64(&mut bin, b"__debug_info", b"__DWARF", dwarfVmAddr + dInfoOff, dInfoSize, dwarfFileOff + dInfoOff, 0, 0x02000000, 0, 0)
     run emitExecSection64(&mut bin, b"__debug_abbrev", b"__DWARF", dwarfVmAddr + dAbbrevOff, dAbbrevSize, dwarfFileOff + dAbbrevOff, 0, 0x02000000, 0, 0)
@@ -1795,7 +1844,7 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, 0x02)
   run AArch64Encode.u32Le(&mut bin, 24)
   run AArch64Encode.u32Le(&mut bin, symtabOff)
-  run AArch64Encode.u32Le(&mut bin, usize.toU64(nExtDef + nUndef))
+  run AArch64Encode.u32Le(&mut bin, usize.toU64(nLocal + nExtDef + nUndef))
   run AArch64Encode.u32Le(&mut bin, strtabOff)
   run AArch64Encode.u32Le(&mut bin, strtabSize)
 
@@ -1803,10 +1852,10 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, 0x0B)
   run AArch64Encode.u32Le(&mut bin, 80)
   run AArch64Encode.u32Le(&mut bin, 0)                     // ilocalsym
-  run AArch64Encode.u32Le(&mut bin, 0)                     // nlocalsym
-  run AArch64Encode.u32Le(&mut bin, 0)                     // iextdefsym
-  run AArch64Encode.u32Le(&mut bin, usize.toU64(nExtDef))  // nextdefsym
-  run AArch64Encode.u32Le(&mut bin, usize.toU64(nExtDef))  // iundefsym
+  run AArch64Encode.u32Le(&mut bin, usize.toU64(nLocal))
+  run AArch64Encode.u32Le(&mut bin, usize.toU64(nLocal))
+  run AArch64Encode.u32Le(&mut bin, usize.toU64(nExtDef))
+  run AArch64Encode.u32Le(&mut bin, usize.toU64(nLocal + nExtDef))
   run AArch64Encode.u32Le(&mut bin, usize.toU64(nUndef))   // nundefsym
   run AArch64Encode.u32Le(&mut bin, 0) // tocoff
   run AArch64Encode.u32Le(&mut bin, 0) // ntoc
@@ -1822,6 +1871,7 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, 0) // nlocrel
 
   // `LC_LOAD_DYLINKER` (32 bytes): `/usr/lib/dyld`
+  if !options.shared {
   run AArch64Encode.u32Le(&mut bin, 0x0E)
   run AArch64Encode.u32Le(&mut bin, 32)
   run AArch64Encode.u32Le(&mut bin, 12)
@@ -1830,6 +1880,7 @@ pub effect fn linkWithOptions(
   while padD < 7 {
     run AArch64Encode.byte(&mut bin, 0)
     padD = padD + usize.ONE
+  }
   }
 
   // `LC_UUID` (24 bytes)
@@ -1842,8 +1893,8 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, 0x32)
   run AArch64Encode.u32Le(&mut bin, 24)
   run AArch64Encode.u32Le(&mut bin, 1)          // PLATFORM_MACOS
-  run AArch64Encode.u32Le(&mut bin, 0x000C0000) // minos 12.0.0
-  run AArch64Encode.u32Le(&mut bin, 0x000C0000) // sdk 12.0.0
+  run AArch64Encode.u32Le(&mut bin, u32.toU64(options.deploymentVersion))
+  run AArch64Encode.u32Le(&mut bin, u32.toU64(options.sdkVersion))
   run AArch64Encode.u32Le(&mut bin, 0)          // ntools
 
   // `LC_SOURCE_VERSION` (16 bytes)
@@ -1851,31 +1902,34 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, 16)
   run AArch64Encode.u64Le(&mut bin, 0)
 
-  // `LC_MAIN` (24 bytes)
-  run AArch64Encode.u32Le(&mut bin, 0x80000028)
-  run AArch64Encode.u32Le(&mut bin, 24)
-  run AArch64Encode.u64Le(&mut bin, mainEntryOff)
-  run AArch64Encode.u64Le(&mut bin, 0) // stacksize
+  if !options.shared {
+    run AArch64Encode.u32Le(&mut bin, 0x80000028)
+    run AArch64Encode.u32Le(&mut bin, 24)
+    run AArch64Encode.u64Le(&mut bin, mainEntryOff)
+    run AArch64Encode.u64Le(&mut bin, 0)
+  } else {
+    run emitDylibCommand(&mut bin, 0x0D, Bytes.asSlice(&options.installName), 0x10000, 0x10000)
+  }
+  let runtimePaths = List<Bytes>.asSlice(&rpaths)
+  ti = usize.ZERO
+  while ti < runtimePaths.length {
+    let path = Bytes.asSlice(&runtimePaths[ti])
+    let size = alignUp(13 + usize.toU64(path.length), 8)
+    let start = Bytes.length(&bin)
+    run AArch64Encode.u32Le(&mut bin, 0x8000001C)
+    run AArch64Encode.u32Le(&mut bin, size)
+    run AArch64Encode.u32Le(&mut bin, 12)
+    run Bytes.append(&mut bin, path)
+    while Bytes.length(&bin) - start < u64.toUsize(size) { run AArch64Encode.byte(&mut bin, 0) }
+    ti = ti + usize.ONE
+  }
 
   // `LC_LOAD_DYLIB` entries (`/usr/lib/libSystem.B.dylib`, plus any extra TBDs).
-  let dCmdSizes = List<u64>.asSlice(&dylibCmdSizes)
   ti = usize.ZERO
   while ti < tbdSlice.length {
-    let instName = Bytes.asSlice(&tbdSlice[ti].installName)
-    let cmdSz = dCmdSizes[ti]
-    run AArch64Encode.u32Le(&mut bin, 0x0C) // LC_LOAD_DYLIB
-    run AArch64Encode.u32Le(&mut bin, cmdSz)
-    run AArch64Encode.u32Le(&mut bin, 24)         // name offset
-    run AArch64Encode.u32Le(&mut bin, 2)          // timestamp
-    run AArch64Encode.u32Le(&mut bin, 0x05470000) // current_version 1351.0.0
-    run AArch64Encode.u32Le(&mut bin, 0x00010000) // compatibility_version 1.0.0
-    run Bytes.append(&mut bin, instName)
-    run AArch64Encode.byte(&mut bin, 0)
-    let mut rem = u64.toUsize(cmdSz) - 24 - instName.length - usize.ONE
-    while rem > usize.ZERO {
-      run AArch64Encode.byte(&mut bin, 0)
-      rem = rem - usize.ONE
-    }
+    let lib = &tbdSlice[ti]
+    run emitDylibCommand(&mut bin, if lib.weak { 0x80000018 } else { 0x0C },
+      lib.installName.asSlice(), u32.toU64(lib.currentVersion), u32.toU64(lib.compatibilityVersion))
     ti = ti + usize.ONE
   }
 
@@ -1886,9 +1940,8 @@ pub effect fn linkWithOptions(
   run AArch64Encode.u32Le(&mut bin, csDataSize)
 
   // Emit segment contents up to `csDataOff`.
-  run appendAtOffset(&mut bin, textSectFileOff, Bytes.asSlice(&textBuf))
-  run appendAtOffset(&mut bin, stubsFileOff, Bytes.asSlice(&stubsBuf))
-  run appendAtOffset(&mut bin, constFileOff, Bytes.asSlice(&constBuf))
+  let headerEnd = Bytes.length(&bin)
+  run Bytes.append(&mut bin, Slice.view<u8>(Bytes.asSlice(&fullTextBuf), headerEnd, Bytes.length(&fullTextBuf) - headerEnd))
   run appendAtOffset(&mut bin, dataConstFileOff, Bytes.asSlice(&dataConstBuf))
   run appendAtOffset(&mut bin, dataSegFileOff, Bytes.asSlice(&fullDataBuf))
   if hasDwarf {
@@ -1907,11 +1960,11 @@ pub effect fn linkWithOptions(
   }
 
   // Compute and append pure-Silk ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
-  let csBlob = run encodeAdHocCodeSignature(Bytes.asSlice(&bin), textSegSize, identSlice)
+  let csBlob = run encodeAdHocCodeSignature(Bytes.asSlice(&bin), textSegSize, identSlice, options.shared)
   run Bytes.append(&mut bin, Bytes.asSlice(&csBlob))
 
   // 13. Build `IncrementalState` when `options.incremental` is enabled.
-  if !options.incremental {
+  if !incremental {
     return LinkOutput {binary: move bin, state: Option<IncrementalState>.none()}
   }
 
@@ -1948,6 +2001,7 @@ pub effect fn linkWithOptions(
       rodataCap: fm.rodataSize,
       silkFrameFileOff: fFileOff,
       silkFrameNextStride: fNextStride,
+      symtabValueFileOff: symtabOff + u32.toU64(List<u32>.asSlice(&symOutIdx)[symFind(&symtab, Bytes.asSlice(&fm.symbol))]) * 16 + 8,
     })
     i = i + usize.ONE
   }
@@ -1986,6 +2040,8 @@ pub effect fn linkWithOptions(
       isTls: om.isTls,
       isFramed: om.isFramed,
       isSeen: om.isSeen,
+      hasPointers: om.hasPointers,
+      isConst: om.isConst,
     })
     i = i + usize.ONE
   }
@@ -2017,6 +2073,9 @@ pub effect fn linkWithOptions(
     inputsHashHigh: optHash.high,
     inputsHashLow: optHash.low,
     binarySize: usize.toU64(Bytes.length(&bin)),
+    cdHash: [0; 32],
+    symbolHashHigh: 0,
+    symbolHashLow: 0,
     thunksVaddr: thunksBaseVm,
     thunksFileOff: thunksBaseFile,
     thunksCount: thunksCount,
@@ -2053,6 +2112,12 @@ pub effect fn linkWithOptions(
 
 fn mapTextOff(origOff: u64, funcs: &[SilkFuncMeta], paddedOffs: &[u64], incremental: bool) -> u64 {
   if !incremental || funcs.length == usize.ZERO { return origOff }
+  let last = funcs.length - usize.ONE
+  let end = funcs[last].textOff + funcs[last].codeSize
+  if origOff >= end {
+    let cap = alignUp(if funcs[last].codeSize + 16 > 64 { funcs[last].codeSize + 16 } else { 64 }, 16)
+    return paddedOffs[last] + cap + origOff - end
+  }
   // Binary search for the function containing `origOff` (`funcs[i].textOff <= origOff < textOff + codeSize`).
   let mut lo = usize.ZERO
   let mut hi = funcs.length
@@ -2079,4 +2144,284 @@ effect fn appendAtOffset(bin: &mut Bytes, targetOff: u64, data: &[u8]) -> () ! O
     run AArch64Encode.byte(&mut bin.*, 0)
   }
   return run Bytes.append(&mut bin.*, data)
+}
+
+fn alignmentLog2(alignment: u64) -> u64 {
+  let mut value = alignment
+  let mut exponent: u64 = 0
+  while value > 1 {
+    value = value / 2
+    exponent = exponent + 1
+  }
+  return exponent
+}
+
+fn findSectionVaddr(plan: &MachOImageLayout.Plan, segment: &[u8], name: &[u8]) -> u64 {
+  let sections = List<MachOImageLayout.Section>.asSlice(&plan.sections)
+  let mut i = usize.ZERO
+  while i < sections.length {
+    if sameBytes(Bytes.asSlice(&sections[i].segment), segment) && sameBytes(Bytes.asSlice(&sections[i].name), name) { return sections[i].vaddr }
+    i = i + usize.ONE
+  }
+  return 0
+}
+
+fn findSectionOrdinal(plan: &MachOImageLayout.Plan, segment: &[u8], name: &[u8]) -> u64 {
+  let sections = List<MachOImageLayout.Section>.asSlice(&plan.sections)
+  let mut i = usize.ZERO
+  while i < sections.length {
+    if sameBytes(Bytes.asSlice(&sections[i].segment), segment) && sameBytes(Bytes.asSlice(&sections[i].name), name) { return sections[i].ordinal }
+    i = i + usize.ONE
+  }
+  return 0
+}
+
+effect fn emitPlannedSegment(out: &mut Bytes, plan: &MachOImageLayout.Plan, name: &[u8], segment: MachOImageLayout.Segment, stubCount: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let isText = sameBytes(name, b"__TEXT")
+  let isConst = sameBytes(name, b"__DATA_CONST")
+  let prot: u64 = if isText { 5 } else { 3 }
+  run emitSegmentCmd(&mut out.*, name, segment.vaddr, segment.vmSize, segment.fileOff, segment.fileSize, prot, prot, segment.sectionCount, if isConst { 0x10 } else { 0 })
+  let sections = List<MachOImageLayout.Section>.asSlice(&plan.sections)
+  let mut i = usize.ZERO
+  while i < sections.length {
+    let section = &sections[i]
+    if sameBytes(Bytes.asSlice(&section.segment), name) {
+      run emitExecSection64(&mut out.*, Bytes.asSlice(&section.name), name, section.vaddr, section.size, section.fileOff, alignmentLog2(section.alignment), section.flags, if section.synthetic == 1 { stubCount } else { 0 }, if section.synthetic == 2 { 12 } else { 0 })
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+effect fn emitDylibCommand(out: &mut Bytes, command: u64, name: &[u8], current: u64, compatible: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let size = alignUp(25 + usize.toU64(name.length), 8)
+  let start = Bytes.length(&out.*)
+  run AArch64Encode.u32Le(&mut out.*, command)
+  run AArch64Encode.u32Le(&mut out.*, size)
+  run AArch64Encode.u32Le(&mut out.*, 24)
+  run AArch64Encode.u32Le(&mut out.*, 0)
+  run AArch64Encode.u32Le(&mut out.*, current)
+  run AArch64Encode.u32Le(&mut out.*, compatible)
+  run Bytes.append(&mut out.*, name)
+  while Bytes.length(&out.*) - start < u64.toUsize(size) { run AArch64Encode.byte(&mut out.*, 0) }
+  return ()
+}
+
+fn symFind(tab: &LinkSymTab, name: &[u8]) -> usize {
+  let entries = List<LinkSym>.asSlice(&tab.entries)
+  let mut at = InternIndex.first(&tab.index, InternIndex.hashBytes(0, name))
+  while at != usize.MAX {
+    if sameBytes(Bytes.asSlice(&entries[at].name), name) { return at }
+    at = InternIndex.after(&tab.index, at)
+  }
+  return usize.MAX
+}
+
+/// Checks ARM64 ADRP's signed 21-page reach before encoding the instruction.
+pub effect fn patchAdrp21Va(buf: &mut Bytes, at: usize, site: u64, target: u64) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  run checkAdrpReach(site, target)
+  AArch64Encode.patchAdrp21(&mut buf.*, at, site, target)
+  return ()
+}
+
+effect fn applySectionRelocs(
+  buf: &mut Bytes, bufferVm: u64, sectionIndex: usize, section: &InputSection,
+  sectionVaddrs: &[u64], symbols: &LinkSymTab, localGots: &[LocalGot],
+  gotVm: u64, stubsVm: u64, templateVm: u64,
+  funcs: &[SilkFuncMeta], bodyOffs: &[u64], incremental: bool,
+  sites: &mut List<ChainedFixupSite>, frameOffsets: &mut List<u64>,
+) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let relocs = List<InputReloc>.asSlice(&section.relocs)
+  let entries = List<LinkSym>.asSlice(&symbols.entries)
+  let segment = MachOImageLayout.segmentIndex(Bytes.asSlice(&section.segment))
+  let mut i = usize.ZERO
+  while i < relocs.length {
+    let rel = &relocs[i]
+    let off = if sectionIndex == 0 { mapTextOff(rel.offset, funcs, bodyOffs, incremental) } else { rel.offset }
+    let siteVm = sectionVaddrs[sectionIndex] + off
+    let patch = siteVm - bufferVm
+    let width: u64 = if rel.relType == MachOInput.rAbs64() || rel.relType == MachOInput.rSubtract64() || rel.relType == MachOInput.rPointerToGot64() { 8 } else { 4 }
+    if patch > usize.toU64(Bytes.length(&buf.*)) || width > usize.toU64(Bytes.length(&buf.*)) - patch {
+      return run MachOInput.linkError(b"Mach-O relocation lies outside file-backed section")
+    }
+    let mut target: u64 = 0
+    let mut dynamic = false
+    let mut bindOrdinal = u64.MAX
+    let mut relax = false
+    let mut symbolIndex = usize.MAX
+    if rel.targetLocal {
+      if rel.localSection >= sectionVaddrs.length { return run MachOInput.linkError(b"invalid relocation target section") }
+      target = sectionVaddrs[rel.localSection] + (if rel.localSection == 0 { mapTextOff(rel.localOffset, funcs, bodyOffs, incremental) } else { rel.localOffset })
+      if rel.relType == MachOInput.rPointerToGot32() || rel.relType == MachOInput.rPointerToGot64() {
+        let slot = findLocalGot(localGots, rel.localSection, rel.localOffset)
+        if slot == usize.MAX { return run MachOInput.linkError(b"local pointer-to-GOT relocation has no slot") }
+        target = gotVm + usize.toU64(slot) * 8
+      }
+    } else {
+      symbolIndex = symFind(symbols, Bytes.asSlice(&rel.symbol))
+      if symbolIndex == usize.MAX { return run MachOInput.linkError2(b"unresolved relocation: ", Bytes.asSlice(&rel.symbol)) }
+      let symbol = &entries[symbolIndex]
+      dynamic = symbol.isDynamic || (symbol.weak && !symbol.privateExtern)
+      bindOrdinal = symbol.bindOrdinal
+      target = if sectionIndex == 4 && symbol.bodyVaddr != 0 { symbol.bodyVaddr } else { symbol.vaddr }
+      if rel.relType == MachOInput.rGotLoadPage21() || rel.relType == MachOInput.rGotLoadPageOff12() || rel.relType == MachOInput.rPointerToGot32() || rel.relType == MachOInput.rPointerToGot64() {
+        if symbol.gotSlotIdx == usize.MAX { relax = true }
+        else { target = gotVm + usize.toU64(symbol.gotSlotIdx) * 8 }
+        dynamic = false
+      } else if rel.relType == MachOInput.rTlvpLoadPage21() || rel.relType == MachOInput.rTlvpLoadPageOff12() {
+        target = gotVm + usize.toU64(symbol.tlvpSlotIdx) * 8
+        dynamic = false
+      } else if rel.relType == MachOInput.rBranch26() && symbol.stubIdx != usize.MAX {
+        target = stubsVm + usize.toU64(symbol.stubIdx) * 12
+        dynamic = false
+      }
+    }
+    if rel.relType == MachOInput.rJumpTable32() {
+      let tableVm = sectionVaddrs[sectionIndex] + i64.wrappingToU64(rel.addend)
+      let difference = u64.wrappingToI64(target) - u64.wrappingToI64(tableVm)
+      run patchSigned32(&mut buf.*, u64.toUsize(patch), difference)
+    } else if rel.relType == MachOInput.rSubtract32() || rel.relType == MachOInput.rSubtract64() {
+      if dynamic { return run MachOInput.linkError(b"subtractor relocation references a dynamic symbol") }
+      let mut subtract: u64 = 0
+      if rel.subtractLocalSection != usize.MAX {
+        if rel.subtractLocalSection >= sectionVaddrs.length { return run MachOInput.linkError(b"invalid subtractor section") }
+        subtract = sectionVaddrs[rel.subtractLocalSection] + (if rel.subtractLocalSection == 0 { mapTextOff(rel.subtractLocalOffset, funcs, bodyOffs, incremental) } else { rel.subtractLocalOffset })
+      } else {
+        let index = symFind(symbols, Bytes.asSlice(&rel.subtractSymbol))
+        if index == usize.MAX || entries[index].isDynamic { return run MachOInput.linkError(b"unresolved subtractor symbol") }
+        subtract = entries[index].vaddr
+      }
+      let difference = u64.wrappingToI64(target) - u64.wrappingToI64(subtract) + rel.addend
+      if rel.relType == MachOInput.rSubtract32() { run patchSigned32(&mut buf.*, u64.toUsize(patch), difference) }
+      else { patchU64Le(&mut buf.*, u64.toUsize(patch), i64.wrappingToU64(difference)) }
+    } else if rel.relType == MachOInput.rPointerToGot32() {
+      run patchSigned32(&mut buf.*, u64.toUsize(patch), u64.wrappingToI64(target) - u64.wrappingToI64(siteVm) + rel.addend)
+    } else if rel.relType == MachOInput.rAbs64() || rel.relType == MachOInput.rPointerToGot64() {
+      let value = u64.wrappingAdd(target, i64.wrappingToU64(rel.addend))
+      if sameBytes(Bytes.asSlice(&section.name), b"__thread_vars") && rel.offset % 24 == 16 {
+        if dynamic || value < templateVm { return run MachOInput.linkError(b"invalid native TLS template relocation") }
+        patchU64Le(&mut buf.*, u64.toUsize(patch), value - templateVm)
+      } else {
+        if segment == 0 || sameBytes(Bytes.asSlice(&section.name), b"__thread_data") {
+          return run MachOInput.linkError(b"absolute pointer relocation in non-fixup section")
+        }
+        if dynamic || target != 0 {
+          run List<ChainedFixupSite>.append(&mut sites.*, ChainedFixupSite {
+            segIdx: if segment == 1 { 0 } else { 1 }, segOff: patch,
+            isBind: dynamic, bindOrdinal: bindOrdinal, targetVmAddr: value, addend: rel.addend,
+          })
+        } else { patchU64Le(&mut buf.*, u64.toUsize(patch), 0) }
+      }
+    } else if rel.relType == MachOInput.rAbs32() {
+      let value = u64.wrappingAdd(target, i64.wrappingToU64(rel.addend))
+      if dynamic || value > 0xFFFFFFFF { return run MachOInput.linkError(b"absolute 32-bit relocation overflow") }
+      AArch64Encode.patchU32(&mut buf.*, u64.toUsize(patch), value)
+    } else {
+      target = u64.wrappingAdd(target, i64.wrappingToU64(rel.addend))
+      if rel.relType == MachOInput.rBranch26() { run patchBranch26Va(&mut buf.*, u64.toUsize(patch), siteVm, target) }
+      else if rel.relType == MachOInput.rPage21() || rel.relType == MachOInput.rGotLoadPage21() || rel.relType == MachOInput.rTlvpLoadPage21() {
+        run patchAdrp21Va(&mut buf.*, u64.toUsize(patch), siteVm, target)
+      } else if rel.relType == MachOInput.rGotLoadPageOff12() && relax {
+        relaxGotLdrToAdd12(&mut buf.*, u64.toUsize(patch), target)
+      } else if rel.relType == MachOInput.rPageOff12() || rel.relType == MachOInput.rGotLoadPageOff12() || rel.relType == MachOInput.rTlvpLoadPageOff12() {
+        patchPageOff12Auto(&mut buf.*, u64.toUsize(patch), target)
+      } else { return run MachOInput.linkError(b"unknown typed Mach-O relocation") }
+    }
+    if sectionIndex == 4 && symbolIndex != usize.MAX {
+      let symbol = &entries[symbolIndex]
+      if symbol.thunkSlot < List<u64>.length(&frameOffsets.*) && rel.addend == 0 {
+        let offsets = List<u64>.asMutSlice(&mut frameOffsets.*)
+        offsets[symbol.thunkSlot] = patch
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+effect fn patchSigned32(buf: &mut Bytes, at: usize, value: i64) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  if value < -2147483648 || value > 2147483647 { return run MachOInput.linkError(b"signed 32-bit relocation overflow") }
+  AArch64Encode.patchU32(&mut buf.*, at, i64.wrappingToU64(value) & 0xFFFFFFFF)
+  return ()
+}
+
+struct LocalGot {
+  section: usize,
+  offset: u64,
+  slot: usize,
+}
+impl Copy for LocalGot {}
+
+fn findLocalGot(slots: &[LocalGot], section: usize, offset: u64) -> usize {
+  let mut i = usize.ZERO
+  while i < slots.length {
+    if slots[i].section == section && slots[i].offset == offset { return slots[i].slot }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+effect fn encodeUnwind(
+  unit: &MachOInput.InputUnit, addresses: &[u64], symbols: &LinkSymTab,
+  localGots: &[LocalGot], gotVm: u64, funcs: &[SilkFuncMeta], bodyOffs: &[u64],
+  incremental: bool, imageBase: u64, text: &[u8],
+) -> Bytes ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let entries = List<LinkSym>.asSlice(&symbols.entries)
+  let mut resolved = List<MachOUnwind.ResolvedSymbol>.make()
+  let mut personalities = List<MachOUnwind.Personality>.make()
+  let mut i = usize.ZERO
+  while i < entries.length {
+    let symbol = &entries[i]
+    let got = if symbol.gotSlotIdx == usize.MAX { 0 } else { gotVm + usize.toU64(symbol.gotSlotIdx) * 8 }
+    let target = if symbol.isDynamic { got } else if symbol.bodyVaddr != 0 { symbol.bodyVaddr } else { symbol.vaddr }
+    run List<MachOUnwind.ResolvedSymbol>.append(&mut resolved, MachOUnwind.ResolvedSymbol {
+      name: run Bytes.copy(Bytes.asSlice(&symbol.name)), vaddr: target,
+    })
+    if got != 0 {
+      run List<MachOUnwind.Personality>.append(&mut personalities, MachOUnwind.Personality {targetVaddr: target, gotVaddr: got})
+    }
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < localGots.length {
+    let local = localGots[i]
+    let target = addresses[local.section] + (if local.section == 0 { mapTextOff(local.offset, funcs, bodyOffs, incremental) } else { local.offset })
+    run List<MachOUnwind.Personality>.append(&mut personalities, MachOUnwind.Personality {
+      targetVaddr: target, gotVaddr: gotVm + usize.toU64(local.slot) * 8,
+    })
+    i = i + usize.ONE
+  }
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  let mut locals = List<MachOUnwind.LocalAddress>.make()
+  let mut ehFrameIndex = usize.MAX
+  let mut ehFrameVa: u64 = 0
+  i = usize.ZERO
+  while i < sections.length {
+    let section = &sections[i]
+    if sameBytes(Bytes.asSlice(&section.name), b"__compact_unwind") {
+      let relocs = List<InputReloc>.asSlice(&section.relocs)
+      let mut j = usize.ZERO
+      while j < relocs.length {
+        let rel = &relocs[j]
+        if rel.targetLocal {
+          if rel.localSection >= addresses.length { return run MachOInput.linkError(b"invalid compact unwind local section") }
+          let target = addresses[rel.localSection] + (if rel.localSection == 0 { mapTextOff(rel.localOffset, funcs, bodyOffs, incremental) } else { rel.localOffset })
+          run List<MachOUnwind.LocalAddress>.append(&mut locals, MachOUnwind.LocalAddress {section: rel.localSection, offset: rel.localOffset, vaddr: target})
+        }
+        j = j + usize.ONE
+      }
+    }
+    if sameBytes(Bytes.asSlice(&section.name), b"__eh_frame") {
+      ehFrameVa = addresses[i]
+      let start = u64.toUsize(ehFrameVa - imageBase)
+      let size = Bytes.length(&section.data)
+      if start > text.length || size > text.length - start { return run MachOInput.linkError(b"invalid final eh_frame placement") }
+      ehFrameIndex = i
+    }
+    i = i + usize.ONE
+  }
+  let ehFrame = if ehFrameIndex == usize.MAX { Slice.view<u8>(text, usize.ZERO, usize.ZERO) }
+    else { Slice.view<u8>(text, u64.toUsize(ehFrameVa - imageBase), Bytes.length(&sections[ehFrameIndex].data)) }
+  let records = run MachOUnwind.relocatedRecords(unit, addresses, List<MachOUnwind.ResolvedSymbol>.asSlice(&resolved), List<MachOUnwind.Personality>.asSlice(&personalities), List<MachOUnwind.LocalAddress>.asSlice(&locals))
+  return run MachOUnwind.build(List<MachOUnwind.Record>.asSlice(&records), imageBase, ehFrame, ehFrameVa)
 }
