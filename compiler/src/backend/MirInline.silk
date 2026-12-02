@@ -22,13 +22,14 @@
 //! recursive expansions.
 
 import CompilerBug
-import hir.Hir { InfixOperator, PrefixOperator }
+import hir.Hir { Access, InfixOperator, PrefixOperator }
 import backend.InstanceKey { InstanceKey }
 import backend.Mir
 import backend.MirWalk
 import backend.Mir {
   ErasureFact,
   Block,
+  CallBox,
   Callee,
   Cancel,
   ContextText,
@@ -395,7 +396,32 @@ pub effect fn coldBlocks(function: &MirFunction) -> List<bool> ! OutOfMemoryErro
   return move cold
 }
 
-/// The size of a body excluding cold trap and observer-dispatch blocks (`coldBlocks`).
+// Estimates whether a MIR statement contributes real work after SSA promotion. Zero-cost MIR
+// scaffolding (unit writes, null diagnostic operands, and whole-local borrows for method calls)
+// lowers to zero instructions.
+fn hotStatementCost(statement: &Statement) -> usize {
+  if let Statement.Assign {destination, value, ..} = &statement.* {
+    if whole(&destination) != usize.MAX {
+      match &value {
+        Rvalue.Use {value: operand} => {
+          return match &operand {
+            Operand.Unit => usize.ZERO
+            Operand.Null {..} => usize.ZERO
+            _ => usize.ONE
+          }
+        }
+        Rvalue.Ref {place, ..} => {
+          if whole(&place) != usize.MAX { return usize.ZERO }
+        }
+        _ => ()
+      }
+    }
+  }
+  return usize.ONE
+}
+
+/// The size of a body excluding cold trap and observer-dispatch blocks (`coldBlocks`) and
+/// zero-cost whole-local copy/constant/borrow statements.
 pub effect fn hotSize(function: &MirFunction) -> usize ! OutOfMemoryError ? &mut Allocator {
   let cold = run coldBlocks(function)
   let blocks = List<Block>.asSlice(&function.blocks)
@@ -403,7 +429,13 @@ pub effect fn hotSize(function: &MirFunction) -> usize ! OutOfMemoryError ? &mut
   let mut at = usize.ZERO
   while at < blocks.length {
     if !List<bool>.get(&cold, at) {
-      total = total + usize.ONE + List<Statement>.length(&blocks[at].statements)
+      total = total + usize.ONE
+      let stmts = List<Statement>.asSlice(&blocks[at].statements)
+      let mut s = usize.ZERO
+      while s < stmts.length {
+        total = total + hotStatementCost(&stmts[s])
+        s = s + usize.ONE
+      }
     }
     at = at + usize.ONE
   }
@@ -411,7 +443,7 @@ pub effect fn hotSize(function: &MirFunction) -> usize ! OutOfMemoryError ? &mut
 }
 
 /// Estimates the direct-backend cost of inlining a body excluding cold trap and
-/// observer-dispatch blocks (`coldBlocks`).
+/// observer-dispatch blocks (`coldBlocks`) and zero-cost MIR register shuffles.
 pub effect fn hotCost(function: &MirFunction) -> usize ! OutOfMemoryError ? &mut Allocator {
   let cold = run coldBlocks(function)
   let blocks = List<Block>.asSlice(&function.blocks)
@@ -419,12 +451,153 @@ pub effect fn hotCost(function: &MirFunction) -> usize ! OutOfMemoryError ? &mut
   let mut at = usize.ZERO
   while at < blocks.length {
     if !List<bool>.get(&cold, at) {
-      total = total + usize.ONE + List<Statement>.length(&blocks[at].statements)
+      total = total + usize.ONE
+      let stmts = List<Statement>.asSlice(&blocks[at].statements)
+      let mut s = usize.ZERO
+      while s < stmts.length {
+        total = total + hotStatementCost(&stmts[s])
+        s = s + usize.ONE
+      }
       if let Terminator.Goto {..} = &blocks[at].terminator { total = total - usize.ONE }
     }
     at = at + usize.ONE
   }
   return total
+}
+
+/// Whether `function` is a small, straight-line drop-glue wrapper safe to splice at a
+/// `Statement.Drop` in a direct optimized build. Rejects core glues containing
+/// `Callee.NativeIndirect` or `Callee.Extern` so guarded-reclaim semantics are preserved.
+pub fn inlinableDropGlue(function: &MirFunction, maxDrops: usize) -> bool {
+  let blocks = List<Block>.asSlice(&function.blocks)
+  if blocks.length == usize.ZERO || blocks.length > 4 || size(function) > 64 { return false }
+  if List<Local>.length(&function.locals) < 2 || !safeBody(function, true) { return false }
+  if List<Cancel>.length(&function.cancels) != usize.ZERO
+    || List<NonParkingRun>.length(&function.nonParking) != usize.ZERO {
+    return false
+  }
+  let mut drops = usize.ZERO
+  let mut at = usize.ZERO
+  while at < blocks.length {
+    let stmts = List<Statement>.asSlice(&blocks[at].statements)
+    let mut s = usize.ZERO
+    while s < stmts.length {
+      if let Statement.Drop {..} = &stmts[s] {
+        drops = drops + usize.ONE
+        if drops > maxDrops { return false }
+      }
+      s = s + usize.ONE
+    }
+    match &blocks[at].terminator {
+      Terminator.Return {..} => ()
+      Terminator.Goto {target, ..} => { if target <= at { return false } }
+      Terminator.Call {call} => {
+        let inner = call.get()
+        if Option<FailureEdge>.isSome(&inner.failure) || inner.normal <= at { return false }
+        match &inner.callee {
+          Callee.Instance {..} => ()
+          _ => { return false }
+        }
+      }
+      _ => { return false }
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// Returns the first direct hook `InstanceKey` called by a straight-line drop glue, if any.
+pub fn dropGlueHook(function: &MirFunction) -> Option<InstanceKey> {
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let mut at = usize.ZERO
+  while at < blocks.length {
+    if let Terminator.Call {call} = &blocks[at].terminator {
+      if let Callee.Instance {key} = &call.get().callee {
+        return Option<InstanceKey>.some(InstanceKey.copy(&key))
+      }
+    }
+    at = at + usize.ONE
+  }
+  return Option<InstanceKey>.none()
+}
+
+/// Splits `function.blocks[point]` at `Statement.Drop` index `stmtIndex`, turning that drop into a
+/// `Terminator.Call` of its glue instance taking `&mut destination` and continuing at a fresh
+/// `afterBlock` that holds the remaining statements and original terminator. Returns `afterBlock`.
+pub effect fn lowerDropToCall(
+  function: &mut MirFunction,
+  point: usize,
+  stmtIndex: usize,
+  paramTy: &Interned<Type>,
+  unitTy: &Interned<Type>,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let afterBlock = List<Block>.length(&function.blocks)
+  let mut beforeStmts = List<Statement>.make()
+  let mut afterStmts = List<Statement>.make()
+  let mut dropDest = Option<Place>.none()
+  let mut dropGlue = Option<InstanceKey>.none()
+  let mut dropDiag = Option<Diagnostics>.none()
+  let mut dropOrigin = List<Local>.asSlice(&function.locals)[0].origin
+  let oldBlock = &mut List<Block>.asMutSlice(&mut function.blocks)[point]
+  let suspends = oldBlock.suspends
+  let oldTerminator = run MirWalk.copyTerminator(&oldBlock.terminator)
+  let oldStmts = List<Statement>.asSlice(&oldBlock.statements)
+  let mut i = usize.ZERO
+  while i < oldStmts.length {
+    if i < stmtIndex {
+      run List<Statement>.append(&mut beforeStmts, run MirWalk.copyStatement(&oldStmts[i]))
+    } else if i == stmtIndex {
+      if let Statement.Drop {destination, glue, diagnostics, origin} = &oldStmts[i] {
+        dropDest = Option<Place>.some(run Mir.copyPlace(&destination))
+        dropGlue = Option<InstanceKey>.some(InstanceKey.copy(&glue))
+        dropDiag = run MirWalk.copyDiagnostics(&diagnostics)
+        dropOrigin = origin
+      }
+    } else {
+      run List<Statement>.append(&mut afterStmts, run MirWalk.copyStatement(&oldStmts[i]))
+    }
+    i = i + usize.ONE
+  }
+  let refLocal = List<Local>.length(&function.locals)
+  run List<Local>.append(&mut function.locals, Local {ty: Interned<Type>.clone(paramTy), kind: LocalKind.Temp, origin: dropOrigin})
+  let unitLocal = List<Local>.length(&function.locals)
+  run List<Local>.append(&mut function.locals, Local {ty: Interned<Type>.clone(unitTy), kind: LocalKind.Temp, origin: dropOrigin})
+  let destPlace = match move dropDest {
+    Option<Place>.Some {value} => move value
+    Option<Place>.None => { return CompilerBug.panic(b"lowerDropToCall called on non-Drop statement") }
+  }
+  let glueKey = match move dropGlue {
+    Option<InstanceKey>.Some {value} => move value
+    Option<InstanceKey>.None => { return CompilerBug.panic(b"lowerDropToCall missing drop glue key") }
+  }
+  run List<Statement>.append(&mut beforeStmts, Statement.Assign {
+    destination: Place {local: refLocal, projections: List<Projection>.make()},
+    value: Rvalue.Ref {access: Access.Mutable, place: move destPlace},
+    origin: dropOrigin,
+  })
+  let mut callArgs = List<Operand>.make()
+  run List<Operand>.append(&mut callArgs, Operand.Move {place: Place {local: refLocal, projections: List<Projection>.make()}})
+  let callTerm = Terminator.Call {call: run CallBox.make(CallTerminator {
+    callee: Callee.Instance {key: move glueKey},
+    arguments: move callArgs,
+    providers: List<Operand>.make(),
+    diagnostics: move dropDiag,
+    destination: Place {local: unitLocal, projections: List<Projection>.make()},
+    normal: afterBlock,
+    failure: Option<FailureEdge>.none(),
+    origin: dropOrigin,
+  })}
+  let editBlock = &mut List<Block>.asMutSlice(&mut function.blocks)[point]
+  editBlock.statements = move beforeStmts
+  editBlock.terminator = move callTerm
+  run List<Block>.append(&mut function.blocks, Block {suspends: suspends, statements: move afterStmts, terminator: move oldTerminator})
+  let mut cancels = List<Cancel>.asMutSlice(&mut function.cancels)
+  let mut c = usize.ZERO
+  while c < cancels.length {
+    if cancels[c].point == point { cancels[c].point = afterBlock }
+    c = c + usize.ONE
+  }
+  return afterBlock
 }
 
 /// Like [`inlinable`], but compares [`hotSize`] against the directive's budget (still bounded

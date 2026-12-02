@@ -59,9 +59,11 @@ pub effect fn simplify(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? 
     if run threadJumps(&mut function.*) { now = true }
     if run threadBranches(&mut function.*) { now = true }
     if run fuseRanges(&mut function.*) { now = true }
+    if run fuseBoundsChecks(&mut function.*) { now = true }
     if run fuseSwitches(&mut function.*) { now = true }
     if run mergeSwitchArms(&mut function.*) { now = true }
     if run collapseIdentitySwitches(&mut function.*) { now = true }
+    if run speculateBranches(&mut function.*) { now = true }
     if run joinBranches(&mut function.*) { now = true }
     if run function.compact() { now = true }
     if run mergeBlocks(&mut function.*) { now = true }
@@ -207,23 +209,221 @@ effect fn joinedBranch(function: &mut SsaFunction, block: usize) -> bool ! OutOf
   return true
 }
 
+// Returns 1 if `candidate` is `base + 1` (or `1 + base`), 2 if `candidate` is `base - 1`,
+// and 0 otherwise, for scalar integers of at most 64 bits.
+fn addSubOneOf(function: &SsaFunction, candidate: u64, base: u64) -> usize {
+  let prod = function.producerOf(candidate)
+  if prod == usize.MAX { return usize.ZERO }
+  let inst = function.instruction(prod)
+  if inst.removed || inst.kind.isVector() || !inst.kind.isInteger() || inst.kind.bits <= usize.ONE || inst.kind.bits > 64 {
+    return usize.ZERO
+  }
+  let ops = function.operandsOf(prod)
+  if ops.length != 2 { return usize.ZERO }
+  if let Operation.Binary {operation: Binary.Add} = inst.operation {
+    if ops[usize.ZERO] == base && function.isBits(ops[usize.ONE]) && masked(function.constantOf(ops[usize.ONE]).low, inst.kind.bits) == 1 {
+      return usize.ONE
+    }
+    if ops[usize.ONE] == base && function.isBits(ops[usize.ZERO]) && masked(function.constantOf(ops[usize.ZERO]).low, inst.kind.bits) == 1 {
+      return usize.ONE
+    }
+  } else if let Operation.Binary {operation: Binary.Sub} = inst.operation {
+    if ops[usize.ZERO] == base && function.isBits(ops[usize.ONE]) && masked(function.constantOf(ops[usize.ONE]).low, inst.kind.bits) == 1 {
+      return 2
+    }
+  }
+  return usize.ZERO
+}
+
 // `first` when `condition` holds, else `second`, computed at the end of `block`.
 effect fn choice(function: &mut SsaFunction, block: usize, place: u64, condition: u64, first: u64, second: u64) -> u64 ! OutOfMemoryError ? &mut Allocator {
   let kind = function.kindOf(first)
-  if kind.isInteger() && kind.bits <= 64 && function.isBits(first) && function.isBits(second) {
-    let set = function.constantOf(first).low
-    let clear = function.constantOf(second).low
-    if (set == 1 && clear == 0) || (set == 0 && clear == 1) {
-      let mut flag = condition
-      if set == 0 {
-        let one = run function.flag(true)
-        flag = run appended(&mut function.*, block, place, Operation.Binary {operation: Binary.Xor}, Kind.flag(), &[condition, one])
+  if kind.isInteger() && !kind.isVector() && kind.bits <= 64 {
+    if function.isBits(first) && function.isBits(second) {
+      let set = function.constantOf(first).low
+      let clear = function.constantOf(second).low
+      if (set == 1 && clear == 0) || (set == 0 && clear == 1) {
+        let mut flag = condition
+        if set == 0 {
+          let one = run function.flag(true)
+          flag = run appended(&mut function.*, block, place, Operation.Binary {operation: Binary.Xor}, Kind.flag(), &[condition, one])
+        }
+        if kind.bits == usize.ONE { return flag }
+        return run appended(&mut function.*, block, place, Operation.Cast {operation: Cast.ZExt}, kind, &[flag])
       }
-      if kind.bits == usize.ONE { return flag }
-      return run appended(&mut function.*, block, place, Operation.Cast {operation: Cast.ZExt}, kind, &[flag])
+    }
+    if kind.bits > usize.ONE {
+      let stepTrue = addSubOneOf(&function.*, first, second)
+      if stepTrue != usize.ZERO {
+        let delta = run appended(&mut function.*, block, place, Operation.Cast {operation: Cast.ZExt}, kind, &[condition])
+        let op = if stepTrue == usize.ONE { Binary.Add } else { Binary.Sub }
+        return run appended(&mut function.*, block, place, Operation.Binary {operation: op}, kind, &[second, delta])
+      }
+      let stepFalse = addSubOneOf(&function.*, second, first)
+      if stepFalse != usize.ZERO {
+        let one = run function.flag(true)
+        let negated = run appended(&mut function.*, block, place, Operation.Binary {operation: Binary.Xor}, Kind.flag(), &[condition, one])
+        let delta = run appended(&mut function.*, block, place, Operation.Cast {operation: Cast.ZExt}, kind, &[negated])
+        let op = if stepFalse == usize.ONE { Binary.Add } else { Binary.Sub }
+        return run appended(&mut function.*, block, place, Operation.Binary {operation: op}, kind, &[first, delta])
+      }
     }
   }
   return run appended(&mut function.*, block, place, Operation.Select, kind, &[condition, first, second])
+}
+
+fn isCheapSpeculatable(function: &SsaFunction, id: usize) -> bool {
+  let inst = function.instruction(id)
+  if inst.removed || inst.kind.isVector() || inst.kind.bits > 64 { return false }
+  if function.mayTrap(id) { return false }
+  return match inst.operation {
+    Operation.Binary {operation} => operation != Binary.UDiv && operation != Binary.SDiv && operation != Binary.URem && operation != Binary.SRem
+    Operation.Negate => true
+    Operation.Compare {..} => true
+    Operation.Select => true
+    Operation.Cast {operation} => operation == Cast.ZExt || operation == Cast.SExt || operation == Cast.Trunc
+      || operation == Cast.Bitcast || operation == Cast.PtrToInt || operation == Cast.IntToPtr
+    Operation.Offset {..} => true
+    Operation.Index => true
+    Operation.Saturate {..} => true
+    Operation.Rotate {..} => true
+    Operation.Extreme {..} => true
+    _ => false
+  }
+}
+
+// Returns the active instruction count (1..=maxOps) when `arm` is a sole-predecessor,
+// zero-parameter block that runs only cheap pure non-trapping scalar operations and jumps
+// unconditionally to another block (neither `arm` nor `owner`), or 0 otherwise.
+fn speculatableArmCount(function: &SsaFunction, incoming: &[usize], owner: usize, arm: usize, maxOps: usize) -> usize {
+  if arm == owner || arm == usize.ZERO || arm >= incoming.length || incoming[arm] != usize.ONE { return usize.ZERO }
+  let found = function.block(arm)
+  if List<u64>.length(&found.parameters) != usize.ZERO || found.exit != Exit.Jump { return usize.ZERO }
+  let edges = List<Edge>.asSlice(&found.edges)
+  if edges.length != usize.ONE { return usize.ZERO }
+  let join = edges[usize.ZERO].block
+  if join == arm || join == owner { return usize.ZERO }
+  let insts = List<usize>.asSlice(&found.instructions)
+  let mut count = usize.ZERO
+  let mut at = usize.ZERO
+  while at < insts.length {
+    let id = insts[at]
+    if !function.instruction(id).removed {
+      if !isCheapSpeculatable(function, id) { return usize.ZERO }
+      count = count + usize.ONE
+      if count > maxOps { return usize.ZERO }
+    }
+    at = at + usize.ONE
+  }
+  return count
+}
+
+fn joinArgsEligible(function: &SsaFunction, first: &[u64], second: &[u64]) -> bool {
+  if first.length != second.length { return false }
+  let mut differing = usize.ZERO
+  let mut at = usize.ZERO
+  while at < first.length {
+    if first[at] != second[at] {
+      if function.kindOf(first[at]).isVector() || function.kindOf(second[at]).isVector() { return false }
+      differing = differing + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return differing <= 2
+}
+
+effect fn hoistArmInstructions(function: &mut SsaFunction, arm: usize, target: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut ids = List<usize>.make()
+  let listed = List<usize>.asSlice(&function.block(arm).instructions)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let id = listed[at]
+    if !function.instruction(id).removed {
+      run List<usize>.append(&mut ids, id)
+    }
+    at = at + usize.ONE
+  }
+  let moved = List<usize>.asSlice(&ids)
+  at = usize.ZERO
+  while at < moved.length {
+    let end = List<usize>.length(&function.block(target).instructions)
+    run function.moveInstruction(moved[at], target, end)
+    at = at + usize.ONE
+  }
+  return ()
+}
+
+/// If-converts small pure triangles (`if cond { cheap_op }`) and diamonds (`if cond { a } else { b }`)
+/// by hoisting at most 1 cheap non-trapping scalar operation per arm (at most 2 total) into the
+/// branching block so [`joinBranches`] lowers the merge to branchless `Select` or `x + zext(cond)`.
+/// Skips huge dispatch functions (`> 512` blocks) so live-range expansion does not inflate spills.
+pub effect fn speculateBranches(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  if count > 512 { return false }
+  let graph = run SsaGraph.of(&function.*)
+  let mut incoming = run List<usize>.makeWithCapacity(count)
+  let mut block = usize.ZERO
+  while block < count {
+    run List<usize>.append(&mut incoming, graph.predecessorsOf(block).length)
+    block = block + usize.ONE
+  }
+  let mut touched = run List<bool>.makeWithCapacity(count)
+  run List<bool>.appendRepeated(&mut touched, false, count)
+  let mut changed = false
+  block = usize.ZERO
+  while block < count {
+    if !List<bool>.get(&touched, block) && graph.reaches(block) && function.block(block).exit == Exit.Branch {
+      let tTarget = List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].block
+      let fTarget = List<Edge>.asSlice(&function.block(block).edges)[usize.ONE].block
+      if tTarget != fTarget && !List<bool>.get(&touched, tTarget) && !List<bool>.get(&touched, fTarget) {
+        let tOps = speculatableArmCount(&function.*, List<usize>.asSlice(&incoming), block, tTarget, usize.ONE)
+        let fOps = speculatableArmCount(&function.*, List<usize>.asSlice(&incoming), block, fTarget, usize.ONE)
+        let mut tJoin = usize.MAX
+        if tOps > usize.ZERO { tJoin = List<Edge>.asSlice(&function.block(tTarget).edges)[usize.ZERO].block }
+        let mut fJoin = usize.MAX
+        if fOps > usize.ZERO { fJoin = List<Edge>.asSlice(&function.block(fTarget).edges)[usize.ZERO].block }
+        let mut mode: usize = 0
+        // 1 = true-arm triangle, 2 = false-arm triangle, 3 = diamond.
+        if tOps > usize.ZERO && tJoin == fTarget {
+          mode = 1
+        } else if fOps > usize.ZERO && fJoin == tTarget {
+          mode = 2
+        } else if tOps > usize.ZERO && fOps > usize.ZERO && tJoin == fJoin && tOps + fOps <= 2 {
+          mode = 3
+        }
+        if mode != usize.ZERO {
+          let mut trueArgs = List<u64>.make()
+          let mut falseArgs = List<u64>.make()
+          let mut join = usize.MAX
+          if mode == 1 {
+            join = fTarget
+            run List<u64>.appendSlice(&mut trueArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(tTarget).edges)[usize.ZERO].arguments))
+            run List<u64>.appendSlice(&mut falseArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(block).edges)[usize.ONE].arguments))
+          } else if mode == 2 {
+            join = tTarget
+            run List<u64>.appendSlice(&mut trueArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].arguments))
+            run List<u64>.appendSlice(&mut falseArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(fTarget).edges)[usize.ZERO].arguments))
+          } else {
+            join = tJoin
+            run List<u64>.appendSlice(&mut trueArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(tTarget).edges)[usize.ZERO].arguments))
+            run List<u64>.appendSlice(&mut falseArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(fTarget).edges)[usize.ZERO].arguments))
+          }
+          if joinArgsEligible(&function.*, List<u64>.asSlice(&trueArgs), List<u64>.asSlice(&falseArgs)) {
+            let condition = function.block(block).value
+            if mode == 1 || mode == 3 { run hoistArmInstructions(&mut function.*, tTarget, block) }
+            if mode == 2 || mode == 3 { run hoistArmInstructions(&mut function.*, fTarget, block) }
+            run function.setBranch(block, condition, join, List<u64>.asSlice(&trueArgs), join, List<u64>.asSlice(&falseArgs))
+            List<bool>.set(&mut touched, block, true)
+            if mode == 1 || mode == 3 { List<bool>.set(&mut touched, tTarget, true) }
+            if mode == 2 || mode == 3 { List<bool>.set(&mut touched, fTarget, true) }
+            changed = true
+          }
+        }
+      }
+    }
+    block = block + usize.ONE
+  }
+  return changed
 }
 
 effect fn appended(function: &mut SsaFunction, block: usize, place: u64, operation: Operation, kind: Kind, operands: &[u64]) -> u64
@@ -405,6 +605,236 @@ effect fn fuse(function: &mut SsaFunction, block: usize, inner: usize, inside: u
   let held = run function.insertInstruction(block, position, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[moved, span], place)
   run function.setBranch(block, held, within.block, List<u64>.asSlice(&within.arguments), without.block, List<u64>.asSlice(&without.arguments))
   return true
+}
+
+fn isIntPredicate(p: Predicate) -> bool {
+  return p == Predicate.Eq || p == Predicate.Ne || p == Predicate.Ult || p == Predicate.Ule || p == Predicate.Ugt || p == Predicate.Uge
+    || p == Predicate.Slt || p == Predicate.Sle || p == Predicate.Sgt || p == Predicate.Sge
+}
+
+fn invertIntPredicate(p: Predicate) -> Predicate {
+  if p == Predicate.Eq { return Predicate.Ne }
+  if p == Predicate.Ne { return Predicate.Eq }
+  if p == Predicate.Ult { return Predicate.Uge }
+  if p == Predicate.Uge { return Predicate.Ult }
+  if p == Predicate.Ule { return Predicate.Ugt }
+  if p == Predicate.Ugt { return Predicate.Ule }
+  if p == Predicate.Slt { return Predicate.Sge }
+  if p == Predicate.Sge { return Predicate.Slt }
+  if p == Predicate.Sle { return Predicate.Sgt }
+  if p == Predicate.Sgt { return Predicate.Sle }
+  return p
+}
+
+fn swapIntPredicate(p: Predicate) -> Predicate {
+  if p == Predicate.Ult { return Predicate.Ugt }
+  if p == Predicate.Ugt { return Predicate.Ult }
+  if p == Predicate.Ule { return Predicate.Uge }
+  if p == Predicate.Uge { return Predicate.Ule }
+  if p == Predicate.Slt { return Predicate.Sgt }
+  if p == Predicate.Sgt { return Predicate.Slt }
+  if p == Predicate.Sle { return Predicate.Sge }
+  if p == Predicate.Sge { return Predicate.Sle }
+  return p
+}
+
+// Disjunction of two integer predicates on the same operand pair `(x, y)` when expressible as one
+// predicate, or `Predicate.Ord` as a sentinel for "not combinable".
+fn combineDisjunctPredicates(a: Predicate, b: Predicate) -> Predicate {
+  if a == b { return a }
+  if (a == Predicate.Ult && b == Predicate.Eq) || (a == Predicate.Eq && b == Predicate.Ult) { return Predicate.Ule }
+  if (a == Predicate.Ugt && b == Predicate.Eq) || (a == Predicate.Eq && b == Predicate.Ugt) { return Predicate.Uge }
+  if (a == Predicate.Slt && b == Predicate.Eq) || (a == Predicate.Eq && b == Predicate.Slt) { return Predicate.Sle }
+  if (a == Predicate.Sgt && b == Predicate.Eq) || (a == Predicate.Eq && b == Predicate.Sgt) { return Predicate.Sge }
+  if (a == Predicate.Ult && b == Predicate.Ugt) || (a == Predicate.Ugt && b == Predicate.Ult) { return Predicate.Ne }
+  if (a == Predicate.Slt && b == Predicate.Sgt) || (a == Predicate.Sgt && b == Predicate.Slt) { return Predicate.Ne }
+  if (a == Predicate.Ule && (b == Predicate.Eq || b == Predicate.Ult)) || (b == Predicate.Ule && (a == Predicate.Eq || a == Predicate.Ult)) { return Predicate.Ule }
+  if (a == Predicate.Uge && (b == Predicate.Eq || b == Predicate.Ugt)) || (b == Predicate.Uge && (a == Predicate.Eq || a == Predicate.Ugt)) { return Predicate.Uge }
+  if (a == Predicate.Sle && (b == Predicate.Eq || b == Predicate.Slt)) || (b == Predicate.Sle && (a == Predicate.Eq || a == Predicate.Slt)) { return Predicate.Sle }
+  if (a == Predicate.Sge && (b == Predicate.Eq || b == Predicate.Sgt)) || (b == Predicate.Sge && (a == Predicate.Eq || a == Predicate.Sgt)) { return Predicate.Sge }
+  return Predicate.Ord
+}
+
+effect fn fuseBoundsAt(function: &mut SsaFunction, entered: &[usize], uses: &[usize], block: usize) -> bool
+! OutOfMemoryError ? &mut Allocator {
+  let first = function.block(block)
+  if first.exit != Exit.Branch { return false }
+  let prod1 = function.producerOf(first.value)
+  if prod1 == usize.MAX { return false }
+  let inst1 = function.instruction(prod1)
+  if inst1.removed { return false }
+  let rawPred1 = match inst1.operation {
+    Operation.Compare {predicate} => predicate
+    _ => { return false }
+  }
+  if !isIntPredicate(rawPred1) { return false }
+  let ops1 = function.operandsOf(prod1)
+  if ops1.length != 2 { return false }
+  let x1 = ops1[usize.ZERO]
+  let y1 = ops1[usize.ONE]
+  let kind = function.kindOf(x1)
+  if !kind.isInteger() || kind.isVector() || kind.bits > 64 || kind.bits < 2 { return false }
+
+  let mut side = usize.ZERO
+  while side < 2 {
+    let failSide = usize.ONE - side
+    let next = List<Edge>.asSlice(&function.block(block).edges)[side].block
+    if next != block && next != usize.ZERO && next < entered.length && entered[next] == usize.ONE {
+      let second = function.block(next)
+      if second.exit == Exit.Branch && List<u64>.length(&second.parameters) == usize.ZERO {
+        let mut out = usize.ZERO
+        while out < 2 {
+          let away = &List<Edge>.asSlice(&function.block(block).edges)[failSide]
+          let sEdges = List<Edge>.asSlice(&second.edges)
+          if sameArguments(away, &sEdges[out]) && sEdges[usize.ONE - out].block != next {
+            let p1 = if failSide == usize.ZERO { rawPred1 } else { invertIntPredicate(rawPred1) }
+            let nInsts = List<usize>.asSlice(&second.instructions)
+            let mut activeCount = usize.ZERO
+            let mut active0 = usize.MAX
+            let mut active1 = usize.MAX
+            let mut ai = usize.ZERO
+            while ai < nInsts.length {
+              let id = nInsts[ai]
+              if !function.instruction(id).removed {
+                if activeCount == usize.ZERO { active0 = id }
+                else if activeCount == usize.ONE { active1 = id }
+                activeCount = activeCount + usize.ONE
+              }
+              ai = ai + usize.ONE
+            }
+            // Case 1: two consecutive comparisons of the same operands `(x1, y1)` branching to the
+            // same target (e.g. `len < off || len == off` -> `len <= off`).
+            if activeCount == usize.ONE {
+              let inst2 = function.instruction(active0)
+              if inst2.result == second.value && u64.toUsize(second.value) < uses.length && uses[u64.toUsize(second.value)] == usize.ONE {
+                if let Operation.Compare {predicate: rawPred2} = inst2.operation {
+                  if isIntPredicate(rawPred2) {
+                    let ops2 = function.operandsOf(active0)
+                    if ops2.length == 2 && function.kindOf(ops2[usize.ZERO]).equals(kind) {
+                      let mut p2 = if out == usize.ZERO { rawPred2 } else { invertIntPredicate(rawPred2) }
+                      let mut matched = false
+                      if ops2[usize.ZERO] == x1 && ops2[usize.ONE] == y1 {
+                        matched = true
+                      } else if ops2[usize.ZERO] == y1 && ops2[usize.ONE] == x1 {
+                        p2 = swapIntPredicate(p2)
+                        matched = true
+                      }
+                      if matched {
+                        let combined = combineDisjunctPredicates(p1, p2)
+                        if combined != Predicate.Ord {
+                          let failEdge = run edgeCopy(&function.*, block, failSide)
+                          let okEdge = run edgeCopy(&function.*, next, usize.ONE - out)
+                          let place = function.block(block).place
+                          let cmp = run appended(&mut function.*, block, place, Operation.Compare {predicate: combined}, Kind.flag(), &[x1, y1])
+                          run function.setBranch(block, cmp, failEdge.block, List<u64>.asSlice(&failEdge.arguments), okEdge.block, List<u64>.asSlice(&okEdge.arguments))
+                          return true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            // Case 2: slice remaining-length check `len <u off || (len - off) <u K` (constant K > 0):
+            // - K == 1 -> `len <=u off` (single branch, no subtraction)
+            // - K > 1  -> `len <u K || off >u (len - K)` (so `len <u K` and `len - K` fold/hoist!)
+            if activeCount == 2 && (p1 == Predicate.Ult || p1 == Predicate.Ugt) {
+              let lenVal = if p1 == Predicate.Ult { x1 } else { y1 }
+              let offVal = if p1 == Predicate.Ult { y1 } else { x1 }
+              let subInst = function.instruction(active0)
+              let cmpInst = function.instruction(active1)
+              if let Operation.Binary {operation: Binary.Sub} = subInst.operation {
+                let subOps = function.operandsOf(active0)
+                if subOps.length == 2 && subOps[usize.ZERO] == lenVal && subOps[usize.ONE] == offVal
+                  && subInst.result != none() && u64.toUsize(subInst.result) < uses.length && uses[u64.toUsize(subInst.result)] == usize.ONE
+                  && cmpInst.result == second.value && u64.toUsize(second.value) < uses.length && uses[u64.toUsize(second.value)] == usize.ONE {
+                  if let Operation.Compare {predicate: rawPred2} = cmpInst.operation {
+                    if isIntPredicate(rawPred2) {
+                      let cmpOps = function.operandsOf(active1)
+                      if cmpOps.length == 2 {
+                        let mut p2 = if out == usize.ZERO { rawPred2 } else { invertIntPredicate(rawPred2) }
+                        let mut kVal = none()
+                        if cmpOps[usize.ZERO] == subInst.result && function.isBits(cmpOps[usize.ONE]) {
+                          kVal = cmpOps[usize.ONE]
+                        } else if cmpOps[usize.ONE] == subInst.result && function.isBits(cmpOps[usize.ZERO]) {
+                          p2 = swapIntPredicate(p2)
+                          kVal = cmpOps[usize.ZERO]
+                        }
+                        if kVal != none() {
+                          let kRaw = masked(function.constantOf(kVal).low, kind.bits)
+                          let maxVal = masked(u64.MAX, kind.bits)
+                          let mut kNeed: u64 = 0
+                          if p2 == Predicate.Ult && kRaw > 0 { kNeed = kRaw }
+                          else if p2 == Predicate.Ule && kRaw < maxVal { kNeed = kRaw + 1 }
+                          else if p2 == Predicate.Eq && kRaw == 0 { kNeed = 1 }
+                          if kNeed == 1 {
+                            let failEdge = run edgeCopy(&function.*, block, failSide)
+                            let okEdge = run edgeCopy(&function.*, next, usize.ONE - out)
+                            let place = function.block(block).place
+                            let cmp = run appended(&mut function.*, block, place, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[lenVal, offVal])
+                            run function.setBranch(block, cmp, failEdge.block, List<u64>.asSlice(&failEdge.arguments), okEdge.block, List<u64>.asSlice(&okEdge.arguments))
+                            return true
+                          } else if kNeed > 1 {
+                            let failEdge = run edgeCopy(&function.*, block, failSide)
+                            let okEdge = run edgeCopy(&function.*, next, usize.ONE - out)
+                            let nextEdge = run edgeCopy(&function.*, block, side)
+                            let place1 = function.block(block).place
+                            let place2 = function.block(next).place
+                            let kConst = run function.constant(kind, kNeed)
+                            let c1New = run appended(&mut function.*, block, place1, Operation.Compare {predicate: Predicate.Ult}, Kind.flag(), &[lenVal, kConst])
+                            run function.setBranch(block, c1New, failEdge.block, List<u64>.asSlice(&failEdge.arguments), nextEdge.block, List<u64>.asSlice(&nextEdge.arguments))
+                            function.remove(active1)
+                            function.remove(active0)
+                            let lim = run appended(&mut function.*, next, place2, Operation.Binary {operation: Binary.Sub}, kind, &[lenVal, kConst])
+                            let c2New = run appended(&mut function.*, next, place2, Operation.Compare {predicate: Predicate.Ugt}, Kind.flag(), &[offVal, lim])
+                            run function.setBranch(next, c2New, failEdge.block, List<u64>.asSlice(&failEdge.arguments), okEdge.block, List<u64>.asSlice(&okEdge.arguments))
+                            return true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          out = out + usize.ONE
+        }
+      }
+    }
+    side = side + usize.ONE
+  }
+  return false
+}
+
+/// Fuses consecutive same-target integer bounds comparisons (`a < b || a == b` -> `a <= b`,
+/// `len < off || (len - off) < 1` -> `len <= off`, and `len < off || (len - off) < K` ->
+/// `len < K || off > len - K` so the length check and subtraction fold or hoist out of loops).
+pub effect fn fuseBoundsChecks(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  let mut entered = run List<usize>.makeWithCapacity(count)
+  run List<usize>.appendRepeated(&mut entered, usize.ZERO, count)
+  let mut block = usize.ZERO
+  while block < count {
+    let edges = List<Edge>.asSlice(&function.block(block).edges)
+    let mut edge = usize.ZERO
+    while edge < edges.length {
+      let to = edges[edge].block
+      let before = List<usize>.get(&entered, to)
+      List<usize>.set(&mut entered, to, before + usize.ONE)
+      edge = edge + usize.ONE
+    }
+    block = block + usize.ONE
+  }
+  let uses = run function.useCounts()
+  let mut changed = false
+  block = usize.ZERO
+  while block < count {
+    if run fuseBoundsAt(&mut function.*, List<usize>.asSlice(&entered), List<usize>.asSlice(&uses), block) { changed = true }
+    block = block + usize.ONE
+  }
+  if changed { function.sweep() }
+  return changed
 }
 
 struct CaseTest {
