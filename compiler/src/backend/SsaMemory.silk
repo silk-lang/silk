@@ -1316,10 +1316,144 @@ fn heldAt(state: &Forwarding, place: Place, size: u64, kind: Kind) -> usize {
   return usize.MAX
 }
 
-// The bits an integer load of `kind`, `size` bytes at `place`, reads out of the newest visible
-// entry that holds a wider integer constant over those bytes, low byte first; `u64.MAX` with
-// `found` false when no entry does or the bytes are not a value of `kind`, as a `bool`'s byte
-// other than 0 or 1 is not.
+fn isScalarStorageKind(kind: Kind) -> bool {
+  if kind.isVector() || kind.isUnit() { return false }
+  return kind.isInteger() || kind.isFloat() || kind.isAddress()
+}
+
+fn isPrivateSlotPlace(state: &Forwarding, place: Place) -> bool {
+  return place.known && place.form == BaseForm.Slot && !List<bool>.get(&state.escaped, u64.toUsize(place.base))
+}
+
+// The newest visible entry at exact `(place, size)` in a private non-escaping slot with a different
+// scalar kind that can be reinterpreted (bitcast / ptr-int / flag->u8) to `kind` without a memory
+// round-trip, or `usize.MAX`. Restricting to private slots eliminates stack-packing stores/frames
+// without turning live heap/escaped FP loads into cross-register-file GP<->FP moves.
+fn bitcastHeldAt(state: &Forwarding, place: Place, size: u64, kind: Kind) -> usize {
+  if !isPrivateSlotPlace(state, place) || !isScalarStorageKind(kind) { return usize.MAX }
+  let wantFullByte = usize.toU64(kind.bits) == size * 8
+  if !wantFullByte { return usize.MAX }
+  let held = List<Held>.asSlice(&state.held)
+  let mut at = held.length
+  let mut seen = usize.ZERO
+  while at > state.floor && seen < window() {
+    at = at - usize.ONE
+    seen = seen + usize.ONE
+    let entry = held[at]
+    if entry.alive && entry.place.known && entry.place.form == place.form && entry.place.base == place.base && entry.place.offset == place.offset
+      && entry.size == size && isScalarStorageKind(entry.kind) && !entry.kind.equals(kind) {
+      if entry.kind.bits == 1 && kind.isInteger() && kind.bits == 8 { return at }
+      if (size == 4 || size == 8) && usize.toU64(entry.kind.bits) == size * 8 { return at }
+    }
+  }
+  return usize.MAX
+}
+
+// Emits scalar conversion instructions before `at` in `block` turning `value` of `fromKind` into
+// `toKind` (same storeSize, or `i1 -> i8`), returning `(convertedValue, addedInstructions)`.
+effect fn emitScalarReinterpret(
+  function: &mut SsaFunction,
+  block: usize,
+  at: usize,
+  value: u64,
+  fromKind: Kind,
+  toKind: Kind,
+  place: u64,
+  added: &mut usize,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  if fromKind.equals(toKind) { return value }
+  if function.isBits(value) && !toKind.isAddress() {
+    let bits = masked(function.constantOf(value).low, fromKind.bits)
+    return run function.constant(toKind, bits)
+  }
+  if fromKind.bits == 1 && toKind.isInteger() && toKind.bits == 8 {
+    let z = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.ZExt}, toKind, &[value], place)
+    added.* = added.* + usize.ONE
+    return z
+  }
+  let mut cur = value
+  let intKind = Kind.integer(toKind.bits)
+  if fromKind.isAddress() {
+    if toKind.isInteger() {
+      cur = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.PtrToInt}, toKind, &[cur], place)
+      added.* = added.* + usize.ONE
+      return cur
+    }
+    cur = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.PtrToInt}, intKind, &[cur], place)
+    added.* = added.* + usize.ONE
+    cur = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.Bitcast}, toKind, &[cur], place)
+    added.* = added.* + usize.ONE
+    return cur
+  }
+  if toKind.isAddress() {
+    if fromKind.isFloat() {
+      cur = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.Bitcast}, intKind, &[cur], place)
+      added.* = added.* + usize.ONE
+    }
+    cur = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.IntToPtr}, toKind, &[cur], place)
+    added.* = added.* + usize.ONE
+    return cur
+  }
+  cur = run function.insertInstruction(block, at + added.*, Operation.Cast {operation: Cast.Bitcast}, toKind, &[cur], place)
+  added.* = added.* + usize.ONE
+  return cur
+}
+
+struct WidenedPlan {
+  parts: [usize; 8],
+  count: usize,
+  found: bool,
+}
+
+impl Copy for WidenedPlan {}
+
+// Finds non-overlapping live sub-word `Held` entries in a private non-escaping slot covering all
+// `size` (`2`, `4`, or `8`) bytes of `[place.offset, place.offset + size)` with at most 2 dynamic
+// (non-constant) pieces, so tagged-union return-word packing (`store8(tag) + zero pads -> load32`)
+// assembles directly in SSA registers and drops the backing slot/frame without inflating live ranges.
+fn widenedHeldAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind) -> WidenedPlan {
+  let missing = WidenedPlan {parts: [usize.MAX; 8], count: usize.ZERO, found: false}
+  if !isPrivateSlotPlace(state, place) || !isScalarStorageKind(kind) { return missing }
+  if size != 2 && size != 4 && size != 8 { return missing }
+  if usize.toU64(kind.bits) != size * 8 { return missing }
+  let fullMask: u64 = u64.shiftLeft(1, size) - 1
+  let held = List<Held>.asSlice(&state.held)
+  let mut parts = [usize.MAX; 8]
+  let mut count = usize.ZERO
+  let mut dynCount = usize.ZERO
+  let mut covered: u64 = 0
+  let mut at = held.length
+  let mut seen = usize.ZERO
+  while at > state.floor && seen < window() {
+    at = at - usize.ONE
+    seen = seen + usize.ONE
+    let entry = held[at]
+    if !entry.alive || !entry.place.known || entry.place.form != place.form || entry.place.base != place.base { continue }
+    if entry.size == 0 || entry.size >= size { continue }
+    if entry.place.offset < place.offset { continue }
+    let rel = entry.place.offset - place.offset
+    if rel >= size || entry.size > size - rel { continue }
+    if !isScalarStorageKind(entry.kind) { continue }
+    if entry.kind.bits != 1 && usize.toU64(entry.kind.bits) != entry.size * 8 { continue }
+    let entryMask = u64.shiftLeft(u64.shiftLeft(1, entry.size) - 1, rel)
+    if u64.bitAnd(covered, entryMask) != 0 { continue }
+    if !function.isBits(resolved(state, entry.value)) {
+      dynCount = dynCount + usize.ONE
+      if dynCount > 2 { return missing }
+    }
+    covered = u64.bitOr(covered, entryMask)
+    parts[count] = at
+    count = count + usize.ONE
+    if covered == fullMask {
+      return WidenedPlan {parts: parts, count: count, found: true}
+    }
+    if count >= 8 { break }
+  }
+  return missing
+}
+
+// The bits an integer or float load of `kind`, `size` bytes at `place`, reads out of the newest
+// visible entry that holds a wider constant over those bytes, low byte first.
 struct Narrowed {
   bits: u64,
   found: bool,
@@ -1338,7 +1472,9 @@ impl Copy for NarrowedValue {}
 
 fn narrowedValueAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind) -> NarrowedValue {
   let missing = NarrowedValue {source: none(), sourceKind: Kind.unit(), shiftBits: 0, found: false}
-  if !place.known || !kind.isInteger() || kind.isVector() || kind.bits > 64 || usize.toU64(kind.bits) != size * 8 { return missing }
+  if !place.known || !isScalarStorageKind(kind) || kind.bits > 64 || usize.toU64(kind.bits) != size * 8 { return missing }
+  let privateSlot = isPrivateSlotPlace(state, place)
+  if !kind.isInteger() && !privateSlot { return missing }
   let held = List<Held>.asSlice(&state.held)
   let mut at = held.length
   let mut seen = usize.ZERO
@@ -1348,8 +1484,8 @@ fn narrowedValueAt(state: &Forwarding, function: &SsaFunction, place: Place, siz
     let entry = held[at]
     if entry.alive && entry.place.known && entry.place.form == place.form && entry.place.base == place.base
       && entry.place.offset <= place.offset && place.offset - entry.place.offset <= entry.size && size <= entry.size - (place.offset - entry.place.offset)
-      && entry.kind.isInteger() && !entry.kind.isVector() && entry.kind.bits <= 64 && usize.toU64(entry.kind.bits) == entry.size * 8
-      && entry.kind.bits > kind.bits {
+      && isScalarStorageKind(entry.kind) && entry.kind.bits <= 64 && usize.toU64(entry.kind.bits) == entry.size * 8
+      && entry.kind.bits > kind.bits && (entry.kind.isInteger() || privateSlot) {
       let value = resolved(state, entry.value)
       if !function.isBits(value) {
         return NarrowedValue {source: value, sourceKind: entry.kind, shiftBits: (place.offset - entry.place.offset) * 8, found: true}
@@ -1361,7 +1497,7 @@ fn narrowedValueAt(state: &Forwarding, function: &SsaFunction, place: Place, siz
 
 fn narrowedAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind) -> Narrowed {
   let missing = Narrowed {bits: u64.MAX, found: false}
-  if !place.known || !kind.isInteger() || kind.isVector() || kind.bits > 64 { return missing }
+  if !place.known || !(kind.isInteger() || kind.isFloat()) || kind.isVector() || kind.bits > 64 { return missing }
   let held = List<Held>.asSlice(&state.held)
   let mut at = held.length
   let mut seen = usize.ZERO
@@ -1371,13 +1507,13 @@ fn narrowedAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u6
     let entry = held[at]
     if entry.alive && entry.place.known && entry.place.form == place.form && entry.place.base == place.base
       && entry.place.offset <= place.offset && place.offset - entry.place.offset <= entry.size && size <= entry.size - (place.offset - entry.place.offset)
-      && entry.kind.isInteger() && !entry.kind.isVector() && entry.kind.bits <= 64 && usize.toU64(entry.kind.bits) == entry.size * 8 {
+      && (entry.kind.isInteger() || entry.kind.isFloat()) && !entry.kind.isVector() && entry.kind.bits <= 64 && usize.toU64(entry.kind.bits) == entry.size * 8 {
       let value = resolved(state, entry.value)
       if !function.isBits(value) { return missing }
       let shifted = u64.shiftRight(function.constantOf(value).low, (place.offset - entry.place.offset) * 8)
       let mut read = shifted
       if size < 8 { read = masked(shifted, u64.toUsize(size) * 8) }
-      if read != masked(read, kind.bits) { return missing }
+      if kind.isInteger() && read != masked(read, kind.bits) { return missing }
       return Narrowed {bits: read, found: true}
     }
   }
@@ -3028,58 +3164,146 @@ effect fn forwardBlock(state: &mut Forwarding, function: &mut SsaFunction, block
           function.remove(instruction)
           state.changed = true
         } else {
-          let narrowed = narrowedAt(&state.*, &function.*, place, size, found.kind)
-          if narrowed.found {
-            // The bytes lie inside a wider constant a store put there, so the load cannot trap.
-            let constant = run function.constant(found.kind, narrowed.bits)
+          let bitcastIdx = bitcastHeldAt(&state.*, place, size, found.kind)
+          if bitcastIdx != usize.MAX {
+            let entry = List<Held>.get(&state.held, bitcastIdx)
+            let srcVal = resolved(&state.*, entry.value)
+            let mut added = usize.ZERO
+            let castVal = run emitScalarReinterpret(&mut function.*, block, at, srcVal, entry.kind, found.kind, found.place, &mut added)
             while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
-            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), constant)
+            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), castVal)
             function.remove(instruction)
+            at = at + added
+            count = count + added
             state.changed = true
           } else {
-            let dynNarrowed = narrowedValueAt(&state.*, &function.*, place, size, found.kind)
-            if dynNarrowed.found {
-              let mut cur = dynNarrowed.source
-              let mut added = usize.ZERO
-              if dynNarrowed.shiftBits > 0 {
-                let shiftConst = run function.constant(dynNarrowed.sourceKind, dynNarrowed.shiftBits)
-                cur = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.LShr}, dynNarrowed.sourceKind, &[cur, shiftConst], found.place)
-                added = added + usize.ONE
-              }
-              let truncVal = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.Trunc}, found.kind, &[cur], found.place)
-              added = added + usize.ONE
+            let narrowed = narrowedAt(&state.*, &function.*, place, size, found.kind)
+            if narrowed.found {
+              // The bytes lie inside a wider constant a store put there, so the load cannot trap.
+              let constant = run function.constant(found.kind, narrowed.bits)
               while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
-              List<u64>.set(&mut state.substitution, u64.toUsize(found.result), truncVal)
+              List<u64>.set(&mut state.substitution, u64.toUsize(found.result), constant)
               function.remove(instruction)
-              at = at + added
-              count = count + added
               state.changed = true
-            } else if place.known {
-              if foldableOffset(&function.*, place, address, displacement, size) {
-                function.setOperand(instruction, usize.ZERO, place.base)
-                function.setOperation(instruction, Operation.Load {offset: place.offset, alignment: aligned})
-                state.changed = true
-              }
-              run List<Held>.append(&mut state.held, Held {place: place, size: size, kind: found.kind, value: found.result, alive: true})
             } else {
-              // The same address value read again, with no write between that may alias it, reads
-              // the same bytes, wherever they are.
-              let address = resolved(&state.*, function.operandsOf(instruction)[usize.ZERO])
-              let reads = List<Read>.asSlice(&state.reads)
-              let mut earlier = none()
-              let mut read = reads.length
-              let mut seen = usize.ZERO
-              while read > state.readFloor && seen < window() && earlier == none() {
-                read = read - usize.ONE
-                seen = seen + usize.ONE
-                if reads[read].alive && reads[read].address == address && reads[read].offset == displacement && reads[read].kind.equals(found.kind) { earlier = reads[read].value }
-              }
-              if earlier != none() {
-                List<u64>.set(&mut state.substitution, u64.toUsize(found.result), earlier)
+              let dynNarrowed = narrowedValueAt(&state.*, &function.*, place, size, found.kind)
+              if dynNarrowed.found {
+                let mut cur = dynNarrowed.source
+                let mut added = usize.ZERO
+                let srcIntKind = Kind.integer(dynNarrowed.sourceKind.bits)
+                if !dynNarrowed.sourceKind.isInteger() {
+                  cur = run emitScalarReinterpret(&mut function.*, block, at, cur, dynNarrowed.sourceKind, srcIntKind, found.place, &mut added)
+                }
+                if dynNarrowed.shiftBits > 0 {
+                  let shiftConst = run function.constant(srcIntKind, dynNarrowed.shiftBits)
+                  cur = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.LShr}, srcIntKind, &[cur, shiftConst], found.place)
+                  added = added + usize.ONE
+                }
+                let dstIntKind = Kind.integer(found.kind.bits)
+                let mut outVal = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.Trunc}, dstIntKind, &[cur], found.place)
+                added = added + usize.ONE
+                if !found.kind.isInteger() {
+                  outVal = run emitScalarReinterpret(&mut function.*, block, at, outVal, dstIntKind, found.kind, found.place, &mut added)
+                }
+                while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
+                List<u64>.set(&mut state.substitution, u64.toUsize(found.result), outVal)
                 function.remove(instruction)
+                at = at + added
+                count = count + added
                 state.changed = true
               } else {
-                run List<Read>.append(&mut state.reads, Read {address: address, offset: displacement, kind: found.kind, value: found.result, place: place, alive: true})
+                let widened = widenedHeldAt(&state.*, &function.*, place, size, found.kind)
+                if widened.found {
+                  let intKind = Kind.integer(found.kind.bits)
+                  let mut added = usize.ZERO
+                  let mut constBits: u64 = 0
+                  let mut acc = none()
+                  let mut pi = usize.ZERO
+                  while pi < widened.count {
+                    let entry = List<Held>.get(&state.held, widened.parts[pi])
+                    let relBits = (entry.place.offset - place.offset) * 8
+                    let pVal = resolved(&state.*, entry.value)
+                    if function.isBits(pVal) {
+                      let raw = masked(function.constantOf(pVal).low, entry.kind.bits)
+                      constBits = u64.bitOr(constBits, u64.shiftLeft(raw, relBits))
+                    } else {
+                      let mut piece = pVal
+                      if !entry.kind.isInteger() {
+                        let pIntKind = Kind.integer(entry.kind.bits)
+                        piece = run emitScalarReinterpret(&mut function.*, block, at, piece, entry.kind, pIntKind, found.place, &mut added)
+                      }
+                      if entry.kind.bits < found.kind.bits {
+                        piece = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.ZExt}, intKind, &[piece], found.place)
+                        added = added + usize.ONE
+                      }
+                      if relBits > 0 {
+                        let sh = run function.constant(intKind, relBits)
+                        piece = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Shl}, intKind, &[piece, sh], found.place)
+                        added = added + usize.ONE
+                      }
+                      if acc == none() {
+                        acc = piece
+                      } else {
+                        acc = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Or}, intKind, &[acc, piece], found.place)
+                        added = added + usize.ONE
+                      }
+                    }
+                    pi = pi + usize.ONE
+                  }
+                  let mut outVal = none()
+                  if acc == none() {
+                    if found.kind.isAddress() {
+                      let ic = run function.constant(intKind, constBits)
+                      outVal = run emitScalarReinterpret(&mut function.*, block, at, ic, intKind, found.kind, found.place, &mut added)
+                    } else {
+                      outVal = run function.constant(found.kind, constBits)
+                    }
+                  } else {
+                    if constBits != 0 {
+                      let cc = run function.constant(intKind, constBits)
+                      acc = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Or}, intKind, &[acc, cc], found.place)
+                      added = added + usize.ONE
+                    }
+                    if found.kind.isInteger() {
+                      outVal = acc
+                    } else {
+                      outVal = run emitScalarReinterpret(&mut function.*, block, at, acc, intKind, found.kind, found.place, &mut added)
+                    }
+                  }
+                  while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
+                  List<u64>.set(&mut state.substitution, u64.toUsize(found.result), outVal)
+                  function.remove(instruction)
+                  at = at + added
+                  count = count + added
+                  state.changed = true
+                } else if place.known {
+                  if foldableOffset(&function.*, place, address, displacement, size) {
+                    function.setOperand(instruction, usize.ZERO, place.base)
+                    function.setOperation(instruction, Operation.Load {offset: place.offset, alignment: aligned})
+                    state.changed = true
+                  }
+                  run List<Held>.append(&mut state.held, Held {place: place, size: size, kind: found.kind, value: found.result, alive: true})
+                } else {
+                  // The same address value read again, with no write between that may alias it, reads
+                  // the same bytes, wherever they are.
+                  let address = resolved(&state.*, function.operandsOf(instruction)[usize.ZERO])
+                  let reads = List<Read>.asSlice(&state.reads)
+                  let mut earlier = none()
+                  let mut read = reads.length
+                  let mut seen = usize.ZERO
+                  while read > state.readFloor && seen < window() && earlier == none() {
+                    read = read - usize.ONE
+                    seen = seen + usize.ONE
+                    if reads[read].alive && reads[read].address == address && reads[read].offset == displacement && reads[read].kind.equals(found.kind) { earlier = reads[read].value }
+                  }
+                  if earlier != none() {
+                    List<u64>.set(&mut state.substitution, u64.toUsize(found.result), earlier)
+                    function.remove(instruction)
+                    state.changed = true
+                  } else {
+                    run List<Read>.append(&mut state.reads, Read {address: address, offset: displacement, kind: found.kind, value: found.result, place: place, alive: true})
+                  }
+                }
               }
             }
           }
@@ -3595,5 +3819,343 @@ pub effect fn packStores(f: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut 
     block = block + usize.ONE
   }
   if changed { f.sweep() }
+  return changed
+}
+
+struct ByteLoadTerm {
+  valid: bool,
+  loadInst: usize,
+  loadVal: u64,
+  loadAddr: u64,
+  loadOff: u64,
+  rootAddr: u64,
+  totalOff: u64,
+  shiftBits: u64,
+}
+
+impl Copy for ByteLoadTerm {}
+
+fn parseByteLoadTerm(f: &SsaFunction, block: usize, value: u64, outKind: Kind) -> ByteLoadTerm {
+  let bad = ByteLoadTerm {valid: false, loadInst: usize.MAX, loadVal: none(), loadAddr: none(), loadOff: 0, rootAddr: none(), totalOff: 0, shiftBits: 0}
+  let mut cur = value
+  let mut shiftBits: u64 = 0
+  let p0 = f.producerOf(cur)
+  if p0 == usize.MAX { return bad }
+  let i0 = f.instruction(p0)
+  if i0.removed || i0.block != block { return bad }
+  if let Operation.Binary {operation: Binary.Shl} = i0.operation {
+    let ops = f.operandsOf(p0)
+    if ops.length != 2 || !f.isBits(ops[usize.ONE]) { return bad }
+    let sh = masked(f.constantOf(ops[usize.ONE]).low, outKind.bits)
+    if sh != 0 && sh != 8 && sh != 16 && sh != 24 { return bad }
+    if sh >= usize.toU64(outKind.bits) { return bad }
+    shiftBits = sh
+    cur = ops[usize.ZERO]
+  }
+  let p1 = f.producerOf(cur)
+  if p1 == usize.MAX { return bad }
+  let i1 = f.instruction(p1)
+  if i1.removed || i1.block != block { return bad }
+  if let Operation.Cast {operation: Cast.ZExt} = i1.operation {
+    let ops = f.operandsOf(p1)
+    if ops.length != usize.ONE { return bad }
+    cur = ops[usize.ZERO]
+  } else {
+    return bad
+  }
+  let p2 = f.producerOf(cur)
+  if p2 == usize.MAX { return bad }
+  let i2 = f.instruction(p2)
+  if i2.removed || i2.block != block { return bad }
+  if !i2.kind.isInteger() || i2.kind.isVector() || i2.kind.bits != 8 { return bad }
+  let loadOff = match i2.operation {
+    Operation.Load {offset, ..} => offset
+    _ => { return bad }
+  }
+  let loadAddr = f.operandsOf(p2)[usize.ZERO]
+  let mut totalOff: u64 = 0
+  let rootAddr = offsetBaseOf(f, loadAddr, loadOff, &mut totalOff)
+  return ByteLoadTerm {
+    valid: true,
+    loadInst: p2,
+    loadVal: cur,
+    loadAddr: loadAddr,
+    loadOff: loadOff,
+    rootAddr: rootAddr,
+    totalOff: totalOff,
+    shiftBits: shiftBits,
+  }
+}
+
+fn collectOrTerms(f: &SsaFunction, block: usize, value: u64, out: &mut [u64; 4], count: &mut usize) -> bool {
+  let prod = f.producerOf(value)
+  if prod != usize.MAX {
+    let inst = f.instruction(prod)
+    if !inst.removed && inst.block == block {
+      if let Operation.Binary {operation: Binary.Or} = inst.operation {
+        let ops = f.operandsOf(prod)
+        if ops.length == 2 {
+          if !collectOrTerms(f, block, ops[usize.ZERO], &mut out.*, &mut count.*) { return false }
+          return collectOrTerms(f, block, ops[usize.ONE], &mut out.*, &mut count.*)
+        }
+      }
+    }
+  }
+  if count.* >= 4 { return false }
+  out[count.*] = value
+  count.* = count.* + usize.ONE
+  return true
+}
+
+/// Fuses contiguous single-use byte-load shift/or assemblies in one block into unaligned wide
+/// loads (`u16le`, `u32le`, and `u32be` via `bswap32`), eliminating redundant byte loads.
+pub effect fn fuseWideLoads(f: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let valCount = f.valueCount()
+  if valCount == usize.ZERO { return false }
+  let mut uses = run List<usize>.makeWithCapacity(valCount)
+  run List<usize>.appendRepeated(&mut uses, usize.ZERO, valCount)
+  let mut hasOr = false
+  let mut block = usize.ZERO
+  while block < f.blockCount() {
+    let blk = f.block(block)
+    let listed = List<usize>.asSlice(&blk.instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = f.instruction(id)
+      if !inst.removed {
+        if let Operation.Binary {operation: Binary.Or} = inst.operation { hasOr = true }
+        let ops = f.operandsOf(id)
+        let mut oi = usize.ZERO
+        while oi < ops.length {
+          let v = ops[oi]
+          if v != none() && u64.toUsize(v) < valCount {
+            let idx = u64.toUsize(v)
+            let prev = List<usize>.get(&uses, idx)
+            List<usize>.set(&mut uses, idx, prev + usize.ONE)
+          }
+          oi = oi + usize.ONE
+        }
+      }
+      at = at + usize.ONE
+    }
+    let exits = [blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue]
+    let mut ei = usize.ZERO
+    while ei < 4 {
+      let v = exits[ei]
+      if v != none() && u64.toUsize(v) < valCount {
+        let idx = u64.toUsize(v)
+        let prev = List<usize>.get(&uses, idx)
+        List<usize>.set(&mut uses, idx, prev + usize.ONE)
+      }
+      ei = ei + usize.ONE
+    }
+    let edges = List<Edge>.asSlice(&blk.edges)
+    let mut eg = usize.ZERO
+    while eg < edges.length {
+      let args = List<u64>.asSlice(&edges[eg].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        let v = args[ai]
+        if v != none() && u64.toUsize(v) < valCount {
+          let idx = u64.toUsize(v)
+          let prev = List<usize>.get(&uses, idx)
+          List<usize>.set(&mut uses, idx, prev + usize.ONE)
+        }
+        ai = ai + usize.ONE
+      }
+      eg = eg + usize.ONE
+    }
+    block = block + usize.ONE
+  }
+  if !hasOr { return false }
+
+  let maxOff = masked(u64.MAX, f.addressBits)
+  let mut substitution = List<u64>.make()
+  let mut changed = false
+  block = usize.ZERO
+  while block < f.blockCount() {
+    let mut at = List<usize>.length(&f.block(block).instructions)
+    while at > usize.ZERO {
+      at = at - usize.ONE
+      let id = List<usize>.get(&f.block(block).instructions, at)
+      let inst = f.instruction(id)
+      if inst.removed { continue }
+      if let Operation.Binary {operation: Binary.Or} = inst.operation {} else { continue }
+      let kind = inst.kind
+      if !kind.isInteger() || kind.isVector() || (kind.bits != 16 && kind.bits != 32 && kind.bits != 64) { continue }
+      let mut rawTerms = [none(); 4]
+      let mut termCount = usize.ZERO
+      if !collectOrTerms(&f.*, block, inst.result, &mut rawTerms, &mut termCount) { continue }
+      if termCount != 2 && termCount != 4 { continue }
+      if termCount == 4 && kind.bits < 32 { continue }
+
+      let badTerm = ByteLoadTerm {valid: false, loadInst: usize.MAX, loadVal: none(), loadAddr: none(), loadOff: 0, rootAddr: none(), totalOff: 0, shiftBits: 0}
+      let mut terms = [badTerm; 4]
+      let mut allOk = true
+      let mut ti = usize.ZERO
+      while ti < termCount {
+        let parsed = parseByteLoadTerm(&f.*, block, rawTerms[ti], kind)
+        if !parsed.valid { allOk = false break }
+        if u64.toUsize(parsed.loadVal) >= valCount || List<usize>.get(&uses, u64.toUsize(parsed.loadVal)) != usize.ONE {
+          allOk = false
+          break
+        }
+        if ti > usize.ZERO && parsed.rootAddr != terms[usize.ZERO].rootAddr { allOk = false break }
+        terms[ti] = parsed
+        ti = ti + usize.ONE
+      }
+      if !allOk { continue }
+
+      let mut minOff = terms[usize.ZERO].totalOff
+      let mut baseIdx = usize.ZERO
+      ti = usize.ONE
+      while ti < termCount {
+        if terms[ti].totalOff < minOff {
+          minOff = terms[ti].totalOff
+          baseIdx = ti
+        }
+        ti = ti + usize.ONE
+      }
+      if minOff > maxOff - usize.toU64(termCount) { continue }
+
+      let mut byByte = [u64.MAX; 4]
+      let mut seenMask: u64 = 0
+      ti = usize.ZERO
+      while ti < termCount {
+        let delta = terms[ti].totalOff - minOff
+        if delta >= usize.toU64(termCount) { allOk = false break }
+        let bit = u64.shiftLeft(1, delta)
+        if u64.bitAnd(seenMask, bit) != 0 { allOk = false break }
+        seenMask = u64.bitOr(seenMask, bit)
+        byByte[u64.toUsize(delta)] = terms[ti].shiftBits
+        ti = ti + usize.ONE
+      }
+      if !allOk { continue }
+
+      let mut isLe16 = false
+      let mut isLe32 = false
+      let mut isBe32 = false
+      if termCount == 2 {
+        if byByte[0] == 0 && byByte[1] == 8 { isLe16 = true }
+      } else {
+        if byByte[0] == 0 && byByte[1] == 8 && byByte[2] == 16 && byByte[3] == 24 { isLe32 = true }
+        else if byByte[0] == 24 && byByte[1] == 16 && byByte[2] == 8 && byByte[3] == 0 { isBe32 = true }
+      }
+      if !isLe16 && !isLe32 && !isBe32 { continue }
+
+      // Ensure no memory write or clobbering side effect separates the earliest byte load from `id`.
+      let orPos = at
+      let mut minLoadPos = orPos
+      ti = usize.ZERO
+      while ti < termCount {
+        let lp = positionIn(&f.*, block, terms[ti].loadInst)
+        if lp >= orPos { allOk = false break }
+        if lp < minLoadPos { minLoadPos = lp }
+        ti = ti + usize.ONE
+      }
+      if !allOk { continue }
+      let mut k = minLoadPos
+      while k < orPos {
+        let midId = List<usize>.get(&f.block(block).instructions, k)
+        let mid = f.instruction(midId)
+        if !mid.removed {
+          match mid.operation {
+            Operation.Load {..} => {}
+            _ => {
+              if mid.operation.hasSideEffects() || !mid.operation.isPure() {
+                allOk = false
+                break
+              }
+            }
+          }
+        }
+        k = k + usize.ONE
+      }
+      if !allOk { continue }
+
+      let baseAddr = terms[baseIdx].loadAddr
+      let baseOff = terms[baseIdx].loadOff
+      let place = inst.place
+      let mut added = usize.ZERO
+      let mut fused = none()
+      if isLe16 {
+        let w16 = run f.insertInstruction(block, orPos + added, Operation.Load {offset: baseOff, alignment: usize.ONE}, Kind.integer(16), &[baseAddr], place)
+        added = added + usize.ONE
+        if kind.bits > 16 {
+          fused = run f.insertInstruction(block, orPos + added, Operation.Cast {operation: Cast.ZExt}, kind, &[w16], place)
+          added = added + usize.ONE
+        } else {
+          fused = w16
+        }
+      } else if isLe32 {
+        let w32 = run f.insertInstruction(block, orPos + added, Operation.Load {offset: baseOff, alignment: usize.ONE}, Kind.integer(32), &[baseAddr], place)
+        added = added + usize.ONE
+        if kind.bits > 32 {
+          fused = run f.insertInstruction(block, orPos + added, Operation.Cast {operation: Cast.ZExt}, kind, &[w32], place)
+          added = added + usize.ONE
+        } else {
+          fused = w32
+        }
+      } else {
+        // Big-endian 32-bit load: `i32.load align=1` + optimal Wasm MVP `bswap32`.
+        let i32K = Kind.integer(32)
+        let w32 = run f.insertInstruction(block, orPos + added, Operation.Load {offset: baseOff, alignment: usize.ONE}, i32K, &[baseAddr], place)
+        added = added + usize.ONE
+        let c16 = run f.integer(32, 16)
+        let c8 = run f.integer(32, 8)
+        let cMask = run f.integer(32, 0xff00ff00)
+        let r16 = run f.insertInstruction(block, orPos + added, Operation.Rotate {left: false}, i32K, &[w32, c16], place)
+        added = added + usize.ONE
+        let x1 = run f.insertInstruction(block, orPos + added, Operation.Binary {operation: Binary.Xor}, i32K, &[w32, r16], place)
+        added = added + usize.ONE
+        let m = run f.insertInstruction(block, orPos + added, Operation.Binary {operation: Binary.And}, i32K, &[x1, cMask], place)
+        added = added + usize.ONE
+        let s = run f.insertInstruction(block, orPos + added, Operation.Binary {operation: Binary.LShr}, i32K, &[m, c8], place)
+        added = added + usize.ONE
+        let r8 = run f.insertInstruction(block, orPos + added, Operation.Rotate {left: false}, i32K, &[w32, c8], place)
+        added = added + usize.ONE
+        let swapped = run f.insertInstruction(block, orPos + added, Operation.Binary {operation: Binary.Xor}, i32K, &[s, r8], place)
+        added = added + usize.ONE
+        if kind.bits > 32 {
+          fused = run f.insertInstruction(block, orPos + added, Operation.Cast {operation: Cast.ZExt}, kind, &[swapped], place)
+          added = added + usize.ONE
+        } else {
+          fused = swapped
+        }
+      }
+      if !changed {
+        run List<u64>.appendRepeated(&mut substitution, none(), f.valueCount())
+        changed = true
+      }
+      while List<u64>.length(&substitution) < f.valueCount() {
+        run List<u64>.append(&mut substitution, none())
+      }
+      List<u64>.set(&mut substitution, u64.toUsize(inst.result), fused)
+      f.remove(id)
+      // Replace each single-use byte load with constant 0 and remove it directly (since loads from
+      // non-slot pointers may trap and would not be removed by DCE alone), leaving only dead pure
+      // ZExt/Shl/Or ops for DCE to clean up.
+      let zero8 = run f.integer(8, 0)
+      while List<u64>.length(&substitution) < f.valueCount() {
+        run List<u64>.append(&mut substitution, none())
+      }
+      ti = usize.ZERO
+      while ti < termCount {
+        List<u64>.set(&mut substitution, u64.toUsize(terms[ti].loadVal), zero8)
+        f.remove(terms[ti].loadInst)
+        List<usize>.set(&mut uses, u64.toUsize(terms[ti].loadVal), 2)
+        ti = ti + usize.ONE
+      }
+    }
+    block = block + usize.ONE
+  }
+  if changed {
+    while List<u64>.length(&substitution) < f.valueCount() {
+      run List<u64>.append(&mut substitution, none())
+    }
+    f.substitute(&mut substitution)
+    f.sweep()
+  }
   return changed
 }
