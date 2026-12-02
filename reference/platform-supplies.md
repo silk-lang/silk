@@ -19,8 +19,11 @@ tools using xcrun and DEVELOPER_DIR, on a macOS host only. When xcrun is missing
 neither exists the refusal names `xcode-select --install` and SDKROOT. One SDK serves both macOS
 architectures, so an Apple silicon Mac discovers it for `x86_64-apple-darwin` too. The SDK must
 admit the target's architecture (`arm64` or `x86_64`) in its settings and libSystem stub, and the
-requested deployment. The default deployment is 11.0.0, raised to the SDK's minimum when a newer
-SDK drops it. Resolution never raises a written deployment.
+requested deployment. In a text stub, ARM64 uses `arm64-macos` if the document declares it,
+otherwise `arm64e-macos`. This does not admit `arm64e` machine-code objects. The default
+deployment for both architectures is 12.0, raised to the SDK's minimum when a newer SDK drops it.
+A written deployment must be at least 11.0.0 and within the SDK's range; it is never raised.
+
 GNU/Linux supplies distinguish glibc libraries/scripts, startup and support objects, interpreter,
 search roots, compiler/linker and consumed headers. The selected toolchain supplies search and
 component information; explicit sysroots are inspected, not forwarded opaquely. Components from
@@ -53,11 +56,13 @@ fail required lanes. LTO is not admitted by the compilation profile. Managed ins
 families, OS operation implementations and startup implementations belong to other capabilities.
 
 A host links an executable for its own target, for wasm32, for Windows, for macOS, or for
-GNU/Linux. Every native link passes the target triple to Clang. A Linux link uses the `ld.lld`
-beside Clang; a macOS link against Silk's libSystem stub, or for another architecture or host,
-uses `ld64.lld`, and a native one against an SDK Apple's `ld`. A Windows link passes `/Brepro`, so
-its image carries a content hash in place of the link time. An explicit supply's `linker` wins over both. The link stamp covers the supply's
-root, linker, deployment and the digests of the SDK files it read, so a replaced SDK relinks.
+GNU/Linux. When linking through Clang, the compiler passes it the target triple. A GNU/Linux
+link through Clang uses the `ld.lld` beside it; a macOS link through Clang against Silk's
+libSystem stub, or for another architecture or host, uses `ld64.lld`, and a native one against
+an SDK uses Apple's `ld`. A Windows link passes `/Brepro`, so its image carries a content hash
+in place of the link time. An explicit supply's `linker` wins over automatic tool selection.
+The link stamp covers the supply's root, linker, deployment and the digests of the SDK files it
+read, so a replaced SDK relinks.
 
 A macOS link needs no SDK. An automatic request without `SDKROOT` uses Silk's own libSystem stub
 on every host, a Mac included, unless the link declares inputs (objects, archives, libraries,
@@ -65,11 +70,13 @@ frameworks or C sources): those need the SDK a Mac discovers, and only on anothe
 fall back to the stub. A program therefore links to the
 same bytes on every host, as a GNU/Linux program does. The stub is a TAPI text file that names
 `/usr/lib/libSystem.B.dylib` and the symbols Silk programs bind there, for both macOS
-architectures. The compiler writes it into the link's scratch directory and links with
-`ld64.lld`, `-nostdlib` and `-lSystem` against it alone. The default deployment is then 12.0; a
-written deployment must be 11.0.0 or later. The stub's digest is part of the link stamp. It has no
-frameworks or other libraries, so a `Plan.linkFramework` or `Compilation.linkFramework` input needs a real SDK through
-`SDKROOT`, a `native` request or an explicit supply. A `native` request always discovers the SDK
+architectures. The ARM64 direct linker consumes the stub in memory. When linking through Clang,
+the compiler writes it into the link's scratch directory and links with `ld64.lld`, `-nostdlib`
+and `-lSystem` against it alone. ARM64 builds targeting 11.x use the external linker because
+the direct linker's chained fixups require macOS 12 or later. The stub's digest is part of the
+link stamp. It has no frameworks or other libraries, so a `Plan.linkFramework` or
+`Compilation.linkFramework` input needs a real SDK through `SDKROOT`, a `native` request or an
+explicit supply. A `native` request always discovers the SDK
 and never falls back to the stub.
 
 A dynamically linked `libc = "gnu"` executable needs no sysroot on any host. Unless an explicit
