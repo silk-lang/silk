@@ -1,6 +1,7 @@
 //! A store's cache image holds its clean module checks, reads back under the stamp it was written
 //! with, and reads as nothing under any other stamp or when its bytes are damaged.
 
+import driver.RootsReader {RootsSource}
 import semantic.BuildRecord
 import semantic.Target {Target as MachineTarget, Id as TargetId}
 import semantic.FinalProfile {FinalProfile}
@@ -19,6 +20,10 @@ import silk.core.effect { Effect }
 import silk.collections.list { List }
 import silk.core.option { Option }
 import silk.collections.slice { Slice }
+import silk.num.u8
+import silk.num.u64
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
 import silk.testing.testing { AssertionError, Testing }
 import silk.num.usize
 
@@ -140,13 +145,13 @@ effect fn imageClaims() -> ()
   let again = run CacheImage.encode(&read, b"silk 1.0")
   run Testing.expect(same(Bytes.asSlice(&written), Bytes.asSlice(&again)), "an image read back writes the same bytes")
 
-  // Source-input selectors are part of the image format, so an image from the previous format
-  // must not be interpreted with the current key decoder.
+  // Source-input selectors and lazy root payloads are part of the image format, so an image from
+  // the previous format (FORMAT 15) must not be interpreted with the current decoder.
   let mut previous = run Bytes.copy(Bytes.asSlice(&written))
   let mut header = Bytes.asMutSlice(&mut previous)
-  header[usize.ONE + b"silk-semantic-cache".length] = 12
+  header[usize.ONE + b"silk-semantic-cache".length] = 15
   let obsolete = run CacheImage.writtenStamp(Bytes.asSlice(&previous))
-  run Testing.expect(Option<Bytes>.isNone(&obsolete), "a header with the previous source-input format has no readable stamp")
+  run Testing.expect(Option<Bytes>.isNone(&obsolete), "a header with the previous format has no readable stamp")
 
   // A decoded image holds only its anchors until its leaves are read: each leaf every adoption
   // places, with its key, at its own index.
@@ -220,17 +225,25 @@ effect fn imageClaims() -> ()
   let mut records = usize.ZERO
   let mut rooted = usize.ZERO
   while rooted < List<Root>.length(&walked.roots) {
-    let root = &List<Root>.asSlice(&walked.roots)[rooted]
+    let idx = rooted
+    let root = &List<Root>.asSlice(&walked.roots)[idx]
     rooted = rooted + usize.ONE
     let key = Bytes.asSlice(&root.key)
     let isRecord = key.length >= 8 + prefix.length && same(Slice.view<u8>(key, 8, prefix.length), prefix)
     let isDispatch = key.length >= 8 + dispatchPrefix.length && same(Slice.view<u8>(key, 8, dispatchPrefix.length), dispatchPrefix)
     if !isRecord && !isDispatch { continue }
     records = records + usize.ONE
-    let decoded = run BuildRecord.decode(Bytes.asSlice(&root.answer))
+    let answerBytes = match move run CacheImage.readAnswer(&walked, idx) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => {
+        run Testing.expect(false, "a record answer reads back")
+        Bytes.make()
+      }
+    }
+    let decoded = run BuildRecord.decode(Bytes.asSlice(&answerBytes))
     if let Option<BuildRecord.Record>.Some {value: record} = &decoded {
       let rewritten = run BuildRecord.encode(&record)
-      run Testing.expect(same(Bytes.asSlice(&rewritten), Bytes.asSlice(&root.answer)), "a record read back writes the same bytes")
+      run Testing.expect(same(Bytes.asSlice(&rewritten), Bytes.asSlice(&answerBytes)), "a record read back writes the same bytes")
       run Testing.expect(List<BuildRecord.Entry>.length(&record.entries) > usize.ZERO, "a record holds its walk's entries")
     } else {
       run Testing.expect(false, "a record reads back")
@@ -338,9 +351,15 @@ effect fn mergeClaims() -> ()
   run Testing.expect(joined == List<Root>.length(&image.roots), "a key another image gave is held once")
   let mut kept = usize.ZERO
   while kept < joined {
-    let first = &List<Root>.asSlice(&image.roots)[kept]
-    let held = &List<Root>.asSlice(&joinedImage.roots)[kept]
-    run Testing.expect(same(Bytes.asSlice(&first.answer), Bytes.asSlice(&held.answer)), "the first image's answer is kept")
+    let firstAns = match move run CacheImage.readAnswer(&image, kept) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => Bytes.make()
+    }
+    let heldAns = match move run CacheImage.readAnswer(&joinedImage, kept) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => Bytes.make()
+    }
+    run Testing.expect(same(Bytes.asSlice(&firstAns), Bytes.asSlice(&heldAns)), "the first image's answer is kept")
     kept = kept + usize.ONE
   }
   // Each merged root rests on a node of the merged image.
@@ -529,4 +548,326 @@ test effect fn deltaOverlayReplacesRootsAndReplaysCleanly() -> ()
   let mut typeTable = TypeTable.make()
   return run deltaOverlayClaims() |> Effect.provideMut<Types>(&mut typeTable) |> Effect.provideMut<Allocator>(&mut allocator)
 }
+
+fn readUleb(bytes: &[u8], pos: &mut usize) -> u64 {
+  let mut value: u64 = 0
+  let mut shift: u64 = 0
+  while pos.* < bytes.length {
+    let byte = bytes[pos.*]
+    pos.* = pos.* + usize.ONE
+    value = u64.bitOr(value, u64.shiftLeft(u8.toU64(u8.bitAnd(byte, 127)), shift))
+    if u8.bitAnd(byte, 128) == 0 { return value }
+    shift = shift + 7
+  }
+  return value
+}
+
+fn readBe64(bytes: &[u8], pos: &mut usize) -> u64 {
+  let mut out: u64 = 0
+  let mut at = usize.ZERO
+  while at < 8 {
+    out = u64.bitOr(u64.shiftLeft(out, 8), u8.toU64(bytes[pos.* + at]))
+    at = at + usize.ONE
+  }
+  pos.* = pos.* + 8
+  return out
+}
+
+struct RootsSections {
+  dirStart: usize,
+  dirLen: usize,
+  blobLen: usize,
+}
+
+fn rootsSectionOffsets(rootsBytes: &[u8]) -> RootsSections {
+  // magic (1-byte length + 19 bytes) + varint(FORMAT) + varint(stampLen) + stamp + 16B seal + 24B lengths.
+  let mut pos: usize = usize.ONE + b"silk-semantic-cache".length
+  drop readUleb(rootsBytes, &mut pos)
+  let stampLen = u64.toUsize(readUleb(rootsBytes, &mut pos))
+  pos = pos + stampLen + 16
+  let dirLen = u64.toUsize(readBe64(rootsBytes, &mut pos))
+  let blobLen = u64.toUsize(readBe64(rootsBytes, &mut pos))
+  drop readBe64(rootsBytes, &mut pos)
+  return RootsSections {dirStart: pos, dirLen: dirLen, blobLen: blobLen}
+}
+
+// An in-range `nodeIdx` substitution in the `.roots` directory with payload blobs and header seals
+// left untouched MUST be rejected by the graph-bound directory seal.
+effect fn nodeSubstitutionClaims() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator | &mut Types {
+  let image = run imageOf(application(), false)
+  run Testing.expect(CacheImage.nodeCount(&image) >= 2 && List<Root>.length(&image.roots) > usize.ZERO,
+    "image has at least two nodes and one root for in-range node substitution")
+  let files = run CacheImage.encodeFiles(&image, b"silk 1.0")
+  let sections = rootsSectionOffsets(Bytes.asSlice(&files.roots))
+  let mut pos = sections.dirStart
+  let raw = Bytes.asSlice(&files.roots)
+  drop readUleb(raw, &mut pos) // rootCount
+  drop readUleb(raw, &mut pos) // first root common prefix
+  drop readUleb(raw, &mut pos) // first root unpacked key length
+  let keyPackedLen = u64.toUsize(readUleb(raw, &mut pos))
+  pos = pos + keyPackedLen
+  // `pos` now points directly at the first root's `nodeIdx` varint.
+  let nodeBytePos = pos
+  let origNode = readUleb(raw, &mut pos)
+  run Testing.expect(origNode < 128 && pos == nodeBytePos + usize.ONE,
+    "first root node index fits in one varint byte")
+  let altNode: u8 = if origNode == 0 { 1 } else { 0 }
+  let mut tampered = run Bytes.copy(raw)
+  let mut slice = Bytes.asMutSlice(&mut tampered)
+  slice[nodeBytePos] = altNode
+  let rejected = run joinedFiles(Bytes.asSlice(&files.graph), Bytes.asSlice(&tampered))
+  run Testing.expect(isNone(&rejected),
+    "in-range nodeIdx directory substitution with untouched blobs and header seals is rejected")
+}
+
+test effect fn inRangeNodeSubstitutionRejectedByDirectorySeal() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  return run nodeSubstitutionClaims() |> Effect.provideMut<Types>(&mut typeTable) |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// Corrupting a byte inside a lazy `.roots` answer blob leaves the directory seal intact, causes
+// `CacheImage.readAnswer` to return `None` without panicking, and lets semantic adoption cleanly
+// miss and rebuild that root.
+effect fn corruptBlobRecoveryClaims() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator | &mut Types {
+  let walked = run imageOf(erasedApplication(), false)
+  let files = run CacheImage.encodeFiles(&walked, b"silk 1.0")
+  let sections = rootsSectionOffsets(Bytes.asSlice(&files.roots))
+  run Testing.expect(sections.blobLen > usize.ZERO, "encoded roots has non-empty answer blob section")
+  let blobStart = sections.dirStart + sections.dirLen
+  let mut tampered = run Bytes.copy(Bytes.asSlice(&files.roots))
+  let mut mutSlice = Bytes.asMutSlice(&mut tampered)
+  // Flip the first byte of the answer blob section without touching header, directory, or seal.
+  mutSlice[blobStart] = u8.bitXor(mutSlice[blobStart], 255)
+  let joined = match move run joinedFiles(Bytes.asSlice(&files.graph), Bytes.asSlice(&tampered)) {
+    Option<Image>.Some {value} => move value
+    Option<Image>.None => {
+      run Testing.expect(false, "directory seal still validates when only a lazy blob byte is flipped")
+      return ()
+    }
+  }
+  let mut badRoot = usize.MAX
+  let mut at = usize.ZERO
+  while at < List<Root>.length(&joined.roots) && badRoot == usize.MAX {
+    let r = &List<Root>.asSlice(&joined.roots)[at]
+    if r.length > 0 && u64.toUsize(r.offset) == blobStart { badRoot = at }
+    at = at + usize.ONE
+  }
+  run Testing.expect(badRoot != usize.MAX, "found root pointing at the corrupted blob")
+  let missed = run CacheImage.readAnswer(&joined, badRoot)
+  run Testing.expect(Option<Bytes>.isNone(&missed), "corrupt lazy blob returns None from readAnswer")
+
+  // Adopting the image with the corrupted blob into a fresh store cleanly misses and rebuilds.
+  let app = run module("app.silk")
+  let shape = run module("shape.silk")
+  let initial = run Revision.publish(&Revision.make(), &app, &run present(erasedApplication()))
+  let rev = run Revision.publish(&initial, &shape, &run present(library()))
+  let mut store = Semantic.cached(move rev, MachineTarget.forId(TargetId.Aarch64AppleDarwin), Option<FinalProfile>.none())
+  let mut req = Request.make()
+  drop run Semantic.adoptImage(&mut store, &req, move joined, false)
+  let checkedApp = run Semantic.checkModule(&mut store, &mut req, &app, &Option<ModuleId>.none())
+  let checkedShape = run Semantic.checkModule(&mut store, &mut req, &shape, &Option<ModuleId>.none())
+  run Testing.expect(List.length(&checkedApp.rejections) == usize.ZERO && List.length(&checkedShape.rejections) == usize.ZERO,
+    "corrupted lazy root cleanly misses and checks clean on rebuild")
+}
+
+test effect fn corruptAnswerBlobCleanlyMissesAndRebuilds() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  return run corruptBlobRecoveryClaims() |> Effect.provideMut<Types>(&mut typeTable) |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" { return "/private/tmp" }
+  else { return "/tmp" }
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  drop error
+  return ()
+}
+
+effect fn cleanupDir(path: &Path) -> () ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+effect fn streamingCompactionClaims(dir: &Path) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let base = run imageOf(erasedApplication(), true)
+  let graphPath1 = run Path.join(dir, "seg-1.graph")
+  let rootsPath1 = run Path.join(dir, "seg-1.roots")
+  run Testing.expect(
+    run CacheImage.writeFilesStreaming(&base, b"stream-1", &graphPath1, &rootsPath1, true),
+    "initial streaming write succeeds",
+  )
+
+  // Open lazily from disk via RootsSource.open + CacheImage.openRoots.
+  let gBytes1 = run FileSystem.readFile(&graphPath1)
+  let g1 = match move run CacheImage.decodeGraph(Bytes.asSlice(&gBytes1), b"stream-1") {
+    Option<CacheImage.Graph>.Some {value} => move value
+    Option<CacheImage.Graph>.None => {
+      run Testing.expect(false, "streamed graph decodes")
+      return ()
+    }
+  }
+  let src1 = match move run RootsSource.open(&rootsPath1) {
+    Option<RootsSource>.Some {value} => move value
+    Option<RootsSource>.None => {
+      run Testing.expect(false, "streamed roots opens lazily")
+      return ()
+    }
+  }
+  let r1 = match move run CacheImage.openRoots(move src1, b"stream-1") {
+    Option<CacheImage.Roots>.Some {value} => move value
+    Option<CacheImage.Roots>.None => {
+      run Testing.expect(false, "streamed roots directory parses")
+      return ()
+    }
+  }
+  let mut lazyBase = match move CacheImage.joined(move g1, move r1) {
+    Option<Image>.Some {value} => move value
+    Option<Image>.None => {
+      run Testing.expect(false, "streamed graph and lazy roots join")
+      return ()
+    }
+  }
+
+  // Apply 8 successive delta layers (delta chain depth 8), carrying lazy handles cleanly.
+  let mut step: usize = usize.ZERO
+  while step < 8 {
+    let mut delta = CacheImage.makeDelta(CacheImage.nodeCount(&lazyBase))
+    let node = run CacheImage.addNode(&mut delta, &[])
+    let mut key = run Bytes.copy(b"delta.step.")
+    let digit: [u8; 1] = [48 + usize.toU8(step)]
+    run Bytes.append(&mut key, &digit)
+    let ans = run Bytes.copy(b"payload-step")
+    run List<Root>.append(&mut delta.roots, CacheImage.makeRoot(move key, node, move ans))
+    let files = run CacheImage.encodeFiles(&delta, b"stream-1")
+    let mut decodedDelta = match move run CacheImage.decodeGraph(Bytes.asSlice(&files.graph), b"stream-1") {
+      Option<CacheImage.Graph>.Some {value: dg} => match move run CacheImage.decodeRoots(Bytes.asSlice(&files.roots), b"stream-1") {
+        Option<CacheImage.Roots>.Some {value: dr} => match move CacheImage.joined(move dg, move dr) {
+          Option<Image>.Some {value} => move value
+          Option<Image>.None => {
+            run Testing.expect(false, "delta graph and roots join")
+            return ()
+          }
+        }
+        Option<CacheImage.Roots>.None => {
+          run Testing.expect(false, "delta roots decode")
+          return ()
+        }
+      }
+      Option<CacheImage.Graph>.None => {
+        run Testing.expect(false, "delta graph decodes")
+        return ()
+      }
+    }
+    run Testing.expect(run CacheImage.applyDelta(&mut lazyBase, &mut decodedDelta), "delta applies onto lazy base")
+    step = step + usize.ONE
+  }
+
+  // 9th-edit streaming compaction: carry every root lazily and stream directly to a new file.
+  let leavesOk = run CacheImage.readLeaves(&mut lazyBase)
+  let nodesOk = run CacheImage.readNodes(&mut lazyBase)
+  run Testing.expect(leavesOk && nodesOk, "lazy base unpacks graph for carry")
+  run CacheImage.expandKeys(&mut lazyBase)
+  let every = run allRoots(&lazyBase)
+  let mut compacted = CacheImage.make()
+  drop run CacheImage.carry(&mut compacted, &lazyBase, List<usize>.asSlice(&every))
+  let graphPath2 = run Path.join(dir, "seg-2.graph")
+  let rootsPath2 = run Path.join(dir, "seg-2.roots")
+  run Testing.expect(
+    run CacheImage.writeFilesStreaming(&compacted, b"stream-1", &graphPath2, &rootsPath2, false),
+    "streaming compaction write succeeds",
+  )
+
+  // Re-open compacted image lazily and verify every root's answer and meta match byte-for-byte.
+  let gBytes2 = run FileSystem.readFile(&graphPath2)
+  let g2 = match move run CacheImage.decodeGraph(Bytes.asSlice(&gBytes2), b"stream-1") {
+    Option<CacheImage.Graph>.Some {value} => move value
+    Option<CacheImage.Graph>.None => {
+      run Testing.expect(false, "compacted graph decodes")
+      return ()
+    }
+  }
+  let src2 = match move run RootsSource.open(&rootsPath2) {
+    Option<RootsSource>.Some {value} => move value
+    Option<RootsSource>.None => {
+      run Testing.expect(false, "compacted roots opens lazily")
+      return ()
+    }
+  }
+  let r2 = match move run CacheImage.openRoots(move src2, b"stream-1") {
+    Option<CacheImage.Roots>.Some {value} => move value
+    Option<CacheImage.Roots>.None => {
+      run Testing.expect(false, "compacted roots parses")
+      return ()
+    }
+  }
+  let reopened = match move CacheImage.joined(move g2, move r2) {
+    Option<Image>.Some {value} => move value
+    Option<Image>.None => {
+      run Testing.expect(false, "compacted graph and roots join")
+      return ()
+    }
+  }
+  run Testing.expect(List<Root>.length(&reopened.roots) == List<Root>.length(&lazyBase.roots),
+    "compacted image preserves all base + 8-delta roots")
+  let mut idx = usize.ZERO
+  while idx < List<Root>.length(&reopened.roots) {
+    let expected = match move run CacheImage.readAnswer(&lazyBase, idx) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => {
+        run Testing.expect(false, "lazyBase answer reads")
+        Bytes.make()
+      }
+    }
+    let actual = match move run CacheImage.readAnswer(&reopened, idx) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => {
+        run Testing.expect(false, "compacted answer reads")
+        Bytes.make()
+      }
+    }
+    run Testing.expect(same(Bytes.asSlice(&expected), Bytes.asSlice(&actual)),
+      "compacted answer matches base+8-delta answer byte-for-byte")
+    let expMeta = run CacheImage.readRecordMeta(&lazyBase, idx)
+    let actMeta = run CacheImage.readRecordMeta(&reopened, idx)
+    let metaOk = match &expMeta {
+      Option<Bytes>.None => match &actMeta {
+        Option<Bytes>.None => true
+        Option<Bytes>.Some {..} => false
+      }
+      Option<Bytes>.Some {value: a} => match &actMeta {
+        Option<Bytes>.Some {value: b} => same(Bytes.asSlice(&a), Bytes.asSlice(&b))
+        Option<Bytes>.None => false
+      }
+    }
+    run Testing.expect(metaOk, "compacted sidecar meta matches byte-for-byte")
+    idx = idx + usize.ONE
+  }
+}
+
+test effect fn deltaChainEightAndStreamingCompactionRoundTrips() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let parent = run Path.make(temporaryParent()) |> Effect.provideMut<Allocator>(&mut allocator)
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-cache-stream-case")
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return run Effect.ensuring(streamingCompactionClaims(&temporary.path), cleanupDir(&temporary.path))
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
 

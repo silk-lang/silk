@@ -32,10 +32,13 @@
 //! key is written as the length it shares with the previous key of its list and the rest, and
 //! every run is written with its zero bytes collapsed (`pack`).
 
+import driver.DetachedWriter
+import driver.RootsReader {RootsSource, StreamingFile}
 import semantic.ContentHash {ContentHash}
 import semantic.InternIndex {InternIndex}
 import semantic.StableKey
 import silk.collections.hash {Hash}
+import silk.concurrency.sync {Arc}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.collections.bytes {Bytes}
 import silk.collections.list {List}
@@ -46,10 +49,19 @@ import silk.num.u8
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
+import silk.system.filesystem {FileSystem, Path}
 
 // Changes whenever the layout below changes, so an image of an older layout decodes to none even
 // under the same stamp.
-const FORMAT: u64 = 15
+const FORMAT: u64 = 16
+
+/// Flag bit on [`Root.flags`] indicating a `ModuleCheck` root whose answer marks an escape check
+/// (`flags & 3 == 1`), so [`recordsEscapeWalks`] does not need to read the answer payload.
+pub const ROOT_FLAG_ESCAPE_CHECK: u8 = 1
+
+/// Flag bit on [`Root.flags`] indicating that the root carries precomputed per-record entry digest
+/// metadata (`meta`) so compaction can carry unchanged records without decoding their payloads.
+pub const ROOT_FLAG_HAS_META: u8 = 2
 
 // Every this many leaves, a leaf's key is written whole, sharing nothing with the key before it,
 // so a reader expands any one key from at most this many ([`keyAt`]).
@@ -90,14 +102,76 @@ pub struct Leaf {
 
 impl Copy for Leaf {}
 
-/// A root: a node whose answer the image holds.
+/// A root: a node whose answer the image holds, either inline in memory (`source == usize.MAX`) or
+/// lazily backed by `Image.sources[source]` and verified on read with `checksum`.
 pub struct Root {
   /// The stable key of the root's unit.
   pub key: Bytes,
   /// The root's node.
   pub node: usize,
-  /// The answer, in the encoding the root's family defines.
+  /// Inline answer bytes when `source == usize.MAX`; empty when loaded lazily from `sources[source]`.
   pub answer: Bytes,
+  /// Inline precomputed record entry digests (16 bytes each) when `source == usize.MAX`; empty when lazy.
+  pub meta: Bytes,
+  /// Index into `Image.sources`, or `usize.MAX` when `answer` and `meta` are held inline.
+  pub source: usize,
+  /// Absolute byte offset of the raw zero-RLE packed answer blob in `sources[source]`.
+  pub offset: u64,
+  /// Byte length of the raw packed answer blob (`0` means empty answer).
+  pub length: u32,
+  /// Unpacked answer byte length.
+  pub unpackedLength: u32,
+  /// Bitmask of [`ROOT_FLAG_ESCAPE_CHECK`] and [`ROOT_FLAG_HAS_META`].
+  pub flags: u8,
+  /// Content hash of the raw packed answer blob, verified on every lazy read.
+  pub checksum: ContentHash,
+  /// Absolute byte offset of the raw meta blob in `sources[source]`.
+  pub metaOffset: u64,
+  /// Byte length of the raw meta blob.
+  pub metaLength: u32,
+  /// Content hash of the raw meta blob, verified on every lazy read.
+  pub metaChecksum: ContentHash,
+}
+
+/// Constructs an inline [`Root`] holding `answer` in memory.
+pub fn makeRoot(key: Bytes, node: usize, answer: Bytes) -> Root {
+  let unpacked = usize.toU32(Bytes.length(&answer))
+  return Root {
+    key: move key,
+    node: node,
+    answer: move answer,
+    meta: Bytes.make(),
+    source: usize.MAX,
+    offset: 0,
+    length: 0,
+    unpackedLength: unpacked,
+    flags: 0,
+    checksum: ContentHash {high: 0, low: 0},
+    metaOffset: 0,
+    metaLength: 0,
+    metaChecksum: ContentHash {high: 0, low: 0},
+  }
+}
+
+/// Constructs an inline `ModuleCheck` [`Root`], setting [`ROOT_FLAG_ESCAPE_CHECK`] when `escapeCheck` is true.
+pub fn makeCheckRoot(key: Bytes, node: usize, answer: Bytes, escapeCheck: bool) -> Root {
+  let mut root = makeRoot(move key, node, move answer)
+  if escapeCheck { root.flags = ROOT_FLAG_ESCAPE_CHECK }
+  return move root
+}
+
+/// Constructs an inline record [`Root`] carrying precomputed 16-byte entry digests in `meta`.
+pub fn makeRecordRoot(key: Bytes, node: usize, answer: Bytes, meta: Bytes) -> Root {
+  let mut root = makeRoot(move key, node, move answer)
+  let hasMeta = Bytes.length(&meta) > usize.ZERO
+  root.meta = move meta
+  if hasMeta { root.flags = ROOT_FLAG_HAS_META }
+  return move root
+}
+
+/// Whether `root` carries the [`ROOT_FLAG_ESCAPE_CHECK`] flag set for an escape-check root.
+pub fn rootHasEscapeCheckFlag(root: &Root) -> bool {
+  return u8.bitAnd(root.flags, ROOT_FLAG_ESCAPE_CHECK) != 0
 }
 
 /// A dependency graph image. Node `n`'s edges are `edges[ends[n - 1]..ends[n]]`; an edge `e`
@@ -135,6 +209,10 @@ pub struct Image {
   summaryLength: usize,
   anchors: List<Anchor>,
   pub roots: List<Root>,
+  // Open read-only `.roots` backing handles referenced by lazy roots (`root.source`).
+  sources: List<Arc<RootsSource>>,
+  // Generation reader leases protecting `sources` from concurrent segment reaping while alive.
+  leases: List<Arc<DetachedWriter.Held>>,
 }
 
 /// A leaf every adoption places ([`alwaysPlaced`]), with its index and its key, which a graph
@@ -239,12 +317,139 @@ pub fn make() -> Image {
 pub fn makeDelta(baseNodes: usize) -> Image {
   return Image {baseNodes: baseNodes, leaves: List<Leaf>.make(), keyBytes: Bytes.make(), keyEnds: List<usize>.make(), packed: Bytes.make(), ends: List<usize>.make(), edges: List<usize>.make(),
     nodesAt: usize.MAX, nodesLength: usize.ZERO, sectionNodes: usize.ZERO, leavesAt: usize.MAX, leavesLength: usize.ZERO,
-    leafTotal: usize.ZERO, summaryAt: usize.ZERO, summaryLength: usize.ZERO, anchors: List<Anchor>.make(), roots: List<Root>.make()}
+    leafTotal: usize.ZERO, summaryAt: usize.ZERO, summaryLength: usize.ZERO, anchors: List<Anchor>.make(), roots: List<Root>.make(),
+    sources: List<Arc<RootsSource>>.make(), leases: List<Arc<DetachedWriter.Held>>.make()}
 }
 
 /// Number of base nodes this delta builds on top of (`0` for a standalone/base image).
 pub fn baseNodeCount(image: &Image) -> usize {
   return image.baseNodes
+}
+
+/// Attaches a generation reader lease to `image`, keeping the lease held for as long as `image`
+/// (or any image carrying lazy roots from it) retains open `.roots` handles.
+pub effect fn attachLease(image: &mut Image, lease: DetachedWriter.Held) -> () ! OutOfMemoryError ? &mut Allocator {
+  run List<Arc<DetachedWriter.Held>>.append(&mut image.leases, run Arc<DetachedWriter.Held>.make(move lease))
+}
+
+/// Appends the 16 big-endian bytes of `value` to `output`.
+pub effect fn appendDigestBytes(output: &mut Bytes, value: ContentHash) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut buf: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mut at = usize.ZERO
+  while at < 8 {
+    let shift = usize.toU64((7 - at) * 8)
+    buf[at] = u64.toU8(u64.bitAnd(u64.shiftRight(value.high, shift), 255))
+    buf[8 + at] = u64.toU8(u64.bitAnd(u64.shiftRight(value.low, shift), 255))
+    at = at + usize.ONE
+  }
+  return run Bytes.append(&mut output.*, &buf)
+}
+
+/// Reads a 16-byte big-endian [`ContentHash`] starting at `offset` in `bytes`.
+pub fn readDigestAt(bytes: &[u8], offset: usize) -> ContentHash {
+  let mut high: u64 = 0
+  let mut low: u64 = 0
+  let mut at = usize.ZERO
+  while at < 8 {
+    high = u64.bitOr(u64.shiftLeft(high, 8), u8.toU64(bytes[offset + at]))
+    low = u64.bitOr(u64.shiftLeft(low, 8), u8.toU64(bytes[offset + 8 + at]))
+    at = at + usize.ONE
+  }
+  return ContentHash {high: high, low: low}
+}
+
+/// Unpacked byte length of root `root`'s answer without performing any file I/O.
+pub fn answerLength(image: &Image, root: usize) -> usize {
+  let held = &List<Root>.asSlice(&image.roots)[root]
+  if held.source == usize.MAX { return Bytes.length(&held.answer) }
+  return u32.toUsize(held.unpackedLength)
+}
+
+/// Reads and integrity-checks the answer bytes of root `root` in `image`.
+/// Returns `None` on I/O failure, out-of-bounds descriptor, checksum mismatch, or malformed packing
+/// so callers cleanly treat the root as a cache miss.
+pub effect fn readAnswer(image: &Image, root: usize) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let roots = List<Root>.asSlice(&image.roots)
+  if root >= roots.length { return Option<Bytes>.none() }
+  let held = &roots[root]
+  if held.source == usize.MAX {
+    return Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&held.answer)))
+  }
+  if held.length == 0 {
+    if held.unpackedLength != 0 { return Option<Bytes>.none() }
+    return Option<Bytes>.some(Bytes.make())
+  }
+  let sources = List<Arc<RootsSource>>.asSlice(&image.sources)
+  if held.source >= sources.length { return Option<Bytes>.none() }
+  let raw = match move run RootsSource.readRange(Arc<RootsSource>.get(&sources[held.source]), held.offset, u32.toUsize(held.length)) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<Bytes>.none() }
+  }
+  if !ContentHash.equals(ContentHash.of(Bytes.asSlice(&raw)), held.checksum) {
+    return Option<Bytes>.none()
+  }
+  return run unpackRaw(Bytes.asSlice(&raw), u32.toUsize(held.unpackedLength))
+}
+
+/// Reads and integrity-checks the precomputed record entry-digest metadata (`meta`) of root `root`,
+/// or `None` when the root has no metadata or fails integrity verification.
+pub effect fn readRecordMeta(image: &Image, root: usize) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let roots = List<Root>.asSlice(&image.roots)
+  if root >= roots.length { return Option<Bytes>.none() }
+  let held = &roots[root]
+  if u8.bitAnd(held.flags, ROOT_FLAG_HAS_META) == 0 { return Option<Bytes>.none() }
+  if held.source == usize.MAX {
+    return Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&held.meta)))
+  }
+  if held.metaLength == 0 { return Option<Bytes>.some(Bytes.make()) }
+  let sources = List<Arc<RootsSource>>.asSlice(&image.sources)
+  if held.source >= sources.length { return Option<Bytes>.none() }
+  let raw = match move run RootsSource.readRange(Arc<RootsSource>.get(&sources[held.source]), held.metaOffset, u32.toUsize(held.metaLength)) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<Bytes>.none() }
+  }
+  if !ContentHash.equals(ContentHash.of(Bytes.asSlice(&raw)), held.metaChecksum) {
+    return Option<Bytes>.none()
+  }
+  return Option<Bytes>.some(move raw)
+}
+
+// Clones `from`'s backing sources and reader leases into `into`, returning the source index offset.
+effect fn appendSourcesAndLeases(into: &mut Image, from: &Image) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let sourceOffset = List<Arc<RootsSource>>.length(&into.sources)
+  let srcs = List<Arc<RootsSource>>.asSlice(&from.sources)
+  let mut at = usize.ZERO
+  while at < srcs.length {
+    run List<Arc<RootsSource>>.append(&mut into.sources, Arc<RootsSource>.clone(&srcs[at]))
+    at = at + usize.ONE
+  }
+  let leases = List<Arc<DetachedWriter.Held>>.asSlice(&from.leases)
+  at = usize.ZERO
+  while at < leases.length {
+    run List<Arc<DetachedWriter.Held>>.append(&mut into.leases, Arc<DetachedWriter.Held>.clone(&leases[at]))
+    at = at + usize.ONE
+  }
+  return sourceOffset
+}
+
+// Copies a `Root` metadata/inline payload with a remapped `node` and `sourceOffset`.
+effect fn copyRoot(root: &Root, node: usize, sourceOffset: usize) -> Root ! OutOfMemoryError ? &mut Allocator {
+  let mappedSource = if root.source == usize.MAX { usize.MAX } else { root.source + sourceOffset }
+  return Root {
+    key: run Bytes.copy(Bytes.asSlice(&root.key)),
+    node: node,
+    answer: run Bytes.copy(Bytes.asSlice(&root.answer)),
+    meta: run Bytes.copy(Bytes.asSlice(&root.meta)),
+    source: mappedSource,
+    offset: root.offset,
+    length: root.length,
+    unpackedLength: root.unpackedLength,
+    flags: root.flags,
+    checksum: root.checksum,
+    metaOffset: root.metaOffset,
+    metaLength: root.metaLength,
+    metaChecksum: root.metaChecksum,
+  }
 }
 
 /// Reads the nodes of an image a decode read, so [`edgesOf`] reads each; false when its node
@@ -459,12 +664,12 @@ pub effect fn copy(image: &Image) -> Image ! OutOfMemoryError ? &mut Allocator {
       key: run Bytes.copy(Bytes.asSlice(&anchored[at].key))})
     at = at + usize.ONE
   }
+  let sourceOffset = run appendSourcesAndLeases(&mut copied, image)
   let roots = List<Root>.asSlice(&image.roots)
   run List<Root>.reserveExact(&mut copied.roots, roots.length)
   at = usize.ZERO
   while at < roots.length {
-    run List<Root>.append(&mut copied.roots, Root {key: run Bytes.copy(Bytes.asSlice(&roots[at].key)), node: roots[at].node,
-      answer: run Bytes.copy(Bytes.asSlice(&roots[at].answer))})
+    run List<Root>.append(&mut copied.roots, run copyRoot(&roots[at], roots[at].node, sourceOffset))
     at = at + usize.ONE
   }
   return move copied
@@ -562,6 +767,7 @@ pub effect fn applyDelta(base: &mut Image, delta: &mut Image) -> bool ! OutOfMem
     drop run addNode(&mut base.*, List<usize>.asSlice(&mapped))
     node = node + usize.ONE
   }
+  let sourceOffset = run appendSourcesAndLeases(&mut base.*, &delta.*)
   let mut rootIndex = InternIndex.make()
   let existing = List<Root>.asSlice(&base.roots)
   at = usize.ZERO
@@ -575,12 +781,14 @@ pub effect fn applyDelta(base: &mut Image, delta: &mut Image) -> bool ! OutOfMem
     run List<Root>.append(&mut reversed, move r)
   }
   while let Option<Root>.Some {value: r} = move List<Root>.pop(&mut reversed) {
-    let hashed = keyHash(Bytes.asSlice(&r.key))
+    let mut moved = move r
+    if moved.source != usize.MAX { moved.source = moved.source + sourceOffset }
+    let hashed = keyHash(Bytes.asSlice(&moved.key))
     let cur = List<Root>.asSlice(&base.roots)
     let mut found = InternIndex.first(&rootIndex, hashed)
     let mut matched = usize.MAX
     while found != usize.MAX {
-      if sameBytes(Bytes.asSlice(&cur[found].key), Bytes.asSlice(&r.key)) {
+      if sameBytes(Bytes.asSlice(&cur[found].key), Bytes.asSlice(&moved.key)) {
         matched = found
         break
       }
@@ -588,9 +796,9 @@ pub effect fn applyDelta(base: &mut Image, delta: &mut Image) -> bool ! OutOfMem
     }
     if matched != usize.MAX {
       let mut mutRoots = List<Root>.asMutSlice(&mut base.roots)
-      mutRoots[matched] = move r
+      mutRoots[matched] = move moved
     } else {
-      run List<Root>.append(&mut base.roots, move r)
+      run List<Root>.append(&mut base.roots, move moved)
       run InternIndex.record(&mut rootIndex, hashed)
     }
   }
@@ -637,13 +845,18 @@ pub effect fn carry(into: &mut Image, from: &Image, roots: &[usize]) -> List<usi
     }
     node = node + usize.ONE
   }
+  let sourceOffset = if roots.length > usize.ZERO {
+    run appendSourcesAndLeases(&mut into.*, from)
+  } else {
+    List<Arc<RootsSource>>.length(&into.sources)
+  }
   let mut carried = List<usize>.make()
   at = usize.ZERO
   while at < roots.length {
     let root = &kept[roots[at]]
-    run List<usize>.append(&mut carried, List<usize>.get(&placed, root.node))
-    run List<Root>.append(&mut into.roots, Root {key: run Bytes.copy(Bytes.asSlice(&root.key)),
-      node: List<usize>.get(&placed, root.node), answer: run Bytes.copy(Bytes.asSlice(&root.answer))})
+    let mappedNode = List<usize>.get(&placed, root.node)
+    run List<usize>.append(&mut carried, mappedNode)
+    run List<Root>.append(&mut into.roots, run copyRoot(root, mappedNode, sourceOffset))
     at = at + usize.ONE
   }
   return move carried
@@ -775,17 +988,20 @@ impl Merge {
   pub effect fn add(self: &mut Self, from: &Image, roots: &[usize]) -> () ! OutOfMemoryError ? &mut Allocator {
     let kept = List<Root>.asSlice(&from.roots)
     let mut fresh = List<usize>.make()
+    let mut sourceOffset = usize.MAX
     let mut at = usize.ZERO
     while at < roots.length {
       let root = &kept[roots[at]]
       at = at + usize.ONE
       let hashed = InternIndex.hashBytes(0, Bytes.asSlice(&root.key))
       if Merge.rootAt(&self.*, hashed, Bytes.asSlice(&root.key)) != usize.MAX { continue }
+      if sourceOffset == usize.MAX {
+        sourceOffset = run appendSourcesAndLeases(&mut self.image, from)
+      }
       run List<usize>.append(&mut fresh, roots[at - usize.ONE])
       // Recorded now, so a key listed twice in `roots` is added once too.
       run InternIndex.record(&mut self.rootLookup, hashed)
-      run List<Root>.append(&mut self.image.roots, Root {key: run Bytes.copy(Bytes.asSlice(&root.key)), node: usize.MAX,
-        answer: run Bytes.copy(Bytes.asSlice(&root.answer))})
+      run List<Root>.append(&mut self.image.roots, run copyRoot(root, usize.MAX, sourceOffset))
     }
     let added = List<usize>.asSlice(&fresh)
     let nodes = nodeCount(from)
@@ -1071,24 +1287,27 @@ effect fn frontKey(output: &mut Bytes, key: &[u8], previous: &[u8]) -> () ! OutO
   return run pack(&mut output.*, key, common)
 }
 
-/// An image's two files: the graph file holds its leaves and nodes, the roots file its roots, so a
-/// reader decodes them on two threads. Each starts with the same header: the magic, the format,
-/// the stamp and a seal, the digest of both files' bodies, which pairs them.
+/// An image's two files: the graph file holds its leaves and nodes, the roots file its roots
+/// directory and lazy answer blobs, so a reader opens them on two threads. Each starts with the
+/// same header: the magic, the format, the stamp and a graph-bound directory seal.
 pub struct Files {
   pub graph: Bytes,
   pub roots: Bytes,
 }
 
-/// The leaves and nodes a graph file holds, and its seal.
+/// The leaves and nodes a graph file holds, its seal, and the hash of its body.
 pub struct Graph {
   image: Image,
   seal: ContentHash,
+  bodyHash: ContentHash,
 }
 
-/// The roots a roots file holds, and its seal.
+/// The roots directory a roots file holds, its seal, its directory hash, and its backing source.
 pub struct Roots {
   roots: List<Root>,
   seal: ContentHash,
+  dirHash: ContentHash,
+  sources: List<Arc<RootsSource>>,
 }
 
 // The bytes a seal takes in a header.
@@ -1115,8 +1334,122 @@ fn seal(output: &mut Bytes, end: usize, value: ContentHash) -> () {
   }
 }
 
-/// The two files of `image` under `stamp`.
-pub effect fn encodeFiles(image: &Image, stamp: &[u8]) -> Files ! OutOfMemoryError ? &mut Allocator {
+// Combines the graph body hash and `.roots` directory hash into one graph-bound directory seal.
+fn combineSeal(graphHash: ContentHash, dirHash: ContentHash) -> ContentHash {
+  let mut buf: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  let mut at = usize.ZERO
+  while at < 8 {
+    let shift = usize.toU64((7 - at) * 8)
+    buf[at] = u64.toU8(u64.bitAnd(u64.shiftRight(graphHash.high, shift), 255))
+    buf[8 + at] = u64.toU8(u64.bitAnd(u64.shiftRight(graphHash.low, shift), 255))
+    buf[16 + at] = u64.toU8(u64.bitAnd(u64.shiftRight(dirHash.high, shift), 255))
+    buf[24 + at] = u64.toU8(u64.bitAnd(u64.shiftRight(dirHash.low, shift), 255))
+    at = at + usize.ONE
+  }
+  return ContentHash.of(&buf)
+}
+
+effect fn appendU64Be(output: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut buf: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+  let mut at = usize.ZERO
+  while at < 8 {
+    let shift = usize.toU64((7 - at) * 8)
+    buf[at] = u64.toU8(u64.bitAnd(u64.shiftRight(value, shift), 255))
+    at = at + usize.ONE
+  }
+  return run Bytes.append(&mut output.*, &buf)
+}
+
+fn readU64Be(bytes: &[u8], cursor: &mut Cursor) -> u64 {
+  if cursor.failed || bytes.length - cursor.at < 8 {
+    cursor.failed = true
+    return 0
+  }
+  let mut value: u64 = 0
+  let mut at = usize.ZERO
+  while at < 8 {
+    value = u64.bitOr(u64.shiftLeft(value, 8), u8.toU64(bytes[cursor.at + at]))
+    at = at + usize.ONE
+  }
+  cursor.at = cursor.at + 8
+  return value
+}
+
+fn readHashBe(bytes: &[u8], cursor: &mut Cursor) -> ContentHash {
+  if cursor.failed || bytes.length - cursor.at < SEAL {
+    cursor.failed = true
+    return ContentHash {high: 0, low: 0}
+  }
+  let hash = readDigestAt(bytes, cursor.at)
+  cursor.at = cursor.at + SEAL
+  return hash
+}
+
+// Packs `value` with zero-run compression (no leading lengths; lengths live in the `.roots` directory).
+effect fn packRaw(output: &mut Bytes, value: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut literal = usize.ZERO
+  let mut at = usize.ZERO
+  while at < value.length {
+    if value[at] == 0 {
+      if at > literal {
+        run Bytes.append(&mut output.*, Slice.view<u8>(value, literal, at - literal))
+      }
+      let mut zeros = usize.ONE
+      while at + zeros < value.length && value[at + zeros] == 0 && zeros < 256 { zeros = zeros + usize.ONE }
+      let marker: [u8; 2] = [0, usize.toU8(zeros - usize.ONE)]
+      run Bytes.append(&mut output.*, &marker)
+      at = at + zeros
+      literal = at
+    } else {
+      at = at + usize.ONE
+    }
+  }
+  if at > literal {
+    return run Bytes.append(&mut output.*, Slice.view<u8>(value, literal, at - literal))
+  }
+  return ()
+}
+
+// Unpacks raw zero-RLE bytes written by [`packRaw`] into an exact buffer of `unpackedLength` bytes,
+// or returns `None` when malformed.
+effect fn unpackRaw(raw: &[u8], unpackedLength: usize) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  if usize.toU64(unpackedLength) > u64.saturatingMultiply(usize.toU64(raw.length), 256) {
+    return Option<Bytes>.none()
+  }
+  let mut output = run Bytes.zeroed(unpackedLength)
+  let target = Bytes.asMutSlice(&mut output)
+  let mut at = usize.ZERO
+  let mut read = usize.ZERO
+  while read < raw.length {
+    let byte = raw[read]
+    read = read + usize.ONE
+    if byte == 0 {
+      if read >= raw.length { return Option<Bytes>.none() }
+      let skip = u8.toUsize(raw[read]) + usize.ONE
+      read = read + usize.ONE
+      if skip > target.length - at { return Option<Bytes>.none() }
+      at = at + skip
+    } else if at < target.length {
+      target[at] = byte
+      at = at + usize.ONE
+    } else {
+      return Option<Bytes>.none()
+    }
+  }
+  if at != target.length { return Option<Bytes>.none() }
+  return Option<Bytes>.some(move output)
+}
+
+// Encodes the graph file with an unsealed header, returning `(graphBytes, graphBodyStart)`.
+struct EncodedGraph {
+  bytes: Bytes,
+  bodyStart: usize,
+}
+
+effect fn encodeGraphBytes(image: &Image, stamp: &[u8]) -> EncodedGraph ! OutOfMemoryError ? &mut Allocator {
   let mut graph = Bytes.make()
   run header(&mut graph, stamp)
   let graphStart = Bytes.length(&graph)
@@ -1130,6 +1463,12 @@ pub effect fn encodeFiles(image: &Image, stamp: &[u8]) -> Files ! OutOfMemoryErr
     run encodeLeaves(&mut graph, image)
   }
   run encodeNodes(&mut graph, image)
+  return EncodedGraph {bytes: move graph, bodyStart: graphStart}
+}
+
+/// The two files of `image` under `stamp`.
+pub effect fn encodeFiles(image: &Image, stamp: &[u8]) -> Files ! OutOfMemoryError ? &mut Allocator {
+  let EncodedGraph {bytes: graph, bodyStart: graphStart} = move run encodeGraphBytes(image, stamp)
   return run withRoots(move graph, graphStart, image, stamp)
 }
 
@@ -1216,29 +1555,229 @@ effect fn encodeNodes(graph: &mut Bytes, image: &Image) -> () ! OutOfMemoryError
   }
 }
 
-// The files of `image` from its graph file `graph`, whose body starts at `graphStart`, with its
-// roots file, both sealed.
-effect fn withRoots(graph: Bytes, graphStart: usize, image: &Image, stamp: &[u8]) -> Files ! OutOfMemoryError ? &mut Allocator {
-  let mut graph = move graph
-  let mut rooted = Bytes.make()
-  run header(&mut rooted, stamp)
-  let rootsStart = Bytes.length(&rooted)
+// Prepared FORMAT 15 `.roots` header, directory, graph-bound seal, and packed inline payloads.
+// Lazy carried roots contribute zero bytes to `inlineBlobs`: their raw packed bytes are streamed
+// directly from `image.sources` during write.
+struct PreparedRoots {
+  rootsHeader: Bytes,
+  directory: Bytes,
+  sealed: ContentHash,
+  inlineBlobs: List<Bytes>,
+  inlineSlots: List<usize>,
+  blobsLength: u64,
+  metaLength: u64,
+}
+
+effect fn prepareRootsLayout(image: &Image, graphHash: ContentHash, stamp: &[u8]) -> PreparedRoots ! OutOfMemoryError ? &mut Allocator {
   let roots = List<Root>.asSlice(&image.roots)
-  run varint(&mut rooted, usize.toU64(roots.length))
+  let mut directory = Bytes.make()
+  run varint(&mut directory, usize.toU64(roots.length))
+  let mut inlineBlobs = List<Bytes>.make()
+  let mut inlineSlots = List<usize>.make()
+  run List<usize>.reserveExact(&mut inlineSlots, roots.length)
+  let mut blobOffset: u64 = 0
+  let mut metaOffset: u64 = 0
   let mut at = usize.ZERO
   while at < roots.length {
-    run frontKey(&mut rooted, Bytes.asSlice(&roots[at].key), previousRootKey(roots, at))
-    run varint(&mut rooted, usize.toU64(roots[at].node))
-    run pack(&mut rooted, Bytes.asSlice(&roots[at].answer), usize.ZERO)
+    let root = &roots[at]
+    run frontKey(&mut directory, Bytes.asSlice(&root.key), previousRootKey(roots, at))
+    run varint(&mut directory, usize.toU64(root.node))
+    let mut flags = root.flags
+    let hasMeta = if root.source == usize.MAX {
+      Bytes.length(&root.meta) > usize.ZERO
+    } else {
+      u8.bitAnd(flags, ROOT_FLAG_HAS_META) != 0 && root.metaLength > 0
+    }
+    if hasMeta {
+      flags = u8.bitOr(flags, ROOT_FLAG_HAS_META)
+    } else {
+      flags = u8.bitAnd(flags, 255 - ROOT_FLAG_HAS_META)
+    }
+    let flagByte: [u8; 1] = [flags]
+    run Bytes.append(&mut directory, &flagByte)
+    let mut blobLen: u64 = 0
+    let mut unpackedLen: u64 = 0
+    let mut checksum = ContentHash {high: 0, low: 0}
+    if root.source != usize.MAX {
+      run List<usize>.append(&mut inlineSlots, usize.MAX)
+      blobLen = u32.toU64(root.length)
+      unpackedLen = u32.toU64(root.unpackedLength)
+      checksum = root.checksum
+    } else {
+      let rawAns = Bytes.asSlice(&root.answer)
+      if rawAns.length == usize.ZERO {
+        run List<usize>.append(&mut inlineSlots, usize.MAX)
+      } else {
+        let mut packed = Bytes.make()
+        run packRaw(&mut packed, rawAns)
+        blobLen = usize.toU64(Bytes.length(&packed))
+        unpackedLen = usize.toU64(rawAns.length)
+        checksum = ContentHash.of(Bytes.asSlice(&packed))
+        run List<usize>.append(&mut inlineSlots, List<Bytes>.length(&inlineBlobs))
+        run List<Bytes>.append(&mut inlineBlobs, move packed)
+      }
+    }
+    run varint(&mut directory, blobOffset)
+    run varint(&mut directory, blobLen)
+    run varint(&mut directory, unpackedLen)
+    if blobLen > 0 {
+      run appendDigestBytes(&mut directory, checksum)
+      blobOffset = blobOffset + blobLen
+    }
+    if hasMeta {
+      let mut mLen: u64 = 0
+      let mut mChecksum = ContentHash {high: 0, low: 0}
+      if root.source != usize.MAX {
+        mLen = u32.toU64(root.metaLength)
+        mChecksum = root.metaChecksum
+      } else {
+        mLen = usize.toU64(Bytes.length(&root.meta))
+        mChecksum = ContentHash.of(Bytes.asSlice(&root.meta))
+      }
+      run varint(&mut directory, metaOffset)
+      run varint(&mut directory, mLen)
+      run appendDigestBytes(&mut directory, mChecksum)
+      metaOffset = metaOffset + mLen
+    }
     at = at + usize.ONE
   }
-  let mut stream = ContentHash.stream()
-  ContentHash.append(&mut stream, Slice.view<u8>(Bytes.asSlice(&graph), graphStart, Bytes.length(&graph) - graphStart))
-  ContentHash.append(&mut stream, Slice.view<u8>(Bytes.asSlice(&rooted), rootsStart, Bytes.length(&rooted) - rootsStart))
-  let sealed = ContentHash.finish(move stream)
-  seal(&mut graph, graphStart, sealed)
-  seal(&mut rooted, rootsStart, sealed)
+  let dirHash = ContentHash.of(Bytes.asSlice(&directory))
+  let sealed = combineSeal(graphHash, dirHash)
+  let mut rootsHeader = Bytes.make()
+  run header(&mut rootsHeader, stamp)
+  let headerSealEnd = Bytes.length(&rootsHeader)
+  seal(&mut rootsHeader, headerSealEnd, sealed)
+  run appendU64Be(&mut rootsHeader, usize.toU64(Bytes.length(&directory)))
+  run appendU64Be(&mut rootsHeader, blobOffset)
+  run appendU64Be(&mut rootsHeader, metaOffset)
+  return PreparedRoots {
+    rootsHeader: move rootsHeader,
+    directory: move directory,
+    sealed: sealed,
+    inlineBlobs: move inlineBlobs,
+    inlineSlots: move inlineSlots,
+    blobsLength: blobOffset,
+    metaLength: metaOffset,
+  }
+}
+
+// The files of `image` from its graph file `graph`, whose body starts at `graphStart`, with its
+// FORMAT 15 roots file, both bound by the graph-bound directory seal.
+effect fn withRoots(graph: Bytes, graphStart: usize, image: &Image, stamp: &[u8]) -> Files ! OutOfMemoryError ? &mut Allocator {
+  let mut graph = move graph
+  let graphHash = ContentHash.of(Slice.view<u8>(Bytes.asSlice(&graph), graphStart, Bytes.length(&graph) - graphStart))
+  let prepared = run prepareRootsLayout(image, graphHash, stamp)
+  seal(&mut graph, graphStart, prepared.sealed)
+  let mut rooted = Bytes.make()
+  run Bytes.append(&mut rooted, Bytes.asSlice(&prepared.rootsHeader))
+  run Bytes.append(&mut rooted, Bytes.asSlice(&prepared.directory))
+  let roots = List<Root>.asSlice(&image.roots)
+  let sources = List<Arc<RootsSource>>.asSlice(&image.sources)
+  let inlineBlobs = List<Bytes>.asSlice(&prepared.inlineBlobs)
+  let inlineSlots = List<usize>.asSlice(&prepared.inlineSlots)
+  let mut at = usize.ZERO
+  while at < roots.length {
+    let root = &roots[at]
+    if root.source != usize.MAX {
+      if root.length > 0 && root.source < sources.length {
+        if let Option<Bytes>.Some {value: raw} = move run RootsSource.readRange(
+          Arc<RootsSource>.get(&sources[root.source]), root.offset, u32.toUsize(root.length)) {
+          run Bytes.append(&mut rooted, Bytes.asSlice(&raw))
+        }
+      }
+    } else if inlineSlots[at] != usize.MAX {
+      run Bytes.append(&mut rooted, Bytes.asSlice(&inlineBlobs[inlineSlots[at]]))
+    }
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < roots.length {
+    let root = &roots[at]
+    if root.source != usize.MAX {
+      if u8.bitAnd(root.flags, ROOT_FLAG_HAS_META) != 0 && root.metaLength > 0 && root.source < sources.length {
+        if let Option<Bytes>.Some {value: raw} = move run RootsSource.readRange(
+          Arc<RootsSource>.get(&sources[root.source]), root.metaOffset, u32.toUsize(root.metaLength)) {
+          run Bytes.append(&mut rooted, Bytes.asSlice(&raw))
+        }
+      }
+    } else if Bytes.length(&root.meta) > usize.ZERO {
+      run Bytes.append(&mut rooted, Bytes.asSlice(&root.meta))
+    }
+    at = at + usize.ONE
+  }
   return Files {graph: move graph, roots: move rooted}
+}
+
+/// Writes `image`'s `.roots` and graph files atomically, streaming lazy carried root blobs directly
+/// from `image.sources` to disk without unpacking or buffering the full `.roots` file in memory.
+/// Returns `false` if any carried blob fails integrity verification or an OS I/O error occurs.
+pub effect fn writeFilesStreaming(
+  image: &Image,
+  stamp: &[u8],
+  graphTarget: &Path,
+  rootsTarget: &Path,
+  creating: bool,
+) -> bool ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let EncodedGraph {bytes: encodedGraph, bodyStart: graphStart} = move run encodeGraphBytes(image, stamp)
+  let mut graph = move encodedGraph
+  let graphHash = ContentHash.of(Slice.view<u8>(Bytes.asSlice(&graph), graphStart, Bytes.length(&graph) - graphStart))
+  let prepared = run prepareRootsLayout(image, graphHash, stamp)
+  seal(&mut graph, graphStart, prepared.sealed)
+  let mut writer = match move run StreamingFile.create(rootsTarget, creating) {
+    Option<StreamingFile>.Some {value} => move value
+    Option<StreamingFile>.None => { return false }
+  }
+  if !run StreamingFile.writeAll(&mut writer, Bytes.asSlice(&prepared.rootsHeader)) { return false }
+  if !run StreamingFile.writeAll(&mut writer, Bytes.asSlice(&prepared.directory)) { return false }
+  let roots = List<Root>.asSlice(&image.roots)
+  let sources = List<Arc<RootsSource>>.asSlice(&image.sources)
+  let inlineBlobs = List<Bytes>.asSlice(&prepared.inlineBlobs)
+  let inlineSlots = List<usize>.asSlice(&prepared.inlineSlots)
+  let mut at = usize.ZERO
+  while at < roots.length {
+    let root = &roots[at]
+    if root.source != usize.MAX {
+      if root.length > 0 {
+        if root.source >= sources.length { return false }
+        let raw = match move run RootsSource.readRange(
+          Arc<RootsSource>.get(&sources[root.source]), root.offset, u32.toUsize(root.length)) {
+          Option<Bytes>.Some {value} => move value
+          Option<Bytes>.None => { return false }
+        }
+        if !ContentHash.equals(ContentHash.of(Bytes.asSlice(&raw)), root.checksum) { return false }
+        if !run StreamingFile.writeAll(&mut writer, Bytes.asSlice(&raw)) { return false }
+      }
+    } else if inlineSlots[at] != usize.MAX {
+      if !run StreamingFile.writeAll(&mut writer, Bytes.asSlice(&inlineBlobs[inlineSlots[at]])) { return false }
+    }
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < roots.length {
+    let root = &roots[at]
+    if root.source != usize.MAX {
+      if u8.bitAnd(root.flags, ROOT_FLAG_HAS_META) != 0 && root.metaLength > 0 {
+        if root.source >= sources.length { return false }
+        let raw = match move run RootsSource.readRange(
+          Arc<RootsSource>.get(&sources[root.source]), root.metaOffset, u32.toUsize(root.metaLength)) {
+          Option<Bytes>.Some {value} => move value
+          Option<Bytes>.None => { return false }
+        }
+        if !ContentHash.equals(ContentHash.of(Bytes.asSlice(&raw)), root.metaChecksum) { return false }
+        if !run StreamingFile.writeAll(&mut writer, Bytes.asSlice(&raw)) { return false }
+      }
+    } else if Bytes.length(&root.meta) > usize.ZERO {
+      if !run StreamingFile.writeAll(&mut writer, Bytes.asSlice(&root.meta)) { return false }
+    }
+    at = at + usize.ONE
+  }
+  if !run StreamingFile.commit(&mut writer) { return false }
+  let mut graphWriter = match move run StreamingFile.create(graphTarget, creating) {
+    Option<StreamingFile>.Some {value} => move value
+    Option<StreamingFile>.None => { return false }
+  }
+  if !run StreamingFile.writeAll(&mut graphWriter, Bytes.asSlice(&graph)) { return false }
+  return run StreamingFile.commit(&mut graphWriter)
 }
 
 /// Both files of `image` under `stamp` in one run, the graph file first, as [`decode`] reads them.
@@ -1346,8 +1885,6 @@ fn sameBytes(left: &[u8], right: &[u8]) -> bool {
   return true
 }
 
-// The edges of the `nodes` nodes that start at `cursor`, counted without keeping them; a malformed
-// section counts what it holds before the fault.
 /// The stamp the file `bytes` was written under, or none when it is not a file of this layout.
 pub effect fn writtenStamp(bytes: &[u8]) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
   let mut cursor = Cursor {at: usize.ZERO, failed: false}
@@ -1377,22 +1914,16 @@ effect fn readHeader(bytes: &[u8], cursor: &mut Cursor, stamp: &[u8]) -> Content
     cursor.failed = true
     return none
   }
-  let mut high: u64 = 0
-  let mut low: u64 = 0
-  let mut at = usize.ZERO
-  while at < 8 {
-    high = u64.bitOr(u64.shiftLeft(high, 8), u8.toU64(bytes[cursor.at + at]))
-    low = u64.bitOr(u64.shiftLeft(low, 8), u8.toU64(bytes[cursor.at + 8 + at]))
-    at = at + usize.ONE
-  }
+  let sealed = readDigestAt(bytes, cursor.at)
   cursor.at = cursor.at + SEAL
-  return ContentHash {high: high, low: low}
+  return sealed
 }
 
 /// Where the sections of a graph file lie: its leaves, which [`decodeLeaves`] reads, and its
 /// nodes, which [`decodeNodes`] reads, so a reader can decode the two on threads of their own.
 pub struct GraphParts {
   seal: ContentHash,
+  bodyHash: ContentHash,
   baseNodes: usize,
   /// How many leaves the file holds, which [`decodeNodes`] takes.
   pub leaves: usize,
@@ -1420,6 +1951,7 @@ pub struct Nodes {
 pub effect fn graphParts(bytes: &[u8], stamp: &[u8]) -> Option<GraphParts> ! OutOfMemoryError ? &mut Allocator {
   let mut cursor = Cursor {at: usize.ZERO, failed: false}
   let sealed = run readHeader(bytes, &mut cursor, stamp)
+  let bodyStart = cursor.at
   let baseNodes = u64.toUsize(readVarint(bytes, &mut cursor))
   let leaves = readCount(bytes, &mut cursor)
   let length = readCount(bytes, &mut cursor)
@@ -1432,8 +1964,10 @@ pub effect fn graphParts(bytes: &[u8], stamp: &[u8]) -> Option<GraphParts> ! Out
   cursor.at = summaryStart + summaryLength
   let nodesLength = readCount(bytes, &mut cursor)
   if cursor.failed { return Option<GraphParts>.none() }
-  return Option<GraphParts>.some(GraphParts {seal: sealed, baseNodes: baseNodes, leaves: leaves, leavesStart: start, leavesEnd: start + length,
-    summaryStart: summaryStart, summaryLength: summaryLength, nodesStart: cursor.at, nodesLength: nodesLength, end: cursor.at + nodesLength})
+  let end = cursor.at + nodesLength
+  let bodyHash = ContentHash.of(Slice.view<u8>(bytes, bodyStart, end - bodyStart))
+  return Option<GraphParts>.some(GraphParts {seal: sealed, bodyHash: bodyHash, baseNodes: baseNodes, leaves: leaves, leavesStart: start, leavesEnd: start + length,
+    summaryStart: summaryStart, summaryLength: summaryLength, nodesStart: cursor.at, nodesLength: nodesLength, end: end})
 }
 
 /// The anchors of a graph file as [`decodeSummary`] reads them.
@@ -1617,7 +2151,8 @@ pub fn assembled(parts: &GraphParts, summary: Summary, file: Bytes) -> Option<Gr
   return Option<Graph>.some(Graph {image: Image {baseNodes: parts.baseNodes, leaves: List<Leaf>.make(), keyBytes: Bytes.make(), keyEnds: List<usize>.make(), packed: move file,
     ends: List<usize>.make(), edges: List<usize>.make(), nodesAt: parts.nodesStart, nodesLength: parts.nodesLength, sectionNodes: nodes,
     leavesAt: parts.leavesStart, leavesLength: parts.leavesEnd - parts.leavesStart, leafTotal: parts.leaves,
-    summaryAt: parts.summaryStart, summaryLength: parts.summaryLength, anchors: move anchors, roots: List<Root>.make()}, seal: parts.seal})
+    summaryAt: parts.summaryStart, summaryLength: parts.summaryLength, anchors: move anchors, roots: List<Root>.make(),
+    sources: List<Arc<RootsSource>>.make(), leases: List<Arc<DetachedWriter.Held>>.make()}, seal: parts.seal, bodyHash: parts.bodyHash})
 }
 
 // Reads a graph file from the start of `bytes`, or none; `end` is set to where it ends.
@@ -1634,23 +2169,102 @@ effect fn readGraph(bytes: &[u8], stamp: &[u8], end: &mut usize) -> Option<Graph
   return assembled(&parts, move summary, run Bytes.copy(Slice.view<u8>(bytes, usize.ZERO, parts.end)))
 }
 
-// Reads a roots file from `cursor` on, or fails it. Which node each root names is checked when
-// the roots join their graph.
-effect fn readRoots(bytes: &[u8], cursor: &mut Cursor, stamp: &[u8]) -> Roots ! OutOfMemoryError ? &mut Allocator {
-  let sealed = run readHeader(bytes, &mut cursor.*, stamp)
+/// Opens a FORMAT 15 `.roots` source lazily, reading only its header and compact root directory
+/// upfront and computing the directory hash verified against the graph-bound seal in [`joined`].
+/// Answer payloads stay on disk until demanded by [`readAnswer`].
+pub effect fn openRoots(source: RootsSource, stamp: &[u8]) -> Option<Roots> ! OutOfMemoryError ? &mut Allocator {
+  let fileLen = RootsSource.length(&source)
+  // Header size is magic + varint(FORMAT) + stamp + 16B seal + 24B section lengths.
+  let maxHeader: u64 = usize.toU64(magic().length + stamp.length + 128)
+  let prefixLen = if fileLen < maxHeader { u64.toUsize(fileLen) } else { u64.toUsize(maxHeader) }
+  let prefix = match move run RootsSource.readRange(&source, 0, prefixLen) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<Roots>.none() }
+  }
+  let pBytes = Bytes.asSlice(&prefix)
+  let mut hCursor = Cursor {at: usize.ZERO, failed: false}
+  let sealed = run readHeader(pBytes, &mut hCursor, stamp)
+  let dirLength = readU64Be(pBytes, &mut hCursor)
+  let blobsLength = readU64Be(pBytes, &mut hCursor)
+  let metaLength = readU64Be(pBytes, &mut hCursor)
+  if hCursor.failed { return Option<Roots>.none() }
+  let headerEnd = usize.toU64(hCursor.at)
+  if headerEnd > fileLen { return Option<Roots>.none() }
+  let rem1 = fileLen - headerEnd
+  if dirLength > rem1 { return Option<Roots>.none() }
+  let rem2 = rem1 - dirLength
+  if blobsLength > rem2 { return Option<Roots>.none() }
+  if metaLength != rem2 - blobsLength { return Option<Roots>.none() }
+  if dirLength > usize.toU64(usize.MAX) { return Option<Roots>.none() }
+  let blobsStart = headerEnd + dirLength
+  let metaStart = blobsStart + blobsLength
+  let dirBytes = match move run RootsSource.readRange(&source, headerEnd, u64.toUsize(dirLength)) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<Roots>.none() }
+  }
+  let dSlice = Bytes.asSlice(&dirBytes)
+  let dirHash = ContentHash.of(dSlice)
+  let mut cursor = Cursor {at: usize.ZERO, failed: false}
+  let rootCount = readCount(dSlice, &mut cursor)
+  if cursor.failed { return Option<Roots>.none() }
   let mut read = List<Root>.make()
-  let roots = readCount(bytes, &mut cursor.*)
-  run List<Root>.reserveExact(&mut read, roots)
+  run List<Root>.reserveExact(&mut read, rootCount)
   let mut at = usize.ZERO
-  while at < roots && !cursor.failed {
-    let common = u64.toUsize(readVarint(bytes, &mut cursor.*))
-    let key = run readPacked(bytes, &mut cursor.*, previousRootKey(List<Root>.asSlice(&read), at), common)
-    let node = u64.toUsize(readVarint(bytes, &mut cursor.*))
-    let answer = run readPacked(bytes, &mut cursor.*, b"", usize.ZERO)
-    run List<Root>.append(&mut read, Root {key: move key, node: node, answer: move answer})
+  while at < rootCount && !cursor.failed {
+    let common = u64.toUsize(readVarint(dSlice, &mut cursor))
+    let key = run readPacked(dSlice, &mut cursor, previousRootKey(List<Root>.asSlice(&read), at), common)
+    let node = u64.toUsize(readVarint(dSlice, &mut cursor))
+    if cursor.failed || cursor.at >= dSlice.length {
+      cursor.failed = true
+      break
+    }
+    let flags = dSlice[cursor.at]
+    cursor.at = cursor.at + usize.ONE
+    let blobOffset = readVarint(dSlice, &mut cursor)
+    let blobLen = readVarint(dSlice, &mut cursor)
+    let unpackedLen = readVarint(dSlice, &mut cursor)
+    if cursor.failed || blobOffset > blobsLength || blobLen > blobsLength - blobOffset
+      || blobLen > u32.toU64(u32.MAX) || unpackedLen > u32.toU64(u32.MAX)
+      || (blobLen == 0 && unpackedLen != 0) {
+      cursor.failed = true
+      break
+    }
+    let checksum = if blobLen > 0 { readHashBe(dSlice, &mut cursor) } else { ContentHash {high: 0, low: 0} }
+    let mut mOffset: u64 = 0
+    let mut mLen: u64 = 0
+    let mut mChecksum = ContentHash {high: 0, low: 0}
+    if u8.bitAnd(flags, ROOT_FLAG_HAS_META) != 0 {
+      mOffset = readVarint(dSlice, &mut cursor)
+      mLen = readVarint(dSlice, &mut cursor)
+      mChecksum = readHashBe(dSlice, &mut cursor)
+      if cursor.failed || mOffset > metaLength || mLen > metaLength - mOffset
+        || mLen > u32.toU64(u32.MAX) {
+        cursor.failed = true
+        break
+      }
+    }
+    if cursor.failed { break }
+    run List<Root>.append(&mut read, Root {
+      key: move key,
+      node: node,
+      answer: Bytes.make(),
+      meta: Bytes.make(),
+      source: usize.ZERO,
+      offset: blobsStart + blobOffset,
+      length: u64.toU32(blobLen),
+      unpackedLength: u64.toU32(unpackedLen),
+      flags: flags,
+      checksum: checksum,
+      metaOffset: metaStart + mOffset,
+      metaLength: u64.toU32(mLen),
+      metaChecksum: mChecksum,
+    })
     at = at + usize.ONE
   }
-  return Roots {roots: move read, seal: sealed}
+  if cursor.failed || cursor.at != dSlice.length { return Option<Roots>.none() }
+  let mut sources = List<Arc<RootsSource>>.make()
+  run List<Arc<RootsSource>>.append(&mut sources, run Arc<RootsSource>.make(move source))
+  return Option<Roots>.some(Roots {roots: move read, seal: sealed, dirHash: dirHash, sources: move sources})
 }
 
 /// The leaves and nodes the graph file `bytes` holds, or none when it is not a graph file of this
@@ -1665,18 +2279,19 @@ pub effect fn decodeGraph(bytes: &[u8], stamp: &[u8]) -> Option<Graph> ! OutOfMe
 /// The roots the roots file `bytes` holds, or none when it is not a roots file of this format
 /// written under `stamp`.
 pub effect fn decodeRoots(bytes: &[u8], stamp: &[u8]) -> Option<Roots> ! OutOfMemoryError ? &mut Allocator {
-  let mut cursor = Cursor {at: usize.ZERO, failed: false}
-  let roots = run readRoots(bytes, &mut cursor, stamp)
-  if cursor.failed || cursor.at != bytes.length { return Option<Roots>.none() }
-  return Option<Roots>.some(move roots)
+  let owned = run Bytes.copy(bytes)
+  return run openRoots(RootsSource.fromMemory(move owned), stamp)
 }
 
-/// The image of `graph` and `roots`, or none when they are not the two files of one image or a
-/// root names a node the graph lacks.
+/// The image of `graph` and `roots`, or none when their graph-bound directory seal does not match
+/// both files' bodies or a root names a node the graph lacks.
 pub fn joined(graph: Graph, roots: Roots) -> Option<Image> {
-  if !ContentHash.equals(graph.seal, roots.seal) { return Option<Image>.none() }
-  let Graph {image, seal: _} = move graph
-  let Roots {roots: read, seal: _} = move roots
+  let expected = combineSeal(graph.bodyHash, roots.dirHash)
+  if !ContentHash.equals(graph.seal, expected) || !ContentHash.equals(roots.seal, expected) {
+    return Option<Image>.none()
+  }
+  let Graph {image, seal: _, bodyHash: _} = move graph
+  let Roots {roots: read, seal: _, dirHash: _, sources} = move roots
   let nodes = image.baseNodes + nodeCount(&image)
   let held = List<Root>.asSlice(&read)
   let mut at = usize.ZERO
@@ -1686,6 +2301,7 @@ pub fn joined(graph: Graph, roots: Roots) -> Option<Image> {
   }
   let mut whole = move image
   whole.roots = move read
+  whole.sources = move sources
   return Option<Image>.some(move whole)
 }
 
@@ -1697,8 +2313,10 @@ pub effect fn decode(bytes: &[u8], stamp: &[u8]) -> Option<Image> ! OutOfMemoryE
     Option<Graph>.Some {value} => move value
     Option<Graph>.None => { return Option<Image>.none() }
   }
-  let mut cursor = Cursor {at: end, failed: false}
-  let roots = run readRoots(bytes, &mut cursor, stamp)
-  if cursor.failed || cursor.at != bytes.length { return Option<Image>.none() }
+  let rootsSlice = Slice.view<u8>(bytes, end, bytes.length - end)
+  let roots = match move run decodeRoots(rootsSlice, stamp) {
+    Option<Roots>.Some {value} => move value
+    Option<Roots>.None => { return Option<Image>.none() }
+  }
   return joined(move graph, move roots)
 }
