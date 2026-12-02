@@ -47,6 +47,7 @@ import backend.WasmObject
 import backend.WasmObject {Translated, Unsupported}
 import silk.collections.list {List}
 import silk.collections.slice {Slice}
+import silk.core.ownership {Copy}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.u64
 import silk.num.usize
@@ -96,6 +97,7 @@ struct Emitter {
   values: List<u64>,
   blocks: List<usize>,
   slots: List<u64>,
+  slotOffsets: List<u64>,
   addressBits: usize,
   place: u64,
   trees: bool,
@@ -515,15 +517,386 @@ fn defersTee(emitter: &Emitter, function: &SsaFunction, instruction: Instruction
   return List<usize>.get(&emitter.effectsBefore, limit) == List<usize>.get(&emitter.effectsBefore, from + usize.ONE)
 }
 
+struct SlotBackEdge {
+  headerPoint: usize,
+  latchPoint: usize,
+}
+
+impl Copy for SlotBackEdge {}
+
+struct SlotInterval {
+  start: usize,
+  end: usize,
+}
+
+impl Copy for SlotInterval {}
+
+struct ReusableWasmSlot {
+  offset: u64,
+  size: u64,
+  align: u64,
+  freeAfter: usize,
+}
+
+impl Copy for ReusableWasmSlot {}
+
+fn alignFrameUp(value: u64, align: u64) -> u64 {
+  if align <= 1 { return value }
+  let rem = value % align
+  if rem == 0 { return value }
+  return value + (align - rem)
+}
+
+fn slotUseKind(operation: Operation, operand: usize) -> usize {
+  // Returns 0 for address derivation (`Offset`/`Index` base), 1 for memory/call use, 2 for escape.
+  return match operation {
+    Operation.Offset {..} => usize.ZERO
+    Operation.Index => if operand == usize.ZERO { usize.ZERO } else { 2 }
+    Operation.Load {..} => usize.ONE
+    Operation.Store {..} => if operand == usize.ONE { usize.ONE } else { 2 }
+    Operation.Fill {..} => usize.ONE
+    Operation.CopyBytes {..} => usize.ONE
+    Operation.CopyCounted => if operand < 2 { usize.ONE } else { 2 }
+    Operation.FillCounted => if operand == usize.ZERO { usize.ONE } else { 2 }
+    Operation.AtomicLoad => usize.ONE
+    Operation.AtomicStore => if operand == usize.ONE { usize.ONE } else { 2 }
+    Operation.AtomicModify {..} => if operand == usize.ZERO { usize.ONE } else { 2 }
+    Operation.CompareExchange => if operand == usize.ZERO { usize.ONE } else { 2 }
+    Operation.WasmWait => if operand == usize.ZERO { usize.ONE } else { 2 }
+    Operation.WasmNotify => if operand == usize.ZERO { usize.ONE } else { 2 }
+    Operation.Call {..} => usize.ONE
+    Operation.CallIndirect {..} => if operand != usize.ZERO { usize.ONE } else { 2 }
+    _ => 2
+  }
+}
+
+fn extendSlotForLoops(iv: &mut SlotInterval, loops: &[SlotBackEdge]) -> bool {
+  let mut changed = false
+  let mut at = usize.ZERO
+  while at < loops.length {
+    let lp = loops[at]
+    if iv.start <= lp.headerPoint && iv.end >= lp.headerPoint && iv.end < lp.latchPoint {
+      iv.end = lp.latchPoint
+      changed = true
+    }
+    if iv.start > lp.headerPoint && iv.start <= lp.latchPoint && iv.end > lp.latchPoint {
+      iv.start = lp.headerPoint
+      changed = true
+    }
+    at = at + usize.ONE
+  }
+  return changed
+}
+
+// Plans shared frame offsets for `SlotStart`/`SlotEnd`-marked stack slots with disjoint live
+// ranges. Slots with missing/unbalanced markers, derived address escapes, uses outside their
+// `[SlotStart, SlotEnd]` span, or any function using `FrameAddress`/`DynamicSlot`/SP get dedicated
+// unshared offsets.
+effect fn planSlotOffsets(emitter: &mut Emitter, function: &SsaFunction, sequence: &[usize]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let slotCount = function.slotCount()
+  run List<u64>.appendRepeated(&mut emitter.slotOffsets, u64.MAX, slotCount)
+  if !emitter.trees || slotCount <= usize.ONE { return () }
+
+  let blockCount = function.blockCount()
+  let mut rpoRank = run List<usize>.makeWithCapacity(blockCount)
+  let mut blockStart = run List<usize>.makeWithCapacity(blockCount)
+  let mut blockExit = run List<usize>.makeWithCapacity(blockCount)
+  run List<usize>.appendRepeated(&mut rpoRank, usize.MAX, blockCount)
+  run List<usize>.appendRepeated(&mut blockStart, usize.ZERO, blockCount)
+  run List<usize>.appendRepeated(&mut blockExit, usize.ZERO, blockCount)
+
+  let mut pt = usize.ZERO
+  let mut step = usize.ZERO
+  while step < sequence.length {
+    let b = sequence[step]
+    List<usize>.set(&mut rpoRank, b, step)
+    List<usize>.set(&mut blockStart, b, pt)
+    let listed = List<usize>.asSlice(&function.block(b).instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      if !function.instruction(listed[at]).removed { pt = pt + usize.ONE }
+      at = at + usize.ONE
+    }
+    List<usize>.set(&mut blockExit, b, pt)
+    pt = pt + usize.ONE
+    step = step + usize.ONE
+  }
+
+  let mut backEdges = List<SlotBackEdge>.make()
+  step = usize.ZERO
+  while step < sequence.length {
+    let u = sequence[step]
+    let uRank = List<usize>.get(&rpoRank, u)
+    let edges = List<Edge>.asSlice(&function.block(u).edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let target = edges[ei].block
+      if target < blockCount {
+        let tRank = List<usize>.get(&rpoRank, target)
+        if tRank != usize.MAX && tRank <= uRank {
+          run List<SlotBackEdge>.append(&mut backEdges, SlotBackEdge {
+            headerPoint: List<usize>.get(&blockStart, target),
+            latchPoint: List<usize>.get(&blockExit, u),
+          })
+        }
+      }
+      ei = ei + usize.ONE
+    }
+    step = step + usize.ONE
+  }
+
+  let valueCount = function.valueCount()
+  let mut derived = run List<usize>.makeWithCapacity(valueCount)
+  run List<usize>.appendRepeated(&mut derived, usize.MAX, valueCount)
+
+  let mut used = run List<bool>.makeWithCapacity(slotCount)
+  let mut hasStart = run List<bool>.makeWithCapacity(slotCount)
+  let mut hasEnd = run List<bool>.makeWithCapacity(slotCount)
+  let mut hasUse = run List<bool>.makeWithCapacity(slotCount)
+  let mut bad = run List<bool>.makeWithCapacity(slotCount)
+  let mut earliestStart = run List<usize>.makeWithCapacity(slotCount)
+  let mut latestEnd = run List<usize>.makeWithCapacity(slotCount)
+  let mut firstUse = run List<usize>.makeWithCapacity(slotCount)
+  let mut lastUse = run List<usize>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut used, false, slotCount)
+  run List<bool>.appendRepeated(&mut hasStart, false, slotCount)
+  run List<bool>.appendRepeated(&mut hasEnd, false, slotCount)
+  run List<bool>.appendRepeated(&mut hasUse, false, slotCount)
+  run List<bool>.appendRepeated(&mut bad, false, slotCount)
+  run List<usize>.appendRepeated(&mut earliestStart, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut latestEnd, usize.ZERO, slotCount)
+  run List<usize>.appendRepeated(&mut firstUse, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut lastUse, usize.ZERO, slotCount)
+
+  let mut curPt = usize.ZERO
+  step = usize.ZERO
+  while step < sequence.length {
+    let b = sequence[step]
+    let found = function.block(b)
+    let listed = List<usize>.asSlice(&found.instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      at = at + usize.ONE
+      if inst.removed { continue }
+      let ops = function.operandsOf(id)
+      match inst.operation {
+        Operation.FrameAddress => { return () }
+        Operation.DynamicSlot {..} => { return () }
+        Operation.WasmGlobalGet {index} => { if index == usize.ZERO { return () } }
+        Operation.SlotAddress {slot} => {
+          if slot < slotCount {
+            List<bool>.set(&mut used, slot, true)
+            if inst.result != none() { List<usize>.set(&mut derived, u64.toUsize(inst.result), slot) }
+          }
+        }
+        Operation.Offset {..} => {
+          if ops.length >= usize.ONE && ops[usize.ZERO] != none() && inst.result != none() {
+            let from = List<usize>.get(&derived, u64.toUsize(ops[usize.ZERO]))
+            List<usize>.set(&mut derived, u64.toUsize(inst.result), from)
+          }
+        }
+        Operation.Index => {
+          if ops.length >= usize.ONE && ops[usize.ZERO] != none() && inst.result != none() {
+            let from = List<usize>.get(&derived, u64.toUsize(ops[usize.ZERO]))
+            List<usize>.set(&mut derived, u64.toUsize(inst.result), from)
+          }
+          if ops.length >= 2 && ops[usize.ONE] != none() {
+            let idxFrom = List<usize>.get(&derived, u64.toUsize(ops[usize.ONE]))
+            if idxFrom != usize.MAX { List<bool>.set(&mut bad, idxFrom, true) }
+          }
+        }
+        Operation.SlotStart {slot} => {
+          if slot < slotCount {
+            List<bool>.set(&mut hasStart, slot, true)
+            if curPt < List<usize>.get(&earliestStart, slot) { List<usize>.set(&mut earliestStart, slot, curPt) }
+            if curPt > List<usize>.get(&latestEnd, slot) { List<usize>.set(&mut latestEnd, slot, curPt) }
+          }
+        }
+        Operation.SlotEnd {slot} => {
+          if slot < slotCount {
+            List<bool>.set(&mut hasEnd, slot, true)
+            if curPt > List<usize>.get(&latestEnd, slot) { List<usize>.set(&mut latestEnd, slot, curPt) }
+          }
+        }
+        _ => {
+          let mut oi = usize.ZERO
+          while oi < ops.length {
+            if ops[oi] != none() {
+              let from = List<usize>.get(&derived, u64.toUsize(ops[oi]))
+              if from != usize.MAX {
+                let uk = slotUseKind(inst.operation, oi)
+                if uk == 2 {
+                  List<bool>.set(&mut bad, from, true)
+                } else if uk == usize.ONE {
+                  List<bool>.set(&mut hasUse, from, true)
+                  if curPt < List<usize>.get(&firstUse, from) { List<usize>.set(&mut firstUse, from, curPt) }
+                  if curPt > List<usize>.get(&lastUse, from) { List<usize>.set(&mut lastUse, from, curPt) }
+                }
+              }
+            }
+            oi = oi + usize.ONE
+          }
+        }
+      }
+      curPt = curPt + usize.ONE
+    }
+    let exitVals = [found.value, found.secondValue, found.thirdValue, found.fourthValue]
+    let mut xi = usize.ZERO
+    while xi < 4 {
+      if exitVals[xi] != none() {
+        let from = List<usize>.get(&derived, u64.toUsize(exitVals[xi]))
+        if from != usize.MAX { List<bool>.set(&mut bad, from, true) }
+      }
+      xi = xi + usize.ONE
+    }
+    let edges = List<Edge>.asSlice(&found.edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let args = List<u64>.asSlice(&edges[ei].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        if args[ai] != none() {
+          let from = List<usize>.get(&derived, u64.toUsize(args[ai]))
+          if from != usize.MAX { List<bool>.set(&mut bad, from, true) }
+        }
+        ai = ai + usize.ONE
+      }
+      ei = ei + usize.ONE
+    }
+    curPt = curPt + usize.ONE
+    step = step + usize.ONE
+  }
+
+  let mut intervals = run List<SlotInterval>.makeWithCapacity(slotCount)
+  let mut colorable = List<usize>.make()
+  let mut s = usize.ZERO
+  while s < slotCount {
+    let mut iv = SlotInterval {start: usize.ZERO, end: usize.ZERO}
+    let ok = List<bool>.get(&used, s) && !List<bool>.get(&bad, s)
+      && List<bool>.get(&hasStart, s) && List<bool>.get(&hasEnd, s)
+      && List<usize>.get(&earliestStart, s) <= List<usize>.get(&latestEnd, s)
+      && (!List<bool>.get(&hasUse, s)
+        || (List<usize>.get(&earliestStart, s) <= List<usize>.get(&firstUse, s)
+          && List<usize>.get(&lastUse, s) <= List<usize>.get(&latestEnd, s)))
+    if ok {
+      iv = SlotInterval {start: List<usize>.get(&earliestStart, s), end: List<usize>.get(&latestEnd, s)}
+      run List<usize>.append(&mut colorable, s)
+    }
+    run List<SlotInterval>.append(&mut intervals, iv)
+    s = s + usize.ONE
+  }
+
+  if List<usize>.length(&colorable) < 2 { return () }
+
+  let loops = List<SlotBackEdge>.asSlice(&backEdges)
+  if loops.length > usize.ZERO {
+    let ivMut = List<SlotInterval>.asMutSlice(&mut intervals)
+    let cSlice = List<usize>.asSlice(&colorable)
+    let mut again = true
+    while again {
+      again = false
+      let mut ci = usize.ZERO
+      while ci < cSlice.length {
+        if extendSlotForLoops(&mut ivMut[cSlice[ci]], loops) { again = true }
+        ci = ci + usize.ONE
+      }
+    }
+  }
+
+  let mut isColorable = run List<bool>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut isColorable, false, slotCount)
+  let cSlice = List<usize>.asSlice(&colorable)
+  let mut ci = usize.ZERO
+  while ci < cSlice.length {
+    List<bool>.set(&mut isColorable, cSlice[ci], true)
+    ci = ci + usize.ONE
+  }
+
+  // Place uncolorable used slots first at dedicated offsets.
+  let mut frameSize: u64 = 0
+  s = usize.ZERO
+  while s < slotCount {
+    if List<bool>.get(&used, s) && !List<bool>.get(&isColorable, s) {
+      let declared = function.slot(s)
+      let align = if declared.alignment == 0 { 1 } else { declared.alignment }
+      let off = alignFrameUp(frameSize, align)
+      List<u64>.set(&mut emitter.slotOffsets, s, off)
+      frameSize = off + declared.size
+    }
+    s = s + usize.ONE
+  }
+
+  // Sort colorable slots by `(start ASC, size DESC)`.
+  let order = List<usize>.asMutSlice(&mut colorable)
+  let ivSlice = List<SlotInterval>.asSlice(&intervals)
+  let mut k = usize.ONE
+  while k < order.length {
+    let key = order[k]
+    let keyStart = ivSlice[key].start
+    let keySize = function.slot(key).size
+    let mut j = k
+    while j > usize.ZERO {
+      let prev = order[j - usize.ONE]
+      let prevStart = ivSlice[prev].start
+      let prevSize = function.slot(prev).size
+      if prevStart > keyStart || (prevStart == keyStart && prevSize < keySize) {
+        order[j] = prev
+        j = j - usize.ONE
+      } else {
+        break
+      }
+    }
+    order[j] = key
+    k = k + usize.ONE
+  }
+
+  // Best-fit greedy interval coloring for colorable slots.
+  let mut pool = List<ReusableWasmSlot>.make()
+  k = usize.ZERO
+  while k < order.length {
+    let idx = order[k]
+    let declared = function.slot(idx)
+    let sz = declared.size
+    let align = if declared.alignment == 0 { 1 } else { declared.alignment }
+    let iv = ivSlice[idx]
+    let poolMut = List<ReusableWasmSlot>.asMutSlice(&mut pool)
+    let mut best = usize.MAX
+    let mut bestSize = u64.MAX
+    let mut pIdx = usize.ZERO
+    while pIdx < poolMut.length {
+      let aligned = poolMut[pIdx].align >= align || (align <= 16 && (align <= 1 || poolMut[pIdx].offset % align == 0))
+      if poolMut[pIdx].freeAfter < iv.start && poolMut[pIdx].size >= sz && aligned && poolMut[pIdx].size < bestSize {
+        best = pIdx
+        bestSize = poolMut[pIdx].size
+      }
+      pIdx = pIdx + usize.ONE
+    }
+    if best != usize.MAX {
+      List<u64>.set(&mut emitter.slotOffsets, idx, poolMut[best].offset)
+      poolMut[best].freeAfter = iv.end
+    } else {
+      let off = alignFrameUp(frameSize, align)
+      List<u64>.set(&mut emitter.slotOffsets, idx, off)
+      frameSize = off + sz
+      run List<ReusableWasmSlot>.append(&mut pool, ReusableWasmSlot {offset: off, size: sz, align: align, freeAfter: iv.end})
+    }
+    k = k + usize.ONE
+  }
+  return ()
+}
+
 effect fn emitInto(body: &mut Body, function: &SsaFunction, graph: &SsaGraph, trees: bool, simd128: bool) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let bits = function.addressBits
   let sequence = graph.reversePostorder()
-  let mut emitter = Emitter {values: List<u64>.make(), blocks: List<usize>.make(), slots: List<u64>.make(), addressBits: bits, place: 0,
+  let mut emitter = Emitter {values: List<u64>.make(), blocks: List<usize>.make(), slots: List<u64>.make(), slotOffsets: List<u64>.make(), addressBits: bits, place: 0,
     trees: trees, simd128: simd128, uses: List<usize>.make(), userBlock: List<usize>.make(), userPosition: List<usize>.make(),
     firstBlock: List<usize>.make(), firstPosition: List<usize>.make(), sameBlockUses: List<usize>.make(),
     deferred: List<bool>.make(), readsFrom: List<usize>.make(), effectsBefore: List<usize>.make(), hoistArm: List<usize>.make()}
   run List<u64>.appendRepeated(&mut emitter.values, none(), function.valueCount())
   run List<u64>.appendRepeated(&mut emitter.slots, none(), function.slotCount())
+  run planSlotOffsets(&mut emitter, function, sequence)
   run body.result(wasmKind(function.result, bits, simd128))
   if !function.secondResultKind.isUnit() {
     run body.addResult(wasmKind(function.secondResultKind, bits, simd128))
@@ -792,7 +1165,12 @@ effect fn emitInstruction(body: &mut Body, function: &SsaFunction, emitter: &mut
       result = List<u64>.get(&emitter.slots, slot)
       if result == none() {
         let declared = function.slot(slot)
-        result = run WasmBody.slot(&mut body.*, declared.size, declared.alignment)
+        let planned = List<u64>.get(&emitter.slotOffsets, slot)
+        if planned != u64.MAX {
+          result = run WasmBody.slotAt(&mut body.*, planned, declared.size)
+        } else {
+          result = run WasmBody.slot(&mut body.*, declared.size, declared.alignment)
+        }
         List<u64>.set(&mut emitter.slots, slot, result)
       }
     }
