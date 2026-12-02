@@ -272,6 +272,9 @@ struct Writer {
   alignments: List<usize>,
   /// Caller copies of indirect C arguments in the entry block: block, parameter and address.
   copies: List<CallerCopy>,
+  /// Cold failure-path drop copy slots so dropping an aggregate local on a failure path does not
+  /// mark that local as escaped on the hot path.
+  dropCopies: List<DropCopy>,
   /// Its arguments: each written parameter's first lane (`none()` for a unit one), the hidden
   /// provider addresses, and the hidden result, failure, context, observer, cause and site
   /// addresses; a coroutine's transfer record and frame; a variadic C export's `va_list` address.
@@ -322,6 +325,17 @@ struct CallerCopy {
 
 impl Copy for CallerCopy {}
 
+/// One cold-path scratch copy slot for a `Statement.Drop` of a whole aggregate local.
+struct DropCopy {
+  block: usize,
+  statement: usize,
+  address: u64,
+  slot: usize,
+  size: usize,
+}
+
+impl Copy for DropCopy {}
+
 // A writer for `target`, whose memory threads share when `shared`.
 effect fn writerFor(target: &Target, shared: bool) -> Writer ! OutOfMemoryError ? &mut Allocator {
   let bits = u32.toUsize(Target.pointerBits(target))
@@ -329,7 +343,7 @@ effect fn writerFor(target: &Target, shared: bool) -> Writer ! OutOfMemoryError 
     symbol: Bytes.make(), lines: List<u64>.make(), trap: Option<TrapReport>.none(), observerLocal: usize.MAX, causeLocal: usize.MAX,
     siteLocal: usize.MAX, trapSites: InternIndex.make(), pointerBits: bits, shared: shared, slots: List<u64>.make(),
     slotIds: List<usize>.make(), scalars: List<bool>.make(), companions: List<u64>.make(), companionSlotIds: List<usize>.make(),
-    blocks: List<usize>.make(), alignments: List<usize>.make(), copies: List<CallerCopy>.make(), parameters: List<u64>.make(),
+    blocks: List<usize>.make(), alignments: List<usize>.make(), copies: List<CallerCopy>.make(), dropCopies: List<DropCopy>.make(), parameters: List<u64>.make(),
     extras: List<u64>.make(), providers: List<u64>.make(), out: none(), failure: none(), context: none(), observer: none(),
     cause: none(), site: none(), transfer: none(), frame: none(), variadic: none(), steps: none(), level: Level.None,
     skipped: Skipped.none(), verify: false, wasmTarget: isWasm(target), packBytes: isWasm(target)}
@@ -367,6 +381,7 @@ fn resetFunction(writer: &mut Writer) -> () {
   List<usize>.clear(&mut writer.*.blocks)
   List<usize>.clear(&mut writer.*.alignments)
   List<CallerCopy>.clear(&mut writer.*.copies)
+  List<DropCopy>.clear(&mut writer.*.dropCopies)
   List<u64>.clear(&mut writer.*.parameters)
   List<u64>.clear(&mut writer.*.extras)
   List<u64>.clear(&mut writer.*.providers)
@@ -5081,13 +5096,23 @@ effect fn emitBlock(
       // then the current observer and cause in a program that observes diagnostics.
       Statement.Drop {destination, glue, diagnostics, origin: _} => {
         let address = run emitPlace(&mut writer.*, function, target, layouts, &destination)
+        let mut dropAddr = address.value
+        let dropCopy = dropCopyOf(&writer.*, index, at)
+        if let Option<DropCopy>.Some {value: copy} = dropCopy {
+          if copy.slot != usize.MAX { run writer.function.slotStart(copy.slot) }
+          run copyBytes(&mut writer.*, copy.address, dropAddr, copy.size)
+          dropAddr = copy.address
+        }
         let mut passed = List<u64>.make()
-        run List<u64>.append(&mut passed, address.value)
+        run List<u64>.append(&mut passed, dropAddr)
         if let Option<Diagnostics>.Some {value: observed} = &diagnostics {
           run appendDiagnostics(&mut writer.*, function, target, layouts, &observed, &mut passed)
         }
         let symbol = run InstanceIdentity.name(identities, &glue)
         drop run callNamed(&mut writer.*, Bytes.asSlice(&symbol), Kind.unit(), List<u64>.asSlice(&passed))
+        if let Option<DropCopy>.Some {value: copy} = dropCopy {
+          if copy.slot != usize.MAX { run writer.function.slotEnd(copy.slot) }
+        }
       }
       Statement.FailureContext {destination, source, origin} => {
         run emitFailureContext(&mut writer.*, function, target, layouts, &destination, &source, origin)
@@ -5478,6 +5503,107 @@ effect fn emitDiagnosticStores(writer: &mut Writer, function: &MirFunction) -> (
   return ()
 }
 
+// Blocks reachable from entry without crossing a call failure edge.
+effect fn hotBlocks(function: &MirFunction) -> List<bool> ! OutOfMemoryError ? &mut Allocator {
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let mut hot = run List<bool>.makeWithCapacity(blocks.length)
+  run List<bool>.appendRepeated(&mut hot, false, blocks.length)
+  if blocks.length == usize.ZERO { return move hot }
+  let mut pending = List<usize>.make()
+  run List<usize>.append(&mut pending, usize.ZERO)
+  List<bool>.set(&mut hot, usize.ZERO, true)
+  while List<usize>.length(&pending) > usize.ZERO {
+    let last = List<usize>.length(&pending) - usize.ONE
+    let at = List<usize>.get(&pending, last)
+    List<usize>.truncate(&mut pending, last)
+    let mut next = List<usize>.make()
+    match &blocks[at].terminator {
+      Terminator.Goto {target, ..} => { run List<usize>.append(&mut next, target) }
+      Terminator.Branch {thenBlock, elseBlock, ..} => {
+        run List<usize>.append(&mut next, thenBlock)
+        run List<usize>.append(&mut next, elseBlock)
+      }
+      Terminator.Call {call} => {
+        let CallTerminator {normal, ..} = &call.get().*
+        run List<usize>.append(&mut next, normal)
+      }
+      Terminator.Relinquish {resume, ..} => { run List<usize>.append(&mut next, resume) }
+      Terminator.Switch {cases, otherwise, ..} => {
+        let listed = List<SwitchCase>.asSlice(&cases)
+        let mut c = usize.ZERO
+        while c < listed.length {
+          run List<usize>.append(&mut next, listed[c].target)
+          c = c + usize.ONE
+        }
+        run List<usize>.append(&mut next, otherwise)
+      }
+      _ => ()
+    }
+    let reached = List<usize>.asSlice(&next)
+    let mut each = usize.ZERO
+    while each < reached.length {
+      if reached[each] < blocks.length && !List<bool>.get(&hot, reached[each]) {
+        List<bool>.set(&mut hot, reached[each], true)
+        run List<usize>.append(&mut pending, reached[each])
+      }
+      each = each + usize.ONE
+    }
+  }
+  return move hot
+}
+
+// Allocates cold-path scratch copy slots for failure-path drops of whole aggregate locals so
+// passing the local's address to out-of-line drop glue on a cold failure path does not escape
+// the local on the hot path.
+effect fn emitDropCopySlots(
+  writer: &mut Writer,
+  function: &MirFunction,
+  target: &Target,
+  layouts: &TypeLayouts,
+) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let hot = run hotBlocks(function)
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let locals = List<Local>.asSlice(&function.locals)
+  let word = writer.pointerBits / 8
+  let mut block = usize.ZERO
+  while block < blocks.length {
+    if !List<bool>.get(&hot, block) {
+      let stmts = List<Statement>.asSlice(&blocks[block].statements)
+      let mut at = usize.ZERO
+      while at < stmts.length {
+        if let Statement.Drop {destination, origin, ..} = &stmts[at] {
+          if List<Projection>.length(&destination.projections) == usize.ZERO {
+            let local = destination.local
+            let facts = run layoutOf(layouts, &locals[local].ty, function, origin.location)
+            let kind = storageRepresentation(&locals[local].ty, target, facts)
+            if !kind.unit && facts.size > word * 2 {
+              let made = run allocaSlot(&mut writer.*, facts.size, facts.alignment)
+              run List<DropCopy>.append(&mut writer.*.dropCopies, DropCopy {
+                block: block, statement: at, address: made.address, slot: made.slot, size: facts.size,
+              })
+            }
+          }
+        }
+        at = at + usize.ONE
+      }
+    }
+    block = block + usize.ONE
+  }
+  return ()
+}
+
+fn dropCopyOf(writer: &Writer, block: usize, statement: usize) -> Option<DropCopy> {
+  let listed = List<DropCopy>.asSlice(&writer.dropCopies)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if listed[at].block == block && listed[at].statement == statement {
+      return Option<DropCopy>.some(listed[at])
+    }
+    at = at + usize.ONE
+  }
+  return Option<DropCopy>.none()
+}
+
 // Starts the body of a definition, its location markers starting afresh.
 effect fn beginFunction(writer: &mut Writer, symbol: &[u8]) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   writer.located = usize.ZERO
@@ -5698,6 +5824,7 @@ pub effect fn lower(
     run startBlock(&mut writer, handle)
     if at == usize.ZERO {
       run emitEntrySlots(&mut writer, function, target, layouts, foreign)
+      run emitDropCopySlots(&mut writer, function, target, layouts)
       if function.variadic && exported {
         run startVariadic(&mut writer)
       }
