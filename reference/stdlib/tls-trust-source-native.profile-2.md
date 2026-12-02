@@ -8,7 +8,7 @@ A native `TrustSource` provider that loads trust anchors from one PEM file.
 Provide `NativeFileTrustSource` for `TrustSource` when your program uses one PEM bundle of CA
 certificates, for example `/etc/ssl/certs/ca-certificates.crt` on Debian or `/etc/ssl/cert.pem`
 on macOS. On Windows, configure a normalized native drive root such as `C:\certs` and a portable
-path beneath it. Local NTFS and the Windows filesystem provider restrictions apply.
+path beneath it. Local NTFS or ReFS and the Windows filesystem provider restrictions apply.
 
 ## Details
 `NativeFileTrustSource.make` copies the root directory and the path. It does no I/O. Each

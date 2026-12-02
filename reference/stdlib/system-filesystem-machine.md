@@ -27,7 +27,7 @@ The native filesystem in the absolute machine namespace.
 
 Unix paths retain their absolute spelling. Windows paths select a drive or UNC share, such as
 `/C:/work/main.silk` or `/UNC/server/share/main.silk`; drive letters are case insensitive and
-other bytes retain their case and canonical WTF-8 spelling. Windows requires NTFS. Relative
+other bytes retain their case and canonical WTF-8 spelling. Windows requires NTFS or ReFS. Relative
 symbolic links resolve inside their drive or share; absolute links must name that root with
 matching spelling except drive-letter case. Unknown reparse tags and other-root targets are
 unsupported. Resolution stops after 40 links with `InvalidPath`. Remote atomic publication,

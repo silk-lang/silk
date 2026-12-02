@@ -8,7 +8,7 @@ A native `TrustSource` provider that loads trust anchors from one PEM file.
 Provide [`NativeFileTrustSource`](#NativeFileTrustSource) for `TrustSource` when your program uses one PEM bundle of CA
 certificates, for example `/etc/ssl/certs/ca-certificates.crt` on Debian or `/etc/ssl/cert.pem`
 on macOS. On Windows, configure a normalized native drive root such as `C:\certs` and a portable
-path beneath it. Local NTFS and the Windows filesystem provider restrictions apply.
+path beneath it. Local NTFS or ReFS and the Windows filesystem provider restrictions apply.
 
 ## Details
 [`NativeFileTrustSource.make`](#NativeFileTrustSource.impl.make) copies the root directory and the path. It does no I/O. Each
@@ -91,7 +91,7 @@ pub struct NativeFileTrustSource
 
 A `TrustSource` provider that owns a root directory and a path to a PEM file below it. It does
 not cache snapshots. On Windows, the root is a normalized native drive path, such as
-`C:\certs`; local NTFS and the Windows filesystem provider restrictions apply.
+`C:\certs`; local NTFS or ReFS and the Windows filesystem provider restrictions apply.
 
 ### When to use
 Provide it for `TrustSource` when your program uses one PEM bundle of CA certificates, for
@@ -133,7 +133,7 @@ pub effect fn make(
 
 Returns a provider for the PEM file at `path` below `root`. It does no I/O.
 Windows roots are normalized native drive paths such as `C:\certs`; the file must be on
-local NTFS without reparse traversal. Unix roots use absolute slash paths.
+local NTFS or ReFS without reparse traversal. Unix roots use absolute slash paths.
 
 #### Errors
 - `TrustSourceError` with `InvalidConfiguration` if `root` is empty, is not absolute, or has
