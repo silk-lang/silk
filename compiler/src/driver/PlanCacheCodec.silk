@@ -1,0 +1,1638 @@
+//! Versioned binary codec for cached `build.silk` plan evaluations and their observation manifests.
+//!
+//! # When to use
+//! Call [`encode`] after cold `build.silk` evaluation produces a valid [`Plan`] and
+//! `ModuleSources.planObservations` captures every file it read or probed. Call [`decode`] when
+//! reading a cached plan file back before validating its observations against the filesystem.
+//!
+//! # Details
+//! Every word is big-endian and every byte run is length-delimited through `RuntimeEncoding` and
+//! `StableKey`. A trailing 16-byte `ContentHash` covers the entire preceding payload. Any version
+//! mismatch, key mismatch, invalid UTF-8 string, unknown tag, truncated payload, trailing byte, or
+//! checksum mismatch returns `Option.none()` so the caller falls back cleanly to cold evaluation.
+
+import driver.CacheGc
+import driver.ModuleSources as ModuleSourceFiles { FileObservation, SourceSnapshot }
+import driver.PlanData { Action, Argument, Chain, File, Input, Invocation, Operation, Plan }
+import semantic.ContentHash { ContentHash }
+import semantic.InitialProfile { InitialProfile }
+import semantic.InternIndex { InternIndex }
+import semantic.ProfileBinding {
+  Field as BindingField,
+  Input as BindingInput,
+  Provenance,
+  Supplied,
+  Tier,
+}
+import semantic.RuntimeEncoding as Encoding
+import semantic.StableKey
+import semantic.Target { Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.box { Box }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
+import silk.system.host_path as HostPath
+import silk.text.string { InvalidUtf8, String }
+
+const MAGIC: &'static [u8] = b"silk-plan-cache"
+
+/// Binary format version for cached `build.silk` plans.
+pub const FORMAT: u64 = 1
+
+const MAX_DEPTH: usize = 256
+
+/// A decoded cached build plan paired with its key digest and complete file observation manifest.
+pub struct CachedPlan {
+  pub keyDigest: ContentHash,
+  pub observations: List<FileObservation>,
+  pub plan: Plan,
+}
+
+/// Encodes `keyDigest`, `observations`, and `plan` into a self-checked versioned binary payload.
+pub effect fn encode(
+  keyDigest: ContentHash,
+  observations: &[FileObservation],
+  plan: &Plan,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run Encoding.field(&mut out, MAGIC)
+  run Encoding.word(&mut out, FORMAT)
+  run Encoding.word(&mut out, keyDigest.high)
+  run Encoding.word(&mut out, keyDigest.low)
+  run Encoding.word(&mut out, usize.toU64(observations.length))
+  let mut at = usize.ZERO
+  while at < observations.length {
+    run Encoding.field(&mut out, Bytes.asSlice(&observations[at].path))
+    run encodeBool(&mut out, observations[at].present)
+    run Encoding.word(&mut out, observations[at].digest.high)
+    run Encoding.word(&mut out, observations[at].digest.low)
+    run Encoding.field(&mut out, Bytes.asSlice(&observations[at].caseRoot))
+    run Encoding.field(&mut out, Bytes.asSlice(&observations[at].caseRelative))
+    at = at + usize.ONE
+  }
+  run encodeOperationChain(&mut out, &plan.steps)
+  let checksum = ContentHash.of(Bytes.asSlice(&out))
+  run Encoding.word(&mut out, checksum.high)
+  run Encoding.word(&mut out, checksum.low)
+  return move out
+}
+
+/// Verifies the trailing `ContentHash`, magic, format version, and `expectedKey`, then decodes the
+/// observation manifest and [`Plan`]. Returns `Option.none()` on any integrity or format error.
+pub effect fn decode(bytes: &[u8], expectedKey: ContentHash) -> Option<CachedPlan>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if bytes.length < 16 {
+    return Option<CachedPlan>.none()
+  }
+  let bodyLength = bytes.length - 16
+  let body = Slice.view<u8>(bytes, usize.ZERO, bodyLength)
+  let mut trailer = StableKey.reader()
+  let trailerBytes = Slice.view<u8>(bytes, bodyLength, 16)
+  let expectedChecksum = ContentHash {
+    high: StableKey.readWord(trailerBytes, &mut trailer),
+    low: StableKey.readWord(trailerBytes, &mut trailer),
+  }
+  if !StableKey.finished(trailerBytes, &trailer) {
+    return Option<CachedPlan>.none()
+  }
+  if !ContentHash.equals(ContentHash.of(body), expectedChecksum) {
+    return Option<CachedPlan>.none()
+  }
+  let mut reader = StableKey.reader()
+  let magic = StableKey.readField(body, &mut reader)
+  if StableKey.failed(&reader) || !sameBytes(StableKey.view(body, magic), MAGIC) {
+    return Option<CachedPlan>.none()
+  }
+  if StableKey.readWord(body, &mut reader) != FORMAT {
+    return Option<CachedPlan>.none()
+  }
+  let keyDigest = ContentHash {
+    high: StableKey.readWord(body, &mut reader),
+    low: StableKey.readWord(body, &mut reader),
+  }
+  if StableKey.failed(&reader) || !ContentHash.equals(keyDigest, expectedKey) {
+    return Option<CachedPlan>.none()
+  }
+  let obsCount = StableKey.readWord(body, &mut reader)
+  if StableKey.failed(&reader) || !fitsElements(body, &reader, obsCount, 48) {
+    return Option<CachedPlan>.none()
+  }
+  let mut observations = run List<FileObservation>.makeWithCapacity(u64.toUsize(obsCount))
+  let mut obsAt: u64 = 0
+  while obsAt < obsCount {
+    let pathSpan = StableKey.readField(body, &mut reader)
+    let present = match readBool(body, &mut reader) {
+      Option<bool>.Some { value } => value
+      Option<bool>.None => {
+        return Option<CachedPlan>.none()
+      }
+    }
+    let digest = ContentHash {
+      high: StableKey.readWord(body, &mut reader),
+      low: StableKey.readWord(body, &mut reader),
+    }
+    let caseRootSpan = StableKey.readField(body, &mut reader)
+    let caseRelSpan = StableKey.readField(body, &mut reader)
+    if StableKey.failed(&reader) {
+      return Option<CachedPlan>.none()
+    }
+    run List<FileObservation>.append(
+      &mut observations,
+      FileObservation {
+        path: run Bytes.copy(StableKey.view(body, pathSpan)),
+        present: present,
+        digest: digest,
+        caseRoot: run Bytes.copy(StableKey.view(body, caseRootSpan)),
+        caseRelative: run Bytes.copy(StableKey.view(body, caseRelSpan)),
+      },
+    )
+    obsAt = obsAt + 1
+  }
+  let steps = match move run decodeOperationChain(body, &mut reader, usize.ZERO) {
+    Option<Option<Box<Chain<Operation>>>>.Some { value } => move value
+    Option<Option<Box<Chain<Operation>>>>.None => {
+      return Option<CachedPlan>.none()
+    }
+  }
+  if !StableKey.finished(body, &reader) {
+    return Option<CachedPlan>.none()
+  }
+  return Option<CachedPlan>.some(
+    CachedPlan {
+      keyDigest: keyDigest,
+      observations: move observations,
+      plan: Plan { steps: move steps },
+    },
+  )
+}
+
+fn fitsElements(bytes: &[u8], reader: &StableKey.Reader, count: u64, minBytesEach: u64) -> bool {
+  let remaining = usize.toU64(bytes.length - StableKey.offset(reader))
+  if minBytesEach == 0 {
+    return true
+  }
+  return count <= remaining / minBytesEach
+}
+
+effect fn encodeBool(out: &mut Bytes, value: bool) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Encoding.word(&mut out.*, if value { 1 } else { 0 })
+}
+
+fn readBool(bytes: &[u8], reader: &mut StableKey.Reader) -> Option<bool> {
+  let raw = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) || raw > 1 {
+    return Option<bool>.none()
+  }
+  return Option<bool>.some(raw == 1)
+}
+
+effect fn encodeString(out: &mut Bytes, value: &String) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Encoding.field(&mut out.*, String.ownedUtf8Bytes(value))
+}
+
+effect fn decodeString(bytes: &[u8], reader: &mut StableKey.Reader) -> Option<String>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let span = StableKey.readField(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) {
+    return Option<String>.none()
+  }
+  return match String.fromUtf8(StableKey.view(bytes, span)) {
+    Result<string, InvalidUtf8>.Success { value } => Option<String>.some(run String.copy(value))
+    Result<string, InvalidUtf8>.Failure { .. } => Option<String>.none()
+  }
+}
+
+fn chainLength<T>(chain: &Option<Box<Chain<T>>>) -> usize {
+  let mut count = usize.ZERO
+  let mut cursor = chain
+  while true {
+    match &cursor.* {
+      Option<Box<Chain<T>>>.Some { value } => {
+        count = count + usize.ONE
+        cursor = &Box<Chain<T>>.get(&value)[0].previous
+      }
+      Option<Box<Chain<T>>>.None => {
+        return count
+      }
+    }
+  }
+  return count
+}
+
+effect fn encodeOperationChain(out: &mut Bytes, chain: &Option<Box<Chain<Operation>>>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run Encoding.word(&mut out.*, usize.toU64(chainLength<Operation>(chain)))
+  let mut cursor = chain
+  while true {
+    match &cursor.* {
+      Option<Box<Chain<Operation>>>.Some { value } => {
+        let node = &Box<Chain<Operation>>.get(&value)[0]
+        run encodeOperation(&mut out.*, &node.value)
+        cursor = &node.previous
+      }
+      Option<Box<Chain<Operation>>>.None => {
+        return ()
+      }
+    }
+  }
+}
+
+effect fn encodeInputChain(out: &mut Bytes, chain: &Option<Box<Chain<Input>>>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run Encoding.word(&mut out.*, usize.toU64(chainLength<Input>(chain)))
+  let mut cursor = chain
+  while true {
+    match &cursor.* {
+      Option<Box<Chain<Input>>>.Some { value } => {
+        let node = &Box<Chain<Input>>.get(&value)[0]
+        run encodeInput(&mut out.*, &node.value)
+        cursor = &node.previous
+      }
+      Option<Box<Chain<Input>>>.None => {
+        return ()
+      }
+    }
+  }
+}
+
+effect fn encodeArgumentChain(out: &mut Bytes, chain: &Option<Box<Chain<Argument>>>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run Encoding.word(&mut out.*, usize.toU64(chainLength<Argument>(chain)))
+  let mut cursor = chain
+  while true {
+    match &cursor.* {
+      Option<Box<Chain<Argument>>>.Some { value } => {
+        let node = &Box<Chain<Argument>>.get(&value)[0]
+        run encodeArgument(&mut out.*, &node.value)
+        cursor = &node.previous
+      }
+      Option<Box<Chain<Argument>>>.None => {
+        return ()
+      }
+    }
+  }
+}
+
+effect fn encodeFileChain(out: &mut Bytes, chain: &Option<Box<Chain<File>>>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run Encoding.word(&mut out.*, usize.toU64(chainLength<File>(chain)))
+  let mut cursor = chain
+  while true {
+    match &cursor.* {
+      Option<Box<Chain<File>>>.Some { value } => {
+        let node = &Box<Chain<File>>.get(&value)[0]
+        run encodeString(&mut out.*, &node.value.name)
+        run encodeString(&mut out.*, &node.value.content)
+        cursor = &node.previous
+      }
+      Option<Box<Chain<File>>>.None => {
+        return ()
+      }
+    }
+  }
+}
+
+effect fn encodeInput(out: &mut Bytes, value: &Input) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match &value.* {
+    Input.Source { path } => {
+      run Encoding.word(&mut out.*, 0)
+      run encodeString(&mut out.*, &path)
+    }
+    Input.Supplied { path } => {
+      run Encoding.word(&mut out.*, 1)
+      run encodeString(&mut out.*, &path)
+    }
+    Input.Archive { name, path } => {
+      run Encoding.word(&mut out.*, 2)
+      run encodeString(&mut out.*, &name)
+      run encodeString(&mut out.*, &path)
+    }
+    Input.Output { step, name } => {
+      run Encoding.word(&mut out.*, 3)
+      run encodeAction(&mut out.*, &Box<Action>.get(&step)[0])
+      run encodeString(&mut out.*, &name)
+    }
+  }
+}
+
+effect fn encodeArgument(out: &mut Bytes, value: &Argument) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match &value.* {
+    Argument.Text { value: text } => {
+      run Encoding.word(&mut out.*, 0)
+      run encodeString(&mut out.*, &text)
+    }
+    Argument.Input { path } => {
+      run Encoding.word(&mut out.*, 1)
+      run encodeInput(&mut out.*, &path)
+    }
+    Argument.Output { name } => {
+      run Encoding.word(&mut out.*, 2)
+      run encodeString(&mut out.*, &name)
+    }
+    Argument.File { path } => {
+      run Encoding.word(&mut out.*, 3)
+      run encodeInput(&mut out.*, &path)
+    }
+    Argument.Tree { path } => {
+      run Encoding.word(&mut out.*, 4)
+      run encodeInput(&mut out.*, &path)
+    }
+  }
+}
+
+effect fn encodeAction(out: &mut Bytes, value: &Action) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match &value.* {
+    Action.Run { invocation } => {
+      run Encoding.word(&mut out.*, 0)
+      run encodeInput(&mut out.*, &invocation.program)
+      run encodeArgumentChain(&mut out.*, &invocation.arguments)
+    }
+    Action.WriteFiles { files } => {
+      run Encoding.word(&mut out.*, 1)
+      run encodeFileChain(&mut out.*, &files)
+    }
+  }
+}
+
+effect fn encodeOperation(out: &mut Bytes, value: &Operation) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match &value.* {
+    Operation.Module { name, source } => {
+      run Encoding.word(&mut out.*, 0)
+      run encodeString(&mut out.*, &name)
+      run encodeInput(&mut out.*, &source)
+    }
+    Operation.Compile { language, source, flags, include, pattern } => {
+      run Encoding.word(&mut out.*, 1)
+      run encodeString(&mut out.*, &language)
+      run encodeInput(&mut out.*, &source)
+      let flagSlice = List<String>.asSlice(&flags)
+      run Encoding.word(&mut out.*, usize.toU64(flagSlice.length))
+      let mut at = usize.ZERO
+      while at < flagSlice.length {
+        run encodeString(&mut out.*, &flagSlice[at])
+        at = at + usize.ONE
+      }
+      run encodeInputChain(&mut out.*, &include)
+      match &pattern {
+        Option<String>.Some { value: pat } => {
+          run Encoding.word(&mut out.*, 1)
+          run encodeString(&mut out.*, &pat)
+        }
+        Option<String>.None => {
+          run Encoding.word(&mut out.*, 0)
+        }
+      }
+    }
+    Operation.Flag { value: flag } => {
+      run Encoding.word(&mut out.*, 2)
+      run encodeString(&mut out.*, &flag)
+    }
+    Operation.Include { path } => {
+      run Encoding.word(&mut out.*, 3)
+      run encodeInput(&mut out.*, &path)
+    }
+    Operation.LinkFile { kind, path } => {
+      run Encoding.word(&mut out.*, 4)
+      run encodeString(&mut out.*, &kind)
+      run encodeInput(&mut out.*, &path)
+    }
+    Operation.Link { kind, name, mode, weak, needed } => {
+      run Encoding.word(&mut out.*, 5)
+      run encodeString(&mut out.*, &kind)
+      run encodeString(&mut out.*, &name)
+      run encodeString(&mut out.*, &mode)
+      run encodeBool(&mut out.*, weak)
+      run encodeBool(&mut out.*, needed)
+    }
+    Operation.RPath { value: path } => {
+      run Encoding.word(&mut out.*, 6)
+      run encodeString(&mut out.*, &path)
+    }
+    Operation.FunctionOrder { path } => {
+      run Encoding.word(&mut out.*, 7)
+      run encodeInput(&mut out.*, &path)
+    }
+    Operation.LinkDependency { name } => {
+      run Encoding.word(&mut out.*, 8)
+      run encodeString(&mut out.*, &name)
+    }
+  }
+}
+
+effect fn rebuildChain<T>(items: List<T>) -> Option<Box<Chain<T>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut remaining = move items
+  let mut acc = Option<Box<Chain<T>>>.none()
+  while let Option<T>.Some { value } = move List<T>.pop(&mut remaining) {
+    let node = Chain<T> { previous: move acc, value: move value }
+    acc = Option<Box<Chain<T>>>.some(run Box<Chain<T>>.make(move node))
+  }
+  return move acc
+}
+
+effect fn decodeOperationChain(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Option<Box<Chain<Operation>>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) || !fitsElements(bytes, &reader.*, count, 16) {
+    return Option<Option<Box<Chain<Operation>>>>.none()
+  }
+  let mut items = run List<Operation>.makeWithCapacity(u64.toUsize(count))
+  let mut at: u64 = 0
+  while at < count {
+    let op = match move run decodeOperation(bytes, &mut reader.*, depth) {
+      Option<Operation>.Some { value } => move value
+      Option<Operation>.None => {
+        return Option<Option<Box<Chain<Operation>>>>.none()
+      }
+    }
+    run List<Operation>.append(&mut items, move op)
+    at = at + 1
+  }
+  return Option<Option<Box<Chain<Operation>>>>.some(run rebuildChain<Operation>(move items))
+}
+
+effect fn decodeInputChain(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Option<Box<Chain<Input>>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) || !fitsElements(bytes, &reader.*, count, 16) {
+    return Option<Option<Box<Chain<Input>>>>.none()
+  }
+  let mut items = run List<Input>.makeWithCapacity(u64.toUsize(count))
+  let mut at: u64 = 0
+  while at < count {
+    let inp = match move run decodeInput(bytes, &mut reader.*, depth) {
+      Option<Input>.Some { value } => move value
+      Option<Input>.None => {
+        return Option<Option<Box<Chain<Input>>>>.none()
+      }
+    }
+    run List<Input>.append(&mut items, move inp)
+    at = at + 1
+  }
+  return Option<Option<Box<Chain<Input>>>>.some(run rebuildChain<Input>(move items))
+}
+
+effect fn decodeArgumentChain(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Option<Box<Chain<Argument>>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) || !fitsElements(bytes, &reader.*, count, 16) {
+    return Option<Option<Box<Chain<Argument>>>>.none()
+  }
+  let mut items = run List<Argument>.makeWithCapacity(u64.toUsize(count))
+  let mut at: u64 = 0
+  while at < count {
+    let arg = match move run decodeArgument(bytes, &mut reader.*, depth) {
+      Option<Argument>.Some { value } => move value
+      Option<Argument>.None => {
+        return Option<Option<Box<Chain<Argument>>>>.none()
+      }
+    }
+    run List<Argument>.append(&mut items, move arg)
+    at = at + 1
+  }
+  return Option<Option<Box<Chain<Argument>>>>.some(run rebuildChain<Argument>(move items))
+}
+
+effect fn decodeFileChain(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+) -> Option<Option<Box<Chain<File>>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) || !fitsElements(bytes, &reader.*, count, 16) {
+    return Option<Option<Box<Chain<File>>>>.none()
+  }
+  let mut items = run List<File>.makeWithCapacity(u64.toUsize(count))
+  let mut at: u64 = 0
+  while at < count {
+    let name = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Option<Box<Chain<File>>>>.none()
+      }
+    }
+    let content = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Option<Box<Chain<File>>>>.none()
+      }
+    }
+    run List<File>.append(&mut items, File { name: move name, content: move content })
+    at = at + 1
+  }
+  return Option<Option<Box<Chain<File>>>>.some(run rebuildChain<File>(move items))
+}
+
+effect fn decodeInput(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Input>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if depth > MAX_DEPTH {
+    return Option<Input>.none()
+  }
+  let tag = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) {
+    return Option<Input>.none()
+  }
+  if tag == 0 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Input>.some(Input.Source { path: move value })
+      Option<String>.None => Option<Input>.none()
+    }
+  }
+  if tag == 1 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Input>.some(Input.Supplied { path: move value })
+      Option<String>.None => Option<Input>.none()
+    }
+  }
+  if tag == 2 {
+    let name = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Input>.none()
+      }
+    }
+    let path = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Input>.none()
+      }
+    }
+    return Option<Input>.some(Input.Archive { name: move name, path: move path })
+  }
+  if tag == 3 {
+    let step = match move run decodeAction(bytes, &mut reader.*, depth + usize.ONE) {
+      Option<Action>.Some { value } => move value
+      Option<Action>.None => {
+        return Option<Input>.none()
+      }
+    }
+    let name = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Input>.none()
+      }
+    }
+    return Option<Input>.some(
+      Input.Output { step: run Box<Action>.make(move step), name: move name },
+    )
+  }
+  return Option<Input>.none()
+}
+
+effect fn decodeArgument(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Argument>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if depth > MAX_DEPTH {
+    return Option<Argument>.none()
+  }
+  let tag = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) {
+    return Option<Argument>.none()
+  }
+  if tag == 0 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Argument>.some(Argument.Text { value: move value })
+      Option<String>.None => Option<Argument>.none()
+    }
+  }
+  if tag == 1 {
+    return match move run decodeInput(bytes, &mut reader.*, depth + usize.ONE) {
+      Option<Input>.Some { value } => Option<Argument>.some(Argument.Input { path: move value })
+      Option<Input>.None => Option<Argument>.none()
+    }
+  }
+  if tag == 2 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Argument>.some(Argument.Output { name: move value })
+      Option<String>.None => Option<Argument>.none()
+    }
+  }
+  if tag == 3 {
+    return match move run decodeInput(bytes, &mut reader.*, depth + usize.ONE) {
+      Option<Input>.Some { value } => Option<Argument>.some(Argument.File { path: move value })
+      Option<Input>.None => Option<Argument>.none()
+    }
+  }
+  if tag == 4 {
+    return match move run decodeInput(bytes, &mut reader.*, depth + usize.ONE) {
+      Option<Input>.Some { value } => Option<Argument>.some(Argument.Tree { path: move value })
+      Option<Input>.None => Option<Argument>.none()
+    }
+  }
+  return Option<Argument>.none()
+}
+
+effect fn decodeAction(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Action>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if depth > MAX_DEPTH {
+    return Option<Action>.none()
+  }
+  let tag = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) {
+    return Option<Action>.none()
+  }
+  if tag == 0 {
+    let program = match move run decodeInput(bytes, &mut reader.*, depth + usize.ONE) {
+      Option<Input>.Some { value } => move value
+      Option<Input>.None => {
+        return Option<Action>.none()
+      }
+    }
+    let arguments = match move run decodeArgumentChain(bytes, &mut reader.*, depth + usize.ONE) {
+      Option<Option<Box<Chain<Argument>>>>.Some { value } => move value
+      Option<Option<Box<Chain<Argument>>>>.None => {
+        return Option<Action>.none()
+      }
+    }
+    return Option<Action>.some(
+      Action.Run {
+        invocation: Invocation { program: move program, arguments: move arguments },
+      },
+    )
+  }
+  if tag == 1 {
+    let files = match move run decodeFileChain(bytes, &mut reader.*) {
+      Option<Option<Box<Chain<File>>>>.Some { value } => move value
+      Option<Option<Box<Chain<File>>>>.None => {
+        return Option<Action>.none()
+      }
+    }
+    return Option<Action>.some(Action.WriteFiles { files: move files })
+  }
+  return Option<Action>.none()
+}
+
+effect fn decodeOperation(
+  bytes: &[u8],
+  reader: &mut StableKey.Reader,
+  depth: usize,
+) -> Option<Operation>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tag = StableKey.readWord(bytes, &mut reader.*)
+  if StableKey.failed(&reader.*) {
+    return Option<Operation>.none()
+  }
+  if tag == 0 {
+    let name = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let source = match move run decodeInput(bytes, &mut reader.*, depth) {
+      Option<Input>.Some { value } => move value
+      Option<Input>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    return Option<Operation>.some(Operation.Module { name: move name, source: move source })
+  }
+  if tag == 1 {
+    let language = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let source = match move run decodeInput(bytes, &mut reader.*, depth) {
+      Option<Input>.Some { value } => move value
+      Option<Input>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let flagCount = StableKey.readWord(bytes, &mut reader.*)
+    if StableKey.failed(&reader.*) || !fitsElements(bytes, &reader.*, flagCount, 8) {
+      return Option<Operation>.none()
+    }
+    let mut flags = run List<String>.makeWithCapacity(u64.toUsize(flagCount))
+    let mut at: u64 = 0
+    while at < flagCount {
+      let flag = match move run decodeString(bytes, &mut reader.*) {
+        Option<String>.Some { value } => move value
+        Option<String>.None => {
+          return Option<Operation>.none()
+        }
+      }
+      run List<String>.append(&mut flags, move flag)
+      at = at + 1
+    }
+    let include = match move run decodeInputChain(bytes, &mut reader.*, depth) {
+      Option<Option<Box<Chain<Input>>>>.Some { value } => move value
+      Option<Option<Box<Chain<Input>>>>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let hasPattern = StableKey.readWord(bytes, &mut reader.*)
+    if StableKey.failed(&reader.*) || hasPattern > 1 {
+      return Option<Operation>.none()
+    }
+    let pattern = if hasPattern == 1 {
+      match move run decodeString(bytes, &mut reader.*) {
+        Option<String>.Some { value } => Option<String>.some(move value)
+        Option<String>.None => {
+          return Option<Operation>.none()
+        }
+      }
+    } else {
+      Option<String>.none()
+    }
+    return Option<Operation>.some(
+      Operation.Compile {
+        language: move language,
+        source: move source,
+        flags: move flags,
+        include: move include,
+        pattern: move pattern,
+      },
+    )
+  }
+  if tag == 2 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Operation>.some(Operation.Flag { value: move value })
+      Option<String>.None => Option<Operation>.none()
+    }
+  }
+  if tag == 3 {
+    return match move run decodeInput(bytes, &mut reader.*, depth) {
+      Option<Input>.Some { value } => Option<Operation>.some(Operation.Include { path: move value })
+      Option<Input>.None => Option<Operation>.none()
+    }
+  }
+  if tag == 4 {
+    let kind = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let path = match move run decodeInput(bytes, &mut reader.*, depth) {
+      Option<Input>.Some { value } => move value
+      Option<Input>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    return Option<Operation>.some(Operation.LinkFile { kind: move kind, path: move path })
+  }
+  if tag == 5 {
+    let kind = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let name = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let mode = match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let weak = match readBool(bytes, &mut reader.*) {
+      Option<bool>.Some { value } => value
+      Option<bool>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    let needed = match readBool(bytes, &mut reader.*) {
+      Option<bool>.Some { value } => value
+      Option<bool>.None => {
+        return Option<Operation>.none()
+      }
+    }
+    return Option<Operation>.some(
+      Operation.Link {
+        kind: move kind,
+        name: move name,
+        mode: move mode,
+        weak: weak,
+        needed: needed,
+      },
+    )
+  }
+  if tag == 6 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Operation>.some(Operation.RPath { value: move value })
+      Option<String>.None => Option<Operation>.none()
+    }
+  }
+  if tag == 7 {
+    return match move run decodeInput(bytes, &mut reader.*, depth) {
+      Option<Input>.Some { value } => Option<Operation>.some(
+        Operation.FunctionOrder { path: move value },
+      )
+      Option<Input>.None => Option<Operation>.none()
+    }
+  }
+  if tag == 8 {
+    return match move run decodeString(bytes, &mut reader.*) {
+      Option<String>.Some { value } => Option<Operation>.some(
+        Operation.LinkDependency { name: move value },
+      )
+      Option<String>.None => Option<Operation>.none()
+    }
+  }
+  return Option<Operation>.none()
+}
+
+/// Reports whether two decoded [`Plan`] values are structurally identical.
+pub fn samePlan(left: &Plan, right: &Plan) -> bool {
+  return sameOperationChain(&left.steps, &right.steps)
+}
+
+fn sameString(left: &String, right: &String) -> bool {
+  return left.view() == right.view()
+}
+
+fn sameOptionString(left: &Option<String>, right: &Option<String>) -> bool {
+  return match &left.* {
+    Option<String>.Some { value: a } => match &right.* {
+      Option<String>.Some { value: b } => sameString(&a, &b)
+      Option<String>.None => false
+    }
+    Option<String>.None => match &right.* {
+      Option<String>.Some { .. } => false
+      Option<String>.None => true
+    }
+  }
+}
+
+fn sameOperationChain(
+  left: &Option<Box<Chain<Operation>>>,
+  right: &Option<Box<Chain<Operation>>>,
+) -> bool {
+  let mut a = left
+  let mut b = right
+  while true {
+    match &a.* {
+      Option<Box<Chain<Operation>>>.Some { value: x } => match &b.* {
+        Option<Box<Chain<Operation>>>.Some { value: y } => {
+          let nx = &Box<Chain<Operation>>.get(&x)[0]
+          let ny = &Box<Chain<Operation>>.get(&y)[0]
+          if !sameOperation(&nx.value, &ny.value) {
+            return false
+          }
+          a = &nx.previous
+          b = &ny.previous
+        }
+        Option<Box<Chain<Operation>>>.None => {
+          return false
+        }
+      }
+      Option<Box<Chain<Operation>>>.None => {
+        return match &b.* {
+          Option<Box<Chain<Operation>>>.Some { .. } => false
+          Option<Box<Chain<Operation>>>.None => true
+        }
+      }
+    }
+  }
+  return true
+}
+
+fn sameInputChain(left: &Option<Box<Chain<Input>>>, right: &Option<Box<Chain<Input>>>) -> bool {
+  let mut a = left
+  let mut b = right
+  while true {
+    match &a.* {
+      Option<Box<Chain<Input>>>.Some { value: x } => match &b.* {
+        Option<Box<Chain<Input>>>.Some { value: y } => {
+          let nx = &Box<Chain<Input>>.get(&x)[0]
+          let ny = &Box<Chain<Input>>.get(&y)[0]
+          if !sameInput(&nx.value, &ny.value) {
+            return false
+          }
+          a = &nx.previous
+          b = &ny.previous
+        }
+        Option<Box<Chain<Input>>>.None => {
+          return false
+        }
+      }
+      Option<Box<Chain<Input>>>.None => {
+        return match &b.* {
+          Option<Box<Chain<Input>>>.Some { .. } => false
+          Option<Box<Chain<Input>>>.None => true
+        }
+      }
+    }
+  }
+  return true
+}
+
+fn sameArgumentChain(
+  left: &Option<Box<Chain<Argument>>>,
+  right: &Option<Box<Chain<Argument>>>,
+) -> bool {
+  let mut a = left
+  let mut b = right
+  while true {
+    match &a.* {
+      Option<Box<Chain<Argument>>>.Some { value: x } => match &b.* {
+        Option<Box<Chain<Argument>>>.Some { value: y } => {
+          let nx = &Box<Chain<Argument>>.get(&x)[0]
+          let ny = &Box<Chain<Argument>>.get(&y)[0]
+          if !sameArgument(&nx.value, &ny.value) {
+            return false
+          }
+          a = &nx.previous
+          b = &ny.previous
+        }
+        Option<Box<Chain<Argument>>>.None => {
+          return false
+        }
+      }
+      Option<Box<Chain<Argument>>>.None => {
+        return match &b.* {
+          Option<Box<Chain<Argument>>>.Some { .. } => false
+          Option<Box<Chain<Argument>>>.None => true
+        }
+      }
+    }
+  }
+  return true
+}
+
+fn sameFileChain(left: &Option<Box<Chain<File>>>, right: &Option<Box<Chain<File>>>) -> bool {
+  let mut a = left
+  let mut b = right
+  while true {
+    match &a.* {
+      Option<Box<Chain<File>>>.Some { value: x } => match &b.* {
+        Option<Box<Chain<File>>>.Some { value: y } => {
+          let nx = &Box<Chain<File>>.get(&x)[0]
+          let ny = &Box<Chain<File>>.get(&y)[0]
+          if !sameString(&nx.value.name, &ny.value.name)
+            || !sameString(&nx.value.content, &ny.value.content) {
+            return false
+          }
+          a = &nx.previous
+          b = &ny.previous
+        }
+        Option<Box<Chain<File>>>.None => {
+          return false
+        }
+      }
+      Option<Box<Chain<File>>>.None => {
+        return match &b.* {
+          Option<Box<Chain<File>>>.Some { .. } => false
+          Option<Box<Chain<File>>>.None => true
+        }
+      }
+    }
+  }
+  return true
+}
+
+fn sameInput(left: &Input, right: &Input) -> bool {
+  return match &left.* {
+    Input.Source { path: a } => match &right.* {
+      Input.Source { path: b } => sameString(&a, &b)
+      _ => false
+    }
+    Input.Supplied { path: a } => match &right.* {
+      Input.Supplied { path: b } => sameString(&a, &b)
+      _ => false
+    }
+    Input.Archive { name: an, path: ap } => match &right.* {
+      Input.Archive { name: bn, path: bp } => sameString(&an, &bn) && sameString(&ap, &bp)
+      _ => false
+    }
+    Input.Output { step: sa, name: na } => match &right.* {
+      Input.Output { step: sb, name: nb } => sameString(&na, &nb)
+        && sameAction(&Box<Action>.get(&sa)[0], &Box<Action>.get(&sb)[0])
+      _ => false
+    }
+  }
+}
+
+fn sameArgument(left: &Argument, right: &Argument) -> bool {
+  return match &left.* {
+    Argument.Text { value: a } => match &right.* {
+      Argument.Text { value: b } => sameString(&a, &b)
+      _ => false
+    }
+    Argument.Input { path: a } => match &right.* {
+      Argument.Input { path: b } => sameInput(&a, &b)
+      _ => false
+    }
+    Argument.Output { name: a } => match &right.* {
+      Argument.Output { name: b } => sameString(&a, &b)
+      _ => false
+    }
+    Argument.File { path: a } => match &right.* {
+      Argument.File { path: b } => sameInput(&a, &b)
+      _ => false
+    }
+    Argument.Tree { path: a } => match &right.* {
+      Argument.Tree { path: b } => sameInput(&a, &b)
+      _ => false
+    }
+  }
+}
+
+fn sameAction(left: &Action, right: &Action) -> bool {
+  return match &left.* {
+    Action.Run { invocation: a } => match &right.* {
+      Action.Run { invocation: b } => sameInput(&a.program, &b.program)
+        && sameArgumentChain(&a.arguments, &b.arguments)
+      _ => false
+    }
+    Action.WriteFiles { files: a } => match &right.* {
+      Action.WriteFiles { files: b } => sameFileChain(&a, &b)
+      _ => false
+    }
+  }
+}
+
+fn sameOperation(left: &Operation, right: &Operation) -> bool {
+  return match &left.* {
+    Operation.Module { name: na, source: sa } => match &right.* {
+      Operation.Module { name: nb, source: sb } => sameString(&na, &nb) && sameInput(&sa, &sb)
+      _ => false
+    }
+    Operation.Compile { language: la, source: sa, flags: fa, include: ia, pattern: pa } => match &right.* {
+      Operation.Compile { language: lb, source: sb, flags: fb, include: ib, pattern: pb } => {
+        if !sameString(&la, &lb) || !sameInput(&sa, &sb) || !sameOptionString(&pa, &pb)
+          || !sameInputChain(&ia, &ib) {
+          return false
+        }
+        let saFlags = List<String>.asSlice(&fa)
+        let sbFlags = List<String>.asSlice(&fb)
+        if saFlags.length != sbFlags.length {
+          return false
+        }
+        let mut at = usize.ZERO
+        while at < saFlags.length {
+          if !sameString(&saFlags[at], &sbFlags[at]) {
+            return false
+          }
+          at = at + usize.ONE
+        }
+        true
+      }
+      _ => false
+    }
+    Operation.Flag { value: a } => match &right.* {
+      Operation.Flag { value: b } => sameString(&a, &b)
+      _ => false
+    }
+    Operation.Include { path: a } => match &right.* {
+      Operation.Include { path: b } => sameInput(&a, &b)
+      _ => false
+    }
+    Operation.LinkFile { kind: ka, path: pa } => match &right.* {
+      Operation.LinkFile { kind: kb, path: pb } => sameString(&ka, &kb) && sameInput(&pa, &pb)
+      _ => false
+    }
+    Operation.Link { kind: ka, name: na, mode: ma, weak: wa, needed: dea } => match &right.* {
+      Operation.Link { kind: kb, name: nb, mode: mb, weak: wb, needed: deb } => sameString(&ka, &kb)
+        && sameString(&na, &nb) && sameString(&ma, &mb) && wa == wb && dea == deb
+      _ => false
+    }
+    Operation.RPath { value: a } => match &right.* {
+      Operation.RPath { value: b } => sameString(&a, &b)
+      _ => false
+    }
+    Operation.FunctionOrder { path: a } => match &right.* {
+      Operation.FunctionOrder { path: b } => sameInput(&a, &b)
+      _ => false
+    }
+    Operation.LinkDependency { name: a } => match &right.* {
+      Operation.LinkDependency { name: b } => sameString(&a, &b)
+      _ => false
+    }
+  }
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+struct CachedListing {
+  directory: Bytes,
+  names: List<Bytes>,
+}
+
+/// Per-run cache of directory child-name listings used to verify exact on-disk path-component
+/// case spelling across plan-cache validations.
+pub struct ListingCache {
+  entries: List<CachedListing>,
+  index: InternIndex,
+}
+
+/// Returns an empty [`ListingCache`].
+pub fn listingCache() -> ListingCache {
+  return ListingCache {
+    entries: List<CachedListing>.make(),
+    index: InternIndex.make(),
+  }
+}
+
+fn lastComponent(path: &[u8]) -> &[u8] {
+  let mut start = path.length
+  while start > usize.ZERO && path[start - usize.ONE] != 47 {
+    start = start - usize.ONE
+  }
+  return Slice.view<u8>(path, start, path.length - start)
+}
+
+effect fn cachedListing(cache: &mut ListingCache, directory: &[u8]) -> Option<usize>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let hashed = InternIndex.hashBytes(0, directory)
+  let entries = List<CachedListing>.asSlice(&cache.entries)
+  let mut at = InternIndex.first(&cache.index, hashed)
+  while at != usize.MAX {
+    if sameBytes(Bytes.asSlice(&entries[at].directory), directory) {
+      return Option<usize>.some(at)
+    }
+    at = InternIndex.after(&cache.index, at)
+  }
+  let path = match move run Effect.result(Path.fromBytes(directory)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<usize>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let children = match move run Effect.result(FileSystem.listDirectory(&path)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<usize>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let listed = List<DirectoryEntry>.asSlice(&children)
+  let mut names = run List<Bytes>.makeWithCapacity(listed.length)
+  let mut childAt = usize.ZERO
+  while childAt < listed.length {
+    run List<Bytes>.append(
+      &mut names,
+      run Bytes.copy(lastComponent(Path.rawBytes(&listed[childAt].path))),
+    )
+    childAt = childAt + usize.ONE
+  }
+  let slot = List<CachedListing>.length(&cache.entries)
+  run List<CachedListing>.append(
+    &mut cache.entries,
+    CachedListing { directory: run Bytes.copy(directory), names: move names },
+  )
+  run InternIndex.record(&mut cache.index, hashed)
+  return Option<usize>.some(slot)
+}
+
+// Verifies that every `/`-separated component of `caseRelative` below `caseRoot` matches an exact
+// on-disk directory entry spelling, mirroring `ModuleSources.caseVariantListed` so case-only
+// renames on case-insensitive filesystems (such as APFS) invalidate the cached plan.
+effect fn exactCaseOnDisk(
+  cache: &mut ListingCache,
+  caseRoot: &[u8],
+  caseRelative: &[u8],
+) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if caseRoot.length == usize.ZERO || caseRelative.length == usize.ZERO {
+    return true
+  }
+  let mut current = run Bytes.copy(caseRoot)
+  let mut start = usize.ZERO
+  while start < caseRelative.length {
+    let mut end = start
+    while end < caseRelative.length && caseRelative[end] != 47 {
+      end = end + usize.ONE
+    }
+    let component = Slice.view<u8>(caseRelative, start, end - start)
+    let index = match move run cachedListing(&mut cache.*, Bytes.asSlice(&current)) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => {
+        return false
+      }
+    }
+    let names = List<Bytes>.asSlice(&List<CachedListing>.asSlice(&cache.entries)[index].names)
+    let mut matched = false
+    let mut at = usize.ZERO
+    while at < names.length {
+      if sameBytes(Bytes.asSlice(&names[at]), component) {
+        matched = true
+        break
+      }
+      at = at + usize.ONE
+    }
+    if !matched {
+      return false
+    }
+    if !(Bytes.length(&current) == usize.ONE && Bytes.asSlice(&current)[usize.ZERO] == 47) {
+      run Bytes.append(&mut current, b"/")
+    }
+    run Bytes.append(&mut current, component)
+    start = end + usize.ONE
+  }
+  return true
+}
+
+effect fn canonicalOrRaw(path: &Path) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match move run HostPath.canonicalBytes(Path.rawBytes(path)) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => run Bytes.copy(Path.rawBytes(path))
+  }
+}
+
+effect fn appendBindingInput(out: &mut Bytes, input: &BindingInput) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match &input.* {
+    BindingInput.Integer { decimal } => {
+      run Encoding.word(&mut out.*, 0)
+      run Encoding.field(&mut out.*, Bytes.asSlice(&decimal))
+    }
+    BindingInput.Boolean { value } => {
+      run Encoding.word(&mut out.*, 1)
+      run encodeBool(&mut out.*, value)
+    }
+    BindingInput.String { text } => {
+      run Encoding.word(&mut out.*, 2)
+      run Encoding.field(&mut out.*, Bytes.asSlice(&text))
+    }
+    BindingInput.Enum { nominal, member } => {
+      run Encoding.word(&mut out.*, 3)
+      run Encoding.field(&mut out.*, Bytes.asSlice(&nominal))
+      run Encoding.field(&mut out.*, Bytes.asSlice(&member))
+    }
+    BindingInput.None => {
+      run Encoding.word(&mut out.*, 4)
+    }
+    BindingInput.Some { value } => {
+      run Encoding.word(&mut out.*, 5)
+      run appendBindingInput(&mut out.*, &Box<BindingInput>.get(&value)[0])
+    }
+    BindingInput.Array { values } => {
+      let items = List<Box<BindingInput>>.asSlice(&values)
+      run Encoding.word(&mut out.*, 6)
+      run Encoding.word(&mut out.*, usize.toU64(items.length))
+      let mut at = usize.ZERO
+      while at < items.length {
+        run appendBindingInput(&mut out.*, &Box<BindingInput>.get(&items[at])[0])
+        at = at + usize.ONE
+      }
+    }
+    BindingInput.Record { fields } => {
+      let items = List<BindingField>.asSlice(&fields)
+      run Encoding.word(&mut out.*, 7)
+      run Encoding.word(&mut out.*, usize.toU64(items.length))
+      let mut at = usize.ZERO
+      while at < items.length {
+        run Encoding.field(&mut out.*, Bytes.asSlice(&items[at].name))
+        run appendBindingInput(&mut out.*, &Box<BindingInput>.get(&items[at].value)[0])
+        at = at + usize.ONE
+      }
+    }
+  }
+}
+
+/// Computes the complete `ContentHash` cache key for one `build.silk` evaluation, or returns
+/// `Option.none()` when any supplied binding carries prohibited provenance (`Secret`,
+/// `PhysicalSupply`, or `Runtime`) so the cache is bypassed completely.
+pub effect fn planCacheKey(
+  compilerStamp: &[u8],
+  standardLibrary: &Option<Path>,
+  directory: &Path,
+  package: &[u8],
+  target: &Target,
+  libc: &[u8],
+  profile: &InitialProfile,
+  bindings: &[Supplied],
+  buildDigest: ContentHash,
+) -> Option<ContentHash>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  // Never hash prohibited provenance into a cache key; let semantic analysis refuse it normally.
+  let mut at = usize.ZERO
+  while at < bindings.length {
+    match &bindings[at].provenance {
+      Provenance.Literal => {}
+      Provenance.TranslatedPublic { .. } => {}
+      Provenance.Secret => {
+        return Option<ContentHash>.none()
+      }
+      Provenance.PhysicalSupply => {
+        return Option<ContentHash>.none()
+      }
+      Provenance.Runtime => {
+        return Option<ContentHash>.none()
+      }
+    }
+    at = at + usize.ONE
+  }
+  let mut key = Bytes.make()
+  run Encoding.field(&mut key, b"silk-plan-cache-v1")
+  run Encoding.field(&mut key, compilerStamp)
+  match &standardLibrary.* {
+    Option<Path>.Some { value: libDir } => {
+      run Encoding.field(&mut key, b"stdlib")
+      let canonicalLib = run canonicalOrRaw(&libDir)
+      run Encoding.field(&mut key, Bytes.asSlice(&canonicalLib))
+    }
+    Option<Path>.None => {
+      run Encoding.field(&mut key, b"none")
+    }
+  }
+  let canonicalDir = run canonicalOrRaw(directory)
+  run Encoding.field(&mut key, Bytes.asSlice(&canonicalDir))
+  run Encoding.field(&mut key, package)
+  run Encoding.field(&mut key, Target.name(target))
+  run Encoding.field(&mut key, libc)
+  let mut profileIdentity = Bytes.make()
+  run InitialProfile.appendIdentity(profile, &mut profileIdentity)
+  run Encoding.field(&mut key, Bytes.asSlice(&profileIdentity))
+  run Encoding.word(&mut key, usize.toU64(bindings.length))
+  at = usize.ZERO
+  while at < bindings.length {
+    let binding = &bindings[at]
+    run Encoding.field(&mut key, Bytes.asSlice(&binding.package))
+    run Encoding.field(&mut key, Bytes.asSlice(&binding.module))
+    run Encoding.field(&mut key, Bytes.asSlice(&binding.parameter))
+    run Encoding.word(
+      &mut key,
+      match binding.tier {
+        Tier.Project => 0
+        Tier.Override => 1
+      },
+    )
+    match &binding.provenance {
+      Provenance.Literal => {
+        run Encoding.word(&mut key, 0)
+      }
+      Provenance.TranslatedPublic { translator } => {
+        run Encoding.word(&mut key, 1)
+        run Encoding.field(&mut key, Bytes.asSlice(&translator))
+      }
+      _ => {
+        return Option<ContentHash>.none()
+      }
+    }
+    run appendBindingInput(&mut key, &binding.value)
+    at = at + usize.ONE
+  }
+  run Encoding.word(&mut key, buildDigest.high)
+  run Encoding.word(&mut key, buildDigest.low)
+  return Option<ContentHash>.some(ContentHash.of(Bytes.asSlice(&key)))
+}
+
+fn hexDigit(value: u64) -> u8 {
+  if value < 10 {
+    return u64.toU8(value) + 48
+  }
+  return u64.toU8(value) + 87
+}
+
+effect fn appendHex(output: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut digits: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  let mut at = usize.ZERO
+  while at < 16 {
+    digits[at] = hexDigit(u64.bitAnd(u64.shiftRight(value, usize.toU64((15 - at) * 4)), 15))
+    at = at + usize.ONE
+  }
+  return run Bytes.append(&mut output.*, &digits)
+}
+
+/// The path of the cached plan entry for `keyDigest` inside `plansDir`.
+pub effect fn planFilePath(plansDir: &Path, keyDigest: ContentHash) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut name = Bytes.make()
+  run appendHex(&mut name, keyDigest.high)
+  run appendHex(&mut name, keyDigest.low)
+  return match move run Effect.result(Path.joinBytes(plansDir, Bytes.asSlice(&name))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+/// Loads and validates the cached build plan for `keyDigest` in `plansDir`. Returns `Option.some`
+/// only after the trailing checksum, format, key digest, and every recorded file observation
+/// (presence, exact module-relative case spelling, and content digest) match the current
+/// filesystem. Touches the cache entry via `CacheGc.touchIfStale` on hit.
+pub effect fn tryLoad(
+  plansDir: &Path,
+  keyDigest: ContentHash,
+  snapshot: &mut SourceSnapshot,
+  listings: &mut ListingCache,
+) -> Option<Plan>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = match move run planFilePath(plansDir, keyDigest) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return Option<Plan>.none()
+    }
+  }
+  let raw = match move run Effect.result(FileSystem.readFile(&path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<Plan>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let cached = match move run decode(Bytes.asSlice(&raw), keyDigest) {
+    Option<CachedPlan>.Some { value } => move value
+    Option<CachedPlan>.None => {
+      return Option<Plan>.none()
+    }
+  }
+  let observations = List<FileObservation>.asSlice(&cached.observations)
+  let mut at = usize.ZERO
+  while at < observations.length {
+    let obs = &observations[at]
+    let obsPath = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&obs.path))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => {
+          drop failure
+          return Option<Plan>.none()
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    if obs.present {
+      if Bytes.length(&obs.caseRoot) > usize.ZERO && Bytes.length(&obs.caseRelative) > usize.ZERO {
+        if !run exactCaseOnDisk(
+          &mut listings.*,
+          Bytes.asSlice(&obs.caseRoot),
+          Bytes.asSlice(&obs.caseRelative),
+        ) {
+          return Option<Plan>.none()
+        }
+      }
+      let actual = match move run Effect.result(
+        ModuleSourceFiles.snapshotFileDigest(&mut snapshot.*, &obsPath),
+      ) {
+        Result<Option<ContentHash>, FileError | OutOfMemoryError>.Success { value } => value
+        Result<Option<ContentHash>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError failure => {
+            drop failure
+            return Option<Plan>.none()
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      match actual {
+        Option<ContentHash>.Some { value: digest } => {
+          if !ContentHash.equals(digest, obs.digest) {
+            return Option<Plan>.none()
+          }
+        }
+        Option<ContentHash>.None => {
+          return Option<Plan>.none()
+        }
+      }
+    } else {
+      let exists = match move run Effect.result(FileSystem.exists(&obsPath)) {
+        Result<bool, FileError>.Success { value } => value
+        Result<bool, FileError>.Failure { error } => {
+          drop error
+          return Option<Plan>.none()
+        }
+      }
+      if exists {
+        return Option<Plan>.none()
+      }
+    }
+    at = at + usize.ONE
+  }
+  run CacheGc.touchIfStale(&path)
+  return Option<Plan>.some(move cached.plan)
+}
+
+/// Atomically persists a validated build plan and its observation manifest into `plansDir`.
+/// Best effort: filesystem write errors leave any existing cache file untouched.
+pub effect fn save(
+  plansDir: &Path,
+  keyDigest: ContentHash,
+  observations: &[FileObservation],
+  plan: &Plan,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = match move run planFilePath(plansDir, keyDigest) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return ()
+    }
+  }
+  let encoded = run encode(keyDigest, observations, plan)
+  drop run Effect.result(FileSystem.createDirectoriesRecursively(plansDir))
+  drop run Effect.result(
+    FileSystem.writeFileAtomic(
+      &path,
+      Bytes.asSlice(&encoded),
+      FileSystem.replaceExisting(),
+      FileSystem.buffered(),
+    ),
+  )
+}

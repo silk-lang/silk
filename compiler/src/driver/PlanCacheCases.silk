@@ -1,0 +1,1676 @@
+//! PlanCacheCodec round-trip and corruption rejection, sound observation-verified `evaluatePlan`
+//! caching and invalidation (including `--stdlib` switch, `compositions.json`, sealed-operator
+//! catalog, embedded files, sibling modules, absent barrels, APFS case-only renames, profile and
+//! binding changes, prohibited provenance bypass, refusal non-caching, and `Analyses.open`
+//! end-to-end workspace/shared storage with `CacheGc.touchIfStale`).
+
+import driver.Analysis as Analyses { Opened, PlanEvaluation }
+import driver.CacheGc
+import driver.HostRename
+import driver.ImportSummaries { ImportSummaries }
+import driver.ModuleSources as ModuleSourceFiles {
+  FileObservation,
+  InvalidBuildComposition,
+  InvalidSourceRoot,
+  MissingManifest,
+  MissingStandardLibrary,
+  SourceSnapshot,
+}
+import driver.NativeLinkInput { InvalidNativeLinkInput }
+import driver.Packages { InvalidDependency, Versions }
+import driver.PlanCacheCodec
+import driver.PlanCacheCodec { CachedPlan }
+import driver.PlanData { Action, Argument, Chain, File, Input, Invocation, Operation, Plan }
+import semantic.ContentHash { ContentHash }
+import semantic.InitialProfile { InitialProfile, Input as ProfileInput, Problem as ProfileProblem }
+import semantic.ModuleId { InvalidModulePath }
+import semantic.ProfileBinding { Input as BindingInput, Provenance, Supplied, Tier }
+import semantic.Query { Cycle }
+import semantic.RuntimeEncoding as Encoding
+import semantic.Semantic { ConflictingPackageSource, RegistrationClosed, StoreMode }
+import semantic.SourceIndex { RevisionMismatch }
+import semantic.Target { Id as TargetId, Target }
+import semantic.Types { TypeTable, Types }
+import silk.build.definition { Definition }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.box { Box }
+import silk.num.i64
+import silk.num.u8
+import silk.num.usize
+import silk.system.child_process { ChildProcess }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.file_time as FileTime
+import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+import silk.toml.scanner { TomlError }
+
+const SYNTH_OPTION: &'static [u8] = b"""pub union Option<T> {
+  None,
+  Some { pub value: T },
+}
+"""
+
+const SYNTH_PLAN_PREFIX: &'static [u8] = b"""import silk.core.option { Option }
+
+pub struct Chain<T> {
+  pub previous: Option<&'static Chain<T>>,
+  pub value: T,
+}
+
+pub union Input {
+  Source { pub path: string<'static> },
+  Supplied { pub path: string<'static> },
+  Archive { pub name: string<'static>, pub path: string<'static> },
+  Output { pub step: &'static Action, pub name: string<'static> },
+}
+
+pub union Argument {
+  Text { pub value: string<'static> },
+  Input { pub path: Input },
+  Output { pub name: string<'static> },
+  File { pub path: Input },
+  Tree { pub path: Input },
+}
+
+pub struct Invocation {
+  pub program: Input,
+  pub arguments: Option<&'static Chain<Argument>>,
+}
+
+pub struct File {
+  pub name: string<'static>,
+  pub content: string<'static>,
+}
+
+pub union Action {
+  Run { pub invocation: Invocation },
+  WriteFiles { pub files: Option<&'static Chain<File>> },
+}
+
+pub union Operation {
+  Module { pub name: string<'static>, pub source: Input },
+  Compile {
+    pub language: string<'static>,
+    pub source: Input,
+    pub flags: &'static [string<'static>],
+    pub include: Option<&'static Chain<Input>>,
+    pub pattern: Option<string<'static>>,
+  },
+  Flag { pub value: string<'static> },
+  Include { pub path: Input },
+  LinkFile { pub kind: string<'static>, pub path: Input },
+  Link {
+    pub kind: string<'static>,
+    pub name: string<'static>,
+    pub mode: string<'static>,
+    pub weak: bool,
+    pub needed: bool,
+  },
+  RPath { pub value: string<'static> },
+  FunctionOrder { pub path: Input },
+  LinkDependency { pub name: string<'static> },
+}
+
+pub struct Plan {
+  pub steps: Option<&'static Chain<Operation>>,
+}
+
+pub static fn singleFlag(value: string<'static>) -> Plan {
+  let step = Chain<Operation> {
+    previous: Option<&'static Chain<Operation>>.None,
+    value: Operation.Flag { value: value },
+  }
+  return Plan { steps: Option<&'static Chain<Operation>>.Some { value: &step } }
+}
+
+pub static fn twoFlags(first: string<'static>, second: string<'static>) -> Plan {
+  let step1 = Chain<Operation> {
+    previous: Option<&'static Chain<Operation>>.None,
+    value: Operation.Flag { value: first },
+  }
+  let step2 = Chain<Operation> {
+    previous: Option<&'static Chain<Operation>>.Some { value: &step1 },
+    value: Operation.Flag { value: second },
+  }
+  return Plan { steps: Option<&'static Chain<Operation>>.Some { value: &step2 } }
+}
+
+pub static fn singleSourceModule(name: string<'static>, path: string<'static>) -> Plan {
+  let step = Chain<Operation> {
+    previous: Option<&'static Chain<Operation>>.None,
+    value: Operation.Module {
+      name: name,
+      source: Input.Source { path: path },
+    },
+  }
+  return Plan { steps: Option<&'static Chain<Operation>>.Some { value: &step } }
+}
+"""
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    return "/private/tmp"
+  } else {
+    return "/tmp"
+  }
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  drop error
+  return ()
+}
+
+effect fn cleanup(path: &Path) -> ()
+  ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn isCaseInsensitiveVolume(root: &Path) -> bool
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let lower = run Path.join(root, ".plan-case-probe")
+  let upper = run Path.join(root, ".PLAN-CASE-PROBE")
+  run FileSystem.writeFile(&lower, b"probe")
+  let insensitive = run FileSystem.exists(&upper)
+  run FileSystem.removeFile(&lower)
+  return insensitive
+}
+
+effect fn writeSyntheticStdlib(dir: &Path, tag: &[u8]) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let coreDir = run Path.join(dir, "silk/core")
+  let buildDir = run Path.join(dir, "silk/build")
+  let intrDir = run Path.join(dir, "intrinsic")
+  run FileSystem.createDirectoriesRecursively(&coreDir)
+  run FileSystem.createDirectoriesRecursively(&buildDir)
+  run FileSystem.createDirectoriesRecursively(&intrDir)
+  run FileSystem.writeFile(&run Path.join(&coreDir, "option.silk"), SYNTH_OPTION)
+  let mut planModule = run Bytes.copy(SYNTH_PLAN_PREFIX)
+  run Bytes.append(&mut planModule, b"\npub const STDLIB_TAG: string<'static> = \"")
+  run Bytes.append(&mut planModule, tag)
+  run Bytes.append(&mut planModule, b"\"\n")
+  run FileSystem.writeFile(&run Path.join(&buildDir, "plan.silk"), Bytes.asSlice(&planModule))
+  run FileSystem.writeFile(&run Path.join(dir, "compositions.json"), b"{}\n")
+  run FileSystem.writeFile(&run Path.join(&intrDir, "operators.silk"), b"// operators v1\n")
+}
+
+effect fn countFiles(dir: &Path) -> usize
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if !run FileSystem.exists(dir) {
+    return usize.ZERO
+  }
+  let listed = run FileSystem.listDirectory(dir)
+  return List<DirectoryEntry>.length(&listed)
+}
+
+effect fn pushOp(prev: Option<Box<Chain<Operation>>>, op: Operation) -> Option<Box<Chain<Operation>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Option<Box<Chain<Operation>>>.some(
+    run Box<Chain<Operation>>.make(Chain<Operation> { previous: move prev, value: move op }),
+  )
+}
+
+effect fn pushInput(prev: Option<Box<Chain<Input>>>, item: Input) -> Option<Box<Chain<Input>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Option<Box<Chain<Input>>>.some(
+    run Box<Chain<Input>>.make(Chain<Input> { previous: move prev, value: move item }),
+  )
+}
+
+effect fn pushArg(prev: Option<Box<Chain<Argument>>>, item: Argument) -> Option<Box<Chain<Argument>>>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Option<Box<Chain<Argument>>>.some(
+    run Box<Chain<Argument>>.make(Chain<Argument> { previous: move prev, value: move item }),
+  )
+}
+
+effect fn pushFile(prev: Option<Box<Chain<File>>>, name: string, content: string) -> Option<
+  Box<Chain<File>>
+>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Option<Box<Chain<File>>>.some(
+    run Box<Chain<File>>.make(
+      Chain<File> {
+        previous: move prev,
+        value: File { name: run String.copy(name), content: run String.copy(content) },
+      },
+    ),
+  )
+}
+
+// 1. PlanCacheCodec round-trip across all PlanData variants + nested Input.Output <-> Action +
+//    Chain<T> + observation manifest + checksum/version/truncation/key corruption rejection.
+effect fn codecClaims() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let writeFiles0 = Option<Box<Chain<File>>>.none()
+  let writeFiles1 = run pushFile(move writeFiles0, "a.silk", "pub const A: i32 = 1\n")
+  let writeFiles = run pushFile(move writeFiles1, "b.silk", "pub const B: i32 = 2\n")
+  let writeAction = Action.WriteFiles { files: move writeFiles }
+  let generatedInput = Input.Output {
+    step: run Box<Action>.make(move writeAction),
+    name: run String.copy("a.silk"),
+  }
+
+  let args0 = Option<Box<Chain<Argument>>>.none()
+  let args1 = run pushArg(move args0, Argument.Text { value: run String.copy("--mode") })
+  let args2 = run pushArg(move args1, Argument.Input { path: move generatedInput })
+  let args3 = run pushArg(move args2, Argument.Output { name: run String.copy("out.c") })
+  let args4 = run pushArg(
+    move args3,
+    Argument.File { path: Input.Source { path: run String.copy("in.h") } },
+  )
+  let args = run pushArg(
+    move args4,
+    Argument.Tree {
+      path: Input.Archive { name: run String.copy("sdk"), path: run String.copy("include") },
+    },
+  )
+  let runAction = Action.Run {
+    invocation: Invocation {
+      program: Input.Supplied { path: run String.copy("/usr/bin/gen") },
+      arguments: move args,
+    },
+  }
+  let runOutput = Input.Output {
+    step: run Box<Action>.make(move runAction),
+    name: run String.copy("out.c"),
+  }
+
+  let inc0 = Option<Box<Chain<Input>>>.none()
+  let inc1 = run pushInput(move inc0, Input.Source { path: run String.copy("inc") })
+  let includes = run pushInput(
+    move inc1,
+    Input.Archive { name: run String.copy("dawn"), path: run String.copy("include") },
+  )
+  let mut flags = List<String>.make()
+  run List<String>.append(&mut flags, run String.copy("-O2"))
+  run List<String>.append(&mut flags, run String.copy("-Wall"))
+
+  let s0 = Option<Box<Chain<Operation>>>.none()
+  let s1 = run pushOp(
+    move s0,
+    Operation.Module {
+      name: run String.copy("gen_mod"),
+      source: Input.Source { path: run String.copy("gen.silk") },
+    },
+  )
+  let s2 = run pushOp(
+    move s1,
+    Operation.Compile {
+      language: run String.copy("c"),
+      source: move runOutput,
+      flags: move flags,
+      include: move includes,
+      pattern: Option<String>.some(run String.copy("*.c")),
+    },
+  )
+  let s3 = run pushOp(move s2, Operation.Flag { value: run String.copy("-fPIC") })
+  let s4 = run pushOp(
+    move s3,
+    Operation.Include { path: Input.Source { path: run String.copy("native/inc") } },
+  )
+  let s5 = run pushOp(
+    move s4,
+    Operation.LinkFile {
+      kind: run String.copy("object"),
+      path: Input.Source { path: run String.copy("prebuilt.o") },
+    },
+  )
+  let s6 = run pushOp(
+    move s5,
+    Operation.Link {
+      kind: run String.copy("library"),
+      name: run String.copy("m"),
+      mode: run String.copy("dynamic"),
+      weak: true,
+      needed: false,
+    },
+  )
+  let s7 = run pushOp(move s6, Operation.RPath { value: run String.copy("@loader_path") })
+  let s8 = run pushOp(
+    move s7,
+    Operation.FunctionOrder { path: Input.Source { path: run String.copy("order.txt") } },
+  )
+  let steps = run pushOp(move s8, Operation.LinkDependency { name: run String.copy("dep_pkg") })
+  let plan = Plan { steps: move steps }
+
+  let mut obs = List<FileObservation>.make()
+  run List<FileObservation>.append(
+    &mut obs,
+    FileObservation {
+      path: run Bytes.copy(b"/pkg/build.silk"),
+      present: true,
+      digest: ContentHash.of(b"build-body"),
+      caseRoot: Bytes.make(),
+      caseRelative: Bytes.make(),
+    },
+  )
+  run List<FileObservation>.append(
+    &mut obs,
+    FileObservation {
+      path: run Bytes.copy(b"/pkg/helper.silk"),
+      present: true,
+      digest: ContentHash.of(b"helper-body"),
+      caseRoot: run Bytes.copy(b"/pkg"),
+      caseRelative: run Bytes.copy(b"helper.silk"),
+    },
+  )
+  run List<FileObservation>.append(
+    &mut obs,
+    FileObservation {
+      path: run Bytes.copy(b"/pkg/helper/mod.silk"),
+      present: false,
+      digest: ContentHash { high: 0, low: 0 },
+      caseRoot: Bytes.make(),
+      caseRelative: Bytes.make(),
+    },
+  )
+
+  let key = ContentHash.of(b"codec-test-key")
+  let encoded = run PlanCacheCodec.encode(key, List<FileObservation>.asSlice(&obs), &plan)
+  let decoded = match move run PlanCacheCodec.decode(Bytes.asSlice(&encoded), key) {
+    Option<CachedPlan>.Some { value } => move value
+    Option<CachedPlan>.None => {
+      run Testing.expect(false, "PlanCacheCodec.decode round-trips valid encoded plan")
+      return ()
+    }
+  }
+  run Testing.expect(
+    PlanCacheCodec.samePlan(&plan, &decoded.plan),
+    "PlanCacheCodec round-trip preserves nested Input.Output, Action.Run/WriteFiles, Chain<T>, and all Operation variants",
+  )
+  let decObs = List<FileObservation>.asSlice(&decoded.observations)
+  run Testing.expect(
+    decObs.length == 3 && decObs[0].present && Bytes.length(&decObs[0].caseRoot) == usize.ZERO
+      && decObs[1].present && sameBytes(Bytes.asSlice(&decObs[1].caseRoot), b"/pkg")
+      && sameBytes(Bytes.asSlice(&decObs[1].caseRelative), b"helper.silk")
+      && !decObs[2].present,
+    "PlanCacheCodec round-trip preserves observation manifest fields",
+  )
+
+  // Wrong expectedKey rejects.
+  let wrongKey = ContentHash.of(b"other-key")
+  run Testing.expect(
+    (run PlanCacheCodec.decode(Bytes.asSlice(&encoded), wrongKey)).isNone(),
+    "PlanCacheCodec rejects mismatched keyDigest",
+  )
+
+  // Flipping a byte in the payload rejects via checksum.
+  let mut badPayload = run Bytes.copy(Bytes.asSlice(&encoded))
+  let badSlice = Bytes.asMutSlice(&mut badPayload)
+  badSlice[12] = u8.bitXor(badSlice[12], 1)
+  run Testing.expect(
+    (run PlanCacheCodec.decode(Bytes.asSlice(&badPayload), key)).isNone(),
+    "PlanCacheCodec rejects payload byte corruption",
+  )
+
+  // Flipping a byte in the trailing checksum rejects.
+  let mut badCheck = run Bytes.copy(Bytes.asSlice(&encoded))
+  let badCheckSlice = Bytes.asMutSlice(&mut badCheck)
+  badCheckSlice[badCheckSlice.length - usize.ONE] = u8.bitXor(
+    badCheckSlice[badCheckSlice.length - usize.ONE],
+    1,
+  )
+  run Testing.expect(
+    (run PlanCacheCodec.decode(Bytes.asSlice(&badCheck), key)).isNone(),
+    "PlanCacheCodec rejects trailing checksum corruption",
+  )
+
+  // Truncation and extra trailing byte both reject.
+  let truncated = Slice.view<u8>(
+    Bytes.asSlice(&encoded),
+    usize.ZERO,
+    Bytes.length(&encoded) - usize.ONE,
+  )
+  run Testing.expect(
+    (run PlanCacheCodec.decode(truncated, key)).isNone(),
+    "PlanCacheCodec rejects truncated bytes",
+  )
+  let mut withExtra = run Bytes.copy(Bytes.asSlice(&encoded))
+  run Bytes.append(&mut withExtra, &[0])
+  run Testing.expect(
+    (run PlanCacheCodec.decode(Bytes.asSlice(&withExtra), key)).isNone(),
+    "PlanCacheCodec rejects trailing extra bytes",
+  )
+
+  // Unsupported format version (even with valid recomputed checksum) rejects.
+  let mut badVersion = run Bytes.copy(
+    Slice.view<u8>(Bytes.asSlice(&encoded), usize.ZERO, Bytes.length(&encoded) - 16),
+  )
+  // Magic field is 8-byte len + 15-byte "silk-plan-cache" = 23 bytes, followed by 8-byte FORMAT word.
+  let bvSlice = Bytes.asMutSlice(&mut badVersion)
+  bvSlice[30] = 99
+  let recomputed = ContentHash.of(Bytes.asSlice(&badVersion))
+  run Encoding.word(&mut badVersion, recomputed.high)
+  run Encoding.word(&mut badVersion, recomputed.low)
+  run Testing.expect(
+    (run PlanCacheCodec.decode(Bytes.asSlice(&badVersion), key)).isNone(),
+    "PlanCacheCodec rejects unknown format version even with valid checksum",
+  )
+}
+
+effect fn makeProfile(targetText: &[u8], libcText: &[u8], debug: bool) -> InitialProfile
+  ! ProfileProblem | OutOfMemoryError
+  ? &mut Allocator {
+  let mut input = ProfileInput.make()
+  input.target = Option<Bytes>.some(run Bytes.copy(targetText))
+  input.libc = Option<Bytes>.some(run Bytes.copy(libcText))
+  input.debug = Option<bool>.some(debug)
+  return run InitialProfile.freeze(&input)
+}
+
+effect fn makeIntBinding(
+  pkg: &[u8],
+  module: &[u8],
+  name: &[u8],
+  decimal: &[u8],
+  provenance: Provenance,
+  tier: Tier,
+) -> Supplied
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return Supplied {
+    package: run Bytes.copy(pkg),
+    module: run Bytes.copy(module),
+    parameter: run Bytes.copy(name),
+    value: BindingInput.Integer { decimal: run Bytes.copy(decimal) },
+    provenance: move provenance,
+    tier: tier,
+  }
+}
+
+effect fn evalPlan(
+  buildFile: &Path,
+  pkgDir: &Path,
+  pkgId: &[u8],
+  stdlib: Option<&Path>,
+  profile: &InitialProfile,
+  target: &Target,
+  libc: &[u8],
+  bindings: List<Supplied>,
+  plansDir: &Path,
+) -> PlanEvaluation
+  ! FileError
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let copiedStd = match stdlib {
+    Option<&Path>.Some { value } => Option<Path>.some(run Path.fromBytes(Path.rawBytes(value)))
+    Option<&Path>.None => Option<Path>.none()
+  }
+  return run Analyses.evaluateBuildPlan(
+    buildFile,
+    pkgDir,
+    pkgId,
+    move copiedStd,
+    profile,
+    target,
+    libc,
+    move bindings,
+    plansDir,
+  )
+}
+
+effect fn singleFlagOf(plan: &Plan) -> Option<String>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if let Option<Box<Chain<Operation>>>.Some { value } = &plan.steps {
+    if let Operation.Flag { value: text } = &Box<Chain<Operation>>.get(&value)[0].value {
+      return Option<String>.some(run String.copy(text.view()))
+    }
+  }
+  return Option<String>.none()
+}
+
+effect fn planInvalidationClaims(root: &Path) -> ()
+  ! AssertionError<'static>
+    | FileError
+    | HostInputError
+    | ProfileProblem
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types | &mut HostInput | &mut ChildProcess {
+  let stdlibA = run Path.join(root, "stdlib-a")
+  let stdlibB = run Path.join(root, "stdlib-b")
+  run writeSyntheticStdlib(&stdlibA, b"std-a")
+  run writeSyntheticStdlib(&stdlibB, b"std-b")
+
+  let pkgDir = run Path.join(root, "pkg")
+  run FileSystem.createDirectoriesRecursively(&pkgDir)
+  let buildFile = run Path.join(&pkgDir, "build.silk")
+  let helperFile = run Path.join(&pkgDir, "helper.silk")
+  let embedFile = run Path.join(&pkgDir, "embed.txt")
+  let plansDir = run Path.join(root, "steps/.plans")
+
+  let helperV1 = b"pub const VAL: string<'static> = \"helper-v1\"\n"
+  let embedV1 = b"embed-v1"
+  let buildV1 = b"""import silk.build.plan { Plan, STDLIB_TAG, singleFlag }
+import helper
+
+pub param MODE: i32 = 1
+
+static fn build() -> Plan {
+  let _e = Intrinsic.embedText("embed.txt")
+  let _h = helper.VAL
+  let _s = STDLIB_TAG
+  if MODE == 2 {
+    return singleFlag("mode-2")
+  }
+  return singleFlag(helper.VAL)
+}
+
+pub const PLAN: Plan = build()
+"""
+  run FileSystem.writeFile(&helperFile, helperV1)
+  run FileSystem.writeFile(&embedFile, embedV1)
+  run FileSystem.writeFile(&buildFile, buildV1)
+
+  let pkgId = b"demo@0.1.0"
+  let targetDarwin = Target.forId(TargetId.Aarch64AppleDarwin)
+  let targetLinux = Target.forId(TargetId.X8664UnknownLinuxGnu)
+  let profile1 = run makeProfile(b"aarch64-apple-darwin", b"system", false)
+  let profileDebug = run makeProfile(b"aarch64-apple-darwin", b"system", true)
+  let profileLinux = run makeProfile(b"x86_64-unknown-linux-gnu", b"gnu", false)
+
+  // Cold eval populates `.plans/` and returns `cached == false`.
+  let first = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  let firstPlan = match move first {
+    PlanEvaluation.Planned { plan, cached } => {
+      run Testing.expect(!cached, "cold evaluatePlan misses cache")
+      move plan
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "valid build.silk evaluates cleanly")
+      return ()
+    }
+  }
+  let firstCount = run countFiles(&plansDir)
+  run Testing.expect(firstCount == usize.ONE, "cold eval writes one .plans/ file")
+
+  // Second eval hits cache and returns structurally identical Plan.
+  let second = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move second {
+    PlanEvaluation.Planned { plan, cached } => {
+      run Testing.expect(
+        cached && PlanCacheCodec.samePlan(&firstPlan, &plan),
+        "second evaluatePlan hits .plans/ cache and returns identical Plan",
+      )
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "cached evaluatePlan succeeds")
+    }
+  }
+
+  // (a) Editing `build.silk` invalidates cache.
+  let buildV2 = b"""import silk.build.plan { Plan, STDLIB_TAG, singleFlag }
+import helper
+
+pub param MODE: i32 = 1
+
+static fn build() -> Plan {
+  let _e = Intrinsic.embedText("embed.txt")
+  let _h = helper.VAL
+  let _s = STDLIB_TAG
+  return singleFlag("edited-build")
+}
+
+pub const PLAN: Plan = build()
+"""
+  run FileSystem.writeFile(&buildFile, buildV2)
+  let afterBuildEdit = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterBuildEdit {
+    PlanEvaluation.Planned { plan, cached } => {
+      let flag = run singleFlagOf(&plan)
+      run Testing.expect(
+        !cached && match &flag {
+          Option<String>.Some { value } => value.view() == "edited-build"
+          Option<String>.None => false
+        },
+        "editing build.silk invalidates plan cache",
+      )
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "edited build.silk evaluates cleanly")
+    }
+  }
+  run FileSystem.writeFile(&buildFile, buildV1)
+
+  // (b) Editing a sibling imported module invalidates cache.
+  run FileSystem.writeFile(&helperFile, b"pub const VAL: string<'static> = \"helper-v2\"\n")
+  let afterHelperEdit = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterHelperEdit {
+    PlanEvaluation.Planned { plan, cached } => {
+      let flag = run singleFlagOf(&plan)
+      run Testing.expect(
+        !cached && match &flag {
+          Option<String>.Some { value } => value.view() == "helper-v2"
+          Option<String>.None => false
+        },
+        "editing a sibling imported module invalidates plan cache",
+      )
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "edited helper.silk evaluates cleanly")
+    }
+  }
+  run FileSystem.writeFile(&helperFile, helperV1)
+  // Re-prime cache for helperV1 so subsequent mutations test invalidation against a warm hit.
+  let rePrime = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move rePrime {
+    PlanEvaluation.Planned { .. } => {}
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "restored helperV1 evaluates cleanly")
+    }
+  }
+
+  // (c) Creating an absent barrel file `helper/mod.silk` invalidates cache and refuses.
+  let barrelDir = run Path.join(&pkgDir, "helper")
+  run FileSystem.createDirectoriesRecursively(&barrelDir)
+  let barrelFile = run Path.join(&barrelDir, "mod.silk")
+  run FileSystem.writeFile(&barrelFile, b"pub const VAL: string<'static> = \"barrel\"\n")
+  let afterBarrel = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  let barrelRefused = match move afterBarrel {
+    PlanEvaluation.Refused { .. } => true
+    PlanEvaluation.Planned { .. } => false
+  }
+  run Testing.expect(barrelRefused, "creating absent barrel helper/mod.silk invalidates cache and refuses")
+  run FileSystem.removeDirectoryRecursively(&barrelDir)
+
+  // (d) Editing an `Intrinsic.embedText` file invalidates cache.
+  run FileSystem.writeFile(&embedFile, b"embed-v2")
+  let afterEmbedEdit = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterEmbedEdit {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "editing Intrinsic.embedText file invalidates plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "edited embed.txt evaluates cleanly")
+    }
+  }
+
+  // (e) Editing a transitive stdlib module invalidates cache.
+  let stdPlanFile = run Path.join(&stdlibA, "silk/build/plan.silk")
+  let mut updatedStdPlan = run Bytes.copy(SYNTH_PLAN_PREFIX)
+  run Bytes.append(&mut updatedStdPlan, b"\npub const STDLIB_TAG: string<'static> = \"std-a-v2\"\n")
+  run FileSystem.writeFile(&stdPlanFile, Bytes.asSlice(&updatedStdPlan))
+  let afterStdEdit = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterStdEdit {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "editing a transitive stdlib module invalidates plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "edited stdlib module evaluates cleanly")
+    }
+  }
+
+  // (f) Switching `--stdlib` from stdlibA to stdlibB invalidates cache via key.
+  let afterStdSwitch = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibB),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterStdSwitch {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "switching --stdlib from A to B misses cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "stdlibB evaluates cleanly")
+    }
+  }
+
+  // (g) Editing `compositions.json` invalidates cache.
+  run FileSystem.writeFile(&run Path.join(&stdlibA, "compositions.json"), b"{ }\n")
+  let afterCompEdit = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterCompEdit {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "editing compositions.json invalidates plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "edited compositions.json evaluates cleanly")
+    }
+  }
+
+  // (h) Editing sealed-operator catalog (`intrinsic/operators.silk`) invalidates cache.
+  run FileSystem.writeFile(&run Path.join(&stdlibA, "intrinsic/operators.silk"), b"// operators v2\n")
+  let afterSealedEdit = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterSealedEdit {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "editing sealed-operator catalog invalidates plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "edited sealed-operator catalog evaluates cleanly")
+    }
+  }
+
+  // (i) Changing target / libc / InitialProfile invalidates cache.
+  let afterDebugProfile = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profileDebug,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterDebugProfile {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "changing InitialProfile (debug) misses plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "debug profile evaluates cleanly")
+    }
+  }
+  let afterTargetLibc = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profileLinux,
+    &targetLinux,
+    b"gnu",
+    List<Supplied>.make(),
+    &plansDir,
+  )
+  match move afterTargetLibc {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "changing target and libc misses plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "linux target/libc evaluates cleanly")
+    }
+  }
+
+  // (j) Changing planBinding value, provenance, and tier each produce distinct cache keys.
+  let mut bind1 = List<Supplied>.make()
+  run List<Supplied>.append(
+    &mut bind1,
+    run makeIntBinding(pkgId, b"build.silk", b"MODE", b"2", Provenance.Literal, Tier.Project),
+  )
+  let evalBind1 = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    move bind1,
+    &plansDir,
+  )
+  match move evalBind1 {
+    PlanEvaluation.Planned { plan, cached } => {
+      let flag = run singleFlagOf(&plan)
+      run Testing.expect(
+        !cached && match &flag {
+          Option<String>.Some { value } => value.view() == "mode-2"
+          Option<String>.None => false
+        },
+        "binding value=2 evaluates cold with updated plan",
+      )
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "literal Project binding evaluates cleanly")
+    }
+  }
+
+  let mut bindOverride = List<Supplied>.make()
+  run List<Supplied>.append(
+    &mut bindOverride,
+    run makeIntBinding(pkgId, b"build.silk", b"MODE", b"2", Provenance.Literal, Tier.Override),
+  )
+  let evalBindOverride = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    move bindOverride,
+    &plansDir,
+  )
+  match move evalBindOverride {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "changing binding tier (Project -> Override) misses plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "Override binding evaluates cleanly")
+    }
+  }
+
+  let mut bindTranslated = List<Supplied>.make()
+  run List<Supplied>.append(
+    &mut bindTranslated,
+    run makeIntBinding(
+      pkgId,
+      b"build.silk",
+      b"MODE",
+      b"2",
+      Provenance.TranslatedPublic { translator: run Bytes.copy(b"cli-v1") },
+      Tier.Project,
+    ),
+  )
+  let evalBindTranslated = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    move bindTranslated,
+    &plansDir,
+  )
+  match move evalBindTranslated {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "changing binding provenance (Literal -> TranslatedPublic) misses plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "TranslatedPublic binding evaluates cleanly")
+    }
+  }
+
+  let mut bindTranslated2 = List<Supplied>.make()
+  run List<Supplied>.append(
+    &mut bindTranslated2,
+    run makeIntBinding(
+      pkgId,
+      b"build.silk",
+      b"MODE",
+      b"2",
+      Provenance.TranslatedPublic { translator: run Bytes.copy(b"cli-v2") },
+      Tier.Project,
+    ),
+  )
+  let evalBindTranslated2 = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    move bindTranslated2,
+    &plansDir,
+  )
+  match move evalBindTranslated2 {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "changing TranslatedPublic translator identity misses plan cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "second TranslatedPublic binding evaluates cleanly")
+    }
+  }
+
+  // Verify `standardLibrary = None` sentinel produces a distinct key from `Some`.
+  let keyWithStd = run PlanCacheCodec.planCacheKey(
+    b"stamp",
+    &Option<Path>.some(run Path.fromBytes(Path.rawBytes(&stdlibA))),
+    &pkgDir,
+    pkgId,
+    &targetDarwin,
+    b"system",
+    &profile1,
+    &[],
+    ContentHash.of(buildV1),
+  )
+  let keyWithoutStd = run PlanCacheCodec.planCacheKey(
+    b"stamp",
+    &Option<Path>.none(),
+    &pkgDir,
+    pkgId,
+    &targetDarwin,
+    b"system",
+    &profile1,
+    &[],
+    ContentHash.of(buildV1),
+  )
+  let distinctStdKey = match keyWithStd {
+    Option<ContentHash>.Some { value: a } => match keyWithoutStd {
+      Option<ContentHash>.Some { value: b } => !ContentHash.equals(a, b)
+      Option<ContentHash>.None => false
+    }
+    Option<ContentHash>.None => false
+  }
+  run Testing.expect(distinctStdKey, "standardLibrary None sentinel differs from Some path in cache key")
+
+  // (k) Prohibited provenance (`Secret`, `PhysicalSupply`, `Runtime`) bypasses cache, returns
+  //     Refused, and writes ZERO files into a clean `.plans/` directory.
+  let isolatedPlans = run Path.join(root, "steps-isolated/.plans")
+  let prohibited = [Provenance.Secret, Provenance.PhysicalSupply, Provenance.Runtime]
+  let mut pAt = usize.ZERO
+  while pAt < prohibited.length {
+    let prov = match &prohibited[pAt] {
+      Provenance.Secret => Provenance.Secret
+      Provenance.PhysicalSupply => Provenance.PhysicalSupply
+      _ => Provenance.Runtime
+    }
+    let mut badBind = List<Supplied>.make()
+    run List<Supplied>.append(
+      &mut badBind,
+      run makeIntBinding(pkgId, b"build.silk", b"MODE", b"2", move prov, Tier.Project),
+    )
+    let keyAttempt = run PlanCacheCodec.planCacheKey(
+      b"stamp",
+      &Option<Path>.some(run Path.fromBytes(Path.rawBytes(&stdlibA))),
+      &pkgDir,
+      pkgId,
+      &targetDarwin,
+      b"system",
+      &profile1,
+      List<Supplied>.asSlice(&badBind),
+      ContentHash.of(buildV1),
+    )
+    run Testing.expect(keyAttempt.isNone(), "planCacheKey returns None for prohibited provenance")
+    let res = run evalPlan(
+      &buildFile,
+      &pkgDir,
+      pkgId,
+      Option<&Path>.some(&stdlibA),
+      &profile1,
+      &targetDarwin,
+      b"system",
+      move badBind,
+      &isolatedPlans,
+    )
+    let refused = match move res {
+      PlanEvaluation.Refused { .. } => true
+      PlanEvaluation.Planned { .. } => false
+    }
+    run Testing.expect(refused, "prohibited provenance is refused normally")
+    pAt = pAt + usize.ONE
+  }
+  let isolatedAfterProv = run countFiles(&isolatedPlans)
+  run Testing.expect(
+    isolatedAfterProv == usize.ZERO,
+    "prohibited provenance never writes to .plans/",
+  )
+
+  // (l) `Refused` plans (missing PLAN / wrong type) are never cached.
+  let badPkg = run Path.join(root, "bad-pkg")
+  run FileSystem.createDirectoriesRecursively(&badPkg)
+  let badBuild = run Path.join(&badPkg, "build.silk")
+  run FileSystem.writeFile(&badBuild, b"pub const OTHER: i32 = 1\n")
+  let badRes = run evalPlan(
+    &badBuild,
+    &badPkg,
+    b"bad@0.1.0",
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &isolatedPlans,
+  )
+  let badRefused = match move badRes {
+    PlanEvaluation.Refused { .. } => true
+    PlanEvaluation.Planned { .. } => false
+  }
+  let isolatedAfterRefused = run countFiles(&isolatedPlans)
+  run Testing.expect(
+    badRefused && isolatedAfterRefused == usize.ZERO,
+    "Refused build.silk is never cached in .plans/",
+  )
+
+  // (m) APFS / case-insensitive volume: case-only rename of sibling `helper.silk -> Helper.silk`
+  //     invalidates cache and refuses, while case-only rename of entry `build.silk -> BUILD.SILK`
+  //     still hits cache cleanly without permanently missing.
+  if run isCaseInsensitiveVolume(root) {
+    let casePlans = run Path.join(root, "steps-case/.plans")
+    let warmCase = run evalPlan(
+      &buildFile,
+      &pkgDir,
+      pkgId,
+      Option<&Path>.some(&stdlibA),
+      &profile1,
+      &targetDarwin,
+      b"system",
+      List<Supplied>.make(),
+      &casePlans,
+    )
+    match move warmCase {
+      PlanEvaluation.Planned { cached, .. } => {
+        run Testing.expect(!cached, "initial case test populates cache")
+      }
+      PlanEvaluation.Refused { .. } => {
+        run Testing.expect(false, "initial case test evaluates cleanly")
+      }
+    }
+    let upperHelper = run Path.join(&pkgDir, "Helper.silk")
+    run Testing.expect(
+      run HostRename.renameEntry(&helperFile, &upperHelper),
+      "rename helper.silk to Helper.silk succeeds",
+    )
+    let afterHelperRename = run evalPlan(
+      &buildFile,
+      &pkgDir,
+      pkgId,
+      Option<&Path>.some(&stdlibA),
+      &profile1,
+      &targetDarwin,
+      b"system",
+      List<Supplied>.make(),
+      &casePlans,
+    )
+    let helperRenameRefused = match move afterHelperRename {
+      PlanEvaluation.Refused { .. } => true
+      PlanEvaluation.Planned { .. } => false
+    }
+    run Testing.expect(
+      helperRenameRefused,
+      "APFS case-only rename helper.silk -> Helper.silk misses plan cache and refuses",
+    )
+    run Testing.expect(
+      run HostRename.renameEntry(&upperHelper, &helperFile),
+      "restore helper.silk succeeds",
+    )
+
+    // Entry file case-variant (`BUILD.SILK`) is exempt from case check so it hits cache cleanly.
+    let upperBuild = run Path.join(&pkgDir, "BUILD.SILK")
+    run Testing.expect(
+      run HostRename.renameEntry(&buildFile, &upperBuild),
+      "rename build.silk to BUILD.SILK succeeds",
+    )
+    let afterEntryRename = run evalPlan(
+      &buildFile,
+      &pkgDir,
+      pkgId,
+      Option<&Path>.some(&stdlibA),
+      &profile1,
+      &targetDarwin,
+      b"system",
+      List<Supplied>.make(),
+      &casePlans,
+    )
+    match move afterEntryRename {
+      PlanEvaluation.Planned { cached, .. } => {
+        run Testing.expect(
+          cached,
+          "APFS case-variant entry file BUILD.SILK stays exempt and hits plan cache",
+        )
+      }
+      PlanEvaluation.Refused { .. } => {
+        run Testing.expect(false, "case-variant entry file BUILD.SILK evaluates cleanly")
+      }
+    }
+    run Testing.expect(
+      run HostRename.renameEntry(&upperBuild, &buildFile),
+      "restore build.silk succeeds",
+    )
+  }
+
+  // (n) Corrupt `.plans/<hex>` file on disk misses cleanly and overwrites with valid entry.
+  let corruptPlans = run Path.join(root, "steps-corrupt/.plans")
+  let c1 = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &corruptPlans,
+  )
+  match move c1 {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "initial eval populates corruptPlans")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "initial corruptPlans eval succeeds")
+    }
+  }
+  let entries = run FileSystem.listDirectory(&corruptPlans)
+  let entrySlice = List<DirectoryEntry>.asSlice(&entries)
+  run Testing.expect(entrySlice.length == usize.ONE, "one plan cache file exists before corruption")
+  let planFile = &entrySlice[usize.ZERO].path
+  run FileSystem.writeFile(planFile, b"corrupt-plan-bytes-0123456789")
+  let c2 = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &corruptPlans,
+  )
+  match move c2 {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(!cached, "corrupt .plans/ entry gracefully misses cache")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "cold fallback after corrupt .plans/ succeeds")
+    }
+  }
+  let c3 = run evalPlan(
+    &buildFile,
+    &pkgDir,
+    pkgId,
+    Option<&Path>.some(&stdlibA),
+    &profile1,
+    &targetDarwin,
+    b"system",
+    List<Supplied>.make(),
+    &corruptPlans,
+  )
+  match move c3 {
+    PlanEvaluation.Planned { cached, .. } => {
+      run Testing.expect(cached, "overwritten .plans/ entry hits cache on next eval")
+    }
+    PlanEvaluation.Refused { .. } => {
+      run Testing.expect(false, "cached eval after self-heal succeeds")
+    }
+  }
+
+  // (o) Corrupt `.plans/<hex>` file on disk misses cleanly and overwrites with valid entry.
+}
+
+effect fn openPlanCacheClaims(root: &Path) -> ()
+  ! AssertionError<'static>
+    | FileError
+    | HostInputError
+    | ProfileProblem
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types | &mut HostInput | &mut ChildProcess {
+  let stdlibA = run Path.join(root, "stdlib-a")
+  run writeSyntheticStdlib(&stdlibA, b"std-a")
+
+  // End-to-end `Analyses.open` across two packages (`e2e-app` -> `e2e-dep`, both with
+  // `build.silk` so `openWithRoots` exercises shared `SourceSnapshot` + `ImportSummaries`) in
+  // shared mode (`<sharedSteps>/.plans/`) and workspace mode (`build/steps/.plans/`), verifying
+  // generated module execution and `CacheGc.touchIfStale`.
+  let depDir = run Path.join(root, "e2e-dep")
+  run FileSystem.createDirectoriesRecursively(&depDir)
+  run FileSystem.writeFile(
+    &run Path.join(&depDir, "silk.toml"),
+    b"[package]\nname = \"e2edep\"\nversion = \"0.1.0\"\nsource = \".\"\nexports = [\"Dep\"]\nsilk-version = \"0.0.0\"\n",
+  )
+  run FileSystem.writeFile(
+    &run Path.join(&depDir, "dep_gen_src.silk"),
+    b"pub const D: i32 = 10\n",
+  )
+  run FileSystem.writeFile(
+    &run Path.join(&depDir, "build.silk"),
+    b"""import silk.build.plan { Plan, singleSourceModule }
+
+pub const PLAN: Plan = singleSourceModule("dep_gen", "dep_gen_src.silk")
+""",
+  )
+  run FileSystem.writeFile(
+    &run Path.join(&depDir, "Dep.silk"),
+    b"import dep_gen\npub fn val() -> i32 { return dep_gen.D }\n",
+  )
+
+  let appDir = run Path.join(root, "e2e-app")
+  run FileSystem.createDirectoriesRecursively(&appDir)
+  let appManifest = run Path.join(&appDir, "silk.toml")
+  let appMain = run Path.join(&appDir, "main.silk")
+  let appBuild = run Path.join(&appDir, "build.silk")
+  run FileSystem.writeFile(
+    &appManifest,
+    b"[package]\nname = \"e2e\"\nversion = \"0.1.0\"\nsource = \".\"\nsilk-version = \"0.0.0\"\n\n[dependencies]\ne2edep = { path = \"../e2e-dep\" }\n",
+  )
+  run FileSystem.writeFile(
+    &run Path.join(&appDir, "gen_src.silk"),
+    b"pub const N: i32 = 42\n",
+  )
+  run FileSystem.writeFile(
+    &appBuild,
+    b"""import silk.build.plan { Plan, singleSourceModule }
+
+pub const PLAN: Plan = singleSourceModule("gen", "gen_src.silk")
+""",
+  )
+  run FileSystem.writeFile(
+    &appMain,
+    b"import gen\nimport e2edep.Dep\npub fn answer() -> i32 { return gen.N + Dep.val() }\n",
+  )
+  let mut libProfileInput = ProfileInput.make()
+  libProfileInput.target = Option<Bytes>.some(run Bytes.copy(b"aarch64-apple-darwin"))
+  libProfileInput.libc = Option<Bytes>.some(run Bytes.copy(b"system"))
+  libProfileInput.artifact = Option<Bytes>.some(run Bytes.copy(b"object"))
+  let libProfile = run InitialProfile.freeze(&libProfileInput)
+
+  // Shared mode: writes under `<sharedSteps>/.plans/`.
+  let sharedStepsDir = run Path.join(root, "shared-steps")
+  let open1 = run Analyses.open(
+    &appMain,
+    Option<&Path>.some(&appManifest),
+    Option<Path>.some(run Path.fromBytes(Path.rawBytes(&stdlibA))),
+    Option<&Path>.none(),
+    &libProfile,
+    List<Supplied>.make(),
+    false,
+    StoreMode.Transient,
+    Option<&[u8]>.none(),
+    Option<ImportSummaries>.none(),
+    Option<SourceSnapshot>.none(),
+    Option<&Definition>.none(),
+    false,
+    false,
+    Versions.Unchecked,
+    Option<&Path>.some(&sharedStepsDir),
+  )
+  match move open1 {
+    Opened.Ready { analysis } => {
+      run Testing.expect(
+        ModuleSourceFiles.hasGenerated(&analysis.sources),
+        "Analyses.open cold run executes plan and adds generated module",
+      )
+    }
+    _ => {
+      run Testing.expect(false, "Analyses.open cold run succeeds")
+    }
+  }
+  let sharedPlans = run Path.join(&sharedStepsDir, ".plans")
+  let sharedEntries = run FileSystem.listDirectory(&sharedPlans)
+  let sharedSlice = List<DirectoryEntry>.asSlice(&sharedEntries)
+  run Testing.expect(
+    sharedSlice.length == 2,
+    "Analyses.open writes plan caches for both root and dependency packages under <sharedSteps>/.plans/",
+  )
+
+  // Age the `.plans/<hex>` entry past the 900s touch interval and verify second open refreshes it.
+  if let Option<i64>.Some { value: now } = run CacheGc.nowSeconds() {
+    let planEntryPath = &sharedSlice[usize.ZERO].path
+    let _aged = run FileTime.setModifiedSeconds(planEntryPath, now - 1800)
+    let open2 = run Analyses.open(
+      &appMain,
+      Option<&Path>.some(&appManifest),
+      Option<Path>.some(run Path.fromBytes(Path.rawBytes(&stdlibA))),
+      Option<&Path>.none(),
+      &libProfile,
+      List<Supplied>.make(),
+      false,
+      StoreMode.Transient,
+      Option<&[u8]>.none(),
+      Option<ImportSummaries>.none(),
+      Option<SourceSnapshot>.none(),
+      Option<&Definition>.none(),
+      false,
+      false,
+      Versions.Unchecked,
+      Option<&Path>.some(&sharedStepsDir),
+    )
+    match move open2 {
+      Opened.Ready { analysis } => {
+        run Testing.expect(
+          ModuleSourceFiles.hasGenerated(&analysis.sources),
+          "Analyses.open warm run executes cached plan and adds generated module",
+        )
+      }
+      _ => {
+        run Testing.expect(false, "Analyses.open warm run succeeds")
+      }
+    }
+    let refreshed = match run FileTime.modifiedSeconds(planEntryPath) {
+      Option<i64>.Some { value } => value
+      Option<i64>.None => 0
+    }
+    run Testing.expect(
+      refreshed >= now - 5,
+      "plan cache hit refreshes aged .plans/ file mtime via CacheGc.touchIfStale",
+    )
+  }
+
+  // Workspace mode (`sharedSteps = None`): writes under `<outputRoot>/steps/.plans/`.
+  let openWs = run Analyses.open(
+    &appMain,
+    Option<&Path>.some(&appManifest),
+    Option<Path>.some(run Path.fromBytes(Path.rawBytes(&stdlibA))),
+    Option<&Path>.none(),
+    &libProfile,
+    List<Supplied>.make(),
+    false,
+    StoreMode.Transient,
+    Option<&[u8]>.none(),
+    Option<ImportSummaries>.none(),
+    Option<SourceSnapshot>.none(),
+    Option<&Definition>.none(),
+    false,
+    false,
+    Versions.Unchecked,
+    Option<&Path>.none(),
+  )
+  match move openWs {
+    Opened.Ready { analysis } => {
+      run Testing.expect(
+        ModuleSourceFiles.hasGenerated(&analysis.sources),
+        "Analyses.open workspace mode executes plan cleanly",
+      )
+    }
+    _ => {
+      run Testing.expect(false, "Analyses.open workspace mode succeeds")
+    }
+  }
+  let wsPlans = run Path.join(&appDir, "build/steps/.plans")
+  let wsPlanCount = run countFiles(&wsPlans)
+  run Testing.expect(
+    wsPlanCount == 2,
+    "Analyses.open workspace mode writes plan caches for both packages under <outputRoot>/steps/.plans/",
+  )
+}
+
+struct EmptyHost {}
+
+impl HostInput for EmptyHost {
+  effect fn argumentCount(self: &mut Self) -> usize
+    ! HostInputError {
+    return usize.ZERO
+  }
+
+  effect fn argument(self: &mut Self, index: usize) -> Option<Bytes>
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    drop index
+    return Option<Bytes>.none()
+  }
+
+  effect fn workingDirectory(self: &mut Self) -> Bytes
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    return run Bytes.copy(b"/tmp")
+  }
+
+  effect fn variableNames(self: &mut Self) -> List<Bytes>
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    return List<Bytes>.make()
+  }
+
+  effect fn variable(self: &mut Self, name: &[u8]) -> Option<Bytes>
+    ! HostInputError | OutOfMemoryError
+    ? &mut Allocator {
+    drop name
+    return Option<Bytes>.none()
+  }
+}
+
+effect fn exerciseInvalidation() -> ()
+  ! AssertionError<'static>
+    | FileError
+    | HostInputError
+    | ProfileProblem
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types | &mut HostInput | &mut ChildProcess {
+  let parent = run Path.make(temporaryParent())
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-plan-cache-case")
+  return run Effect.ensuring(planInvalidationClaims(&temporary.path), cleanup(&temporary.path))
+}
+
+effect fn exerciseOpenPlanCache() -> ()
+  ! AssertionError<'static>
+    | FileError
+    | HostInputError
+    | ProfileProblem
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types | &mut HostInput | &mut ChildProcess {
+  let parent = run Path.make(temporaryParent())
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-plan-open-case")
+  return run Effect.ensuring(openPlanCacheClaims(&temporary.path), cleanup(&temporary.path))
+}
+
+test effect fn planCacheCodecRoundTripAndCorruption() -> ()
+  ! AssertionError<'static> | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run codecClaims() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn evaluatePlanCacheInvalidationAndProvenance() -> ()
+  ! AssertionError<'static>
+    | FileError
+    | HostInputError
+    | ProfileProblem
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut types = TypeTable.make()
+  let mut hostInput = EmptyHost {}
+  let mut childProcess = OsChildProcess.make()
+  return run exerciseInvalidation()
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Types>(&mut types)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+    |> Effect.provideMut<ChildProcess>(&mut childProcess)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn analysesOpenPlanCacheSharedAndWorkspace() -> ()
+  ! AssertionError<'static>
+    | FileError
+    | HostInputError
+    | ProfileProblem
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut types = TypeTable.make()
+  let mut hostInput = EmptyHost {}
+  let mut childProcess = OsChildProcess.make()
+  return run exerciseOpenPlanCache()
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Types>(&mut types)
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+    |> Effect.provideMut<ChildProcess>(&mut childProcess)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
