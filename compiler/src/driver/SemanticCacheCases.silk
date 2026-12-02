@@ -1,0 +1,951 @@
+//! End-to-end semantic build cache delta publishing (`FORMAT 19` + `kind == 9` active packs),
+//! check compaction preservation, sibling borrow after body-changing deltas, cold build over
+//! check-only base, and failure-injected `NotPublished` prune protection in workspace and shared
+//! cache modes.
+
+import backend.CodegenUnits { CodegenUnit }
+import driver.SemanticCache as SemanticCache { CacheFile, Chain, Prefetch, PublishOutcome }
+import semantic.ModuleId { InvalidModulePath, ModuleId }
+import semantic.FinalProfile { FinalProfile }
+import semantic.Query { Cycle }
+import semantic.Semantic { BackendBuild, Request, Semantic, staticClosureNodes }
+import semantic.SemanticCaseSupport { module, present }
+import semantic.SourceIndex { RevisionMismatch }
+import semantic.SourceRevision { Revision }
+import semantic.Target { Id as TargetId, Target as MachineTarget }
+import semantic.Types { TypeTable, Types }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.usize
+import silk.system.filesystem {
+  AtomicWriteError,
+  DirectoryEntry,
+  DirectoryInfo,
+  Durability,
+  FileError,
+  FileInfo,
+  FileSystem,
+  Path,
+  PublicationPolicy,
+}
+import silk.system.filesystem_native { OsFileSystem }
+import silk.testing.testing { AssertionError, Testing }
+
+static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+  import driver.MachODebug { DebugLineMap as MachODebugLineMap }
+  import driver.MachOIncremental
+  import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
+  import driver.MachOInput { LinkError as NativeLinkError }
+  import driver.MachOLink { LinkOptions as MachOLinkOptions }
+  import silk.system.child_process { ChildProcess, ProcessError }
+  import silk.system.child_process_native { OsChildProcess }
+} else {
+  static if Intrinsic.targetOperatingSystem() == "linux" && Intrinsic.targetArchitecture() == "x86_64" {
+    import driver.ElfDebug { DebugLineMap as ElfDebugLineMap }
+    import driver.ElfIncremental
+    import driver.ElfIncremental { IncrementalResult as ElfIncrementalResult }
+    import driver.ElfInput { LinkError as NativeLinkError }
+    import driver.ElfLink { LinkOptions as ElfLinkOptions }
+    import driver.WasmNames { FunctionNames }
+    import silk.system.child_process { ChildProcess, ProcessError }
+    import silk.system.child_process_native { OsChildProcess }
+  }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  if text.length < prefix.length {
+    return false
+  }
+  return same(Slice.view<u8>(text, usize.ZERO, prefix.length), prefix)
+}
+
+fn endsWith(text: &[u8], suffix: &[u8]) -> bool {
+  if text.length < suffix.length {
+    return false
+  }
+  return same(Slice.view<u8>(text, text.length - suffix.length, suffix.length), suffix)
+}
+
+fn basename(path: &[u8]) -> &[u8] {
+  let mut at = path.length
+  while at > usize.ZERO {
+    at = at - usize.ONE
+    if path[at] == 47 || path[at] == 92 {
+      return Slice.view<u8>(path, at + usize.ONE, path.length - at - usize.ONE)
+    }
+  }
+  return path
+}
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    return "/private/tmp"
+  } else {
+    return "/tmp"
+  }
+}
+
+fn hostTargetId() -> TargetId {
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    return TargetId.Aarch64AppleDarwin
+  } else {
+    return TargetId.X8664UnknownLinuxGnu
+  }
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  drop error
+  return ()
+}
+
+effect fn cleanupDir(path: &Path) -> ()
+  ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+fn runtimeSource() -> string<'static> {
+  return "import Intrinsic.application\nexport \"C\" fn enter(count: i32, values: ?[*]const u8) -> i32 as \"main\" { return application.answer() }\n"
+}
+
+fn helperSource(value: i32) -> string<'static> {
+  if value == 1 {
+    return "pub fn value() -> i32 {\n  return 1\n}\n"
+  }
+  if value == 2 {
+    return "pub fn value() -> i32 {\n  return 2\n}\n"
+  }
+  return "pub fn value() -> i32 {\n  return 3\n}\n"
+}
+
+fn appSource(sibling: bool) -> string<'static> {
+  if sibling {
+    return "import helper { value }\npub fn answer() -> i32 {\n  let v = value()\n  return v\n}\n"
+  }
+  return "import helper { value }\npub fn answer() -> i32 {\n  return value()\n}\n"
+}
+
+fn noteSource(step: usize) -> string<'static> {
+  if step == 0 { return "pub fn tag() -> i32 { return 10 }\n" }
+  if step == 1 { return "pub fn tag() -> i32 { return 11 }\n" }
+  if step == 2 { return "pub fn tag() -> i32 { return 12 }\n" }
+  if step == 3 { return "pub fn tag() -> i32 { return 13 }\n" }
+  if step == 4 { return "pub fn tag() -> i32 { return 14 }\n" }
+  if step == 5 { return "pub fn tag() -> i32 { return 15 }\n" }
+  if step == 6 { return "pub fn tag() -> i32 { return 16 }\n" }
+  if step == 7 { return "pub fn tag() -> i32 { return 17 }\n" }
+  if step == 8 { return "pub fn tag() -> i32 { return 18 }\n" }
+  return "pub fn tag() -> i32 { return 19 }\n"
+}
+
+// Finds the `semantic-<32hex>` manifest path inside `cacheDir`, if present.
+effect fn findManifestPath(cacheDir: &Path) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = match move run Effect.result(FileSystem.listDirectory(cacheDir)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let listed = List<DirectoryEntry>.asSlice(&entries)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let name = basename(Path.rawBytes(&listed[at].path))
+    if startsWith(name, b"semantic-") && name.length == 41 {
+      if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: found
+      } = move run Effect.result(Path.fromBytes(Path.rawBytes(&listed[at].path))) {
+        return Option<Path>.some(move found)
+      }
+    }
+    at = at + usize.ONE
+  }
+  return Option<Path>.none()
+}
+
+effect fn directoryEntryCount(dir: &Path) -> usize
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return match move run Effect.result(FileSystem.listDirectory(dir)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => List<DirectoryEntry>.length(&value)
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        usize.ZERO
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+effect fn hasPacklistFile(dir: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let entries = match move run Effect.result(FileSystem.listDirectory(dir)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return false
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let listed = List<DirectoryEntry>.asSlice(&entries)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if endsWith(Path.rawBytes(&listed[at].path), b".packlist") {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+effect fn linkAndVerifyExit(binPath: &Path, text: &[u8], expectedExit: i32) -> ()
+  ! FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator {
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    let mut opts = MachOLinkOptions.executable()
+    opts.incremental = false
+    opts.identifier = run Bytes.copy(b"semantic_cache_case")
+    let dbg = MachODebugLineMap.make()
+    let linked = match move run Effect.result(MachOIncremental.linkOrPatch(binPath, text, &opts, &dbg)) {
+      Result<MachOIncrementalResult, NativeLinkError | FileError | OutOfMemoryError>.Success { .. } => true
+      Result<MachOIncrementalResult, NativeLinkError | FileError | OutOfMemoryError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        FileError f => { fail move f }
+        NativeLinkError e => {
+          drop e
+          false
+        }
+      }
+    }
+    run Testing.expect(linked, "direct Mach-O link of cached build succeeds")
+    let mut proc = OsChildProcess.make()
+    let code = match move run Effect.result(runBinaryExit(binPath)) |> Effect.provideMut<ChildProcess>(&mut proc) {
+      Result<i32, ProcessError | OutOfMemoryError>.Success { value } => value
+      Result<i32, ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        ProcessError e => {
+          drop e
+          0 - 1
+        }
+      }
+    }
+    run Testing.expect(code == expectedExit, "linked Mach-O binary executes with the expected return value")
+  } else {
+    static if Intrinsic.targetOperatingSystem() == "linux" && Intrinsic.targetArchitecture() == "x86_64" {
+      let mut opts = ElfLinkOptions.executable()
+      opts.incremental = false
+      opts.includeStart = true
+      let names = FunctionNames.make()
+      let dbg = ElfDebugLineMap.make()
+      let linked = match move run Effect.result(ElfIncremental.linkOrPatch(binPath, text, &opts, &names, &dbg)) {
+        Result<ElfIncrementalResult, NativeLinkError | FileError | OutOfMemoryError>.Success { .. } => true
+        Result<ElfIncrementalResult, NativeLinkError | FileError | OutOfMemoryError>.Failure { error } => match move error {
+          OutOfMemoryError oom => { fail move oom }
+          FileError f => { fail move f }
+          _ => false
+        }
+      }
+      run Testing.expect(linked, "direct ELF link of cached build succeeds")
+      let mut proc = OsChildProcess.make()
+      let code = match move run Effect.result(runBinaryExit(binPath)) |> Effect.provideMut<ChildProcess>(&mut proc) {
+        Result<i32, ProcessError | OutOfMemoryError>.Success { value } => value
+        Result<i32, ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+          OutOfMemoryError oom => { fail move oom }
+          ProcessError e => {
+            drop e
+            0 - 1
+          }
+        }
+      }
+      run Testing.expect(code == expectedExit, "linked ELF binary executes with the expected return value")
+    } else {
+      drop binPath
+      drop expectedExit
+      run Testing.expect(text.length > usize.ZERO, "cached build emits direct backend bytes")
+    }
+  }
+}
+
+static if (Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64")
+  || (Intrinsic.targetOperatingSystem() == "linux" && Intrinsic.targetArchitecture() == "x86_64") {
+  effect fn runBinaryExit(binPath: &Path) -> i32
+    ! ProcessError | OutOfMemoryError
+    ? &mut ChildProcess | &mut Allocator {
+    let req = run ChildProcess.request(binPath)
+    let outcome = run ChildProcess.submit(&req)
+    return Option<i32>.unwrapOr(ChildProcess.exitCode(&outcome), -1)
+  }
+}
+
+struct BuildStepResult {
+  outcome: PublishOutcome,
+  text: Bytes,
+  hadBuild: bool,
+  allStored: bool,
+  unitCount: usize,
+  firstUnitDigestHigh: u64,
+}
+
+effect fn runCachedBuild(
+  cacheDir: &Path,
+  sharedPacks: Option<&Path>,
+  runtimeMarkers: &[Path],
+  rememberDirs: &[Path],
+  helperVal: i32,
+  noteStep: usize,
+  siblingApp: bool,
+  usePrefetch: bool,
+) -> BuildStepResult
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let rtMod = run module("runtime.silk")
+  let helperMod = run module("helper.silk")
+  let noteMod = run module("note.silk")
+  let appMod = run module(if siblingApp { "app_b.silk" } else { "app_a.silk" })
+  let mut rev = run Revision.publish(&Revision.make(), &rtMod, &run present(runtimeSource()))
+  rev = run Revision.publish(&rev, &helperMod, &run present(helperSource(helperVal)))
+  rev = run Revision.publish(&rev, &noteMod, &run present(noteSource(noteStep)))
+  rev = run Revision.publish(&rev, &appMod, &run present(appSource(siblingApp)))
+
+  let mut store = Semantic.cached(move rev, MachineTarget.forId(hostTargetId()), Option<FinalProfile>.none())
+  Semantic.selectDirect(&mut store, true, false, false)
+  let mut req = Request.forApplication(ModuleId.copy(&appMod))
+  let prefetched = if usePrefetch {
+    run SemanticCache.prefetch(cacheDir, true, b"test-profile", sharedPacks)
+  } else {
+    Option<Prefetch>.none()
+  }
+  let file = match move run SemanticCache.openPrefetched(
+    &mut store,
+    &req,
+    cacheDir,
+    b"compiler-test-1",
+    false,
+    true,
+    move prefetched,
+    &[],
+    runtimeMarkers,
+    sharedPacks,
+    4,
+  ) {
+    Option<CacheFile>.Some { value } => move value
+    Option<CacheFile>.None => {
+      run Testing.expect(false, "SemanticCache.openPrefetched succeeds for build")
+      return BuildStepResult {
+        outcome: PublishOutcome.NotPublished,
+        text: Bytes.make(),
+        hadBuild: false,
+        allStored: false,
+        unitCount: usize.ZERO,
+        firstUnitDigestHigh: 0,
+      }
+    }
+  }
+  let hadBuild = file.adopted.hadBuild
+  let roots: [ModuleId; 4] = [
+    ModuleId.copy(&rtMod),
+    ModuleId.copy(&helperMod),
+    ModuleId.copy(&noteMod),
+    ModuleId.copy(&appMod),
+  ]
+  let built = run Semantic.buildArtifact(
+    &mut store,
+    &mut req,
+    Option<&ModuleId>.some(&rtMod),
+    &roots,
+    &roots,
+    staticClosureNodes,
+  )
+  match move built {
+    BackendBuild.Module { text, units, .. } => {
+      let unitSlice = List<CodegenUnit>.asSlice(&units)
+      let mut allStored = unitSlice.length > usize.ZERO
+      let mut ui = usize.ZERO
+      while ui < unitSlice.length {
+        if !unitSlice[ui].stored {
+          allStored = false
+        }
+        ui = ui + usize.ONE
+      }
+      let firstHigh = if unitSlice.length > usize.ZERO { unitSlice[0].digest.high } else { 0 }
+      if SemanticCache.isShared(&file) {
+        run SemanticCache.storePacks(&file, &store, unitSlice)
+      }
+      let outcome = run SemanticCache.saveBuilt(&mut store, &file, Option<&[CodegenUnit]>.some(unitSlice))
+      if rememberDirs.length > usize.ZERO {
+        run SemanticCache.rememberBuild(&file, rememberDirs)
+        run SemanticCache.rememberCheck(&file, rememberDirs)
+      }
+      return BuildStepResult {
+        outcome: outcome,
+        text: move text,
+        hadBuild: hadBuild,
+        allStored: allStored,
+        unitCount: unitSlice.length,
+        firstUnitDigestHigh: firstHigh,
+      }
+    }
+    _ => {
+      run Testing.expect(false, "cached direct build succeeds cleanly")
+      return BuildStepResult {
+        outcome: PublishOutcome.NotPublished,
+        text: Bytes.make(),
+        hadBuild: hadBuild,
+        allStored: false,
+        unitCount: usize.ZERO,
+        firstUnitDigestHigh: 0,
+      }
+    }
+  }
+}
+
+effect fn runCachedCheck(
+  cacheDir: &Path,
+  sharedPacks: Option<&Path>,
+  helperVal: i32,
+  noteStep: usize,
+) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let rtMod = run module("runtime.silk")
+  let helperMod = run module("helper.silk")
+  let noteMod = run module("note.silk")
+  let appMod = run module("app_a.silk")
+  let mut rev = run Revision.publish(&Revision.make(), &rtMod, &run present(runtimeSource()))
+  rev = run Revision.publish(&rev, &helperMod, &run present(helperSource(helperVal)))
+  rev = run Revision.publish(&rev, &noteMod, &run present(noteSource(noteStep)))
+  rev = run Revision.publish(&rev, &appMod, &run present(appSource(false)))
+
+  let mut store = Semantic.cached(move rev, MachineTarget.forId(hostTargetId()), Option<FinalProfile>.none())
+  let mut req = Request.forApplication(ModuleId.copy(&appMod))
+  let file = match move run SemanticCache.open(
+    &mut store,
+    &req,
+    cacheDir,
+    b"compiler-test-1",
+    false,
+    false,
+    sharedPacks,
+    4,
+  ) {
+    Option<CacheFile>.Some { value } => move value
+    Option<CacheFile>.None => {
+      run Testing.expect(false, "SemanticCache.open succeeds for check")
+      return ()
+    }
+  }
+  drop run Semantic.checkModule(&mut store, &mut req, &rtMod, &Option<ModuleId>.some(ModuleId.copy(&rtMod)))
+  drop run Semantic.checkModule(&mut store, &mut req, &helperMod, &Option<ModuleId>.some(ModuleId.copy(&rtMod)))
+  drop run Semantic.checkModule(&mut store, &mut req, &noteMod, &Option<ModuleId>.some(ModuleId.copy(&rtMod)))
+  drop run Semantic.checkModule(&mut store, &mut req, &appMod, &Option<ModuleId>.some(ModuleId.copy(&rtMod)))
+  run SemanticCache.save(&mut store, &file)
+}
+
+effect fn editRevertAndCheckCompaction(root: &Path, shared: bool) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let label = if shared { "shared" } else { "workspace" }
+  let modeRoot = run Path.join(root, label)
+  let cacheDir = if shared {
+    run Path.join(&modeRoot, "semantic/comp-1/scopes/app-0123456789abcdef")
+  } else {
+    run Path.join(&modeRoot, "app/comp-1")
+  }
+  let sharedPacksPath = run Path.join(&modeRoot, "semantic/comp-1/packs")
+  let sharedPacks = if shared { Option<&Path>.some(&sharedPacksPath) } else { Option<&Path>.none() }
+  let binPath = run Path.join(&modeRoot, "prog")
+
+  // 1. Base build: return 1 -> PublishedBase, executes and returns 1.
+  let b1 = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 1, usize.ZERO, false, true)
+  run Testing.expect(b1.outcome == PublishOutcome.PublishedBase, "initial build publishes a compacted base")
+  run linkAndVerifyExit(&binPath, Bytes.asSlice(&b1.text), 1)
+  if shared {
+    run Testing.expect(!run hasPacklistFile(&cacheDir), "shared build creates no mutable .packlist file")
+  }
+
+  let manifest = match move run findManifestPath(&cacheDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      run Testing.expect(false, "cache manifest exists after base build")
+      return ()
+    }
+  }
+  let c1 = match move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      run Testing.expect(false, "chain manifest decodes after base build")
+      return ()
+    }
+  }
+  run Testing.expect(c1.baseGen == 1 && List<u64>.length(&c1.deltas) == usize.ZERO, "base build writes generation 1 with zero deltas")
+
+  // 2. Edit body to return 2 (via prefetch-hit path) -> PublishedDelta (delta 1), executes and returns 2.
+  let b2 = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 2, usize.ZERO, false, true)
+  run Testing.expect(b2.outcome == PublishOutcome.PublishedDelta && b2.hadBuild, "body edit publishes build delta 1")
+  run Testing.expect(!same(Bytes.asSlice(&b1.text), Bytes.asSlice(&b2.text)), "edited body produces updated machine code")
+  run linkAndVerifyExit(&binPath, Bytes.asSlice(&b2.text), 2)
+  let c2 = match move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      run Testing.expect(false, "chain manifest decodes after delta 1")
+      return ()
+    }
+  }
+  run Testing.expect(c2.baseGen == 1 && List<u64>.length(&c2.deltas) == usize.ONE, "delta 1 appends cleanly onto base generation 1")
+  let entriesBeforeNoop = run directoryEntryCount(&cacheDir)
+  let manifestBeforeNoop = run FileSystem.readFile(&manifest)
+
+  // 3. No-op build (return 2 unchanged, non-prefetch path) -> current() == true, NotPublished, zero writes, executes 2.
+  let b3 = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 2, usize.ZERO, false, false)
+  run Testing.expect(
+    b3.outcome == PublishOutcome.NotPublished && b3.hadBuild && b3.allStored,
+    "no-op build after delta reuses every pack and skips save/storePacks",
+  )
+  let entriesAfterNoop = run directoryEntryCount(&cacheDir)
+  let manifestAfterNoop = run FileSystem.readFile(&manifest)
+  run Testing.expect(
+    entriesAfterNoop == entriesBeforeNoop
+      && same(Bytes.asSlice(&manifestAfterNoop), Bytes.asSlice(&manifestBeforeNoop)),
+    "no-op build performs zero writes to cache directory or manifest",
+  )
+  run linkAndVerifyExit(&binPath, Bytes.asSlice(&b3.text), 2)
+
+  // 4. Revert body back to return 1 (via prefetch-hit path) -> PublishedDelta (delta 2), executes and returns 1.
+  let b4 = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 1, usize.ZERO, false, true)
+  run Testing.expect(b4.outcome == PublishOutcome.PublishedDelta && b4.hadBuild, "reverted body publishes build delta 2")
+  run linkAndVerifyExit(&binPath, Bytes.asSlice(&b4.text), 1)
+  let c4 = match move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      run Testing.expect(false, "chain manifest decodes after delta 2")
+      return ()
+    }
+  }
+  run Testing.expect(c4.baseGen == 1 && List<u64>.length(&c4.deltas) == 2, "revert publishes delta 2 without stale replay")
+
+  // 5. No-op build after revert -> NotPublished, executes and returns 1.
+  let b5 = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 1, usize.ZERO, false, true)
+  run Testing.expect(b5.outcome == PublishOutcome.NotPublished && b5.allStored, "no-op build after revert skips writes and reuses packs")
+  run linkAndVerifyExit(&binPath, Bytes.asSlice(&b5.text), 1)
+
+  // 6. Check compaction preserves kind == 9: edit back to return 2 (delta 3), then run enough
+  // check edits on `note.silk` to exceed MAX_DELTAS (8) and trigger a check compaction.
+  let b6 = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 2, usize.ZERO, false, false)
+  run Testing.expect(b6.outcome == PublishOutcome.PublishedDelta, "pre-compaction edit to return 2 writes delta 3")
+  let mut step = usize.ONE
+  let mut compacted = false
+  while step <= 8 && !compacted {
+    run runCachedCheck(&cacheDir, sharedPacks, 2, step)
+    if let Option<Chain>.Some { value: cur } = move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+      if List<u64>.length(&cur.deltas) == usize.ZERO && cur.baseGen > 1 {
+        compacted = true
+      }
+    }
+    step = step + usize.ONE
+  }
+  run Testing.expect(compacted, "check writes past MAX_DELTAS compact into a new base generation")
+  // Build on top of the check-compacted base: kind == 9 must have been preserved across compaction!
+  let finalNoteStep = step - usize.ONE
+  let bAfterCompact = run runCachedBuild(&cacheDir, sharedPacks, &[], &[], 2, finalNoteStep, false, true)
+  run Testing.expect(
+    bAfterCompact.hadBuild && bAfterCompact.allStored && bAfterCompact.outcome == PublishOutcome.NotPublished,
+    "build after check compaction preserves kind == 9, reuses all packs, and never replays stale bodies",
+  )
+  run linkAndVerifyExit(&binPath, Bytes.asSlice(&bAfterCompact.text), 2)
+  if shared {
+    run Testing.expect(!run hasPacklistFile(&cacheDir), "shared mode never writes .packlist across deltas or compactions")
+  }
+}
+
+test effect fn workspaceBuildDeltasAndCheckCompactionExecuteCleanly() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let parent = run Path.make(temporaryParent()) |> Effect.provideMut<Allocator>(&mut allocator)
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-semcache-ws-delta")
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return run Effect.ensuring(
+    editRevertAndCheckCompaction(&temporary.path, false),
+    cleanupDir(&temporary.path),
+  )
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn sharedBuildDeltasAndCheckCompactionExecuteCleanly() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let parent = run Path.make(temporaryParent()) |> Effect.provideMut<Allocator>(&mut allocator)
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-semcache-sh-delta")
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return run Effect.ensuring(
+    editRevertAndCheckCompaction(&temporary.path, true),
+    cleanupDir(&temporary.path),
+  )
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn siblingBorrowAfterDelta(root: &Path, shared: bool) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let label = if shared { "shared" } else { "workspace" }
+  let modeRoot = run Path.join(root, label)
+  let pkgACache = if shared {
+    run Path.join(&modeRoot, "semantic/comp-1/scopes/pkga-1111111111111111")
+  } else {
+    run Path.join(&modeRoot, "pkga/comp-1")
+  }
+  let pkgBCache = if shared {
+    run Path.join(&modeRoot, "semantic/comp-1/scopes/pkgb-2222222222222222")
+  } else {
+    run Path.join(&modeRoot, "pkgb/comp-1")
+  }
+  let markerDir = if shared {
+    run Path.join(&modeRoot, "semantic/comp-1/deps/helper")
+  } else {
+    run Path.join(&modeRoot, "helper/comp-1")
+  }
+  let sharedPacksPath = run Path.join(&modeRoot, "semantic/comp-1/packs")
+  let sharedPacks = if shared { Option<&Path>.some(&sharedPacksPath) } else { Option<&Path>.none() }
+  let markers: [Path; 1] = [move markerDir]
+  let binB = run Path.join(&modeRoot, "prog_b")
+
+  // Package A builds return 1 (base), then edits helper to return 2 (delta 1).
+  let a1 = run runCachedBuild(&pkgACache, sharedPacks, &[], &markers, 1, usize.ZERO, false, false)
+  run Testing.expect(a1.outcome == PublishOutcome.PublishedBase, "sibling A base build publishes base")
+  let a2 = run runCachedBuild(&pkgACache, sharedPacks, &[], &markers, 2, usize.ZERO, false, false)
+  run Testing.expect(a2.outcome == PublishOutcome.PublishedDelta, "sibling A body edit publishes delta 1")
+
+  // Package B has no cache of its own and borrows Package A's build record + active packs.
+  let b1 = run runCachedBuild(&pkgBCache, sharedPacks, &markers, &markers, 2, usize.ZERO, true, false)
+  run Testing.expect(
+    b1.outcome == PublishOutcome.PublishedBase && b1.hadBuild,
+    "sibling B borrowing A's delta build produces PublishedBase and adopts A's build record",
+  )
+  run linkAndVerifyExit(&binB, Bytes.asSlice(&b1.text), 2)
+}
+
+test effect fn siblingBorrowAfterBodyChangingDeltaExecutesUpdatedValue() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let parent = run Path.make(temporaryParent()) |> Effect.provideMut<Allocator>(&mut allocator)
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-semcache-sibling-case")
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return run Effect.ensuring(
+    runBothSiblingModes(&temporary.path),
+    cleanupDir(&temporary.path),
+  )
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn runBothSiblingModes(root: &Path) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  run siblingBorrowAfterDelta(root, false)
+  run siblingBorrowAfterDelta(root, true)
+}
+
+// Cold build atop a check-only base compacts directly into PublishedBase (never emitting a build
+// delta over a check-only base).
+effect fn coldBuildOverCheckOnlyBaseClaims(root: &Path) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let cacheDir = run Path.join(root, "app/comp-1")
+  run runCachedCheck(&cacheDir, Option<&Path>.none(), 1, usize.ZERO)
+  let manifest = match move run findManifestPath(&cacheDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      run Testing.expect(false, "check-only base creates manifest")
+      return ()
+    }
+  }
+  let checkChain = match move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      run Testing.expect(false, "check-only chain decodes")
+      return ()
+    }
+  }
+  run Testing.expect(checkChain.baseGen == 1 && List<u64>.length(&checkChain.deltas) == usize.ZERO, "check-only base is gen 1")
+
+  let built = run runCachedBuild(&cacheDir, Option<&Path>.none(), &[], &[], 1, usize.ZERO, false, false)
+  run Testing.expect(
+    !built.hadBuild && built.outcome == PublishOutcome.PublishedBase,
+    "cold build atop check-only base sees hadBuild = false and compacts directly to PublishedBase",
+  )
+  let buildChain = match move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      run Testing.expect(false, "post-build chain decodes")
+      return ()
+    }
+  }
+  run Testing.expect(
+    buildChain.baseGen == 2 && List<u64>.length(&buildChain.deltas) == usize.ZERO,
+    "cold build atop check-only base advances baseGen to 2 with zero deltas",
+  )
+}
+
+test effect fn coldBuildOverCheckOnlyBaseProducesPublishedBase() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let parent = run Path.make(temporaryParent()) |> Effect.provideMut<Allocator>(&mut allocator)
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-semcache-checkbase-case")
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return run Effect.ensuring(
+    coldBuildOverCheckOnlyBaseClaims(&temporary.path),
+    cleanupDir(&temporary.path),
+  )
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// FileSystem wrapper that delegates every operation to `OsFileSystem` except `writeFileAtomic` on
+// `blockedPath`, which fails atomically with `published: false` to simulate a manifest replacement
+// failure after segment files have already been written.
+struct FailingManifestFileSystem {
+  native: OsFileSystem,
+  blockedPath: Bytes,
+  blocked: bool,
+}
+
+impl FileSystem for FailingManifestFileSystem {
+  effect fn readFile(self: &mut Self, path: &Path) -> Bytes ! FileError | OutOfMemoryError ? &mut Allocator {
+    return run FileSystem.readFile(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn writeFile(self: &mut Self, path: &Path, bytes: &[u8]) -> () ! FileError {
+    return run FileSystem.writeFile(path, bytes) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn createFile(self: &mut Self, path: &Path, bytes: &[u8]) -> () ! FileError {
+    return run FileSystem.createFile(path, bytes) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn writeFileAtomic(self: &mut Self, path: &Path, bytes: &[u8], policy: PublicationPolicy, durability: Durability) -> () ! AtomicWriteError {
+    if same(Path.rawBytes(path), Bytes.asSlice(&self.blockedPath)) {
+      self.blocked = true
+      fail AtomicWriteError {
+        published: false,
+        cause: FileSystem.errorWithCode(FileSystem.writeFileOperation(), FileSystem.noSpace(), 28),
+        cleanupError: Option<FileError>.none(),
+        stagingName: Bytes.make(),
+      }
+    }
+    return run FileSystem.writeFileAtomic(path, bytes, move policy, move durability) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn syncDirectory(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.syncDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn stat(self: &mut Self, path: &Path) -> FileInfo | DirectoryInfo ! FileError {
+    return run FileSystem.stat(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn listDirectory(self: &mut Self, path: &Path) -> List<DirectoryEntry> ! FileError | OutOfMemoryError ? &mut Allocator {
+    return run FileSystem.listDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn createDirectory(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.createDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn removeFile(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.removeFile(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn removeDirectory(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.removeDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+  effect fn createTemporaryDirectory(self: &mut Self, parent: &Path, prefix: &[u8]) -> Path ! FileError | OutOfMemoryError ? &mut Allocator {
+    return run FileSystem.createTemporaryDirectory(parent, prefix) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+}
+
+// Failure-injection: failing manifest replacement AFTER segment write returns `NotPublished` and
+// must NOT invoke workspace `pruneBuilt`, preserving every pack referenced by the still-live manifest.
+effect fn notPublishedPruneGuardClaims(root: &Path) -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let cacheDir = run Path.join(root, "app/comp-1")
+
+  // Build 1 (return 1) -> PublishedBase (gen 1), writes packs including helper-v1 pack into `.packs`.
+  let b1 = run runCachedBuild(&cacheDir, Option<&Path>.none(), &[], &[], 1, usize.ZERO, false, false)
+  run Testing.expect(b1.outcome == PublishOutcome.PublishedBase, "initial workspace build publishes base")
+  let manifest = match move run findManifestPath(&cacheDir) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      run Testing.expect(false, "manifest exists after build 1")
+      return ()
+    }
+  }
+  let mut packsDirBytes = run Bytes.copy(Path.rawBytes(&manifest))
+  run Bytes.append(&mut packsDirBytes, b".packs")
+  let packsDir = run Path.fromBytes(Bytes.asSlice(&packsDirBytes))
+  let packsBefore = run FileSystem.listDirectory(&packsDir)
+  let packPathsBefore = List<DirectoryEntry>.asSlice(&packsBefore)
+  run Testing.expect(packPathsBefore.length > usize.ZERO, "base build populated workspace .packs directory")
+
+  // Open a store for return 2 (seeing chain gen 1), while another writer advances the live chain
+  // to gen 1 + delta 2 (return 3). That guarantees our build for return 2 takes the base compaction
+  // path (which would call `pruneBuilt` if manifest replacement succeeded!).
+  let rtMod = run module("runtime.silk")
+  let helperMod = run module("helper.silk")
+  let noteMod = run module("note.silk")
+  let appMod = run module("app_a.silk")
+  let mut rev2 = run Revision.publish(&Revision.make(), &rtMod, &run present(runtimeSource()))
+  rev2 = run Revision.publish(&rev2, &helperMod, &run present(helperSource(2)))
+  rev2 = run Revision.publish(&rev2, &noteMod, &run present(noteSource(usize.ZERO)))
+  rev2 = run Revision.publish(&rev2, &appMod, &run present(appSource(false)))
+  let mut store2 = Semantic.cached(move rev2, MachineTarget.forId(hostTargetId()), Option<FinalProfile>.none())
+  Semantic.selectDirect(&mut store2, true, false, false)
+  let mut req2 = Request.forApplication(ModuleId.copy(&appMod))
+  let file2 = match move run SemanticCache.open(
+    &mut store2,
+    &req2,
+    &cacheDir,
+    b"compiler-test-1",
+    false,
+    true,
+    Option<&Path>.none(),
+    4,
+  ) {
+    Option<CacheFile>.Some { value } => move value
+    Option<CacheFile>.None => {
+      run Testing.expect(false, "store2 opens base gen 1")
+      return ()
+    }
+  }
+
+  // Concurrent writer advances manifest to gen 1 + delta 2 (return 3).
+  let concurrent = run runCachedBuild(&cacheDir, Option<&Path>.none(), &[], &[], 3, usize.ZERO, false, false)
+  run Testing.expect(concurrent.outcome == PublishOutcome.PublishedDelta, "concurrent writer publishes delta 2")
+  let livePacks = run FileSystem.listDirectory(&packsDir)
+  let livePackSlice = List<DirectoryEntry>.asSlice(&livePacks)
+
+  // Now finish building store2 (return 2) and run `saveBuilt` with manifest replacement blocked.
+  let roots: [ModuleId; 4] = [
+    ModuleId.copy(&rtMod),
+    ModuleId.copy(&helperMod),
+    ModuleId.copy(&noteMod),
+    ModuleId.copy(&appMod),
+  ]
+  let built2 = run Semantic.buildArtifact(
+    &mut store2,
+    &mut req2,
+    Option<&ModuleId>.some(&rtMod),
+    &roots,
+    &roots,
+    staticClosureNodes,
+  )
+  let units2 = match move built2 {
+    BackendBuild.Module { units, .. } => move units
+    _ => {
+      run Testing.expect(false, "store2 builds cleanly")
+      return ()
+    }
+  }
+  let native = run OsFileSystem.make("/")
+  let mut refusing = FailingManifestFileSystem {
+    native: move native,
+    blockedPath: run Bytes.copy(Path.rawBytes(&manifest)),
+    blocked: false,
+  }
+  let outcome = run SemanticCache.saveBuilt(
+    &mut store2,
+    &file2,
+    Option<&[CodegenUnit]>.some(List<CodegenUnit>.asSlice(&units2)),
+  ) |> Effect.provideMut<FileSystem>(&mut refusing)
+
+  run Testing.expect(
+    refusing.blocked && outcome == PublishOutcome.NotPublished,
+    "failed manifest replacement after compaction segment write returns NotPublished",
+  )
+  // Verify the compacted segment gen 3 was actually written before manifest replacement failed.
+  let mut seg3Bytes = run Bytes.copy(Path.rawBytes(&manifest))
+  run Bytes.append(&mut seg3Bytes, b".g0000000000000003")
+  let seg3Path = run Path.fromBytes(Bytes.asSlice(&seg3Bytes))
+  run Testing.expect(run FileSystem.exists(&seg3Path), "compaction wrote segment 3 prior to manifest replacement failure")
+
+  // Live manifest must still point to gen 1 + delta 2, and EVERY pack from gen 1 + delta 2 must remain!
+  let stillLive = match move run SemanticCache.readChain(Path.rawBytes(&manifest)) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      run Testing.expect(false, "still-live manifest remains readable")
+      return ()
+    }
+  }
+  run Testing.expect(
+    stillLive.baseGen == 1 && List<u64>.length(&stillLive.deltas) == usize.ONE,
+    "failed manifest replacement leaves still-live manifest intact",
+  )
+  let mut i = usize.ZERO
+  while i < livePackSlice.length {
+    run Testing.expect(
+      run FileSystem.exists(&livePackSlice[i].path),
+      "NotPublished must not prune any workspace pack referenced by the still-live manifest",
+    )
+    i = i + usize.ONE
+  }
+}
+
+test effect fn failedManifestReplacementPreservesWorkspacePacks() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let parent = run Path.make(temporaryParent()) |> Effect.provideMut<Allocator>(&mut allocator)
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-semcache-prune-guard")
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return run Effect.ensuring(
+    notPublishedPruneGuardClaims(&temporary.path),
+    cleanupDir(&temporary.path),
+  )
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
