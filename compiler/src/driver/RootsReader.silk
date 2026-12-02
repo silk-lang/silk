@@ -1,0 +1,707 @@
+//! Cross-platform random-access reader and streaming atomic writer for semantic cache `.roots` files.
+//!
+//! # When to use
+//! Use [`RootsSource`] to open a `.roots` file once and read only its directory upfront, then fetch
+//! individual packed answer payloads on demand with [`RootsSource.readRange`]. Use [`StreamingFile`]
+//! to write a compacted `.roots` file sequentially to a temporary sibling file and atomically publish
+//! it without buffering the full output in memory.
+//!
+//! # Details
+//! - On Linux and macOS, [`RootsSource`] keeps a read-only descriptor (`O_RDONLY | O_CLOEXEC`) and
+//!   reads via `pread` (`NativeFile.read` with an explicit byte offset), leaving the file offset
+//!   untouched.
+//! - On Windows, [`RootsSource`] opens the file with `GENERIC_READ` and
+//!   `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (7) so concurrent writers and
+//!   [`CacheGc`] can rename or delete segments cleanly, and reads via `ReadFile` with an `OVERLAPPED`
+//!   64-bit byte offset.
+//! - On WASI and in-memory callers (`CacheImage.decode`), [`RootsSource`] holds the full `Bytes`
+//!   buffer and slices ranges directly.
+
+import driver.HostRename
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.concurrency.thread { Concurrent, Transferable }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Drop }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.usize
+import silk.system.filesystem { AtomicWriteError, FileError, FileSystem, Path }
+
+static if Intrinsic.targetOperatingSystem() == "linux"
+  || Intrinsic.targetOperatingSystem() == "darwin" {
+  import silk.mem.pointer { Pointer }
+  import silk.num.u32
+  import silk.platform.native.file {
+    FileStatus,
+    NativeFile,
+    NativeFileError,
+    OPEN_CLOSE_ON_EXEC,
+    OPEN_CREATE,
+    OPEN_READ_ONLY,
+    OPEN_TRUNCATE,
+    OPEN_WRITE_ONLY,
+  }
+
+  unsafe extern "C" fn close(fd: i32) -> i32
+  @foreign(noCapture: .("path"))
+  unsafe extern "C" fn unlink(path: ?[*]const u8) -> i32
+
+  /// An open read-only file handle supporting random-access `pread` without mutating file position.
+  pub struct FileHandle {
+    fd: i32,
+    size: u64,
+  }
+
+  impl Drop for FileHandle {
+    fn drop(self: &mut FileHandle) -> () {
+      let fd = Intrinsic.replace(self.fd, -1)
+      if fd >= 0 {
+        let _ignored = unsafe close(fd)
+      }
+    }
+  }
+
+  effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let flags = OPEN_READ_ONLY | OPEN_CLOSE_ON_EXEC
+    let fd = match move run Effect.result(NativeFile.open(Path.rawBytes(path), flags, 0)) {
+      Result<i32, NativeFileError>.Success { value } => value
+      Result<i32, NativeFileError>.Failure { error } => {
+        drop error
+        return Option<FileHandle>.none()
+      }
+    }
+    let status = match move run Effect.result(NativeFile.statusOf(fd)) {
+      Result<FileStatus, NativeFileError>.Success { value } => value
+      Result<FileStatus, NativeFileError>.Failure { error } => {
+        drop error
+        let _ignored = unsafe close(fd)
+        return Option<FileHandle>.none()
+      }
+    }
+    // Reject non-regular files (directories, sockets, FIFOs).
+    if u32.bitAnd(status.mode, 61440) != 32768 {
+      let _ignored = unsafe close(fd)
+      return Option<FileHandle>.none()
+    }
+    return Option<FileHandle>.some(FileHandle { fd: fd, size: status.size })
+  }
+
+  effect fn readHandleRange(handle: &FileHandle, offset: u64, count: usize) -> Option<Bytes>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if offset > handle.size || usize.toU64(count) > handle.size - offset {
+      return Option<Bytes>.none()
+    }
+    if count == usize.ZERO {
+      return Option<Bytes>.some(Bytes.make())
+    }
+    let mut output = run Bytes.zeroed(count)
+    let mut done = usize.ZERO
+    while done < count {
+      let chunk = Slice.viewMut<u8>(Bytes.asMutSlice(&mut output), done, count - done)
+      let read = match move run Effect.result(
+        NativeFile.read(handle.fd, move chunk, Option<u64>.some(offset + usize.toU64(done))),
+      ) {
+        Result<usize, NativeFileError>.Success { value } => value
+        Result<usize, NativeFileError>.Failure { error } => {
+          drop error
+          return Option<Bytes>.none()
+        }
+      }
+      if read == usize.ZERO {
+        return Option<Bytes>.none()
+      }
+      done = done + read
+    }
+    return Option<Bytes>.some(move output)
+  }
+
+  /// A sequential streaming writer that writes to a temporary sibling file and atomically replaces
+  /// the destination on [`StreamingFile.commit`], removing the temporary file if dropped uncommitted.
+  pub struct StreamingFile {
+    fd: i32,
+    tempPath: Path,
+    tempCPath: Bytes,
+    targetPath: Path,
+    committed: bool,
+  }
+
+  impl Drop for StreamingFile {
+    fn drop(self: &mut StreamingFile) -> () {
+      let fd = Intrinsic.replace(self.fd, -1)
+      if fd >= 0 {
+        let _ignored = unsafe close(fd)
+      }
+      if !self.committed && Bytes.length(&self.tempCPath) > usize.ZERO {
+        let _removed = unsafe unlink(Pointer.fromSlice(Bytes.asSlice(&self.tempCPath)))
+      }
+    }
+  }
+
+  impl StreamingFile {
+    /// Opens a temporary sibling file beside `target` for sequential writing.
+    pub effect fn create(target: &Path, creating: bool) -> Option<StreamingFile>
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      if creating {
+        if let Option<Path>.Some { value: parent } = move run Path.parent(target) {
+          drop run Effect.result(FileSystem.createDirectoriesRecursively(&parent))
+        }
+      }
+      let tempPath = match move run tempSiblingPath(target) {
+        Option<Path>.Some { value } => move value
+        Option<Path>.None => {
+          return Option<StreamingFile>.none()
+        }
+      }
+      let mut tempCPath = run Bytes.copy(Path.rawBytes(&tempPath))
+      let nul: [u8; 1] = [0]
+      run Bytes.append(&mut tempCPath, &nul)
+      let targetCopy = match move run Effect.result(Path.fromBytes(Path.rawBytes(target))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError failure => {
+            drop failure
+            return Option<StreamingFile>.none()
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      let flags = OPEN_WRITE_ONLY | OPEN_CREATE | OPEN_TRUNCATE | OPEN_CLOSE_ON_EXEC
+      let fd = match move run Effect.result(NativeFile.open(Path.rawBytes(&tempPath), flags, 420)) {
+        Result<i32, NativeFileError>.Success { value } => value
+        Result<i32, NativeFileError>.Failure { error } => {
+          drop error
+          return Option<StreamingFile>.none()
+        }
+      }
+      return Option<StreamingFile>.some(
+        StreamingFile {
+          fd: fd,
+          tempPath: move tempPath,
+          tempCPath: move tempCPath,
+          targetPath: move targetCopy,
+          committed: false,
+        },
+      )
+    }
+
+    /// Writes all bytes of `bytes` sequentially to the temporary file; returns false on I/O failure.
+    pub effect fn writeAll(self: &mut StreamingFile, bytes: &[u8]) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut written = usize.ZERO
+      while written < bytes.length {
+        let slice = Slice.view<u8>(bytes, written, bytes.length - written)
+        let n = match move run Effect.result(NativeFile.write(self.fd, slice, Option<u64>.none())) {
+          Result<usize, NativeFileError>.Success { value } => value
+          Result<usize, NativeFileError>.Failure { error } => {
+            drop error
+            return false
+          }
+        }
+        if n == usize.ZERO {
+          return false
+        }
+        written = written + n
+      }
+      return true
+    }
+
+    /// Closes the temporary file and atomically replaces the destination path.
+    pub effect fn commit(self: &mut StreamingFile) -> bool
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      if self.fd >= 0 {
+        let closed = run Effect.result(NativeFile.close(self.fd))
+        self.fd = -1
+        if let Result<(), NativeFileError>.Failure { error } = move closed {
+          drop error
+          return false
+        }
+      }
+      if !run HostRename.replaceFile(&self.tempPath, &self.targetPath) {
+        return false
+      }
+      self.committed = true
+      return true
+    }
+  }
+} else {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    import silk.collections.list { List }
+    import silk.mem.pointer { Pointer }
+    import silk.num.i64
+    import silk.num.u32
+    import silk.platform.windows.host_path as WindowsHostPath
+
+    extern "C" struct Overlapped {
+      internal: usize,
+      transferred: usize,
+      offset: u32,
+      offsetHigh: u32,
+      event: ?*mut u8,
+    }
+
+    extern "C" struct FileStandardInfo {
+      allocationSize: i64,
+      endOfFile: i64,
+      numberOfLinks: u32,
+      deletePending: u8,
+      directory: u8,
+    }
+
+    @foreign(noCapture: ("name", "security"))
+    unsafe extern "C" fn CreateFileW(
+      name: ?[*]const u16,
+      access: u32,
+      sharing: u32,
+      security: ?*mut u8,
+      creation: u32,
+      flags: u32,
+      template: ?*mut u8,
+    ) -> ?*mut u8
+    unsafe extern "C" fn CloseHandle(handle: ?*mut u8) -> i32
+    @foreign(noCapture: .("info"))
+    unsafe extern "C" fn GetFileInformationByHandleEx(
+      handle: ?*mut u8,
+      infoClass: i32,
+      info: *mut u8,
+      bufferSize: u32,
+    ) -> i32
+    @foreign(noCapture: ("buffer", "received", "overlapped"))
+    unsafe extern "C" fn ReadFile(
+      handle: ?*mut u8,
+      buffer: ?[*]mut u8,
+      requested: u32,
+      received: *mut u32,
+      overlapped: *mut Overlapped,
+    ) -> i32
+    @foreign(noCapture: ("buffer", "written"))
+    unsafe extern "C" fn WriteFile(
+      handle: ?*mut u8,
+      buffer: ?[*]const u8,
+      requested: u32,
+      written: *mut u32,
+      overlapped: ?*mut u8,
+    ) -> i32
+    @foreign(noCapture: .("path"))
+    unsafe extern "C" fn DeleteFileW(path: ?[*]const u16) -> i32
+
+    const GENERIC_READ: u32 = 2147483648
+    const GENERIC_WRITE: u32 = 1073741824
+    // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    const FILE_SHARE_ALL: u32 = 7
+    const CREATE_ALWAYS: u32 = 2
+    const OPEN_EXISTING: u32 = 3
+    const FILE_ATTRIBUTE_NORMAL: u32 = 128
+
+    /// An open read-only Windows file handle supporting concurrent `ReadFile(OVERLAPPED)` range reads
+    /// with full sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+    pub struct FileHandle {
+      handle: ?*mut u8,
+      size: u64,
+    }
+
+    impl Transferable for FileHandle {}
+    impl Concurrent for FileHandle {}
+
+    impl Drop for FileHandle {
+      fn drop(self: &mut FileHandle) -> () {
+        if !Pointer.isNull(self.handle) && Pointer.address(self.handle) != usize.MAX {
+          let _closed = unsafe CloseHandle(self.handle)
+          self.handle = Pointer.null<u8>()
+        }
+      }
+    }
+
+    effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let wide = match move run WindowsHostPath.wide(path) {
+        Option<List<u16>>.Some { value } => move value
+        Option<List<u16>>.None => {
+          return Option<FileHandle>.none()
+        }
+      }
+      let raw = unsafe CreateFileW(
+        Pointer.fromSlice(List<u16>.asSlice(&wide)),
+        GENERIC_READ,
+        FILE_SHARE_ALL,
+        Pointer.null<u8>(),
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        Pointer.null<u8>(),
+      )
+      if Pointer.isNull(raw) || Pointer.address(raw) == usize.MAX {
+        return Option<FileHandle>.none()
+      }
+      let mut info = FileStandardInfo {
+        allocationSize: 0,
+        endOfFile: 0,
+        numberOfLinks: 0,
+        deletePending: 0,
+        directory: 0,
+      }
+      let infoPtr = unsafe Pointer.castMut<FileStandardInfo, u8>(Pointer.fromMutRef(&mut info))
+      if unsafe GetFileInformationByHandleEx(raw, 1, infoPtr, 24) == 0
+        || info.directory != 0
+        || info.endOfFile < 0 {
+        let _closed = unsafe CloseHandle(raw)
+        return Option<FileHandle>.none()
+      }
+      return Option<FileHandle>.some(FileHandle { handle: raw, size: i64.toU64(info.endOfFile) })
+    }
+
+    effect fn readHandleRange(handle: &FileHandle, offset: u64, count: usize) -> Option<Bytes>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if offset > handle.size || usize.toU64(count) > handle.size - offset {
+        return Option<Bytes>.none()
+      }
+      if count == usize.ZERO {
+        return Option<Bytes>.some(Bytes.make())
+      }
+      let mut output = run Bytes.zeroed(count)
+      let mut done = usize.ZERO
+      while done < count {
+        let mut step = count - done
+        if step > 1073741824 {
+          step = 1073741824
+        }
+        let pos = offset + usize.toU64(done)
+        let mut overlapped = Overlapped {
+          internal: 0,
+          transferred: 0,
+          offset: u64.toU32(u64.bitAnd(pos, 4294967295)),
+          offsetHigh: u64.toU32(u64.shiftRight(pos, 32)),
+          event: Pointer.null<u8>(),
+        }
+        let mut received: u32 = 0
+        let chunk = Slice.viewMut<u8>(Bytes.asMutSlice(&mut output), done, step)
+        let ok = unsafe ReadFile(
+          handle.handle,
+          Pointer.fromMutSlice<u8>(move chunk),
+          usize.toU32(step),
+          Pointer.fromMutRef(&mut received),
+          Pointer.fromMutRef(&mut overlapped),
+        )
+        if ok == 0 || received == 0 {
+          return Option<Bytes>.none()
+        }
+        done = done + u32.toUsize(received)
+      }
+      return Option<Bytes>.some(move output)
+    }
+
+    /// A sequential streaming writer for Windows that writes to a temporary sibling file and
+    /// atomically replaces the destination on [`StreamingFile.commit`].
+    pub struct StreamingFile {
+      handle: ?*mut u8,
+      tempPath: Path,
+      tempWide: List<u16>,
+      targetPath: Path,
+      committed: bool,
+    }
+
+    impl Drop for StreamingFile {
+      fn drop(self: &mut StreamingFile) -> () {
+        if !Pointer.isNull(self.handle) && Pointer.address(self.handle) != usize.MAX {
+          let _closed = unsafe CloseHandle(self.handle)
+          self.handle = Pointer.null<u8>()
+        }
+        if !self.committed && List<u16>.length(&self.tempWide) > usize.ZERO {
+          let _removed = unsafe DeleteFileW(Pointer.fromSlice(List<u16>.asSlice(&self.tempWide)))
+        }
+      }
+    }
+
+    impl StreamingFile {
+      /// Opens a temporary sibling file beside `target` for sequential writing.
+      pub effect fn create(target: &Path, creating: bool) -> Option<StreamingFile>
+        ! OutOfMemoryError
+        ? &mut FileSystem | &mut Allocator {
+        if creating {
+          if let Option<Path>.Some { value: parent } = move run Path.parent(target) {
+            drop run Effect.result(FileSystem.createDirectoriesRecursively(&parent))
+          }
+        }
+        let tempPath = match move run tempSiblingPath(target) {
+          Option<Path>.Some { value } => move value
+          Option<Path>.None => {
+            return Option<StreamingFile>.none()
+          }
+        }
+        let tempWide = match move run WindowsHostPath.wide(&tempPath) {
+          Option<List<u16>>.Some { value } => move value
+          Option<List<u16>>.None => {
+            return Option<StreamingFile>.none()
+          }
+        }
+        let targetCopy = match move run Effect.result(Path.fromBytes(Path.rawBytes(target))) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError failure => {
+              drop failure
+              return Option<StreamingFile>.none()
+            }
+            OutOfMemoryError exhausted => {
+              fail move exhausted
+            }
+          }
+        }
+        let raw = unsafe CreateFileW(
+          Pointer.fromSlice(List<u16>.asSlice(&tempWide)),
+          GENERIC_WRITE,
+          FILE_SHARE_ALL,
+          Pointer.null<u8>(),
+          CREATE_ALWAYS,
+          FILE_ATTRIBUTE_NORMAL,
+          Pointer.null<u8>(),
+        )
+        if Pointer.isNull(raw) || Pointer.address(raw) == usize.MAX {
+          return Option<StreamingFile>.none()
+        }
+        return Option<StreamingFile>.some(
+          StreamingFile {
+            handle: raw,
+            tempPath: move tempPath,
+            tempWide: move tempWide,
+            targetPath: move targetCopy,
+            committed: false,
+          },
+        )
+      }
+
+      /// Writes all bytes of `bytes` sequentially to the temporary file; returns false on I/O failure.
+      pub effect fn writeAll(self: &mut StreamingFile, bytes: &[u8]) -> bool
+        ! OutOfMemoryError
+        ? &mut Allocator {
+        let mut written = usize.ZERO
+        while written < bytes.length {
+          let mut step = bytes.length - written
+          if step > 1073741824 {
+            step = 1073741824
+          }
+          let mut done: u32 = 0
+          let slice = Slice.view<u8>(bytes, written, step)
+          let ok = unsafe WriteFile(
+            self.handle,
+            Pointer.fromSlice<u8>(slice),
+            usize.toU32(step),
+            Pointer.fromMutRef(&mut done),
+            Pointer.null<u8>(),
+          )
+          if ok == 0 || done == 0 {
+            return false
+          }
+          written = written + u32.toUsize(done)
+        }
+        return true
+      }
+
+      /// Closes the temporary file and atomically replaces the destination path.
+      pub effect fn commit(self: &mut StreamingFile) -> bool
+        ! OutOfMemoryError
+        ? &mut FileSystem | &mut Allocator {
+        if !Pointer.isNull(self.handle) && Pointer.address(self.handle) != usize.MAX {
+          let ok = unsafe CloseHandle(self.handle)
+          self.handle = Pointer.null<u8>()
+          if ok == 0 {
+            return false
+          }
+        }
+        if !run HostRename.replaceFile(&self.tempPath, &self.targetPath) {
+          return false
+        }
+        self.committed = true
+        return true
+      }
+    }
+  } else {
+    /// Fallback in-memory handle on WASI and other hosts without OS range-read syscalls.
+    pub struct FileHandle {
+      bytes: Bytes,
+      size: u64,
+    }
+
+    effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      let bytes = match move run Effect.result(FileSystem.readFile(path)) {
+        Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError failure => {
+            drop failure
+            return Option<FileHandle>.none()
+          }
+          OutOfMemoryError exhausted => {
+            fail move exhausted
+          }
+        }
+      }
+      let size = usize.toU64(Bytes.length(&bytes))
+      return Option<FileHandle>.some(FileHandle { bytes: move bytes, size: size })
+    }
+
+    effect fn readHandleRange(handle: &FileHandle, offset: u64, count: usize) -> Option<Bytes>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if offset > handle.size || usize.toU64(count) > handle.size - offset {
+        return Option<Bytes>.none()
+      }
+      return Option<Bytes>.some(
+        run Bytes.copy(Slice.view<u8>(Bytes.asSlice(&handle.bytes), u64.toUsize(offset), count)),
+      )
+    }
+
+    /// Buffered fallback streaming writer for WASI and other hosts.
+    pub struct StreamingFile {
+      buffer: Bytes,
+      targetPath: Path,
+      creating: bool,
+    }
+
+    impl StreamingFile {
+      /// Opens a buffered streaming writer targeting `target`.
+      pub effect fn create(target: &Path, creating: bool) -> Option<StreamingFile>
+        ! OutOfMemoryError
+        ? &mut FileSystem | &mut Allocator {
+        let targetCopy = match move run Effect.result(Path.fromBytes(Path.rawBytes(target))) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError failure => {
+              drop failure
+              return Option<StreamingFile>.none()
+            }
+            OutOfMemoryError exhausted => {
+              fail move exhausted
+            }
+          }
+        }
+        return Option<StreamingFile>.some(
+          StreamingFile {
+            buffer: Bytes.make(),
+            targetPath: move targetCopy,
+            creating: creating,
+          },
+        )
+      }
+
+      /// Appends `bytes` to the buffered output.
+      pub effect fn writeAll(self: &mut StreamingFile, bytes: &[u8]) -> bool
+        ! OutOfMemoryError
+        ? &mut Allocator {
+        run Bytes.append(&mut self.buffer, bytes)
+        return true
+      }
+
+      /// Atomically writes the buffered output to the destination path.
+      pub effect fn commit(self: &mut StreamingFile) -> bool
+        ! OutOfMemoryError
+        ? &mut FileSystem | &mut Allocator {
+        if self.creating {
+          if let Option<Path>.Some { value: parent } = move run Path.parent(&self.targetPath) {
+            drop run Effect.result(FileSystem.createDirectoriesRecursively(&parent))
+          }
+        }
+        return match move run Effect.result(
+          FileSystem.writeFileAtomic(
+            &self.targetPath,
+            Bytes.asSlice(&self.buffer),
+            FileSystem.replaceExisting(),
+            FileSystem.buffered(),
+          ),
+        ) {
+          Result<(), AtomicWriteError>.Success { .. } => true
+          Result<(), AtomicWriteError>.Failure { error } => {
+            drop error
+            return false
+          }
+        }
+      }
+    }
+  }
+}
+
+effect fn tempSiblingPath(target: &Path) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut raw = run Bytes.copy(Path.rawBytes(target))
+  run Bytes.append(&mut raw, b".tmp.stream")
+  return match move run Effect.result(Path.fromBytes(Bytes.asSlice(&raw))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+/// A read-only random-access backing source for a FORMAT 15 `.roots` file.
+pub union RootsSource {
+  /// Backed by an open OS file handle using `pread` (POSIX) or `ReadFile(OVERLAPPED)` (Windows).
+  File { handle: FileHandle },
+  /// Backed by an in-memory byte buffer (used by `CacheImage.decode` and unit tests).
+  Memory { bytes: Bytes },
+}
+
+impl Transferable for RootsSource {}
+impl Concurrent for RootsSource {}
+
+impl RootsSource {
+  /// Opens `path` read-only for random-access range reads; returns `None` when the file is missing,
+  /// inaccessible, or not a regular file.
+  pub effect fn open(path: &Path) -> Option<RootsSource>
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    return match move run openFileHandle(path) {
+      Option<FileHandle>.Some { value } => Option<RootsSource>.some(RootsSource.File { handle: move value })
+      Option<FileHandle>.None => Option<RootsSource>.none()
+    }
+  }
+
+  /// Wraps an owned byte buffer as an in-memory random-access source.
+  pub fn fromMemory(bytes: Bytes) -> RootsSource {
+    return RootsSource.Memory { bytes: move bytes }
+  }
+
+  /// Total byte length of the backing file or memory buffer.
+  pub fn length(self: &Self) -> u64 {
+    return match &self.* {
+      RootsSource.File { handle } => handle.size
+      RootsSource.Memory { bytes } => usize.toU64(Bytes.length(&bytes))
+    }
+  }
+
+  /// Reads exactly `count` bytes starting at `offset`, returning `None` if the range exceeds the
+  /// source bounds, encounters EOF early, or fails an OS read.
+  pub effect fn readRange(self: &Self, offset: u64, count: usize) -> Option<Bytes>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return match &self.* {
+      RootsSource.File { handle } => run readHandleRange(&handle, offset, count)
+      RootsSource.Memory { bytes } => {
+        let total = usize.toU64(Bytes.length(&bytes))
+        if offset > total || usize.toU64(count) > total - offset {
+          return Option<Bytes>.none()
+        }
+        Option<Bytes>.some(
+          run Bytes.copy(Slice.view<u8>(Bytes.asSlice(&bytes), u64.toUsize(offset), count)),
+        )
+      }
+    }
+  }
+}
