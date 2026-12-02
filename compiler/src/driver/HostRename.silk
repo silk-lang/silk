@@ -8,16 +8,26 @@ import silk.num.isize
 import silk.num.u64
 import silk.num.usize
 import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.crypto.sha2 { Sha256 }
+import silk.num.u8
+import silk.num.i64
+import silk.system.filesystem { FileError, FileSystem }
 
-static if Intrinsic.targetOperatingSystem() == "macos" {
+static if Intrinsic.targetOperatingSystem() == "linux"
+  || Intrinsic.targetOperatingSystem() == "darwin" {
+  @foreign(noCapture: ("buf"))
+  unsafe extern "C" fn pread(fd: i32, buf: ?[*]mut u8, count: usize, offset: i64) -> isize
+}
+
+static if Intrinsic.targetOperatingSystem() == "darwin" {
   import silk.collections.list { List }
-  import silk.crypto.sha2 { Sha256 }
+  unsafe extern "C" fn __error() -> *mut i32
+  unsafe extern "C" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
   @foreign(noCapture: ("src", "dst"))
   unsafe extern "C" fn clonefile(src: ?[*]const u8, dst: ?[*]const u8, flags: u32) -> i32
   @foreign(noCapture: ("path"))
   unsafe extern "C" fn unlink(path: ?[*]const u8) -> i32
-  @foreign(noCapture: ("buf"))
-  unsafe extern "C" fn pread(fd: i32, buf: ?[*]mut u8, count: usize, offset: i64) -> isize
 }
 
 static if Intrinsic.targetOperatingSystem() == "linux"
@@ -29,7 +39,6 @@ static if Intrinsic.targetOperatingSystem() == "linux"
 
 static if Intrinsic.targetOperatingSystem() == "windows" {
   import silk.platform.windows.host_path as WindowsHostPath
-  import silk.core.option { Option }
   import silk.collections.list { List }
   @foreign(noCapture: ("from", "to"))
   unsafe extern "C" fn MoveFileExW(from: ?[*]const u16, to: ?[*]const u16, flags: u32) -> i32
@@ -41,7 +50,6 @@ static if Intrinsic.targetOperatingSystem() == "windows" {
 static if Intrinsic.targetOperatingSystem() == "wasi" {
   import silk.core.effect { Effect }
   import silk.core.result { Result }
-  import silk.system.filesystem { FileError }
   import silk.platform.wasi.filesystem { WasiFileSystem }
 }
 
@@ -143,151 +151,241 @@ pub effect fn pwritePatches(path: &Path, patches: &[FilePatch]) -> PatchOutcome
   }
 }
 
-/// On macOS, creates an APFS copy-on-write clone (`clonefile`) of `output`, applies every patch
-/// span in `patches` via POSIX `pwrite`, recomputes ONLY the dirty 4 KB SHA-256 page hashes inside
-/// `LC_CODE_SIGNATURE` (at `csHashTableFileOff`), marks the clone executable (`0755`), and
-/// atomically renames it over `output`. Using a fresh vnode guarantees XNU's per-vnode code-sign
-/// cache never rejects the patched binary with `SIGKILL`. Returns `false` on non-macOS hosts or if
-/// `clonefile` is unsupported on the target filesystem so the caller can fall back cleanly.
+fn readU32Be(data: &[u8], at: usize) -> u64 {
+  return u64.shiftLeft(u8.toU64(data[at]), 24)
+    | u64.shiftLeft(u8.toU64(data[at + 1]), 16)
+    | u64.shiftLeft(u8.toU64(data[at + 2]), 8)
+    | u8.toU64(data[at + 3])
+}
+
+/// Hashes the complete bounds-checked SHA-256 CodeDirectory in a linker-generated signature.
+pub fn codeDirectoryHash(image: &[u8], csDataOff: u64) -> Option<[u8; 32]> {
+  if csDataOff > usize.toU64(image.length) { return Option<[u8; 32]>.none() }
+  let off = u64.toUsize(csDataOff)
+  if image.length - off < 28 {
+    return Option<[u8; 32]>.none()
+  }
+  let header = Slice.view<u8>(image, off, 28)
+  let cdLen = codeDirectoryLength(header, usize.toU64(image.length) - csDataOff)
+  if cdLen == 0 { return Option<[u8; 32]>.none() }
+  let cd = Slice.view<u8>(image, off + 20, u64.toUsize(cdLen))
+  if !validCodeDirectory(cd, csDataOff, 0) { return Option<[u8; 32]>.none() }
+  return Option<[u8; 32]>.some(Sha256.hash(cd))
+}
+
+fn codeDirectoryLength(header: &[u8], remaining: u64) -> u64 {
+  if header.length < 28 || readU32Be(header, 0) != 0xFADE0CC0
+    || readU32Be(header, 8) != 1 || readU32Be(header, 12) != 0
+    || readU32Be(header, 16) != 20 || readU32Be(header, 20) != 0xFADE0C02 {
+    return 0
+  }
+  let superLen = readU32Be(header, 4)
+  let cdLen = readU32Be(header, 24)
+  if superLen > remaining || superLen < 28 || cdLen < 88 || cdLen > superLen - 20 {
+    return 0
+  }
+  return cdLen
+}
+
+fn validCodeDirectory(cd: &[u8], codeLimit: u64, hashTableFileOff: u64) -> bool {
+  if cd.length < 88 || readU32Be(cd, 8) != 0x00020400
+    || readU32Be(cd, 24) != 0 || readU32Be(cd, 32) != codeLimit
+    || cd[36] != 32 || cd[37] != 2 || cd[39] != 12 {
+    return false
+  }
+  let hashOffset = readU32Be(cd, 16)
+  let slots = readU32Be(cd, 28)
+  let tailPage: u64 = if codeLimit % 4096 == 0 { 0 } else { 1 }
+  if hashOffset < 88 || hashOffset > usize.toU64(cd.length)
+    || slots != codeLimit / 4096 + tailPage
+    || slots > (usize.toU64(cd.length) - hashOffset) / 32 {
+    return false
+  }
+  return hashTableFileOff == 0 || hashTableFileOff == codeLimit + 20 + hashOffset
+}
+
+static if Intrinsic.targetOperatingSystem() == "linux"
+  || Intrinsic.targetOperatingSystem() == "darwin" {
+  fn readExact(fd: i32, mut bytes: &mut [u8], offset: u64) -> bool {
+    let mut got = usize.ZERO
+    while got < bytes.length {
+      let remaining = bytes.length - got
+      let dest = Slice.viewMut<u8>(&mut bytes, got, remaining)
+      let n = unsafe pread(fd, Pointer.fromMutSlice<u8>(move dest), remaining, u64.toI64(offset + usize.toU64(got)))
+      if n <= 0 { return false }
+      got = got + isize.toUsize(n)
+    }
+    return true
+  }
+
+  effect fn hashCodeDirectoryFd(fd: i32, csDataOff: u64, size: u64, hashTableFileOff: u64) -> Option<[u8; 32]>
+    ! OutOfMemoryError ? &mut Allocator {
+    if csDataOff > size || size - csDataOff < 28 { return Option<[u8; 32]>.none() }
+    let mut header = run Bytes.zeroed(28)
+    if !readExact(fd, Bytes.asMutSlice(&mut header), csDataOff) { return Option<[u8; 32]>.none() }
+    let length = codeDirectoryLength(Bytes.asSlice(&header), size - csDataOff)
+    if length == 0 { return Option<[u8; 32]>.none() }
+    let mut cd = run Bytes.zeroed(u64.toUsize(length))
+    if !readExact(fd, Bytes.asMutSlice(&mut cd), csDataOff + 20) {
+      return Option<[u8; 32]>.none()
+    }
+    if !validCodeDirectory(Bytes.asSlice(&cd), csDataOff, hashTableFileOff) {
+      return Option<[u8; 32]>.none()
+    }
+    return Option<[u8; 32]>.some(Sha256.hash(Bytes.asSlice(&cd)))
+  }
+}
+
+/// Reads only the complete CodeDirectory, not the executable's code pages, to validate a sidecar.
+pub effect fn signedFileHash(output: &Path, csDataOff: u64, size: u64, hashTableFileOff: u64) -> Option<[u8; 32]>
+  ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  static if Intrinsic.targetOperatingSystem() == "linux"
+    || Intrinsic.targetOperatingSystem() == "darwin" {
+    let path = run host(output)
+    let fd = unsafe open(Pointer.fromSlice<u8>(Bytes.asSlice(&path)), 0)
+    if fd < 0 { return Option<[u8; 32]>.none() }
+    let result = move run Effect.result(hashCodeDirectoryFd(fd, csDataOff, size, hashTableFileOff))
+    drop unsafe close(fd)
+    return match move result {
+      Result<Option<[u8; 32]>, OutOfMemoryError>.Success {value} => value
+      Result<Option<[u8; 32]>, OutOfMemoryError>.Failure {error} => { fail move error }
+    }
+  } else {
+    let image = run FileSystem.readFile(output)
+    let bytes = Bytes.asSlice(&image)
+    if csDataOff > usize.toU64(bytes.length) || bytes.length - u64.toUsize(csDataOff) < 40 {
+      return Option<[u8; 32]>.none()
+    }
+    let hashOffset = readU32Be(bytes, u64.toUsize(csDataOff) + 36)
+    if hashTableFileOff != csDataOff + 20 + hashOffset { return Option<[u8; 32]>.none() }
+    return codeDirectoryHash(Bytes.asSlice(&image), csDataOff)
+  }
+}
+
+/// Clones, patches, re-signs and atomically publishes a fresh vnode on Darwin.
+/// Returns the complete refreshed CodeDirectory digest; `None` means cloning is unsupported.
 pub effect fn cloneAndPatchSigned(
   output: &Path,
   patches: &[FilePatch],
   csDataOff: u64,
   csHashTableFileOff: u64,
-) -> bool
-  ! OutOfMemoryError
-  ? &mut Allocator {
-  static if Intrinsic.targetOperatingSystem() == "macos" {
+) -> Option<[u8; 32]>
+  ! FileError | OutOfMemoryError ? &mut Allocator {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
     let src = run host(output)
     let mut dstText = run Bytes.copy(Path.rawBytes(output))
-    run Bytes.append(&mut dstText, b".macho-partial")
-    let nul: [u8; 1] = [0]
-    run Bytes.append(&mut dstText, &nul)
-
+    run Bytes.append(&mut dstText, b".macho-partial\0")
     let srcPtr = Pointer.fromSlice<u8>(Bytes.asSlice(&src))
     let dstPtr = Pointer.fromSlice<u8>(Bytes.asSlice(&dstText))
     drop unsafe unlink(dstPtr)
     if unsafe clonefile(srcPtr, dstPtr, 0) != 0 {
-      return false
+      let errorPointer = unsafe __error()
+      let code = unsafe Pointer.read<i32>(errorPointer)
+      if code == 45 || code == 18 || code == 78 { return Option<[u8; 32]>.none() }
+      fail FileSystem.errorWithCode(FileSystem.writeFileOperation(), FileSystem.other(), code)
     }
-
-    // `O_RDWR == 2` on macOS.
     let fd = unsafe open(dstPtr, 2)
     if fd < 0 {
       drop unsafe unlink(dstPtr)
-      return false
+      fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.other())
     }
-
-    let mut dirtyPages = List<u64>.make()
-    let mut pi = usize.ZERO
-    while pi < patches.length {
-      let off0 = patches[pi].offset
-      let data = Bytes.asSlice(&patches[pi].bytes)
-      let mut written = usize.ZERO
-      while written < data.length {
-        let rem = Slice.view<u8>(data, written, data.length - written)
-        let off = u64.toI64(off0 + usize.toU64(written))
-        let n = unsafe pwrite(fd, Pointer.fromSlice<u8>(rem), rem.length, off)
-        if n <= 0 {
-          drop unsafe close(fd)
-          drop unsafe unlink(dstPtr)
-          return false
-        }
-        written = written + isize.toUsize(n)
-      }
-      if data.length > usize.ZERO && off0 < csDataOff {
-        let endExcl = off0 + usize.toU64(data.length)
-        let clampedEnd = if endExcl > csDataOff {
-          csDataOff
-        } else {
-          endExcl
-        }
-        let mut pg = off0 / 4096
-        let lastPg = (clampedEnd - 1) / 4096
-        while pg <= lastPg {
-          let existing = List<u64>.asSlice(&dirtyPages)
-          let mut seen = false
-          let mut di = usize.ZERO
-          while di < existing.length {
-            if existing[di] == pg {
-              seen = true
-              break
-            }
-            di = di + usize.ONE
-          }
-          if !seen {
-            run List<u64>.append(&mut dirtyPages, pg)
-          }
-          pg = pg + 1
-        }
-      }
-      pi = pi + usize.ONE
-    }
-
-    // Recompute ONLY the dirty 4 KB SHA-256 slots inside `LC_CODE_SIGNATURE`.
-    let dirtySlice = List<u64>.asSlice(&dirtyPages)
-    let mut pageBuf = run Bytes.zeroed(4096)
-    let mut dpi = usize.ZERO
-    while dpi < dirtySlice.length {
-      let pg = dirtySlice[dpi]
-      let pgOff = pg * 4096
-      let rem = csDataOff - pgOff
-      let pgLen = if rem < 4096 {
-        u64.toUsize(rem)
-      } else {
-        4096
-      }
-      let mut got = usize.ZERO
-      while got < pgLen {
-        let dstSlice = Slice.viewMut<u8>(Bytes.asMutSlice(&mut pageBuf), got, pgLen - got)
-        let n = unsafe pread(
-          fd,
-          Pointer.fromMutSlice<u8>(dstSlice),
-          dstSlice.length,
-          u64.toI64(pgOff + usize.toU64(got)),
-        )
-        if n <= 0 {
-          drop unsafe close(fd)
-          drop unsafe unlink(dstPtr)
-          return false
-        }
-        got = got + isize.toUsize(n)
-      }
-      let digest = Sha256.hash(Slice.view<u8>(Bytes.asSlice(&pageBuf), usize.ZERO, pgLen))
-      let mut dWritten = usize.ZERO
-      while dWritten < 32 {
-        let dRem = Slice.view<u8>(&digest, dWritten, 32 - dWritten)
-        let hOff = u64.toI64(csHashTableFileOff + pg * 32 + usize.toU64(dWritten))
-        let wn = unsafe pwrite(fd, Pointer.fromSlice<u8>(dRem), dRem.length, hOff)
-        if wn <= 0 {
-          drop unsafe close(fd)
-          drop unsafe unlink(dstPtr)
-          return false
-        }
-        dWritten = dWritten + isize.toUsize(wn)
-      }
-      dpi = dpi + usize.ONE
-    }
-
-    if unsafe close(fd) != 0 {
+    let size = unsafe lseek(fd, 0, 2)
+    if size < 0 {
+      drop unsafe close(fd)
       drop unsafe unlink(dstPtr)
-      return false
+      fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
     }
-    if unsafe chmod(dstPtr, 493) != 0 {
+    let result = move run Effect.result(patchSignedFd(fd, patches, csDataOff, csHashTableFileOff, i64.toU64(size)))
+    let closed = unsafe close(fd)
+    let digest = match move result {
+      Result<[u8; 32], FileError | OutOfMemoryError>.Success {value} => value
+      Result<[u8; 32], FileError | OutOfMemoryError>.Failure {error} => {
+        drop unsafe unlink(dstPtr)
+        fail move error
+      }
+    }
+    if closed != 0 || unsafe chmod(dstPtr, 493) != 0 || unsafe rename(dstPtr, srcPtr) != 0 {
       drop unsafe unlink(dstPtr)
-      return false
+      fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.other())
     }
-    if unsafe rename(dstPtr, srcPtr) != 0 {
-      drop unsafe unlink(dstPtr)
-      return false
-    }
-    return true
+    return Option<[u8; 32]>.some(digest)
   } else {
     drop output
     drop patches
     drop csDataOff
     drop csHashTableFileOff
-    return false
+    return Option<[u8; 32]>.none()
+  }
+}
+
+static if Intrinsic.targetOperatingSystem() == "darwin" {
+  effect fn writeExact(fd: i32, bytes: &[u8], offset: u64) -> ()
+    ! FileError {
+    let mut written = usize.ZERO
+    while written < bytes.length {
+      let src = Slice.view<u8>(bytes, written, bytes.length - written)
+      let n = unsafe pwrite(fd, Pointer.fromSlice<u8>(src), src.length, u64.toI64(offset + usize.toU64(written)))
+      if n <= 0 { fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.other()) }
+      written = written + isize.toUsize(n)
+    }
+  }
+
+  effect fn patchSignedFd(fd: i32, patches: &[FilePatch], csDataOff: u64, hashOff: u64, size: u64) -> [u8; 32]
+    ! FileError | OutOfMemoryError ? &mut Allocator {
+    let mut dirtyPages = List<u64>.make()
+    let mut pi = usize.ZERO
+    while pi < patches.length {
+      let offset = patches[pi].offset
+      let data = Bytes.asSlice(&patches[pi].bytes)
+      if offset > csDataOff || usize.toU64(data.length) > csDataOff - offset {
+        fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
+      }
+      run writeExact(fd, data, offset)
+      if data.length > usize.ZERO {
+        let mut page = offset / 4096
+        let lastPage = (offset + usize.toU64(data.length) - 1) / 4096
+        while page <= lastPage {
+          let pages = List<u64>.asSlice(&dirtyPages)
+          let mut seen = false
+          let mut i = usize.ZERO
+          while i < pages.length {
+            if pages[i] == page {
+              seen = true
+              break
+            }
+            i = i + usize.ONE
+          }
+          if !seen { run List<u64>.append(&mut dirtyPages, page) }
+          page = page + 1
+        }
+      }
+      pi = pi + usize.ONE
+    }
+    let pages = List<u64>.asSlice(&dirtyPages)
+    let mut pageBuf = run Bytes.zeroed(4096)
+    let mut i = usize.ZERO
+    while i < pages.length {
+      let pageOff = pages[i] * 4096
+      let remaining = csDataOff - pageOff
+      let length = u64.toUsize(if remaining < 4096 { remaining } else { 4096 })
+      let dest = Slice.viewMut<u8>(Bytes.asMutSlice(&mut pageBuf), usize.ZERO, length)
+      if !readExact(fd, move dest, pageOff) {
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+      }
+      let digest = Sha256.hash(Slice.view<u8>(Bytes.asSlice(&pageBuf), usize.ZERO, length))
+      let slot = hashOff + pages[i] * 32
+      if slot > size || size - slot < 32 {
+        fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
+      }
+      run writeExact(fd, &digest, slot)
+      i = i + usize.ONE
+    }
+    return match run hashCodeDirectoryFd(fd, csDataOff, size, hashOff) {
+      Option<[u8; 32]>.Some {value} => value
+      Option<[u8; 32]>.None => {
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+      }
+    }
   }
 }
 

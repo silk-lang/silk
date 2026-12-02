@@ -165,6 +165,7 @@ import driver.MachOIncremental {
 }
 import driver.MachOInput { LinkError as MachOLinkError }
 import driver.MachOLink { LinkOptions as MachOLinkOptions }
+import driver.MachOOutput
 import driver.WasmLink as WasmLink { Linked }
 import backend.Bitcode {
   DebugFunction,
@@ -2010,6 +2011,254 @@ effect fn writeError(bytes: &[u8]) -> ()
   return run Writer.writeAll(bytes) |> Effect.provideMut<Writer>(&mut stderr)
 }
 
+effect fn resolveLinkSupply(
+  target: &Target, libc: &[u8], deployment: &[u8], native: &[NativeLinkInput],
+  request: &SupplyRequest, selected: &mut Option<Supply>,
+) -> bool ! FileError | HostInputError | OutOfMemoryError | WriterError
+  ? &mut FileSystem | &mut HostInput | &mut ChildProcess | &mut Allocator {
+  match move run Effect.result(
+    PlatformSupplies.resolve(target, &hostTarget(), libc, deployment, native.length > 0, request),
+  ) {
+    Result<Option<Supply>, SupplyError | FileError | HostInputError | OutOfMemoryError>.Success { value } => {
+      selected.* = move value
+      return true
+    }
+    Result<Option<Supply>, SupplyError | FileError | HostInputError | OutOfMemoryError>.Failure { error } => match move error {
+      SupplyError unavailable => {
+        run reportSupply(&unavailable)
+        return false
+      }
+      FileError failed => { fail move failed }
+      HostInputError failed => { fail move failed }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+}
+
+struct NativePreparation {
+  inputs: List<NativeLinkInput>,
+  headers: Option<ContentHash>,
+  temporary: List<Path>,
+}
+
+impl NativePreparation {
+  fn make() -> Self {
+    return Self {
+      inputs: List<NativeLinkInput>.make(),
+      headers: Option<ContentHash>.none(),
+      temporary: List<Path>.make(),
+    }
+  }
+}
+
+// Native sources have the same cache identity regardless of which linker consumes the objects.
+effect fn darwinSourceFlags(
+  target: &Target, form: Form, optimization: &[u8], relocation: &[u8], debug: bool,
+  profileFlags: &[Bytes], supply: &Option<Supply>,
+) -> List<Bytes> ! FileError | OutOfMemoryError ? &mut Allocator {
+  let mut flags = List<Bytes>.make()
+  let mut triple = run Bytes.copy(b"--target=")
+  run triple.append(Target.llvmTriple(target))
+  run flags.append(move triple)
+  if form == Form.SharedLibrary || same(relocation, b"pic") {
+    run flags.append(run Bytes.copy(b"-fPIC"))
+  } else if form != Form.Executable {
+    run flags.append(run Bytes.copy(b"-fno-pic"))
+  }
+  let mut backendOptions = List<Bytes>.make()
+  run OptimizationFlags.append(&mut flags, &mut backendOptions, optimization, false,
+    same(Target.architecture(target), b"x86_64"))
+  if debug { run flags.append(run Bytes.copy(b"-g")) }
+  let mut at: usize = 0
+  while at < profileFlags.length {
+    run flags.append(run Bytes.copy(profileFlags[at].asSlice()))
+    at = at + 1
+  }
+  if let Option<Supply>.Some { value } = &supply.* {
+    if !value.stub {
+      run flags.append(run Bytes.copy(b"-isysroot"))
+      run flags.append(run NativeToolchain.pathBytes(&value.root))
+    }
+    let mut minimum = run Bytes.copy(b"-mmacosx-version-min=")
+    run minimum.append(value.deployment.asSlice())
+    run flags.append(move minimum)
+  }
+  return move flags
+}
+
+effect fn prepareNativeInputs(
+  sources: &ModuleSources, linkInputs: &[NativeLinkInput], tool: Option<&Path>,
+  probed: &Option<Bytes>, base: &[Bytes], supply: &Option<Supply>, output: &Path,
+  cachePolicy: &CachePolicy, prepared: &mut NativePreparation, progress: &mut Progress,
+) -> i32 ! FileError | HostInputError | ProcessError | InvalidNativeLinkInput | OutOfMemoryError | WriterError
+  ? &mut FileSystem | &mut HostInput | &mut ChildProcess | &mut Allocator {
+  if let Option<Bytes>.Some { value: failure } = move run NativeArchives.ensure(
+    ModuleSourceFiles.archives(sources), linkInputs,
+  ) {
+    run Progress.clear(&mut progress.*)
+    run writeError(b"silk: ")
+    run writeError(failure.asSlice())
+    run writeError(b"\n")
+    return 2
+  }
+  if !NativeLinkInputs.hasSources(linkInputs) { return 0 }
+  let clang = match tool {
+    Option<&Path>.Some { value } => value
+    Option<&Path>.None => {
+      run writeError(b"silk: compiling native sources requires Clang\n")
+      return 2
+    }
+  }
+  let sharedCache = CacheLayout.isShared(cachePolicy)
+  let mut identity = Bytes.make()
+  if let Option<Bytes>.Some { value: answer } = &probed.* {
+    run identity.append(answer.asSlice())
+  }
+  if let Option<Supply>.Some { value: selected } = &supply.* {
+    let read = List<SupplyFile>.asSlice(&selected.files)
+    let mut file = usize.ZERO
+    while file < read.length {
+      let digest: &[u8] = &read[file].digest
+      run appendDigest(&mut identity, ContentHash.of(digest))
+      file = file + usize.ONE
+    }
+  }
+  let cache = match move run CacheLayout.nativeDir(cachePolicy) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => run NativeCompile.directoryFor(output)
+  }
+  let mut nativeRoots = List<NativeCompile.RootMapping>.make()
+  if sharedCache {
+    let pkgCount = ModuleSourceFiles.packageCount(sources)
+    let mut pkg = usize.ZERO
+    while pkg < pkgCount {
+      let dir = ModuleSourceFiles.packageDirectoryAt(sources, pkg)
+      let pkgId = ModuleSourceFiles.packageIdentityAt(sources, pkg)
+      if pkgId.length > usize.ZERO {
+        let mut token = run Bytes.copy(b"@pkg/")
+        run Bytes.append(&mut token, pkgId)
+        run List<NativeCompile.RootMapping>.append(
+          &mut nativeRoots,
+          NativeCompile.RootMapping {
+            root: run Path.fromBytes(Path.rawBytes(dir)),
+            token: move token,
+          },
+        )
+      }
+      pkg = pkg + usize.ONE
+    }
+    if let Option<Path>.Some { value: home } = &cachePolicy.silkHome {
+      run List<NativeCompile.RootMapping>.append(
+        &mut nativeRoots,
+        NativeCompile.RootMapping {
+          root: run Path.joinBytes(&home, b"archives"),
+          token: run Bytes.copy(b"@archive"),
+        },
+      )
+    }
+    if let Option<Path>.Some { value: sharedRoot } = &cachePolicy.sharedRoot {
+      run List<NativeCompile.RootMapping>.append(
+        &mut nativeRoots,
+        NativeCompile.RootMapping {
+          root: run Path.joinBytes(&sharedRoot, b"steps"),
+          token: run Bytes.copy(b"@steps"),
+        },
+      )
+    }
+  }
+  match move run NativeCompile.compile(linkInputs, &cache, clang, identity.asSlice(), base,
+    sharedCache, nativeRoots.asSlice()) {
+    NativeBuild.Linked { inputs, diagnostics, headers, temporary } => {
+      prepared.inputs = move inputs
+      prepared.headers = Option<ContentHash>.some(headers)
+      prepared.temporary = move temporary
+      if diagnostics.length() > 0 {
+        run Progress.clear(&mut progress.*)
+        run writeError(diagnostics.asSlice())
+      }
+      return 0
+    }
+    NativeBuild.Failed { diagnostics } => {
+      run Progress.clear(&mut progress.*)
+      run writeError(diagnostics.asSlice())
+      return 1
+    }
+  }
+}
+
+effect fn releaseNativeInputs(prepared: &NativePreparation) -> () ? &mut FileSystem {
+  let temps = prepared.temporary.asSlice()
+  let mut at: usize = 0
+  while at < temps.length {
+    run removeQuietly(&temps[at])
+    at = at + 1
+  }
+}
+
+// Direct links never look for a toolchain unless a declared source actually needs compilation.
+effect fn prepareDirectInputs(
+  sources: &ModuleSources, inputs: &[NativeLinkInput], selectedClang: &Option<Bytes>,
+  target: &Target, form: Form, optimization: &[u8], relocation: &[u8], debug: bool,
+  profileFlags: &[Bytes], supply: &Option<Supply>, output: &Path, policy: &CachePolicy,
+  prepared: &mut NativePreparation, progress: &mut Progress,
+) -> i32 ! FileError | HostInputError | ProcessError | InvalidNativeLinkInput | OutOfMemoryError | WriterError
+  ? &mut FileSystem | &mut HostInput | &mut ChildProcess | &mut Allocator {
+  if inputs.length == 0 { return 0 }
+  let mut version = Option<Bytes>.none()
+  if !NativeLinkInputs.hasSources(inputs) {
+    return run prepareNativeInputs(sources, inputs, Option<&Path>.none(), &version, &[], supply,
+      output, policy, &mut prepared.*, &mut progress.*)
+  }
+  let named = match &selectedClang.* {
+    Option<Bytes>.Some { value } => Option<&[u8]>.some(value.asSlice())
+    Option<Bytes>.None => Option<&[u8]>.none()
+  }
+  let clang = match move run NativeToolchain.compiler(named) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      run writeError(b"silk: native sources require Clang\n")
+      return 2
+    }
+  }
+  match move run probeClang(&clang, b"selected for native sources", clangMinimum(profileFlags), &mut progress.*) {
+    ClangVersion.Answered { output: answer } => { version = Option<Bytes>.some(move answer) }
+    ClangVersion.Failed { status } => { return status }
+  }
+  // A Clang-generated reference (for example an availability check) can require its target
+  // builtins. Search the selected tool's archive lazily, after all declared objects and archives.
+  // Static libraries instead leave such references to the final consumer's toolchain.
+  let mut builtins = Option<Path>.none()
+  if form != Form.StaticLibrary {
+    let mut query = run NativeToolchain.request(&clang)
+    run ChildProcess.addArgument(&mut query, "-target")
+    run ChildProcess.addArgumentBytes(&mut query, Target.llvmTriple(target))
+    run ChildProcess.addArgument(&mut query, "--rtlib=compiler-rt")
+    run ChildProcess.addArgument(&mut query, "--print-libgcc-file-name")
+    let answer = run ChildProcess.execute(&query)
+    if Option<i32>.unwrapOr(ChildProcess.exitCode(&answer), 1) != 0 {
+      run writeError(b"silk: cannot query Clang's Darwin runtime archive\n")
+      run writeError(ChildProcess.errorBytes(&answer))
+      return 2
+    }
+    let raw = ChildProcess.outputBytes(&answer)
+    let mut size = raw.length
+    while size != 0 && (raw[size - 1] == 10 || raw[size - 1] == 13) { size = size - 1 }
+    if size != 0 {
+      let path = run CommandPath.fromHost(Slice.view<u8>(raw, 0, size))
+      if run FileSystem.exists(&path) { builtins = Option<Path>.some(move path) }
+    }
+  }
+  let base = run darwinSourceFlags(target, form, optimization, relocation, debug, profileFlags, supply)
+  let status = run prepareNativeInputs(sources, inputs, Option<&Path>.some(&clang), &version, base.asSlice(),
+    supply, output, policy, &mut prepared.*, &mut progress.*)
+  if status == 0 {
+    if let Option<Path>.Some { value: archive } = move builtins {
+      run prepared.inputs.append(NativeLinkInput.StaticArchive { path: move archive })
+    }
+  }
+  return status
+}
+
 /// Compiles the completed LLVM text into `form` at `stage` and writes it to `output`.
 ///
 /// An executable's final stage links the declared inputs and the C libraries for the host. Every
@@ -2083,7 +2332,8 @@ effect fn compileIr(
       | OutOfMemoryError
       | WriterError
     ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
-    return run compileIrIn(
+    let mut prepared = NativePreparation.make()
+    let result = run Effect.result(compileIrIn(
       &resource.*,
       ir,
       precompiledObject,
@@ -2112,8 +2362,14 @@ effect fn compileIr(
       printed,
       explicit,
       cachePolicy,
+      &mut prepared,
       &mut progress.*,
-    )
+    ))
+    run releaseNativeInputs(&prepared)
+    return match move result {
+      Result<i32, FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError | WriterError>.Success { value } => value
+      Result<i32, FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError | WriterError>.Failure { error } => { fail move error }
+    }
   }
   let release = effect |resource: &mut Path| -> ()
     ? &mut FileSystem | &mut Allocator {
@@ -2395,6 +2651,7 @@ effect fn compileIrIn(
   printed: bool,
   explicit: Option<&CompilationRequest>,
   cachePolicy: &CachePolicy,
+  prepared: &mut NativePreparation,
   progress: &mut Progress,
 ) -> i32
   ! FileError
@@ -3052,125 +3309,34 @@ effect fn compileIrIn(
     }
   }
 
-  // The archives the declared inputs name are fetched into the archive store first.
-  if final && linkInputs.length > usize.ZERO {
-    if let Option<Bytes>.Some { value: failure } = move run NativeArchives.ensure(
-      ModuleSourceFiles.archives(sources),
-      linkInputs,
-    ) {
-      run Progress.clear(&mut progress.*)
-      run writeError(b"silk: ")
-      run writeError(Bytes.asSlice(&failure))
-      run writeError(b"\n")
-      return 2
-    }
-  }
-
-  // Declared sources compile into cached objects that take their place among the link inputs.
-  let mut compiledInputs = List<NativeLinkInput>.make()
   let mut nativeInputs = linkInputs
-  let mut nativeHeaders = Option<ContentHash>.none()
-  let mut nativeTemporary = List<Path>.make()
-  if compilesSources {
+  if final && linkInputs.length > 0 {
     let mut base = List<Bytes>.make()
-    if !linked {
-      let mut selected = run Bytes.copy(b"--target=")
-      run Bytes.append(&mut selected, Target.llvmTriple(target))
-      run List<Bytes>.append(&mut base, move selected)
-    }
-    if !linked && !same(Target.operatingSystem(target), b"windows") {
-      if same(relocation, b"pic") {
-        run List<Bytes>.append(&mut base, run Bytes.copy(b"-fPIC"))
-      } else {
-        run List<Bytes>.append(&mut base, run Bytes.copy(b"-fno-pic"))
+    if compilesSources && darwin {
+      base = run darwinSourceFlags(target, form, optimization, relocation, debug, profileFlags, supply)
+    } else if compilesSources {
+      if !linked {
+        let mut selected = run Bytes.copy(b"--target=")
+        run Bytes.append(&mut selected, Target.llvmTriple(target))
+        run List<Bytes>.append(&mut base, move selected)
       }
-    }
-    flag = usize.ZERO
-    while flag < shared.length {
-      run List<Bytes>.append(&mut base, run Bytes.copy(Bytes.asSlice(&shared[flag])))
-      flag = flag + usize.ONE
-    }
-    let mut identity = Bytes.make()
-    if let Option<Bytes>.Some { value: answer } = &probed {
-      run Bytes.append(&mut identity, Bytes.asSlice(&answer))
-    }
-    if let Option<Supply>.Some { value: selected } = &supply.* {
-      let read = List<SupplyFile>.asSlice(&selected.files)
-      let mut file = usize.ZERO
-      while file < read.length {
-        let digest: &[u8] = &read[file].digest
-        run appendDigest(&mut identity, ContentHash.of(digest))
-        file = file + usize.ONE
-      }
-    }
-    let cache = match move run CacheLayout.nativeDir(cachePolicy) {
-      Option<Path>.Some { value } => move value
-      Option<Path>.None => run NativeCompile.directoryFor(output)
-    }
-    let mut nativeRoots = List<NativeCompile.RootMapping>.make()
-    if sharedCache {
-      let pkgCount = ModuleSourceFiles.packageCount(sources)
-      let mut pkg = usize.ZERO
-      while pkg < pkgCount {
-        let dir = ModuleSourceFiles.packageDirectoryAt(sources, pkg)
-        let pkgId = ModuleSourceFiles.packageIdentityAt(sources, pkg)
-        if pkgId.length > usize.ZERO {
-          let mut token = run Bytes.copy(b"@pkg/")
-          run Bytes.append(&mut token, pkgId)
-          run List<NativeCompile.RootMapping>.append(
-            &mut nativeRoots,
-            NativeCompile.RootMapping {
-              root: run Path.fromBytes(Path.rawBytes(dir)),
-              token: move token,
-            },
-          )
+      if !linked && !same(Target.operatingSystem(target), b"windows") {
+        if same(relocation, b"pic") {
+          run List<Bytes>.append(&mut base, run Bytes.copy(b"-fPIC"))
+        } else {
+          run List<Bytes>.append(&mut base, run Bytes.copy(b"-fno-pic"))
         }
-        pkg = pkg + usize.ONE
       }
-      if let Option<Path>.Some { value: home } = &cachePolicy.silkHome {
-        run List<NativeCompile.RootMapping>.append(
-          &mut nativeRoots,
-          NativeCompile.RootMapping {
-            root: run Path.joinBytes(&home, b"archives"),
-            token: run Bytes.copy(b"@archive"),
-          },
-        )
-      }
-      if let Option<Path>.Some { value: sharedRoot } = &cachePolicy.sharedRoot {
-        run List<NativeCompile.RootMapping>.append(
-          &mut nativeRoots,
-          NativeCompile.RootMapping {
-            root: run Path.joinBytes(&sharedRoot, b"steps"),
-            token: run Bytes.copy(b"@steps"),
-          },
-        )
+      flag = usize.ZERO
+      while flag < shared.length {
+        run List<Bytes>.append(&mut base, run Bytes.copy(Bytes.asSlice(&shared[flag])))
+        flag = flag + usize.ONE
       }
     }
-    match move run NativeCompile.compile(
-      linkInputs,
-      &cache,
-      &clang,
-      Bytes.asSlice(&identity),
-      List<Bytes>.asSlice(&base),
-      sharedCache,
-      List<NativeCompile.RootMapping>.asSlice(&nativeRoots),
-    ) {
-      NativeBuild.Linked { inputs, diagnostics, headers, temporary } => {
-        nativeHeaders = Option<ContentHash>.some(headers)
-        nativeTemporary = move temporary
-        if Bytes.length(&diagnostics) > usize.ZERO {
-          run Progress.clear(&mut progress.*)
-          run writeError(Bytes.asSlice(&diagnostics))
-        }
-        compiledInputs = move inputs
-      }
-      NativeBuild.Failed { diagnostics } => {
-        run Progress.clear(&mut progress.*)
-        run writeError(Bytes.asSlice(&diagnostics))
-        return 1
-      }
-    }
-    nativeInputs = List<NativeLinkInput>.asSlice(&compiledInputs)
+    let status = run prepareNativeInputs(sources, linkInputs, Option<&Path>.some(&clang), &probed,
+      base.asSlice(), supply, output, cachePolicy, &mut prepared.*, &mut progress.*)
+    if status != 0 { return status }
+    if compilesSources { nativeInputs = prepared.inputs.asSlice() }
   }
 
   // A native executable built as one optimized module compiles it to an object cached by the
@@ -3261,7 +3427,9 @@ effect fn compileIrIn(
     run NativeToolchain.addPathArgument(&mut request, &member)
     let mut declared = usize.ZERO
     while declared < nativeInputs.length {
-      run NativeLinkInputs.appendArchiveMember(&nativeInputs[declared], &mut request)
+      if let Option<NativeLinkInputs.ArchiveMember>.Some { value } = run NativeLinkInputs.archiveMember(&nativeInputs[declared]) {
+        run NativeToolchain.addPathArgument(&mut request, value.path)
+      }
       declared = declared + usize.ONE
     }
     static if Intrinsic.targetOperatingSystem() == "windows" {
@@ -3400,7 +3568,7 @@ effect fn compileIrIn(
       }
     }
   }
-  if let Option<ContentHash>.Some { value: headers } = &nativeHeaders {
+  if let Option<ContentHash>.Some { value: headers } = &prepared.headers {
     run appendDigest(&mut command, headers)
   }
 
@@ -3640,12 +3808,6 @@ effect fn compileIrIn(
       run removeQuietly(&member)
     }
     run removeQuietly(&componentPath)
-    let temps = List<Path>.asSlice(&nativeTemporary)
-    let mut t = usize.ZERO
-    while t < temps.length {
-      run removeQuietly(&temps[t])
-      t = t + usize.ONE
-    }
     return ()
   }
   return run Effect.useReleaseNonParking(move irPath, move use, move release)
@@ -6483,8 +6645,15 @@ effect fn build(
         Option<ModuleId>.None => false
       }
 
-      // The direct backend's text is either wasm fragments (linked directly into a `.wasm`) or
-      // Linux x86-64 object fragments (packed into an ELF64 `.o` and handed to the linker).
+      let darwinTarget = same(Target.objectFormat(&target), b"macho")
+      let declaredInputs = ModuleSourceFiles.nativeLinkInputs(&sources)
+      let needsSupply = stage == Stage.Final && (form == Form.Executable || form == Form.SharedLibrary
+        || darwinTarget && form == Form.StaticLibrary && NativeLinkInputs.hasSources(declaredInputs))
+      let mut supply = Option<Supply>.none()
+      if darwinTarget && needsSupply && !run resolveLinkSupply(&target, libc.asSlice(),
+        deployment.asSlice(), declaredInputs, &capturedSupply, &mut supply) {
+        return Compiled.Finished { status: 2 }
+      }
       let mut directObject = Option<Bytes>.none()
       if direct {
         if same(Target.objectFormat(&target), b"wasm") {
@@ -6533,8 +6702,20 @@ effect fn build(
             )
             return Compiled.Finished { status: 2 }
           }
+          let mut minimum = deployment.asSlice()
+          if let Option<Supply>.Some { value } = &supply { minimum = value.deployment.asSlice() }
+          let deploymentVersion = match move run Effect.result(PlatformSupplies.deploymentVersion(minimum)) {
+            Result<u32, SupplyError | OutOfMemoryError>.Success { value } => value
+            Result<u32, SupplyError | OutOfMemoryError>.Failure { error } => match move error {
+              SupplyError unavailable => {
+                run reportSupply(&unavailable)
+                return Compiled.Finished { status: 2 }
+              }
+              OutOfMemoryError exhausted => { fail move exhausted }
+            }
+          }
           if stage == Stage.Object {
-            let packed = run Effect.result(AArch64MachOObject.pack(Bytes.asSlice(&text)))
+            let packed = run Effect.result(AArch64MachOObject.pack(text.asSlice(), deploymentVersion))
             let objectBytes = match move packed {
               Result<Bytes, AArch64Unsupported | OutOfMemoryError>.Success { value } => move value
               Result<Bytes, AArch64Unsupported | OutOfMemoryError>.Failure {
@@ -6568,37 +6749,78 @@ effect fn build(
             return Compiled.Finished { status: 0 }
           }
 
-          // Pure-Silk macOS ARM64 executables link directly in-process via `MachOIncremental` /
-          // `MachOLink` (zero `clang`/`ld`/`codesign` subprocesses). Foreign C/ObjC inputs, extra
-          // frameworks/libraries, or shared libraries automatically pack `MH_OBJECT` and hand off
-          // to `DarwinLink` + `clang`/`ld`.
-          let linkInputs = ModuleSourceFiles.nativeLinkInputs(&sources)
-          let canDirectMachO = form == Form.Executable && linkInputs.length == usize.ZERO
+          let canDirectMachO = form == Form.StaticLibrary || (form == Form.Executable
+            || form == Form.SharedLibrary) && deploymentVersion >= 0x000C0000
+            && ModuleSourceFiles.functionOrder(&sources).isNone()
           if canDirectMachO {
             let _traced = Trace.span("link.macho")
             run Progress.begin(&mut progress.*, ProgressPhase.Link, usize.ZERO)
             run Progress.show(&mut progress.*, b"macho-link")
             let mut machoOpts = MachOLinkOptions.executable()
-            machoOpts.incremental = same(Bytes.asSlice(&optimization), b"none")
+            machoOpts.shared = form == Form.SharedLibrary
+            machoOpts.incremental = !machoOpts.shared && same(optimization.asSlice(), b"none")
+            machoOpts.deploymentVersion = deploymentVersion
+            machoOpts.sdkVersion = deploymentVersion
+            if let Option<Supply>.Some { value } = &supply {
+              match move run Effect.result(PlatformSupplies.validate(&value)) {
+                Result<(), SupplyError | OutOfMemoryError>.Success { .. } => {}
+                Result<(), SupplyError | OutOfMemoryError>.Failure { error } => match move error {
+                  SupplyError changed => {
+                    run reportSupply(&changed)
+                    return Compiled.Finished { status: 2 }
+                  }
+                  OutOfMemoryError exhausted => { fail move exhausted }
+                }
+              }
+              machoOpts.sdkVersion = match PlatformSupplies.packedVersion(value.version.asSlice()) {
+                Option<u32>.Some { value: version } => version
+                Option<u32>.None => {
+                  run writeError(b"silk: invalid SDK version in resolved macOS supply\n")
+                  return Compiled.Finished { status: 2 }
+                }
+              }
+            }
             machoOpts.identifier = run Bytes.copy(pathBasenameBytes(Path.rawBytes(output)))
             let machoDebug = if debug {
               run buildMachODebugLines(&plan, &sources)
             } else {
               MachODebugLineMap.make()
             }
-            let linkedMachO = run Effect.result(
-              MachOIncremental.linkOrPatch(output, Bytes.asSlice(&text), &machoOpts, &machoDebug),
-            )
+            if let Option<Path>.Some { value: parent } = move run Path.parent(output) {
+              run FileSystem.createDirectoriesRecursively(&parent)
+            }
+            let mut lockName = run Bytes.copy(Path.rawBytes(output))
+            run lockName.append(b".lock")
+            let lock = run Path.fromBytes(lockName.asSlice())
+            let held = run DetachedWriter.hold(&lock)
+            if held.isNone() {
+              run writeError(b"silk: cannot lock Mach-O output for publication\n")
+              return Compiled.Finished { status: 2 }
+            }
+            let mut prepared = NativePreparation.make()
+            let prepStatus = run prepareDirectInputs(&sources, declaredInputs, clang, &target, form,
+              optimization.asSlice(), relocation.asSlice(), debug, profileFlags.asSlice(), &supply,
+              output, cachePolicy, &mut prepared, &mut progress.*)
+            if prepStatus != 0 { return Compiled.Finished { status: prepStatus } }
+            let mut native = declaredInputs
+            if NativeLinkInputs.hasSources(native) { native = prepared.inputs.asSlice() }
+            let linkedMachO = if form == Form.StaticLibrary {
+              run Effect.result(MachOOutput.archive(output, text.asSlice(), native, deploymentVersion))
+            } else {
+              run Effect.result(MachOOutput.image(output, text.asSlice(), native, &supply,
+                resolvedCompilation, &mut machoOpts, &machoDebug, &prepared.headers))
+            }
+            run releaseNativeInputs(&prepared)
             let linkResult = match move linkedMachO {
               Result<
                 MachOIncrementalResult,
-                MachOLinkError | FileError | OutOfMemoryError
+                MachOLinkError | InvalidNativeLinkInput | FileError | ProcessError | HostInputError | WriterError | OutOfMemoryError
               >.Success {
                 value
               } => value
               Result<
                 MachOIncrementalResult,
-                MachOLinkError | FileError | OutOfMemoryError
+                MachOLinkError | InvalidNativeLinkInput | FileError | ProcessError | HostInputError | WriterError | OutOfMemoryError
               >.Failure {
                 error
               } => match move error {
@@ -6610,6 +6832,10 @@ effect fn build(
                   run writeHeaded(heading, &mut headed, Bytes.asSlice(&message), &mut progress.*)
                   return Compiled.Finished { status: 1 }
                 }
+                InvalidNativeLinkInput failed => { fail move failed }
+                ProcessError failed => { fail move failed }
+                HostInputError failed => { fail move failed }
+                WriterError failed => { fail move failed }
                 FileError failed => {
                   fail move failed
                 }
@@ -6625,6 +6851,7 @@ effect fn build(
             }
             let unitDirectory = run CodegenCache.directoryFor(output)
             run CodegenCache.recordLink(&unitDirectory, b"direct-macho", output)
+            drop held
             let linkLabel = match linkResult.mode {
               MachOLinkMode.Skipped => b"macho-cached"
               MachOLinkMode.Patched => b"macho-patch"
@@ -6643,7 +6870,7 @@ effect fn build(
             }
             status = 0
           } else {
-            let packed = run Effect.result(AArch64MachOObject.pack(Bytes.asSlice(&text)))
+            let packed = run Effect.result(AArch64MachOObject.pack(text.asSlice(), deploymentVersion))
             let objectBytes = match move packed {
               Result<Bytes, AArch64Unsupported | OutOfMemoryError>.Success { value } => move value
               Result<Bytes, AArch64Unsupported | OutOfMemoryError>.Failure {
@@ -6720,7 +6947,7 @@ effect fn build(
           let mut li = usize.ZERO
           while li < linkInputs.length && canDirectLink {
             match &linkInputs[li] {
-              NativeLinkInput.Object { path } => {
+              NativeLinkInput.Object { path, .. } => {
                 run List<Path>.append(
                   &mut elfOpts.objects,
                   run Path.fromBytes(Path.rawBytes(&path)),
@@ -6927,48 +7154,9 @@ effect fn build(
           return Compiled.Finished { status: 2 }
         }
 
-        // Only a link consumes a platform supply; compiling to an object or an intermediate stage
-        // needs no SDK, so a cross-target object never runs discovery.
-        let mut supply = Option<Supply>.none()
-        if (form == Form.Executable || form == Form.SharedLibrary) && stage == Stage.Final {
-          let resolved = run Effect.result(
-            PlatformSupplies.resolve(
-              &target,
-              &hostTarget(),
-              Bytes.asSlice(&libc),
-              Bytes.asSlice(&deployment),
-              ModuleSourceFiles.nativeLinkInputs(&sources).length > usize.ZERO,
-              &capturedSupply,
-            ),
-          )
-          supply = match move resolved {
-            Result<
-              Option<Supply>,
-              SupplyError | FileError | HostInputError | OutOfMemoryError
-            >.Success {
-              value
-            } => move value
-            Result<
-              Option<Supply>,
-              SupplyError | FileError | HostInputError | OutOfMemoryError
-            >.Failure {
-              error
-            } => match move error {
-              SupplyError unavailable => {
-                run reportSupply(&unavailable)
-                return Compiled.Finished { status: 2 }
-              }
-              FileError failed => {
-                fail move failed
-              }
-              HostInputError failed => {
-                fail move failed
-              }
-              OutOfMemoryError exhausted => {
-                fail move exhausted
-              }
-            }
-          }
+        if !darwinTarget && needsSupply && !run resolveLinkSupply(&target, libc.asSlice(),
+          deployment.asSlice(), declaredInputs, &capturedSupply, &mut supply) {
+          return Compiled.Finished { status: 2 }
         }
         run Progress.begin(&mut progress.*, ProgressPhase.Link, usize.ZERO)
         run Progress.show(&mut progress.*, b"clang")
@@ -19733,7 +19921,12 @@ effect fn resolveDefinition(working: &Path, command: ProjectCommands.Resolve) ->
 effect fn capturePlatform(request: &mut CompilationRequest, profile: &InitialProfile) -> bool
   ! FileError | HostInputError | OutOfMemoryError | WriterError
   ? &mut ChildProcess | &mut FileSystem | &mut HostInput | &mut Allocator {
-  if request.platform.isNone() && request.emit.view() == "final" {
+  let image = request.artifact.view() == "executable" || request.artifact.view() == "test"
+    || request.artifact.view() == "loadable-module"
+  let nativeArchive = request.artifact.view() == "static-archive"
+    && same(Target.objectFormat(InitialProfile.target(profile)), b"macho")
+    && request.native.sources.length() > 0
+  if (image || nativeArchive) && request.platform.isNone() && request.emit.view() == "final" {
     let target = InitialProfile.target(profile)
     let deployment = match move InitialProfile.text(profile, b"deployment") {
       Option<&[u8]>.Some { value } => value

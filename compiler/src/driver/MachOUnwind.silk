@@ -1,0 +1,666 @@
+//! Checked lowering of relocated ARM64 compact-unwind records to `__TEXT,__unwind_info`.
+
+import backend.AArch64Encode
+import driver.MachOInput
+import driver.MachOInput {InputReloc, InputSection, InputSymbol, InputUnit, LinkError, SectionKind}
+import semantic.InternIndex {InternIndex}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.core.ownership {Copy}
+import silk.num.i64
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+/// One compact-unwind record after function, personality GOT and LSDA address resolution.
+pub struct Record {
+  /// Absolute address of the function body, not an incremental call thunk.
+  pub functionVaddr: u64,
+  /// Covered machine-code byte length.
+  pub functionLength: u64,
+  /// ARM64 compact encoding; personality and LSDA flags are replaced by the builder.
+  pub encoding: u64,
+  /// Absolute address of the personality's chained-fixup GOT slot, or zero.
+  pub personalityGotVaddr: u64,
+  /// Absolute LSDA address in `__gcc_except_tab`, or zero.
+  pub lsdaVaddr: u64,
+}
+impl Copy for Record {}
+
+struct Entry {
+  offset: u64,
+  encoding: u64,
+  lsda: u64,
+}
+impl Copy for Entry {}
+
+struct Frames {
+  offsets: List<u64>,
+  index: InternIndex,
+}
+
+struct Cursor {
+  at: usize,
+  end: usize,
+}
+
+fn word(bytes: &[u8], at: usize, width: usize) -> u64 {
+  let mut value: u64 = 0
+  let mut i = usize.ZERO
+  while i < width {
+    value = value | u64.shiftLeft(u8.toU64(bytes[at + i]), usize.toU64(i) * 8)
+    i = i + usize.ONE
+  }
+  return value
+}
+
+effect fn read(bytes: &[u8], cursor: &mut Cursor, width: usize) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if width > cursor.end - cursor.at { run MachOInput.linkError(b"truncated __eh_frame record") }
+  let value = word(bytes, cursor.at, width)
+  cursor.at = cursor.at + width
+  return value
+}
+
+effect fn leb(bytes: &[u8], cursor: &mut Cursor, signed: bool) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut value: u64 = 0
+  let mut shift: u64 = 0
+  while true {
+    let b = run read(bytes, &mut cursor, 1)
+    let payload = b & 127
+    if shift == 63 && ((!signed && payload > 1) || (signed && payload != 0 && payload != 127)) {
+      run MachOInput.linkError(b"overflowing __eh_frame LEB128")
+    }
+    value = value | u64.shiftLeft(payload, shift)
+    if (b & 128) == 0 {
+      let bits = shift + 7
+      if signed && (b & 64) != 0 && bits < 64 { value = value | u64.shiftLeft(u64.MAX, bits) }
+      return value
+    }
+    if shift >= 63 { run MachOInput.linkError(b"overflowing __eh_frame LEB128") }
+    shift = shift + 7
+  }
+}
+
+effect fn encoded(bytes: &[u8], cursor: &mut Cursor, encoding: u64, sectionVaddr: u64) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let application = encoding & 0x70
+  if encoding == 0xFF || (application != 0 && application != 0x10) {
+    run MachOInput.linkError(b"unsupported __eh_frame pointer encoding")
+  }
+  let site = sectionVaddr + usize.toU64(cursor.at)
+  let format = encoding & 15
+  let mut value: u64 = 0
+  if format == 1 || format == 9 {
+    value = run leb(bytes, &mut cursor, format == 9)
+  } else {
+    let width: usize = match format {
+      0 => 8
+      2 => 2
+      3 => 4
+      4 => 8
+      10 => 2
+      11 => 4
+      12 => 8
+      _ => { run MachOInput.linkError(b"unsupported __eh_frame pointer width") }
+    }
+    value = run read(bytes, &mut cursor, width)
+    let bits = usize.toU64(width) * 8
+    if format >= 8 && bits < 64 && (value & u64.shiftLeft(1, bits - 1)) != 0 {
+      value = value | u64.shiftLeft(u64.MAX, bits)
+    }
+  }
+  if application == 0x10 { value = u64.wrappingAdd(value, site) }
+  return value
+}
+
+effect fn cieEncoding(bytes: &[u8], start: usize, end: usize, sectionVaddr: u64) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut cursor = Cursor {at: start, end: end}
+  let version = run read(bytes, &mut cursor, 1)
+  if version != 1 && version != 3 && version != 4 { run MachOInput.linkError(b"unsupported __eh_frame CIE version") }
+  let augmentation = cursor.at
+  while (run read(bytes, &mut cursor, 1)) != 0 {}
+  let augmentationEnd = cursor.at - 1
+  if version == 4 {
+    let addressSize = run read(bytes, &mut cursor, 1)
+    let segmentSize = run read(bytes, &mut cursor, 1)
+    if addressSize != 8 || segmentSize != 0 { run MachOInput.linkError(b"unsupported __eh_frame CIE address size") }
+  }
+  drop run leb(bytes, &mut cursor, false)
+  drop run leb(bytes, &mut cursor, true)
+  if version == 1 { drop run read(bytes, &mut cursor, 1) } else { drop run leb(bytes, &mut cursor, false) }
+  if augmentation == augmentationEnd { return 0 }
+  if bytes[augmentation] != 122 { run MachOInput.linkError(b"unsupported __eh_frame augmentation") }
+  let size = run leb(bytes, &mut cursor, false)
+  if size > usize.toU64(cursor.end - cursor.at) { run MachOInput.linkError(b"truncated __eh_frame augmentation") }
+  cursor.end = cursor.at + u64.toUsize(size)
+  let mut encoding: u64 = 0
+  let mut i = augmentation + 1
+  while i < augmentationEnd {
+    match bytes[i] {
+      76 => { drop run read(bytes, &mut cursor, 1) }
+      80 => {
+        let personalityEncoding = run read(bytes, &mut cursor, 1)
+        drop run encoded(bytes, &mut cursor, personalityEncoding, sectionVaddr)
+      }
+      82 => { encoding = run read(bytes, &mut cursor, 1) }
+      83 => {}
+      _ => { run MachOInput.linkError(b"unsupported __eh_frame augmentation") }
+    }
+    i = i + 1
+  }
+  return encoding
+}
+
+effect fn fdes(bytes: &[u8], sectionVaddr: u64) -> Frames
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut out = Frames {offsets: List<u64>.make(), index: InternIndex.make()}
+  let mut cieOffsets = InternIndex.make()
+  let mut cieEncodings = List<u64>.make()
+  let mut at = usize.ZERO
+  while at < bytes.length {
+    let start = at
+    let mut cursor = Cursor {at: at, end: bytes.length}
+    let length = run read(bytes, &mut cursor, 4)
+    if length == 0 {
+      while cursor.at < bytes.length {
+        if (run read(bytes, &mut cursor, 1)) != 0 { run MachOInput.linkError(b"data after __eh_frame terminator") }
+      }
+      break
+    }
+    if length == 0xFFFFFFFF { run MachOInput.linkError(b"unsupported DWARF64 __eh_frame record") }
+    if length < 4 || length > usize.toU64(bytes.length - cursor.at) {
+      run MachOInput.linkError(b"invalid __eh_frame record length")
+    }
+    cursor.end = cursor.at + u64.toUsize(length)
+    let pointerAt = cursor.at
+    let cieDelta = run read(bytes, &mut cursor, 4)
+    if cieDelta == 0 {
+      let encoding = run cieEncoding(bytes, cursor.at, cursor.end, sectionVaddr)
+      run cieOffsets.record(usize.toU64(start))
+      run List<u64>.append(&mut cieEncodings, encoding)
+    } else {
+      if cieDelta > usize.toU64(pointerAt) { run MachOInput.linkError(b"invalid __eh_frame CIE reference") }
+      let cieIndex = cieOffsets.first(usize.toU64(pointerAt) - cieDelta)
+      if cieIndex == usize.MAX { run MachOInput.linkError(b"invalid __eh_frame CIE reference") }
+      let encoding = List<u64>.asSlice(&cieEncodings)[cieIndex]
+      if (encoding & 128) != 0 { run MachOInput.linkError(b"indirect __eh_frame function address") }
+      let pc = run encoded(bytes, &mut cursor, encoding, sectionVaddr)
+      drop run encoded(bytes, &mut cursor, encoding & 15, sectionVaddr)
+      run out.index.record(pc)
+      run List<u64>.append(&mut out.offsets, usize.toU64(start))
+    }
+    at = cursor.end
+  }
+  return move out
+}
+
+fn sift(records: &mut [Record], root: usize, count: usize) -> () {
+  let mut at = root
+  while at < count / 2 {
+    let mut child = at * 2 + 1
+    if child + 1 < count && records[child].functionVaddr < records[child + 1].functionVaddr { child = child + 1 }
+    if records[at].functionVaddr >= records[child].functionVaddr { return }
+    let saved = records[at]
+    records[at] = records[child]
+    records[child] = saved
+    at = child
+  }
+}
+
+fn sort(records: &mut [Record]) -> () {
+  let mut i = records.length / 2
+  while i > usize.ZERO {
+    i = i - usize.ONE
+    let count = records.length
+    sift(&mut records, i, count)
+  }
+  i = records.length
+  while i > usize.ONE {
+    i = i - usize.ONE
+    let saved = records[0]
+    records[0] = records[i]
+    records[i] = saved
+    sift(&mut records, 0, i)
+  }
+}
+
+effect fn imageOffset(vaddr: u64, imageBaseVm: u64) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if vaddr < imageBaseVm || vaddr - imageBaseVm > 0xFFFFFFFF {
+    run MachOInput.linkError(b"compact unwind address exceeds image-relative 32-bit range")
+  }
+  return vaddr - imageBaseVm
+}
+
+effect fn dwarfEncoding(record: Record, frames: &Frames) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if (record.encoding & 0x0F000000) != 0x03000000 { return record.encoding }
+  let index = frames.index.first(record.functionVaddr)
+  if index == usize.MAX {
+    run MachOInput.linkError(b"compact unwind DWARF function has no matching __eh_frame FDE")
+  }
+  let offset = List<u64>.asSlice(&frames.offsets)[index]
+  if offset >= 0x01000000 { run MachOInput.linkError(b"__eh_frame FDE offset exceeds compact unwind range") }
+  return (record.encoding & 0xFF000000) | offset
+}
+
+/// Emits version-1 regular unwind pages, personality GOT offsets, LSDA indexes and a terminal index.
+/// `ehFrame` must contain the final relocated `__TEXT,__eh_frame` bytes at `ehFrameVaddr`.
+/// Empty input emits no section. Overlapping function ranges and more than three personalities fail.
+pub effect fn build(records: &[Record], imageBaseVm: u64, ehFrame: &[u8], ehFrameVaddr: u64) -> Bytes
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if records.length == usize.ZERO { return Bytes.make() }
+  let mut ordered = List<Record>.make()
+  let mut i = usize.ZERO
+  let mut needsDwarf = false
+  while i < records.length {
+    run List<Record>.append(&mut ordered, records[i])
+    needsDwarf = needsDwarf || (records[i].encoding & 0x0F000000) == 0x03000000
+    i = i + usize.ONE
+  }
+  sort(List<Record>.asMutSlice(&mut ordered))
+  let frames = if needsDwarf { run fdes(ehFrame, ehFrameVaddr) }
+    else { Frames {offsets: List<u64>.make(), index: InternIndex.make()} }
+  let mut personalities = List<u64>.make()
+  let mut entries = List<Entry>.make()
+  let sorted = List<Record>.asSlice(&ordered)
+  let mut lastEnd: u64 = 0
+  i = usize.ZERO
+  while i < sorted.length {
+    let record = sorted[i]
+    let offset = run imageOffset(record.functionVaddr, imageBaseVm)
+    if record.functionLength == 0 || record.functionLength > 0xFFFFFFFF - offset {
+      run MachOInput.linkError(b"invalid compact unwind function range")
+    }
+    if i > usize.ZERO && offset < lastEnd { run MachOInput.linkError(b"overlapping compact unwind function ranges") }
+    if i > usize.ZERO && offset > lastEnd {
+      run List<Entry>.append(&mut entries, Entry {offset: lastEnd, encoding: 0, lsda: 0})
+    }
+    let mut encoding = (run dwarfEncoding(record, &frames)) & 0x8FFFFFFF
+    if record.personalityGotVaddr != 0 {
+      let personality = run imageOffset(record.personalityGotVaddr, imageBaseVm)
+      let mut p = usize.ZERO
+      let slots = List<u64>.asSlice(&personalities)
+      while p < slots.length && slots[p] != personality { p = p + usize.ONE }
+      if p == slots.length {
+        if p == 3 { run MachOInput.linkError(b"compact unwind supports at most three personalities") }
+        run List<u64>.append(&mut personalities, personality)
+      }
+      encoding = encoding | u64.shiftLeft(usize.toU64(p + 1), 28)
+    }
+    let mut lsda: u64 = 0
+    if record.lsdaVaddr != 0 {
+      lsda = run imageOffset(record.lsdaVaddr, imageBaseVm)
+      encoding = encoding | 0x40000000
+    }
+    run List<Entry>.append(&mut entries, Entry {offset: offset, encoding: encoding, lsda: lsda})
+    lastEnd = offset + record.functionLength
+    i = i + usize.ONE
+  }
+  return run encode(List<Entry>.asSlice(&entries), List<u64>.asSlice(&personalities), lastEnd)
+}
+
+effect fn encode(entries: &[Entry], personalities: &[u64], lastEnd: u64) -> Bytes
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let pages = (entries.length + 510) / 511
+  let personalityOffset: u64 = 28
+  let indexOffset = personalityOffset + usize.toU64(personalities.length) * 4
+  let lsdaOffset = indexOffset + usize.toU64(pages + 1) * 12
+  let mut lsdaCount: u64 = 0
+  let mut i = usize.ZERO
+  while i < entries.length {
+    if (entries[i].encoding & 0x40000000) != 0 { lsdaCount = lsdaCount + 1 }
+    i = i + usize.ONE
+  }
+  let pageOffset = lsdaOffset + lsdaCount * 8
+  let size = pageOffset + usize.toU64(pages) * 4096
+  if size > 0xFFFFFFFF { run MachOInput.linkError(b"compact unwind section exceeds 32-bit range") }
+  let mut out = run Bytes.makeWithCapacity(u64.toUsize(size))
+  run AArch64Encode.u32Le(&mut out, 1)
+  run AArch64Encode.u32Le(&mut out, 28)
+  run AArch64Encode.u32Le(&mut out, 0)
+  run AArch64Encode.u32Le(&mut out, personalityOffset)
+  run AArch64Encode.u32Le(&mut out, usize.toU64(personalities.length))
+  run AArch64Encode.u32Le(&mut out, indexOffset)
+  run AArch64Encode.u32Le(&mut out, usize.toU64(pages + 1))
+  i = usize.ZERO
+  while i < personalities.length {
+    run AArch64Encode.u32Le(&mut out, personalities[i])
+    i = i + usize.ONE
+  }
+  let mut page = usize.ZERO
+  let mut lsdaCursor = lsdaOffset
+  while page < pages {
+    let begin = page * 511
+    let end = if begin + 511 < entries.length { begin + 511 } else { entries.length }
+    run AArch64Encode.u32Le(&mut out, entries[begin].offset)
+    run AArch64Encode.u32Le(&mut out, pageOffset + usize.toU64(page) * 4096)
+    run AArch64Encode.u32Le(&mut out, lsdaCursor)
+    i = begin
+    while i < end {
+      if (entries[i].encoding & 0x40000000) != 0 { lsdaCursor = lsdaCursor + 8 }
+      i = i + usize.ONE
+    }
+    page = page + usize.ONE
+  }
+  run AArch64Encode.u32Le(&mut out, lastEnd)
+  run AArch64Encode.u32Le(&mut out, 0)
+  run AArch64Encode.u32Le(&mut out, lsdaCursor)
+  i = usize.ZERO
+  while i < entries.length {
+    if (entries[i].encoding & 0x40000000) != 0 {
+      run AArch64Encode.u32Le(&mut out, entries[i].offset)
+      run AArch64Encode.u32Le(&mut out, entries[i].lsda)
+    }
+    i = i + usize.ONE
+  }
+  page = usize.ZERO
+  while page < pages {
+    let begin = page * 511
+    let end = if begin + 511 < entries.length { begin + 511 } else { entries.length }
+    run AArch64Encode.u32Le(&mut out, 2)
+    run AArch64Encode.u16Le(&mut out, 8)
+    run AArch64Encode.u16Le(&mut out, usize.toU64(end - begin))
+    i = begin
+    while i < end {
+      run AArch64Encode.u32Le(&mut out, entries[i].offset)
+      run AArch64Encode.u32Le(&mut out, entries[i].encoding)
+      i = i + usize.ONE
+    }
+    let pageEnd = pageOffset + usize.toU64(page + 1) * 4096
+    while usize.toU64(Bytes.length(&out)) < pageEnd { run AArch64Encode.byte(&mut out, 0) }
+    page = page + usize.ONE
+  }
+  return move out
+}
+
+/// Returns the exact section byte size before layout; only address ordering and gaps affect it.
+pub effect fn measure(records: &[Record]) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if records.length == usize.ZERO { return 0 }
+  let mut ordered = run List<Record>.makeWithCapacity(records.length)
+  let mut i = usize.ZERO
+  while i < records.length {
+    run List<Record>.append(&mut ordered, records[i])
+    i = i + usize.ONE
+  }
+  sort(List<Record>.asMutSlice(&mut ordered))
+  let sorted = List<Record>.asSlice(&ordered)
+  let mut slots: [u64; 3] = [0; 3]
+  let mut personalities = usize.ZERO
+  let mut count = usize.toU64(records.length)
+  let mut lsdas: u64 = 0
+  let mut lastEnd: u64 = 0
+  i = usize.ZERO
+  while i < sorted.length {
+    let r = sorted[i]
+    if r.functionLength == 0 || r.functionLength > u64.MAX - r.functionVaddr {
+      run MachOInput.linkError(b"invalid compact unwind function range")
+    }
+    if i > usize.ZERO && r.functionVaddr < lastEnd { run MachOInput.linkError(b"overlapping compact unwind function ranges") }
+    if i > usize.ZERO && r.functionVaddr > lastEnd { count = count + 1 }
+    if r.lsdaVaddr != 0 { lsdas = lsdas + 1 }
+    if r.personalityGotVaddr != 0 {
+      let mut p = usize.ZERO
+      while p < personalities && slots[p] != r.personalityGotVaddr { p = p + usize.ONE }
+      if p == personalities {
+        if p == 3 { run MachOInput.linkError(b"compact unwind supports at most three personalities") }
+        slots[p] = r.personalityGotVaddr
+        personalities = personalities + usize.ONE
+      }
+    }
+    lastEnd = r.functionVaddr + r.functionLength
+    i = i + usize.ONE
+  }
+  let pages = (count + 510) / 511
+  let size = 28 + usize.toU64(personalities) * 4 + (pages + 1) * 12 + lsdas * 8 + pages * 4096
+  if size > 0xFFFFFFFF { run MachOInput.linkError(b"compact unwind section exceeds 32-bit range") }
+  return size
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn compactReloc(offset: u64, section: usize, targetOffset: u64, personality: bool) -> InputReloc
+! OutOfMemoryError ? &mut Allocator {
+  return InputReloc {
+    offset: offset, relType: MachOInput.rAbs64(), addend: 0,
+    targetLocal: !personality, localSection: section, localOffset: targetOffset,
+    symbol: if personality { run Bytes.copy(b"___silk_foreign_personality") } else { Bytes.make() },
+    subtractSymbol: Bytes.make(), subtractLocalSection: usize.MAX, subtractLocalOffset: 0,
+  }
+}
+
+/// Adds the FFI-006 trapping personality and frame-mode records before resolving mixed native links.
+/// Call once per Silk input unit, before global symbol resolution and GOT allocation.
+pub effect fn appendSilkRecords(unit: &mut InputUnit) -> ()
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let functions = List<MachOInput.SilkFuncMeta>.asSlice(&unit.silkFuncs)
+  if functions.length == usize.ZERO { return }
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  let mut textSection = usize.ZERO
+  while textSection < sections.length {
+    if same(Bytes.asSlice(&sections[textSection].segment), b"__TEXT")
+      && same(Bytes.asSlice(&sections[textSection].name), b"__text") { break }
+    textSection = textSection + usize.ONE
+  }
+  if textSection == sections.length { run MachOInput.linkError(b"Silk unwind functions have no __text section") }
+  let text = &mut List<InputSection>.asMutSlice(&mut unit.sections)[textSection]
+  while Bytes.length(&text.data) % 4 != usize.ZERO { run AArch64Encode.byte(&mut text.data, 0) }
+  let personalityOffset = usize.toU64(Bytes.length(&text.data))
+  run AArch64Encode.brk(&mut text.data, 1)
+  text.memSize = usize.toU64(Bytes.length(&text.data))
+  run List<InputSymbol>.append(&mut unit.symbols, InputSymbol {
+    name: run Bytes.copy(b"___silk_foreign_personality"), section: textSection,
+    offset: personalityOffset, size: 4, alignment: 4,
+    isFunc: true, isTls: false, weak: true, exported: false, privateExtern: true,
+    local: false, common: false,
+  })
+  let mut compact = InputSection {
+    kind: SectionKind.Const, segment: run Bytes.copy(b"__LD"),
+    name: run Bytes.copy(b"__compact_unwind"), flags: 0x02000000, alignment: 8,
+    data: Bytes.make(), memSize: 0, relocs: List<InputReloc>.make(),
+  }
+  let mut i = usize.ZERO
+  while i < functions.length {
+    let f = &functions[i]
+    if f.codeSize > 0 {
+      if f.codeSize > 0xFFFFFFFF || f.textOff > personalityOffset || f.codeSize > personalityOffset - f.textOff {
+        run MachOInput.linkError(b"invalid Silk compact unwind function range")
+      }
+      let offset = usize.toU64(Bytes.length(&compact.data))
+      run AArch64Encode.u64Le(&mut compact.data, 0)
+      run AArch64Encode.u32Le(&mut compact.data, f.codeSize)
+      run AArch64Encode.u32Le(&mut compact.data, 0x04000000)
+      run AArch64Encode.u64Le(&mut compact.data, 0)
+      run AArch64Encode.u64Le(&mut compact.data, 0)
+      run List<InputReloc>.append(&mut compact.relocs, run compactReloc(offset, textSection, f.textOff, false))
+      run List<InputReloc>.append(&mut compact.relocs, run compactReloc(offset + 16, textSection, personalityOffset, true))
+    }
+    i = i + usize.ONE
+  }
+  compact.memSize = usize.toU64(Bytes.length(&compact.data))
+  run List<InputSection>.append(&mut unit.sections, move compact)
+}
+
+/// A canonical symbol spelling and its final function-body or data address.
+pub struct ResolvedSymbol {
+  pub name: Bytes,
+  pub vaddr: u64,
+}
+
+/// A resolved personality routine and the GOT slot holding its chained rebase or bind.
+pub struct Personality {
+  pub targetVaddr: u64,
+  pub gotVaddr: u64,
+}
+impl Copy for Personality {}
+
+/// An input section offset whose final address changed during function-body placement.
+pub struct LocalAddress {
+  pub section: usize,
+  pub offset: u64,
+  pub vaddr: u64,
+}
+impl Copy for LocalAddress {}
+
+fn localHash(section: usize, offset: u64) -> u64 {
+  return u64.wrappingAdd(u64.wrappingMultiply(usize.toU64(section), 0x9E3779B97F4A7C15), offset)
+}
+
+effect fn localAddress(
+  section: usize, offset: u64, sectionVaddrs: &[u64], locals: &[LocalAddress], index: &InternIndex,
+) -> u64 ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut at = index.first(localHash(section, offset))
+  while at != usize.MAX {
+    if locals[at].section == section && locals[at].offset == offset { return locals[at].vaddr }
+    at = index.after(at)
+  }
+  if section >= sectionVaddrs.length { run MachOInput.linkError(b"invalid compact unwind target section") }
+  let base = sectionVaddrs[section]
+  if offset > u64.MAX - base { run MachOInput.linkError(b"compact unwind target offset overflow") }
+  return base + offset
+}
+
+effect fn addAddress(base: u64, addend: i64) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if addend >= 0 {
+    let value = i64.wrappingToU64(addend)
+    if value > u64.MAX - base { run MachOInput.linkError(b"compact unwind relocation address overflow") }
+    return base + value
+  }
+  let value = u64.wrappingSubtract(0, i64.wrappingToU64(addend))
+  if value > base { run MachOInput.linkError(b"compact unwind relocation address underflow") }
+  return base - value
+}
+
+effect fn fieldAddress(
+  section: &InputSection, offset: usize, sectionVaddrs: &[u64],
+  symbols: &[ResolvedSymbol], symbolIndex: &InternIndex, relocIndex: &InternIndex,
+  locals: &[LocalAddress], localIndex: &InternIndex,
+) -> u64 ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let reloc = relocIndex.first(usize.toU64(offset))
+  if reloc == usize.MAX { return word(Bytes.asSlice(&section.data), offset, 8) }
+  let r = &List<InputReloc>.asSlice(&section.relocs)[reloc]
+  if r.relType != MachOInput.rAbs64() { run MachOInput.linkError(b"unsupported compact unwind relocation") }
+  let mut target: u64 = 0
+  if r.targetLocal {
+    target = run localAddress(r.localSection, r.localOffset, sectionVaddrs, locals, localIndex)
+  } else {
+    let name = Bytes.asSlice(&r.symbol)
+    let hash = InternIndex.hashBytes(0, name)
+    let mut at = symbolIndex.first(hash)
+    while at != usize.MAX {
+      if same(Bytes.asSlice(&symbols[at].name), name) { break }
+      at = symbolIndex.after(at)
+    }
+    if at == usize.MAX { run MachOInput.linkError2(b"unresolved compact unwind symbol: ", name) }
+    target = symbols[at].vaddr
+  }
+  return run addAddress(target, r.addend)
+}
+
+/// Resolves retained `__LD,__compact_unwind` fields without writing absolute pointers to `__TEXT`.
+/// `sectionVaddrs` follows the input section ordinals. `symbols` uses body addresses for functions.
+/// `personalities` maps each referenced routine to a caller-allocated chained-fixup GOT slot.
+/// `locals` overrides section-relative addresses for individually placed function bodies.
+pub effect fn relocatedRecords(
+  unit: &InputUnit, sectionVaddrs: &[u64], symbols: &[ResolvedSymbol], personalities: &[Personality],
+  locals: &[LocalAddress],
+) -> List<Record> ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut symbolIndex = InternIndex.make()
+  let mut i = usize.ZERO
+  while i < symbols.length {
+    run symbolIndex.record(InternIndex.hashBytes(0, Bytes.asSlice(&symbols[i].name)))
+    i = i + usize.ONE
+  }
+  let mut localIndex = InternIndex.make()
+  i = usize.ZERO
+  while i < locals.length {
+    run localIndex.record(localHash(locals[i].section, locals[i].offset))
+    i = i + usize.ONE
+  }
+  let mut records = List<Record>.make()
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  i = usize.ZERO
+  while i < sections.length {
+    let section = &sections[i]
+    if !same(Bytes.asSlice(&section.segment), b"__LD") || !same(Bytes.asSlice(&section.name), b"__compact_unwind") {
+      i = i + usize.ONE
+      continue
+    }
+    let bytes = Bytes.asSlice(&section.data)
+    if bytes.length % 32 != usize.ZERO { run MachOInput.linkError(b"truncated compact unwind record") }
+    let mut relocIndex = InternIndex.make()
+    let relocs = List<InputReloc>.asSlice(&section.relocs)
+    let mut r = usize.ZERO
+    while r < relocs.length {
+      let offset = relocs[r].offset
+      let field = offset % 32
+      if offset > usize.toU64(bytes.length) || usize.toU64(bytes.length) - offset < 8
+        || (field != 0 && field != 16 && field != 24) {
+        run MachOInput.linkError(b"invalid compact unwind relocation field")
+      }
+      if relocIndex.first(offset) != usize.MAX { run MachOInput.linkError(b"duplicate compact unwind relocation") }
+      run relocIndex.record(offset)
+      r = r + usize.ONE
+    }
+    let mut at = usize.ZERO
+    while at < bytes.length {
+      let function = run fieldAddress(section, at, sectionVaddrs, symbols, &symbolIndex, &relocIndex, locals, &localIndex)
+      let personality = run fieldAddress(section, at + 16, sectionVaddrs, symbols, &symbolIndex, &relocIndex, locals, &localIndex)
+      let lsda = run fieldAddress(section, at + 24, sectionVaddrs, symbols, &symbolIndex, &relocIndex, locals, &localIndex)
+      let mut got: u64 = 0
+      if personality != 0 {
+        let mut p = usize.ZERO
+        while p < personalities.length && personalities[p].targetVaddr != personality { p = p + usize.ONE }
+        if p == personalities.length || personalities[p].gotVaddr == 0 {
+          run MachOInput.linkError(b"compact unwind personality has no GOT slot")
+        }
+        got = personalities[p].gotVaddr
+      }
+      run List<Record>.append(&mut records, Record {
+        functionVaddr: function, functionLength: word(bytes, at + 8, 4), encoding: word(bytes, at + 12, 4),
+        personalityGotVaddr: got, lsdaVaddr: lsda,
+      })
+      at = at + 32
+    }
+    i = i + usize.ONE
+  }
+  return move records
+}
+
+/// Returns a conservative pre-layout capacity, including a possible gap after every input record.
+/// Capacities may be summed across units; final `build` bytes fit even when unit boundaries add gaps.
+pub effect fn estimate(unit: &InputUnit) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let sections = List<InputSection>.asSlice(&unit.sections)
+  let mut count: u64 = 0
+  let mut i = usize.ZERO
+  while i < sections.length {
+    let section = &sections[i]
+    if same(Bytes.asSlice(&section.segment), b"__LD") && same(Bytes.asSlice(&section.name), b"__compact_unwind") {
+      let length = usize.toU64(Bytes.length(&section.data))
+      if length % 32 != 0 { run MachOInput.linkError(b"truncated compact unwind record") }
+      count = count + length / 32
+      if count > 0xFFFFFFFF / 24 { run MachOInput.linkError(b"compact unwind section exceeds 32-bit range") }
+    }
+    i = i + usize.ONE
+  }
+  if count == 0 { return 0 }
+  let pages = (count * 2 + 510) / 511
+  let size = 40 + (pages + 1) * 12 + count * 8 + pages * 4096
+  if size > 0xFFFFFFFF { run MachOInput.linkError(b"compact unwind section exceeds 32-bit range") }
+  return size
+}

@@ -1,0 +1,307 @@
+//! In-process BSD archive writer and lazy archive directory reader for the arm64 linker.
+//! Member payloads stay borrowed from the input archive until the resolver selects them.
+
+import driver.MachOBinary {Span, arm64Range, cstring, integer, same, span, view}
+import driver.MachOInput {LinkError, linkError}
+import driver.MachONative {archiveSymbols}
+import driver.NativeLinkInput as Inputs {ArchiveMember, InvalidNativeLinkInput, NativeLinkInput}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.collections.slice {Slice}
+import silk.core.option {Option}
+import silk.core.order {Order, Ordering}
+import silk.encoding.endian
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem {FileError, FileSystem}
+
+pub struct ObjectMember { pub name: Bytes, pub data: Bytes }
+pub struct Member { pub name: Bytes, pub offset: usize, pub size: usize, header: usize }
+pub struct IndexEntry { pub symbol: Bytes, pub member: usize }
+pub struct Archive { pub members: List<Member>, pub symbols: List<IndexEntry> }
+
+fn compareSymbol(a: &IndexEntry, b: &IndexEntry) -> Ordering {
+  let x = Bytes.asSlice(&a.symbol)
+  let y = Bytes.asSlice(&b.symbol)
+  let mut i = usize.ZERO
+  while i < x.length && i < y.length {
+    if x[i] < y[i] { return Ordering.Less }
+    if x[i] > y[i] { return Ordering.Greater }
+    i = i + 1
+  }
+  return Order.compare(&x.length, &y.length)
+}
+impl Order for IndexEntry { compare: compareSymbol }
+
+fn trim(field: &[u8]) -> &[u8] {
+  let mut n = field.length
+  while n > 0 && field[n - 1] == 32 { n = n - 1 }
+  return Slice.view<u8>(field, 0, n)
+}
+
+effect fn decimal(field: &[u8]) -> u64 ! LinkError | OutOfMemoryError ? &mut Allocator {
+  if field.length == 0 { return run linkError(b"empty archive decimal field") }
+  let mut value: u64 = 0
+  let mut i = usize.ZERO
+  while i < field.length {
+    let byte = field[i]
+    if byte < 48 || byte > 57 { return run linkError(b"invalid archive decimal field") }
+    let digit = u8.toU64(byte - 48)
+    if value > (u64.MAX - digit) / 10 { return run linkError(b"archive decimal field too large") }
+    value = value * 10 + digit
+    i = i + 1
+  }
+  return value
+}
+
+fn symdefKind(name: &[u8]) -> u64 {
+  if same(name, b"__.SYMDEF") || same(name, b"__.SYMDEF SORTED") { return 1 }
+  if same(name, b"__.SYMDEF_64") || same(name, b"__.SYMDEF_64 SORTED") { return 2 }
+  if same(name, b"/") { return 3 }
+  return 0
+}
+
+effect fn memberIndex(members: &[Member], header: u64) -> usize ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut low = usize.ZERO
+  let mut high = members.length
+  while low < high {
+    let mid = low + (high - low) / 2
+    if usize.toU64(members[mid].header) < header { low = mid + 1 } else { high = mid }
+  }
+  if low == members.length || usize.toU64(members[low].header) != header { return run linkError(b"archive index refers to absent member") }
+  return low
+}
+
+effect fn readIndex(data: &[u8], kind: u64, arc: &mut Archive) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let wide = kind == 2
+  let width: usize = if wide { 8 } else { 4 }
+  let gnu = kind == 3
+  if data.length < width { return run linkError(b"truncated archive symbol table") }
+  let n = integer(data, 0, wide, !gnu)
+  let mut bytes = n
+  if gnu { bytes = n * 4 }
+  else if n % (2 * usize.toU64(width)) != 0 { return run linkError(b"invalid BSD ranlib array size") }
+  let rows = run span(data.length, usize.toU64(width), bytes)
+  let after = rows.offset + rows.size
+  let mut strings = Span {offset: after, size: data.length - after}
+  if !gnu {
+    if strings.size < width { return run linkError(b"truncated BSD ranlib string table") }
+    strings = run span(data.length, usize.toU64(after + width), integer(data, after, wide, true))
+  }
+  let names = view(data, strings)
+  let members = List<Member>.asSlice(&arc.members)
+  let mut p = rows.offset
+  let mut strx = usize.ZERO
+  while p < after {
+    if !gnu {
+      let idx = integer(data, p, wide, true)
+      if idx >= usize.toU64(names.length) { return run linkError(b"invalid BSD ranlib string offset") }
+      strx = u64.toUsize(idx)
+      p = p + width
+    }
+    let member = run memberIndex(members, integer(data, p, wide, !gnu))
+    let name = run cstring(names, strx)
+    if name.length == 0 { return run linkError(b"empty archive index symbol") }
+    run List<IndexEntry>.append(&mut arc.symbols, IndexEntry {symbol: run Bytes.copy(name), member})
+    strx = strx + name.length + 1
+    p = p + width
+  }
+}
+
+effect fn collectSymbols(data: &[u8], member: usize, entries: &mut List<IndexEntry>) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut names = run archiveSymbols(data)
+  while List<Bytes>.length(&names) != 0 {
+    let last = List<Bytes>.length(&names) - 1
+    let symbol = List<Bytes>.remove(&mut names, last)
+    run List<IndexEntry>.append(&mut entries.*, IndexEntry {symbol: move symbol, member})
+  }
+}
+
+pub effect fn parseArchive(input: &[u8]) -> Archive ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let thin = run arm64Range(input)
+  let data = view(input, thin)
+  if data.length < 8 || !same(Slice.view<u8>(data, 0, 8), b"!<arch>\n") { return run linkError(b"expected BSD or GNU archive") }
+  let mut out = Archive {members: List<Member>.make(), symbols: List<IndexEntry>.make()}
+  let mut indexKind: u64 = 0
+  let mut toc = Span {offset: 0, size: 0}
+  let mut longNames = Span {offset: 0, size: 0}
+  let mut at: usize = 8
+  while at < data.length {
+    let header = at
+    if data.length - at < 60 || data[at + 58] != 96 || data[at + 59] != 10 { return run linkError(b"invalid archive member header") }
+    let raw = trim(Slice.view<u8>(data, at, 16))
+    let size = run decimal(trim(Slice.view<u8>(data, at + 48, 10)))
+    let mut payload = run span(data.length, usize.toU64(at + 60), size)
+    at = payload.offset + payload.size
+    if at % 2 != 0 {
+      if at == data.length || data[at] != 10 { return run linkError(b"missing archive member padding") }
+      at = at + 1
+    }
+    if same(raw, b"//") {
+      longNames = payload
+      continue
+    }
+    let mut name = raw
+    if raw.length >= 3 && same(Slice.view<u8>(raw, 0, 3), b"#1/") {
+      let n = run decimal(Slice.view<u8>(raw, 3, raw.length - 3))
+      if n > usize.toU64(payload.size) { return run linkError(b"truncated BSD archive member name") }
+      let ext = Slice.view<u8>(data, payload.offset, u64.toUsize(n))
+      let mut end = ext.length
+      while end > 0 && ext[end - 1] == 0 { end = end - 1 }
+      name = Slice.view<u8>(ext, 0, end)
+      payload.offset = payload.offset + ext.length
+      payload.size = payload.size - ext.length
+    } else if raw.length > 1 && raw[0] == 47 {
+      let n = run decimal(Slice.view<u8>(raw, 1, raw.length - 1))
+      if n >= usize.toU64(longNames.size) { return run linkError(b"invalid GNU archive member name offset") }
+      let start = longNames.offset + u64.toUsize(n)
+      let mut end = start
+      while end < longNames.offset + longNames.size && data[end] != 10 && data[end] != 0 { end = end + 1 }
+      if end == longNames.offset + longNames.size { return run linkError(b"unterminated GNU archive member name") }
+      if end > start && data[end - 1] == 47 { end = end - 1 }
+      name = Slice.view<u8>(data, start, end - start)
+    } else if raw.length > 1 && raw[raw.length - 1] == 47 { name = Slice.view<u8>(raw, 0, raw.length - 1) }
+    if name.length == 0 { return run linkError(b"empty archive member name") }
+    let kind = symdefKind(name)
+    if kind != 0 {
+      if indexKind != 0 { return run linkError(b"duplicate archive symbol table") }
+      indexKind = kind
+      toc = payload
+    } else {
+      run List<Member>.append(&mut out.members, Member {name: run Bytes.copy(name), offset: thin.offset + payload.offset, size: payload.size, header})
+    }
+  }
+  if indexKind != 0 { run readIndex(view(data, toc), indexKind, &mut out) }
+  else {
+    let members = List<Member>.asSlice(&out.members)
+    let mut i = usize.ZERO
+    while i < members.length {
+      run collectSymbols(Slice.view<u8>(input, members[i].offset, members[i].size), i, &mut out.symbols)
+      i = i + 1
+    }
+  }
+  return move out
+}
+
+fn decimalInto(dest: &mut [u8], at: usize, n: usize) -> () {
+  let mut end = at + 1
+  let mut q = n
+  while q >= 10 {
+    q = q / 10
+    end = end + 1
+  }
+  q = n
+  while end > at {
+    end = end - 1
+    dest[end] = 48 + usize.toU8(q % 10)
+    q = q / 10
+  }
+}
+
+/// Size embedded in #1/<len> includes enough NULs for an 8-byte-aligned payload.
+fn nameBytes(header: usize, len: usize) -> usize { return len + (8 - ((header + 60 + len) % 8)) % 8 }
+
+fn writeHeader(out: &mut [u8], at: usize, name: &[u8], payload: usize) -> usize {
+  let ext = nameBytes(at, name.length)
+  let mut i = at
+  while i < at + 58 {
+    out[i] = 32
+    i = i + 1
+  }
+  Slice.copyInto<u8>(&mut out, at, b"#1/")
+  decimalInto(&mut out, at + 3, ext)
+  out[at + 16] = 48
+  out[at + 28] = 48
+  out[at + 34] = 48
+  Slice.copyInto<u8>(&mut out, at + 40, b"100644")
+  decimalInto(&mut out, at + 48, ext + payload)
+  out[at + 58] = 96
+  out[at + 59] = 10
+  Slice.copyInto<u8>(&mut out, at + 60, name)
+  let body = at + 60 + ext
+  if (body + payload) % 2 != 0 { out[body + payload] = 10 }
+  return body
+}
+
+fn afterMember(header: usize, name: usize, size: usize) -> usize {
+  let end = header + 60 + nameBytes(header, name) + size
+  return end + end % 2
+}
+
+pub effect fn writeArchive(objects: &[ObjectMember]) -> Bytes ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut index = List<IndexEntry>.make()
+  let mut ranges = run List<Span>.makeWithCapacity(objects.length)
+  let mut i = usize.ZERO
+  while i < objects.length {
+    let name = Bytes.asSlice(&objects[i].name)
+    if name.length == 0 || symdefKind(name) != 0 || same(name, b"//") { return run linkError(b"invalid archive object name") }
+    let data = Bytes.asSlice(&objects[i].data)
+    let range = run arm64Range(data)
+    run collectSymbols(view(data, range), i, &mut index)
+    run List<Span>.append(&mut ranges, range)
+    i = i + 1
+  }
+  run List<IndexEntry>.sort(&mut index)
+  let entries = List<IndexEntry>.asSlice(&index)
+  let mut strings = usize.ZERO
+  i = 0
+  while i < entries.length {
+    strings = strings + Bytes.length(&entries[i].symbol) + 1
+    i = i + 1
+  }
+  let tocSize = 8 + 8 * entries.length + strings
+  let tocName = b"__.SYMDEF SORTED"
+  let mut length = afterMember(8, 16, tocSize)
+  let mut headers = run List<usize>.makeWithCapacity(objects.length)
+  let slices = List<Span>.asSlice(&ranges)
+  i = 0
+  while i < objects.length {
+    run List<usize>.append(&mut headers, length)
+    length = afterMember(length, Bytes.length(&objects[i].name), slices[i].size)
+    i = i + 1
+  }
+  if usize.toU64(length) > 0xFFFFFFFF { return run linkError(b"BSD archive exceeds 32-bit SORTED ranlib limits") }
+  let mut result = run Bytes.zeroed(length)
+  let out = Bytes.asMutSlice(&mut result)
+  Slice.copyInto<u8>(&mut out, 0, b"!<arch>\n")
+  let toc = writeHeader(&mut out, 8, tocName, tocSize)
+  endian.writeU32LittleEndian(&mut out, toc, usize.toU32(entries.length * 8))
+  let names = toc + 8 + entries.length * 8
+  endian.writeU32LittleEndian(&mut out, names - 4, usize.toU32(strings))
+  let offsets = List<usize>.asSlice(&headers)
+  let mut strx = usize.ZERO
+  i = 0
+  while i < entries.length {
+    let name = Bytes.asSlice(&entries[i].symbol)
+    let at = toc + 4 + i * 8
+    endian.writeU32LittleEndian(&mut out, at, usize.toU32(strx))
+    endian.writeU32LittleEndian(&mut out, at + 4, usize.toU32(offsets[entries[i].member]))
+    Slice.copyInto<u8>(&mut out, names + strx, name)
+    strx = strx + name.length + 1
+    i = i + 1
+  }
+  i = 0
+  while i < objects.length {
+    let at = writeHeader(&mut out, offsets[i], Bytes.asSlice(&objects[i].name), slices[i].size)
+    Slice.copyInto<u8>(&mut out, at, view(Bytes.asSlice(&objects[i].data), slices[i]))
+    i = i + 1
+  }
+  return move result
+}
+
+/// Archives the Silk object and prepared native inputs in declaration order under their logical names.
+pub effect fn writeInputs(silkObject: Bytes, native: &[NativeLinkInput]) -> Bytes
+  ! FileError | InvalidNativeLinkInput | LinkError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut members = List<ObjectMember>.make()
+  run members.append(ObjectMember { name: run Bytes.copy(b"silk.o"), data: move silkObject })
+  let mut at: usize = 0
+  while at < native.length {
+    if let Option<ArchiveMember>.Some { value } = run Inputs.archiveMember(&native[at]) {
+      run members.append(ObjectMember { name: run Bytes.copy(value.name), data: run FileSystem.readFile(value.path) })
+    }
+    at = at + 1
+  }
+  return run writeArchive(members.asSlice())
+}
