@@ -1,0 +1,823 @@
+//! Replays edits to the compiler's own source over the same stdio transport as an editor.
+//! Each round gets its own cache. Results on the wire and timing samples are kept separately.
+static if Intrinsic.targetOperatingSystem() != "windows" {
+  import Line { Line }
+  import Place
+  import Run { Run }
+  import cli.Lsp as Lsp
+  import cli.LspSession as Wire
+  import cli.LspSession { LspSession, Message, filled }
+  import silk.build.step { StepFailure }
+  import silk.cli.task { Task }
+  import silk.collections.bytes { Bytes }
+  import silk.collections.list { List }
+  import silk.core.effect { Effect }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.json.value { Json }
+  import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.num.i32
+  import silk.num.i64
+  import silk.num.u32
+  import silk.num.usize
+  import silk.platform.native.clock { NativeClock }
+  import silk.system.filesystem { FileSystem, Path }
+  import silk.system.host_input { HostInput }
+  import silk.text.string { String }
+  import silk.time.duration { Duration }
+  import silk.time.mark { Mark }
+  import silk.uri.percent { UriPercent, PercentComponent }
+
+  const BODY: string<'static> = "compiler/src/semantic/BodyDriver.silk"
+  const WORKSPACE: string<'static> = "compiler/src/lsp/Workspace.silk"
+  const TOOL: string<'static> = "tool/src/Command.silk"
+
+  effect fn digits(n: usize) -> String
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut line = Line.make()
+    run line.decimal(usize.toU64(n))
+    return move line.text
+  }
+
+  struct Document {
+    uri: String,
+    source: String,
+    version: usize,
+  }
+
+  impl Document {
+    effect fn read(root: &Path, relative: string) -> Document
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let path = run Path.join(root, relative)
+      let bytes = run FileSystem.readFile(&path)
+      let source = match move run String.copyUtf8(bytes.asSlice()) {
+        Result.Success { value } => move value
+        Result.Failure { .. } => run Task.abort("the replay document is not UTF-8")
+      }
+      let mut uri = run String.copy("file://")
+      run uri.appendOwned(run UriPercent.encodeOwned(Path.rawBytes(&path), PercentComponent.Path))
+      return Document { uri: move uri, source: move source, version: 1 }
+    }
+
+    effect fn open(self: &Self, session: &mut LspSession) -> ()
+      ! StepFailure
+      ? &mut Allocator {
+      let params = run Lsp.opened(self.uri.view(), "silk", "1", self.source.view())
+      if !run session.notify("textDocument/didOpen", params.asSlice()) {
+        run Task.abort("didOpen could not be sent")
+      }
+    }
+
+    effect fn edit(
+      self: &mut Self,
+      session: &mut LspSession,
+      needle: string,
+      replacement: string,
+    ) -> ()
+      ! StepFailure
+      ? &mut Allocator {
+      let source = self.source.view()
+      let at = match String.find(source, needle) {
+        Option<usize>.Some { value } => value
+        Option<usize>.None => {
+          fail run Line.failure(&["missing edit anchor: ", needle])
+        }
+      }
+      let end = at + String.byteLength(needle)
+      let suffix = String.slice(source, end, String.byteLength(source) - end)
+      if String.contains(suffix, needle) {
+        fail run Line.failure(&["ambiguous edit anchor: ", needle])
+      }
+      let mut next = run String.copy(String.slice(source, 0, at))
+      run next.append(replacement)
+      run next.append(suffix)
+      self.version = self.version + 1
+      self.source = move next
+      run Lsp.change(
+        &mut session.*,
+        self.uri.view(),
+        (run digits(self.version)).view(),
+        self.source.view(),
+      )
+    }
+
+    // A position in UTF-8, the encoding negotiated at initialize. An anchor is unique in the
+    // current overlay so moving a declaration does not move the benchmark to a different name.
+    effect fn position(self: &Self, anchor: string, skip: usize) -> Bytes
+      ! StepFailure
+      ? &mut Allocator {
+      let source = self.source.view()
+      let found = match String.find(source, anchor) {
+        Option<usize>.Some { value } => value
+        Option<usize>.None => {
+          fail run Line.failure(&["missing request anchor: ", anchor])
+        }
+      }
+      if (String.findLast(source, anchor) |> Option<usize>.unwrapOr(usize.MAX)) != found
+        || skip > String.byteLength(anchor) {
+        fail run Line.failure(&["ambiguous or invalid request anchor: ", anchor])
+      }
+      let bytes = self.source.ownedUtf8Bytes()
+      let mut line: usize = 0
+      let mut start: usize = 0
+      let mut i: usize = 0
+      while i < found + skip {
+        if bytes[i] == 10 {
+          line = line + 1
+          start = i + 1
+        }
+        i = i + 1
+      }
+      return run filled(
+        "{\"line\":#,\"character\":#}",
+        &[(run digits(line)).view(), (run digits(i - start)).view()],
+      )
+    }
+  }
+
+  struct Metric {
+    name: String,
+    times: List<i64>,
+  }
+
+  struct Replay {
+    output: Path,
+    before: Option<Path>,
+    nextId: usize,
+    metrics: List<Metric>,
+    notifications: List<Message>,
+  }
+
+  impl Replay {
+    effect fn record(
+      self: &mut Self,
+      name: string,
+      started: Mark,
+      ended: Mark,
+      message: &Message,
+    ) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let us = ended.since(started).toMicroseconds() |> Option<i64>.unwrapOr(0)
+      let metric = if String.startsWith(name, "edit-") {
+        run String.copy("edit")
+      } else {
+        run String.copy(name)
+      }
+      let mut i: usize = 0
+      while i < self.metrics.length() && self.metrics.asSlice()[i].name.view() != metric.view() {
+        i = i + 1
+      }
+      if i == self.metrics.length() {
+        run self.metrics.append(Metric { name: move metric, times: List<i64>.make() })
+      }
+      run self.metrics.asMutSlice()[i].times.append(us)
+      let mut file = run String.copy(name)
+      run file.append(".json")
+      run FileSystem.writeFile(&run Path.join(&self.output, file.view()), message.text.asSlice())
+      if let Option<Path>.Some { value: directory } = &self.before {
+        let expected = run FileSystem.readFile(&run Path.join(&directory, file.view()))
+        if !run Wire.equals(Option.some(&message.value), expected.asSlice()) {
+          fail run Line.failure(&["response differs from reference: ", name])
+        }
+      }
+      let mut row = run Line.of(name)
+      run row.put(" ")
+      run row.signed(us)
+      run row.put(" us")
+      run Line.say(row.view())
+    }
+
+    effect fn request(
+      self: &mut Self,
+      session: &mut LspSession,
+      name: string,
+      method: string,
+      params: &[u8],
+      started: Mark,
+      cancel: bool,
+    ) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      self.nextId = self.nextId + 1
+      let id = run digits(self.nextId)
+      if !run session.call(id.view(), method, params) {
+        fail run Line.failure(&["could not send ", name])
+      }
+      if cancel {
+        if !run session.notify(
+          "$/cancelRequest",
+          (run filled("{\"id\":#}", &[id.view()])).asSlice(),
+        ) {
+          run Task.abort("could not cancel request")
+        }
+      }
+      let mut before = List<Message>.make()
+      let reply = match move run session.until(id.view(), &mut before) {
+        Option<Message>.Some { value } => move value
+        Option<Message>.None => {
+          fail run Line.failure(&["no reply to ", name])
+        }
+      }
+      let ended = run NativeClock.now()
+      self.notifications = move before
+      run self.record(name, started, ended, &reply)
+      if reply.field("result").isNone() {
+        let code = Json.asI64(Json.fieldAt(reply.field("error"), "code")) |> Option<i64>.unwrapOr(0)
+
+        // Field rename is explicitly refused while literal keys and patterns cannot be
+        // covered exactly. Keep this protocol response in the parity corpus.
+        if !(cancel && code == -32800) && !(name == "rename-field" && code == -32803) {
+          fail run Line.failure(&["request failed: ", name])
+        }
+      }
+    }
+
+    effect fn atPosition(
+      self: &mut Self,
+      session: &mut LspSession,
+      doc: &Document,
+      name: string,
+      method: string,
+      anchor: string,
+      skip: usize,
+    ) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let position = run doc.position(anchor, skip)
+      let params = run filled(
+        "{\"textDocument\":{\"uri\":$},\"position\":#,\"context\":{\"includeDeclaration\":true},\"newName\":\"renamedForReplay\"}",
+        &[doc.uri.view(), String.fromUtf8(position.asSlice()) |> Lsp.orEmpty()],
+      )
+      run self.request(&mut session.*, name, method, params.asSlice(), run NativeClock.now(), false)
+    }
+
+    effect fn diagnostic(
+      self: &mut Self,
+      session: &mut LspSession,
+      doc: &Document,
+      name: string,
+      started: Mark,
+    ) -> ()
+      ! StepFailure
+      ? &mut Allocator | &mut FileSystem {
+      let message = match move run session.diagnostics(
+        doc.uri.view(),
+        usize.toI64(doc.version),
+        self.notifications.asSlice(),
+      ) {
+        Option<Message>.Some { value } => move value
+        Option<Message>.None => {
+          fail run Line.failure(&["missing current-version diagnostics: ", name])
+        }
+      }
+      self.notifications.clear()
+      run self.record(name, started, run NativeClock.now(), &message)
+    }
+  }
+
+  effect fn play(replay: &mut Replay, session: &mut LspSession, root: &Path, scenario: string) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    run replay.request(
+      &mut session.*,
+      "initialize",
+      "initialize",
+      b"{\"processId\":null,\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}",
+      run NativeClock.now(),
+      false,
+    )
+    drop run session.notify("initialized", b"{}")
+    let mut body = run Document.read(root, BODY)
+    let doc = run filled("{\"textDocument\":{\"uri\":$}}", &[body.uri.view()])
+    let opened = run NativeClock.now()
+    run body.open(&mut session.*)
+    if scenario == "warm" {
+      let pos = run body.position("fn bodyPremiseCount(answer:", 5)
+      let hover = run filled(
+        "{\"textDocument\":{\"uri\":$},\"position\":#}",
+        &[body.uri.view(), String.fromUtf8(pos.asSlice()) |> Lsp.orEmpty()],
+      )
+      run replay.request(
+        &mut session.*,
+        "open-hover",
+        "textDocument/hover",
+        hover.asSlice(),
+        opened,
+        false,
+      )
+      run replay.diagnostic(&mut session.*, &body, "open-diagnostics", opened)
+    } else {
+      run replay.request(
+        &mut session.*,
+        "open-outline",
+        "textDocument/documentSymbol",
+        doc.asSlice(),
+        opened,
+        false,
+      )
+    }
+    if scenario == "settled" {
+      // Use a queue observation instead of interpreting a quiet period as completion.
+      let began = run NativeClock.now()
+      let params = run filled(
+        "{\"textDocument\":{\"uri\":$},\"view\":\"busy\"}",
+        &[body.uri.view()],
+      )
+      while true {
+        drop run session.call("0", "silk/statistics", params.asSlice())
+        let mut earlier = List<Message>.make()
+        let status = match move run session.until("0", &mut earlier) {
+          Option<Message>.Some { value } => move value
+          Option<Message>.None => run Task.abort("no workspace state received")
+        }
+        let mut ready: usize = 0
+        while ready < earlier.length() {
+          let message = &earlier.asSlice()[ready]
+          ready = ready + 1
+          if Wire.published(message, body.uri.view(), usize.toI64(body.version)) {
+            replay.notifications.clear()
+            run replay.notifications.append(
+              Message {
+                text: run Bytes.copy(message.text.asSlice()),
+                value: run Json.copy(&message.value),
+              },
+            )
+          }
+        }
+        if run Wire.equals(status.field("result"), b"false") {
+          run replay.diagnostic(&mut session.*, &body, "settled-diagnostics", opened)
+          break
+        }
+        if !run Wire.equals(status.field("result"), b"true") {
+          run Task.abort("this compiler does not report its work queue through silk/statistics")
+        }
+        let now = run NativeClock.now()
+        if now.since(began).wholeSeconds() > 1800 {
+          run Task.abort("workspace did not settle in 30 minutes")
+        }
+        run NativeClock.waitUntil(now + Duration.make(0, 250000000))
+      }
+      run replay.request(
+        &mut session.*,
+        "idle-outline",
+        "textDocument/documentSymbol",
+        doc.asSlice(),
+        run NativeClock.now(),
+        false,
+      )
+      run replay.request(
+        &mut session.*,
+        "idle-folds",
+        "textDocument/foldingRange",
+        doc.asSlice(),
+        run NativeClock.now(),
+        false,
+      )
+      let format = run filled(
+        "{\"textDocument\":{\"uri\":$},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}",
+        &[body.uri.view()],
+      )
+      run replay.request(
+        &mut session.*,
+        "idle-format",
+        "textDocument/formatting",
+        format.asSlice(),
+        run NativeClock.now(),
+        false,
+      )
+      run replay.atPosition(
+        &mut session.*,
+        &body,
+        "idle-hover",
+        "textDocument/hover",
+        "fn bodyPremiseCount(answer:",
+        5,
+      )
+      run replay.request(
+        &mut session.*,
+        "idle-lenses",
+        "textDocument/codeLens",
+        doc.asSlice(),
+        run NativeClock.now(),
+        false,
+      )
+    }
+    if scenario == "features" {
+      run features(&mut replay.*, &mut session.*, root, &mut body)
+    }
+    if scenario == "burst" {
+      let started = run NativeClock.now()
+      let head = "fn bodyPremiseCount(answer:"
+      let spaced = "fn bodyPremiseCount( answer:"
+      let mut edit: usize = 0
+      while edit < 8 {
+        if edit % 2 == 0 {
+          run body.edit(&mut session.*, head, spaced)
+        } else {
+          run body.edit(&mut session.*, spaced, head)
+        }
+        edit = edit + 1
+      }
+      run body.edit(&mut session.*, head, "fn bodyPremiseCount(=:")
+      run replay.diagnostic(&mut session.*, &body, "burst-diagnostic", started)
+    }
+    if scenario == "soak" {
+      let mut rss = run Line.of("edit,elapsed_us,rss_kib\n")
+      let epoch = run NativeClock.now()
+      let mut i: usize = 0
+      while i < 200 {
+        let start = run NativeClock.now()
+        if i % 2 == 0 {
+          run body.edit(
+            &mut session.*,
+            "fn bodyPremiseCount(answer:",
+            "fn bodyPremiseCount( answer:",
+          )
+        } else {
+          run body.edit(
+            &mut session.*,
+            "fn bodyPremiseCount( answer:",
+            "fn bodyPremiseCount(answer:",
+          )
+        }
+        let mut name = run String.copy("edit-")
+        run name.appendOwned(run digits(i + 1))
+        run replay.request(
+          &mut session.*,
+          name.view(),
+          "textDocument/documentSymbol",
+          doc.asSlice(),
+          start,
+          false,
+        )
+        let mut ps = run Run.named("/bin/ps", "/")
+        run ps.add(&["-o", "rss=", "-p", (run digits(i32.toUsize(session.pid()))).view()])
+        let memory = run ps.succeed("sampling server RSS")
+        let stamp = run NativeClock.now()
+        run rss.decimal(usize.toU64(i + 1))
+        run rss.put(",")
+        run rss.signed(stamp.since(epoch).toMicroseconds() |> Option<i64>.unwrapOr(0))
+        run rss.put(",")
+        run rss.put(String.trim(String.fromUtf8(memory.stdout.asSlice()) |> Lsp.orEmpty()))
+        run rss.put("\n")
+        run FileSystem.writeFile(
+          &run Path.join(&replay.output, "rss.csv"),
+          rss.text.ownedUtf8Bytes(),
+        )
+        i = i + 1
+        run NativeClock.waitUntil(epoch + Duration.make(usize.toI64(i) * 3, 0))
+      }
+    }
+    run replay.request(&mut session.*, "shutdown", "shutdown", b"", run NativeClock.now(), false)
+    drop run session.notify("exit", b"{}")
+    if ((run session.exitStatus()) |> Option<i32>.unwrapOr(-1)) != 0 {
+      run Task.abort("language server exited unsuccessfully")
+    }
+    if let Option<u64>.Some { value } = session.peakRssKiB() {
+      let mut peak = Line.make()
+      run peak.decimal(value)
+      run FileSystem.writeFile(
+        &run Path.join(&replay.output, "peak-rss-kib"),
+        peak.text.ownedUtf8Bytes(),
+      )
+      run peak.put(" KiB peak RSS")
+      run Line.say(peak.view())
+    }
+  }
+
+  effect fn features(
+    replay: &mut Replay,
+    session: &mut LspSession,
+    root: &Path,
+    body: &mut Document,
+  ) -> ()
+    ! StepFailure
+    ? &mut Allocator | &mut FileSystem {
+    let document = run filled("{\"textDocument\":{\"uri\":$}}", &[body.uri.view()])
+    let format = run filled(
+      "{\"textDocument\":{\"uri\":$},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}",
+      &[body.uri.view()],
+    )
+    run replay.request(
+      &mut session.*,
+      "active-folds",
+      "textDocument/foldingRange",
+      document.asSlice(),
+      run NativeClock.now(),
+      false,
+    )
+    run replay.request(
+      &mut session.*,
+      "active-format",
+      "textDocument/formatting",
+      format.asSlice(),
+      run NativeClock.now(),
+      false,
+    )
+    let start = run NativeClock.now()
+    let head = "fn bodyPremiseCount(answer: &Result<Answer, NoRejection>) -> usize {"
+    let bad = "fn bodyPremiseCount(answer: &Result<Answer, NoRejection>) -> usize { let ="
+    run body.edit(&mut session.*, head, bad)
+    run replay.diagnostic(&mut session.*, &body.*, "syntax-diagnostic", start)
+    let broken = "fn bodyPremiseCount(answer: &Result<Answer, NoRejection>) -> usize { return true"
+    let brokenStart = run NativeClock.now()
+    run body.edit(&mut session.*, bad, broken)
+    run replay.diagnostic(&mut session.*, &body.*, "broken-diagnostic", brokenStart)
+    let repair = run NativeClock.now()
+    run body.edit(&mut session.*, broken, head)
+    run replay.diagnostic(&mut session.*, &body.*, "clean-diagnostic", repair)
+    run body.edit(
+      &mut session.*,
+      head,
+      "fn bodyPremiseCount( answer: &Result<Answer, NoRejection>) -> usize {",
+    )
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "hover-local",
+      "textDocument/hover",
+      "while at < count {\n    let premise",
+      12,
+    )
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "hover-declaration",
+      "textDocument/hover",
+      "fn bodyPremiseCount( answer:",
+      6,
+    )
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "hover-field",
+      "textDocument/hover",
+      "pub annotations: List<ResolvedAnnotation>",
+      6,
+    )
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "definition",
+      "textDocument/definition",
+      "return bodyPremiseAt(value, at)",
+      10,
+    )
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "signature",
+      "textDocument/signatureHelp",
+      "return bodyPremiseAt(value, at)",
+      27,
+    )
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "completion-scope",
+      "textDocument/completion",
+      "return bodyPremiseAt(value, at)",
+      14,
+    )
+    let member = "if let Outcome.Success {value: Value.BodyPremises {constraints}} = &value.outcome { return List<Constraint>"
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "completion-member",
+      "textDocument/completion",
+      member,
+      String.byteLength(member) - String.byteLength("outcome { return List<Constraint>"),
+    )
+    let partial = "if let Outcome.Success {value: Value.BodyPremises {constraints}} = &value. { return List<Constraint>"
+    run body.edit(&mut session.*, member, partial)
+    run replay.atPosition(
+      &mut session.*,
+      &body.*,
+      "completion-half-typed",
+      "textDocument/completion",
+      partial,
+      String.byteLength(partial) - String.byteLength(" { return List<Constraint>"),
+    )
+    run body.edit(&mut session.*, partial, member)
+
+    let workspace = run Document.read(root, WORKSPACE)
+    run workspace.open(&mut session.*)
+    let range = run filled(
+      "{\"textDocument\":{\"uri\":$},\"range\":{\"start\":{\"line\":620,\"character\":0},\"end\":{\"line\":670,\"character\":0}}}",
+      &[workspace.uri.view()],
+    )
+    run replay.request(
+      &mut session.*,
+      "viewport-hints",
+      "textDocument/inlayHint",
+      range.asSlice(),
+      run NativeClock.now(),
+      false,
+    )
+    run replay.request(
+      &mut session.*,
+      "lenses",
+      "textDocument/codeLens",
+      document.asSlice(),
+      run NativeClock.now(),
+      false,
+    )
+    let action = "{\"textDocument\":{\"uri\":$},\"range\":{\"start\":#,\"end\":#},\"context\":{\"diagnostics\":[]}}"
+    let pos = run body.position("return bodyPremiseAt(value, at)", 10)
+    let cursor = String.fromUtf8(pos.asSlice()) |> Lsp.orEmpty()
+    let params = run filled(action, &[body.uri.view(), cursor, cursor])
+    run replay.request(
+      &mut session.*,
+      "actions-clean",
+      "textDocument/codeAction",
+      params.asSlice(),
+      run NativeClock.now(),
+      false,
+    )
+    run body.edit(
+      &mut session.*,
+      "return bodyPremiseAt(value, at)",
+      "return collectModuleReferences(value, at)",
+    )
+    run replay.diagnostic(&mut session.*, &body.*, "unresolved-diagnostic", run NativeClock.now())
+    let pos2 = run body.position("return collectModuleReferences(value, at)", 10)
+    let cursor2 = String.fromUtf8(pos2.asSlice()) |> Lsp.orEmpty()
+    let unresolved = run filled(action, &[body.uri.view(), cursor2, cursor2])
+    run replay.request(
+      &mut session.*,
+      "actions-unresolved",
+      "textDocument/codeAction",
+      unresolved.asSlice(),
+      run NativeClock.now(),
+      false,
+    )
+    run body.edit(
+      &mut session.*,
+      "return collectModuleReferences(value, at)",
+      "return bodyPremiseAt(value, at)",
+    )
+    run replay.request(
+      &mut session.*,
+      "symbols-short",
+      "workspace/symbol",
+      b"{\"query\":\"Bo\"}",
+      run NativeClock.now(),
+      false,
+    )
+    run replay.request(
+      &mut session.*,
+      "symbols-specific",
+      "workspace/symbol",
+      b"{\"query\":\"BodyFacts\"}",
+      run NativeClock.now(),
+      false,
+    )
+    let anchors: [string; 3] = [
+      "fn bodyPremiseCount( answer:",
+      "struct BodyFacts {",
+      "pub annotations: List<ResolvedAnnotation>",
+    ]
+    let offsets: [usize; 3] = [6, 8, 6]
+    let kinds: [string; 3] = ["callable", "struct", "field"]
+    let mut i: usize = 0
+    while i < anchors.length {
+      let mut references = run String.copy("references-")
+      run references.append(kinds[i])
+      run replay.atPosition(
+        &mut session.*,
+        &body.*,
+        references.view(),
+        "textDocument/references",
+        anchors[i],
+        offsets[i],
+      )
+      let mut rename = run String.copy("rename-")
+      run rename.append(kinds[i])
+      run replay.atPosition(
+        &mut session.*,
+        &body.*,
+        rename.view(),
+        "textDocument/rename",
+        anchors[i],
+        offsets[i],
+      )
+      i = i + 1
+    }
+    run replay.request(
+      &mut session.*,
+      "cancel",
+      "workspace/symbol",
+      b"{\"query\":\"Body\"}",
+      run NativeClock.now(),
+      true,
+    )
+    let tool = run Document.read(root, TOOL)
+    run tool.open(&mut session.*)
+    run replay.atPosition(
+      &mut session.*,
+      &tool,
+      "second-package-hover",
+      "textDocument/hover",
+      "pub fn owns(word:",
+      8,
+    )
+  }
+
+  /// Runs independent cold, CLI-warmed, interactive or 200-edit rounds against the compiler.
+  /// Every response is saved under its round so timing noise never enters the result files.
+  pub effect fn perform(
+    compiler: string,
+    workspace: string,
+    output: string,
+    rounds: u32,
+    scenario: string,
+    before: string,
+    traceServer: bool,
+  ) -> ()
+    ! StepFailure
+    ? &mut HostInput | &mut Allocator | &mut FileSystem {
+    if rounds == 0 {
+      run Task.abort("bench lsp requires at least one round")
+    }
+    if scenario != "cold" && scenario != "warm" && scenario != "features" && scenario != "settled"
+      && scenario != "burst"
+      && scenario != "soak" {
+      run Task.abort("--scenario must be cold, warm, features, settled, burst, or soak")
+    }
+    let root = run Place.user(workspace)
+    let exe = run Place.user(compiler)
+    let results = run Place.user(output)
+    let library = run Path.join(&root, "stdlib")
+    run FileSystem.createDirectory(&results)
+    let reference = if before == "" {
+      Option<Path>.none()
+    } else {
+      Option<Path>.some(run Place.user(before))
+    }
+    let mut replay = Replay {
+      before: move reference,
+      output: run Path.fromBytes(Path.rawBytes(&results)),
+      notifications: List<Message>.make(),
+      nextId: 0,
+      metrics: List<Metric>.make(),
+    }
+    let mut i: usize = 0
+    while i < u32.toUsize(rounds) {
+      i = i + 1
+      let dir = run Path.join(&results, (run digits(i)).view())
+      run FileSystem.createDirectory(&dir)
+      let cache = run Path.join(&dir, "cache")
+      if scenario == "warm" || scenario == "settled" {
+        let mut check = run Run.make(&exe, &run Path.join(&root, "compiler"))
+        run check.pass(&["PATH", "HOME", "SILK_CLANG"])
+        run check.add(&["check", "--stdlib"])
+        run check.path(&library)
+        run check.setBytes("SILK_CACHE_DIR", Path.rawBytes(&cache))
+        drop run check.succeed("warming compiler check artifacts")
+      }
+      let mut command = run Run.make(&exe, &root)
+      run command.pass(&["PATH", "HOME"])
+      run command.add(&["lsp", "--stdlib"])
+      run command.path(&library)
+      run command.setBytes("SILK_CACHE_DIR", Path.rawBytes(&cache))
+      if traceServer {
+        run command.text("--trace")
+        run command.path(&run Path.join(&dir, "trace.jsonl"))
+      }
+      command.within(3600000)
+      replay.output = move dir
+      replay.nextId = 0
+      let mut session = match move run LspSession.start(&mut command) {
+        Option<LspSession>.Some { value } => move value
+        Option<LspSession>.None => run Task.abort("could not start the language server")
+      }
+      let result = run Effect.result(play(&mut replay, &mut session, &root, scenario))
+      run session.stop()
+      match move result {
+        Result.Success { .. } => ()
+        Result.Failure { error } => {
+          fail move error
+        }
+      }
+    }
+    run Line.say("operation  samples  p50(us)  p95(us)")
+    let metrics = replay.metrics.asMutSlice()
+    let mut at: usize = 0
+    while at < metrics.length {
+      run metrics[at].times.sort()
+      let times = metrics[at].times.asSlice()
+      let mut row = run Line.of(metrics[at].name.view())
+      run row.put("  ")
+      run row.decimal(usize.toU64(times.length))
+      run row.put("  ")
+      run row.signed(times[(times.length - 1) / 2])
+      run row.put("  ")
+      run row.signed(times[times.length - 1 - times.length / 20])
+      run Line.say(row.view())
+      at = at + 1
+    }
+  }
+}

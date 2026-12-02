@@ -187,6 +187,37 @@ in `ci/src/bench/EditSite.silk`; the task stops when a file no longer holds its 
 and the place must move then. The whole matrix takes about 50 minutes on a 4-core machine, most of
 it in `silk test` on the compiler.
 
+### Language server replay
+
+On Linux and macOS, `bench lsp` opens the compiler sources over framed JSON-RPC, applies
+in-memory edits and saves each response in a numbered round directory. Keep the fixture at the
+same absolute path for every compiler. URIs appear in responses. Pass a new output directory
+for each run so each server starts with a fresh cache.
+
+```sh
+silk task --manifest-path ci/silk.toml --stdlib stdlib bench lsp \
+  --compiler /tmp/baseline-silkc --workspace /tmp/silk-fixture \
+  --scenario features --rounds 3 --output /tmp/lsp-before
+silk task --manifest-path ci/silk.toml --stdlib stdlib bench lsp \
+  --compiler /tmp/candidate-silkc --workspace /tmp/silk-fixture --scenario features \
+  --rounds 3 --output /tmp/lsp-after --before /tmp/lsp-before/1
+```
+
+`cold` measures open-to-outline. `warm` first runs the selected compiler's CLI check in
+the round's cache, then measures open-to-hover and receipt of current-version diagnostics.
+`features` exercises edits and queries against `BodyDriver.silk`, `Workspace.silk` and a
+second package. Its field rename captures the server's explicit refusal when it cannot cover
+every use. `burst` waits for the final version of nine queued edits. `settled` warms the cache and polls the
+server's `silk/statistics` busy view before measuring diagnostics and idle requests. It
+requires a compiler with that view. `soak` records 200 edit-to-outline latencies over ten
+minutes and writes resident memory samples to `rss.csv`.
+
+Each run prints p50 and p95 wall time in microseconds. `peak-rss-kib` holds the server's
+process high-water mark where supported. `--before` compares parsed JSON, including result
+order, errors, versions and request IDs. For internal timings build a compiler with LSP
+tracing and pass `--trace-server`. Each round writes `trace.jsonl` with nested spans and
+process resident-set samples. Use a separate untraced run for latency comparisons.
+
 ### Incremental fuzzer
 
 `fuzz incremental` checks that an incremental build gives what a cold build gives. It copies a
