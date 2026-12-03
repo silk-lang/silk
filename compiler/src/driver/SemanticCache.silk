@@ -46,15 +46,16 @@ import backend.CodegenUnits { CodegenUnit }
 import driver.CacheGc
 import driver.CacheLayout
 import driver.CacheStamp
+import driver.CacheVerify { DecodeStatus, VerifyReport }
 import diagnostic.JsonText
 import driver.DetachedWriter as DetachedWriter { Handoff, Held }
-import driver.ImportSummaries as Summaries { ImportSummaries }
+import driver.ImportSummaries as Summaries { DecodedSummaries, ImportSummaries }
 import driver.PackageCacheIO
 import driver.PackageCacheIO { ImmutablePackage }
 import driver.RootsReader { RootsSource }
 import semantic.BuildRecord
 import semantic.CacheImage
-import semantic.CacheImage { Merge as ImageMerge }
+import semantic.CacheImage { CheckedAnswer, Merge as ImageMerge }
 import semantic.ContentHash { ContentHash }
 import semantic.RuntimeEncoding
 import semantic.StableKey
@@ -108,6 +109,9 @@ pub struct CacheFile {
   /// [`saveDetached`] then write nothing, so the build definitions that write leaves are kept;
   /// the next check reads them and writes its own checks beside them.
   pub unsettled: bool,
+  /// Whether `SILK_CACHE_VERIFY=1` mode is active: disables detached writes so verification
+  /// completes synchronously and never overwrites a mismatched cache.
+  pub verify: bool,
   // Whether the store borrowed a sibling program's build record, whose packs lie beside the
   // sibling's file (`withSiblingBuild`): the ones the build keeps are written beside this file.
   borrowed: bool,
@@ -1648,6 +1652,7 @@ pub effect fn openPrefetched(
                 adopted: move adopted,
                 own: true,
                 unsettled: unsettled,
+                verify: false,
                 borrowed: borrowed,
                 scopeLease: move scopeLease,
                 compilerLease: move compilerLease,
@@ -1747,6 +1752,7 @@ pub effect fn openPrefetched(
       adopted: move adopted,
       own: own,
       unsettled: false,
+      verify: false,
       borrowed: borrowed,
       scopeLease: move scopeLease,
       compilerLease: move compilerLease,
@@ -2748,6 +2754,9 @@ pub effect fn saveDetached(store: &mut Semantic, file: &CacheFile) -> ()
   if current(&store.*, file) || file.unsettled || run malformed(&store.*) {
     return ()
   }
+  if file.verify {
+    return run persist(&mut store.*, file, true, true)
+  }
   let held = match move run DetachedWriter.hold(&file.lock) {
     Option<Held>.Some { value } => move value
     Option<Held>.None => {
@@ -3055,37 +3064,50 @@ effect fn writeAt(path: &[u8], bytes: &[u8], creating: bool) -> ()
   )
 }
 
-/// The import summaries kept in the cache directory `cache` for `compiler`, from
-/// `CacheStamp.compiler`; none when the file is missing or another compiler wrote it.
-pub effect fn openImports(cache: &Path, compiler: &[u8]) -> ImportSummaries
+/// Decodes persisted import summaries in `cache` for `compiler`, returning `DecodeStatus.Absent`
+/// when missing, `Stale` on format/compiler mismatch, or `Corrupt` on malformed bytes.
+pub effect fn openImportsClassified(cache: &Path, compiler: &[u8]) -> DecodedSummaries
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
   let copied = run Bytes.copy(compiler)
   let path = match move run importsPath(cache) {
     Option<Path>.Some { value } => move value
     Option<Path>.None => {
-      return Summaries.make(move copied)
+      return DecodedSummaries {
+        summaries: Summaries.make(move copied),
+        status: DecodeStatus.Absent,
+        detail: Bytes.make(),
+      }
     }
   }
-  let summaries = match move run Effect.result(FileSystem.readFile(&path)) {
-    Result<Bytes, FileError | OutOfMemoryError>.Success { value: bytes } => run Summaries.decode(
+  return match move run Effect.result(FileSystem.readFile(&path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value: bytes } => run Summaries.decodeClassified(
       move copied,
       Bytes.asSlice(&bytes),
     )
     Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => noSummaries(move failure, move copied)
+      FileError failure => {
+        drop failure
+        DecodedSummaries {
+          summaries: Summaries.make(move copied),
+          status: DecodeStatus.Absent,
+          detail: Bytes.make(),
+        }
+      }
       OutOfMemoryError exhausted => {
         fail move exhausted
       }
     }
   }
-  return move summaries
 }
 
-// No summaries for `compiler`, when reading their file failed.
-fn noSummaries(failure: FileError, compiler: Bytes) -> ImportSummaries {
-  drop failure
-  return Summaries.make(move compiler)
+/// The import summaries kept in the cache directory `cache` for `compiler`, from
+/// `CacheStamp.compiler`; none when the file is missing or another compiler wrote it.
+pub effect fn openImports(cache: &Path, compiler: &[u8]) -> ImportSummaries
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let decoded = run openImportsClassified(cache, compiler)
+  return move decoded.summaries
 }
 
 /// Writes `summaries` in the cache directory `cache` when the load that used them changed them.
@@ -3137,37 +3159,172 @@ effect fn importsPath(cache: &Path) -> Option<Path>
   }
 }
 
+/// Classified decode result for persisted declaration origins (`<cache>/origins`).
+pub struct DecodedOrigins {
+  pub bytes: Option<Bytes>,
+  pub status: DecodeStatus,
+  pub detail: Bytes,
+}
+
+/// Reads and classifies `<cache>/origins` without mutating `store`.
+pub effect fn openOriginsClassified(cache: &Path, compiler: &[u8]) -> DecodedOrigins
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let path = match move run originsPath(cache) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      return DecodedOrigins { bytes: Option<Bytes>.none(), status: DecodeStatus.Absent, detail: Bytes.make() }
+    }
+  }
+  return match move run Effect.result(FileSystem.readFile(&path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value: bytes } => {
+      let read = Bytes.asSlice(&bytes)
+      let mut reader = StableKey.reader()
+      let stamped = StableKey.readField(read, &mut reader)
+      let held = StableKey.readField(read, &mut reader)
+      if StableKey.failed(&reader) || !StableKey.finished(read, &reader) {
+        DecodedOrigins {
+          bytes: Option<Bytes>.none(),
+          status: DecodeStatus.Corrupt,
+          detail: run Bytes.copy(b"malformed-origins"),
+        }
+      } else if !same(StableKey.view(read, stamped), compiler) {
+        DecodedOrigins {
+          bytes: Option<Bytes>.none(),
+          status: DecodeStatus.Stale,
+          detail: run Bytes.copy(b"compiler-mismatch"),
+        }
+      } else {
+        DecodedOrigins {
+          bytes: Option<Bytes>.some(run Bytes.copy(StableKey.view(read, held))),
+          status: DecodeStatus.Ok,
+          detail: Bytes.make(),
+        }
+      }
+    }
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        DecodedOrigins { bytes: Option<Bytes>.none(), status: DecodeStatus.Absent, detail: Bytes.make() }
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+/// Verifies every root answer in `image` via [`CacheImage.readAnswerChecked`], recording any
+/// checksum, range, or decompression corruption on `report`.
+pub effect fn verifyImageIntegrity(
+  image: &CacheImage.Image,
+  report: &mut VerifyReport,
+  label: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = List<CacheImage.Root>.length(&image.roots)
+  let mut r = usize.ZERO
+  while r < count {
+    if let CheckedAnswer.Corrupt { detail } = move run CacheImage.readAnswerChecked(image, r) {
+      run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", label, detail.asSlice())
+      return ()
+    }
+    r = r + usize.ONE
+  }
+}
+
+/// Verifies the on-disk manifest, graph segments, and `.roots` files of `file` for corruption
+/// BEFORE any save can overwrite them, distinguishing `Absent` / `Stale` from `Corrupt`.
+pub effect fn verifyFileOnDisk(file: &CacheFile, report: &mut VerifyReport) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let baseBytes = Path.rawBytes(&file.path)
+  let rawManifest = match move run Effect.result(FileSystem.readFile(&file.path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _missing => { return () }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+  let chain = match move run decodeChain(rawManifest.asSlice()) {
+    Option<Chain>.Some { value } => move value
+    Option<Chain>.None => {
+      // Check if an older chain magic was present (stale) vs genuine corruption.
+      run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", baseBytes, b"corrupt-manifest")
+      return ()
+    }
+  }
+  if !same(Bytes.asSlice(&chain.stamp), Bytes.asSlice(&file.stamp)) {
+    return ()
+  }
+  let mut gens = List<u64>.make()
+  run List<u64>.append(&mut gens, chain.baseGen)
+  run List<u64>.appendSlice(&mut gens, List<u64>.asSlice(&chain.deltas))
+  let listed = List<u64>.asSlice(&gens)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let segBytes = run segmentPathBytes(baseBytes, listed[at])
+    let graphPath = match move run suffixed(segBytes.asSlice(), b"") {
+      Option<Path>.Some { value } => move value
+      Option<Path>.None => { return () }
+    }
+    let rootsPath = match move run suffixed(segBytes.asSlice(), b".roots") {
+      Option<Path>.Some { value } => move value
+      Option<Path>.None => { return () }
+    }
+    let graphRaw = match move run Effect.result(FileSystem.readFile(&graphPath)) {
+      Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _missing => {
+          run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", segBytes.asSlice(), b"missing-graph-segment")
+          return ()
+        }
+        OutOfMemoryError exhausted => { fail move exhausted }
+      }
+    }
+    let graph = match move run CacheImage.decodeGraph(graphRaw.asSlice(), Bytes.asSlice(&file.stamp)) {
+      Option<CacheImage.Graph>.Some { value } => move value
+      Option<CacheImage.Graph>.None => {
+        run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", segBytes.asSlice(), b"corrupt-graph-segment")
+        return ()
+      }
+    }
+    let source = match move run RootsSource.open(&rootsPath) {
+      Option<RootsSource>.Some { value } => move value
+      Option<RootsSource>.None => {
+        run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", segBytes.asSlice(), b"missing-roots-segment")
+        return ()
+      }
+    }
+    let roots = match move run CacheImage.openRoots(move source, Bytes.asSlice(&file.stamp)) {
+      Option<CacheImage.Roots>.Some { value } => move value
+      Option<CacheImage.Roots>.None => {
+        run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", segBytes.asSlice(), b"corrupt-roots-segment")
+        return ()
+      }
+    }
+    match move CacheImage.joined(move graph, move roots) {
+      Option<CacheImage.Image>.Some { value: joined } => {
+        run verifyImageIntegrity(&joined, &mut report.*, segBytes.asSlice())
+      }
+      Option<CacheImage.Image>.None => {
+        run VerifyReport.recordCorrupt(&mut report.*, b"semantic-cache", segBytes.asSlice(), b"mismatched-graph-roots")
+      }
+    }
+    at = at + usize.ONE
+  }
+}
+
 /// Offers `store` the declaration origins the cache directory `cache` keeps for `compiler`, from
 /// `CacheStamp.compiler` (`Semantic.offerOrigins`), before a build with line tables; nothing when
 /// the file is missing or another compiler wrote it.
 pub effect fn openOrigins(store: &mut Semantic, cache: &Path, compiler: &[u8]) -> ()
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let path = match move run originsPath(cache) {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
-      return ()
-    }
-  }
-  match move run Effect.result(FileSystem.readFile(&path)) {
-    Result<Bytes, FileError | OutOfMemoryError>.Success { value: bytes } => {
-      let read = Bytes.asSlice(&bytes)
-      let mut reader = StableKey.reader()
-      let stamped = StableKey.readField(read, &mut reader)
-      let held = StableKey.readField(read, &mut reader)
-      if !StableKey.finished(read, &reader) || !same(StableKey.view(read, stamped), compiler) {
-        return ()
-      }
-      run Semantic.offerOrigins(&mut store.*, StableKey.view(read, held))
-    }
-    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError failure => {
-        drop failure
-      }
-      OutOfMemoryError exhausted => {
-        fail move exhausted
-      }
-    }
+  let decoded = run openOriginsClassified(cache, compiler)
+  if let Option<Bytes>.Some { value: held } = move decoded.bytes {
+    run Semantic.offerOrigins(&mut store.*, Bytes.asSlice(&held))
   }
 }
 

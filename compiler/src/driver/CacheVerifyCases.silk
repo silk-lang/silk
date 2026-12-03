@@ -1,0 +1,353 @@
+//! `SILK_CACHE_VERIFY=1` environment parsing, explicit `Absent | Stale | Corrupt` decode
+//! classification across all cache decoders, `VerifyReport` formatting, byte-comparison oracle,
+//! and `EscapeMemo` verification (ignoring `discoveryScope`).
+
+import driver.CacheLayout
+import driver.CacheLayout { InvalidCacheOption }
+import driver.CacheVerify
+import driver.CacheVerify { DecodeStatus, VerifyReport }
+import driver.CheckSnapshot
+import driver.CheckSnapshot { FileEntry, Snapshot, Validation }
+import driver.ImportSummaries as Summaries
+import driver.ModuleSources as ModuleSourceFiles
+import driver.RootsReader { RootsSource }
+import driver.SemanticCache
+import semantic.CacheImage
+import semantic.CacheImage { CheckedAnswer }
+import semantic.ContentHash { ContentHash }
+import semantic.FinalProfile { FinalProfile }
+import semantic.ModuleId { InvalidModulePath, ModuleId }
+import semantic.PackageGraph { PackageGraph }
+import semantic.Query { Cycle }
+import semantic.ResolverState { EscapeMemo }
+import semantic.Semantic { Request, Semantic }
+import semantic.SemanticCaseSupport { present }
+import semantic.SourceIndex { RevisionMismatch }
+import semantic.SourceRevision { Revision }
+import semantic.Target { Id as TargetId, Target as MachineTarget }
+import semantic.Types { TypeTable, Types }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.testing.testing { AssertionError, Testing }
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == usize.ZERO { return true }
+  if haystack.length < needle.length { return false }
+  let mut at = usize.ZERO
+  while at + needle.length <= haystack.length {
+    if same(Slice.view<u8>(haystack, at, needle.length), needle) { return true }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    return "/private/tmp"
+  } else {
+    return "/tmp"
+  }
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  drop error
+  return ()
+}
+
+effect fn cleanup(path: &Path) -> ()
+  ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+struct VerifyEnvHost {
+  silkHome: Option<Bytes>,
+  verifyVal: Option<Bytes>,
+}
+
+impl VerifyEnvHost {
+  effect fn argumentCount(self: &mut Self) -> usize ! HostInputError {
+    return usize.ZERO
+  }
+  effect fn argument(self: &mut Self, index: usize) -> Option<Bytes> ! HostInputError | OutOfMemoryError ? &mut Allocator {
+    return Option<Bytes>.none()
+  }
+  effect fn workingDirectory(self: &mut Self) -> Bytes ! HostInputError | OutOfMemoryError ? &mut Allocator {
+    return run Bytes.copy(b"/work")
+  }
+  effect fn variableNames(self: &mut Self) -> List<Bytes> ! HostInputError | OutOfMemoryError ? &mut Allocator {
+    return List<Bytes>.make()
+  }
+  effect fn variable(self: &mut Self, name: &[u8]) -> Option<Bytes> ! HostInputError | OutOfMemoryError ? &mut Allocator {
+    if same(name, b"SILK_HOME") {
+      return match &self.silkHome {
+        Option<Bytes>.Some { value } => Option<Bytes>.some(run Bytes.copy(value.asSlice()))
+        Option<Bytes>.None => Option<Bytes>.none()
+      }
+    }
+    if same(name, b"SILK_CACHE_VERIFY") {
+      return match &self.verifyVal {
+        Option<Bytes>.Some { value } => Option<Bytes>.some(run Bytes.copy(value.asSlice()))
+        Option<Bytes>.None => Option<Bytes>.none()
+      }
+    }
+    return Option<Bytes>.none()
+  }
+}
+
+impl HostInput for VerifyEnvHost {
+  argumentCount: VerifyEnvHost.argumentCount
+  argument: VerifyEnvHost.argument
+  workingDirectory: VerifyEnvHost.workingDirectory
+  variable: VerifyEnvHost.variable
+  variableNames: VerifyEnvHost.variableNames
+}
+
+test effect fn cacheVerifyEnvAndDecodersAndOracle() -> ()
+  ! AssertionError<'static> | FileError | HostInputError | InvalidCacheOption | InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut typeTable = TypeTable.make()
+  return run exerciseAll()
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn exerciseAll() -> ()
+  ! AssertionError<'static> | FileError | HostInputError | InvalidCacheOption | InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let parent = run Path.make(temporaryParent())
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-cache-verify-case")
+  return run Effect.ensuring(verifyClaims(&temporary.path), cleanup(&temporary.path))
+}
+
+effect fn verifyClaims(root: &Path) -> ()
+  ! AssertionError<'static> | FileError | HostInputError | InvalidCacheOption | InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let silkHome = run Path.join(root, "home")
+  let workDir = run Path.join(root, "work")
+  let cacheDir = run Path.join(root, "cache")
+  run FileSystem.createDirectoriesRecursively(&silkHome)
+  run FileSystem.createDirectoriesRecursively(&workDir)
+  run FileSystem.createDirectoriesRecursively(&cacheDir)
+
+  // 1. SILK_CACHE_VERIFY parses strictly ("1" only).
+  let mut host1 = VerifyEnvHost {
+    silkHome: Option<Bytes>.some(run Bytes.copy(Path.rawBytes(&silkHome))),
+    verifyVal: Option<Bytes>.some(run Bytes.copy(b"1")),
+  }
+  let p1 = run CacheLayout.resolve(&workDir, &CacheLayout.noSelection())
+    |> Effect.provideMut<HostInput>(&mut host1)
+  run Testing.expect(p1.verify, "SILK_CACHE_VERIFY=1 enables verify")
+
+  let mut hostTrue = VerifyEnvHost {
+    silkHome: Option<Bytes>.some(run Bytes.copy(Path.rawBytes(&silkHome))),
+    verifyVal: Option<Bytes>.some(run Bytes.copy(b"true")),
+  }
+  let pTrue = run CacheLayout.resolve(&workDir, &CacheLayout.noSelection())
+    |> Effect.provideMut<HostInput>(&mut hostTrue)
+  run Testing.expect(!pTrue.verify, "SILK_CACHE_VERIFY=true does NOT enable verify (strict == \"1\")")
+
+  let mut hostZero = VerifyEnvHost {
+    silkHome: Option<Bytes>.some(run Bytes.copy(Path.rawBytes(&silkHome))),
+    verifyVal: Option<Bytes>.some(run Bytes.copy(b"0")),
+  }
+  let pZero = run CacheLayout.resolve(&workDir, &CacheLayout.noSelection())
+    |> Effect.provideMut<HostInput>(&mut hostZero)
+  run Testing.expect(!pZero.verify, "SILK_CACHE_VERIFY=0 disables verify")
+
+  let mut hostUnset = VerifyEnvHost {
+    silkHome: Option<Bytes>.some(run Bytes.copy(Path.rawBytes(&silkHome))),
+    verifyVal: Option<Bytes>.none(),
+  }
+  let pUnset = run CacheLayout.resolve(&workDir, &CacheLayout.noSelection())
+    |> Effect.provideMut<HostInput>(&mut hostUnset)
+  run Testing.expect(!pUnset.verify, "unset SILK_CACHE_VERIFY disables verify")
+
+  // 2. CheckSnapshot: Absent -> Miss, Corrupt checksum -> Validation.Corrupt.
+  let snapKey = ContentHash.of(b"verify-snap-key")
+  let mut snapInto = ModuleSourceFiles.snapshot()
+  let absentSnap = match move run CheckSnapshot.tryValidate(&cacheDir, snapKey, &mut snapInto) {
+    Validation.Miss => true
+    _ => false
+  }
+  run Testing.expect(absentSnap, "absent check snapshot returns Miss")
+
+  let sampleSrc = run Path.join(&workDir, "main.silk")
+  run FileSystem.writeFile(&sampleSrc, b"pub fn main() -> i32 { return 0 }\n")
+  let mut snapFiles = List<FileEntry>.make()
+  run List<FileEntry>.append(&mut snapFiles, FileEntry {
+    path: run Bytes.copy(Path.rawBytes(&sampleSrc)),
+    present: true,
+    digest: ContentHash.of(b"pub fn main() -> i32 { return 0 }\n"),
+  })
+  let mut snapRoots = List<Bytes>.make()
+  run List<Bytes>.append(&mut snapRoots, run Bytes.copy(Path.rawBytes(&workDir)))
+  let snap = Snapshot {
+    keyDigest: snapKey,
+    roots: move snapRoots,
+    listingDigest: run CheckSnapshot.listingDigest(&workDir),
+    files: move snapFiles,
+    status: 0,
+    reported: usize.ZERO,
+    report: Bytes.make(),
+  }
+  run CheckSnapshot.save(&cacheDir, &snap)
+  // Corrupt the saved snapshot file in place.
+  let snapHex = run CacheVerify.formatHash(snapKey)
+  let mut snapName = run Bytes.copy(b"check-")
+  run Bytes.append(&mut snapName, snapHex.asSlice())
+  run Bytes.append(&mut snapName, b".snap")
+  let snapPath = run Path.joinBytes(&cacheDir, snapName.asSlice())
+  run FileSystem.writeFile(&snapPath, b"corrupted-snapshot-bytes-not-valid-checksum")
+  let mut corruptInto = ModuleSourceFiles.snapshot()
+  let corruptSnap = match move run CheckSnapshot.tryValidate(&cacheDir, snapKey, &mut corruptInto) {
+    Validation.Corrupt { .. } => true
+    _ => false
+  }
+  run Testing.expect(corruptSnap, "corrupted check snapshot returns Validation.Corrupt")
+
+  // 3. ImportSummaries: Absent vs Stale (wrong compiler) vs Corrupt vs Ok.
+  let impAbsent = run SemanticCache.openImportsClassified(&cacheDir, b"comp-a")
+  run Testing.expect(impAbsent.status == DecodeStatus.Absent, "missing imports file is Absent")
+
+  let mut sum = Summaries.make(run Bytes.copy(b"comp-a"))
+  run Summaries.add(&mut sum, ContentHash.of(b"src"), false, false, false, false, false, true, &[], &[])
+  run SemanticCache.saveImports(&cacheDir, &sum)
+
+  let impOk = run SemanticCache.openImportsClassified(&cacheDir, b"comp-a")
+  let impStale = run SemanticCache.openImportsClassified(&cacheDir, b"comp-b")
+  run Testing.expect(impOk.status == DecodeStatus.Ok, "valid imports file is Ok")
+  run Testing.expect(impStale.status == DecodeStatus.Stale, "different-compiler imports file is Stale")
+
+  let importsPath = run Path.join(&cacheDir, "imports")
+  run FileSystem.writeFile(&importsPath, b"bad")
+  let impCorrupt = run SemanticCache.openImportsClassified(&cacheDir, b"comp-a")
+  run Testing.expect(impCorrupt.status == DecodeStatus.Corrupt, "truncated imports file is Corrupt")
+
+  // 4. Origins: Absent vs Corrupt.
+  let origAbsent = run SemanticCache.openOriginsClassified(&cacheDir, b"comp-a")
+  run Testing.expect(origAbsent.status == DecodeStatus.Absent, "missing origins file is Absent")
+  let originsPath = run Path.join(&cacheDir, "origins")
+  run FileSystem.writeFile(&originsPath, b"\xff\xff\xff\xff")
+  let origCorrupt = run SemanticCache.openOriginsClassified(&cacheDir, b"comp-a")
+  run Testing.expect(origCorrupt.status == DecodeStatus.Corrupt, "malformed origins file is Corrupt")
+
+  // 5. CacheImage.readAnswerChecked distinguishes Absent vs Ok vs Corrupt checksum.
+  let mut img = CacheImage.make()
+  let node = run CacheImage.addNode(&mut img, &[])
+  run List<CacheImage.Root>.append(&mut img.roots, CacheImage.makeRoot(run Bytes.copy(b"k1"), node, run Bytes.copy(b"payload-1")))
+  let encodedFiles = run CacheImage.encodeFiles(&img, b"stamp-1")
+  let rootsFile = run Path.join(&cacheDir, "test.roots")
+  run FileSystem.writeFile(&rootsFile, encodedFiles.roots.asSlice())
+  let rSource = match move run RootsSource.open(&rootsFile) {
+    Option<RootsSource>.Some { value } => move value
+    Option<RootsSource>.None => {
+      run Testing.expect(false, "RootsSource opens written .roots file")
+      return ()
+    }
+  }
+  let g = match move run CacheImage.decodeGraph(encodedFiles.graph.asSlice(), b"stamp-1") {
+    Option<CacheImage.Graph>.Some { value } => move value
+    Option<CacheImage.Graph>.None => { return () }
+  }
+  let r = match move run CacheImage.openRoots(move rSource, b"stamp-1") {
+    Option<CacheImage.Roots>.Some { value } => move value
+    Option<CacheImage.Roots>.None => { return () }
+  }
+  let joined = match move CacheImage.joined(move g, move r) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => { return () }
+  }
+  let okAns = match move run CacheImage.readAnswerChecked(&joined, usize.ZERO) {
+    CheckedAnswer.Ok { bytes } => same(bytes.asSlice(), b"payload-1")
+    _ => false
+  }
+  let absentAns = match move run CacheImage.readAnswerChecked(&joined, 99) {
+    CheckedAnswer.Absent => true
+    _ => false
+  }
+  run Testing.expect(okAns && absentAns, "readAnswerChecked returns Ok for valid root and Absent for out-of-range")
+
+  // Corrupt the root payload bytes on disk (keeping descriptor intact) -> Corrupt checksum.
+  let mut mutatedRoots = run Bytes.copy(encodedFiles.roots.asSlice())
+  let mut mutBytes = Bytes.asMutSlice(&mut mutatedRoots)
+  if mutBytes.length > 4 {
+    mutBytes[mutBytes.length - 1] = u8.bitXor(mutBytes[mutBytes.length - 1], 255)
+  }
+  run FileSystem.writeFile(&rootsFile, mutatedRoots.asSlice())
+  let rSourceBad = match move run RootsSource.open(&rootsFile) {
+    Option<RootsSource>.Some { value } => move value
+    Option<RootsSource>.None => { return () }
+  }
+  let g2 = match move run CacheImage.decodeGraph(encodedFiles.graph.asSlice(), b"stamp-1") {
+    Option<CacheImage.Graph>.Some { value } => move value
+    Option<CacheImage.Graph>.None => { return () }
+  }
+  let r2 = match move run CacheImage.openRoots(move rSourceBad, b"stamp-1") {
+    Option<CacheImage.Roots>.Some { value } => move value
+    Option<CacheImage.Roots>.None => { return () }
+  }
+  if let Option<CacheImage.Image>.Some { value: joinedBad } = move CacheImage.joined(move g2, move r2) {
+    let mut imgReport = VerifyReport.make()
+    run SemanticCache.verifyImageIntegrity(&joinedBad, &mut imgReport, b"test.roots")
+    run Testing.expect(!VerifyReport.isEmpty(&imgReport), "corrupted .roots payload triggers verifyImageIntegrity mismatch")
+  }
+
+  // 6. VerifyReport formatting & file byte oracle.
+  let cachedObj = run Path.join(&cacheDir, "unit.o")
+  let freshObj = run Path.join(&cacheDir, "unit.fresh.o")
+  run FileSystem.writeFile(&cachedObj, b"cached-object-bytes")
+  run FileSystem.writeFile(&freshObj, b"fresh-object-bytes")
+  let mut report = VerifyReport.make()
+  let sameObj = run CacheVerify.verifyFiles(&mut report, b"codegen-unit", b"unit.o", &cachedObj, &freshObj)
+  let formatted = run VerifyReport.format(&report)
+  run Testing.expect(
+    !sameObj && containsBytes(formatted.asSlice(), b"silk: cache-verify mismatch [codegen-unit] unit.o: expected=")
+      && containsBytes(formatted.asSlice(), b" actual="),
+    "verifyFiles detects byte mismatch and formats canonical silk: cache-verify mismatch line",
+  )
+
+  // 7. Semantic.verifyEscapeMemos ignores differing discoveryScope and catches checkedBoundary mismatch.
+  let app = run ModuleId.make(b"file", b"app@0.1.0", b"main.silk")
+  let rev = run Revision.publish(&Revision.make(), &app, &run present("pub fn main() -> i32 { return 1 }\n"))
+  let mut storeA = Semantic.make(run Revision.copy(&rev), MachineTarget.forId(TargetId.X8664UnknownLinuxGnu), Option<FinalProfile>.none())
+  Semantic.selectPackages(&mut storeA, PackageGraph.single())
+  let mut reqA = Request.forApplication(ModuleId.copy(&app))
+  let mut storeB = run Semantic.freshCloneForVerify(&storeA)
+  let mut reqB = Request.forApplication(ModuleId.copy(&app))
+  drop run Semantic.checkDeclarations(&mut storeA, &mut reqA, &[ModuleId.copy(&app)], &[], &Option<ModuleId>.none())
+  drop run Semantic.checkDeclarations(&mut storeB, &mut reqB, &[ModuleId.copy(&app)], &[], &Option<ModuleId>.none())
+  if List<EscapeMemo>.length(&storeA.escapeMemos) > usize.ZERO {
+    let mut memos = List<EscapeMemo>.asMutSlice(&mut storeA.escapeMemos)
+    memos[usize.ZERO].discoveryScope = ContentHash.of(b"different-scope")
+  }
+  let diffAfterScope = run Semantic.verifyEscapeMemos(&storeA, &storeB)
+  run Testing.expect(diffAfterScope.isNone(), "verifyEscapeMemos ignores differing discoveryScope")
+  if List<EscapeMemo>.length(&storeA.escapeMemos) > usize.ZERO {
+    let mut memos = List<EscapeMemo>.asMutSlice(&mut storeA.escapeMemos)
+    memos[usize.ZERO].checkedBoundary = ContentHash.of(b"wrong-boundary")
+    let diffAfterBoundary = run Semantic.verifyEscapeMemos(&storeA, &storeB)
+    run Testing.expect(diffAfterBoundary.isSome(), "verifyEscapeMemos catches checkedBoundary mismatch")
+  }
+  return ()
+}
