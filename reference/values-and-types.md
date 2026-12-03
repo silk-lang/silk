@@ -601,8 +601,9 @@ string type diagnostics.
 
 A `const` declaration requires a type annotation. Its type is `bool`, `char`, a supported integer
 or floating-point primitive, `string`, the byte view `&[u8]` (always `'static` in a constant, as
-`string` is), a fixed array of such types, or a nominal type whose value static evaluation
-admits: a scalar enum or a cleanup-free struct
+`string` is), a shared erased interface reference `&'static any I`, a fixed array of such types, or
+a nominal type whose value static evaluation admits: a scalar enum, a cleanup-free struct, or a
+cleanup-free nominal union
 ([STATIC-005](static-evaluation.md#static-005--static-values-are-reusable-data-not-observable-compile-time-storage)).
 Its initializer is a statically evaluated expression that must produce exactly the declared type
 for the selected target. Constants do not infer their type.
@@ -632,7 +633,7 @@ a constant reads as part of that value. A constant has no address of its own: it
 assigned or mutably borrowed, and whether two reads share storage is unobservable.
 
 **Boundary:** Type inference, Drop types, owners of allocated memory, references other than
-`&'static [u8]`, raw pointers, tuples, records, unions, generic parameters, ordinary function calls, Effects, service
+`&'static [u8]` and `&'static any I`, raw pointers, tuples, records, structural unions, generic parameters, ordinary function calls, Effects, service
 requirements, unsafe operations, and observable allocations are unavailable in constant
 initialization. A wrong result type, dependency cycle, selected-target range failure, or static
 evaluation failure exposes no usable constant value.
