@@ -1,5 +1,6 @@
 import silk.system.host_path as HostPath
 import driver.OptimizationFlags
+import driver.PackageCacheIO
 import driver.PackageCodegen
 import driver.RequestText
 import silk.build.events { BuildEvents }
@@ -6223,8 +6224,30 @@ effect fn build(
   let mut store = move analyzed
   let mut request = move requested
   let mut cache = Option<CacheFile>.none()
-  // Left-out passes name their own cache image, so they are selected before it is chosen.
+  // Lowering and per-package codegen toggles decide the package-cache build stamp, so all of
+  // them must be configured before `selectCheckImage` and `SemanticCache.openPrefetched`.
   Semantic.selectSsaSkip(&mut store, move skipped)
+  let packageCodegen = PackageCodegen.separate(explicit)
+  let lineTables = PackageCodegen.lines(explicit, debug)
+  let split = !direct
+    && (packageCodegen
+      || (stage == Stage.Final && form == Form.Executable
+        && same(Bytes.asSlice(&optimization), b"none")))
+  Semantic.selectCodegenUnits(&mut store, split)
+  Semantic.selectFastPathIr(&mut store, same(Bytes.asSlice(&optimization), b"none"))
+  Semantic.selectCoverage(&mut store, testing && LlvmCode.seenSection(&target).isSome())
+  Semantic.selectInlining(&mut store, !same(Bytes.asSlice(&optimization), b"none"))
+  Semantic.selectTrimmedEmission(&mut store, mir == MirListing.Off)
+  Semantic.selectDirect(
+    &mut store,
+    direct,
+    directThreads,
+    same(Bytes.asSlice(&optimization), b"size"),
+  )
+  Semantic.selectLineTables(&mut store, lineTables)
+  if let Option<&CompilationRequest>.Some { value } = explicit {
+    Semantic.selectPackageCodegen(&mut store, run PackageCodegen.lowering(value), debug)
+  }
 
   // The cache directories of the packages this build loads (including its own in shared mode),
   // which its build record and check image are filed under for sibling checkouts and programs.
@@ -6254,9 +6277,22 @@ effect fn build(
         borrowedPath(&sharedPacksDir),
         cachePolicy.keptCompilers,
       )
-      if CacheLayout.isShared(cachePolicy) && cache.isSome() {
-        if let Option<Path>.Some { value: origin } = &originDir {
-          run SemanticCache.recordScopeOrigin(directory, &origin)
+      if let Option<CacheFile>.Some { value: openedFile } = &mut cache {
+        let immutablePackages = run PackageCacheIO.collectImmutablePackages(
+          cachePolicy,
+          &sources,
+          &store,
+        )
+        run SemanticCache.attachImmutablePackages(
+          &mut openedFile,
+          &mut store,
+          &request,
+          move immutablePackages,
+        )
+        if CacheLayout.isShared(cachePolicy) {
+          if let Option<Path>.Some { value: origin } = &originDir {
+            run SemanticCache.recordScopeOrigin(directory, &origin)
+          }
         }
       }
       run endCacheRow(&mut progress.*, &cache)
@@ -6356,43 +6392,6 @@ effect fn build(
   let analyzing = Trace.span("semantic")
   let costing = Progress.costing(&progress.*)
   Semantic.selectProgress(&mut store, Intrinsic.replace(progress.*, Progress.off()))
-
-  // A debug executable compiles each codegen unit apart, so an edit recompiles only the units it
-  // changes (see `compileUnits`); an optimized one stays one module for cross-module inlining.
-  // A wasm executable splits the same way: Clang generated the whole 172 MB module of a UI page
-  // on one thread in 85 s after any edit. The direct backend writes its own module.
-  let packageCodegen = PackageCodegen.separate(explicit)
-  let lineTables = PackageCodegen.lines(explicit, debug)
-  let split = !direct
-    && (packageCodegen
-      || (stage == Stage.Final && form == Form.Executable
-        && same(Bytes.asSlice(&optimization), b"none")))
-  Semantic.selectCodegenUnits(&mut store, split)
-
-  // Clang compiles anything but `speed` at -O0 (see `compileIrIn`).
-  Semantic.selectFastPathIr(&mut store, same(Bytes.asSlice(&optimization), b"none"))
-
-  // A test runner records which functions each test executes, so `silk test` can skip a passing
-  // test none of whose functions changed (TEST-008). A build without content digests, such as a
-  // one-shot build, still keeps the table, with zero digests, so the runner records nothing.
-  Semantic.selectCoverage(&mut store, testing && LlvmCode.seenSection(&target).isSome())
-  Semantic.selectInlining(&mut store, !same(Bytes.asSlice(&optimization), b"none"))
-
-  // Only `silk dump mir` reads the lowered functions after the build.
-  Semantic.selectTrimmedEmission(&mut store, mir == MirListing.Off)
-  Semantic.selectDirect(
-    &mut store,
-    direct,
-    directThreads,
-    same(Bytes.asSlice(&optimization), b"size"),
-  )
-
-  // A debug build's line tables come from the lines its location markers carry, counted from
-  // where each declaration starts, which the cache keeps per module.
-  Semantic.selectLineTables(&mut store, lineTables)
-  if let Option<&CompilationRequest>.Some { value } = explicit {
-    Semantic.selectPackageCodegen(&mut store, run PackageCodegen.lowering(value), debug)
-  }
   if debug {
     if let Option<&Path>.Some { value: directory } = &cacheDirectory {
       if let Option<Bytes>.Some { value: stamped } = &compiler {
@@ -11234,9 +11233,10 @@ fn packageNameOfIdentity(identity: &[u8]) -> &[u8] {
   return Slice.view<u8>(identity, usize.ZERO, at)
 }
 
-// The cache directories of every package `sources` loads: in shared mode, the root package's own
-// `deps/<rootPkgName>` first (for sibling-checkout seeding and recency tie-breaking), followed by
-// `deps/silk` and every loaded dependency package.
+// The cache directories of the mutable packages `sources` loads: in shared mode, the root
+// package's own `deps/<rootPkgName>` first (for sibling-checkout seeding and recency tie-breaking),
+// followed by local (`!external`) dependency packages. Immutable packages (`silk` and
+// `external == true` dependencies) use `packages/<pkgKey>/` instead of `deps/<name>`.
 effect fn packageCaches(
   cachePolicy: &CachePolicy,
   output: Option<&Path>,
@@ -11244,13 +11244,11 @@ effect fn packageCaches(
 ) -> List<Path>
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let graph = run ModuleSourceFiles.packageGraph(sources)
-  let names = run PackageGraph.dependencyPackages(&graph)
-  let listed = List<Bytes>.asSlice(&names)
   let mut directories = List<Path>.make()
   if CacheLayout.isShared(cachePolicy) {
     let mut rootName = Bytes.make()
-    if ModuleSourceFiles.packageCount(sources) > usize.ZERO {
+    let pkgCount = ModuleSourceFiles.packageCount(sources)
+    if pkgCount > usize.ZERO {
       let nameSlice = packageNameOfIdentity(
         ModuleSourceFiles.packageIdentityAt(sources, usize.ZERO),
       )
@@ -11264,29 +11262,43 @@ effect fn packageCaches(
         }
       }
     }
-    if !same(rootName.asSlice(), b"silk") {
-      if let Option<Path>.Some { value } = move run CacheLayout.semanticDepsDir(
-        cachePolicy,
-        b"silk",
-      ) {
-        run List<Path>.append(&mut directories, move value)
-      }
-    }
-    let mut at = usize.ZERO
-    while at < listed.length {
-      let depName = Bytes.asSlice(&listed[at])
-      if !same(depName, rootName.asSlice()) && !same(depName, b"silk") {
-        if let Option<Path>.Some { value } = move run CacheLayout.semanticDepsDir(
-          cachePolicy,
-          depName,
-        ) {
-          run List<Path>.append(&mut directories, move value)
+    let mut pkg = usize.ONE
+    while pkg < pkgCount {
+      if !ModuleSourceFiles.packageIsExternalAt(sources, pkg) {
+        let depName = packageNameOfIdentity(ModuleSourceFiles.packageIdentityAt(sources, pkg))
+        if depName.length > usize.ZERO
+          && !same(depName, rootName.asSlice())
+          && !same(depName, b"silk") {
+          let mut duplicate = false
+          let mut prev = usize.ONE
+          while prev < pkg {
+            if !ModuleSourceFiles.packageIsExternalAt(sources, prev)
+              && same(
+                packageNameOfIdentity(ModuleSourceFiles.packageIdentityAt(sources, prev)),
+                depName,
+              ) {
+              duplicate = true
+              break
+            }
+            prev = prev + usize.ONE
+          }
+          if !duplicate {
+            if let Option<Path>.Some { value } = move run CacheLayout.semanticDepsDir(
+              cachePolicy,
+              depName,
+            ) {
+              run List<Path>.append(&mut directories, move value)
+            }
+          }
         }
       }
-      at = at + usize.ONE
+      pkg = pkg + usize.ONE
     }
     return move directories
   }
+  let graph = run ModuleSourceFiles.packageGraph(sources)
+  let names = run PackageGraph.dependencyPackages(&graph)
+  let listed = List<Bytes>.asSlice(&names)
   if let Option<&Path>.Some { value: outputDir } = output {
     let mut at = usize.ZERO
     while at < listed.length {
@@ -11587,6 +11599,13 @@ effect fn checkTarget(
     return ProjectArtifact {status: 0, target: target, path: move path}
   }
   Semantic.selectCheckingOnly(&mut store, true)
+  if let Option<CompilationRequest>.Some { value: publishedRequest } = &explicit {
+    Semantic.selectPackageCodegen(
+      &mut store,
+      run PackageCodegen.lowering(&publishedRequest),
+      publishedRequest.profile.debug,
+    )
+  }
   let mut request = move requested
   let mut cache = Option<CacheFile>.none()
 
@@ -11625,8 +11644,21 @@ effect fn checkTarget(
         borrowedPath(&sharedPacksDir),
         cachePolicy.keptCompilers,
       )
-      if CacheLayout.isShared(cachePolicy) && cache.isSome() {
-        run SemanticCache.recordScopeOrigin(&directory, Projects.directory(project))
+      if let Option<CacheFile>.Some { value: openedFile } = &mut cache {
+        let immutablePackages = run PackageCacheIO.collectImmutablePackages(
+          cachePolicy,
+          &sources,
+          &store,
+        )
+        run SemanticCache.attachImmutablePackages(
+          &mut openedFile,
+          &mut store,
+          &request,
+          move immutablePackages,
+        )
+        if CacheLayout.isShared(cachePolicy) {
+          run SemanticCache.recordScopeOrigin(&directory, Projects.directory(project))
+        }
       }
       run endCacheRow(&mut progress, &cache)
     }

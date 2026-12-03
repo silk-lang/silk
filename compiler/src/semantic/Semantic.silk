@@ -201,6 +201,12 @@ pub struct Semantic {
   // The build roots of the image an adoption read that the image `cacheImage` wrote last
   // carries over, by their index in that image.
   pub carriedBuild: List<usize>,
+  // Pool of immutable package cache build slices adopted by this store for cold and mixed warm
+  // N-way borrowing in `emitArtifactRoots` / `rewalkBuild`.
+  pub borrowedPool: EmissionAndAssembly.BorrowedPool,
+  // Build definition roots reused from `borrowedPool.images` during the last `rewalkBuild`,
+  // carried into this store's scope image on `cacheImage`.
+  pub carriedPoolBuild: List<EmissionAndAssembly.PoolCarry>,
   // The escape walk records and green entries an unlinked adoption read, until a check replays or
   // replaces a record (see `replayEscapes`), and whether a replay lowered anything they lack.
   pub escapeImage: EscapeImage,
@@ -706,9 +712,10 @@ impl Semantic {
   }
 
   /// What decides this store's answers besides its sources, for a cache stamp: the target, the
-  /// profile's identity when one is selected, and the direct backend's left-out passes when
-  /// `selectSsaSkip` selected any. A build that leaves no pass out has the stamp it would have
-  /// without the switch.
+  /// profile's identity when one is selected, the direct backend's left-out passes when
+  /// `selectSsaSkip` selected any, and any per-package codegen settings from a compilation request.
+  /// Build-only switches (`inlining`, `fastPathIr`, `lineTables`, `direct`) are intentionally
+  /// omitted so `check`, LSP, and `build` share the same scope stamp.
   pub effect fn stampIdentity(self: &Self) -> Bytes ! OutOfMemoryError ? &mut Allocator {
     let mut output = run Semantic.stampTarget(self)
     if let Option<&FinalProfile>.Some {value} = move selectedProfile(&self.resolver) {
@@ -723,7 +730,76 @@ impl Semantic {
       run RuntimeEncoding.field(&mut output, b"ssa-skip")
       run RuntimeEncoding.field(&mut output, Bytes.asSlice(&skipped))
     }
+    let pkgSettings = List<PackageSettings>.asSlice(&self.resolver.packageCodegen)
+    if pkgSettings.length > usize.ZERO {
+      run RuntimeEncoding.field(&mut output, b"pkg-codegen")
+      run appendPackageCodegenSettings(&mut output, pkgSettings, self.resolver.programDebug, Option<&[Bytes]>.none())
+    }
     return move output
+  }
+
+  /// The full build stamp for one immutable package `packageIdentity` whose transitive dependency
+  /// closure is `allowedPackages` under diagnostic-observation mode `observing`. Projects
+  /// `FinalProfile` parameters and `PackageCodegen` settings to `allowedPackages` and includes the
+  /// complete lowering tuple so unrelated packages' parameters never perturb the stamp while any
+  /// lowering change gets its own slice.
+  pub effect fn packageBuildStamp(
+    self: &Self,
+    packageIdentity: &[u8],
+    allowedPackages: &[Bytes],
+    observing: bool,
+  ) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+    let mut output = run Semantic.stampTarget(self)
+    run RuntimeEncoding.field(&mut output, b"pkg")
+    run RuntimeEncoding.field(&mut output, packageIdentity)
+    if let Option<&FinalProfile>.Some {value} = move selectedProfile(&self.resolver) {
+      run RuntimeEncoding.field(&mut output, b"profile")
+      run FinalProfile.appendPackageIdentity(value, allowedPackages, &mut output)
+    } else {
+      run RuntimeEncoding.field(&mut output, b"no-profile")
+    }
+    if observing {
+      run RuntimeEncoding.field(&mut output, b"obs=1")
+    } else {
+      run RuntimeEncoding.field(&mut output, b"obs=0")
+    }
+    run RuntimeEncoding.word(&mut output, if self.resolver.inlining { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.fastPathIr { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.coverage { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.direct { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.threads { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.directSize { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.lineTables { 1 } else { 0 })
+    let mut skipped = Bytes.make()
+    if !self.resolver.ssaSkipped.isEmpty() {
+      run self.resolver.ssaSkipped.appendCanonical(&mut skipped)
+    }
+    run RuntimeEncoding.field(&mut output, Bytes.asSlice(&skipped))
+    let pkgSettings = List<PackageSettings>.asSlice(&self.resolver.packageCodegen)
+    run appendPackageCodegenSettings(
+      &mut output,
+      pkgSettings,
+      self.resolver.programDebug,
+      Option<&[Bytes]>.some(allowedPackages),
+    )
+    return move output
+  }
+
+  /// The transitive dependency closure of `packageIdentity` in this store's package graph, always
+  /// including `packageIdentity` itself and `b"silk"`.
+  pub effect fn packageClosure(self: &Self, packageIdentity: &[u8]) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+    return run PackageGraph.transitiveClosure(&self.resolver.packages, packageIdentity)
+  }
+
+  /// The package keys adopted from immutable package cache slices during this run, for persisting
+  /// into `<image>.pkgs` to accelerate warm `placeAnchors` runs.
+  pub fn adoptedPackageKeys(self: &Self) -> &[Bytes] {
+    return List<Bytes>.asSlice(&self.borrowedPool.adoptedKeys)
+  }
+
+  /// The number of borrowed definitions currently held in this store's immutable package pool.
+  pub fn borrowedPoolCount(self: &Self) -> usize {
+    return List<EmissionAndAssembly.BorrowedEntry>.length(&self.borrowedPool.entries)
   }
 
   /// The part of [`stampIdentity`] that names the target, which it leads with. A check root of an
@@ -1003,6 +1079,29 @@ impl Semantic {
   pub fn offerPacks(self: &mut Self, bodies: List<BuildRecord.PackBody>) -> () {
     self.resolver.offeredBodies = move bodies
     self.resolver.packing = true
+  }
+
+  /// Appends additional pack bodies (e.g. from adopted immutable package caches) to
+  /// `offeredBodies`, deduplicating by digest without clobbering existing offered bodies.
+  pub effect fn appendOfferedPacks(self: &mut Self, bodies: List<BuildRecord.PackBody>) -> ()
+    ! OutOfMemoryError ? &mut Allocator {
+    self.resolver.packing = true
+    let mut incoming = move bodies
+    while let Option<BuildRecord.PackBody>.Some { value: body } = move List<BuildRecord.PackBody>.pop(&mut incoming) {
+      let existing = List<BuildRecord.PackBody>.asSlice(&self.resolver.offeredBodies)
+      let mut dup = false
+      let mut at = usize.ZERO
+      while at < existing.length {
+        if ContentHash.equals(existing[at].digest, body.digest) {
+          dup = true
+          break
+        }
+        at = at + usize.ONE
+      }
+      if !dup {
+        run List<BuildRecord.PackBody>.append(&mut self.resolver.offeredBodies, move body)
+      }
+    }
   }
 
   /// The body of the pack named `digest` among those `offerPacks` gave, as a build that left a unit
@@ -1902,4 +2001,63 @@ impl Semantic {
   ? &mut Allocator | &mut Types {
     return run EmissionAndAssembly.buildArtifact(&mut self.*, &mut request.*, move runtime, rootPackage, checked, loaded, closureNodes)
   }
+}
+
+fn sameSettingBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn appendPackageCodegenSettings(
+  output: &mut Bytes,
+  settings: &[PackageSettings],
+  programDebug: bool,
+  allowedPackages: Option<&[Bytes]>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut matched = usize.ZERO
+  let mut at = usize.ZERO
+  while at < settings.length {
+    let entry = &settings[at]
+    let mut keep = true
+    if let Option<&[Bytes]>.Some { value: allowed } = allowedPackages {
+      keep = false
+      let id = Bytes.asSlice(&entry.identity)
+      let mut idx = usize.ZERO
+      while idx < allowed.length && !keep {
+        keep = sameSettingBytes(Bytes.asSlice(&allowed[idx]), id)
+        idx = idx + usize.ONE
+      }
+    }
+    if keep {
+      matched = matched + usize.ONE
+      run RuntimeEncoding.field(&mut output.*, Bytes.asSlice(&entry.identity))
+      match &entry.optimization {
+        Option<Bytes>.Some { value } => {
+          run RuntimeEncoding.word(&mut output.*, 1)
+          run RuntimeEncoding.field(&mut output.*, Bytes.asSlice(&value))
+        }
+        Option<Bytes>.None => {
+          run RuntimeEncoding.word(&mut output.*, 0)
+        }
+      }
+      match entry.debug {
+        Option<bool>.Some { value } => {
+          run RuntimeEncoding.word(&mut output.*, if value { 2 } else { 1 })
+        }
+        Option<bool>.None => {
+          run RuntimeEncoding.word(&mut output.*, 0)
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  if matched > usize.ZERO {
+    run RuntimeEncoding.word(&mut output.*, if programDebug { 1 } else { 0 })
+  }
+  return ()
 }

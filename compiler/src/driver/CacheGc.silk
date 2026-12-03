@@ -20,8 +20,10 @@
 //! acquired or whose rename fails are skipped without ever falling back to in-place deletion.
 
 import driver.CacheLayout { CachePolicy }
+import driver.CacheStamp
 import driver.DetachedWriter
 import driver.HostRename
+import semantic.InternIndex { InternIndex }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
@@ -943,6 +945,7 @@ enum EvictKind {
   File,
   Directory,
   SemanticScope,
+  PackageCache,
   GlibcStub,
 }
 
@@ -953,6 +956,7 @@ struct Evictable {
   bytes: u64,
   mtime: i64,
   deadScope: bool,
+  tier: u8,
 }
 
 effect fn pruneLocked(root: &Path, options: &PruneOptions, stager: &mut TrashStager) -> PruneReport
@@ -993,14 +997,17 @@ effect fn pruneLocked(root: &Path, options: &PruneOptions, stager: &mut TrashSta
     )
   }
 
-  // 2. Collect evictable items across all shared cache categories.
+  // 2. Collect evictable items across all shared cache categories, tagged by eviction tier:
+  //    tier 0: local SemanticScope, steps, thinlto
+  //    tier 1: objects, native, glibc-stubs, unpinned packs, non-active-compiler PackageCache
+  //    tier 2: active-compiler PackageCache (exempt from auto-sweep Expired when respectGrace)
   let mut items = List<Evictable>.make()
 
   if let Option<Path>.Some { value: objectsRoot } = move run joinOptional(root, b"objects") {
-    run collectShardedFiles(&objectsRoot, graceCutoff, &mut items, &mut protectedBytes)
+    run collectShardedFiles(&objectsRoot, graceCutoff, 1, &mut items, &mut protectedBytes)
   }
   if let Option<Path>.Some { value: nativeRoot } = move run joinOptional(root, b"native") {
-    run collectShardedFiles(&nativeRoot, graceCutoff, &mut items, &mut protectedBytes)
+    run collectShardedFiles(&nativeRoot, graceCutoff, 1, &mut items, &mut protectedBytes)
   }
   if let Option<Path>.Some { value: stubsRoot } = move run joinOptional(root, b"glibc-stubs") {
     run collectStubDirectories(&stubsRoot, graceCutoff, &mut items, &mut protectedBytes)
@@ -1022,28 +1029,38 @@ effect fn pruneLocked(root: &Path, options: &PruneOptions, stager: &mut TrashSta
   }
 
   // 3. Remove dead scopes and entries older than `maxAgeDays` first (O(N) forward scan).
+  //    Active-compiler PackageCache entries (`tier == 2`) are exempt from automatic `Expired`
+  //    eviction when `options.respectGrace` is set.
   let allItems = items.asSlice()
   let mut surviving = List<usize>.make()
   let mut remainingBytes = protectedBytes
   let mut scopesRemoved = false
+  let mut packagesRemoved = false
   let mut idx = usize.ZERO
   while idx < allItems.length {
     let item = &allItems[idx]
+    let skipExpiredTier2 = item.tier == 2 && options.respectGrace
     if item.deadScope {
       let ok = run evictEvictable(item, PruneReason.DeadScope, options, &mut stager.*, &mut report)
       if ok {
-        scopesRemoved = true
+        if match item.kind {
+          EvictKind.PackageCache => true
+          _ => false
+        } {
+          packagesRemoved = true
+        } else {
+          scopesRemoved = true
+        }
       } else {
         remainingBytes = remainingBytes + item.bytes
       }
-    } else if ageCutoff > 0 && item.mtime > 0 && item.mtime < ageCutoff {
+    } else if !skipExpiredTier2 && ageCutoff > 0 && item.mtime > 0 && item.mtime < ageCutoff {
       let ok = run evictEvictable(item, PruneReason.Expired, options, &mut stager.*, &mut report)
       if ok {
-        if match item.kind {
-          EvictKind.SemanticScope => true
-          _ => false
-        } {
-          scopesRemoved = true
+        match item.kind {
+          EvictKind.SemanticScope => { scopesRemoved = true }
+          EvictKind.PackageCache => { packagesRemoved = true }
+          _ => ()
         }
       } else {
         remainingBytes = remainingBytes + item.bytes
@@ -1055,21 +1072,53 @@ effect fn pruneLocked(root: &Path, options: &PruneOptions, stager: &mut TrashSta
     idx = idx + usize.ONE
   }
 
-  // 4. If still over `maxBytes`, sort surviving indices by oldest mtime ascending and evict until
-  //    within budget.
+  // 4. If still over `maxBytes`, sort surviving indices by `(tier ascending, mtime ascending)`
+  //    and evict until within budget. Before crossing into a higher tier (e.g. tier 2 active
+  //    package caches), reclaim packs newly unpinned by lower-tier evictions so their freed bytes
+  //    count against `maxBytes` first.
+  let mut pendingPackReclaim = packagesRemoved || scopesRemoved
   if remainingBytes > options.maxBytes {
     let order = run sortedIndicesByMtime(allItems, surviving.asSlice())
     let indices = order.asSlice()
+    let mut prevTier: u8 = 0
     let mut at = usize.ZERO
     while at < indices.length && remainingBytes > options.maxBytes {
       let item = &allItems[indices[at]]
+      if item.tier > prevTier {
+        if !options.dryRun && pendingPackReclaim {
+          if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
+            let reclaimed = run reclaimUnpinnedPacks(
+              &semanticRoot,
+              graceCutoff,
+              options,
+              &mut stager.*,
+              &mut report,
+            )
+            if remainingBytes >= reclaimed {
+              remainingBytes = remainingBytes - reclaimed
+            } else {
+              remainingBytes = 0
+            }
+          }
+          pendingPackReclaim = false
+          if remainingBytes <= options.maxBytes {
+            break
+          }
+        }
+        prevTier = item.tier
+      }
       let ok = run evictEvictable(item, PruneReason.OverBudget, options, &mut stager.*, &mut report)
       if ok {
-        if match item.kind {
-          EvictKind.SemanticScope => true
-          _ => false
-        } {
-          scopesRemoved = true
+        match item.kind {
+          EvictKind.SemanticScope => {
+            scopesRemoved = true
+            pendingPackReclaim = true
+          }
+          EvictKind.PackageCache => {
+            packagesRemoved = true
+            pendingPackReclaim = true
+          }
+          _ => ()
         }
         if remainingBytes >= item.bytes {
           remainingBytes = remainingBytes - item.bytes
@@ -1078,6 +1127,25 @@ effect fn pruneLocked(root: &Path, options: &PruneOptions, stager: &mut TrashSta
         }
       }
       at = at + usize.ONE
+    }
+  }
+
+  // 4b. Post-package/scope reclaim: if any PackageCache or SemanticScope was evicted since the
+  //     last pack reclaim, rescan remaining `.packlist` pins and reclaim unpinned packs.
+  if !options.dryRun && pendingPackReclaim {
+    if let Option<Path>.Some { value: semanticRoot } = move run joinOptional(root, b"semantic") {
+      let reclaimed = run reclaimUnpinnedPacks(
+        &semanticRoot,
+        graceCutoff,
+        options,
+        &mut stager.*,
+        &mut report,
+      )
+      if remainingBytes >= reclaimed {
+        remainingBytes = remainingBytes - reclaimed
+      } else {
+        remainingBytes = 0
+      }
     }
   }
 
@@ -1159,6 +1227,22 @@ effect fn evictEvictable(
       }
     }
     EvictKind.SemanticScope => {
+      if run evictScopeDir(&item.path, &mut stager.*, options.dryRun) {
+        report.removedDirectories = report.removedDirectories + usize.ONE
+        report.freedBytes = report.freedBytes + item.bytes
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, reason, true)
+        }
+        true
+      } else {
+        report.skippedBusy = report.skippedBusy + usize.ONE
+        if options.collectEntries {
+          run recordEntry(&mut report.*, &item.path, item.bytes, PruneReason.SkippedBusy, true)
+        }
+        false
+      }
+    }
+    EvictKind.PackageCache => {
       if run evictScopeDir(&item.path, &mut stager.*, options.dryRun) {
         report.removedDirectories = report.removedDirectories + usize.ONE
         report.freedBytes = report.freedBytes + item.bytes
@@ -1415,8 +1499,22 @@ effect fn cleanSemanticRoot(semanticRoot: &Path, stager: &mut TrashStager) -> us
           s = s + usize.ONE
         }
       }
+      if let Option<Path>.Some { value: packagesDir } = move run joinOptional(
+        &entry.path,
+        b"packages",
+      ) {
+        let pkgs = run listEntries(&packagesDir)
+        let pkgSlice = pkgs.asSlice()
+        let mut p = usize.ZERO
+        while p < pkgSlice.length {
+          if pkgSlice[p].kind.code == FileSystem.directory().code {
+            run settleScope(&pkgSlice[p].path)
+          }
+          p = p + usize.ONE
+        }
+      }
       if !run evictCompilerDir(&entry.path, &mut stager.*, false) {
-        // Compiler dir is actively leased; evict individual unleased scopes inside it.
+        // Compiler dir is actively leased; evict individual unleased scopes and packages inside it.
         skipped = skipped + usize.ONE
         if let Option<Path>.Some { value: scopesDir } = move run joinOptional(
           &entry.path,
@@ -1432,6 +1530,22 @@ effect fn cleanSemanticRoot(semanticRoot: &Path, stager: &mut TrashStager) -> us
               }
             }
             s = s + usize.ONE
+          }
+        }
+        if let Option<Path>.Some { value: packagesDir } = move run joinOptional(
+          &entry.path,
+          b"packages",
+        ) {
+          let pkgs = run listEntries(&packagesDir)
+          let pkgSlice = pkgs.asSlice()
+          let mut p = usize.ZERO
+          while p < pkgSlice.length {
+            if pkgSlice[p].kind.code == FileSystem.directory().code {
+              if !run evictScopeDir(&pkgSlice[p].path, &mut stager.*, false) {
+                skipped = skipped + usize.ONE
+              }
+            }
+            p = p + usize.ONE
           }
         }
       }
@@ -1608,19 +1722,27 @@ effect fn compilerNewestMtime(compilerDir: &Path) -> i64
       at = at + usize.ONE
     }
   }
+  if let Option<Path>.Some { value: packages } = move run joinOptional(compilerDir, b"packages") {
+    let entries = run listEntries(&packages)
+    let listed = entries.asSlice()
+    let mut at = usize.ZERO
+    while at < listed.length {
+      if listed[at].kind.code == FileSystem.directory().code {
+        let m = run newestMtime(&listed[at].path)
+        if m > newest {
+          newest = m
+        }
+      }
+      at = at + usize.ONE
+    }
+  }
   return newest
 }
 
-effect fn compilerDirBusy(compilerDir: &Path) -> bool
+effect fn subDirSetBusy(parent: &Path) -> bool
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let scopes = match move run joinOptional(compilerDir, b"scopes") {
-    Option<Path>.Some { value } => move value
-    Option<Path>.None => {
-      return false
-    }
-  }
-  let entries = run listEntries(&scopes)
+  let entries = run listEntries(parent)
   let listed = entries.asSlice()
   let mut at = usize.ZERO
   while at < listed.length {
@@ -1639,6 +1761,22 @@ effect fn compilerDirBusy(compilerDir: &Path) -> bool
   return false
 }
 
+effect fn compilerDirBusy(compilerDir: &Path) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if let Option<Path>.Some { value: scopes } = move run joinOptional(compilerDir, b"scopes") {
+    if run subDirSetBusy(&scopes) {
+      return true
+    }
+  }
+  if let Option<Path>.Some { value: packages } = move run joinOptional(compilerDir, b"packages") {
+    if run subDirSetBusy(&packages) {
+      return true
+    }
+  }
+  return false
+}
+
 effect fn scopeBusy(scope: &Path) -> bool
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
@@ -1646,7 +1784,8 @@ effect fn scopeBusy(scope: &Path) -> bool
   let listed = entries.asSlice()
   let mut at = usize.ZERO
   while at < listed.length {
-    if endsIn(Path.rawBytes(&listed[at].path), b".lock") {
+    let raw = Path.rawBytes(&listed[at].path)
+    if endsIn(raw, b".lock") || endsIn(raw, b".lease") {
       if run DetachedWriter.busy(&listed[at].path) {
         return true
       }
@@ -1661,6 +1800,7 @@ effect fn scopeBusy(scope: &Path) -> bool
 effect fn collectShardedFiles(
   root: &Path,
   graceCutoff: i64,
+  tier: u8,
   items: &mut List<Evictable>,
   protectedBytes: &mut u64,
 ) -> ()
@@ -1707,6 +1847,7 @@ effect fn collectShardedFiles(
             bytes: bytes,
             mtime: mtime,
             deadScope: false,
+            tier: tier,
           },
         )
       }
@@ -1757,6 +1898,7 @@ effect fn collectThinLtoEntries(
           bytes: bytes,
           mtime: mtime,
           deadScope: false,
+          tier: 0,
         },
       )
     }
@@ -1805,6 +1947,7 @@ effect fn collectStubDirectories(
           bytes: measured.bytes,
           mtime: mtime,
           deadScope: false,
+          tier: 1,
         },
       )
     }
@@ -1871,6 +2014,7 @@ effect fn collectStepEntries(
               bytes: bytes,
               mtime: mtime,
               deadScope: false,
+              tier: 0,
             },
           )
         }
@@ -1905,6 +2049,7 @@ effect fn collectStepEntries(
           bytes: measured.bytes,
           mtime: mtime,
           deadScope: false,
+          tier: 0,
         },
       )
     }
@@ -1964,15 +2109,91 @@ effect fn scopeOriginDead(scopeDir: &Path) -> bool
   return run pathConfirmedNotFound(&originPath)
 }
 
-effect fn collectSemanticEntries(
-  semanticRoot: &Path,
-  graceCutoff: i64,
-  reapDeadScopes: bool,
-  items: &mut List<Evictable>,
-  protectedBytes: &mut u64,
-) -> ()
+struct PinnedPacks {
+  names: List<Bytes>,
+  lookup: InternIndex,
+}
+
+fn pinnedContains(pinned: &PinnedPacks, name: &[u8]) -> bool {
+  let listed = List<Bytes>.asSlice(&pinned.names)
+  let mut hit = InternIndex.first(&pinned.lookup, InternIndex.hashBytes(0, name))
+  while hit != usize.MAX {
+    if same(Bytes.asSlice(&listed[hit]), name) {
+      return true
+    }
+    hit = InternIndex.after(&pinned.lookup, hit)
+  }
+  return false
+}
+
+effect fn addPinnedPack(pinned: &mut PinnedPacks, name: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if name.length == usize.ZERO || pinnedContains(&pinned.*, name) {
+    return ()
+  }
+  run InternIndex.record(&mut pinned.lookup, InternIndex.hashBytes(0, name))
+  run List<Bytes>.append(&mut pinned.names, run Bytes.copy(name))
+}
+
+effect fn readPackListInto(path: &Path, pinned: &mut PinnedPacks) -> ()
   ! OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
+  let text = match move run Effect.result(FileSystem.readFile(path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        return ()
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let bytes = text.asSlice()
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= bytes.length {
+    if at == bytes.length || bytes[at] == 10 || bytes[at] == 13 {
+      if at > start {
+        run addPinnedPack(&mut pinned.*, Slice.view<u8>(bytes, start, at - start))
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+}
+
+effect fn scanPackListsInDir(parent: &Path, pinned: &mut PinnedPacks) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let subdirs = run listEntries(parent)
+  let subSlice = subdirs.asSlice()
+  let mut s = usize.ZERO
+  while s < subSlice.length {
+    if subSlice[s].kind.code == FileSystem.directory().code {
+      let files = run listEntries(&subSlice[s].path)
+      let fileSlice = files.asSlice()
+      let mut f = usize.ZERO
+      while f < fileSlice.length {
+        if fileSlice[f].kind.code != FileSystem.directory().code
+          && endsIn(Path.rawBytes(&fileSlice[f].path), b".packlist") {
+          run readPackListInto(&fileSlice[f].path, &mut pinned.*)
+        }
+        f = f + usize.ONE
+      }
+    }
+    s = s + usize.ONE
+  }
+}
+
+// Scans `.packlist` files (both `<image>.packlist` and `.g<gen>.packlist`) across ALL kept
+// compiler directories' `scopes/` and `packages/` so no live scope or package slice loses a pack.
+effect fn collectAllPinnedPacks(semanticRoot: &Path) -> PinnedPacks
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut pinned = PinnedPacks { names: List<Bytes>.make(), lookup: InternIndex.make() }
   let compilers = run listEntries(semanticRoot)
   let compilerSlice = compilers.asSlice()
   let mut c = usize.ZERO
@@ -1982,8 +2203,114 @@ effect fn collectSemanticEntries(
     if comp.kind.code != FileSystem.directory().code {
       continue
     }
+    if let Option<Path>.Some { value: scopes } = move run joinOptional(&comp.path, b"scopes") {
+      run scanPackListsInDir(&scopes, &mut pinned)
+    }
+    if let Option<Path>.Some { value: packages } = move run joinOptional(&comp.path, b"packages") {
+      run scanPackListsInDir(&packages, &mut pinned)
+    }
+  }
+  return move pinned
+}
+
+effect fn collectUnpinnedPacks(
+  packsRoot: &Path,
+  pinned: &PinnedPacks,
+  graceCutoff: i64,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let shards = run listEntries(packsRoot)
+  let shardSlice = shards.asSlice()
+  let mut s = usize.ZERO
+  while s < shardSlice.length {
+    let shard = &shardSlice[s]
+    s = s + usize.ONE
+    if shard.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let files = run listEntries(&shard.path)
+    let fileSlice = files.asSlice()
+    let mut f = usize.ZERO
+    while f < fileSlice.length {
+      let entry = &fileSlice[f]
+      f = f + usize.ONE
+      if entry.kind.code == FileSystem.directory().code {
+        continue
+      }
+      let raw = Path.rawBytes(&entry.path)
+      if endsIn(raw, b".lock") {
+        continue
+      }
+      let baseName = match Path.name(&entry.path) {
+        Option<string>.Some { value } => String.utf8Bytes(value)
+        Option<string>.None => b""
+      }
+      let mut bytes: u64 = 0
+      let mut mtime: i64 = 0
+      if let Option<FileMeta>.Some { value } = run fileMeta(&entry.path) {
+        bytes = value.bytes
+        mtime = value.modifiedSeconds
+      }
+      if pinnedContains(pinned, baseName) || (mtime > 0 && mtime >= graceCutoff) {
+        protectedBytes.* = protectedBytes.* + bytes
+      } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+        value: copied
+      } = move run Effect.result(Path.fromBytes(raw)) {
+        run items.append(
+          Evictable {
+            path: move copied,
+            companion: Option<Path>.none(),
+            kind: EvictKind.File,
+            bytes: bytes,
+            mtime: mtime,
+            deadScope: false,
+            tier: 1,
+          },
+        )
+      }
+    }
+  }
+}
+
+effect fn activeCompilerHex() -> Bytes
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let tag = run CacheStamp.tag()
+  let mut hex = Bytes.make()
+  run appendHex(&mut hex, tag.high)
+  return move hex
+}
+
+effect fn collectSemanticEntries(
+  semanticRoot: &Path,
+  graceCutoff: i64,
+  reapDeadScopes: bool,
+  items: &mut List<Evictable>,
+  protectedBytes: &mut u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let pinned = run collectAllPinnedPacks(semanticRoot)
+  let activeHex = run activeCompilerHex()
+  let compilers = run listEntries(semanticRoot)
+  let compilerSlice = compilers.asSlice()
+  let mut c = usize.ZERO
+  while c < compilerSlice.length {
+    let comp = &compilerSlice[c]
+    c = c + usize.ONE
+    if comp.kind.code != FileSystem.directory().code {
+      continue
+    }
+    let compName = match Path.name(&comp.path) {
+      Option<string>.Some { value } => String.utf8Bytes(value)
+      Option<string>.None => b""
+    }
+    let isActiveCompiler = same(compName, activeHex.asSlice())
     if let Option<Path>.Some { value: packs } = move run joinOptional(&comp.path, b"packs") {
-      run collectShardedFiles(&packs, graceCutoff, &mut items.*, &mut protectedBytes.*)
+      run collectUnpinnedPacks(&packs, &pinned, graceCutoff, &mut items.*, &mut protectedBytes.*)
     }
     if let Option<Path>.Some { value: scopes } = move run joinOptional(&comp.path, b"scopes") {
       let scopeEntries = run listEntries(&scopes)
@@ -2015,12 +2342,84 @@ effect fn collectSemanticEntries(
               bytes: measured.bytes,
               mtime: mtime,
               deadScope: dead,
+              tier: 0,
+            },
+          )
+        }
+      }
+    }
+    if let Option<Path>.Some { value: packages } = move run joinOptional(&comp.path, b"packages") {
+      let pkgEntries = run listEntries(&packages)
+      let pkgSlice = pkgEntries.asSlice()
+      let mut p = usize.ZERO
+      while p < pkgSlice.length {
+        let entry = &pkgSlice[p]
+        p = p + usize.ONE
+        if entry.kind.code != FileSystem.directory().code {
+          continue
+        }
+        let measured = run measurePath(&entry.path, true)
+        let mtime = run newestMtime(&entry.path)
+        if mtime > 0 && mtime >= graceCutoff {
+          protectedBytes.* = protectedBytes.* + measured.bytes
+        } else if let Result<Path, FileError | OutOfMemoryError>.Success {
+          value: copied
+        } = move run Effect.result(Path.fromBytes(Path.rawBytes(&entry.path))) {
+          let dead = if reapDeadScopes {
+            run scopeOriginDead(&entry.path)
+          } else {
+            false
+          }
+          run items.append(
+            Evictable {
+              path: move copied,
+              companion: Option<Path>.none(),
+              kind: EvictKind.PackageCache,
+              bytes: measured.bytes,
+              mtime: mtime,
+              deadScope: dead,
+              tier: if isActiveCompiler { 2 } else { 1 },
             },
           )
         }
       }
     }
   }
+}
+
+effect fn reclaimUnpinnedPacks(
+  semanticRoot: &Path,
+  graceCutoff: i64,
+  options: &PruneOptions,
+  stager: &mut TrashStager,
+  report: &mut PruneReport,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let pinned = run collectAllPinnedPacks(semanticRoot)
+  let mut candidates = List<Evictable>.make()
+  let mut ignoredProtected: u64 = 0
+  let compilers = run listEntries(semanticRoot)
+  let compilerSlice = compilers.asSlice()
+  let mut c = usize.ZERO
+  while c < compilerSlice.length {
+    if compilerSlice[c].kind.code == FileSystem.directory().code {
+      if let Option<Path>.Some { value: packs } = move run joinOptional(&compilerSlice[c].path, b"packs") {
+        run collectUnpinnedPacks(&packs, &pinned, graceCutoff, &mut candidates, &mut ignoredProtected)
+      }
+    }
+    c = c + usize.ONE
+  }
+  let mut freed: u64 = 0
+  let listed = candidates.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if run evictEvictable(&listed[at], PruneReason.OverBudget, options, &mut stager.*, &mut report.*) {
+      freed = freed + listed[at].bytes
+    }
+    at = at + usize.ONE
+  }
+  return freed
 }
 
 // --- deps/ marker hygiene ---
@@ -2250,6 +2649,7 @@ effect fn collectWorkspaceSemanticEntries(
               bytes: measured.bytes,
               mtime: mtime,
               deadScope: false,
+              tier: 0,
             },
           )
         }
@@ -2320,6 +2720,7 @@ effect fn collectWorkspaceFlatFiles(
           bytes: bytes,
           mtime: mtime,
           deadScope: false,
+          tier: 0,
         },
       )
     }
@@ -2441,7 +2842,8 @@ effect fn sortedIndicesByMtime(items: &[Evictable], selected: &[usize]) -> List<
       while i < mid && j < right {
         let li = order.get(i)
         let ri = order.get(j)
-        if items[li].mtime <= items[ri].mtime {
+        if items[li].tier < items[ri].tier
+          || (items[li].tier == items[ri].tier && items[li].mtime <= items[ri].mtime) {
           scratch.set(out, li)
           i = i + usize.ONE
         } else {

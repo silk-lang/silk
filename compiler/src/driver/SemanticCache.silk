@@ -49,6 +49,8 @@ import driver.CacheStamp
 import diagnostic.JsonText
 import driver.DetachedWriter as DetachedWriter { Handoff, Held }
 import driver.ImportSummaries as Summaries { ImportSummaries }
+import driver.PackageCacheIO
+import driver.PackageCacheIO { ImmutablePackage }
 import driver.RootsReader { RootsSource }
 import semantic.BuildRecord
 import semantic.CacheImage
@@ -94,6 +96,8 @@ pub struct CacheFile {
   // Whether the store builds, so its write adds nothing a check reads.
   building: bool,
   stamp: Bytes,
+  // Raw compiler stamp bytes for immutable package cache slicing and adoption.
+  compiler: Bytes,
   /// What the store reused from the file it read; nothing when it read none. The store keeps the
   /// image it read (`Semantic.adoptedImage`), which the next one carries reused checks from.
   pub adopted: Adopted,
@@ -115,6 +119,10 @@ pub struct CacheFile {
   // The chain manifest this file opened from, when it opened its own image, so `save` can append
   // write-once delta segments up to `MAX_DELTAS` before compacting.
   chain: Option<Chain>,
+  // Immutable packages (`silk` + `external == true` deps) participating in shared package caches.
+  packages: List<ImmutablePackage>,
+  // Shared leases held on `packages/<pkgKey>.lock` during this store's lifetime.
+  packageLeases: List<Held>,
 }
 
 const MAX_DELTAS: usize = 8
@@ -361,7 +369,7 @@ fn segmentGenKind(entryPath: &[u8], basePath: &[u8]) -> Option<SegmentFile> {
     at = at + usize.ONE
   }
   let tail = Slice.view<u8>(entryPath, end, entryPath.length - end)
-  if tail.length == usize.ZERO || same(tail, b".roots") {
+  if tail.length == usize.ZERO || same(tail, b".roots") || same(tail, b".packlist") {
     return Option<SegmentFile>.some(SegmentFile { gen: gen, isLease: false })
   }
   if same(tail, b".lease") {
@@ -370,7 +378,7 @@ fn segmentGenKind(entryPath: &[u8], basePath: &[u8]) -> Option<SegmentFile> {
   return Option<SegmentFile>.none()
 }
 
-/// Reaps orphaned generation segments (`.g<gen>`, `.g<gen>.roots`, `.g<gen>.lease`) for `basePath`
+/// Reaps orphaned generation segments (`.g<gen>`, `.g<gen>.roots`, `.g<gen>.packlist`, `.g<gen>.lease`) for `basePath`
 /// that are not part of `live` and strictly predate every generation currently held by a live
 /// reader lease. Callers hold the exclusive writer lock for `basePath`.
 pub effect fn reapOrphanSegments(basePath: &[u8], live: &Chain) -> ()
@@ -680,8 +688,43 @@ effect fn claim(cache: &Path, shared: bool, keptLimit: usize) -> ()
 
 /// Ends the editor's initial read transaction. Subsequent saves take fresh scope locks.
 pub fn endEditorRead(file: &mut CacheFile) -> () {
+  file.packageLeases = List<Held>.make()
   file.scopeLease = Option<Held>.none()
   file.compilerLease = Option<Held>.none()
+}
+
+/// Attaches the loaded immutable packages (`silk` + `external == true` deps) to `file` and adopts
+/// their shared package cache slices into `store` unless the warm `placeAnchors` fast path hits
+/// (own image adopted with zero changed leaves, build record present when building, and
+/// `<image>.pkgs` matches the exact sorted `pkgKey` set).
+pub effect fn attachImmutablePackages(
+  file: &mut CacheFile,
+  store: &mut Semantic,
+  request: &Request,
+  packages: List<ImmutablePackage>,
+) -> ()
+  ! Cycle | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  file.packages = move packages
+  if !file.shared || List<ImmutablePackage>.length(&file.packages) == usize.ZERO {
+    return ()
+  }
+  let warmFastPath = file.own
+    && file.adopted.changedLeaves == usize.ZERO
+    && (!file.building || (store.replay.isSome() && !file.borrowed))
+    && run PackageCacheIO.packageKeysMatch(&file.path, List<ImmutablePackage>.asSlice(&file.packages))
+  if warmFastPath {
+    return ()
+  }
+  let packsDir = Option<&Path>.some(&file.packs)
+  file.packageLeases = run PackageCacheIO.adoptPackageCaches(
+    &mut store.*,
+    request,
+    file.compiler.asSlice(),
+    file.building,
+    packsDir,
+    List<ImmutablePackage>.asSlice(&file.packages),
+  )
 }
 
 /// Records the owning checkout's `packageDirectory` in `<scopeDir>/.origin` atomically so
@@ -1601,6 +1644,7 @@ pub effect fn openPrefetched(
                 checksLock: move checksLock,
                 building: building,
                 stamp: move stamp,
+                compiler: run Bytes.copy(compiler),
                 adopted: move adopted,
                 own: true,
                 unsettled: unsettled,
@@ -1608,6 +1652,8 @@ pub effect fn openPrefetched(
                 scopeLease: move scopeLease,
                 compilerLease: move compilerLease,
                 chain: move prefetchedChain,
+                packages: List<ImmutablePackage>.make(),
+                packageLeases: List<Held>.make(),
               },
             )
           }
@@ -1697,6 +1743,7 @@ pub effect fn openPrefetched(
       checksLock: move checksLock,
       building: building,
       stamp: move stamp,
+      compiler: run Bytes.copy(compiler),
       adopted: move adopted,
       own: own,
       unsettled: false,
@@ -1704,6 +1751,8 @@ pub effect fn openPrefetched(
       scopeLease: move scopeLease,
       compilerLease: move compilerLease,
       chain: move openedChain,
+      packages: List<ImmutablePackage>.make(),
+      packageLeases: List<Held>.make(),
     },
   )
 }
@@ -2809,6 +2858,17 @@ effect fn persist(store: &mut Semantic, file: &CacheFile, creating: bool, dropHe
                 let encoded = run encodeChain(&nextChain)
                 if run written(basePath, Bytes.asSlice(&encoded), creating) {
                   run reapOrphanSegments(basePath, &nextChain)
+                  if file.shared && List<ImmutablePackage>.length(&file.packages) > usize.ZERO {
+                    run PackageCacheIO.writePackageKeys(&file.path, List<ImmutablePackage>.asSlice(&file.packages))
+                    run PackageCacheIO.publishPackageCaches(
+                      &store.*,
+                      &delta,
+                      file.compiler.asSlice(),
+                      false,
+                      Option<&Path>.some(&file.packs),
+                      List<ImmutablePackage>.asSlice(&file.packages),
+                    )
+                  }
                 }
               }
               return ()
@@ -2831,6 +2891,16 @@ effect fn persist(store: &mut Semantic, file: &CacheFile, creating: bool, dropHe
       Bytes.asSlice(&pendingStamp),
       creating,
     )
+    if wrote && file.shared && List<ImmutablePackage>.length(&file.packages) > usize.ZERO {
+      run PackageCacheIO.publishPackageCaches(
+        &store.*,
+        &pendingImage,
+        file.compiler.asSlice(),
+        file.building,
+        Option<&Path>.some(&file.packs),
+        List<ImmutablePackage>.asSlice(&file.packages),
+      )
+    }
     // Release carried lazy source handles and old-generation reader leases before reaping orphans.
     drop pendingImage
     if dropHeld {
@@ -2851,6 +2921,9 @@ effect fn persist(store: &mut Semantic, file: &CacheFile, creating: bool, dropHe
       }
       let encoded = run encodeChain(&nextChain)
       if run written(Bytes.asSlice(&pendingPath), Bytes.asSlice(&encoded), creating) {
+        if file.shared && List<ImmutablePackage>.length(&file.packages) > usize.ZERO {
+          run PackageCacheIO.writePackageKeys(&file.path, List<ImmutablePackage>.asSlice(&file.packages))
+        }
         run reapOrphanSegments(Bytes.asSlice(&pendingPath), &nextChain)
       }
     }
