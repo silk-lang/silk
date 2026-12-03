@@ -1,0 +1,452 @@
+//! End-to-end freestanding C23 execution & diagnostic tests for M4 Frontend:
+//! `c.Stmt` + `c.LowerData` + `c.LowerSsa` + `c.Reconcile` -> `SsaVerification` -> `SsaPipeline`
+//! -> `AArch64Emit` -> `AArch64Object.Fragment` -> `MachOLink.link` -> native Apple Silicon
+//! execution verifying exact process exit codes!
+
+import backend.AArch64Emit
+import backend.AArch64Object {
+  Fragment,
+  Function as A64Function,
+  Object as A64Object,
+  Unsupported as A64Unsupported,
+}
+import backend.SsaPipeline
+import backend.SsaPipeline { Level, Skipped }
+import backend.SsaVerification
+import backend.SsaVerification { Violation }
+import c.DeclCache as DC
+import c.LowerData as LD { CDataObject }
+import c.LowerSsa as LS
+import c.Parser as Parser { DeclSession }
+import c.Predefs { PpMode }
+import c.Preprocessor as PP { PpSession, SearchPaths, SourceStore }
+import c.Reconcile as Rec { EmitFunctionSpec, EmitObjectSpec, ReconcileDiag, ReconcileDiagKind, SymbolBinding }
+import c.Standard { CStandard, LanguageMode }
+import c.Stmt as Stmt { BodyDiag, BodyDiagKind, TypedBody }
+import c.TypedTree { FunctionBodyRecord, TypedDecl }
+import driver.HostRename
+import driver.MachOInput { LinkError }
+import driver.MachOLink
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+
+/// Compiles one freestanding C23 translation unit all the way from C source bytes through
+/// `Preprocessor` -> `Parser` -> `Stmt` -> `Reconcile` -> `LowerData` + `LowerSsa` ->
+/// `SsaVerification` -> `SsaPipeline.prepare` -> `AArch64Emit.emit` -> `MachOLink.link` ->
+/// native macOS ARM64 execution, returning the process exit code!
+effect fn compileAndRunC(
+  cSource: &[u8],
+  embedBlob: Option<&[u8]>,
+  optLevel: Level,
+) -> i32
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let target = CTarget.forId(Id.Aarch64AppleDarwin)
+  let c23 = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  let ppMode = PpMode.fromTarget(c23, &target, false)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut declSess = run DeclSession.make(false)
+  let mut paths = SearchPaths.make()
+  run SearchPaths.addDir(&mut paths, b"/res")
+
+  if let Option<&[u8]>.Some { value: blob } = embedBlob {
+    drop run SourceStore.addVirtualRaw(&mut pp.sources, b"/res/blob.bin", blob)
+  }
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/test/main.c",
+    cSource,
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+
+  let ppUnit = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/main.c")
+  let tObj = target.target()
+  let modeHash = DC.computeDeclModeHash(c23, tObj.name(), ContentHash { high: 1, low: 0 })
+  let unit = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&ppUnit.chunks),
+    c23,
+    &target,
+    false,
+    modeHash,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(unit.errorCount == 0, "freestanding C unit parses with 0 file-scope errors")
+
+  let decls = List<TypedDecl>.asSlice(&unit.typed.decls)
+  let bodyRecs = List<FunctionBodyRecord>.asSlice(&unit.typed.bodies)
+  let mut bodies = List<TypedBody>.make()
+  let mut bi = usize.ZERO
+  while bi < bodyRecs.length {
+    let fDecl = decls[u32.toUsize(bodyRecs[bi].declId)]
+    let tb = run Stmt.parseFunctionBody(
+      List<u32>.asSlice(&ppUnit.chunks),
+      &bodyRecs[bi],
+      fDecl,
+      &unit.scope,
+      c23,
+      &target,
+      false,
+      &mut declSess,
+      &pp.chunkPool,
+      &pp.embedPool,
+      &pp.idents,
+    )
+    run Testing.expect(tb.errorCount == 0, "function body checks with 0 body errors")
+    run List<TypedBody>.append(&mut bodies, move tb)
+    bi = bi + usize.ONE
+  }
+
+  let plan = run Rec.reconcileUnit(&unit.typed, List<TypedBody>.asSlice(&bodies), &declSess.types, &pp.idents, &target, c23)
+  run Testing.expect(plan.errorCount == 0, "unit-end reconciliation succeeds with 0 errors")
+
+  let mut frag = Fragment.make()
+  let mut auxObjects = List<CDataObject>.make()
+
+  // Lower file-scope data objects (explicit definitions + resolved tentative definitions).
+  let objSpecs = List<EmitObjectSpec>.asSlice(&plan.objects)
+  let mut oi = usize.ZERO
+  while oi < objSpecs.length {
+    let os = &objSpecs[oi]
+    let d = decls[os.declIndex]
+    let cObj = run LD.lowerFileObject(
+      Bytes.asSlice(&os.linkSymbol),
+      d,
+      os.exported,
+      os.isInternal,
+      os.isTentativeZero,
+      &unit.typed,
+      &declSess,
+      &pp.embedPool,
+      &target,
+      &mut auxObjects,
+    )
+    run List<A64Object>.append(&mut frag.objects, run LD.toAArch64Object(&cObj))
+    oi = oi + usize.ONE
+  }
+
+  // Lower every emitted function body -> SSA verify -> SSA pipeline -> AArch64Emit!
+  let fnSpecs = List<EmitFunctionSpec>.asSlice(&plan.functions)
+  let bodySlice = List<TypedBody>.asSlice(&bodies)
+  let skipped = Skipped.none()
+  let mut fi = usize.ZERO
+  while fi < fnSpecs.length {
+    let fs = &fnSpecs[fi]
+    if fs.binding != SymbolBinding.InlineOnly {
+      let mut lowered = run LS.lowerFunctionBody(
+        Bytes.asSlice(&fs.linkSymbol),
+        &bodySlice[fs.bodyIndex],
+        decls,
+        c23,
+        &target,
+        &declSess,
+        &pp.embedPool,
+        &pp.idents,
+      )
+      run SsaVerification.verify(&lowered.function, b"c-lower")
+      let viol = run SsaVerification.check(&lowered.function)
+      run Testing.expect(!Option<Violation>.isSome(&viol), "lowered C SsaFunction passes SsaVerification")
+      run SsaPipeline.prepare(&mut lowered.function, optLevel, &skipped, true, false)
+
+      let emitted = run AArch64Emit.emit(
+        &lowered.function,
+        Bytes.asSlice(&fs.linkSymbol),
+        Bytes.asSlice(&fs.exportedSymbol),
+      )
+      run List<A64Function>.append(&mut frag.functions, move emitted)
+
+      let locObjs = List<CDataObject>.asSlice(&lowered.localObjects)
+      let mut li = usize.ZERO
+      while li < locObjs.length {
+        run List<A64Object>.append(&mut frag.objects, run LD.toAArch64Object(&locObjs[li]))
+        li = li + usize.ONE
+      }
+    }
+    fi = fi + usize.ONE
+  }
+
+  // Append deduplicated file-scope auxiliary string objects.
+  let auxSlice = List<CDataObject>.asSlice(&auxObjects)
+  let mut ai = usize.ZERO
+  while ai < auxSlice.length {
+    run List<A64Object>.append(&mut frag.objects, run LD.toAArch64Object(&auxSlice[ai]))
+    ai = ai + usize.ONE
+  }
+
+  let encoded = run frag.encode()
+  let exeBytes = run MachOLink.link(Bytes.asSlice(&encoded))
+
+  // Write, chmod 0755, and execute natively on Apple Silicon!
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-cc-m4-")
+  let binPath = run Path.join(&root, "prog")
+  run FileSystem.writeFile(&binPath, Bytes.asSlice(&exeBytes))
+  let okExec = run HostRename.makeExecutable(&binPath)
+  run Testing.expect(okExec, "chmod 0755 on compiled C executable succeeds")
+  let req = run ChildProcess.request(&binPath)
+  let res = run ChildProcess.submit(&req)
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  return Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+}
+
+fn hasBodyDiag(tb: &TypedBody, kind: BodyDiagKind) -> bool {
+  let s = List<BodyDiag>.asSlice(&tb.diags)
+  let mut i = usize.ZERO
+  while i < s.length {
+    if s[i].kind == kind { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn hasReconcileDiag(diags: &[ReconcileDiag], kind: ReconcileDiagKind) -> bool {
+  let mut i = usize.ZERO
+  while i < diags.length {
+    if diags[i].kind == kind { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// 1. Loops, recursion, wrapping arithmetic, shifts, short-circuit `&&`/`||`, ternary `?:`,
+///    and single-evaluation compound assignment (`EX-1`–`EX-17`, `ST-4`–`ST-6`).
+effect fn checkLoopsRecursionAndExpressions() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let src = b"int side_count = 0;\nint bump_idx(void) { side_count++; return 1; }\nint fib(int n) {\n  if (n <= 1) return n;\n  return fib(n - 1) + fib(n - 2);\n}\nint main(void) {\n  int arr[3] = { 5, 10, 15 };\n  arr[bump_idx()] += 7;\n  int s = 0;\n  for (int i = 1; i <= 5; i++) {\n    if (i == 3) continue;\n    s += i;\n  }\n  int sc = (0 && bump_idx()) || (1 || bump_idx());\n  int t = (s == 12) ? fib(7) : 0;\n  return (arr[1] == 17 && side_count == 1 && sc == 1) ? (t + arr[1] + 5) : 1;\n}\n"
+  // fib(7) = 13, arr[1] = 17, 13 + 17 + 5 = 35!
+  let rc0 = run compileAndRunC(src, Option<&[u8]>.none(), Level.None)
+  run Testing.expect(rc0 == 35, "loops + recursion + single-eval compound assign + short-circuit returns 35 (O0)")
+  let rc2 = run compileAndRunC(src, Option<&[u8]>.none(), Level.Speed)
+  run Testing.expect(rc2 == 35, "loops + recursion + single-eval compound assign + short-circuit returns 35 (O2)")
+  return ()
+}
+
+/// 2. Structs, unions, bit-fields (signed/unsigned packing & read-modify-write), `#embed`,
+///    string literals, `__func__`, and pointer arithmetic (`CON-6`, `TY-13`–`TY-16`, `DE-11`).
+effect fn checkStructsBitFieldsEmbedAndStrings() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let blob: [u8; 4] = [3, 5, 7, 11]
+  let src = b"struct Bits {\n  unsigned a : 4;\n  signed b : 5;\n  unsigned : 0;\n  unsigned c : 6;\n};\nunion U { int i; unsigned char bytes[4]; };\nstatic const unsigned char embedded[] = {\n#embed \"blob.bin\"\n};\nstatic const char *greeting = \"hello\";\nint check_fn(void) {\n  const char *fn = __func__;\n  return (fn[0] == 'c' && fn[5] == '_' && fn[8] == 0) ? 10 : 0;\n}\nint main(void) {\n  struct Bits bf = { .a = 9, .b = -5, .c = 12 };\n  bf.a += 2;\n  int bv = (int)bf.a + (int)bf.b + (int)bf.c;\n  union U u;\n  u.i = 0x04030201;\n  int uv = (int)u.bytes[0] + (int)u.bytes[1];\n  int ev = (int)embedded[0] + (int)embedded[3];\n  int gv = (greeting[0] == 'h' && greeting[4] == 'o') ? 5 : 0;\n  int *p = &u.i;\n  int diff = (int)((p + 4) - p);\n  return bv + uv + ev + gv + diff + check_fn();\n}\n"
+  // bv = 11 + (-5) + 12 = 18; uv = 1 + 2 = 3; ev = 3 + 11 = 14; gv = 5; diff = 4; check_fn = 10 -> total = 54!
+  let rc = run compileAndRunC(src, Option<&[u8]>.some(&blob), Level.Speed)
+  run Testing.expect(rc == 54, "structs + bit-fields + unions + #embed + strings + __func__ returns 54")
+  return ()
+}
+
+/// 3. `switch` & Duff's device + `goto` + C23 labels before declarations and before `}` (`ST-1`, `ST-4`, `ST-6`).
+effect fn checkSwitchDuffsDeviceAndLabels() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let src2 = b"int duff_sum(const int *src, int count) {\n  int sum = 0;\n  int n = (count + 3) / 4;\n  switch (count % 4) {\n    case 0: do { sum += *src++;\n    case 3:      sum += *src++;\n    case 2:      sum += *src++;\n    case 1:      sum += *src++;\n            } while (--n > 0);\n  }\n  return sum;\n}\nint main(void) {\n  int data[7] = { 1, 2, 3, 4, 5, 6, 7 };\n  int total = duff_sum(data, 7);\n  if (total == 28) goto done;\n  return 99;\ndone:\n  int bonus = 14;\n  total += bonus;\n  { goto end_blk; end_blk: }\n  return total;\n}\n"
+  // duff_sum(1..7) = 28, + bonus 14 = 42!
+  let rc = run compileAndRunC(src2, Option<&[u8]>.none(), Level.Speed)
+  run Testing.expect(rc == 42, "Duff's device + goto + C23 labels before decl and before } returns 42")
+  return ()
+}
+
+/// 4. Static locals, tentative definitions, `static inline` / `extern inline` reconciliation,
+///    and implicit `return 0` in `main` (`ENV-2`, `XD-1`–`XD-5`).
+effect fn checkStaticLocalsTentativeAndInline() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let src = b"int tent_zero;\nint tent_zero;\nint tent_init;\nint tent_init = 20;\nstatic inline int add_one(int x) { return x + 1; }\nextern inline int add_two(int x) { return x + 2; }\nint counter(void) {\n  static int c = 10;\n  c += 3;\n  return c;\n}\nint main(void) {\n  int a = counter();\n  int b = counter();\n  return tent_zero + tent_init + add_one(0) + add_two(0) + a + b;\n}\n"
+  // tent_zero=0 + tent_init=20 + 1 + 2 + 13 + 16 = 52!
+  let rc = run compileAndRunC(src, Option<&[u8]>.none(), Level.Speed)
+  run Testing.expect(rc == 52, "static locals + tentative defs + inline reconciliation returns 52")
+  return ()
+}
+
+/// 5. C ABI struct pass/return (8B x0, 16B x0/x1, HFA `{ double x, y; }` d0/d1, 32B `sret` x8),
+///    variadic `va_start`/`va_arg`/`va_copy`/`va_end`, and function pointers!
+effect fn checkCAbiStructsVariadicsAndFnPtrs() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let src = b"struct Small { int a; int b; };\nstruct Pair16 { long x; long y; };\nstruct Hfa2 { double a; double b; };\nstruct Big32 { long v[4]; };\nstruct Small make_small(struct Small s) { struct Small r = { s.a + 1, s.b + 2 }; return r; }\nstruct Pair16 add_pair(struct Pair16 p, long k) { struct Pair16 r = { p.x + k, p.y - k }; return r; }\nstruct Hfa2 add_hfa(struct Hfa2 h) { struct Hfa2 r = { h.a + 1.5, h.b + 2.5 }; return r; }\nstruct Big32 inc_big(struct Big32 b) {\n  struct Big32 r = { { b.v[0] + 1, b.v[1] + 2, b.v[2] + 3, b.v[3] + 4 } };\n  return r;\n}\nint sum_var(int n, ...) {\n  __builtin_va_list ap;\n  __builtin_va_list ap2;\n  __builtin_va_start(ap, n);\n  __builtin_va_copy(ap2, ap);\n  int total = 0;\n  for (int i = 0; i < n; i++) { total += __builtin_va_arg(ap, int); }\n  int first_again = __builtin_va_arg(ap2, int);\n  __builtin_va_end(ap2);\n  __builtin_va_end(ap);\n  return total + first_again;\n}\nint mul3(int x) { return x * 3; }\nint main(void) {\n  struct Small s = make_small((struct Small){ 2, 3 });\n  struct Pair16 p = add_pair((struct Pair16){ 10, 20 }, 5);\n  struct Hfa2 h = add_hfa((struct Hfa2){ 1.5, 2.5 });\n  struct Big32 b = inc_big((struct Big32){ { 1, 2, 3, 4 } });\n  int vs = sum_var(3, 4, 5, 6);\n  int (*fp)(int) = mul3;\n  int f = fp(4);\n  int res = (s.a + s.b) + (int)(p.x + p.y) + (int)(h.a + h.b) + (int)(b.v[0] + b.v[3]) + vs + f;\n  return res;\n}\n"
+  // s: 3+5=8; p: 15+15=30; h: 3.0+5.0=8; b: 2+8=10; vs: (4+5+6)+4=19; f: 12 -> total = 87!
+  let rc = run compileAndRunC(src, Option<&[u8]>.none(), Level.Speed)
+  run Testing.expect(rc == 87, "C ABI structs (8B/16B/HFA/sret-32B) + va_arg/va_copy + fn ptr returns 87")
+  return ()
+}
+
+/// 6. Runtime VLAs (`CON-4`, `TY-17`) + empty `{}` zero-initialization on VLA (`IN-5`).
+effect fn checkVlaAndEmptyInit() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let src = b"int vla_work(int n) {\n  int a[n] = {};\n  int sz = (int)sizeof(a);\n  int zsum = 0;\n  for (int i = 0; i < n; i++) zsum += a[i];\n  for (int i = 0; i < n; i++) a[i] = i + 1;\n  int sum = 0;\n  for (int i = 0; i < n; i++) sum += a[i];\n  return (zsum == 0) ? (sz + sum) : 1;\n}\nint main(void) {\n  return vla_work(5);\n}\n"
+  // sz = 5*4 = 20, sum = 1+2+3+4+5 = 15 -> 35!
+  let rc = run compileAndRunC(src, Option<&[u8]>.none(), Level.None)
+  run Testing.expect(rc == 35, "VLA dynamicSlot + runtime sizeof + empty {} zero-init returns 35")
+  return ()
+}
+
+/// 7. Body-level (`Stmt`) & unit-end (`Reconcile`) constraint diagnostics (`ST-1`–`ST-7`, `AT-3`, `XD-1`–`XD-5`).
+effect fn checkBodyAndReconcileDiagnostics() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut FileSystem | &mut MonotonicClock | &mut Allocator {
+  let target = CTarget.forId(Id.Aarch64AppleDarwin)
+  let c23 = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  let ppMode = PpMode.fromTarget(c23, &target, false)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut declSess = run DeclSession.make(false)
+  let paths = SearchPaths.make()
+  let tObj = target.target()
+  let modeHash = DC.computeDeclModeHash(c23, tObj.name(), ContentHash { high: 2, low: 0 })
+
+  // A. Duplicate label, undefined goto, goto into VLA scope, duplicate case, invalid fallthrough,
+  //    for-init static storage class!
+  let badBodySrc = b"void bad(int n) {\n  goto missing;\n  goto into_vla;\n  {\n    int vla[n];\n  into_vla:\n    vla[0] = 1;\n  }\n  dup:;\n  dup:;\n  switch (n) {\n    case 1: [[fallthrough]]; break;\n    case 1: break;\n  }\n  for (static int k = 0; k < 2; k++) {}\n}\n"
+  drop run SourceStore.addVirtual(&mut pp.sources, b"/test/bad_body.c", badBodySrc, pp.dialect, &mut pp.tokenFiles, &mut pp.idents)
+  let ppu = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/bad_body.c")
+  let unit = run Parser.parseTranslationUnit(List<u32>.asSlice(&ppu.chunks), c23, &target, false, modeHash, &mut declSess, &pp.chunkPool, &pp.embedPool, &pp.idents)
+  let fDecl = List<TypedDecl>.get(&unit.typed.decls, u32.toUsize(List<FunctionBodyRecord>.asSlice(&unit.typed.bodies)[0].declId))
+  let tb = run Stmt.parseFunctionBody(List<u32>.asSlice(&ppu.chunks), &List<FunctionBodyRecord>.asSlice(&unit.typed.bodies)[0], fDecl, &unit.scope, c23, &target, false, &mut declSess, &pp.chunkPool, &pp.embedPool, &pp.idents)
+  run Testing.expect(hasBodyDiag(&tb, BodyDiagKind.UndefinedLabel), "detects undefined goto label")
+  run Testing.expect(hasBodyDiag(&tb, BodyDiagKind.GotoIntoVlaScope), "detects goto into VLA scope")
+  run Testing.expect(hasBodyDiag(&tb, BodyDiagKind.DuplicateLabel), "detects duplicate label")
+  run Testing.expect(hasBodyDiag(&tb, BodyDiagKind.DuplicateCaseValue), "detects duplicate case")
+  run Testing.expect(hasBodyDiag(&tb, BodyDiagKind.FallthroughNotBeforeCase), "detects [[fallthrough]] not before case")
+  run Testing.expect(hasBodyDiag(&tb, BodyDiagKind.ForInitInvalidStorageClass), "detects static in for-init decl")
+
+  // B. Reconciliation diagnostics: external inline referencing internal helper + modifiable static
+  //    local, used-but-undefined static function, and conflicting block-scope externs!
+  let badRecSrc = b"static int undef_static(void);\nstatic int helper_s(void) { return 1; }\ninline int bad_inline(void) {\n  static int mut_local = 0;\n  return mut_local + helper_s();\n}\ninline int never_defined_inline(void);\nint f1(void) { extern int shared_x; return shared_x + undef_static(); }\nint f2(void) { extern double shared_x; return (int)shared_x; }\n"
+  drop run SourceStore.addVirtual(&mut pp.sources, b"/test/bad_rec.c", badRecSrc, pp.dialect, &mut pp.tokenFiles, &mut pp.idents)
+  let ppu2 = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/bad_rec.c")
+  let unit2 = run Parser.parseTranslationUnit(List<u32>.asSlice(&ppu2.chunks), c23, &target, false, modeHash, &mut declSess, &pp.chunkPool, &pp.embedPool, &pp.idents)
+  let decls2 = List<TypedDecl>.asSlice(&unit2.typed.decls)
+  let recs2 = List<FunctionBodyRecord>.asSlice(&unit2.typed.bodies)
+  let mut bodies2 = List<TypedBody>.make()
+  let mut bi = usize.ZERO
+  while bi < recs2.length {
+    let fd = decls2[u32.toUsize(recs2[bi].declId)]
+    let b2 = run Stmt.parseFunctionBody(List<u32>.asSlice(&ppu2.chunks), &recs2[bi], fd, &unit2.scope, c23, &target, false, &mut declSess, &pp.chunkPool, &pp.embedPool, &pp.idents)
+    run List<TypedBody>.append(&mut bodies2, move b2)
+    bi = bi + usize.ONE
+  }
+  let plan2 = run Rec.reconcileUnit(&unit2.typed, List<TypedBody>.asSlice(&bodies2), &declSess.types, &pp.idents, &target, c23)
+  let rd = List<ReconcileDiag>.asSlice(&plan2.diags)
+  run Testing.expect(hasReconcileDiag(rd, ReconcileDiagKind.InlineDefModifiableStaticLocal), "6.7.5p3 modifiable static local in external inline")
+  run Testing.expect(hasReconcileDiag(rd, ReconcileDiagKind.InlineDefRefersToInternal), "6.7.5p3 internal-linkage ref in external inline")
+  run Testing.expect(hasReconcileDiag(rd, ReconcileDiagKind.InlineDeclNeverDefined), "6.7.4p7 external inline decl never defined warning")
+  run Testing.expect(hasReconcileDiag(rd, ReconcileDiagKind.UndefinedInternalLinkage), "6.9p3 used-but-undefined static function")
+  run Testing.expect(hasReconcileDiag(rd, ReconcileDiagKind.BlockExternTypeConflict), "conflicting block-scope externs across bodies")
+  return ()
+}
+
+test effect fn m4LoopsRecursionAndExpressions() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkLoopsRecursionAndExpressions()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m4StructsBitFieldsEmbedAndStrings() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkStructsBitFieldsEmbedAndStrings()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m4SwitchDuffsDeviceAndLabels() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkSwitchDuffsDeviceAndLabels()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m4StaticLocalsTentativeAndInline() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkStaticLocalsTentativeAndInline()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m4CAbiStructsVariadicsAndFnPtrs() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkCAbiStructsVariadicsAndFnPtrs()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m4VlaAndEmptyInit() -> ()
+  ! AssertionError<'static> | A64Unsupported | LinkError | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkVlaAndEmptyInit()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m4BodyAndReconcileDiagnostics() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut clock = OsMonotonicClock.make()
+  run checkBodyAndReconcileDiagnostics()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}

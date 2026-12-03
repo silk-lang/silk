@@ -1,0 +1,635 @@
+//! Static-storage C initializer lowering into `backend.SsaData.DataObject` (`CE-3`, `IN-1`–`IN-8`,
+//! `CON-6`, `CON-8`, `TY-13`–`TY-16`, `#embed`, `__func__`, string literals, tentative definitions,
+//! static locals).
+//!
+//! Computes exact target layouts via `c.Layout`, packs bit-fields at exact bit offsets, lowers
+//! `ConstVal.Address` into `backend.SsaData.DataPointer` symbol-plus-addend relocations, copies
+//! `#embed` runs directly from `EmbedPool`, and preserves zero-fill & internal-linkage metadata
+//! ready for `.bss`/`.tbss` and `STB_LOCAL`/`N_SECT` object emission.
+
+import backend.AArch64Object { Object as A64Object, Pointer as A64Pointer }
+import backend.SsaData { DataObject, DataPointer, contentName, writeWord }
+import c.ConstVal { ConstVal }
+import c.Embed { EmbedPool, EmbedRun }
+import c.Layout as Layout { FieldLayout, RecordLayout, TypeLayout }
+import c.Parser { DeclSession }
+import c.Stmt { StaticLocalRecord }
+import c.Type { FieldSpec, QUAL_CONST, TypeArena, TypeId, TypeKind }
+import c.TypedTree {
+  ExprKind,
+  InitItem,
+  InitKind,
+  NO_CONST,
+  NO_EXPR,
+  NO_INIT,
+  SC_THREAD_LOCAL,
+  TypedDecl,
+  TypedUnit,
+}
+import semantic.CTarget { CTarget }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Lowered C static data object wrapping `backend.SsaData.DataObject` with C linkage & zero-fill
+/// metadata (ready for `.bss` / `.tbss` and TU-local `STB_LOCAL` / `N_SECT` emission).
+pub struct CDataObject {
+  pub data: DataObject,
+  pub isZeroFill: bool,
+  pub isInternalLinkage: bool,
+  pub size: u64,
+}
+
+fn isConstType(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() {
+    return false
+  }
+  let n = types.node(ty)
+  if n.kind == TypeKind.Qualified && (n.quals.bits & QUAL_CONST) != 0 {
+    return true
+  }
+  if n.kind == TypeKind.Array {
+    return isConstType(types, n.inner)
+  }
+  return false
+}
+
+fn maxU64(a: u64, b: u64) -> u64 {
+  return if a >= b { a } else { b }
+}
+
+/// Writes `width` low bits of `val` into `image` starting at exact little-endian bit offset `bitOffset`.
+pub fn writeBitFieldBits(image: &mut Bytes, bitOffset: u64, width: u32, val: u64) -> () {
+  let slots = Bytes.asMutSlice(&mut image.*)
+  let mut b: u32 = 0
+  while b < width {
+    let totalBit = bitOffset + u32.toU64(b)
+    let byteIdx = u64.toUsize(totalBit / 8)
+    let bitInByte = u64.toU32(totalBit % 8)
+    if byteIdx < slots.length {
+      let mask: u8 = u32.wrappingToU8(u32.shiftLeft(1, bitInByte))
+      let bitVal = u64.bitAnd(u64.shiftRight(val, u32.toU64(b)), 1)
+      if bitVal != 0 {
+        slots[byteIdx] = u8.bitOr(slots[byteIdx], mask)
+      } else {
+        slots[byteIdx] = u8.bitAnd(slots[byteIdx], u8.bitNot(mask))
+      }
+    }
+    b = b + 1
+  }
+  return ()
+}
+
+/// Writes an integer value (`lo`, `hi`) of `size` bytes (1..16) in little-endian order into `image`.
+fn writeIntBytes(image: &mut Bytes, offset: usize, size: usize, lo: u64, hi: u64) -> () {
+  let imgLen = Bytes.length(&image.*)
+  if offset >= imgLen {
+    return ()
+  }
+  let first = if size <= 8 { size } else { 8 }
+  let avail1 = if offset + first <= imgLen { first } else { imgLen - offset }
+  writeWord(&mut image.*, offset, avail1, lo)
+  if size > 8 && offset + 8 < imgLen {
+    let second = size - 8
+    let avail2 = if offset + 8 + second <= imgLen { second } else { imgLen - (offset + 8) }
+    writeWord(&mut image.*, offset + 8, avail2, hi)
+  }
+  return ()
+}
+
+/// Extracts low 64-bit integer bits from a `ConstVal` (for bit-fields).
+fn constValToU64(cv: &ConstVal) -> u64 {
+  return match &cv.* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+      if isSigned { signedVal.lo } else { unsignedVal.lo }
+    }
+    ConstVal.Float { bits, .. } => bits
+    ConstVal.NullPtr { .. } => 0
+    _ => 0
+  }
+}
+
+/// Converts a 64-bit IEEE 754 `double` bit pattern to 32-bit IEEE 754 `float` bit pattern.
+fn f64BitsToF32Bits(doubleBits: u64) -> u64 {
+  let sign = u64.bitAnd(u64.shiftRight(doubleBits, 63), 1)
+  let exp = u64.bitAnd(u64.shiftRight(doubleBits, 52), 0x7FF)
+  let frac = u64.bitAnd(doubleBits, 0x000FFFFFFFFFFFFF)
+  if exp == 0x7FF {
+    let fFrac = if frac != 0 { u64.bitOr(u64.shiftRight(frac, 29), 1) } else { 0 }
+    return u64.bitOr(u64.shiftLeft(sign, 31), u64.bitOr(u64.shiftLeft(0xFF, 23), fFrac))
+  }
+  if exp == 0 {
+    return u64.shiftLeft(sign, 31)
+  }
+  let unbiased = u64.wrappingToI64(exp) - 1023
+  let newExp = unbiased + 127
+  if newExp >= 255 {
+    return u64.bitOr(u64.shiftLeft(sign, 31), u64.shiftLeft(0xFF, 23))
+  }
+  if newExp <= 0 {
+    return u64.shiftLeft(sign, 31)
+  }
+  let mant = u64.shiftRight(frac, 29)
+  return u64.bitOr(
+    u64.shiftLeft(sign, 31),
+    u64.bitOr(u64.shiftLeft(i64.wrappingToU64(newExp), 23), mant),
+  )
+}
+
+/// Lowers one `ConstVal` into `image` at `byteOffset` (appending any `DataPointer` relocations).
+effect fn writeConstVal(
+  image: &mut Bytes,
+  pointers: &mut List<DataPointer>,
+  byteOffset: usize,
+  ty: TypeId,
+  cv: &ConstVal,
+  session: &DeclSession,
+  target: &CTarget,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let uq = session.types.unqualified(ty)
+  let ptrBytes = u32.toUsize(target.pointerLayout().size)
+  let optLayout = run Layout.typeLayout(&session.types, uq, target)
+  let sizeBytes = match optLayout {
+    Option.Some { value } => u64.toUsize(value.size)
+    Option.None => usize.ZERO
+  }
+
+  match &cv.* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+      let lo = if isSigned { signedVal.lo } else { unsignedVal.lo }
+      let hi = if isSigned { signedVal.hi } else { unsignedVal.hi }
+      writeIntBytes(&mut image.*, byteOffset, sizeBytes, lo, hi)
+      return ()
+    }
+    ConstVal.Float { bits, isFloat32, .. } => {
+      if sizeBytes == 4 {
+        let f32b = if isFloat32 { bits } else { f64BitsToF32Bits(bits) }
+        writeWord(&mut image.*, byteOffset, 4, f32b)
+      } else if sizeBytes >= 8 {
+        writeWord(&mut image.*, byteOffset, 8, bits)
+      }
+      return ()
+    }
+    ConstVal.NullPtr { .. } => {
+      return ()
+    }
+    ConstVal.Address { addr, .. } => {
+      if Bytes.length(&addr.symbolName) > usize.ZERO {
+        run List<DataPointer>.append(
+          &mut pointers.*,
+          DataPointer {
+            offset: byteOffset,
+            symbol: run Bytes.copy(Bytes.asSlice(&addr.symbolName)),
+            addend: i64.wrappingToU64(addr.byteAddend),
+            size: ptrBytes,
+          },
+        )
+      }
+      return ()
+    }
+    ConstVal.Aggregate { elements, activeUnionMember, isUnion, .. } => {
+      let node = session.types.node(uq)
+      let elSlice = List<ConstVal>.asSlice(&elements)
+      if node.kind == TypeKind.Array {
+        let elemOpt = run Layout.typeLayout(&session.types, node.inner, target)
+        let elemSize = match elemOpt {
+          Option.Some { value } => u64.toUsize(value.size)
+          Option.None => usize.ZERO
+        }
+        let mut i = usize.ZERO
+        while i < elSlice.length {
+          run writeConstVal(&mut image.*, &mut pointers.*, byteOffset + i * elemSize, node.inner, &elSlice[i], session, target)
+          i = i + usize.ONE
+        }
+        return ()
+      }
+      if node.kind == TypeKind.Tag {
+        let optRec = run Layout.layoutRecord(&session.types, node.tag, target)
+        if let Option<RecordLayout>.Some { value: rlay } = move optRec {
+          let fields = List<FieldSpec>.asSlice(&session.types.tagRecord(node.tag).fields)
+          let flays = List<FieldLayout>.asSlice(&rlay.fields)
+          if isUnion {
+            if activeUnionMember >= 0 {
+              let fi = i64.toUsize(i32.toI64(activeUnionMember))
+              if fi < fields.length && fi < flays.length && fi < elSlice.length {
+                let fl = flays[fi]
+                if fl.isBitField {
+                  let lo = constValToU64(&elSlice[fi])
+                  writeBitFieldBits(&mut image.*, usize.toU64(byteOffset) * 8 + fl.bitOffset, fl.bitWidth, lo)
+                } else {
+                  run writeConstVal(&mut image.*, &mut pointers.*, byteOffset + u64.toUsize(fl.byteOffset), fields[fi].ty, &elSlice[fi], session, target)
+                }
+              }
+            }
+          } else {
+            let mut fi = usize.ZERO
+            while fi < fields.length && fi < flays.length && fi < elSlice.length {
+              let fl = flays[fi]
+              if fl.isBitField {
+                if fl.bitWidth > 0 {
+                  let lo = constValToU64(&elSlice[fi])
+                  writeBitFieldBits(&mut image.*, usize.toU64(byteOffset) * 8 + fl.bitOffset, fl.bitWidth, lo)
+                }
+              } else {
+                run writeConstVal(&mut image.*, &mut pointers.*, byteOffset + u64.toUsize(fl.byteOffset), fields[fi].ty, &elSlice[fi], session, target)
+              }
+              fi = fi + usize.ONE
+            }
+          }
+        }
+        return ()
+      }
+      return ()
+    }
+  }
+}
+
+/// Lowers one `TypedInit` tree into `image` at `byteOffset`, creating any auxiliary string-literal
+/// data objects in `auxObjects` when a pointer field is initialized with a string literal.
+effect fn writeTypedInit(
+  image: &mut Bytes,
+  pointers: &mut List<DataPointer>,
+  auxObjects: &mut List<CDataObject>,
+  byteOffset: usize,
+  ty: TypeId,
+  initId: u32,
+  typed: &TypedUnit,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  target: &CTarget,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if initId == NO_INIT {
+    return ()
+  }
+  let init = typed.getInit(initId)
+  let uq = session.types.unqualified(ty)
+  let ptrBytes = u32.toUsize(target.pointerLayout().size)
+
+  match init.kind {
+    InitKind.Zero => {
+      return ()
+    }
+    InitKind.Error => {
+      return ()
+    }
+    InitKind.EmbedRun => {
+      let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+      let rid = u32.toUsize(init.embedRunId)
+      if rid < runs.length {
+        let src = Bytes.asSlice(&runs[rid].bytes)
+        let dst = Bytes.asMutSlice(&mut image.*)
+        let mut i = usize.ZERO
+        while i < src.length && byteOffset + i < dst.length {
+          dst[byteOffset + i] = src[i]
+          i = i + usize.ONE
+        }
+      }
+      return ()
+    }
+    InitKind.StringLit => {
+      if init.exprId != NO_EXPR {
+        let ex = typed.getExpr(init.exprId)
+        let raw = Slice.view<u8>(
+          Bytes.asSlice(&typed.stringData),
+          u32.toUsize(ex.stringDataStart),
+          u32.toUsize(ex.stringDataLen),
+        )
+        let dst = Bytes.asMutSlice(&mut image.*)
+        let mut i = usize.ZERO
+        while i < raw.length && byteOffset + i < dst.length {
+          dst[byteOffset + i] = raw[i]
+          i = i + usize.ONE
+        }
+      }
+      return ()
+    }
+    InitKind.Expr => {
+      if init.exprId != NO_EXPR {
+        let ex = typed.getExpr(init.exprId)
+        // Pointer initialized by a string literal (`const char *s = "hi";`) -> emit rodata string + reloc!
+        if ex.kind == ExprKind.StringLit && session.types.isPointer(uq) {
+          let raw = Slice.view<u8>(
+            Bytes.asSlice(&typed.stringData),
+            u32.toUsize(ex.stringDataStart),
+            u32.toUsize(ex.stringDataLen),
+          )
+          let sym = run internStringLiteral(&mut auxObjects.*, raw, ex.stringUnitWidth)
+          run List<DataPointer>.append(
+            &mut pointers.*,
+            DataPointer {
+              offset: byteOffset,
+              symbol: move sym,
+              addend: 0,
+              size: ptrBytes,
+            },
+          )
+          return ()
+        }
+      }
+      if init.constValIdx != NO_CONST {
+        run writeConstVal(&mut image.*, &mut pointers.*, byteOffset, ty, session.getConstVal(init.constValIdx), session, target)
+      }
+      return ()
+    }
+    InitKind.Aggregate => {
+      let node = session.types.node(uq)
+      let items = List<InitItem>.asSlice(&typed.initItems)
+      let start = u32.toUsize(init.itemsStart)
+      let len = u32.toUsize(init.itemsLen)
+      if node.kind == TypeKind.Array {
+        let elemOpt = run Layout.typeLayout(&session.types, node.inner, target)
+        let elemSize = match elemOpt {
+          Option.Some { value } => u64.toUsize(value.size)
+          Option.None => usize.ZERO
+        }
+        let mut i = usize.ZERO
+        while i < len && start + i < items.length {
+          let it = items[start + i]
+          let elemOff = byteOffset + u32.toUsize(it.index) * elemSize
+          run writeTypedInit(&mut image.*, &mut pointers.*, &mut auxObjects.*, elemOff, node.inner, it.initId, typed, session, embedPool, target)
+          i = i + usize.ONE
+        }
+        return ()
+      }
+      if node.kind == TypeKind.Tag {
+        let optRec = run Layout.layoutRecord(&session.types, node.tag, target)
+        if let Option<RecordLayout>.Some { value: rlay } = move optRec {
+          let fields = List<FieldSpec>.asSlice(&session.types.tagRecord(node.tag).fields)
+          let flays = List<FieldLayout>.asSlice(&rlay.fields)
+          let mut i = usize.ZERO
+          while i < len && start + i < items.length {
+            let it = items[start + i]
+            let fi = u32.toUsize(it.index)
+            if fi < fields.length && fi < flays.length {
+              let fl = flays[fi]
+              if fl.isBitField {
+                let subInit = typed.getInit(it.initId)
+                if fl.bitWidth > 0 && subInit.constValIdx != NO_CONST {
+                  let lo = constValToU64(session.getConstVal(subInit.constValIdx))
+                  writeBitFieldBits(&mut image.*, usize.toU64(byteOffset) * 8 + fl.bitOffset, fl.bitWidth, lo)
+                }
+              } else {
+                run writeTypedInit(
+                  &mut image.*,
+                  &mut pointers.*,
+                  &mut auxObjects.*,
+                  byteOffset + u64.toUsize(fl.byteOffset),
+                  fields[fi].ty,
+                  it.initId,
+                  typed,
+                  session,
+                  embedPool,
+                  target,
+                )
+              }
+            }
+            i = i + usize.ONE
+          }
+        }
+        return ()
+      }
+      if init.constValIdx != NO_CONST {
+        run writeConstVal(&mut image.*, &mut pointers.*, byteOffset, ty, session.getConstVal(init.constValIdx), session, target)
+      }
+      return ()
+    }
+  }
+}
+
+/// Checks whether every byte in `image` is zero and no pointer relocations exist.
+fn isAllZero(image: &Bytes, pointers: &List<DataPointer>) -> bool {
+  if List<DataPointer>.length(pointers) != usize.ZERO {
+    return false
+  }
+  let s = Bytes.asSlice(image)
+  let mut i = usize.ZERO
+  while i < s.length {
+    if s[i] != 0 {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+/// Interns a null-terminated string literal into `objects` with a content-addressed symbol name
+/// (`__c_str_<hash>`), deduplicating identical strings.
+pub effect fn internStringLiteral(
+  objects: &mut List<CDataObject>,
+  rawBytes: &[u8],
+  unitWidth: u32,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let pad = if unitWidth >= 1 && unitWidth <= 4 { u32.toUsize(unitWidth) } else { usize.ONE }
+  let mut img = run Bytes.zeroed(rawBytes.length + pad)
+  let dst = Bytes.asMutSlice(&mut img)
+  let mut i = usize.ZERO
+  while i < rawBytes.length {
+    dst[i] = rawBytes[i]
+    i = i + usize.ONE
+  }
+  drop dst
+  let sym = run contentName(b"__c_str_", Bytes.asSlice(&img))
+  let existing = List<CDataObject>.asSlice(&objects.*)
+  let mut k = usize.ZERO
+  while k < existing.length {
+    if sameBytes(Bytes.asSlice(&existing[k].data.symbol), Bytes.asSlice(&sym)) {
+      return move sym
+    }
+    k = k + usize.ONE
+  }
+  let imgLen = usize.toU64(Bytes.length(&img))
+  run List<CDataObject>.append(
+    &mut objects.*,
+    CDataObject {
+      data: DataObject {
+        symbol: run Bytes.copy(Bytes.asSlice(&sym)),
+        alignment: usize.toU64(pad),
+        image: move img,
+        pointers: List<DataPointer>.make(),
+        framed: false,
+        local: false,
+        readonly: true,
+        exported: false,
+      },
+      isZeroFill: false,
+      isInternalLinkage: true,
+      size: imgLen,
+    },
+  )
+  return move sym
+}
+
+/// Emits the implicit `static const char __func__[N+1]` object for `funcName` (`DE-11`).
+pub effect fn emitFuncNameObject(
+  objects: &mut List<CDataObject>,
+  funcName: &[u8],
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run internStringLiteral(&mut objects.*, funcName, 1)
+}
+
+/// Lowers one file-scope C object declaration (`decl`, or tentative zero-fill) into a
+/// [`CDataObject`] (appending any auxiliary string-literal objects into `auxObjects`).
+pub effect fn lowerFileObject(
+  linkSymbol: &[u8],
+  decl: TypedDecl,
+  exported: bool,
+  isInternal: bool,
+  isTentativeZero: bool,
+  typed: &TypedUnit,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  target: &CTarget,
+  auxObjects: &mut List<CDataObject>,
+) -> CDataObject
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let optLayout = run Layout.typeLayout(&session.types, decl.ty, target)
+  let mut size: u64 = 1
+  let mut natAlign: u64 = 1
+  if let Option<TypeLayout>.Some { value } = optLayout {
+    size = if value.size == 0 { 1 } else { value.size }
+    natAlign = u32.toU64(value.alignment)
+  }
+  let align = maxU64(natAlign, u32.toU64(decl.alignasBytes))
+  let mut image = run Bytes.zeroed(u64.toUsize(size))
+  let mut pointers = List<DataPointer>.make()
+
+  if !isTentativeZero {
+    if decl.initId != NO_INIT {
+      run writeTypedInit(&mut image, &mut pointers, &mut auxObjects.*, usize.ZERO, decl.ty, decl.initId, typed, session, embedPool, target)
+    } else if decl.constValIdx != NO_CONST {
+      run writeConstVal(&mut image, &mut pointers, usize.ZERO, decl.ty, session.getConstVal(decl.constValIdx), session, target)
+    }
+  }
+
+  let isTls = u32.bitAnd(decl.storageClass, SC_THREAD_LOCAL) != 0
+  let zeroFill = isTentativeZero || isAllZero(&image, &pointers)
+  let isRo = !isTls && (isConstType(&session.types, decl.ty) || decl.isConstexpr) && List<DataPointer>.length(&pointers) == usize.ZERO
+
+  return CDataObject {
+    data: DataObject {
+      symbol: run Bytes.copy(linkSymbol),
+      alignment: if align == 0 { 1 } else { align },
+      image: move image,
+      pointers: move pointers,
+      framed: false,
+      local: isTls,
+      readonly: isRo,
+      exported: exported,
+    },
+    isZeroFill: zeroFill,
+    isInternalLinkage: isInternal,
+    size: size,
+  }
+}
+
+/// Lowers one function-body `static` / `_Thread_local` local variable into a [`CDataObject`].
+pub effect fn lowerStaticLocal(
+  sl: &StaticLocalRecord,
+  bodyTyped: &TypedUnit,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  target: &CTarget,
+  auxObjects: &mut List<CDataObject>,
+) -> CDataObject
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let optLayout = run Layout.typeLayout(&session.types, sl.ty, target)
+  let mut size: u64 = 1
+  let mut natAlign: u64 = 1
+  if let Option<TypeLayout>.Some { value } = optLayout {
+    size = if value.size == 0 { 1 } else { value.size }
+    natAlign = u32.toU64(value.alignment)
+  }
+  let align = maxU64(natAlign, u32.toU64(sl.alignasBytes))
+  let mut image = run Bytes.zeroed(u64.toUsize(size))
+  let mut pointers = List<DataPointer>.make()
+
+  if sl.initId != NO_INIT {
+    run writeTypedInit(&mut image, &mut pointers, &mut auxObjects.*, usize.ZERO, sl.ty, sl.initId, bodyTyped, session, embedPool, target)
+  } else if sl.constValIdx != NO_CONST {
+    run writeConstVal(&mut image, &mut pointers, usize.ZERO, sl.ty, session.getConstVal(sl.constValIdx), session, target)
+  }
+
+  let zeroFill = isAllZero(&image, &pointers)
+  let isRo = !sl.isThreadLocal && sl.isConst && List<DataPointer>.length(&pointers) == usize.ZERO
+
+  return CDataObject {
+    data: DataObject {
+      symbol: run Bytes.copy(Bytes.asSlice(&sl.linkSymbol)),
+      alignment: if align == 0 { 1 } else { align },
+      image: move image,
+      pointers: move pointers,
+      framed: false,
+      local: sl.isThreadLocal,
+      readonly: isRo,
+      exported: false,
+    },
+    isZeroFill: zeroFill,
+    isInternalLinkage: true,
+    size: size,
+  }
+}
+
+/// Converts a [`CDataObject`] into a `backend.AArch64Object.Object` for direct Mach-O fragment
+/// emission and `MachOLink.link`.
+pub effect fn toAArch64Object(cObj: &CDataObject) -> A64Object
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut ptrs = List<A64Pointer>.make()
+  let ps = List<DataPointer>.asSlice(&cObj.data.pointers)
+  let mut i = usize.ZERO
+  while i < ps.length {
+    run List<A64Pointer>.append(
+      &mut ptrs,
+      A64Pointer {
+        offset: ps[i].offset,
+        symbol: run Bytes.copy(Bytes.asSlice(&ps[i].symbol)),
+        addend: ps[i].addend,
+        size: ps[i].size,
+      },
+    )
+    i = i + usize.ONE
+  }
+  return A64Object {
+    symbol: run Bytes.copy(Bytes.asSlice(&cObj.data.symbol)),
+    alignment: cObj.data.alignment,
+    image: run Bytes.copy(Bytes.asSlice(&cObj.data.image)),
+    pointers: move ptrs,
+    framed: cObj.data.framed,
+    local: cObj.data.local,
+    readonly: cObj.data.readonly,
+    seen: false,
+    exported: cObj.data.exported,
+  }
+}
