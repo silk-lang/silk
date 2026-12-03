@@ -1,0 +1,996 @@
+//! M4 direct-emitter regression and live-execution tests across AArch64, x86-64, and WebAssembly:
+//! - §6.2 item 4: `StackSave` + `DynamicSlot` + `StackRestore` (live ARM64 Darwin 40 MB VLA loop
+//!   on an 8 MB stack; x86-64 frame/emit; live Node.js Wasm 200 KB VLA loop on a 64 KB stack).
+//! - §6.2 item 5: `CallIndirect` fixed-argument count (live ARM64 Darwin variadic indirect call;
+//!   x86-64 SysV `%al` XMM count + `call r11`; live Node.js Wasm `callIndirectVariadic`).
+//! - §6.2 item 6: `VaStart` / `VaEnd` in `WasmEmission` (live Node.js execution for both direct
+//!   `callVariadic` and indirect `callIndirectVariadic`).
+//! - §6.2 item 2: `WasmEmission` rejects `returns_twice` calls with `Unsupported`.
+//! - §6.2 item 7: `SsaLegalize` widened `_BitInt(96)` arithmetic executed live in Node.js Wasm.
+//! - §6.2 item 8: x87 `fldt`/`fstpt` return class in `X86Emit`, plus `AbiValueClass.VectorRegister`
+//!   (`xmm0..7` / `q0..7`) on x86-64 and live ARM64 Darwin.
+//! - §6.5: AArch64 wide 128-bit `Bitcast` (`i128` <-> `u8x16`) and 16 KiB stack-page probing for
+//!   `subSpBytes > 16384` executed live on Apple Silicon.
+
+import backend.AArch64Emit
+import backend.AArch64Object {
+  Fragment as AArch64Fragment,
+  Function as AArch64Function,
+  Unsupported as AArch64Unsupported,
+}
+import backend.FragmentAssembly
+import backend.FragmentAssembly {AssemblyOptions, FragmentInput}
+import backend.SsaFunction {
+  AbiExtension,
+  AbiValueClass,
+  Binary,
+  CallingConvention,
+  Cast,
+  Kind,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import backend.SsaLegalize
+import backend.SsaLegalize {LegalizeOptions}
+import backend.SsaPipeline {Level}
+import backend.SsaVerification
+import backend.SsaVerification {Violation}
+import backend.WasmEmission
+import backend.WasmObject {
+  Fragment as WasmFragment,
+  Function as WasmFunction,
+  Translated as WasmTranslated,
+  Unsupported as WasmUnsupported,
+}
+import backend.X86ElfObject
+import backend.X86Emit
+import backend.X86Frame
+import backend.X86Object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Unsupported as X86Unsupported,
+}
+import driver.DirectLink
+import driver.DirectLink {DirectLinkError, DirectLinkOptions}
+import driver.HostRename
+import semantic.Target {Id as TargetId}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.core.effect {Effect}
+import silk.core.option {Option}
+import silk.core.result {Result}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.child_process {ChildProcess, ProcessError}
+import silk.system.child_process_native {OsChildProcess}
+import silk.system.filesystem {FileError, FileSystem, Path}
+import silk.system.filesystem_native {OsFileSystem}
+import silk.testing.testing {AssertionError, Testing}
+
+fn readU32Le(b: &[u8], at: usize) -> u32 {
+  return u8.toU32(b[at])
+    | u32.shiftLeft(u8.toU32(b[at + 1]), 8)
+    | u32.shiftLeft(u8.toU32(b[at + 2]), 16)
+    | u32.shiftLeft(u8.toU32(b[at + 3]), 24)
+}
+
+fn containsWord32(code: &[u8], word: u32) -> bool {
+  let mut at = usize.ZERO
+  while at + 4 <= code.length {
+    if readU32Le(code, at) == word { return true }
+    at = at + 4
+  }
+  return false
+}
+
+fn containsSeq3(code: &[u8], a: u8, b: u8, c: u8) -> bool {
+  let mut i = usize.ZERO
+  while i + 3 <= code.length {
+    if code[i] == a && code[i + 1] == b && code[i + 2] == c { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn containsSeq5(code: &[u8], a: u8, b: u8, c: u8, d: u8, e: u8) -> bool {
+  let mut i = usize.ZERO
+  while i + 5 <= code.length {
+    if code[i] == a && code[i + 1] == b && code[i + 2] == c && code[i + 3] == d && code[i + 4] == e { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn containsX87OpcodeReg(code: &[u8], regBits: u8) -> bool {
+  // Matches `0xDB` followed by a ModRM byte whose reg field (`(modrm >> 3) & 7`) equals `regBits`
+  // (`5` for `fld tbyte ptr`, `7` for `fstp tbyte ptr`) with memory addressing (`mod != 3`).
+  let mut i = usize.ZERO
+  while i + 2 <= code.length {
+    if code[i] == 0xDB {
+      let modrm = code[i + 1]
+      if (modrm & 0xC0) != 0xC0 && ((modrm & 0x38) == (regBits * 8)) { return true }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn expectValid(f: &SsaFunction, msg: string<'static>) -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let v = run SsaVerification.check(f)
+  run Testing.expect(!Option<Violation>.isSome(&v), msg)
+}
+
+effect fn cleanupTempDir(root: &Path) -> () ? &mut FileSystem | &mut Allocator {
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(root))
+  return ()
+}
+
+effect fn assembleThree(
+  s0: &[u8], b0: &[u8],
+  s1: &[u8], b1: &[u8],
+  s2: &[u8], b2: &[u8],
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let inputs = [
+    FragmentInput {symbol: s0, bytes: b0, retained: false},
+    FragmentInput {symbol: s1, bytes: b1, retained: false},
+    FragmentInput {symbol: s2, bytes: b2, retained: true},
+  ]
+  let assembled = run FragmentAssembly.assemble(&inputs, b"", b"", b"", b"", AssemblyOptions.direct())
+  return move assembled.text
+}
+
+effect fn assembleFour(
+  s0: &[u8], b0: &[u8],
+  s1: &[u8], b1: &[u8],
+  s2: &[u8], b2: &[u8],
+  s3: &[u8], b3: &[u8],
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let inputs = [
+    FragmentInput {symbol: s0, bytes: b0, retained: false},
+    FragmentInput {symbol: s1, bytes: b1, retained: false},
+    FragmentInput {symbol: s2, bytes: b2, retained: false},
+    FragmentInput {symbol: s3, bytes: b3, retained: true},
+  ]
+  let assembled = run FragmentAssembly.assemble(&inputs, b"", b"", b"", b"", AssemblyOptions.direct())
+  return move assembled.text
+}
+
+// ============================================================================
+// 1. AArch64 direct: StackSave/StackRestore VLA loop + 16 KiB page-probed frame
+// ============================================================================
+
+effect fn buildAarch64VlaLoop() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"vla_loop", 64)
+  let i64K = Kind.integer(64)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i64K)
+  let n = run f.argument(i64K)
+  let bEntry = run f.newBlock()
+  let bHead = run f.newBlock()
+  let bBody = run f.newBlock()
+  let bExit = run f.newBlock()
+
+  f.startBlock(bEntry)
+  let z = run f.integer(64, 0)
+  let one = run f.integer(64, 1)
+  let vlaSize = run f.integer(64, 4096)
+  run f.jumpWith(bHead, &[z, z])
+
+  f.startBlock(bHead)
+  let i = run f.addParameter(bHead, i64K)
+  let acc = run f.addParameter(bHead, i64K)
+  let cond = run f.compare(Predicate.Slt, i, n)
+  run f.branchIf(cond, bBody, bExit)
+
+  f.startBlock(bBody)
+  let saved = run f.stackSave()
+  let buf = run f.dynamicSlot(vlaSize, 16)
+  let ip1 = run f.binary(Binary.Add, i, one)
+  run f.store(i, buf, 0, 8)
+  run f.store(ip1, buf, 4088, 8)
+  let lo = run f.load(i64K, buf, 0, 8)
+  let hi = run f.load(i64K, buf, 4088, 8)
+  run f.stackRestore(saved)
+  let pair = run f.binary(Binary.Add, lo, hi)
+  let nextAcc = run f.binary(Binary.Add, acc, pair)
+  run f.jumpWith(bHead, &[ip1, nextAcc])
+
+  f.startBlock(bExit)
+  run f.ret(acc)
+  run f.finish()
+  return move f
+}
+
+effect fn buildAarch64ProbedLargeFrame() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  // 40 KiB stack slot forces `subSpBytes > 16384` and triggers the 16 KiB stack-page probe loop.
+  let mut f = run SsaFunction.make(b"big_frame_probe", 64)
+  let i64K = Kind.integer(64)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i64K)
+  let seed = run f.argument(i64K)
+  let b0 = run f.newBlock()
+  f.startBlock(b0)
+  let big = run f.slotOf(40960, 16)
+  let seven = run f.integer(64, 7)
+  let hiVal = run f.binary(Binary.Add, seed, seven)
+  run f.store(seed, big, 0, 8)
+  run f.store(hiVal, big, 40952, 8)
+  let r0 = run f.load(i64K, big, 0, 8)
+  let r1 = run f.load(i64K, big, 40952, 8)
+  let sum = run f.binary(Binary.Add, r0, r1)
+  run f.ret(sum)
+  run f.finish()
+  return move f
+}
+
+effect fn buildAarch64VlaProbeMain() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"main", 64)
+  let i64K = Kind.integer(64)
+  let i32K = Kind.integer(32)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i32K)
+  let b0 = run f.newBlock()
+  let bOk = run f.newBlock()
+  let bFail = run f.newBlock()
+  f.startBlock(b0)
+  let abi = run f.addCallAbi(CallingConvention.C, AbiExtension.None, &[ParameterAbi.plain()])
+  // 10,000 iterations * 4 KiB = 40 MiB total (> 8 MiB macOS stack).
+  // Sum_{i=0..9999} (2*i + 1) = 10000^2 = 100000000.
+  let iters = run f.integer(64, 10000)
+  let vlaSum = run f.callWithAbi(b"vla_loop", &[iters], i64K, Kind.unit(), abi)
+  let ten = run f.integer(64, 10)
+  let probeSum = run f.callWithAbi(b"big_frame_probe", &[ten], i64K, Kind.unit(), abi)
+  let total = run f.binary(Binary.Add, vlaSum, probeSum)
+  let expected = run f.integer(64, 100000027)
+  let ok = run f.compare(Predicate.Eq, total, expected)
+  run f.branchIf(ok, bOk, bFail)
+  f.startBlock(bOk)
+  let fortyTwo = run f.integer(32, 42)
+  run f.ret(fortyTwo)
+  f.startBlock(bFail)
+  let one32 = run f.integer(32, 1)
+  run f.ret(one32)
+  run f.finish()
+  return move f
+}
+
+test effect fn aarch64DirectStackSaveRestoreAndProbedLargeFrameExecuteLive() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run aarch64VlaProbeWithFs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn aarch64VlaProbeWithFs() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  return run aarch64VlaProbeClaims() |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+effect fn aarch64VlaProbeClaims() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let fnVla = run buildAarch64VlaLoop()
+  let fnProbe = run buildAarch64ProbedLargeFrame()
+  let fnMain = run buildAarch64VlaProbeMain()
+  run expectValid(&fnVla, "vla_loop is valid SSA")
+  run expectValid(&fnProbe, "big_frame_probe is valid SSA")
+  run expectValid(&fnMain, "vla_probe main is valid SSA")
+
+  let emittedVla = run AArch64Emit.emit(&fnVla, b"vla_loop", b"vla_loop")
+  let emittedProbe = run AArch64Emit.emit(&fnProbe, b"big_frame_probe", b"big_frame_probe")
+  let emittedMain = run AArch64Emit.emit(&fnMain, b"main", b"main")
+
+  // Verify the 16 KiB stack-page probe instructions are emitted for the 40 KiB frame:
+  // `sub sp, sp, #4, lsl #12` = 0xD14013FF, `ldr xzr, [sp]` = 0xF94003FF.
+  let probeCode = Bytes.asSlice(&emittedProbe.code)
+  run Testing.expect(
+    containsWord32(probeCode, 0xD14013FF) && containsWord32(probeCode, 0xF94003FF),
+    "AArch64Emit emits 16 KiB page-probe loop (sub sp, sp, #16384 + ldr xzr, [sp]) for subSpBytes > 16384",
+  )
+
+  let mut f1 = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut f1.functions, move emittedVla)
+  let e1 = run f1.encode()
+  let mut f2 = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut f2.functions, move emittedProbe)
+  let e2 = run f2.encode()
+  let mut f3 = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut f3.functions, move emittedMain)
+  let e3 = run f3.encode()
+
+  let assembled = run assembleThree(
+    b"vla_loop", Bytes.asSlice(&e1),
+    b"big_frame_probe", Bytes.asSlice(&e2),
+    b"main", Bytes.asSlice(&e3),
+  )
+  let linkOpts = DirectLinkOptions.forTarget(TargetId.Aarch64AppleDarwin)
+  let linked = run DirectLink.linkExecutable(TargetId.Aarch64AppleDarwin, Bytes.asSlice(&assembled), linkOpts)
+
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    run runNativeBinary(Bytes.asSlice(&linked), 42, b"silk-m4-vla-", "ARM64 40 MiB VLA StackSave/StackRestore + 40 KiB probed frame")
+  }
+}
+
+// ============================================================================
+// 2. AArch64 direct: variadic CallIndirect + VectorRegister + wide Bitcast
+// ============================================================================
+
+effect fn buildAarch64VarSum() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"var_sum", 64)
+  let i64K = Kind.integer(64)
+  let ptrK = Kind.address(64)
+  f.setCallingConvention(CallingConvention.C, true, AbiExtension.None)
+  f.setResult(i64K)
+  let fixed0 = run f.argument(i64K)
+  let b0 = run f.newBlock()
+  f.startBlock(b0)
+  let vaSlot = run f.slotOf(8, 8)
+  run f.vaStart(vaSlot)
+  let vaPtr = run f.load(ptrK, vaSlot, 0, 8)
+  let a = run f.load(i64K, vaPtr, 0, 8)
+  let b = run f.load(i64K, vaPtr, 8, 8)
+  let c = run f.load(i64K, vaPtr, 16, 8)
+  run f.vaEnd(vaSlot)
+  let two = run f.integer(64, 2)
+  let three = run f.integer(64, 3)
+  let five = run f.integer(64, 5)
+  let t1 = run f.binary(Binary.Mul, a, two)
+  let t2 = run f.binary(Binary.Mul, b, three)
+  let t3 = run f.binary(Binary.Mul, c, five)
+  let s1 = run f.binary(Binary.Add, fixed0, t1)
+  let s2 = run f.binary(Binary.Add, s1, t2)
+  let s3 = run f.binary(Binary.Add, s2, t3)
+  run f.ret(s3)
+  run f.finish()
+  return move f
+}
+
+effect fn buildAarch64VecClassBitcast() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  // Takes two `i128` parameters via `AbiValueClass.VectorRegister` (`q0`, `q1`), round-trips
+  // the first through `Bitcast(i128 -> u8x16 -> i128)` (§6.5 closed wide bitcast), adds them,
+  // and returns `i128` via `AbiValueClass.VectorRegister` (`q0`).
+  let mut f = run SsaFunction.make(b"vec_class_add", 64)
+  let i128K = Kind.integer(128)
+  let v16i8 = Kind.vector(Kind.integer(8), 16)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i128K)
+  f.setResultClass(AbiValueClass.VectorRegister)
+  let a = run f.argument(i128K)
+  let b = run f.argument(i128K)
+  f.setArgumentValueClass(a, AbiValueClass.VectorRegister)
+  f.setArgumentValueClass(b, AbiValueClass.VectorRegister)
+  let b0 = run f.newBlock()
+  f.startBlock(b0)
+  let asVec = run f.cast(Cast.Bitcast, a, v16i8)
+  let backI128 = run f.cast(Cast.Bitcast, asVec, i128K)
+  let sum = run f.binary(Binary.Add, backI128, b)
+  run f.ret(sum)
+  run f.finish()
+  return move f
+}
+
+effect fn buildAarch64IndirectVecMain() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"main", 64)
+  let i64K = Kind.integer(64)
+  let i128K = Kind.integer(128)
+  let i32K = Kind.integer(32)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i32K)
+  let b0 = run f.newBlock()
+  let bOk = run f.newBlock()
+  let bFail = run f.newBlock()
+  f.startBlock(b0)
+
+  // 1. Indirect variadic call to `var_sum(10, 3, 4, 5)` -> 10 + 6 + 12 + 25 = 53.
+  let fnPtr = run f.symbolAddress(b"var_sum", 0, false)
+  let varAbi = run f.addCallAbi(CallingConvention.C, AbiExtension.None, &[ParameterAbi.plain()])
+  let c10 = run f.integer(64, 10)
+  let c3 = run f.integer(64, 3)
+  let c4 = run f.integer(64, 4)
+  let c5 = run f.integer(64, 5)
+  let vRes = run f.callIndirectVariadicWithAbi(fnPtr, &[c10], &[c3, c4, c5], i64K, Kind.unit(), varAbi)
+
+  // 2. Call `vec_class_add` passing/returning `i128` in `q0`/`q1`.
+  let vecParams = [ParameterAbi.plain(), ParameterAbi.plain()]
+  let vecClasses = [AbiValueClass.VectorRegister, AbiValueClass.VectorRegister]
+  let vecAbi = run f.addCallAbiWithClasses(CallingConvention.C, AbiExtension.None, AbiValueClass.VectorRegister, &vecParams, &vecClasses)
+  let a128 = run f.exactConstant(i128K, 5, 1)
+  let b128 = run f.exactConstant(i128K, 7, 2)
+  let sum128 = run f.callWithAbi(b"vec_class_add", &[a128, b128], i128K, Kind.unit(), vecAbi)
+  let lo64 = run f.cast(Cast.Trunc, sum128, i64K)
+  let shift64 = run f.exactConstant(i128K, 64, 0)
+  let hiShifted = run f.binary(Binary.LShr, sum128, shift64)
+  let hi64 = run f.cast(Cast.Trunc, hiShifted, i64K)
+
+  // Expected: vRes == 53, lo64 == 12, hi64 == 3 -> 53 + 12 + 3*100 = 365.
+  let hundred = run f.integer(64, 100)
+  let hiScaled = run f.binary(Binary.Mul, hi64, hundred)
+  let s1 = run f.binary(Binary.Add, vRes, lo64)
+  let total = run f.binary(Binary.Add, s1, hiScaled)
+  let expected = run f.integer(64, 365)
+  let ok = run f.compare(Predicate.Eq, total, expected)
+  run f.branchIf(ok, bOk, bFail)
+
+  f.startBlock(bOk)
+  let fortyTwo = run f.integer(32, 42)
+  run f.ret(fortyTwo)
+  f.startBlock(bFail)
+  let one32 = run f.integer(32, 1)
+  run f.ret(one32)
+  run f.finish()
+  return move f
+}
+
+test effect fn aarch64DirectVariadicCallIndirectVectorRegAndWideBitcastExecuteLive() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run aarch64IndVecWithFs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn aarch64IndVecWithFs() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  return run aarch64IndVecClaims() |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+effect fn aarch64IndVecClaims() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let fnVar = run buildAarch64VarSum()
+  let fnVec = run buildAarch64VecClassBitcast()
+  let fnMain = run buildAarch64IndirectVecMain()
+  run expectValid(&fnVar, "var_sum is valid SSA")
+  run expectValid(&fnVec, "vec_class_add is valid SSA")
+  run expectValid(&fnMain, "ind_vec main is valid SSA")
+
+  let mut f1 = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut f1.functions, run AArch64Emit.emit(&fnVar, b"var_sum", b"var_sum"))
+  let e1 = run f1.encode()
+  let mut f2 = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut f2.functions, run AArch64Emit.emit(&fnVec, b"vec_class_add", b"vec_class_add"))
+  let e2 = run f2.encode()
+  let mut f3 = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut f3.functions, run AArch64Emit.emit(&fnMain, b"main", b"main"))
+  let e3 = run f3.encode()
+
+  let assembled = run assembleThree(
+    b"var_sum", Bytes.asSlice(&e1),
+    b"vec_class_add", Bytes.asSlice(&e2),
+    b"main", Bytes.asSlice(&e3),
+  )
+  let linkOpts = DirectLinkOptions.forTarget(TargetId.Aarch64AppleDarwin)
+  let linked = run DirectLink.linkExecutable(TargetId.Aarch64AppleDarwin, Bytes.asSlice(&assembled), linkOpts)
+
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    run runNativeBinary(Bytes.asSlice(&linked), 42, b"silk-m4-indvec-", "ARM64 variadic CallIndirect + VectorRegister q0/q1 + wide Bitcast")
+  }
+}
+
+static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+  effect fn runNativeBinary(bin: &[u8], expectedExit: i32, prefix: &[u8], label: string<'static>) -> ()
+  ! OutOfMemoryError | AssertionError<'static> ? &mut FileSystem | &mut Allocator {
+    let mut proc = OsChildProcess.make()
+    let ok = match move run Effect.result(runNativeWithEnv(bin, expectedExit, prefix))
+      |> Effect.provideMut<ChildProcess>(&mut proc) {
+      Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Success {..} => true
+      Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Failure {error} => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        AssertionError<'static> a => { fail move a }
+        _ => false
+      }
+    }
+    run Testing.expect(ok, label)
+  }
+
+  effect fn runNativeWithEnv(bin: &[u8], expectedExit: i32, prefix: &[u8]) -> ()
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+    let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), prefix)
+    return run Effect.ensuring(executeNative(&root, bin, expectedExit), cleanupTempDir(&root))
+  }
+
+  effect fn executeNative(root: &Path, bin: &[u8], expectedExit: i32) -> ()
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+    let exePath = run Path.join(root, "m4_test_bin")
+    run FileSystem.writeFile(&exePath, bin)
+    run Testing.expect(run HostRename.makeExecutable(&exePath), "chmod 0755 on native binary")
+    let res = run ChildProcess.submit(&run ChildProcess.request(&exePath))
+    let code = Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+    run Testing.expect(code == expectedExit, "direct-linked ARM64 binary exited with expected code")
+  }
+}
+
+// ============================================================================
+// 3. x86-64 direct: StackSave/Restore, variadic CallIndirect (%al), x87, XMM
+//    128-bit scalar class, and volatile no-fuse guard in X86Frame.
+// ============================================================================
+
+test effect fn x86EmitStackSaveVariadicIndirectX87VectorClassAndVolatileGuard() -> ()
+! X86Unsupported | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run x86M4Claims() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn x86M4Claims() -> () ! X86Unsupported | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let ptrK = Kind.address(64)
+  let i64K = Kind.integer(64)
+  let i128K = Kind.integer(128)
+  let f64K = Kind.float(64)
+
+  // 1. StackSave + DynamicSlot + StackRestore on x86-64.
+  let mut fVla = run SsaFunction.make(b"x86_vla", 64)
+  let sz = run fVla.argument(i64K)
+  fVla.setResult(i64K)
+  let vb0 = run fVla.newBlock()
+  fVla.startBlock(vb0)
+  let sp = run fVla.stackSave()
+  let dyn = run fVla.dynamicSlot(sz, 16)
+  run fVla.store(sz, dyn, 0, 8)
+  let got = run fVla.load(i64K, dyn, 0, 8)
+  run fVla.stackRestore(sp)
+  run fVla.ret(got)
+  run fVla.finish()
+  run expectValid(&fVla, "x86_vla is valid SSA")
+  let vlaFrame = run X86Frame.plan(&fVla, Level.Speed)
+  run Testing.expect(vlaFrame.hasDynamicSlot, "X86Frame sets hasDynamicSlot for StackSave/StackRestore")
+  let emittedVla = run X86Emit.emit(&fVla, b"x86_vla", b"x86_vla", Level.Speed)
+  run Testing.expect(Bytes.length(&emittedVla.code) > usize.ZERO, "X86Emit emits StackSave/StackRestore cleanly")
+
+  // 2. Variadic CallIndirect with 2 f64 variadic args -> sets `eax = 2` (`B8 02 00 00 00`) and `call r11` (`41 FF D3`).
+  let mut fIndVar = run SsaFunction.make(b"x86_ind_var", 64)
+  let fnPtr = run fIndVar.argument(ptrK)
+  let a0 = run fIndVar.argument(i64K)
+  let fp0 = run fIndVar.argument(f64K)
+  let fp1 = run fIndVar.argument(f64K)
+  fIndVar.setResult(i64K)
+  let iv0 = run fIndVar.newBlock()
+  fIndVar.startBlock(iv0)
+  let ivAbi = run fIndVar.addCallAbi(CallingConvention.C, AbiExtension.None, &[ParameterAbi.plain()])
+  let ivRes = run fIndVar.callIndirectVariadicWithAbi(fnPtr, &[a0], &[fp0, fp1], i64K, Kind.unit(), ivAbi)
+  run fIndVar.ret(ivRes)
+  run fIndVar.finish()
+  run expectValid(&fIndVar, "x86_ind_var is valid SSA")
+  let emittedIndVar = run X86Emit.emit(&fIndVar, b"x86_ind_var", b"x86_ind_var", Level.None)
+  let ivCode = Bytes.asSlice(&emittedIndVar.code)
+  run Testing.expect(
+    containsSeq5(ivCode, 0xB8, 0x02, 0x00, 0x00, 0x00) && containsSeq3(ivCode, 0x41, 0xFF, 0xD3),
+    "X86Emit variadic CallIndirect sets %eax = XMM arg count (2) and calls via r11 (41 FF D3)",
+  )
+
+  // 3. x87 return class: callee emits `fld tbyte ptr` (`0xDB /5`), caller emits `fstp tbyte ptr` (`0xDB /7`).
+  let mut fX87Ret = run SsaFunction.make(b"x86_x87_ret", 64)
+  fX87Ret.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  fX87Ret.setResult(i128K)
+  fX87Ret.setResultClass(AbiValueClass.X87)
+  let xPtr = run fX87Ret.argument(ptrK)
+  let xr0 = run fX87Ret.newBlock()
+  fX87Ret.startBlock(xr0)
+  let ld80 = run fX87Ret.load(i128K, xPtr, 0, 16)
+  run fX87Ret.ret(ld80)
+  run fX87Ret.finish()
+  run expectValid(&fX87Ret, "x86_x87_ret is valid SSA")
+  let emittedX87Ret = run X86Emit.emit(&fX87Ret, b"x86_x87_ret", b"x86_x87_ret", Level.None)
+  run Testing.expect(containsX87OpcodeReg(Bytes.asSlice(&emittedX87Ret.code), 5),
+    "X86Emit emits fld tbyte ptr (DB /5) for AbiValueClass.X87 function return")
+
+  let mut fX87Call = run SsaFunction.make(b"x86_x87_call", 64)
+  fX87Call.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  let outPtr = run fX87Call.argument(ptrK)
+  let xc0 = run fX87Call.newBlock()
+  fX87Call.startBlock(xc0)
+  let x87Abi = run fX87Call.addCallAbiWithClass(CallingConvention.C, AbiExtension.None, AbiValueClass.X87, &[ParameterAbi.plain()])
+  let got80 = run fX87Call.callWithAbi(b"x86_x87_ret", &[outPtr], i128K, Kind.unit(), x87Abi)
+  run fX87Call.store(got80, outPtr, 0, 16)
+  run fX87Call.ret(none())
+  run fX87Call.finish()
+  run expectValid(&fX87Call, "x86_x87_call is valid SSA")
+  let emittedX87Call = run X86Emit.emit(&fX87Call, b"x86_x87_call", b"x86_x87_call", Level.None)
+  run Testing.expect(containsX87OpcodeReg(Bytes.asSlice(&emittedX87Call.code), 7),
+    "X86Emit emits fstp tbyte ptr (DB /7) for AbiValueClass.X87 call result")
+
+  // 4. 128-bit VectorRegister scalar class (`xmm0`) on x86-64 incoming param, outgoing call, and return.
+  let mut fVec128 = run SsaFunction.make(b"x86_vec128", 64)
+  fVec128.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  fVec128.setResult(i128K)
+  fVec128.setResultClass(AbiValueClass.VectorRegister)
+  let vp = run fVec128.argument(i128K)
+  fVec128.setArgumentValueClass(vp, AbiValueClass.VectorRegister)
+  let vr0 = run fVec128.newBlock()
+  fVec128.startBlock(vr0)
+  let vAbi = run fVec128.addCallAbiWithClasses(CallingConvention.C, AbiExtension.None, AbiValueClass.VectorRegister, &[ParameterAbi.plain()], &[AbiValueClass.VectorRegister])
+  let vOut = run fVec128.callWithAbi(b"ext_f128", &[vp], i128K, Kind.unit(), vAbi)
+  run fVec128.ret(vOut)
+  run fVec128.finish()
+  run expectValid(&fVec128, "x86_vec128 is valid SSA")
+  let emittedVec128 = run X86Emit.emit(&fVec128, b"x86_vec128", b"x86_vec128", Level.None)
+  let vCode = Bytes.asSlice(&emittedVec128.code)
+  run Testing.expect(
+    containsSeq3(vCode, 0x66, 0x0F, 0x7F) && containsSeq3(vCode, 0x66, 0x0F, 0x6F),
+    "X86Emit uses movdqa (xmm0) for AbiValueClass.VectorRegister 128-bit scalar params/returns",
+  )
+
+  // Pack all x86-64 functions into a valid ELF64 object to verify relocations & section assembly.
+  let mut frag = X86Fragment.make()
+  run List<X86Function>.append(&mut frag.functions, move emittedVla)
+  run List<X86Function>.append(&mut frag.functions, move emittedIndVar)
+  run List<X86Function>.append(&mut frag.functions, move emittedX87Ret)
+  run List<X86Function>.append(&mut frag.functions, move emittedX87Call)
+  run List<X86Function>.append(&mut frag.functions, move emittedVec128)
+  let encoded = run frag.encode()
+  let elf = run X86ElfObject.pack(Bytes.asSlice(&encoded))
+  let elfBytes = Bytes.asSlice(&elf)
+  run Testing.expect(elfBytes.length > 64 && elfBytes[0] == 0x7F && elfBytes[1] == 'E' && elfBytes[2] == 'L' && elfBytes[3] == 'F',
+    "X86ElfObject packs all M4 x86-64 functions cleanly into ELF64")
+
+  // 5. X86Frame does not fuse a volatile Load into a Call or a Call into a volatile Store.
+  let mut fVolFuse = run SsaFunction.make(b"x86_vol_nofuse", 64)
+  let p = run fVolFuse.argument(ptrK)
+  let vf0 = run fVolFuse.newBlock()
+  fVolFuse.startBlock(vf0)
+  let vl = run fVolFuse.loadVolatile(i64K, p, 0, 8)
+  let cRes = run fVolFuse.call(b"ext_fn", &[vl], i64K)
+  run fVolFuse.storeVolatile(cRes, p, 0, 8)
+  run fVolFuse.ret(none())
+  run fVolFuse.finish()
+  let vfFrame = run X86Frame.plan(&fVolFuse, Level.Speed)
+  let fusedLoad = List<u8>.asSlice(&vfFrame.fusedLoadBytes)
+  let fusedStore = List<u8>.asSlice(&vfFrame.fusedCallStores)
+  run Testing.expect(
+    fusedLoad[u64.toUsize(vl)] == 0 && fusedStore[u64.toUsize(cRes)] == 0,
+    "X86Frame never fuses volatile Load or volatile Store across calls",
+  )
+}
+
+// ============================================================================
+// 4. WebAssembly direct: VaStart/VaEnd + callVariadic + callIndirectVariadic +
+//    StackSave/StackRestore + legalized _BitInt(96) (live Node.js) +
+//    returns_twice Unsupported rejection.
+// ============================================================================
+
+effect fn buildWasmVarSum() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"w_var_sum", 32)
+  let i32K = Kind.integer(32)
+  let ptrK = Kind.address(32)
+  f.setCallingConvention(CallingConvention.C, true, AbiExtension.None)
+  f.setResult(i32K)
+  let fixed0 = run f.argument(i32K)
+  let b0 = run f.newBlock()
+  f.startBlock(b0)
+  let vaSlot = run f.slotOf(4, 4)
+  run f.vaStart(vaSlot)
+  let vaPtr = run f.load(ptrK, vaSlot, 0, 4)
+  let a = run f.load(i32K, vaPtr, 0, 4)
+  let b = run f.load(i32K, vaPtr, 4, 4)
+  let c = run f.load(i32K, vaPtr, 8, 4)
+  run f.vaEnd(vaSlot)
+  let two = run f.integer(32, 2)
+  let three = run f.integer(32, 3)
+  let five = run f.integer(32, 5)
+  let t1 = run f.binary(Binary.Mul, a, two)
+  let t2 = run f.binary(Binary.Mul, b, three)
+  let t3 = run f.binary(Binary.Mul, c, five)
+  let s1 = run f.binary(Binary.Add, fixed0, t1)
+  let s2 = run f.binary(Binary.Add, s1, t2)
+  let s3 = run f.binary(Binary.Add, s2, t3)
+  run f.ret(s3)
+  run f.finish()
+  return move f
+}
+
+effect fn buildWasmVlaLoop() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"w_vla_loop", 32)
+  let i32K = Kind.integer(32)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i32K)
+  let n = run f.argument(i32K)
+  let bEntry = run f.newBlock()
+  let bHead = run f.newBlock()
+  let bBody = run f.newBlock()
+  let bExit = run f.newBlock()
+
+  f.startBlock(bEntry)
+  let initSp = run f.stackSave()
+  let z = run f.integer(32, 0)
+  let one = run f.integer(32, 1)
+  let vlaBytes = run f.integer(32, 1024)
+  run f.jumpWith(bHead, &[z, z])
+
+  f.startBlock(bHead)
+  let i = run f.addParameter(bHead, i32K)
+  let acc = run f.addParameter(bHead, i32K)
+  let cond = run f.compare(Predicate.Slt, i, n)
+  run f.branchIf(cond, bBody, bExit)
+
+  f.startBlock(bBody)
+  let sp = run f.stackSave()
+  let buf = run f.dynamicSlot(vlaBytes, 16)
+  run f.store(i, buf, 0, 4)
+  run f.store(one, buf, 1020, 4)
+  let v0 = run f.load(i32K, buf, 0, 4)
+  let v1 = run f.load(i32K, buf, 1020, 4)
+  run f.stackRestore(sp)
+  let step = run f.binary(Binary.Add, v0, v1)
+  let nextAcc = run f.binary(Binary.Add, acc, step)
+  let nextI = run f.binary(Binary.Add, i, one)
+  run f.jumpWith(bHead, &[nextI, nextAcc])
+
+  f.startBlock(bExit)
+  // Verify `__stack_pointer` equals `initSp` after 200 reclaimed 1 KiB VLAs.
+  let finalSp = run f.stackSave()
+  let sameSp = run f.compare(Predicate.Eq, initSp, finalSp)
+  let neg1 = run f.integer(32, 0xFFFFFFFF)
+  let out = run f.select(sameSp, acc, neg1)
+  run f.ret(out)
+  run f.finish()
+  return move f
+}
+
+effect fn buildWasmBitInt96() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  // Computes `((_BitInt(96))-1) + 5` (must wrap at 96 bits -> `4`, upper 32 bits of i96 == 0)
+  // and `((_BitInt(96))-4) >> 1` (signed arithmetic shift right -> `-2`, low 32 bits == -2),
+  // returning `wrapLow + ashrLow` == `4 + (-2) = 2` if 96-bit masking and sign-extension are exact!
+  let mut f = run SsaFunction.make(b"w_bitint96", 32)
+  let i96K = Kind.integer(96)
+  let i32K = Kind.integer(32)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i32K)
+  let b0 = run f.newBlock()
+  f.startBlock(b0)
+  // All 96 bits set: low = 0xFFFFFFFF_FFFFFFFF, high = 0x00000000_FFFFFFFF.
+  let negOne96 = run f.exactConstant(i96K, u64.MAX, 0xFFFFFFFF)
+  let five96 = run f.exactConstant(i96K, 5, 0)
+  let wrapped = run f.binary(Binary.Add, negOne96, five96)
+  // Store and reload through a 12-byte stack slot to exercise exact 8B+4B load/store decomposition.
+  let slot = run f.slotOf(12, 4)
+  run f.store(wrapped, slot, 0, 4)
+  let reloaded = run f.load(i96K, slot, 0, 4)
+  // Check that high bits (above bit 64) are zero (did NOT carry into bit 96!).
+  let four96 = run f.exactConstant(i96K, 4, 0)
+  let wrapEq = run f.compare(Predicate.Eq, reloaded, four96)
+
+  // Signed right shift of -4 in i96 (`low = -4`, `high = 0xFFFFFFFF`) by 1 -> -2 (`low = -2`, `high = 0xFFFFFFFF`).
+  let negFour96 = run f.exactConstant(i96K, 0xFFFFFFFFFFFFFFFC, 0xFFFFFFFF)
+  let one96 = run f.exactConstant(i96K, 1, 0)
+  let shifted = run f.binary(Binary.AShr, negFour96, one96)
+  let negTwo96 = run f.exactConstant(i96K, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFF)
+  let ashrEq = run f.compare(Predicate.Eq, shifted, negTwo96)
+
+  // Signed comparison: -4 < +4 must be true under 96-bit signed semantics!
+  let sltOk = run f.compare(Predicate.Slt, negFour96, four96)
+
+  let ok0 = run f.binary(Binary.And, wrapEq, ashrEq)
+  let okAll = run f.binary(Binary.And, ok0, sltOk)
+  let c10 = run f.integer(32, 10)
+  let c0 = run f.integer(32, 0)
+  let res = run f.select(okAll, c10, c0)
+  run f.ret(res)
+  run f.finish()
+  return move f
+}
+
+effect fn buildWasmMain() -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"main", 32)
+  let i32K = Kind.integer(32)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  f.setResult(i32K)
+  let b0 = run f.newBlock()
+  let bOk = run f.newBlock()
+  let bFail = run f.newBlock()
+  f.startBlock(b0)
+
+  let c10 = run f.integer(32, 10)
+  let c3 = run f.integer(32, 3)
+  let c4 = run f.integer(32, 4)
+  let c5 = run f.integer(32, 5)
+  // Direct variadic call: 10 + 3*2 + 4*3 + 5*5 = 53.
+  let directVar = run f.callVariadic(b"w_var_sum", &[c10], &[c3, c4, c5], i32K)
+  // Indirect variadic call: 10 + 5*2 + 4*3 + 3*5 = 47.
+  let fnPtr = run f.symbolAddress(b"w_var_sum", 0, false)
+  let indVar = run f.callIndirectVariadic(fnPtr, &[c10], &[c5, c4, c3], i32K)
+  // VLA loop (200 * 1 KiB = 200 KiB on 64 KiB stack): sum_{i=0..199}(i + 1) = 20100.
+  let c200 = run f.integer(32, 200)
+  let vlaRes = run f.call(b"w_vla_loop", &[c200], i32K)
+  // Legalized _BitInt(96): returns 10.
+  let biRes = run f.call(b"w_bitint96", &[], i32K)
+
+  // Check each component independently so any failure code pinpoints the exact component:
+  // bit 0 = directVar != 53, bit 1 = indVar != 47, bit 2 = vlaRes != 20100, bit 3 = biRes != 10.
+  let e53 = run f.integer(32, 53)
+  let e47 = run f.integer(32, 47)
+  let e20100 = run f.integer(32, 20100)
+  let e10 = run f.integer(32, 10)
+  let b1 = run f.integer(32, 1)
+  let b2 = run f.integer(32, 2)
+  let b4 = run f.integer(32, 4)
+  let b8 = run f.integer(32, 8)
+  let z32 = run f.integer(32, 0)
+  let eq0 = run f.compare(Predicate.Eq, directVar, e53)
+  let eq1 = run f.compare(Predicate.Eq, indVar, e47)
+  let eq2 = run f.compare(Predicate.Eq, vlaRes, e20100)
+  let eq3 = run f.compare(Predicate.Eq, biRes, e10)
+  let m0 = run f.select(eq0, z32, b1)
+  let m1 = run f.select(eq1, z32, b2)
+  let m2 = run f.select(eq2, z32, b4)
+  let m3 = run f.select(eq3, z32, b8)
+  let f01 = run f.binary(Binary.Or, m0, m1)
+  let f23 = run f.binary(Binary.Or, m2, m3)
+  let failMask = run f.binary(Binary.Or, f01, f23)
+  let ok = run f.compare(Predicate.Eq, failMask, z32)
+  run f.branchIf(ok, bOk, bFail)
+
+  f.startBlock(bOk)
+  let fortyTwo = run f.integer(32, 42)
+  run f.ret(fortyTwo)
+  f.startBlock(bFail)
+  let base = run f.integer(32, 100)
+  let failCode = run f.binary(Binary.Add, base, failMask)
+  run f.ret(failCode)
+  run f.finish()
+  return move f
+}
+
+test effect fn wasmDirectVaStartVariadicIndirectStackSaveLegalizedI96AndReturnsTwiceReject() -> ()
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run wasmM4WithFs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn wasmM4WithFs() -> ()
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  return run wasmM4Claims() |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+effect fn wasmM4Claims() -> ()
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  // 1. Direct Wasm rejects `returns_twice` calls with `Unsupported`.
+  let mut rtFn = run SsaFunction.make(b"w_setjmp_reject", 32)
+  let i32K = Kind.integer(32)
+  let ptrK = Kind.address(32)
+  let env = run rtFn.argument(ptrK)
+  rtFn.setResult(i32K)
+  let rtb = run rtFn.newBlock()
+  rtFn.startBlock(rtb)
+  let r = run rtFn.callReturnsTwice(b"setjmp", &[env], i32K)
+  run rtFn.ret(r)
+  run rtFn.finish()
+  let rtRejected = match move run Effect.result(WasmEmission.emit(&rtFn, false, false, false)) {
+    Result<WasmTranslated, WasmUnsupported | OutOfMemoryError>.Success {..} => false
+    Result<WasmTranslated, WasmUnsupported | OutOfMemoryError>.Failure {error} => match move error {
+      WasmUnsupported _ => true
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run Testing.expect(rtRejected, "WasmEmission rejects functions with returns_twice calls cleanly")
+
+  // 2. Build, legalize, emit, direct-link, and execute live in Node.js.
+  let fnVar = run buildWasmVarSum()
+  let fnVla = run buildWasmVlaLoop()
+  let mut fnBi96 = run buildWasmBitInt96()
+  let fnMain = run buildWasmMain()
+  run expectValid(&fnVar, "w_var_sum is valid SSA")
+  run expectValid(&fnVla, "w_vla_loop is valid SSA")
+  run expectValid(&fnBi96, "w_bitint96 pre-legalize is valid SSA")
+  run expectValid(&fnMain, "w_main is valid SSA")
+
+  drop run SsaLegalize.legalize(&mut fnBi96, LegalizeOptions.forTarget(true))
+  run expectValid(&fnBi96, "w_bitint96 post-legalize is valid SSA")
+
+  let mut f1 = WasmFragment.make()
+  run List<WasmFunction>.append(&mut f1.functions, WasmFunction {
+    body: run WasmEmission.emit(&fnVar, false, true, false),
+    exported: Bytes.make(),
+  })
+  let e1 = run f1.encode()
+
+  let mut f2 = WasmFragment.make()
+  run List<WasmFunction>.append(&mut f2.functions, WasmFunction {
+    body: run WasmEmission.emit(&fnVla, false, true, false),
+    exported: Bytes.make(),
+  })
+  let e2 = run f2.encode()
+
+  let mut f3 = WasmFragment.make()
+  run List<WasmFunction>.append(&mut f3.functions, WasmFunction {
+    body: run WasmEmission.emit(&fnBi96, false, true, false),
+    exported: Bytes.make(),
+  })
+  let e3 = run f3.encode()
+
+  let mut f4 = WasmFragment.make()
+  run List<WasmFunction>.append(&mut f4.functions, WasmFunction {
+    body: run WasmEmission.emit(&fnMain, false, true, false),
+    exported: run Bytes.copy(b"main"),
+  })
+  let e4 = run f4.encode()
+
+  let assembled = run assembleFour(
+    b"w_var_sum", Bytes.asSlice(&e1),
+    b"w_vla_loop", Bytes.asSlice(&e2),
+    b"w_bitint96", Bytes.asSlice(&e3),
+    b"main", Bytes.asSlice(&e4),
+  )
+  let mut linkOpts = DirectLinkOptions.forTarget(TargetId.Wasm32UnknownUnknown)
+  linkOpts.named = true
+  let linked = run DirectLink.linkExecutable(TargetId.Wasm32UnknownUnknown, Bytes.asSlice(&assembled), linkOpts)
+  let wasmBytes = Bytes.asSlice(&linked)
+  run Testing.expect(
+    wasmBytes.length > 16
+      && wasmBytes[0] == 0 && wasmBytes[1] == 97 && wasmBytes[2] == 115 && wasmBytes[3] == 109,
+    "DirectLink.linkExecutable emits valid WebAssembly binary for M4 tests",
+  )
+
+  run runWasmInNode(wasmBytes)
+}
+
+effect fn findNodeBinary() -> Option<Path> ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+  let mut at = usize.ZERO
+  while at < candidates.length {
+    let candidate = run Path.make(candidates[at])
+    if run FileSystem.exists(&candidate) {
+      return Option<Path>.some(move candidate)
+    }
+    at = at + usize.ONE
+  }
+  return Option<Path>.none()
+}
+
+effect fn runWasmInNode(wasmBytes: &[u8]) -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut FileSystem | &mut Allocator {
+  let mut proc = OsChildProcess.make()
+  let ok = match move run Effect.result(runWasmWithEnv(wasmBytes))
+    |> Effect.provideMut<ChildProcess>(&mut proc) {
+    Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Success {..} => true
+    Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Failure {error} => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      AssertionError<'static> a => { fail move a }
+      _ => false
+    }
+  }
+  run Testing.expect(ok, "Node.js live execution of M4 wasm32 module (VaStart, variadic CallIndirect, StackSave/Restore, legalized _BitInt(96))")
+}
+
+effect fn runWasmWithEnv(wasmBytes: &[u8]) -> ()
+! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-m4-wasm-")
+  return run Effect.ensuring(executeWasm(&root, wasmBytes), cleanupTempDir(&root))
+}
+
+effect fn executeWasm(root: &Path, wasmBytes: &[u8]) -> ()
+! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let nodePath = match move run findNodeBinary() {
+    Option<Path>.Some {value} => move value
+    Option<Path>.None => { return () }
+  }
+  let wasmPath = run Path.join(root, "m4_direct.wasm")
+  run FileSystem.writeFile(&wasmPath, wasmBytes)
+  let runner = run Path.join(root, "run.mjs")
+  let script = b"import fs from 'node:fs'; const bytes = fs.readFileSync(process.argv[2]); const { instance } = await WebAssembly.instantiate(bytes); process.exit(instance.exports.main());\n"
+  run FileSystem.writeFile(&runner, script)
+
+  let mut req = run ChildProcess.request(&nodePath)
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&runner))
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&wasmPath))
+  let res = run ChildProcess.submit(&req)
+  let code = Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+  run Testing.expect(code != 1, "Node.js wasm32 instantiation/runtime did not throw (exit 1)")
+  if code >= 100 {
+    let mask = code - 100
+    run Testing.expect((mask & 1) == 0, "wasm direct callVariadic + VaStart returned 53")
+    run Testing.expect((mask & 2) == 0, "wasm callIndirectVariadic + VaStart returned 47")
+    run Testing.expect((mask & 4) == 0, "wasm StackSave/DynamicSlot/StackRestore 200 KiB VLA loop returned 20100 with intact sp")
+    run Testing.expect((mask & 8) == 0, "wasm SsaLegalize _BitInt(96) wraparound/load-store/ashr/slt returned 10")
+  }
+  run Testing.expect(code == 42, "Node.js wasm32 execution returned 42")
+}
