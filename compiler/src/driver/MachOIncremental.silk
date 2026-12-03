@@ -2,40 +2,43 @@
 //! (`MachOIncremental`).
 //!
 //! # When to use
-//! Call [`linkOrPatch`] in dev and test builds of pure-Silk Apple Silicon executables (`--backend
-//! direct`, `--optimization none`). On the initial build, [`MachOLink.linkWithOptions`] emits an
-//! incremental-ready `MH_EXECUTE` binary with 12-byte fixed Silk call thunks, padded function
-//! slots, `__TEXT,__text`/`__TEXT,__const`/`__DATA,__data` headroom, pre-allocated
-//! `LC_DYLD_CHAINED_FIXUPS` page-start slots covering all `__DATA` headroom pages, pure-Silk
-//! ad-hoc SHA-256 `LC_CODE_SIGNATURE`, and a compact `<output>.machostate` v3 sidecar.
+//! Call [`linkOrPatchNative`] (or [`linkOrPatch`] for pure-Silk links) in dev and test builds of
+//! Apple Silicon executables (`--backend direct`, `--optimization none`). On the initial build,
+//! [`MachOLink.linkWithOptions`] / [`MachOLink.linkPrepared`] emits an incremental-ready
+//! `MH_EXECUTE` binary with 12-byte fixed Silk call thunks, padded function slots, bounded
+//! `__TEXT,__text`/`__TEXT,__const`/`__DATA,__data` headroom, pre-allocated
+//! `LC_DYLD_CHAINED_FIXUPS` page-start slots covering all `__DATA` headroom pages, compact-unwind
+//! headroom coverage, incremental-ready `__DWARF` sections, pure-Silk ad-hoc SHA-256
+//! `LC_CODE_SIGNATURE`, and an atomically written `<output>.machostate` v4 (`SILKMCH4`) two-section
+//! sidecar (checksummed Header + checksummed Body).
 //!
 //! # Details
 //! On subsequent rebuilds:
-//! - Raw `AArch64Object` (`\0a64`) chunks are scanned and hashed with 128-bit SipHash-1-3 without
-//!   decoding; unchanged chunks are skipped in `O(dirty)` time.
-//! - If 0 chunks and 0 options changed, linking returns [`LinkMode.Skipped`] with zero file writes.
-//! - If only Silk functions or supported static data objects changed (same-size/padded rewrites,
-//!   grown functions relocated into `__text` headroom with 12-byte thunk updates, moved private
-//!   `<fn>.constant.<N>` objects, new bump-allocated `__DATA` pointer-bearing objects threaded
-//!   into `LC_DYLD_CHAINED_FIXUPS`, removed ordinary functions, or in-place `silk_seen` updates),
-//!   [`MachOIncremental`] creates an APFS CoW clone (`clonefile`), `pwrite`s ONLY the dirty byte
-//!   ranges, recomputes ONLY the dirty 4 KB SHA-256 page hashes inside `LC_CODE_SIGNATURE`, sets
-//!   mode `0755`, and atomically renames the fresh vnode over `output`.
-//! - Never mutates an already-executed Mach-O inode in place, preventing XNU per-vnode
-//!   code-signature cache kills (`SIGKILL` / `Killed: 9`) on Apple Silicon.
-//! - Falls back transparently to a clean full [`MachOLink.linkWithOptions`] build whenever
-//!   headroom, thunk slots, TLS, dynamic imports, or debug options require layout changes.
+//! - Only the compact `SILKMCH4` Header is decoded first to validate options, binary size,
+//!   `CodeDirectory` hash, on-disk `NativeManifest` (`resolvedFiles` + `absentProbes`), raw chunk
+//!   hashes, and `DebugLineMap` fingerprint; zero-edit rebuilds return [`LinkMode.Skipped`] without
+//!   decoding the sidecar Body or calling [`MachOResolve.prepare`].
+//! - For dirty rebuilds, only changed `\0a64` chunks are decoded and checked against exact
+//!   dirty-only soundness Gates 1-8 (including post-coalescing `pinnedBody`, `nativeReferenced`,
+//!   mixed compact-unwind invariance, and bounded incremental `__DWARF` patching).
+//! - Before writing any patch bytes, every touched 4 KiB page is verified against its existing
+//!   `CodeDirectory` hash slot (`HostRename.PatchSignedResult.PageMismatch` falls back cleanly to a
+//!   full link).
+//! - Under `SILK_CACHE_VERIFY=1`, [`verifyLinkOrPatchNative`] classifies sidecar corruption,
+//!   verifies every 4 KiB page of the existing binary's `CodeDirectory`, runs a read-only dry-run
+//!   decision, always performs a fresh full link, and checks `preparedFingerprint` and `rpaths`.
 
 import backend.AArch64Encode
 import backend.AArch64Object
 import backend.AArch64Object {Function, Object, Pointer as ObjectPointer, RelocationKind, RodataJumpEntry}
+import driver.CacheVerify {VerifyReport}
 import driver.HostRename
-import driver.HostRename {FilePatch}
+import driver.HostRename {FilePatch, PatchSignedResult}
+import driver.MachODebug
 import driver.MachODebug {DebugLineMap}
 import driver.MachOInput
 import driver.MachOInput {LinkError}
 import driver.MachOLink
-import driver.MachOResolve {Prepared}
 import driver.MachOLink {
   IncFreeBlock,
   IncFuncRecord,
@@ -44,6 +47,9 @@ import driver.MachOLink {
   IncrementalState,
   LinkOptions,
 }
+import driver.MachOResolve
+import driver.MachOResolve {NativeManifest, Prepared, ResolvedFile}
+import driver.NativeLinkInput {NativeLinkInput}
 import semantic.ContentHash {ContentHash}
 import semantic.InternIndex {InternIndex}
 import silk.collections.bytes {Bytes}
@@ -54,32 +60,84 @@ import silk.core.option {Option}
 import silk.core.ownership {Copy}
 import silk.core.result {Result}
 import silk.crypto.sha2 {Sha256}
+import silk.io.writer {WriterError}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.i64
-import silk.num.u64
 import silk.num.u32
+import silk.num.u64
 import silk.num.u8
 import silk.num.usize
-import silk.system.filesystem {DirectoryInfo, FileError, FileInfo, FileSystem, Path}
+import silk.system.filesystem {AtomicWriteError, DirectoryInfo, FileError, FileInfo, FileSystem, Path}
 
-/// How [`linkOrPatch`] satisfied a macOS ARM64 direct link request.
+/// How [`linkOrPatch`] or [`linkOrPatchNative`] satisfied a macOS ARM64 direct link request.
 pub enum LinkMode {
   /// Output binary and `.machostate` sidecar were already up to date (zero bytes written).
   Skipped,
-  /// Only dirty code/data pages and dirty 4 KB SHA-256 signature hashes were patched via APFS CoW clone + atomic rename.
+  /// Only dirty code/data/DWARF pages and dirty 4 KiB SHA-256 signature hashes were patched via CoW clone + atomic rename.
   Patched,
-  /// Performed a full [`MachOLink.linkWithOptions`] build and wrote fresh incremental layout state.
+  /// Performed a full [`MachOLink.linkWithOptions`] / [`MachOLink.linkPrepared`] build and wrote fresh `SILKMCH4` state.
   Full,
 }
 
-/// Summary returned by [`linkOrPatch`].
+/// Summary returned by [`linkOrPatch`], [`linkOrPatchPrepared`], and [`linkOrPatchNative`].
 pub struct IncrementalResult {
   /// Which link path ran (`Skipped`, `Patched`, or `Full`).
   pub mode: LinkMode,
-  /// Number of Silk functions patched (non-zero when `mode == LinkMode.Patched`).
+  /// Number of Silk functions patched (or debug-patched when `mode == LinkMode.Patched`).
   pub patchedCount: usize,
+  /// True when the pre-resolution fast path satisfied a native/SDK link without calling [`MachOResolve.prepare`].
+  pub skippedNativeResolve: bool,
 }
 impl Copy for IncrementalResult {}
+
+/// Explicit classification of decoding a `<output>.machostate` (`SILKMCH4`) sidecar.
+pub union StateDecode {
+  /// Valid `SILKMCH4` Header and Body with verified SHA-256 checksums and bounds.
+  Ok {
+    /// Decoded incremental state.
+    pub state: IncrementalState,
+  },
+  /// Sidecar file does not exist.
+  Absent,
+  /// Sidecar uses an older/newer recognized `SILKMCH*` version that is benignly stale.
+  Stale,
+  /// Sidecar is truncated, malformed, out-of-bounds, or failed its Header or Body SHA-256 checksum.
+  Corrupt {
+    /// Machine-readable corruption detail.
+    pub detail: Bytes,
+  },
+}
+
+/// Compact Header section of a `SILKMCH4` sidecar, decoded without reading or parsing the Body.
+struct SidecarHeader {
+  inputsHashHigh: u64,
+  inputsHashLow: u64,
+  debugMapHashHigh: u64,
+  debugMapHashLow: u64,
+  preparedFingerprintHigh: u64,
+  preparedFingerprintLow: u64,
+  resolutionFingerprintHigh: u64,
+  resolutionFingerprintLow: u64,
+  binarySize: u64,
+  cdHash: [u8; 32],
+  csDataOff: u64,
+  csHashTableFileOff: u64,
+  csPageCount: u64,
+  mixed: bool,
+  rpaths: List<Bytes>,
+  chunkHashHigh: List<u64>,
+  chunkHashLow: List<u64>,
+  manifest: NativeManifest,
+  bodyOffset: usize,
+  bodyLen: usize,
+  bodyChecksum: [u8; 32],
+}
+
+union HeaderDecode {
+  Ok { header: SidecarHeader },
+  Stale,
+  Corrupt { detail: Bytes },
+}
 
 struct PendingPtrObj {
   objInIdx: usize,
@@ -97,6 +155,18 @@ struct PtrFixupWork {
 }
 impl Copy for PtrFixupWork {}
 
+struct ChunkSpan {
+  offset: usize,
+  length: usize,
+}
+impl Copy for ChunkSpan {}
+
+struct DryRunDecision {
+  mode: LinkMode,
+  preparedFingerprint: ContentHash,
+  rpaths: List<Bytes>,
+}
+
 fn pageSize() -> u64 { return 16384 }
 
 // ---- Byte & Hash Utilities ----
@@ -106,6 +176,16 @@ fn sameBytes(a: &[u8], b: &[u8]) -> bool {
   let mut i = usize.ZERO
   while i < a.length {
     if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn sameRpaths(a: &[Bytes], b: &[Bytes]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if !sameBytes(Bytes.asSlice(&a[i]), Bytes.asSlice(&b[i])) { return false }
     i = i + usize.ONE
   }
   return true
@@ -174,6 +254,16 @@ fn readU64Le(data: &[u8], at: usize) -> u64 {
   return readU32Le(data, at) | u64.shiftLeft(readU32Le(data, at + 4), 32)
 }
 
+effect fn copyBytesList(items: &[Bytes]) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let mut out = run List<Bytes>.makeWithCapacity(items.length)
+  let mut i = usize.ZERO
+  while i < items.length {
+    run List<Bytes>.append(&mut out, run Bytes.copy(Bytes.asSlice(&items[i])))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
 effect fn collectChunkHashes(
   fragments: &[u8],
   outHigh: &mut List<u64>,
@@ -214,6 +304,18 @@ fn readU64Field(data: &[u8], pos: &mut usize) -> Option<u64> {
   return Option<u64>.some(v)
 }
 
+fn readDigest32(data: &[u8], pos: &mut usize) -> Option<[u8; 32]> {
+  if pos.* + 32 > data.length { return Option<[u8; 32]>.none() }
+  let mut out: [u8; 32] = [0; 32]
+  let mut i = usize.ZERO
+  while i < 32 {
+    out[i] = data[pos.* + i]
+    i = i + usize.ONE
+  }
+  pos.* = pos.* + 32
+  return Option<[u8; 32]>.some(out)
+}
+
 fn sortPtrFixupWork(items: &mut [PtrFixupWork]) -> () {
   let mut a = usize.ONE
   while a < items.length {
@@ -228,7 +330,7 @@ fn sortPtrFixupWork(items: &mut [PtrFixupWork]) -> () {
   }
 }
 
-// ---- Sidecar `<output>.machostate` v3 Path & Serialization ----
+// ---- Sidecar `<output>.machostate` v4 (`SILKMCH4`) Two-Section Serialization ----
 
 /// Returns the sidecar incremental linker state path `<output>.machostate`.
 pub effect fn statePathFor(output: &Path) -> Path ! FileError | OutOfMemoryError ? &mut Allocator {
@@ -237,262 +339,570 @@ pub effect fn statePathFor(output: &Path) -> Path ! FileError | OutOfMemoryError
   return run Path.fromBytes(Bytes.asSlice(&p))
 }
 
-/// Serializes an [`IncrementalState`] to its compact binary `<output>.machostate` v3 format.
+effect fn writeStateAtomic(statePath: &Path, data: &[u8]) -> ()
+! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  match move run Effect.result(
+    FileSystem.writeFileAtomic(statePath, data, FileSystem.replaceExisting(), FileSystem.buffered()),
+  ) {
+    Result<(), AtomicWriteError>.Success {..} => {}
+    Result<(), AtomicWriteError>.Failure {error} => { fail move error.cause }
+  }
+}
+
+/// Serializes an [`IncrementalState`] to its two-section `<output>.machostate` v4 (`SILKMCH4`)
+/// format with independent SHA-256 checksums for Header and Body.
 pub effect fn encodeState(st: &IncrementalState) -> Bytes ! OutOfMemoryError ? &mut Allocator {
-  let mut out = Bytes.make()
-  run Bytes.append(&mut out, b"SILKMCH3")
-  run AArch64Encode.u32Le(&mut out, 3)
-  run Bytes.append(&mut out, &st.cdHash)
-  run AArch64Encode.u64Le(&mut out, st.symbolHashHigh)
-  run AArch64Encode.u64Le(&mut out, st.symbolHashLow)
-  run AArch64Encode.u64Le(&mut out, st.inputsHashHigh)
-  run AArch64Encode.u64Le(&mut out, st.inputsHashLow)
-  run AArch64Encode.u64Le(&mut out, st.binarySize)
-  run AArch64Encode.u64Le(&mut out, st.thunksVaddr)
-  run AArch64Encode.u64Le(&mut out, st.thunksFileOff)
-  run AArch64Encode.u64Le(&mut out, st.thunksCount)
-  run AArch64Encode.u64Le(&mut out, st.thunksCap)
-  run AArch64Encode.u64Le(&mut out, st.textCursorVaddr)
-  run AArch64Encode.u64Le(&mut out, st.textCursorFileOff)
-  run AArch64Encode.u64Le(&mut out, st.textLimitVaddr)
-  run AArch64Encode.u64Le(&mut out, st.constCursorVaddr)
-  run AArch64Encode.u64Le(&mut out, st.constCursorFileOff)
-  run AArch64Encode.u64Le(&mut out, st.constLimitVaddr)
-  run AArch64Encode.u64Le(&mut out, st.dataCursorVaddr)
-  run AArch64Encode.u64Le(&mut out, st.dataCursorFileOff)
-  run AArch64Encode.u64Le(&mut out, st.dataLimitVaddr)
-  run AArch64Encode.u64Le(&mut out, st.dataSegVmAddr)
-  run AArch64Encode.u64Le(&mut out, st.dataSegFileOff)
-  run AArch64Encode.u64Le(&mut out, st.dataSegPageCount)
-  run AArch64Encode.u64Le(&mut out, st.chainedDataPageStartsFileOff)
-  run AArch64Encode.u64Le(&mut out, st.csDataOff)
-  run AArch64Encode.u64Le(&mut out, st.csHashTableFileOff)
-  run AArch64Encode.u64Le(&mut out, st.csPageCount)
+  // 1. Serialize Header payload.
+  let mut hdr = Bytes.make()
+  run AArch64Encode.u64Le(&mut hdr, st.inputsHashHigh)
+  run AArch64Encode.u64Le(&mut hdr, st.inputsHashLow)
+  run AArch64Encode.u64Le(&mut hdr, st.debugMapHashHigh)
+  run AArch64Encode.u64Le(&mut hdr, st.debugMapHashLow)
+  run AArch64Encode.u64Le(&mut hdr, st.preparedFingerprintHigh)
+  run AArch64Encode.u64Le(&mut hdr, st.preparedFingerprintLow)
+  run AArch64Encode.u64Le(&mut hdr, st.resolutionFingerprintHigh)
+  run AArch64Encode.u64Le(&mut hdr, st.resolutionFingerprintLow)
+  run AArch64Encode.u64Le(&mut hdr, st.binarySize)
+  run Bytes.append(&mut hdr, &st.cdHash)
+  run AArch64Encode.u64Le(&mut hdr, st.csDataOff)
+  run AArch64Encode.u64Le(&mut hdr, st.csHashTableFileOff)
+  run AArch64Encode.u64Le(&mut hdr, st.csPageCount)
+  run AArch64Encode.byte(&mut hdr, if st.mixed { 1 } else { 0 })
 
-  let funcs = List<IncFuncRecord>.asSlice(&st.funcs)
-  run AArch64Encode.u64Le(&mut out, usize.toU64(funcs.length))
+  let rpaths = List<Bytes>.asSlice(&st.rpaths)
+  run AArch64Encode.u64Le(&mut hdr, usize.toU64(rpaths.length))
   let mut i = usize.ZERO
-  while i < funcs.length {
-    let f = &funcs[i]
-    run writeLenBytes(&mut out, Bytes.asSlice(&f.symbol))
-    run writeLenBytes(&mut out, Bytes.asSlice(&f.exported))
-    run AArch64Encode.u64Le(&mut out, f.digestHigh)
-    run AArch64Encode.u64Le(&mut out, f.digestLow)
-    run AArch64Encode.u64Le(&mut out, f.bodyVaddr)
-    run AArch64Encode.u64Le(&mut out, f.bodyFileOff)
-    run AArch64Encode.u64Le(&mut out, f.bodySize)
-    run AArch64Encode.u64Le(&mut out, f.bodyCap)
-    run AArch64Encode.u64Le(&mut out, usize.toU64(f.thunkSlot))
-    run AArch64Encode.u64Le(&mut out, f.rodataVaddr)
-    run AArch64Encode.u64Le(&mut out, f.rodataFileOff)
-    run AArch64Encode.u64Le(&mut out, f.rodataSize)
-    run AArch64Encode.u64Le(&mut out, f.rodataCap)
-    run AArch64Encode.u64Le(&mut out, f.silkFrameFileOff)
-    run AArch64Encode.u64Le(&mut out, f.silkFrameNextStride)
-    run AArch64Encode.u64Le(&mut out, f.symtabValueFileOff)
-    i = i + usize.ONE
-  }
-
-  let objs = List<IncObjRecord>.asSlice(&st.objs)
-  run AArch64Encode.u64Le(&mut out, usize.toU64(objs.length))
-  i = usize.ZERO
-  while i < objs.length {
-    let o = &objs[i]
-    run writeLenBytes(&mut out, Bytes.asSlice(&o.symbol))
-    run AArch64Encode.u64Le(&mut out, o.digestHigh)
-    run AArch64Encode.u64Le(&mut out, o.digestLow)
-    run AArch64Encode.u64Le(&mut out, o.vaddr)
-    run AArch64Encode.u64Le(&mut out, o.fileOff)
-    run AArch64Encode.u64Le(&mut out, o.size)
-    let mut flags: u8 = 0
-    if o.isTls { flags = u8.bitOr(flags, 1) }
-    if o.isFramed { flags = u8.bitOr(flags, 2) }
-    if o.isSeen { flags = u8.bitOr(flags, 4) }
-    if o.hasPointers { flags = u8.bitOr(flags, 8) }
-    if o.isConst { flags = u8.bitOr(flags, 16) }
-    run AArch64Encode.byte(&mut out, flags)
-    i = i + usize.ONE
-  }
-
-  let globs = List<IncGlobalRecord>.asSlice(&st.globals)
-  run AArch64Encode.u64Le(&mut out, usize.toU64(globs.length))
-  i = usize.ZERO
-  while i < globs.length {
-    let g = &globs[i]
-    run writeLenBytes(&mut out, Bytes.asSlice(&g.name))
-    run AArch64Encode.u64Le(&mut out, g.vaddr)
-    run AArch64Encode.u64Le(&mut out, g.gotSlotVaddr)
-    run AArch64Encode.u64Le(&mut out, g.stubVaddr)
-    run AArch64Encode.u64Le(&mut out, g.tlvpSlotVaddr)
-    run AArch64Encode.u64Le(&mut out, g.bindOrdinal)
-    let mut gFlags: u8 = 0
-    if g.isDynamic { gFlags = u8.bitOr(gFlags, 1) }
-    if g.isTls { gFlags = u8.bitOr(gFlags, 2) }
-    run AArch64Encode.byte(&mut out, gFlags)
-    i = i + usize.ONE
-  }
-
-  let tf = List<IncFreeBlock>.asSlice(&st.textFreeList)
-  run AArch64Encode.u64Le(&mut out, usize.toU64(tf.length))
-  i = usize.ZERO
-  while i < tf.length {
-    run AArch64Encode.u64Le(&mut out, tf[i].vaddr)
-    run AArch64Encode.u64Le(&mut out, tf[i].fileOff)
-    run AArch64Encode.u64Le(&mut out, tf[i].cap)
-    i = i + usize.ONE
-  }
-
-  let cf = List<IncFreeBlock>.asSlice(&st.constFreeList)
-  run AArch64Encode.u64Le(&mut out, usize.toU64(cf.length))
-  i = usize.ZERO
-  while i < cf.length {
-    run AArch64Encode.u64Le(&mut out, cf[i].vaddr)
-    run AArch64Encode.u64Le(&mut out, cf[i].fileOff)
-    run AArch64Encode.u64Le(&mut out, cf[i].cap)
+  while i < rpaths.length {
+    run writeLenBytes(&mut hdr, Bytes.asSlice(&rpaths[i]))
     i = i + usize.ONE
   }
 
   let chHigh = List<u64>.asSlice(&st.chunkHashHigh)
   let chLow = List<u64>.asSlice(&st.chunkHashLow)
   let chCount = if chHigh.length < chLow.length { chHigh.length } else { chLow.length }
-  run AArch64Encode.u64Le(&mut out, usize.toU64(chCount))
+  run AArch64Encode.u64Le(&mut hdr, usize.toU64(chCount))
   i = usize.ZERO
   while i < chCount {
-    run AArch64Encode.u64Le(&mut out, chHigh[i])
-    run AArch64Encode.u64Le(&mut out, chLow[i])
+    run AArch64Encode.u64Le(&mut hdr, chHigh[i])
+    run AArch64Encode.u64Le(&mut hdr, chLow[i])
+    i = i + usize.ONE
+  }
+
+  let mFiles = List<ResolvedFile>.asSlice(&st.manifest.resolvedFiles)
+  run AArch64Encode.u64Le(&mut hdr, usize.toU64(mFiles.length))
+  i = usize.ZERO
+  while i < mFiles.length {
+    run writeLenBytes(&mut hdr, Bytes.asSlice(&mFiles[i].path))
+    run Bytes.append(&mut hdr, &mFiles[i].digest)
+    i = i + usize.ONE
+  }
+  let mProbes = List<Bytes>.asSlice(&st.manifest.absentProbes)
+  run AArch64Encode.u64Le(&mut hdr, usize.toU64(mProbes.length))
+  i = usize.ZERO
+  while i < mProbes.length {
+    run writeLenBytes(&mut hdr, Bytes.asSlice(&mProbes[i]))
+    i = i + usize.ONE
+  }
+
+  // 2. Serialize Body payload.
+  let mut body = Bytes.make()
+  run AArch64Encode.u64Le(&mut body, st.thunksVaddr)
+  run AArch64Encode.u64Le(&mut body, st.thunksFileOff)
+  run AArch64Encode.u64Le(&mut body, st.thunksCount)
+  run AArch64Encode.u64Le(&mut body, st.thunksCap)
+  run AArch64Encode.u64Le(&mut body, st.textCursorVaddr)
+  run AArch64Encode.u64Le(&mut body, st.textCursorFileOff)
+  run AArch64Encode.u64Le(&mut body, st.textLimitVaddr)
+  run AArch64Encode.u64Le(&mut body, st.constCursorVaddr)
+  run AArch64Encode.u64Le(&mut body, st.constCursorFileOff)
+  run AArch64Encode.u64Le(&mut body, st.constLimitVaddr)
+  run AArch64Encode.u64Le(&mut body, st.dataCursorVaddr)
+  run AArch64Encode.u64Le(&mut body, st.dataCursorFileOff)
+  run AArch64Encode.u64Le(&mut body, st.dataLimitVaddr)
+  run AArch64Encode.u64Le(&mut body, st.dataSegVmAddr)
+  run AArch64Encode.u64Le(&mut body, st.dataSegFileOff)
+  run AArch64Encode.u64Le(&mut body, st.dataSegPageCount)
+  run AArch64Encode.u64Le(&mut body, st.chainedDataPageStartsFileOff)
+  let mut bodyFlags: u8 = 0
+  if st.hasUnwind { bodyFlags = u8.bitOr(bodyFlags, 1) }
+  if st.unwindCoversHeadroom { bodyFlags = u8.bitOr(bodyFlags, 2) }
+  if st.hasDwarf { bodyFlags = u8.bitOr(bodyFlags, 4) }
+  run AArch64Encode.byte(&mut body, bodyFlags)
+  run AArch64Encode.u64Le(&mut body, st.dwarfFileOff)
+  run AArch64Encode.u64Le(&mut body, st.dwarfSegSize)
+  run AArch64Encode.u64Le(&mut body, st.debugLineFileOff)
+  run AArch64Encode.u64Le(&mut body, st.debugLineCursor)
+  run AArch64Encode.u64Le(&mut body, st.debugLineLimit)
+  run AArch64Encode.u64Le(&mut body, st.debugInfoFileOff)
+  run AArch64Encode.u64Le(&mut body, st.debugInfoCursor)
+  run AArch64Encode.u64Le(&mut body, st.debugInfoLimit)
+  run AArch64Encode.u64Le(&mut body, st.debugStrFileOff)
+  run AArch64Encode.u64Le(&mut body, st.debugStrCursor)
+  run AArch64Encode.u64Le(&mut body, st.debugStrLimit)
+  run AArch64Encode.u64Le(&mut body, st.dwarfMinPc)
+  run AArch64Encode.u64Le(&mut body, st.dwarfMaxPc)
+
+  let funcs = List<IncFuncRecord>.asSlice(&st.funcs)
+  run AArch64Encode.u64Le(&mut body, usize.toU64(funcs.length))
+  i = usize.ZERO
+  while i < funcs.length {
+    let f = &funcs[i]
+    run writeLenBytes(&mut body, Bytes.asSlice(&f.symbol))
+    run writeLenBytes(&mut body, Bytes.asSlice(&f.exported))
+    run AArch64Encode.u64Le(&mut body, f.digestHigh)
+    run AArch64Encode.u64Le(&mut body, f.digestLow)
+    run AArch64Encode.u64Le(&mut body, f.bodyVaddr)
+    run AArch64Encode.u64Le(&mut body, f.bodyFileOff)
+    run AArch64Encode.u64Le(&mut body, f.bodySize)
+    run AArch64Encode.u64Le(&mut body, f.bodyCap)
+    run AArch64Encode.u64Le(&mut body, usize.toU64(f.thunkSlot))
+    run AArch64Encode.u64Le(&mut body, f.rodataVaddr)
+    run AArch64Encode.u64Le(&mut body, f.rodataFileOff)
+    run AArch64Encode.u64Le(&mut body, f.rodataSize)
+    run AArch64Encode.u64Le(&mut body, f.rodataCap)
+    run AArch64Encode.u64Le(&mut body, f.silkFrameFileOff)
+    run AArch64Encode.u64Le(&mut body, f.silkFrameNextStride)
+    run AArch64Encode.u64Le(&mut body, f.symtabValueFileOff)
+    run AArch64Encode.u32Le(&mut body, u32.toU64(f.chunkIdx))
+    let mut fnFlags: u8 = 0
+    if f.pinnedBody { fnFlags = u8.bitOr(fnFlags, 1) }
+    if f.nativeReferenced { fnFlags = u8.bitOr(fnFlags, 2) }
+    if f.hasUnwind { fnFlags = u8.bitOr(fnFlags, 4) }
+    run AArch64Encode.byte(&mut body, fnFlags)
+    run AArch64Encode.u64Le(&mut body, f.debugDieFileOff)
+    run AArch64Encode.u64Le(&mut body, f.debugNameStrOff)
+    run AArch64Encode.u64Le(&mut body, f.debugLineFileOff)
+    run AArch64Encode.u64Le(&mut body, f.debugLineCap)
+    run AArch64Encode.u64Le(&mut body, f.debugFileIndex)
+    run AArch64Encode.u64Le(&mut body, f.debugOrigin)
+    run AArch64Encode.u64Le(&mut body, f.debugLocHashHigh)
+    run AArch64Encode.u64Le(&mut body, f.debugLocHashLow)
+    i = i + usize.ONE
+  }
+
+  let objs = List<IncObjRecord>.asSlice(&st.objs)
+  run AArch64Encode.u64Le(&mut body, usize.toU64(objs.length))
+  i = usize.ZERO
+  while i < objs.length {
+    let o = &objs[i]
+    run writeLenBytes(&mut body, Bytes.asSlice(&o.symbol))
+    run AArch64Encode.u64Le(&mut body, o.digestHigh)
+    run AArch64Encode.u64Le(&mut body, o.digestLow)
+    run AArch64Encode.u64Le(&mut body, o.vaddr)
+    run AArch64Encode.u64Le(&mut body, o.fileOff)
+    run AArch64Encode.u64Le(&mut body, o.size)
+    let mut flags: u8 = 0
+    if o.isTls { flags = u8.bitOr(flags, 1) }
+    if o.isFramed { flags = u8.bitOr(flags, 2) }
+    if o.isSeen { flags = u8.bitOr(flags, 4) }
+    if o.hasPointers { flags = u8.bitOr(flags, 8) }
+    if o.isConst { flags = u8.bitOr(flags, 16) }
+    if o.exported { flags = u8.bitOr(flags, 32) }
+    if o.nativeReferenced { flags = u8.bitOr(flags, 64) }
+    run AArch64Encode.byte(&mut body, flags)
+    run AArch64Encode.u32Le(&mut body, u32.toU64(o.chunkIdx))
+    i = i + usize.ONE
+  }
+
+  let globs = List<IncGlobalRecord>.asSlice(&st.globals)
+  run AArch64Encode.u64Le(&mut body, usize.toU64(globs.length))
+  i = usize.ZERO
+  while i < globs.length {
+    let g = &globs[i]
+    run writeLenBytes(&mut body, Bytes.asSlice(&g.name))
+    run AArch64Encode.u64Le(&mut body, g.vaddr)
+    run AArch64Encode.u64Le(&mut body, g.gotSlotVaddr)
+    run AArch64Encode.u64Le(&mut body, g.stubVaddr)
+    run AArch64Encode.u64Le(&mut body, g.tlvpSlotVaddr)
+    run AArch64Encode.u64Le(&mut body, g.bindOrdinal)
+    let mut gFlags: u8 = 0
+    if g.isDynamic { gFlags = u8.bitOr(gFlags, 1) }
+    if g.isTls { gFlags = u8.bitOr(gFlags, 2) }
+    run AArch64Encode.byte(&mut body, gFlags)
+    i = i + usize.ONE
+  }
+
+  let tf = List<IncFreeBlock>.asSlice(&st.textFreeList)
+  run AArch64Encode.u64Le(&mut body, usize.toU64(tf.length))
+  i = usize.ZERO
+  while i < tf.length {
+    run AArch64Encode.u64Le(&mut body, tf[i].vaddr)
+    run AArch64Encode.u64Le(&mut body, tf[i].fileOff)
+    run AArch64Encode.u64Le(&mut body, tf[i].cap)
+    i = i + usize.ONE
+  }
+
+  let cf = List<IncFreeBlock>.asSlice(&st.constFreeList)
+  run AArch64Encode.u64Le(&mut body, usize.toU64(cf.length))
+  i = usize.ZERO
+  while i < cf.length {
+    run AArch64Encode.u64Le(&mut body, cf[i].vaddr)
+    run AArch64Encode.u64Le(&mut body, cf[i].fileOff)
+    run AArch64Encode.u64Le(&mut body, cf[i].cap)
     i = i + usize.ONE
   }
 
   let dpOff = List<u64>.asSlice(&st.dataPageLastOff)
   let dpWord = List<u64>.asSlice(&st.dataPageLastWord)
   let dpCount = if dpOff.length < dpWord.length { dpOff.length } else { dpWord.length }
-  run AArch64Encode.u64Le(&mut out, usize.toU64(dpCount))
+  run AArch64Encode.u64Le(&mut body, usize.toU64(dpCount))
   i = usize.ZERO
   while i < dpCount {
-    run AArch64Encode.u64Le(&mut out, dpOff[i])
-    run AArch64Encode.u64Le(&mut out, dpWord[i])
+    run AArch64Encode.u64Le(&mut body, dpOff[i])
+    run AArch64Encode.u64Le(&mut body, dpWord[i])
     i = i + usize.ONE
   }
 
+  // 3. Emit 92-byte fixed prefix + Header payload + Body payload.
+  let hdrChecksum = Sha256.hash(Bytes.asSlice(&hdr))
+  let bodyChecksum = Sha256.hash(Bytes.asSlice(&body))
+  let bodyOffset: u64 = 92 + usize.toU64(Bytes.length(&hdr))
+  let bodyLen = usize.toU64(Bytes.length(&body))
+
+  let mut out = run Bytes.makeWithCapacity(92 + Bytes.length(&hdr) + Bytes.length(&body))
+  run Bytes.append(&mut out, b"SILKMCH4")
+  run AArch64Encode.u32Le(&mut out, 4)
+  run AArch64Encode.u64Le(&mut out, bodyOffset)
+  run AArch64Encode.u64Le(&mut out, bodyLen)
+  run Bytes.append(&mut out, &hdrChecksum)
+  run Bytes.append(&mut out, &bodyChecksum)
+  run Bytes.append(&mut out, Bytes.asSlice(&hdr))
+  run Bytes.append(&mut out, Bytes.asSlice(&body))
   return move out
 }
 
-/// Deserializes an [`IncrementalState`] from `<output>.machostate` v3 bytes; returns `None` on
-/// version mismatch or truncation so the caller safely falls back to a full link.
-pub effect fn decodeState(data: &[u8]) -> Option<IncrementalState> ! OutOfMemoryError ? &mut Allocator {
-  if data.length < 60 { return Option<IncrementalState>.none() }
-  if !sameBytes(Slice.view<u8>(data, usize.ZERO, 8), b"SILKMCH3") { return Option<IncrementalState>.none() }
-  if readU32Le(data, 8) != 3 { return Option<IncrementalState>.none() }
-  let mut cdHash = Sha256.hash(b"")
-  let mut di = usize.ZERO
-  while di < 32 {
-    cdHash[di] = data[12 + di]
-    di = di + usize.ONE
+effect fn corruptHeader(msg: &[u8]) -> HeaderDecode ! OutOfMemoryError ? &mut Allocator {
+  return HeaderDecode.Corrupt {detail: run Bytes.copy(msg)}
+}
+
+effect fn decodeHeaderClassify(data: &[u8]) -> HeaderDecode ! OutOfMemoryError ? &mut Allocator {
+  if data.length < 12 { return run corruptHeader(b"truncated-prefix") }
+  let magic = Slice.view<u8>(data, usize.ZERO, 8)
+  if !sameBytes(magic, b"SILKMCH4") {
+    if startsWithBytes(magic, b"SILKMCH") {
+      return HeaderDecode.Stale
+    }
+    return run corruptHeader(b"bad-magic")
   }
-  let symbolHashHigh = readU64Le(data, 44)
-  let symbolHashLow = readU64Le(data, 52)
-  let mut pos: usize = 60
+  let version = readU32Le(data, 8)
+  if version != 4 { return HeaderDecode.Stale }
+  if data.length < 92 { return run corruptHeader(b"truncated-header") }
 
-  if pos + 23 * 8 > data.length { return Option<IncrementalState>.none() }
-  let inputsHashHigh = readU64Le(data, pos)
-  pos = pos + 8
-  let inputsHashLow = readU64Le(data, pos)
-  pos = pos + 8
-  let binarySize = readU64Le(data, pos)
-  pos = pos + 8
-  let thunksVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let thunksFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let thunksCount = readU64Le(data, pos)
-  pos = pos + 8
-  let thunksCap = readU64Le(data, pos)
-  pos = pos + 8
-  let textCursorVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let textCursorFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let textLimitVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let constCursorVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let constCursorFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let constLimitVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let dataCursorVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let dataCursorFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let dataLimitVaddr = readU64Le(data, pos)
-  pos = pos + 8
-  let dataSegVmAddr = readU64Le(data, pos)
-  pos = pos + 8
-  let dataSegFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let dataSegPageCount = readU64Le(data, pos)
-  pos = pos + 8
-  let chainedDataPageStartsFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let csDataOff = readU64Le(data, pos)
-  pos = pos + 8
-  let csHashTableFileOff = readU64Le(data, pos)
-  pos = pos + 8
-  let csPageCount = readU64Le(data, pos)
-  pos = pos + 8
+  let bodyOffsetU64 = readU64Le(data, 12)
+  let bodyLenU64 = readU64Le(data, 20)
+  if bodyOffsetU64 < 92 || bodyOffsetU64 > usize.toU64(data.length)
+    || bodyLenU64 > usize.toU64(data.length) - bodyOffsetU64
+    || bodyOffsetU64 + bodyLenU64 != usize.toU64(data.length) {
+    return run corruptHeader(b"invalid-section-bounds")
+  }
+  let bodyOffset = u64.toUsize(bodyOffsetU64)
+  let bodyLen = u64.toUsize(bodyLenU64)
+  let expectedHdrSum = Slice.view<u8>(data, 28, 32)
+  let actualHdrSum = Sha256.hash(Slice.view<u8>(data, 92, bodyOffset - 92))
+  if !sameBytes(&actualHdrSum, expectedHdrSum) {
+    return run corruptHeader(b"header-checksum-mismatch")
+  }
+  let mut bodyChecksum: [u8; 32] = [0; 32]
+  let mut bi = usize.ZERO
+  while bi < 32 {
+    bodyChecksum[bi] = data[60 + bi]
+    bi = bi + usize.ONE
+  }
 
-  let fnCount = match readU64Field(data, &mut pos) {
+  let hdrSlice = Slice.view<u8>(data, 92, bodyOffset - 92)
+  let mut pos = usize.ZERO
+  if hdrSlice.length < 9 * 8 + 32 + 3 * 8 + 1 { return run corruptHeader(b"truncated-header-fields") }
+  let inputsHashHigh = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let inputsHashLow = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let debugMapHashHigh = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let debugMapHashLow = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let preparedFingerprintHigh = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let preparedFingerprintLow = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let resolutionFingerprintHigh = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let resolutionFingerprintLow = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let binarySize = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let cdHash = match readDigest32(hdrSlice, &mut pos) {
+    Option<[u8; 32]>.Some {value} => value
+    Option<[u8; 32]>.None => { return run corruptHeader(b"truncated-cdhash") }
+  }
+  let csDataOff = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let csHashTableFileOff = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let csPageCount = readU64Le(hdrSlice, pos)
+  pos = pos + 8
+  let mixedByte = hdrSlice[pos]
+  pos = pos + usize.ONE
+  if mixedByte > 1 { return run corruptHeader(b"invalid-mixed-flag") }
+
+  let rpathCount = match readU64Field(hdrSlice, &mut pos) {
     Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
+    Option<u64>.None => { return run corruptHeader(b"truncated-rpath-count") }
   }
-  if fnCount > (data.length - pos) / 120 { return Option<IncrementalState>.none() }
+  if rpathCount > (hdrSlice.length - pos) / 4 { return run corruptHeader(b"rpath-count-overflow") }
+  let mut rpaths = run List<Bytes>.makeWithCapacity(rpathCount)
+  let mut i = usize.ZERO
+  while i < rpathCount {
+    match move run readLenBytes(hdrSlice, &mut pos) {
+      Option<Bytes>.Some {value} => { run List<Bytes>.append(&mut rpaths, move value) }
+      Option<Bytes>.None => { return run corruptHeader(b"truncated-rpath") }
+    }
+    i = i + usize.ONE
+  }
+
+  let chCount = match readU64Field(hdrSlice, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return run corruptHeader(b"truncated-chunk-count") }
+  }
+  if chCount > (hdrSlice.length - pos) / 16 { return run corruptHeader(b"chunk-count-overflow") }
+  let mut chHigh = run List<u64>.makeWithCapacity(chCount)
+  let mut chLow = run List<u64>.makeWithCapacity(chCount)
+  i = usize.ZERO
+  while i < chCount {
+    let hi = readU64Le(hdrSlice, pos)
+    pos = pos + 8
+    let lo = readU64Le(hdrSlice, pos)
+    pos = pos + 8
+    run List<u64>.append(&mut chHigh, hi)
+    run List<u64>.append(&mut chLow, lo)
+    i = i + usize.ONE
+  }
+
+  let fileCount = match readU64Field(hdrSlice, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return run corruptHeader(b"truncated-manifest-files") }
+  }
+  if fileCount > (hdrSlice.length - pos) / 36 { return run corruptHeader(b"manifest-file-count-overflow") }
+  let mut resolvedFiles = run List<ResolvedFile>.makeWithCapacity(fileCount)
+  i = usize.ZERO
+  while i < fileCount {
+    let p = match move run readLenBytes(hdrSlice, &mut pos) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => { return run corruptHeader(b"truncated-manifest-path") }
+    }
+    let d = match readDigest32(hdrSlice, &mut pos) {
+      Option<[u8; 32]>.Some {value} => value
+      Option<[u8; 32]>.None => { return run corruptHeader(b"truncated-manifest-digest") }
+    }
+    run List<ResolvedFile>.append(&mut resolvedFiles, ResolvedFile {path: move p, digest: d})
+    i = i + usize.ONE
+  }
+
+  let probeCount = match readU64Field(hdrSlice, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return run corruptHeader(b"truncated-manifest-probes") }
+  }
+  if probeCount > (hdrSlice.length - pos) / 4 { return run corruptHeader(b"manifest-probe-count-overflow") }
+  let mut absentProbes = run List<Bytes>.makeWithCapacity(probeCount)
+  i = usize.ZERO
+  while i < probeCount {
+    match move run readLenBytes(hdrSlice, &mut pos) {
+      Option<Bytes>.Some {value} => { run List<Bytes>.append(&mut absentProbes, move value) }
+      Option<Bytes>.None => { return run corruptHeader(b"truncated-manifest-probe") }
+    }
+    i = i + usize.ONE
+  }
+  if pos != hdrSlice.length { return run corruptHeader(b"trailing-header-bytes") }
+
+  let tailPage: u64 = if csDataOff % 4096 == 0 { 0 } else { 1 }
+  if csDataOff > binarySize || csHashTableFileOff > binarySize || csHashTableFileOff < csDataOff
+    || csPageCount > (binarySize - csHashTableFileOff) / 32
+    || csPageCount != csDataOff / 4096 + tailPage {
+    return run corruptHeader(b"invalid-codesign-bounds")
+  }
+
+  return HeaderDecode.Ok {
+    header: SidecarHeader {
+      inputsHashHigh: inputsHashHigh,
+      inputsHashLow: inputsHashLow,
+      debugMapHashHigh: debugMapHashHigh,
+      debugMapHashLow: debugMapHashLow,
+      preparedFingerprintHigh: preparedFingerprintHigh,
+      preparedFingerprintLow: preparedFingerprintLow,
+      resolutionFingerprintHigh: resolutionFingerprintHigh,
+      resolutionFingerprintLow: resolutionFingerprintLow,
+      binarySize: binarySize,
+      cdHash: cdHash,
+      csDataOff: csDataOff,
+      csHashTableFileOff: csHashTableFileOff,
+      csPageCount: csPageCount,
+      mixed: mixedByte != 0,
+      rpaths: move rpaths,
+      chunkHashHigh: move chHigh,
+      chunkHashLow: move chLow,
+      manifest: NativeManifest {resolvedFiles: move resolvedFiles, absentProbes: move absentProbes},
+      bodyOffset: bodyOffset,
+      bodyLen: bodyLen,
+      bodyChecksum: bodyChecksum,
+    },
+  }
+}
+
+effect fn corruptState(msg: &[u8]) -> StateDecode ! OutOfMemoryError ? &mut Allocator {
+  return StateDecode.Corrupt {detail: run Bytes.copy(msg)}
+}
+
+effect fn decodeBodyWithHeader(data: &[u8], hdr: SidecarHeader) -> StateDecode
+! OutOfMemoryError ? &mut Allocator {
+  let body = Slice.view<u8>(data, hdr.bodyOffset, hdr.bodyLen)
+  let actualBodySum = Sha256.hash(body)
+  if !sameBytes(&actualBodySum, &hdr.bodyChecksum) {
+    return run corruptState(b"body-checksum-mismatch")
+  }
+  let mut pos = usize.ZERO
+  if body.length < 17 * 8 + 1 + 13 * 8 { return run corruptState(b"truncated-body-header") }
+  let thunksVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let thunksFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let thunksCount = readU64Le(body, pos)
+  pos = pos + 8
+  let thunksCap = readU64Le(body, pos)
+  pos = pos + 8
+  let textCursorVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let textCursorFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let textLimitVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let constCursorVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let constCursorFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let constLimitVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let dataCursorVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let dataCursorFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let dataLimitVaddr = readU64Le(body, pos)
+  pos = pos + 8
+  let dataSegVmAddr = readU64Le(body, pos)
+  pos = pos + 8
+  let dataSegFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let dataSegPageCount = readU64Le(body, pos)
+  pos = pos + 8
+  let chainedDataPageStartsFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let bodyFlags = body[pos]
+  pos = pos + usize.ONE
+  if u8.bitAnd(bodyFlags, 248) != 0 { return run corruptState(b"invalid-body-flags") }
+  let hasUnwind = u8.bitAnd(bodyFlags, 1) != 0
+  let unwindCoversHeadroom = u8.bitAnd(bodyFlags, 2) != 0
+  let hasDwarf = u8.bitAnd(bodyFlags, 4) != 0
+  let dwarfFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let dwarfSegSize = readU64Le(body, pos)
+  pos = pos + 8
+  let debugLineFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let debugLineCursor = readU64Le(body, pos)
+  pos = pos + 8
+  let debugLineLimit = readU64Le(body, pos)
+  pos = pos + 8
+  let debugInfoFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let debugInfoCursor = readU64Le(body, pos)
+  pos = pos + 8
+  let debugInfoLimit = readU64Le(body, pos)
+  pos = pos + 8
+  let debugStrFileOff = readU64Le(body, pos)
+  pos = pos + 8
+  let debugStrCursor = readU64Le(body, pos)
+  pos = pos + 8
+  let debugStrLimit = readU64Le(body, pos)
+  pos = pos + 8
+  let dwarfMinPc = readU64Le(body, pos)
+  pos = pos + 8
+  let dwarfMaxPc = readU64Le(body, pos)
+  pos = pos + 8
+
+  let csDataOff = hdr.csDataOff
+  let fnCount = match readU64Field(body, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return run corruptState(b"truncated-func-count") }
+  }
+  if fnCount > (body.length - pos) / 189 { return run corruptState(b"func-count-overflow") }
   let mut funcs = run List<IncFuncRecord>.makeWithCapacity(fnCount)
   let mut i = usize.ZERO
   while i < fnCount {
-    let sym = match move run readLenBytes(data, &mut pos) {
+    let sym = match move run readLenBytes(body, &mut pos) {
       Option<Bytes>.Some {value} => move value
-      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+      Option<Bytes>.None => { return run corruptState(b"truncated-func-symbol") }
     }
-    let exp = match move run readLenBytes(data, &mut pos) {
+    let exp = match move run readLenBytes(body, &mut pos) {
       Option<Bytes>.Some {value} => move value
-      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+      Option<Bytes>.None => { return run corruptState(b"truncated-func-export") }
     }
-    if data.length - pos < 14 * 8 { return Option<IncrementalState>.none() }
-    let dh = readU64Le(data, pos)
+    if body.length - pos < 14 * 8 + 4 + 1 + 8 * 8 { return run corruptState(b"truncated-func-record") }
+    let dh = readU64Le(body, pos)
     pos = pos + 8
-    let dl = readU64Le(data, pos)
+    let dl = readU64Le(body, pos)
     pos = pos + 8
-    let bv = readU64Le(data, pos)
+    let bv = readU64Le(body, pos)
     pos = pos + 8
-    let bf = readU64Le(data, pos)
+    let bf = readU64Le(body, pos)
     pos = pos + 8
-    let bs = readU64Le(data, pos)
+    let bs = readU64Le(body, pos)
     pos = pos + 8
-    let bc = readU64Le(data, pos)
+    let bc = readU64Le(body, pos)
     pos = pos + 8
-    let ts = u64.toUsize(readU64Le(data, pos))
+    let ts = u64.toUsize(readU64Le(body, pos))
     pos = pos + 8
-    let rv = readU64Le(data, pos)
+    let rv = readU64Le(body, pos)
     pos = pos + 8
-    let rf = readU64Le(data, pos)
+    let rf = readU64Le(body, pos)
     pos = pos + 8
-    let rs = readU64Le(data, pos)
+    let rs = readU64Le(body, pos)
     pos = pos + 8
-    let rc = readU64Le(data, pos)
+    let rc = readU64Le(body, pos)
     pos = pos + 8
-    let sfOff = readU64Le(data, pos)
+    let sfOff = readU64Le(body, pos)
     pos = pos + 8
-    let sfNext = readU64Le(data, pos)
+    let sfNext = readU64Le(body, pos)
     pos = pos + 8
-    let symtabValueFileOff = readU64Le(data, pos)
+    let symtabValueFileOff = readU64Le(body, pos)
+    pos = pos + 8
+    let chunkIdx = u64.toU32(readU32Le(body, pos))
+    pos = pos + 4
+    let fnFlags = body[pos]
+    pos = pos + usize.ONE
+    if u8.bitAnd(fnFlags, 248) != 0 { return run corruptState(b"invalid-func-flags") }
+    let dDieOff = readU64Le(body, pos)
+    pos = pos + 8
+    let dNameOff = readU64Le(body, pos)
+    pos = pos + 8
+    let dLineOff = readU64Le(body, pos)
+    pos = pos + 8
+    let dLineCap = readU64Le(body, pos)
+    pos = pos + 8
+    let dFileIdx = readU64Le(body, pos)
+    pos = pos + 8
+    let dOrigin = readU64Le(body, pos)
+    pos = pos + 8
+    let dLocHi = readU64Le(body, pos)
+    pos = pos + 8
+    let dLocLo = readU64Le(body, pos)
     pos = pos + 8
     if bf > csDataOff || bc > csDataOff - bf || bs > bc
       || rf > csDataOff || rc > csDataOff - rf || rs > rc
       || usize.toU64(ts) >= thunksCount
       || sfOff > csDataOff || (sfOff != 0 && csDataOff - sfOff < 8)
       || symtabValueFileOff > csDataOff
-      || (symtabValueFileOff != 0 && csDataOff - symtabValueFileOff < 8) {
-      return Option<IncrementalState>.none()
+      || (symtabValueFileOff != 0 && csDataOff - symtabValueFileOff < 8)
+      || dDieOff > csDataOff || (dDieOff != 0 && csDataOff - dDieOff < 29)
+      || dLineOff > csDataOff || dLineCap > csDataOff - dLineOff {
+      return run corruptState(b"func-record-out-of-bounds")
     }
     run List<IncFuncRecord>.append(&mut funcs, IncFuncRecord {
       symbol: move sym, exported: move exp, digestHigh: dh, digestLow: dl,
@@ -500,70 +910,86 @@ pub effect fn decodeState(data: &[u8]) -> Option<IncrementalState> ! OutOfMemory
       rodataVaddr: rv, rodataFileOff: rf, rodataSize: rs, rodataCap: rc,
       silkFrameFileOff: sfOff, silkFrameNextStride: sfNext,
       symtabValueFileOff: symtabValueFileOff,
+      chunkIdx: chunkIdx,
+      pinnedBody: u8.bitAnd(fnFlags, 1) != 0,
+      nativeReferenced: u8.bitAnd(fnFlags, 2) != 0,
+      hasUnwind: u8.bitAnd(fnFlags, 4) != 0,
+      debugDieFileOff: dDieOff,
+      debugNameStrOff: dNameOff,
+      debugLineFileOff: dLineOff,
+      debugLineCap: dLineCap,
+      debugFileIndex: dFileIdx,
+      debugOrigin: dOrigin,
+      debugLocHashHigh: dLocHi,
+      debugLocHashLow: dLocLo,
     })
     i = i + usize.ONE
   }
 
-  let objCount = match readU64Field(data, &mut pos) {
+  let objCount = match readU64Field(body, &mut pos) {
     Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
+    Option<u64>.None => { return run corruptState(b"truncated-obj-count") }
   }
-  if objCount > (data.length - pos) / 45 { return Option<IncrementalState>.none() }
+  if objCount > (body.length - pos) / 49 { return run corruptState(b"obj-count-overflow") }
   let mut objs = run List<IncObjRecord>.makeWithCapacity(objCount)
   i = usize.ZERO
   while i < objCount {
-    let sym = match move run readLenBytes(data, &mut pos) {
+    let sym = match move run readLenBytes(body, &mut pos) {
       Option<Bytes>.Some {value} => move value
-      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+      Option<Bytes>.None => { return run corruptState(b"truncated-obj-symbol") }
     }
-    if pos + 5 * 8 + 1 > data.length { return Option<IncrementalState>.none() }
-    let dh = readU64Le(data, pos)
+    if pos + 5 * 8 + 1 + 4 > body.length { return run corruptState(b"truncated-obj-record") }
+    let dh = readU64Le(body, pos)
     pos = pos + 8
-    let dl = readU64Le(data, pos)
+    let dl = readU64Le(body, pos)
     pos = pos + 8
-    let v = readU64Le(data, pos)
+    let v = readU64Le(body, pos)
     pos = pos + 8
-    let fo = readU64Le(data, pos)
+    let fo = readU64Le(body, pos)
     pos = pos + 8
-    let sz = readU64Le(data, pos)
+    let sz = readU64Le(body, pos)
     pos = pos + 8
-    let fl = data[pos]
+    let fl = body[pos]
     pos = pos + usize.ONE
-    if fo > csDataOff || sz > csDataOff - fo || u8.bitAnd(fl, 224) != 0 {
-      return Option<IncrementalState>.none()
+    let cIdx = u64.toU32(readU32Le(body, pos))
+    pos = pos + 4
+    if fo > csDataOff || sz > csDataOff - fo || u8.bitAnd(fl, 128) != 0 {
+      return run corruptState(b"obj-record-out-of-bounds")
     }
     run List<IncObjRecord>.append(&mut objs, IncObjRecord {
       symbol: move sym, digestHigh: dh, digestLow: dl, vaddr: v, fileOff: fo, size: sz,
       isTls: u8.bitAnd(fl, 1) != 0, isFramed: u8.bitAnd(fl, 2) != 0, isSeen: u8.bitAnd(fl, 4) != 0,
       hasPointers: u8.bitAnd(fl, 8) != 0, isConst: u8.bitAnd(fl, 16) != 0,
+      exported: u8.bitAnd(fl, 32) != 0, nativeReferenced: u8.bitAnd(fl, 64) != 0,
+      chunkIdx: cIdx,
     })
     i = i + usize.ONE
   }
 
-  let globCount = match readU64Field(data, &mut pos) {
+  let globCount = match readU64Field(body, &mut pos) {
     Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
+    Option<u64>.None => { return run corruptState(b"truncated-global-count") }
   }
-  if globCount > (data.length - pos) / 45 { return Option<IncrementalState>.none() }
+  if globCount > (body.length - pos) / 45 { return run corruptState(b"global-count-overflow") }
   let mut globals = run List<IncGlobalRecord>.makeWithCapacity(globCount)
   i = usize.ZERO
   while i < globCount {
-    let name = match move run readLenBytes(data, &mut pos) {
+    let name = match move run readLenBytes(body, &mut pos) {
       Option<Bytes>.Some {value} => move value
-      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+      Option<Bytes>.None => { return run corruptState(b"truncated-global-name") }
     }
-    if pos + 5 * 8 + 1 > data.length { return Option<IncrementalState>.none() }
-    let v = readU64Le(data, pos)
+    if pos + 5 * 8 + 1 > body.length { return run corruptState(b"truncated-global-record") }
+    let v = readU64Le(body, pos)
     pos = pos + 8
-    let gv = readU64Le(data, pos)
+    let gv = readU64Le(body, pos)
     pos = pos + 8
-    let sv = readU64Le(data, pos)
+    let sv = readU64Le(body, pos)
     pos = pos + 8
-    let tv = readU64Le(data, pos)
+    let tv = readU64Le(body, pos)
     pos = pos + 8
-    let bo = readU64Le(data, pos)
+    let bo = readU64Le(body, pos)
     pos = pos + 8
-    let fl = data[pos]
+    let fl = body[pos]
     pos = pos + usize.ONE
     run List<IncGlobalRecord>.append(&mut globals, IncGlobalRecord {
       name: move name, vaddr: v, gotSlotVaddr: gv, stubVaddr: sv, tlvpSlotVaddr: tv,
@@ -572,135 +998,171 @@ pub effect fn decodeState(data: &[u8]) -> Option<IncrementalState> ! OutOfMemory
     i = i + usize.ONE
   }
 
-  let tfCount = match readU64Field(data, &mut pos) {
+  let tfCount = match readU64Field(body, &mut pos) {
     Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
+    Option<u64>.None => { return run corruptState(b"truncated-text-freelist") }
   }
-  if tfCount > (data.length - pos) / 24 { return Option<IncrementalState>.none() }
+  if tfCount > (body.length - pos) / 24 { return run corruptState(b"text-freelist-overflow") }
   let mut textFree = run List<IncFreeBlock>.makeWithCapacity(tfCount)
   i = usize.ZERO
   while i < tfCount {
-    let v = readU64Le(data, pos)
+    let v = readU64Le(body, pos)
     pos = pos + 8
-    let fo = readU64Le(data, pos)
+    let fo = readU64Le(body, pos)
     pos = pos + 8
-    let cp = readU64Le(data, pos)
+    let cp = readU64Le(body, pos)
     pos = pos + 8
     run List<IncFreeBlock>.append(&mut textFree, IncFreeBlock {vaddr: v, fileOff: fo, cap: cp})
     i = i + usize.ONE
   }
 
-  let cfCount = match readU64Field(data, &mut pos) {
+  let cfCount = match readU64Field(body, &mut pos) {
     Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
+    Option<u64>.None => { return run corruptState(b"truncated-const-freelist") }
   }
-  if cfCount > (data.length - pos) / 24 { return Option<IncrementalState>.none() }
+  if cfCount > (body.length - pos) / 24 { return run corruptState(b"const-freelist-overflow") }
   let mut constFree = run List<IncFreeBlock>.makeWithCapacity(cfCount)
   i = usize.ZERO
   while i < cfCount {
-    let v = readU64Le(data, pos)
+    let v = readU64Le(body, pos)
     pos = pos + 8
-    let fo = readU64Le(data, pos)
+    let fo = readU64Le(body, pos)
     pos = pos + 8
-    let cp = readU64Le(data, pos)
+    let cp = readU64Le(body, pos)
     pos = pos + 8
     run List<IncFreeBlock>.append(&mut constFree, IncFreeBlock {vaddr: v, fileOff: fo, cap: cp})
     i = i + usize.ONE
   }
 
-  let chCount = match readU64Field(data, &mut pos) {
+  let dpCount = match readU64Field(body, &mut pos) {
     Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
+    Option<u64>.None => { return run corruptState(b"truncated-datapage-count") }
   }
-  if chCount > (data.length - pos) / 16 { return Option<IncrementalState>.none() }
-  let mut chHigh = run List<u64>.makeWithCapacity(chCount)
-  let mut chLow = run List<u64>.makeWithCapacity(chCount)
-  i = usize.ZERO
-  while i < chCount {
-    let hi = readU64Le(data, pos)
-    pos = pos + 8
-    let lo = readU64Le(data, pos)
-    pos = pos + 8
-    run List<u64>.append(&mut chHigh, hi)
-    run List<u64>.append(&mut chLow, lo)
-    i = i + usize.ONE
-  }
-
-  let dpCount = match readU64Field(data, &mut pos) {
-    Option<u64>.Some {value} => u64.toUsize(value)
-    Option<u64>.None => { return Option<IncrementalState>.none() }
-  }
-  if dpCount > (data.length - pos) / 16 { return Option<IncrementalState>.none() }
+  if dpCount > (body.length - pos) / 16 { return run corruptState(b"datapage-count-overflow") }
   let mut dpOff = run List<u64>.makeWithCapacity(dpCount)
   let mut dpWord = run List<u64>.makeWithCapacity(dpCount)
   i = usize.ZERO
   while i < dpCount {
-    let o = readU64Le(data, pos)
+    let o = readU64Le(body, pos)
     pos = pos + 8
-    let w = readU64Le(data, pos)
+    let w = readU64Le(body, pos)
     pos = pos + 8
     run List<u64>.append(&mut dpOff, o)
     run List<u64>.append(&mut dpWord, w)
     i = i + usize.ONE
   }
-  if pos != data.length || thunksCount > thunksCap || csDataOff > binarySize
-    || csHashTableFileOff > binarySize || csPageCount > (binarySize - csHashTableFileOff) / 32
-    || dataSegPageCount != usize.toU64(dpCount) {
-    return Option<IncrementalState>.none()
-  }
-  let tailPage: u64 = if csDataOff % 4096 == 0 { 0 } else { 1 }
-  if thunksFileOff > csDataOff || thunksCap > (csDataOff - thunksFileOff) / 12
-    || csPageCount != csDataOff / 4096 + tailPage
-    || csHashTableFileOff < csDataOff
+
+  if pos != body.length || thunksCount > thunksCap
+    || dataSegPageCount != usize.toU64(dpCount)
+    || thunksFileOff > csDataOff || thunksCap > (csDataOff - thunksFileOff) / 12
     || dataSegFileOff > csDataOff
     || dataSegPageCount > (csDataOff - dataSegFileOff) / pageSize()
     || textCursorVaddr > textLimitVaddr || constCursorVaddr > constLimitVaddr
     || dataCursorVaddr > dataLimitVaddr {
-    return Option<IncrementalState>.none()
+    return run corruptState(b"invalid-body-bounds")
+  }
+  if hasDwarf {
+    if dwarfFileOff > csDataOff || dwarfSegSize > csDataOff - dwarfFileOff
+      || debugLineFileOff < dwarfFileOff || debugLineCursor > debugLineLimit
+      || debugLineLimit > dwarfFileOff + dwarfSegSize - debugLineFileOff
+      || debugInfoFileOff < dwarfFileOff || debugInfoCursor > debugInfoLimit
+      || debugInfoLimit > dwarfFileOff + dwarfSegSize - debugInfoFileOff
+      || debugStrFileOff < dwarfFileOff || debugStrCursor > debugStrLimit
+      || debugStrLimit > dwarfFileOff + dwarfSegSize - debugStrFileOff {
+      return run corruptState(b"invalid-dwarf-bounds")
+    }
   }
 
-  return Option<IncrementalState>.some(IncrementalState {
-    inputsHashHigh: inputsHashHigh,
-    inputsHashLow: inputsHashLow,
-    binarySize: binarySize,
-    cdHash: cdHash,
-    symbolHashHigh: symbolHashHigh,
-    symbolHashLow: symbolHashLow,
-    thunksVaddr: thunksVaddr,
-    thunksFileOff: thunksFileOff,
-    thunksCount: thunksCount,
-    thunksCap: thunksCap,
-    textCursorVaddr: textCursorVaddr,
-    textCursorFileOff: textCursorFileOff,
-    textLimitVaddr: textLimitVaddr,
-    constCursorVaddr: constCursorVaddr,
-    constCursorFileOff: constCursorFileOff,
-    constLimitVaddr: constLimitVaddr,
-    dataCursorVaddr: dataCursorVaddr,
-    dataCursorFileOff: dataCursorFileOff,
-    dataLimitVaddr: dataLimitVaddr,
-    dataSegVmAddr: dataSegVmAddr,
-    dataSegFileOff: dataSegFileOff,
-    dataSegPageCount: dataSegPageCount,
-    chainedDataPageStartsFileOff: chainedDataPageStartsFileOff,
-    csDataOff: csDataOff,
-    csHashTableFileOff: csHashTableFileOff,
-    csPageCount: csPageCount,
-    funcs: move funcs,
-    objs: move objs,
-    globals: move globals,
-    textFreeList: move textFree,
-    constFreeList: move constFree,
-    chunkHashHigh: move chHigh,
-    chunkHashLow: move chLow,
-    dataPageLastOff: move dpOff,
-    dataPageLastWord: move dpWord,
-  })
+  return StateDecode.Ok {
+    state: IncrementalState {
+      inputsHashHigh: hdr.inputsHashHigh,
+      inputsHashLow: hdr.inputsHashLow,
+      debugMapHashHigh: hdr.debugMapHashHigh,
+      debugMapHashLow: hdr.debugMapHashLow,
+      preparedFingerprintHigh: hdr.preparedFingerprintHigh,
+      preparedFingerprintLow: hdr.preparedFingerprintLow,
+      resolutionFingerprintHigh: hdr.resolutionFingerprintHigh,
+      resolutionFingerprintLow: hdr.resolutionFingerprintLow,
+      binarySize: hdr.binarySize,
+      cdHash: hdr.cdHash,
+      mixed: hdr.mixed,
+      hasUnwind: hasUnwind,
+      unwindCoversHeadroom: unwindCoversHeadroom,
+      rpaths: move hdr.rpaths,
+      manifest: move hdr.manifest,
+      thunksVaddr: thunksVaddr,
+      thunksFileOff: thunksFileOff,
+      thunksCount: thunksCount,
+      thunksCap: thunksCap,
+      textCursorVaddr: textCursorVaddr,
+      textCursorFileOff: textCursorFileOff,
+      textLimitVaddr: textLimitVaddr,
+      constCursorVaddr: constCursorVaddr,
+      constCursorFileOff: constCursorFileOff,
+      constLimitVaddr: constLimitVaddr,
+      dataCursorVaddr: dataCursorVaddr,
+      dataCursorFileOff: dataCursorFileOff,
+      dataLimitVaddr: dataLimitVaddr,
+      dataSegVmAddr: dataSegVmAddr,
+      dataSegFileOff: dataSegFileOff,
+      dataSegPageCount: dataSegPageCount,
+      chainedDataPageStartsFileOff: chainedDataPageStartsFileOff,
+      csDataOff: hdr.csDataOff,
+      csHashTableFileOff: hdr.csHashTableFileOff,
+      csPageCount: hdr.csPageCount,
+      hasDwarf: hasDwarf,
+      dwarfFileOff: dwarfFileOff,
+      dwarfSegSize: dwarfSegSize,
+      debugLineFileOff: debugLineFileOff,
+      debugLineCursor: debugLineCursor,
+      debugLineLimit: debugLineLimit,
+      debugInfoFileOff: debugInfoFileOff,
+      debugInfoCursor: debugInfoCursor,
+      debugInfoLimit: debugInfoLimit,
+      debugStrFileOff: debugStrFileOff,
+      debugStrCursor: debugStrCursor,
+      debugStrLimit: debugStrLimit,
+      dwarfMinPc: dwarfMinPc,
+      dwarfMaxPc: dwarfMaxPc,
+      funcs: move funcs,
+      objs: move objs,
+      globals: move globals,
+      textFreeList: move textFree,
+      constFreeList: move constFree,
+      chunkHashHigh: move hdr.chunkHashHigh,
+      chunkHashLow: move hdr.chunkHashLow,
+      dataPageLastOff: move dpOff,
+      dataPageLastWord: move dpWord,
+    },
+  }
+}
+
+/// Decodes and classifies `<output>.machostate` v4 (`SILKMCH4`) bytes into `Ok`, `Stale`, or `Corrupt`.
+pub effect fn decodeStateClassify(data: &[u8]) -> StateDecode ! OutOfMemoryError ? &mut Allocator {
+  return match move run decodeHeaderClassify(data) {
+    HeaderDecode.Ok {header} => run decodeBodyWithHeader(data, move header)
+    HeaderDecode.Stale => StateDecode.Stale
+    HeaderDecode.Corrupt {detail} => StateDecode.Corrupt {detail: move detail}
+  }
+}
+
+/// Deserializes an [`IncrementalState`] from `<output>.machostate` v4 bytes; returns `None` on
+/// version mismatch, checksum failure, or truncation so the caller safely falls back to a full link.
+pub effect fn decodeState(data: &[u8]) -> Option<IncrementalState> ! OutOfMemoryError ? &mut Allocator {
+  return match move run decodeStateClassify(data) {
+    StateDecode.Ok {state} => Option<IncrementalState>.some(move state)
+    _ => Option<IncrementalState>.none()
+  }
 }
 
 // ---- Option Fingerprinting ----
 
-fn fingerprintOptions(options: &LinkOptions, debugMap: &DebugLineMap, prepared: Option<&Prepared>) -> ContentHash {
+fn fingerprintOptions(
+  options: &LinkOptions,
+  debugMap: &DebugLineMap,
+  declaredInputsHash: Option<ContentHash>,
+  prepared: Option<&Prepared>,
+) -> ContentHash {
   let mut st = ContentHash.stream()
   let mut flags: u64 = 0
   if options.incremental { flags = flags | 1 }
@@ -720,22 +1182,31 @@ fn fingerprintOptions(options: &LinkOptions, debugMap: &DebugLineMap, prepared: 
   ContentHash.appendWord(&mut st, u32.toU64(options.sdkVersion), 4)
   ContentHash.appendWord(&mut st, options.nativeFingerprintHigh, 8)
   ContentHash.appendWord(&mut st, options.nativeFingerprintLow, 8)
-  let debugHash = debugMap.fingerprint()
-  ContentHash.appendWord(&mut st, debugHash.high, 8)
-  ContentHash.appendWord(&mut st, debugHash.low, 8)
-  if let Option<&Prepared>.Some {value} = prepared {
-    ContentHash.appendWord(&mut st, value.fingerprint.high, 8)
-    ContentHash.appendWord(&mut st, value.fingerprint.low, 8)
-    ContentHash.appendWord(&mut st, value.resolutionFingerprint.high, 8)
-    ContentHash.appendWord(&mut st, value.resolutionFingerprint.low, 8)
-  }
-  let rpaths = List<Bytes>.asSlice(&options.rpaths)
-  let mut rp = usize.ZERO
-  while rp < rpaths.length {
-    let path = Bytes.asSlice(&rpaths[rp])
-    ContentHash.appendWord(&mut st, usize.toU64(path.length), 8)
-    ContentHash.append(&mut st, path)
-    rp = rp + usize.ONE
+  // Retain `hasDebug` (in flags) + DWARF file table hash; per-symbol line shifts patch incrementally!
+  let filesHash = debugMap.filesHash()
+  ContentHash.appendWord(&mut st, filesHash.high, 8)
+  ContentHash.appendWord(&mut st, filesHash.low, 8)
+  if let Option<ContentHash>.Some {value: dh} = declaredInputsHash {
+    ContentHash.appendWord(&mut st, 1, 1)
+    ContentHash.appendWord(&mut st, dh.high, 8)
+    ContentHash.appendWord(&mut st, dh.low, 8)
+  } else {
+    ContentHash.appendWord(&mut st, 0, 1)
+    if let Option<&Prepared>.Some {value} = prepared {
+      ContentHash.appendWord(&mut st, value.fingerprint.high, 8)
+      ContentHash.appendWord(&mut st, value.fingerprint.low, 8)
+      ContentHash.appendWord(&mut st, value.resolutionFingerprint.high, 8)
+      ContentHash.appendWord(&mut st, value.resolutionFingerprint.low, 8)
+    }
+    let rpaths = List<Bytes>.asSlice(&options.rpaths)
+    ContentHash.appendWord(&mut st, usize.toU64(rpaths.length), 8)
+    let mut rp = usize.ZERO
+    while rp < rpaths.length {
+      let path = Bytes.asSlice(&rpaths[rp])
+      ContentHash.appendWord(&mut st, usize.toU64(path.length), 8)
+      ContentHash.append(&mut st, path)
+      rp = rp + usize.ONE
+    }
   }
   let tbds = List<Bytes>.asSlice(&options.extraTbdTexts)
   ContentHash.appendWord(&mut st, usize.toU64(tbds.length), 8)
@@ -746,61 +1217,6 @@ fn fingerprintOptions(options: &LinkOptions, debugMap: &DebugLineMap, prepared: 
     i = i + usize.ONE
   }
   return ContentHash.finish(move st)
-}
-
-effect fn fingerprintSymbols(fragments: &[u8], mixed: bool) -> Option<ContentHash>
-  ! OutOfMemoryError ? &mut Allocator {
-  let decoded = run AArch64Object.decode(fragments)
-  if List<Bytes>.length(&decoded.refused) != usize.ZERO { return Option<ContentHash>.none() }
-  let mut stream = ContentHash.stream()
-  let funcs = List<Function>.asSlice(&decoded.functions)
-  let mut i = usize.ZERO
-  while i < funcs.length {
-    let f = &funcs[i]
-    if mixed || Bytes.length(&f.exported) != usize.ZERO {
-      ContentHash.appendWord(&mut stream, usize.toU64(Bytes.length(&f.symbol)), 8)
-      ContentHash.append(&mut stream, Bytes.asSlice(&f.symbol))
-      ContentHash.appendWord(&mut stream, usize.toU64(Bytes.length(&f.exported)), 8)
-      ContentHash.append(&mut stream, Bytes.asSlice(&f.exported))
-      if mixed {
-        ContentHash.append(&mut stream, Bytes.asSlice(&f.rodata))
-        ContentHash.appendWord(&mut stream, usize.toU64(Bytes.length(&f.rodata)), 8)
-        ContentHash.appendWord(&mut stream, if f.unwind.hasFramePointer { 1 } else { 0 }, 1)
-        ContentHash.appendWord(&mut stream, u8.toU64(f.unwind.prologueEnd), 1)
-        ContentHash.appendWord(&mut stream, u8.toU64(f.unwind.savesEnd), 1)
-        ContentHash.appendWord(&mut stream, f.unwind.savedGpMask, 8)
-        ContentHash.appendWord(&mut stream, f.unwind.savedFpMask, 8)
-        ContentHash.appendWord(&mut stream, f.unwind.frameBytes, 8)
-        let jumps = List<RodataJumpEntry>.asSlice(&f.rodataJumps)
-        let mut ji = usize.ZERO
-        while ji < jumps.length {
-          ContentHash.appendWord(&mut stream, usize.toU64(jumps[ji].rodataOffset), 8)
-          ContentHash.appendWord(&mut stream, usize.toU64(jumps[ji].tableOffset), 8)
-          ContentHash.appendWord(&mut stream, usize.toU64(jumps[ji].targetCodeOffset), 8)
-          ji = ji + usize.ONE
-        }
-      }
-    }
-    i = i + usize.ONE
-  }
-  let objects = List<Object>.asSlice(&decoded.objects)
-  i = usize.ZERO
-  while i < objects.length {
-    let o = &objects[i]
-    if mixed || o.exported {
-      ContentHash.appendWord(&mut stream, usize.toU64(Bytes.length(&o.symbol)), 8)
-      ContentHash.append(&mut stream, Bytes.asSlice(&o.symbol))
-      ContentHash.appendWord(&mut stream, if o.exported { 1 } else { 0 }, 1)
-      ContentHash.appendWord(&mut stream, if o.local { 1 } else { 0 }, 1)
-      if mixed {
-        let hash = MachOInput.hashObject(o)
-        ContentHash.appendWord(&mut stream, hash.high, 8)
-        ContentHash.appendWord(&mut stream, hash.low, 8)
-      }
-    }
-    i = i + usize.ONE
-  }
-  return Option<ContentHash>.some(ContentHash.finish(move stream))
 }
 
 /// Atomically publishes a staged image; a failed rename never overwrites the old inode.
@@ -824,6 +1240,7 @@ pub effect fn discardState(output: &Path) -> ()
     }
   }
 }
+
 // ---- Headroom & Free-List Allocators ----
 
 fn allocFromPool(
@@ -882,23 +1299,19 @@ effect fn applyPatchesFallbackAtomicSigned(
   patches: &[FilePatch],
   csDataOff: u64,
   csHashTableFileOff: u64,
-) -> [u8; 32] ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+) -> PatchSignedResult ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
   let mut img = run FileSystem.readFile(output)
+  let imgLenU64 = usize.toU64(Bytes.length(&img))
+
+  // 1. Validate bounds and collect unique touched 4 KiB pages BEFORE mutating any byte.
   let mut dirtyPages = List<u64>.make()
   let mut pi = usize.ZERO
   while pi < patches.length {
     let off0 = patches[pi].offset
     let src = Bytes.asSlice(&patches[pi].bytes)
-    let buf = Bytes.asMutSlice(&mut img)
-    let offU = u64.toUsize(off0)
     if off0 > csDataOff || usize.toU64(src.length) > csDataOff - off0
-      || off0 > usize.toU64(buf.length) || usize.toU64(src.length) > usize.toU64(buf.length) - off0 {
+      || off0 > imgLenU64 || usize.toU64(src.length) > imgLenU64 - off0 {
       fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
-    }
-    let mut k = usize.ZERO
-    while k < src.length {
-      buf[offU + k] = src[k]
-      k = k + usize.ONE
     }
     if src.length > usize.ZERO && off0 < csDataOff {
       let endExcl = off0 + usize.toU64(src.length)
@@ -916,17 +1329,49 @@ effect fn applyPatchesFallbackAtomicSigned(
           }
           di = di + usize.ONE
         }
-        if !seen {
-          run List<u64>.append(&mut dirtyPages, pg)
-        }
+        if !seen { run List<u64>.append(&mut dirtyPages, pg) }
         pg = pg + 1
       }
     }
     pi = pi + usize.ONE
   }
 
+  // 2. Pre-write dirty-page verification against existing CodeDirectory hash slots.
   let dirtySlice = List<u64>.asSlice(&dirtyPages)
+  let imgRead = Bytes.asSlice(&img)
   let mut dpi = usize.ZERO
+  while dpi < dirtySlice.length {
+    let pg = dirtySlice[dpi]
+    let pgOff = pg * 4096
+    let rem = csDataOff - pgOff
+    let pgLen = if rem < 4096 { u64.toUsize(rem) } else { 4096 }
+    let hOff = u64.toUsize(csHashTableFileOff + pg * 32)
+    if hOff > imgRead.length || imgRead.length - hOff < 32 {
+      fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
+    }
+    let existingDigest = Sha256.hash(Slice.view<u8>(imgRead, u64.toUsize(pgOff), pgLen))
+    if !sameBytes(&existingDigest, Slice.view<u8>(imgRead, hOff, 32)) {
+      return PatchSignedResult.PageMismatch
+    }
+    dpi = dpi + usize.ONE
+  }
+  drop imgRead
+
+  // 3. Apply patches to the in-memory copy and recompute SHA-256 only for touched 4 KiB pages.
+  pi = usize.ZERO
+  while pi < patches.length {
+    let offU = u64.toUsize(patches[pi].offset)
+    let src = Bytes.asSlice(&patches[pi].bytes)
+    let buf = Bytes.asMutSlice(&mut img)
+    let mut k = usize.ZERO
+    while k < src.length {
+      buf[offU + k] = src[k]
+      k = k + usize.ONE
+    }
+    pi = pi + usize.ONE
+  }
+
+  dpi = usize.ZERO
   while dpi < dirtySlice.length {
     let pg = dirtySlice[dpi]
     let pgOff = pg * 4096
@@ -935,9 +1380,6 @@ effect fn applyPatchesFallbackAtomicSigned(
     let digest = Sha256.hash(Slice.view<u8>(Bytes.asSlice(&img), u64.toUsize(pgOff), pgLen))
     let buf = Bytes.asMutSlice(&mut img)
     let hOff = u64.toUsize(csHashTableFileOff + pg * 32)
-    if hOff > buf.length || buf.length - hOff < 32 {
-      fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
-    }
     let mut b = usize.ZERO
     while b < 32 {
       buf[hOff + b] = digest[b]
@@ -956,47 +1398,198 @@ effect fn applyPatchesFallbackAtomicSigned(
     Option<[u8; 32]>.None => { fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other()) }
   }
   run publishStaged(&pendingPath, output)
-  return digest
+  return PatchSignedResult.Patched {cdHash: digest}
 }
 
-// ---- Core O(dirty) Incremental Patch Engine ----
+// ---- Incremental DWARF Patching Helper ----
+
+effect fn patchFunctionDwarf(
+  state: &mut IncrementalState,
+  stIdx: usize,
+  fName: &[u8],
+  newBodyVaddr: u64,
+  newCodeSize: u64,
+  fileIndex: usize,
+  origin: u64,
+  locations: &[u64],
+  patches: &mut List<FilePatch>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if !state.hasDwarf || fileIndex == usize.ZERO || newCodeSize == 0 {
+    return false
+  }
+  let dwarfEnd = state.dwarfFileOff + state.dwarfSegSize
+  let lh = MachODebug.hashLocations(fileIndex, origin, locations)
+  let oldDieOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].debugDieFileOff
+  let oldNameOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].debugNameStrOff
+  let oldLineOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].debugLineFileOff
+  let oldLineCap = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].debugLineCap
+
+  let mut dieFileOff = oldDieOff
+  let mut nameStrOff = oldNameOff
+  if dieFileOff == 0 {
+    // Brand-new function in `--debug true`: append name to `__debug_str` and 29-byte DIE to `__debug_info`.
+    let nameBytes = if fName.length > usize.ZERO { fName } else { b"<fn>" }
+    let needStr = usize.toU64(nameBytes.length) + 1
+    if state.debugStrCursor > state.debugStrLimit || needStr > state.debugStrLimit - state.debugStrCursor {
+      return false
+    }
+    let dieSize = MachODebug.subprogramDieSize()
+    // Keep at least 1 trailing zero byte as the compile-unit end-of-children terminator.
+    if state.debugInfoCursor >= state.debugInfoLimit
+      || dieSize + 1 > state.debugInfoLimit - state.debugInfoCursor {
+      return false
+    }
+    nameStrOff = state.debugStrCursor
+    let strAbsOff = state.debugStrFileOff + nameStrOff
+    if strAbsOff > dwarfEnd || needStr > dwarfEnd - strAbsOff || strAbsOff + needStr > state.csDataOff {
+      return false
+    }
+    let mut strPatch = run Bytes.copy(nameBytes)
+    run AArch64Encode.byte(&mut strPatch, 0)
+    run List<FilePatch>.append(&mut patches.*, FilePatch {offset: strAbsOff, bytes: move strPatch})
+    state.debugStrCursor = state.debugStrCursor + needStr
+
+    dieFileOff = state.debugInfoFileOff + state.debugInfoCursor
+    if dieFileOff > dwarfEnd || dieSize + 1 > dwarfEnd - dieFileOff || dieFileOff + dieSize + 1 > state.csDataOff {
+      return false
+    }
+    state.debugInfoCursor = state.debugInfoCursor + dieSize
+  }
+
+  let dieBytes = run MachODebug.encodeSubprogramDie(nameStrOff, newBodyVaddr, newCodeSize, fileIndex, origin)
+  if dieFileOff < state.dwarfFileOff || dieFileOff > dwarfEnd || 29 > dwarfEnd - dieFileOff
+    || dieFileOff + 29 > state.csDataOff {
+    return false
+  }
+  run List<FilePatch>.append(&mut patches.*, FilePatch {offset: dieFileOff, bytes: move dieBytes})
+
+  // Update Compile Unit `[DW_AT_low_pc, DW_AT_high_pc]` if this body extends the CU range.
+  let fnEnd = newBodyVaddr + newCodeSize
+  if state.dwarfMinPc == 0 || newBodyVaddr < state.dwarfMinPc || fnEnd > state.dwarfMaxPc {
+    if state.dwarfMinPc == 0 || newBodyVaddr < state.dwarfMinPc { state.dwarfMinPc = newBodyVaddr }
+    if fnEnd > state.dwarfMaxPc { state.dwarfMaxPc = fnEnd }
+    let cuPcOff = state.debugInfoFileOff + 24
+    if cuPcOff < state.dwarfFileOff || cuPcOff > dwarfEnd || 16 > dwarfEnd - cuPcOff || cuPcOff + 16 > state.csDataOff {
+      return false
+    }
+    let mut cuPatch = Bytes.make()
+    run AArch64Encode.u64Le(&mut cuPatch, state.dwarfMinPc)
+    run AArch64Encode.u64Le(&mut cuPatch, state.dwarfMaxPc - state.dwarfMinPc)
+    run List<FilePatch>.append(&mut patches.*, FilePatch {offset: cuPcOff, bytes: move cuPatch})
+  }
+
+  // Re-encode this function's self-contained `__debug_line` sequence.
+  let seq = run MachODebug.encodeLineSequence(newBodyVaddr, newCodeSize, fileIndex, origin, locations)
+  let seqLen = usize.toU64(Bytes.length(&seq))
+  let mut lineFileOff = oldLineOff
+  let mut lineCap = oldLineCap
+  if oldLineOff != 0 && seqLen <= oldLineCap {
+    // Fit in place and pad trailing bytes with `DW_LNS_set_basic_block` (`0x07`, 0-row NOP).
+    let mut padded = move seq
+    while usize.toU64(Bytes.length(&padded)) < oldLineCap {
+      run AArch64Encode.byte(&mut padded, 7)
+    }
+    if oldLineOff < state.dwarfFileOff || oldLineOff > dwarfEnd || oldLineCap > dwarfEnd - oldLineOff
+      || oldLineOff + oldLineCap > state.csDataOff {
+      return false
+    }
+    run List<FilePatch>.append(&mut patches.*, FilePatch {offset: oldLineOff, bytes: move padded})
+  } else {
+    // Overwrite old line slot with `0x07` NOPs and bump-append into `__debug_line` headroom.
+    if oldLineOff != 0 && oldLineCap > 0 {
+      if oldLineOff < state.dwarfFileOff || oldLineOff > dwarfEnd || oldLineCap > dwarfEnd - oldLineOff
+        || oldLineOff + oldLineCap > state.csDataOff {
+        return false
+      }
+      let mut nops = run Bytes.makeWithCapacity(u64.toUsize(oldLineCap))
+      let mut k: u64 = 0
+      while k < oldLineCap {
+        run AArch64Encode.byte(&mut nops, 7)
+        k = k + 1
+      }
+      run List<FilePatch>.append(&mut patches.*, FilePatch {offset: oldLineOff, bytes: move nops})
+    }
+    let allocCap = seqLen + 16
+    if state.debugLineCursor > state.debugLineLimit || allocCap > state.debugLineLimit - state.debugLineCursor {
+      return false
+    }
+    let absOff = state.debugLineFileOff + state.debugLineCursor
+    if absOff < state.dwarfFileOff || absOff > dwarfEnd || allocCap > dwarfEnd - absOff
+      || absOff + allocCap > state.csDataOff {
+      return false
+    }
+    let mut padded = move seq
+    while usize.toU64(Bytes.length(&padded)) < allocCap {
+      run AArch64Encode.byte(&mut padded, 7)
+    }
+    run List<FilePatch>.append(&mut patches.*, FilePatch {offset: absOff, bytes: move padded})
+    lineFileOff = absOff
+    lineCap = allocCap
+    state.debugLineCursor = state.debugLineCursor + allocCap
+  }
+
+  let funcsMut = List<IncFuncRecord>.asMutSlice(&mut state.funcs)
+  funcsMut[stIdx].debugDieFileOff = dieFileOff
+  funcsMut[stIdx].debugNameStrOff = nameStrOff
+  funcsMut[stIdx].debugLineFileOff = lineFileOff
+  funcsMut[stIdx].debugLineCap = lineCap
+  funcsMut[stIdx].debugFileIndex = usize.toU64(fileIndex)
+  funcsMut[stIdx].debugOrigin = origin
+  funcsMut[stIdx].debugLocHashHigh = lh.high
+  funcsMut[stIdx].debugLocHashLow = lh.low
+  return true
+}
+
+// ---- Core O(dirty) Incremental Patch Engine (Exact Dirty-Only Gates 1-8) ----
+
+effect fn validateOutputMatchesHeader(
+  output: &Path,
+  binarySize: u64,
+  csDataOff: u64,
+  csHashTableFileOff: u64,
+  cdHash: &[u8; 32],
+) -> bool ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let fileLen = match move run Effect.result(FileSystem.stat(output)) {
+    Result<FileInfo | DirectoryInfo, FileError>.Success {value} => match move value {
+      FileInfo file => usize.toU64(file.byteLength)
+      DirectoryInfo dir => {
+        drop dir
+        return false
+      }
+    }
+    Result<FileInfo | DirectoryInfo, FileError>.Failure {error} => {
+      drop error
+      return false
+    }
+  }
+  if fileLen != binarySize { return false }
+  let diskHash = match run HostRename.signedFileHash(output, csDataOff, fileLen, csHashTableFileOff) {
+    Option<[u8; 32]>.Some {value} => value
+    Option<[u8; 32]>.None => { return false }
+  }
+  return sameBytes(&diskHash, cdHash)
+}
 
 effect fn tryPatchIncremental(
   output: &Path,
   statePath: &Path,
   state: &mut IncrementalState,
   inputsHash: ContentHash,
+  debugMapHash: ContentHash,
   fragments: &[u8],
+  debugMap: &DebugLineMap,
   hasDebug: bool,
-  mixed: bool,
+  skippedNativeResolve: bool,
+  dryRun: bool,
 ) -> Option<IncrementalResult> ! LinkError | FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
-  // 1. Validate option fingerprint and existing binary byte size.
   if state.inputsHashHigh != inputsHash.high || state.inputsHashLow != inputsHash.low {
     return Option<IncrementalResult>.none()
   }
-  let fileLen = match move run Effect.result(FileSystem.stat(output)) {
-    Result<FileInfo | DirectoryInfo, FileError>.Success {value} => match move value {
-      FileInfo file => usize.toU64(file.byteLength)
-      DirectoryInfo dir => {
-        drop dir
-        return Option<IncrementalResult>.none()
-      }
-    }
-    Result<FileInfo | DirectoryInfo, FileError>.Failure {error} => {
-      drop error
-      return Option<IncrementalResult>.none()
-    }
-  }
-  if fileLen != state.binarySize {
+  if hasDebug && !state.hasDwarf {
     return Option<IncrementalResult>.none()
   }
-  let diskHash = match run HostRename.signedFileHash(output, state.csDataOff, fileLen, state.csHashTableFileOff) {
-    Option<[u8; 32]>.Some {value} => value
-    Option<[u8; 32]>.None => { return Option<IncrementalResult>.none() }
-  }
-  if !sameBytes(&diskHash, &state.cdHash) { return Option<IncrementalResult>.none() }
 
-  // 2. O(dirty) raw chunk filter: scan `\0a64` (`0x34366100`) chunks without decoding.
+  // 1. O(dirty) raw chunk filter: scan `\0a64` (`0x34366100`) chunks without decoding.
   let oldChHigh = List<u64>.asSlice(&state.chunkHashHigh)
   let oldChLow = List<u64>.asSlice(&state.chunkHashLow)
   let oldChLen = if oldChHigh.length < oldChLow.length { oldChHigh.length } else { oldChLow.length }
@@ -1007,9 +1600,18 @@ effect fn tryPatchIncremental(
     ci0 = ci0 + usize.ONE
   }
 
+  let mut oldChunkMatched = run Bytes.zeroed(oldChLen)
+  let mut oldToNewChunk = run List<u32>.makeWithCapacity(oldChLen)
+  ci0 = usize.ZERO
+  while ci0 < oldChLen {
+    run List<u32>.append(&mut oldToNewChunk, 0xFFFFFFFF)
+    ci0 = ci0 + usize.ONE
+  }
+
   let mut newChunkHigh = run List<u64>.makeWithCapacity(oldChLen)
   let mut newChunkLow = run List<u64>.makeWithCapacity(oldChLen)
-  let mut dirtyBytes = Bytes.make()
+  let mut newChunkSpans = run List<ChunkSpan>.makeWithCapacity(oldChLen)
+  let mut dirtyChunkIndices = List<usize>.make()
   let mut at = usize.ZERO
   let mut orderedChunksUnchanged = true
   let mut newChunkIndex = usize.ZERO
@@ -1026,48 +1628,77 @@ effect fn tryPatchIncremental(
     if newChunkIndex >= oldChLen || oldChHigh[newChunkIndex] != ch.high || oldChLow[newChunkIndex] != ch.low {
       orderedChunksUnchanged = false
     }
-    newChunkIndex = newChunkIndex + usize.ONE
     run List<u64>.append(&mut newChunkHigh, ch.high)
     run List<u64>.append(&mut newChunkLow, ch.low)
+    run List<ChunkSpan>.append(&mut newChunkSpans, ChunkSpan {offset: at, length: length})
     let mut matchedChunk = false
     let mut cSlot = InternIndex.first(&oldChunkIdx, chunkHashMix(ch.high, ch.low))
     while cSlot != usize.MAX {
-      if oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low {
+      if Bytes.asSlice(&oldChunkMatched)[cSlot] == 0 && oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low {
+        let mut matchedMut = Bytes.asMutSlice(&mut oldChunkMatched)
+        matchedMut[cSlot] = 1
+        List<u32>.set(&mut oldToNewChunk, cSlot, usize.toU32(newChunkIndex))
         matchedChunk = true
         break
       }
       cSlot = InternIndex.after(&oldChunkIdx, cSlot)
     }
     if !matchedChunk {
-      run Bytes.append(&mut dirtyBytes, chunk)
+      run List<usize>.append(&mut dirtyChunkIndices, newChunkIndex)
     }
+    newChunkIndex = newChunkIndex + usize.ONE
     at = at + length
   }
   if at != fragments.length {
     return Option<IncrementalResult>.none()
   }
-  if orderedChunksUnchanged && Bytes.length(&dirtyBytes) == usize.ZERO && List<u64>.length(&newChunkHigh) == oldChLen {
+  let debugMapUnchanged = state.debugMapHashHigh == debugMapHash.high && state.debugMapHashLow == debugMapHash.low
+  if orderedChunksUnchanged && List<usize>.length(&dirtyChunkIndices) == usize.ZERO
+    && List<u64>.length(&newChunkHigh) == oldChLen && debugMapUnchanged {
     return Option<IncrementalResult>.some(IncrementalResult {
       mode: LinkMode.Skipped,
       patchedCount: usize.ZERO,
+      skippedNativeResolve: skippedNativeResolve,
     })
   }
-  if hasDebug { return Option<IncrementalResult>.none() }
-  let shape = match run fingerprintSymbols(fragments, mixed) {
-    Option<ContentHash>.Some {value} => value
-    Option<ContentHash>.None => { return Option<IncrementalResult>.none() }
-  }
-  if shape.high != state.symbolHashHigh || shape.low != state.symbolHashLow {
-    return Option<IncrementalResult>.none()
+
+  // 2. Decode ONLY dirty `AArch64Object` chunks, preserving each item's exact `newChunkIdx`.
+  let mut decodedFuncs = List<Function>.make()
+  let mut decodedFuncChunks = List<u32>.make()
+  let mut decodedObjs = List<Object>.make()
+  let mut decodedObjChunks = List<u32>.make()
+  let mut decodedWeakFns = List<Bytes>.make()
+  let mut decodedWeakObjs = List<Bytes>.make()
+  let chunkSpans = List<ChunkSpan>.asSlice(&newChunkSpans)
+  let dirtyIdxSlice = List<usize>.asSlice(&dirtyChunkIndices)
+  let mut di = usize.ZERO
+  while di < dirtyIdxSlice.length {
+    let cIdx = dirtyIdxSlice[di]
+    let span = chunkSpans[cIdx]
+    let mut part = run AArch64Object.decode(Slice.view<u8>(fragments, span.offset, span.length))
+    if List<Bytes>.length(&part.refused) > usize.ZERO {
+      return Option<IncrementalResult>.none()
+    }
+    let fLen = List<Function>.length(&part.functions)
+    let mut k = usize.ZERO
+    while k < fLen {
+      run List<u32>.append(&mut decodedFuncChunks, usize.toU32(cIdx))
+      k = k + usize.ONE
+    }
+    let oLen = List<Object>.length(&part.objects)
+    k = usize.ZERO
+    while k < oLen {
+      run List<u32>.append(&mut decodedObjChunks, usize.toU32(cIdx))
+      k = k + usize.ONE
+    }
+    run List<Function>.appendList(&mut decodedFuncs, move part.functions)
+    run List<Object>.appendList(&mut decodedObjs, move part.objects)
+    run List<Bytes>.appendList(&mut decodedWeakFns, move part.weakFunctions)
+    run List<Bytes>.appendList(&mut decodedWeakObjs, move part.weakObjects)
+    di = di + usize.ONE
   }
 
-  // 3. Decode ONLY the dirty `AArch64Object` chunks!
-  let decoded = run AArch64Object.decode(Bytes.asSlice(&dirtyBytes))
-  if List<Bytes>.length(&decoded.refused) > usize.ZERO {
-    return Option<IncrementalResult>.none()
-  }
-
-  // 4. Build O(1) lookup indices over `state.funcs`, `state.objs`, and `state.globals`.
+  // 3. Build O(1) lookup indices over `state.funcs`, `state.objs`, and `state.globals`.
   let mut fnIdx = InternIndex.make()
   let mut i = usize.ZERO
   let existingFuncLen = List<IncFuncRecord>.length(&state.funcs)
@@ -1095,10 +1726,40 @@ effect fn tryPatchIncremental(
     i = i + usize.ONE
   }
 
-  // 5. Diff dirty Silk functions & pre-assign 12-byte thunk slots for any brand-new functions.
-  let inFuncs = List<Function>.asSlice(&decoded.functions)
+  // Gate 2: Every weak reference emitted by dirty chunks must already exist in `state.globals`.
+  let globsInitial = List<IncGlobalRecord>.asSlice(&state.globals)
+  let weakFnsSlice = List<Bytes>.asSlice(&decodedWeakFns)
+  i = usize.ZERO
+  while i < weakFnsSlice.length {
+    let canonical = run MachOInput.toMachOSymbol(Bytes.asSlice(&weakFnsSlice[i]))
+    let wName = Bytes.asSlice(&canonical)
+    let mut gSlot = InternIndex.first(&globIdx, InternIndex.hashBytes(0, wName))
+    while gSlot != usize.MAX && !sameBytes(Bytes.asSlice(&globsInitial[gSlot].name), wName) {
+      gSlot = InternIndex.after(&globIdx, gSlot)
+    }
+    if gSlot == usize.MAX { return Option<IncrementalResult>.none() }
+    i = i + usize.ONE
+  }
+  let weakObjsSlice = List<Bytes>.asSlice(&decodedWeakObjs)
+  i = usize.ZERO
+  while i < weakObjsSlice.length {
+    let canonical = run MachOInput.toMachOSymbol(Bytes.asSlice(&weakObjsSlice[i]))
+    let wName = Bytes.asSlice(&canonical)
+    let mut gSlot = InternIndex.first(&globIdx, InternIndex.hashBytes(0, wName))
+    while gSlot != usize.MAX && !sameBytes(Bytes.asSlice(&globsInitial[gSlot].name), wName) {
+      gSlot = InternIndex.after(&globIdx, gSlot)
+    }
+    if gSlot == usize.MAX { return Option<IncrementalResult>.none() }
+    i = i + usize.ONE
+  }
+  drop globsInitial
+
+  // 4. Diff dirty Silk functions (Gates 1, 3, 7) & pre-assign 12-byte thunk slots for brand-new functions.
+  let inFuncs = List<Function>.asSlice(&decodedFuncs)
+  let inFuncChunks = List<u32>.asSlice(&decodedFuncChunks)
   let mut seenFnNames = List<Bytes>.make()
   let mut seenFnIdx = InternIndex.make()
+  let mut existingFnSeen = run Bytes.zeroed(existingFuncLen)
   let mut changedInIdx = List<usize>.make()
   let mut changedStateIdx = List<usize>.make()
   let mut changedHashHigh = List<u64>.make()
@@ -1124,20 +1785,58 @@ effect fn tryPatchIncremental(
       run List<Bytes>.append(&mut seenFnNames, run Bytes.copy(fName))
       run InternIndex.record(&mut seenFnIdx, h)
       let fh = MachOInput.hashFunction(f)
+      let expCanonical = if Bytes.length(&f.exported) == usize.ZERO { Bytes.make() }
+        else { run MachOInput.toMachOSymbol(Bytes.asSlice(&f.exported)) }
+      let expName = Bytes.asSlice(&expCanonical)
       let fSlice = List<IncFuncRecord>.asSlice(&state.funcs)
       let mut found = InternIndex.first(&fnIdx, h)
       while found != usize.MAX && !sameBytes(Bytes.asSlice(&fSlice[found].symbol), fName) {
         found = InternIndex.after(&fnIdx, found)
       }
       if found != usize.MAX {
-        if fSlice[found].digestHigh != fh.high || fSlice[found].digestLow != fh.low {
+        if found < existingFuncLen {
+          let mut seenMut = Bytes.asMutSlice(&mut existingFnSeen)
+          seenMut[found] = 1
+        }
+        // Gate 1: Exported alias spelling cannot change on an existing function.
+        if !sameBytes(Bytes.asSlice(&fSlice[found].exported), expName) {
+          return Option<IncrementalResult>.none()
+        }
+        let funcsMut0 = List<IncFuncRecord>.asMutSlice(&mut state.funcs)
+        funcsMut0[found].chunkIdx = inFuncChunks[i]
+        let codeChanged = funcsMut0[found].digestHigh != fh.high || funcsMut0[found].digestLow != fh.low
+        let mut debugChanged = false
+        if hasDebug {
+          let src = debugMap.lookup(fName)
+          let lh = MachODebug.hashLocations(src.fileIndex, src.origin, List<u64>.asSlice(&f.locations))
+          if funcsMut0[found].debugLocHashHigh != lh.high || funcsMut0[found].debugLocHashLow != lh.low {
+            debugChanged = true
+          }
+        }
+        if codeChanged || debugChanged {
           run List<usize>.append(&mut changedInIdx, i)
           run List<usize>.append(&mut changedStateIdx, found)
           run List<u64>.append(&mut changedHashHigh, fh.high)
           run List<u64>.append(&mut changedHashLow, fh.low)
         }
       } else {
-        // Brand-new Silk function: pre-assign its 12-byte thunk slot and register in `state.globals`.
+        // Gate 1: Brand-new functions cannot be exported, cannot be `_main`, and cannot shadow an existing global.
+        if expName.length > usize.ZERO || sameBytes(fName, b"_main") {
+          return Option<IncrementalResult>.none()
+        }
+        let gCheck = List<IncGlobalRecord>.asSlice(&state.globals)
+        let mut gProbe = InternIndex.first(&globIdx, h)
+        while gProbe != usize.MAX {
+          if sameBytes(Bytes.asSlice(&gCheck[gProbe].name), fName) {
+            return Option<IncrementalResult>.none()
+          }
+          gProbe = InternIndex.after(&globIdx, gProbe)
+        }
+        // Gate 7: Brand-new functions in a mixed unwind build require unwind coverage of `__text` headroom.
+        if state.hasUnwind && !state.unwindCoversHeadroom {
+          return Option<IncrementalResult>.none()
+        }
+        // Gate 3: Brand-new function requires a free 12-byte thunk slot.
         if state.thunksCount >= state.thunksCap {
           return Option<IncrementalResult>.none()
         }
@@ -1145,16 +1844,9 @@ effect fn tryPatchIncremental(
         state.thunksCount = state.thunksCount + 1
         let thunkVaddr = state.thunksVaddr + usize.toU64(slot) * 12
         let newStateIdx = List<IncFuncRecord>.length(&state.funcs)
-        let expCanonical = if Bytes.length(&f.exported) == usize.ZERO { Bytes.make() }
-          else { run MachOInput.toMachOSymbol(Bytes.asSlice(&f.exported)) }
-        let expName = Bytes.asSlice(&expCanonical)
-        let mut expCopy = Bytes.make()
-        if expName.length > usize.ZERO && !sameBytes(expName, fName) {
-          expCopy = run Bytes.copy(expName)
-        }
         run List<IncFuncRecord>.append(&mut state.funcs, IncFuncRecord {
           symbol: run Bytes.copy(fName),
-          exported: move expCopy,
+          exported: Bytes.make(),
           digestHigh: fh.high,
           digestLow: fh.low,
           bodyVaddr: 0, bodyFileOff: 0, bodySize: 0, bodyCap: 0,
@@ -1162,6 +1854,12 @@ effect fn tryPatchIncremental(
           rodataVaddr: 0, rodataFileOff: 0, rodataSize: 0, rodataCap: 0,
           silkFrameFileOff: 0, silkFrameNextStride: 0,
           symtabValueFileOff: 0,
+          chunkIdx: inFuncChunks[i],
+          pinnedBody: false,
+          nativeReferenced: false,
+          hasUnwind: state.unwindCoversHeadroom,
+          debugDieFileOff: 0, debugNameStrOff: 0, debugLineFileOff: 0, debugLineCap: 0,
+          debugFileIndex: 0, debugOrigin: 0, debugLocHashHigh: 0, debugLocHashLow: 0,
         })
         run InternIndex.record(&mut fnIdx, h)
         run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
@@ -1171,15 +1869,6 @@ effect fn tryPatchIncremental(
           bindOrdinal: 0xFFFFFFFF, isDynamic: false, isTls: false,
         })
         run InternIndex.record(&mut globIdx, h)
-        if expName.length > usize.ZERO && !sameBytes(expName, fName) {
-          run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
-            name: run Bytes.copy(expName),
-            vaddr: thunkVaddr,
-            gotSlotVaddr: 0, stubVaddr: 0, tlvpSlotVaddr: 0,
-            bindOrdinal: 0xFFFFFFFF, isDynamic: false, isTls: false,
-          })
-          run InternIndex.record(&mut globIdx, InternIndex.hashBytes(0, expName))
-        }
         run List<usize>.append(&mut changedInIdx, i)
         run List<usize>.append(&mut changedStateIdx, newStateIdx)
         run List<u64>.append(&mut changedHashHigh, fh.high)
@@ -1189,17 +1878,36 @@ effect fn tryPatchIncremental(
     i = i + usize.ONE
   }
 
-  // 6. Diff dirty Silk data objects:
-  //    - Pointer-free readonly objects use `__TEXT,__const` headroom.
-  //    - Existing 17-byte `silk_seen` records are patched in place.
-  //    - Mutable or pointer-bearing objects use bump-only `__DATA` headroom and thread new
-  //      pointer fixups into `LC_DYLD_CHAINED_FIXUPS` in O(1) via `dataPageLastOff`.
-  //    - Moved function-private `<fn>.constant.<N>` objects re-patch their owning function.
+  // Gate 1 (removed functions from dirty/removed chunks) + remap `chunkIdx` for unchanged functions.
+  let matchedOldSlice = Bytes.asSlice(&oldChunkMatched)
+  let oldToNewSlice = List<u32>.asSlice(&oldToNewChunk)
+  let seenExistingFnSlice = Bytes.asSlice(&existingFnSeen)
+  i = usize.ZERO
+  while i < existingFuncLen {
+    let fRec = &List<IncFuncRecord>.asSlice(&state.funcs)[i]
+    let cOld = u32.toUsize(fRec.chunkIdx)
+    if cOld < oldChLen && matchedOldSlice[cOld] == 1 {
+      let fMut = List<IncFuncRecord>.asMutSlice(&mut state.funcs)
+      fMut[i].chunkIdx = oldToNewSlice[cOld]
+    } else if seenExistingFnSlice[i] == 0 {
+      // Function was removed from a replaced/deleted chunk.
+      if Bytes.length(&fRec.exported) > usize.ZERO || sameBytes(Bytes.asSlice(&fRec.symbol), b"_main")
+        || fRec.nativeReferenced || fRec.pinnedBody || fRec.silkFrameFileOff != 0
+        || (hasDebug && fRec.debugDieFileOff != 0) {
+        return Option<IncrementalResult>.none()
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  // 5. Diff dirty Silk data objects (Gates 1, 4, 6).
   let mut patches = List<FilePatch>.make()
   let mut changedObjs = usize.ZERO
-  let inObjs = List<Object>.asSlice(&decoded.objects)
+  let inObjs = List<Object>.asSlice(&decodedObjs)
+  let inObjChunks = List<u32>.asSlice(&decodedObjChunks)
   let mut seenObjNames = List<Bytes>.make()
   let mut seenObjIdx = InternIndex.make()
+  let mut existingObjSeen = run Bytes.zeroed(existingObjLen)
   let mut pendingPtrObjs = List<PendingPtrObj>.make()
   let mut movedConstPrefixes = List<Bytes>.make()
 
@@ -1233,8 +1941,17 @@ effect fn tryPatchIncremental(
         found = InternIndex.after(&objIdx, found)
       }
       if found == usize.MAX {
-        if o.local || o.framed || o.seen {
+        // Gate 1: Brand-new objects cannot be exported, TLS, framed, seen, or shadow an existing global.
+        if o.exported || o.local || o.framed || o.seen {
           return Option<IncrementalResult>.none()
+        }
+        let gCheck = List<IncGlobalRecord>.asSlice(&state.globals)
+        let mut gProbe = InternIndex.first(&globIdx, h)
+        while gProbe != usize.MAX {
+          if sameBytes(Bytes.asSlice(&gCheck[gProbe].name), oName) {
+            return Option<IncrementalResult>.none()
+          }
+          gProbe = InternIndex.after(&globIdx, gProbe)
         }
         if o.readonly && ptrCount == usize.ZERO {
           if o.alignment > 16 { return Option<IncrementalResult>.none() }
@@ -1259,7 +1976,8 @@ effect fn tryPatchIncremental(
             digestHigh: oh.high, digestLow: oh.low,
             vaddr: blk.vaddr, fileOff: blk.fileOff, size: blk.cap,
             isTls: false, isFramed: false, isSeen: false,
-            hasPointers: false, isConst: true,
+            hasPointers: false, isConst: true, exported: false, nativeReferenced: false,
+            chunkIdx: inObjChunks[i],
           })
           run InternIndex.record(&mut objIdx, h)
           run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
@@ -1286,6 +2004,7 @@ effect fn tryPatchIncremental(
             vaddr: blk.vaddr, fileOff: blk.fileOff, size: blk.cap,
             isTls: false, isFramed: false, isSeen: false,
             hasPointers: ptrCount != usize.ZERO, isConst: o.readonly,
+            exported: false, nativeReferenced: false, chunkIdx: inObjChunks[i],
           })
           run InternIndex.record(&mut objIdx, h)
           run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
@@ -1300,16 +2019,29 @@ effect fn tryPatchIncremental(
           changedObjs = changedObjs + usize.ONE
         }
       } else {
-        let oldIsTls = List<IncObjRecord>.asSlice(&state.objs)[found].isTls
-        let oldIsFramed = List<IncObjRecord>.asSlice(&state.objs)[found].isFramed
-        let oldIsSeen = List<IncObjRecord>.asSlice(&state.objs)[found].isSeen
-        let oldDh = List<IncObjRecord>.asSlice(&state.objs)[found].digestHigh
-        let oldDl = List<IncObjRecord>.asSlice(&state.objs)[found].digestLow
-        let oldSz = List<IncObjRecord>.asSlice(&state.objs)[found].size
-        let oldOff = List<IncObjRecord>.asSlice(&state.objs)[found].fileOff
-        let oldHasPointers = List<IncObjRecord>.asSlice(&state.objs)[found].hasPointers
-        let oldIsConst = List<IncObjRecord>.asSlice(&state.objs)[found].isConst
-        let oldVaddr = List<IncObjRecord>.asSlice(&state.objs)[found].vaddr
+        if found < existingObjLen {
+          let mut seenOMut = Bytes.asMutSlice(&mut existingObjSeen)
+          seenOMut[found] = 1
+        }
+        let oMut0 = List<IncObjRecord>.asMutSlice(&mut state.objs)
+        oMut0[found].chunkIdx = inObjChunks[i]
+        let oldIsTls = oMut0[found].isTls
+        let oldIsFramed = oMut0[found].isFramed
+        let oldIsSeen = oMut0[found].isSeen
+        let oldDh = oMut0[found].digestHigh
+        let oldDl = oMut0[found].digestLow
+        let oldSz = oMut0[found].size
+        let oldOff = oMut0[found].fileOff
+        let oldHasPointers = oMut0[found].hasPointers
+        let oldIsConst = oMut0[found].isConst
+        let oldVaddr = oMut0[found].vaddr
+        let oldExported = oMut0[found].exported
+        let oldNativeRef = oMut0[found].nativeReferenced
+        drop oMut0
+        // Gate 1: Export visibility cannot change on an existing object.
+        if oldExported != o.exported {
+          return Option<IncrementalResult>.none()
+        }
         if oldDh != oh.high || oldDl != oh.low {
           if oldHasPointers != (ptrCount != usize.ZERO) || oldIsConst != o.readonly
             || oldVaddr % maxU64(1, o.alignment) != 0 {
@@ -1344,6 +2076,10 @@ effect fn tryPatchIncremental(
             oMut[found].digestLow = oh.low
             changedObjs = changedObjs + usize.ONE
           } else {
+            // Gate 4: Relocating an object is only legal for unexported, non-native-referenced function-private `.constant.<N>`.
+            if oldExported || oldNativeRef {
+              return Option<IncrementalResult>.none()
+            }
             let prefLen = match findPrivateConstantPrefix(oName) {
               Option<usize>.Some {value} => value
               Option<usize>.None => { return Option<IncrementalResult>.none() }
@@ -1424,8 +2160,24 @@ effect fn tryPatchIncremental(
     i = i + usize.ONE
   }
 
-  // Ensure any dirty function owning a moved `.constant.<N>` object is re-patched so its
-  // ADRP/PAGEOFF12 targets the new constant address even if its code bytes didn't change.
+  // Gate 1 (removed objects from dirty/removed chunks) + remap `chunkIdx` for unchanged objects.
+  let seenExistingObjSlice = Bytes.asSlice(&existingObjSeen)
+  i = usize.ZERO
+  while i < existingObjLen {
+    let oRec = &List<IncObjRecord>.asSlice(&state.objs)[i]
+    let cOld = u32.toUsize(oRec.chunkIdx)
+    if cOld < oldChLen && matchedOldSlice[cOld] == 1 {
+      let oMut = List<IncObjRecord>.asMutSlice(&mut state.objs)
+      oMut[i].chunkIdx = oldToNewSlice[cOld]
+    } else if seenExistingObjSlice[i] == 0 {
+      if oRec.exported || oRec.nativeReferenced || oRec.isTls || oRec.isFramed || oRec.isSeen || oRec.hasPointers {
+        return Option<IncrementalResult>.none()
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  // Ensure any dirty function owning a moved `.constant.<N>` object is re-patched.
   let movedPfx = List<Bytes>.asSlice(&movedConstPrefixes)
   if movedPfx.length > usize.ZERO {
     let mut fi = usize.ZERO
@@ -1471,8 +2223,7 @@ effect fn tryPatchIncremental(
     }
   }
 
-  // Resolve newly allocated / moved `__DATA` objects and thread their pointer fixups into
-  // `LC_DYLD_CHAINED_FIXUPS` in strictly ascending segment offset order!
+  // 6. Resolve newly allocated / moved `__DATA` objects and thread chained fixups (Gates 5 & 6).
   let pendSlice = List<PendingPtrObj>.asSlice(&pendingPtrObjs)
   let globsForObjs = List<IncGlobalRecord>.asSlice(&state.globals)
   let mut newFixups = List<PtrFixupWork>.make()
@@ -1534,7 +2285,6 @@ effect fn tryPatchIncremental(
     pi = pi + usize.ONE
   }
 
-  // Thread every new `__DATA` pointer fixup into its 16 KB page's chained-fixup list.
   if List<PtrFixupWork>.length(&newFixups) > usize.ZERO {
     if state.chainedDataPageStartsFileOff == 0 {
       return Option<IncrementalResult>.none()
@@ -1561,7 +2311,6 @@ effect fn tryPatchIncremental(
       }
       let prevOff = dpOffMut[pageIdx]
       if prevOff == 0xFFFFFFFF {
-        // First fixup on this 16 KB `__DATA` page -> patch `page_start[pageIdx]`.
         let mut psPatch = Bytes.make()
         run AArch64Encode.u16Le(&mut psPatch, pageOff)
         run List<FilePatch>.append(&mut patches, FilePatch {
@@ -1569,7 +2318,6 @@ effect fn tryPatchIncremental(
           bytes: move psPatch,
         })
       } else {
-        // Tail-append onto existing chain on this page (guaranteed `cur.segOff > prevOff`).
         if cur.segOff <= prevOff || cur.segOff - prevOff < 8 || ((cur.segOff - prevOff) % 4) != 0 {
           return Option<IncrementalResult>.none()
         }
@@ -1597,20 +2345,8 @@ effect fn tryPatchIncremental(
     }
   }
 
+  // 7. Allocate blocks, relocate AArch64 code + local `.rodata`, patch thunks/frames/DWARF (Gates 3, 5, 6, 7, 8).
   let chCount = List<usize>.length(&changedInIdx)
-  if chCount == usize.ZERO && changedObjs == usize.ZERO {
-    // Only removed dead functions or chunk-boundary repackings -> update chunk hashes & skip binary rewrite!
-    state.chunkHashHigh = move newChunkHigh
-    state.chunkHashLow = move newChunkLow
-    let encodedState = run encodeState(&state.*)
-    run FileSystem.writeFile(statePath, Bytes.asSlice(&encodedState))
-    return Option<IncrementalResult>.some(IncrementalResult {
-      mode: LinkMode.Skipped,
-      patchedCount: usize.ZERO,
-    })
-  }
-
-  // 7. Allocate blocks, relocate AArch64 machine code + local `.rodata`, and emit thunk/frame patches.
   let chInSlice = List<usize>.asSlice(&changedInIdx)
   let chStSlice = List<usize>.asSlice(&changedStateIdx)
   let chHighSlice = List<u64>.asSlice(&changedHashHigh)
@@ -1623,7 +2359,7 @@ effect fn tryPatchIncremental(
     let fSyms = List<Bytes>.asSlice(&f.symbols)
     let rels = List<AArch64Object.Relocation>.asSlice(&f.relocations)
 
-    // Pre-check that every referenced symbol and required GOT/stub/TLVP slot exists.
+    // Gate 5: Verify every referenced symbol and required GOT/stub/TLVP slot exists.
     let mut ri = usize.ZERO
     while ri < rels.length {
       let r = rels[ri]
@@ -1677,15 +2413,19 @@ effect fn tryPatchIncremental(
     let oldRoCap = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].rodataCap
     let silkFrameFileOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].silkFrameFileOff
     let silkFrameNextStride = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].silkFrameNextStride
+    let pinnedBody = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].pinnedBody
+    let oldHasUnwind = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].hasUnwind
 
     let codeSlice = Bytes.asSlice(&f.code)
     let newCodeSize = usize.toU64(codeSlice.length)
-    if mixed && newCodeSize != oldBodySize { return Option<IncrementalResult>.none() }
     let mut newBodyVaddr = oldBodyVaddr
     let mut newBodyFileOff = oldBodyFileOff
     let mut newBodyCap = oldBodyCap
 
+    // Gate 3 & Gate 7: Pinned bodies can only patch in place; relocating requires unwind headroom coverage when `hasUnwind`.
     if oldBodyVaddr == 0 || newCodeSize > oldBodyCap {
+      if pinnedBody { return Option<IncrementalResult>.none() }
+      if state.hasUnwind && !state.unwindCoversHeadroom { return Option<IncrementalResult>.none() }
       if oldBodyVaddr != 0 && oldBodyCap >= 16 {
         run List<IncFreeBlock>.append(&mut state.textFreeList, IncFreeBlock {
           vaddr: oldBodyVaddr, fileOff: oldBodyFileOff, cap: oldBodyCap,
@@ -1704,6 +2444,8 @@ effect fn tryPatchIncremental(
       newBodyVaddr = blk.vaddr
       newBodyFileOff = blk.fileOff
       newBodyCap = blk.cap
+    } else if state.hasUnwind && !oldHasUnwind {
+      return Option<IncrementalResult>.none()
     }
 
     let roSlice = Bytes.asSlice(&f.rodata)
@@ -1850,7 +2592,6 @@ effect fn tryPatchIncremental(
         let mut framePatch = Bytes.make()
         run AArch64Encode.u64Le(&mut framePatch, newFrameWord)
         run List<FilePatch>.append(&mut patches, FilePatch {offset: silkFrameFileOff, bytes: move framePatch})
-        // Keep `dataPageLastWord` consistent if this frame slot was the tail fixup of its 16 KB page.
         let fSegOff = silkFrameFileOff - state.dataSegFileOff
         let fPage = u64.toUsize(fSegOff / pageSize())
         if fPage < List<u64>.length(&state.dataPageLastOff) {
@@ -1875,35 +2616,291 @@ effect fn tryPatchIncremental(
     funcsMut[stIdx].rodataFileOff = newRoFileOff
     funcsMut[stIdx].rodataSize = newRoSize
     funcsMut[stIdx].rodataCap = newRoCap
+    drop funcsMut
+
+    // Gate 8: Incremental `__DWARF` patch for this dirty/new function when `--debug true`.
+    if hasDebug {
+      let symCopy = run Bytes.copy(Bytes.asSlice(&List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].symbol))
+      let src = debugMap.lookup(Bytes.asSlice(&symCopy))
+      if src.fileIndex > usize.ZERO {
+        let ok = run patchFunctionDwarf(
+          &mut state.*, stIdx, Bytes.asSlice(&symCopy), newBodyVaddr, newCodeSize,
+          src.fileIndex, src.origin, List<u64>.asSlice(&f.locations), &mut patches,
+        )
+        if !ok { return Option<IncrementalResult>.none() }
+      } else if List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].debugDieFileOff != 0 {
+        return Option<IncrementalResult>.none()
+      }
+    }
 
     ci = ci + usize.ONE
   }
 
-  // 8. Apply patches via APFS CoW `clonefile` -> `pwrite` dirty bytes -> recompute ONLY dirty 4 KB
-  //    SHA-256 hashes inside `LC_CODE_SIGNATURE` -> `chmod 0755` -> atomic `rename` (fresh vnode!).
-  //    Falls back cleanly to portable copy-patch-resign on non-APFS / non-macOS hosts.
-  let patchSlice = List<FilePatch>.asSlice(&patches)
-  state.cdHash = match run HostRename.cloneAndPatchSigned(output, patchSlice, state.csDataOff, state.csHashTableFileOff) {
-    Option<[u8; 32]>.Some {value} => value
-    Option<[u8; 32]>.None => run applyPatchesFallbackAtomicSigned(output, patchSlice, state.csDataOff, state.csHashTableFileOff)
+  // 8. Gate 8 for debug-only edits on unchanged chunks (e.g. shifted declaration origins).
+  let mut debugPatchedCount = usize.ZERO
+  if hasDebug && !debugMapUnchanged {
+    let mut alreadyPatched = run Bytes.zeroed(List<IncFuncRecord>.length(&state.funcs))
+    ci = usize.ZERO
+    while ci < chCount {
+      let mut apMut = Bytes.asMutSlice(&mut alreadyPatched)
+      apMut[chStSlice[ci]] = 1
+      ci = ci + usize.ONE
+    }
+    let totalFuncs = List<IncFuncRecord>.length(&state.funcs)
+    let mut fi = usize.ZERO
+    while fi < totalFuncs {
+      if Bytes.asSlice(&alreadyPatched)[fi] == 0 {
+        let symCopy = run Bytes.copy(Bytes.asSlice(&List<IncFuncRecord>.asSlice(&state.funcs)[fi].symbol))
+        let src = debugMap.lookup(Bytes.asSlice(&symCopy))
+        let oldFileIdx = List<IncFuncRecord>.asSlice(&state.funcs)[fi].debugFileIndex
+        let oldOrigin = List<IncFuncRecord>.asSlice(&state.funcs)[fi].debugOrigin
+        if usize.toU64(src.fileIndex) != oldFileIdx || src.origin != oldOrigin {
+          if src.fileIndex == usize.ZERO {
+            return Option<IncrementalResult>.none()
+          }
+          // Decode only this function's chunk on demand to obtain its relative line locations.
+          let cIdx = u32.toUsize(List<IncFuncRecord>.asSlice(&state.funcs)[fi].chunkIdx)
+          if cIdx >= chunkSpans.length { return Option<IncrementalResult>.none() }
+          let span = chunkSpans[cIdx]
+          let part = run AArch64Object.decode(Slice.view<u8>(fragments, span.offset, span.length))
+          if List<Bytes>.length(&part.refused) > usize.ZERO { return Option<IncrementalResult>.none() }
+          let pFuncs = List<Function>.asSlice(&part.functions)
+          let mut foundLocs = false
+          let mut pi2 = usize.ZERO
+          while pi2 < pFuncs.length {
+            let pCan = run MachOInput.toMachOSymbol(Bytes.asSlice(&pFuncs[pi2].symbol))
+            if sameBytes(Bytes.asSlice(&pCan), Bytes.asSlice(&symCopy)) {
+              let bVa = List<IncFuncRecord>.asSlice(&state.funcs)[fi].bodyVaddr
+              let bSz = List<IncFuncRecord>.asSlice(&state.funcs)[fi].bodySize
+              let ok = run patchFunctionDwarf(
+                &mut state.*, fi, Bytes.asSlice(&symCopy), bVa, bSz,
+                src.fileIndex, src.origin, List<u64>.asSlice(&pFuncs[pi2].locations), &mut patches,
+              )
+              if !ok { return Option<IncrementalResult>.none() }
+              foundLocs = true
+              debugPatchedCount = debugPatchedCount + usize.ONE
+              break
+            }
+            pi2 = pi2 + usize.ONE
+          }
+          if !foundLocs { return Option<IncrementalResult>.none() }
+        }
+      }
+      fi = fi + usize.ONE
+    }
   }
 
-  // 9. Persist updated `<output>.machostate` v3 sidecar.
+  let totalPatched = chCount + debugPatchedCount
+  if totalPatched == usize.ZERO && changedObjs == usize.ZERO {
+    // Only removed dead functions or chunk-boundary repackings -> update sidecar & skip binary rewrite!
+    if !dryRun {
+      state.chunkHashHigh = move newChunkHigh
+      state.chunkHashLow = move newChunkLow
+      state.debugMapHashHigh = debugMapHash.high
+      state.debugMapHashLow = debugMapHash.low
+      let encodedState = run encodeState(&state.*)
+      run writeStateAtomic(statePath, Bytes.asSlice(&encodedState))
+    }
+    return Option<IncrementalResult>.some(IncrementalResult {
+      mode: LinkMode.Skipped,
+      patchedCount: usize.ZERO,
+      skippedNativeResolve: skippedNativeResolve,
+    })
+  }
+
+  if dryRun {
+    return Option<IncrementalResult>.some(IncrementalResult {
+      mode: LinkMode.Patched,
+      patchedCount: totalPatched,
+      skippedNativeResolve: skippedNativeResolve,
+    })
+  }
+
+  // 9. Apply patches via APFS CoW `clonefile` (or portable fallback) with pre-write dirty-page verification!
+  let patchSlice = List<FilePatch>.asSlice(&patches)
+  let patchRes = match run HostRename.cloneAndPatchSigned(output, patchSlice, state.csDataOff, state.csHashTableFileOff) {
+    PatchSignedResult.Patched {cdHash} => PatchSignedResult.Patched {cdHash: cdHash}
+    PatchSignedResult.PageMismatch => PatchSignedResult.PageMismatch
+    PatchSignedResult.Unsupported => run applyPatchesFallbackAtomicSigned(output, patchSlice, state.csDataOff, state.csHashTableFileOff)
+  }
+  match move patchRes {
+    PatchSignedResult.Patched {cdHash} => { state.cdHash = cdHash }
+    PatchSignedResult.PageMismatch => { return Option<IncrementalResult>.none() }
+    PatchSignedResult.Unsupported => { return Option<IncrementalResult>.none() }
+  }
+
+  // 10. Atomically persist updated `<output>.machostate` v4 (`SILKMCH4`) sidecar.
   state.chunkHashHigh = move newChunkHigh
   state.chunkHashLow = move newChunkLow
+  state.debugMapHashHigh = debugMapHash.high
+  state.debugMapHashLow = debugMapHash.low
   let encodedState = run encodeState(&state.*)
-  run FileSystem.writeFile(statePath, Bytes.asSlice(&encodedState))
+  run writeStateAtomic(statePath, Bytes.asSlice(&encodedState))
 
   return Option<IncrementalResult>.some(IncrementalResult {
     mode: LinkMode.Patched,
-    patchedCount: chCount,
+    patchedCount: totalPatched,
+    skippedNativeResolve: skippedNativeResolve,
   })
 }
 
-/// Top-level incremental macOS ARM64 direct-link entry point: attempts `O(dirty)` APFS CoW
-/// patching + partial 4 KB SHA-256 re-signing against an existing incremental-ready `MH_EXECUTE`
-/// binary and its `<output>.machostate` v3 sidecar, transparently falling back to a full
-/// [`MachOLink.linkWithOptions`] build whenever layout changes require it.
+// ---- Header-First Fast Path (Zero Body Decode on `Skipped`, Zero `MachOResolve.prepare` on Native Hits) ----
+
+effect fn readSidecarBytes(statePath: &Path) -> Option<Bytes>
+! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  return match move run Effect.result(FileSystem.readFile(statePath)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success {value} => Option<Bytes>.some(move value)
+    Result<Bytes, FileError | OutOfMemoryError>.Failure {error} => match move error {
+      FileError ignored => {
+        drop ignored
+        Option<Bytes>.none()
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn tryHeaderOnlySkip(
+  header: &SidecarHeader,
+  inputsHash: ContentHash,
+  debugMapHash: ContentHash,
+  fragments: &[u8],
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if header.inputsHashHigh != inputsHash.high || header.inputsHashLow != inputsHash.low { return false }
+  if header.debugMapHashHigh != debugMapHash.high || header.debugMapHashLow != debugMapHash.low { return false }
+  let oldHigh = List<u64>.asSlice(&header.chunkHashHigh)
+  let oldLow = List<u64>.asSlice(&header.chunkHashLow)
+  if oldHigh.length != oldLow.length { return false }
+  let mut at = usize.ZERO
+  let mut idx = usize.ZERO
+  while at + 8 <= fragments.length {
+    if readU32Le(fragments, at) != 0x34366100 { return false }
+    let length = u64.toUsize(readU32Le(fragments, at + 4))
+    if length < 8 || at + length > fragments.length { return false }
+    if idx >= oldHigh.length { return false }
+    let ch = ContentHash.of(Slice.view<u8>(fragments, at, length))
+    if oldHigh[idx] != ch.high || oldLow[idx] != ch.low { return false }
+    idx = idx + usize.ONE
+    at = at + length
+  }
+  return at == fragments.length && idx == oldHigh.length
+}
+
+effect fn tryFastPath(
+  output: &Path,
+  statePath: &Path,
+  fragments: &[u8],
+  inputsHash: ContentHash,
+  debugMap: &DebugLineMap,
+  hasDebug: bool,
+  verifyManifest: bool,
+  skippedNativeResolve: bool,
+  outRpaths: Option<&mut List<Bytes>>,
+) -> Option<IncrementalResult> ! LinkError | FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let stateBytes = match move run readSidecarBytes(statePath) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<IncrementalResult>.none() }
+  }
+  let hdr = match move run decodeHeaderClassify(Bytes.asSlice(&stateBytes)) {
+    HeaderDecode.Ok {header} => move header
+    _ => { return Option<IncrementalResult>.none() }
+  }
+  if hdr.inputsHashHigh != inputsHash.high || hdr.inputsHashLow != inputsHash.low {
+    return Option<IncrementalResult>.none()
+  }
+  let validOutput = run validateOutputMatchesHeader(
+    output, hdr.binarySize, hdr.csDataOff, hdr.csHashTableFileOff, &hdr.cdHash,
+  )
+  if !validOutput { return Option<IncrementalResult>.none() }
+  if verifyManifest {
+    let manifestOk = run MachOResolve.verifyManifest(&hdr.manifest)
+    if !manifestOk { return Option<IncrementalResult>.none() }
+  }
+
+  let debugMapHash = debugMap.fingerprint()
+  let headerSkip = run tryHeaderOnlySkip(&hdr, inputsHash, debugMapHash, fragments)
+  if headerSkip {
+    if let Option<&mut List<Bytes>>.Some {value: dstRpaths} = move outRpaths {
+      dstRpaths.* = run copyBytesList(List<Bytes>.asSlice(&hdr.rpaths))
+    }
+    return Option<IncrementalResult>.some(IncrementalResult {
+      mode: LinkMode.Skipped,
+      patchedCount: usize.ZERO,
+      skippedNativeResolve: skippedNativeResolve,
+    })
+  }
+
+  // Decode Body only when chunks or debugMap actually changed.
+  let mut st = match move run decodeBodyWithHeader(Bytes.asSlice(&stateBytes), move hdr) {
+    StateDecode.Ok {state} => move state
+    _ => { return Option<IncrementalResult>.none() }
+  }
+  let patched = run tryPatchIncremental(
+    output, statePath, &mut st, inputsHash, debugMapHash, fragments, debugMap, hasDebug, skippedNativeResolve, false,
+  )
+  if let Option<IncrementalResult>.Some {value} = patched {
+    if let Option<&mut List<Bytes>>.Some {value: dstRpaths} = move outRpaths {
+      dstRpaths.* = run copyBytesList(List<Bytes>.asSlice(&st.rpaths))
+    }
+    return Option<IncrementalResult>.some(value)
+  }
+  return Option<IncrementalResult>.none()
+}
+
+effect fn publishFullAndSaveState(
+  output: &Path,
+  statePath: &Path,
+  fragments: &[u8],
+  linked: MachOLink.LinkOutput,
+  inputsHash: ContentHash,
+  debugMapHash: ContentHash,
+  prepared: Option<&Prepared>,
+  manifestOpt: Option<NativeManifest>,
+) -> () ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut out = move linked
+  if let Option<Path>.Some {value: parent} = move run Path.parent(output) {
+    run FileSystem.createDirectoriesRecursively(&parent)
+  }
+  let mut pendingBytes = run Bytes.copy(Path.rawBytes(output))
+  run Bytes.append(&mut pendingBytes, b".macho-partial")
+  let pendingPath = run Path.fromBytes(Bytes.asSlice(&pendingBytes))
+  run FileSystem.writeFile(&pendingPath, Bytes.asSlice(&out.binary))
+  drop run HostRename.makeExecutable(&pendingPath)
+  run publishStaged(&pendingPath, output)
+
+  if let Option<IncrementalState>.Some {value: freshSt} = move out.state {
+    let mut st = move freshSt
+    st.inputsHashHigh = inputsHash.high
+    st.inputsHashLow = inputsHash.low
+    st.debugMapHashHigh = debugMapHash.high
+    st.debugMapHashLow = debugMapHash.low
+    st.cdHash = match HostRename.codeDirectoryHash(Bytes.asSlice(&out.binary), st.csDataOff) {
+      Option<[u8; 32]>.Some {value} => value
+      Option<[u8; 32]>.None => { fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other()) }
+    }
+    if let Option<&Prepared>.Some {value: prep} = prepared {
+      st.mixed = true
+      st.preparedFingerprintHigh = prep.fingerprint.high
+      st.preparedFingerprintLow = prep.fingerprint.low
+      st.resolutionFingerprintHigh = prep.resolutionFingerprint.high
+      st.resolutionFingerprintLow = prep.resolutionFingerprint.low
+    }
+    if let Option<NativeManifest>.Some {value: man} = move manifestOpt {
+      st.manifest = move man
+    }
+    if List<u64>.length(&st.chunkHashHigh) == usize.ZERO {
+      drop run collectChunkHashes(fragments, &mut st.chunkHashHigh, &mut st.chunkHashLow)
+    }
+    let encoded = run encodeState(&st)
+    run writeStateAtomic(statePath, Bytes.asSlice(&encoded))
+  } else {
+    run discardState(output)
+  }
+}
+
+// ---- Public Entry Points ----
+
+/// Top-level incremental macOS ARM64 direct-link entry point for pure-Silk executables.
 pub effect fn linkOrPatch(
   output: &Path,
   fragments: &[u8],
@@ -1913,7 +2910,7 @@ pub effect fn linkOrPatch(
   return run linkOrPatchImpl(output, fragments, options, debugMap, Option<&Prepared>.none())
 }
 
-/// Links prepared native inputs, permitting patches only while resolution and native layout stay fixed.
+/// Links already-prepared native inputs, permitting patches while native resolution stays fixed.
 pub effect fn linkOrPatchPrepared(
   output: &Path,
   fragments: &[u8],
@@ -1932,77 +2929,199 @@ effect fn linkOrPatchImpl(
   prepared: Option<&Prepared>,
 ) -> IncrementalResult ! LinkError | FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
   let hasDebug = !debugMap.isEmpty()
-  let inputsHash = fingerprintOptions(options, debugMap, prepared)
+  let inputsHash = fingerprintOptions(options, debugMap, Option<ContentHash>.none(), prepared)
+  let debugMapHash = debugMap.fingerprint()
   let statePath = run statePathFor(output)
 
   if options.incremental && !options.shared {
-    let rawState = match move run Effect.result(FileSystem.readFile(&statePath)) {
-      Result<Bytes, FileError | OutOfMemoryError>.Success {value} => Option<Bytes>.some(move value)
-      Result<Bytes, FileError | OutOfMemoryError>.Failure {error} => match move error {
-        FileError ignored => {
-          drop ignored
-          Option<Bytes>.none()
-        }
-        OutOfMemoryError oom => { fail move oom }
-      }
-    }
-    if let Option<Bytes>.Some {value: stateBytes} = move rawState {
-      if let Option<IncrementalState>.Some {value: decodedSt} = move run decodeState(Bytes.asSlice(&stateBytes)) {
-        let mut st = move decodedSt
-        if let Option<IncrementalResult>.Some {value: patched} = run tryPatchIncremental(
-          output,
-          &statePath,
-          &mut st,
-          inputsHash,
-          fragments,
-          hasDebug,
-          prepared.isSome(),
-        ) {
-          return patched
-        }
-      }
+    if let Option<IncrementalResult>.Some {value: fast} = run tryFastPath(
+      output, &statePath, fragments, inputsHash, debugMap, hasDebug, false, false, Option<&mut List<Bytes>>.none(),
+    ) {
+      return fast
     }
   }
 
-  // Full link fallback (with incremental 2x headroom + thunks + pre-allocated chained-fixup pages
-  // when `options.incremental == true`).
   let linked = if let Option<&Prepared>.Some {value} = prepared {
     run MachOLink.linkPrepared(fragments, value, options, debugMap)
   } else {
     run MachOLink.linkWithOptions(fragments, options, debugMap)
   }
-  if let Option<Path>.Some {value: parent} = move run Path.parent(output) {
-    run FileSystem.createDirectoriesRecursively(&parent)
-  }
-  let mut pendingBytes = run Bytes.copy(Path.rawBytes(output))
-  run Bytes.append(&mut pendingBytes, b".macho-partial")
-  let pendingPath = run Path.fromBytes(Bytes.asSlice(&pendingBytes))
-  run FileSystem.writeFile(&pendingPath, Bytes.asSlice(&linked.binary))
-  drop run HostRename.makeExecutable(&pendingPath)
-  run publishStaged(&pendingPath, output)
+  run publishFullAndSaveState(
+    output, &statePath, fragments, move linked, inputsHash, debugMapHash, prepared, Option<NativeManifest>.none(),
+  )
+  return IncrementalResult {mode: LinkMode.Full, patchedCount: usize.ZERO, skippedNativeResolve: false}
+}
 
-  if let Option<IncrementalState>.Some {value: freshSt} = move linked.state {
-    let mut st = move freshSt
-    st.inputsHashHigh = inputsHash.high
-    st.inputsHashLow = inputsHash.low
-    st.cdHash = match HostRename.codeDirectoryHash(Bytes.asSlice(&linked.binary), st.csDataOff) {
-      Option<[u8; 32]>.Some {value} => value
-      Option<[u8; 32]>.None => { fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other()) }
+/// Pre-resolution incremental macOS ARM64 direct-link entry point: validates the `SILKMCH4` Header
+/// and `NativeManifest` (`resolvedFiles` + `absentProbes`) BEFORE calling [`MachOResolve.prepare`],
+/// skipping native resolution completely when inputs and manifest are unchanged.
+pub effect fn linkOrPatchNative(
+  output: &Path,
+  fragments: &[u8],
+  native: &[NativeLinkInput],
+  sdkRoot: &[u8],
+  options: &mut LinkOptions,
+  debugMap: &DebugLineMap,
+) -> IncrementalResult ! LinkError | FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let hasNative = native.length > usize.ZERO || sdkRoot.length > usize.ZERO
+  if !hasNative {
+    return run linkOrPatch(output, fragments, &options.*, debugMap)
+  }
+  let hasDebug = !debugMap.isEmpty()
+  let declaredHash = MachOResolve.fingerprintDeclaredInputs(native, sdkRoot)
+  let inputsHash = fingerprintOptions(&options.*, debugMap, Option<ContentHash>.some(declaredHash), Option<&Prepared>.none())
+  let debugMapHash = debugMap.fingerprint()
+  let statePath = run statePathFor(output)
+
+  if options.incremental && !options.shared {
+    if let Option<IncrementalResult>.Some {value: fast} = run tryFastPath(
+      output, &statePath, fragments, inputsHash, debugMap, hasDebug, true, true,
+      Option<&mut List<Bytes>>.some(&mut options.rpaths),
+    ) {
+      return fast
     }
-    let shape = match run fingerprintSymbols(fragments, prepared.isSome()) {
-      Option<ContentHash>.Some {value} => value
-      Option<ContentHash>.None => { fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other()) }
+  }
+
+  let silk = run MachOInput.fromAArch64Fragments(fragments, options.shared)
+  let mut prepared = run MachOResolve.prepare(move silk, native, sdkRoot, options.deploymentVersion)
+  options.rpaths = Intrinsic.replace(prepared.rpaths, List<Bytes>.make())
+  let linked = run MachOLink.linkPrepared(fragments, &prepared, &options.*, debugMap)
+  let manifest = Intrinsic.replace(prepared.manifest, NativeManifest.empty())
+  run publishFullAndSaveState(
+    output, &statePath, fragments, move linked, inputsHash, debugMapHash,
+    Option<&Prepared>.some(&prepared), Option<NativeManifest>.some(move manifest),
+  )
+  return IncrementalResult {mode: LinkMode.Full, patchedCount: usize.ZERO, skippedNativeResolve: false}
+}
+
+// ---- Part 5.3: `SILK_CACHE_VERIFY=1` Dry-Run & Full-File CodeDirectory Verification ----
+
+effect fn checkIncrementalDecision(
+  output: &Path,
+  statePath: &Path,
+  fragments: &[u8],
+  inputsHash: ContentHash,
+  debugMap: &DebugLineMap,
+  hasDebug: bool,
+  verifyManifest: bool,
+  report: &mut VerifyReport,
+) -> Option<DryRunDecision> ! LinkError | FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let stateBytes = match move run readSidecarBytes(statePath) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<DryRunDecision>.none() }
+  }
+  let mut st = match move run decodeStateClassify(Bytes.asSlice(&stateBytes)) {
+    StateDecode.Ok {state} => move state
+    StateDecode.Absent => { return Option<DryRunDecision>.none() }
+    StateDecode.Stale => { return Option<DryRunDecision>.none() }
+    StateDecode.Corrupt {detail} => {
+      run report.recordCorrupt(b"macho-incremental", Path.rawBytes(statePath), Bytes.asSlice(&detail))
+      return Option<DryRunDecision>.none()
     }
-    st.symbolHashHigh = shape.high
-    st.symbolHashLow = shape.low
-    if List<u64>.length(&st.chunkHashHigh) == usize.ZERO {
-      drop run collectChunkHashes(fragments, &mut st.chunkHashHigh, &mut st.chunkHashLow)
-    }
-    let encoded = run encodeState(&st)
-    run FileSystem.writeFile(&statePath, Bytes.asSlice(&encoded))
+  }
+
+  // Verify the on-disk binary's complete CodeDirectory + every 4 KiB code page whenever header matches!
+  let headerValid = run validateOutputMatchesHeader(
+    output, st.binarySize, st.csDataOff, st.csHashTableFileOff, &st.cdHash,
+  )
+  if !headerValid { return Option<DryRunDecision>.none() }
+  let fullCdOk = run HostRename.verifyCodeDirectory(
+    output, st.csDataOff, st.binarySize, st.csHashTableFileOff, &st.cdHash,
+  )
+  if !fullCdOk {
+    run report.recordCorrupt(b"macho-incremental", Path.rawBytes(output), b"code-directory-page-mismatch")
+    return Option<DryRunDecision>.none()
+  }
+  if st.inputsHashHigh != inputsHash.high || st.inputsHashLow != inputsHash.low {
+    return Option<DryRunDecision>.none()
+  }
+  if verifyManifest {
+    let manifestOk = run MachOResolve.verifyManifest(&st.manifest)
+    if !manifestOk { return Option<DryRunDecision>.none() }
+  }
+
+  let savedPrepared = ContentHash {high: st.preparedFingerprintHigh, low: st.preparedFingerprintLow}
+  let savedRpaths = run copyBytesList(List<Bytes>.asSlice(&st.rpaths))
+  let debugMapHash = debugMap.fingerprint()
+  let dry = run tryPatchIncremental(
+    output, statePath, &mut st, inputsHash, debugMapHash, fragments, debugMap, hasDebug, verifyManifest, true,
+  )
+  if let Option<IncrementalResult>.Some {value} = dry {
+    return Option<DryRunDecision>.some(DryRunDecision {
+      mode: value.mode,
+      preparedFingerprint: savedPrepared,
+      rpaths: move savedRpaths,
+    })
+  }
+  return Option<DryRunDecision>.none()
+}
+
+/// `SILK_CACHE_VERIFY=1` oracle for direct Mach-O linking: runs a read-only dry-run incremental
+/// check (including full-file 4 KiB `CodeDirectory` verification and explicit sidecar corruption
+/// detection), always bypasses to a fresh full link, and verifies `preparedFingerprint` and `rpaths`
+/// whenever the dry-run predicted `Skipped` or `Patched`.
+pub effect fn verifyLinkOrPatchNative(
+  output: &Path,
+  fragments: &[u8],
+  native: &[NativeLinkInput],
+  sdkRoot: &[u8],
+  options: &mut LinkOptions,
+  debugMap: &DebugLineMap,
+  report: &mut VerifyReport,
+) -> IncrementalResult ! LinkError | FileError | WriterError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let hasNative = native.length > usize.ZERO || sdkRoot.length > usize.ZERO
+  let hasDebug = !debugMap.isEmpty()
+  let declaredHashOpt = if hasNative {
+    Option<ContentHash>.some(MachOResolve.fingerprintDeclaredInputs(native, sdkRoot))
   } else {
-    run discardState(output)
+    Option<ContentHash>.none()
+  }
+  let inputsHash = fingerprintOptions(&options.*, debugMap, declaredHashOpt, Option<&Prepared>.none())
+  let debugMapHash = debugMap.fingerprint()
+  let statePath = run statePathFor(output)
+
+  let dryDecision = if options.incremental && !options.shared {
+    run checkIncrementalDecision(
+      output, &statePath, fragments, inputsHash, debugMap, hasDebug, hasNative, &mut report.*,
+    )
+  } else {
+    Option<DryRunDecision>.none()
   }
 
-  return IncrementalResult {mode: LinkMode.Full, patchedCount: usize.ZERO}
+  if hasNative {
+    let silk = run MachOInput.fromAArch64Fragments(fragments, options.shared)
+    let mut prepared = run MachOResolve.prepare(move silk, native, sdkRoot, options.deploymentVersion)
+    let freshRpaths = run copyBytesList(List<Bytes>.asSlice(&prepared.rpaths))
+    if let Option<DryRunDecision>.Some {value: predicted} = move dryDecision {
+      if predicted.mode == LinkMode.Skipped || predicted.mode == LinkMode.Patched {
+        if !ContentHash.equals(predicted.preparedFingerprint, prepared.fingerprint) {
+          run report.recordHashes(
+            b"macho-incremental", b"preparedFingerprint", predicted.preparedFingerprint, prepared.fingerprint,
+          )
+        }
+        if !sameRpaths(List<Bytes>.asSlice(&predicted.rpaths), List<Bytes>.asSlice(&freshRpaths)) {
+          run report.record(b"macho-incremental", b"rpaths", b"cached-rpaths", b"fresh-rpaths")
+        }
+      }
+    }
+    options.rpaths = Intrinsic.replace(prepared.rpaths, List<Bytes>.make())
+    let linked = run MachOLink.linkPrepared(fragments, &prepared, &options.*, debugMap)
+    if report.isEmpty() {
+      let manifest = Intrinsic.replace(prepared.manifest, NativeManifest.empty())
+      run publishFullAndSaveState(
+        output, &statePath, fragments, move linked, inputsHash, debugMapHash,
+        Option<&Prepared>.some(&prepared), Option<NativeManifest>.some(move manifest),
+      )
+    }
+  } else {
+    drop dryDecision
+    let linked = run MachOLink.linkWithOptions(fragments, &options.*, debugMap)
+    if report.isEmpty() {
+      run publishFullAndSaveState(
+        output, &statePath, fragments, move linked, inputsHash, debugMapHash,
+        Option<&Prepared>.none(), Option<NativeManifest>.none(),
+      )
+    }
+  }
+  return IncrementalResult {mode: LinkMode.Full, patchedCount: usize.ZERO, skippedNativeResolve: false}
 }

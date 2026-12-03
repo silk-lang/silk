@@ -4,6 +4,7 @@
 import driver.CacheGc
 import driver.CacheGc { PruneOptions, PruneReason }
 import driver.CacheLayout { CacheMode, CachePolicy }
+import driver.CacheStamp
 import driver.DetachedWriter
 import driver.HostRename
 import driver.RootsReader { RootsSource }
@@ -15,6 +16,7 @@ import silk.core.option { Option }
 import silk.crypto.sha2 { Sha256 }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.i64
+import silk.num.u64
 import silk.num.usize
 import silk.system.file_time as FileTime
 import silk.system.file_time { FileMeta, FileTimestamps }
@@ -482,6 +484,7 @@ effect fn claims(root: &Path) -> ()
       maxAgeDays: 30,
       keptCompilers: 2,
       reapDeadScopes: true,
+      verify: false,
       warnings: List<Bytes>.make(),
     }
     run CacheGc.maybeSweep(&policy)
@@ -786,6 +789,172 @@ test effect fn rootsSourceRangeReadSurvivesConcurrentCacheGc() -> ()
     |> Effect.provideMut<Allocator>(&mut allocator)
 }
 
+effect fn hexAppend(output: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  let mut shift: u64 = 60
+  while true {
+    let nibble = u64.toUsize(u64.bitAnd(u64.shiftRight(value, shift), 15))
+    let b: [u8; 1] = [digits[nibble]]
+    run Bytes.append(&mut output.*, &b)
+    if shift == 0 { break }
+    shift = shift - 4
+  }
+}
+
+effect fn joinSub(base: &Path, sub: &[u8]) -> Path
+  ! FileError | OutOfMemoryError ? &mut Allocator {
+  return run Path.joinBytes(base, sub)
+}
+
+effect fn tieredPackageGcClaims(root: &Path) -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let now = match run CacheGc.nowSeconds() {
+    Option<i64>.Some { value } => value
+    Option<i64>.None => { return () }
+  }
+  let tag = run CacheStamp.tag()
+  let mut activeHex = Bytes.make()
+  run hexAppend(&mut activeHex, tag.high)
+  let oldHex = b"bbbbbbbbbbbbbbbb"
+
+  // Two kept compilers: active (`activeHex`) and older (`bbbbbbbbbbbbbbbb`).
+  let mut compListBytes = run Bytes.copy(activeHex.asSlice())
+  run Bytes.append(&mut compListBytes, b"\nbbbbbbbbbbbbbbbb\n")
+  let compList = run Path.join(root, "semantic/compilers")
+  run FileSystem.writeFileWithParents(&compList, compListBytes.asSlice())
+
+  let activeCompDir = run Path.join(root, "semantic")
+  let activeDir = run joinSub(&activeCompDir, activeHex.asSlice())
+  let oldDir = run joinSub(&activeCompDir, oldHex)
+
+  // Tier 0: scope under active compiler (younger mtime: 2 days old, 600 bytes).
+  let scopeDir = run Path.join(&activeDir, "scopes/app-1")
+  let scopeFile = run Path.join(&scopeDir, "image")
+  run writeBytes(&scopeFile, 600, 11)
+  run setAgeSeconds(&scopeFile, now, 2 * 86400)
+  run setAgeSeconds(&scopeDir, now, 2 * 86400)
+
+  // Tier 1: non-active compiler package cache (5 days old, 600 bytes) + pack pinned only by it.
+  let oldPkgDir = run Path.join(&oldDir, "packages/dep-old")
+  let oldPkgFile = run Path.join(&oldPkgDir, "built-0-1.g1")
+  let oldPkgPacklist = run Path.join(&oldPkgDir, "built-0-1.g1.packlist")
+  run writeBytes(&oldPkgFile, 600, 12)
+  run FileSystem.writeFileWithParents(&oldPkgPacklist, b"000000000000000000000000000000aa\n")
+  run setAgeSeconds(&oldPkgFile, now, 5 * 86400)
+  run setAgeSeconds(&oldPkgPacklist, now, 5 * 86400)
+  run setAgeSeconds(&oldPkgDir, now, 5 * 86400)
+
+  // Tier 2: active compiler package cache (45 days old > maxAgeDays=30, 600 bytes) + pack pinned by it.
+  let activePkgDir = run Path.join(&activeDir, "packages/silk-active")
+  let activePkgFile = run Path.join(&activePkgDir, "built-0-1.g1")
+  let activePkgPacklist = run Path.join(&activePkgDir, "built-0-1.g1.packlist")
+  run writeBytes(&activePkgFile, 600, 13)
+  run FileSystem.writeFileWithParents(&activePkgPacklist, b"000000000000000000000000000000bb\n")
+  run setAgeSeconds(&activePkgFile, now, 45 * 86400)
+  run setAgeSeconds(&activePkgPacklist, now, 45 * 86400)
+  run setAgeSeconds(&activePkgDir, now, 45 * 86400)
+
+  // Shared packs under `semantic/<compiler>/packs/<xx>/<32-hex>`:
+  // packA pinned by oldPkg (tier 1), packB pinned by activePkg (tier 2), packC unpinned.
+  let packA = run Path.join(&oldDir, "packs/00/000000000000000000000000000000aa")
+  let packB = run Path.join(&activeDir, "packs/00/000000000000000000000000000000bb")
+  let packC = run Path.join(&activeDir, "packs/00/000000000000000000000000000000cc")
+  run writeBytes(&packA, 400, 21)
+  run writeBytes(&packB, 400, 22)
+  run writeBytes(&packC, 400, 23)
+  run setAgeSeconds(&packA, now, 50 * 86400)
+  run setAgeSeconds(&packB, now, 50 * 86400)
+  run setAgeSeconds(&packC, now, 50 * 86400)
+
+  // Step 1: auto-sweep with respectGrace=true, maxAgeDays=30, generous budget (100000).
+  // - Tier 2 activePkg is EXEMPT from auto-sweep Expired even though it is 45 days old.
+  // - packA and packB are HARD-EXCLUDED because they are pinned by .packlist files.
+  // - packC is unpinned and 50 days old -> evicted.
+  let autoOpts = PruneOptions {
+    maxBytes: 100000,
+    maxAgeDays: 30,
+    keptCompilers: 2,
+    respectGrace: true,
+    reapDeadScopes: false,
+    dryRun: false,
+    collectEntries: false,
+  }
+  drop run CacheGc.prune(root, &autoOpts)
+  let activeAfterAuto = run FileSystem.exists(&activePkgFile)
+  let oldPkgAfterAuto = run FileSystem.exists(&oldPkgFile)
+  let scopeAfterAuto = run FileSystem.exists(&scopeFile)
+  let packAAfterAuto = run FileSystem.exists(&packA)
+  let packBAfterAuto = run FileSystem.exists(&packB)
+  let packCAfterAuto = run FileSystem.exists(&packC)
+  run Testing.expect(
+    activeAfterAuto && oldPkgAfterAuto && scopeAfterAuto && packAAfterAuto && packBAfterAuto
+      && !packCAfterAuto,
+    "auto-sweep exempts active-compiler package caches from expiry and preserves packlist-pinned packs while evicting unpinned expired packs",
+  )
+
+  // Step 2: tight byte budget (1100 bytes) with respectGrace=true:
+  // Remaining bytes: scope(600) + oldPkg(633) + activePkg(633) + packA(400) + packB(400) = ~2666.
+  // Tier ordering MUST evict tier 0 (`scopeFile`) first, then tier 1 (`oldPkgDir`) — which ALSO
+  // triggers post-package reclaim of `packA`! Tier 2 (`activePkgDir` + `packB`, ~1033 bytes) survives!
+  let tierOpts = PruneOptions {
+    maxBytes: 1100,
+    maxAgeDays: 30,
+    keptCompilers: 2,
+    respectGrace: true,
+    reapDeadScopes: false,
+    dryRun: false,
+    collectEntries: false,
+  }
+  drop run CacheGc.prune(root, &tierOpts)
+  let scopeAfterTier = run FileSystem.exists(&scopeFile)
+  let oldPkgAfterTier = run FileSystem.exists(&oldPkgFile)
+  let packAAfterTier = run FileSystem.exists(&packA)
+  let activeAfterTier = run FileSystem.exists(&activePkgFile)
+  let packBAfterTier = run FileSystem.exists(&packB)
+  run Testing.expect(
+    !scopeAfterTier && !oldPkgAfterTier && !packAAfterTier && activeAfterTier && packBAfterTier,
+    "tiered GC evicts tier 0 scope then tier 1 old package cache (+ reclaims newly unpinned packA) while preserving tier 2 active package cache and packB",
+  )
+
+  // Step 3: manual prune (respectGrace=false) with maxAgeDays=30 DOES evict the 45-day-old tier 2
+  // active package cache and reclaims packB.
+  let manualOpts = PruneOptions {
+    maxBytes: 100000,
+    maxAgeDays: 30,
+    keptCompilers: 2,
+    respectGrace: false,
+    reapDeadScopes: false,
+    dryRun: false,
+    collectEntries: false,
+  }
+  drop run CacheGc.prune(root, &manualOpts)
+  let activeAfterManual = run FileSystem.exists(&activePkgFile)
+  let packBAfterManual = run FileSystem.exists(&packB)
+  run Testing.expect(
+    !activeAfterManual && !packBAfterManual,
+    "manual prune (respectGrace=false) evicts expired tier 2 package cache and reclaims its newly unpinned pack",
+  )
+}
+
+effect fn exerciseTieredPackageGc() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let parent = run Path.make(temporaryParent())
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-pkg-gc-case")
+  return run Effect.ensuring(tieredPackageGcClaims(&temporary.path), cleanup(&temporary.path))
+}
+
+test effect fn packageCacheTieredGcAndPackPinning() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  return run exerciseTieredPackageGc()
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
 effect fn prunePackWhileCompilerLeaseHeld(
   root: &Path,
   packPath: &Path,
@@ -893,4 +1062,3 @@ test effect fn sharedPackEvictionSkipsBusyCompilerLeaseAndEvictsOnceReleased() -
     |> Effect.provideMut<FileSystem>(&mut files)
     |> Effect.provideMut<Allocator>(&mut allocator)
 }
-

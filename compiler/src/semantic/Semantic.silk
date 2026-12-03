@@ -71,6 +71,7 @@ import semantic.ResolverState {
   DiscoveryMemo,
   EscapeImage,
   EscapeMemo,
+  CoherenceMemo,
   ModuleCheckMemo,
   ParameterAssembly,
   Resolver,
@@ -84,6 +85,7 @@ import semantic.SemanticInputs {
   reachesSource,
   recordRoot,
   rootUnit,
+  same,
   selectRequest,
 }
 import semantic.QueryEngine {answerFingerprint, demandCatalog, namedCheckMir, openStore}
@@ -105,6 +107,7 @@ import semantic.CheckAndEscapes {checkModules}
 import semantic.Types {Types}
 import Progress {Progress}
 import hir.Hir {Module}
+import backend.Gap {Gap as BackendGap}
 import backend.InstanceKey {InstanceKey}
 import backend.SsaPipeline {Skipped as SsaSkipped}
 import backend.PackageSettings {PackageSettings}
@@ -134,7 +137,7 @@ import semantic.InternIndex {InternIndex}
 import semantic.ContentHash {ContentHash}
 import semantic.Query {Cycle, Query}
 import semantic.DependencyGraph as Graph {Counters as GraphCounters, Dependee}
-import semantic.Rejection {Rejection}
+import semantic.Rejection {Rejection, RejectionCode, RelatedSite, stableCode as rejectionStableCode}
 import semantic.SourceUnit {SourceUnit}
 import semantic.Anchor {Anchor}
 import semantic.Origins {Origins}
@@ -171,6 +174,7 @@ pub struct Semantic {
   // The last completed sweep of each module and the last escape checks in a revisable store, by
   // their `ModuleCheck` units.
   pub moduleMemos: List<ModuleCheckMemo>,
+  pub coherenceMemos: List<CoherenceMemo>,
   pub escapeMemos: List<EscapeMemo>,
   pub declarationMemos: List<DeclarationMemo>,
   // The memo of each declaration check unit, by unit.
@@ -182,6 +186,9 @@ pub struct Semantic {
   // the image they came from, and the index of each one's root in that image.
   pub carriedUnits: List<usize>,
   pub carriedRoots: List<usize>,
+  // Module check units adopted from shared immutable package slices (not from `heldImage`),
+  // kept separate from `carriedUnits`/`carriedRoots` so their parallel indices stay in sync.
+  pub packageAdoptedUnits: List<usize>,
   // The image the store adopted, which the image it writes next carries checks from.
   pub heldImage: Option<CacheImage.Image>,
   // The declaration check roots of the adopted image an unlinked store reused without reading
@@ -202,6 +209,12 @@ pub struct Semantic {
   // The build roots of the image an adoption read that the image `cacheImage` wrote last
   // carries over, by their index in that image.
   pub carriedBuild: List<usize>,
+  // Pool of immutable package cache build slices adopted by this store for cold and mixed warm
+  // N-way borrowing in `emitArtifactRoots` / `rewalkBuild`.
+  pub borrowedPool: EmissionAndAssembly.BorrowedPool,
+  // Build definition roots reused from `borrowedPool.images` during the last `rewalkBuild`,
+  // carried into this store's scope image on `cacheImage`.
+  pub carriedPoolBuild: List<EmissionAndAssembly.PoolCarry>,
   // The escape walk records and green entries an unlinked adoption read, until a check replays or
   // replaces a record (see `replayEscapes`), and whether a replay lowered anything they lack.
   pub escapeImage: EscapeImage,
@@ -710,9 +723,10 @@ impl Semantic {
   }
 
   /// What decides this store's answers besides its sources, for a cache stamp: the target, the
-  /// profile's identity when one is selected, and the direct backend's left-out passes when
-  /// `selectSsaSkip` selected any. A build that leaves no pass out has the stamp it would have
-  /// without the switch.
+  /// profile's identity when one is selected, the direct backend's left-out passes when
+  /// `selectSsaSkip` selected any, and any per-package codegen settings from a compilation request.
+  /// Build-only switches (`inlining`, `fastPathIr`, `lineTables`, `direct`) are intentionally
+  /// omitted so `check`, LSP, and `build` share the same scope stamp.
   pub effect fn stampIdentity(self: &Self) -> Bytes ! OutOfMemoryError ? &mut Allocator {
     let mut output = run Semantic.stampTarget(self)
     if let Option<&FinalProfile>.Some {value} = move selectedProfile(&self.resolver) {
@@ -727,7 +741,220 @@ impl Semantic {
       run RuntimeEncoding.field(&mut output, b"ssa-skip")
       run RuntimeEncoding.field(&mut output, Bytes.asSlice(&skipped))
     }
+    let pkgSettings = List<PackageSettings>.asSlice(&self.resolver.packageCodegen)
+    if pkgSettings.length > usize.ZERO {
+      run RuntimeEncoding.field(&mut output, b"pkg-codegen")
+      run appendPackageCodegenSettings(&mut output, pkgSettings, self.resolver.programDebug, Option<&[Bytes]>.none())
+    }
     return move output
+  }
+
+  /// The full build stamp for one immutable package `packageIdentity` whose transitive dependency
+  /// closure is `allowedPackages` under diagnostic-observation mode `observing`. Projects
+  /// `FinalProfile` parameters and `PackageCodegen` settings to `allowedPackages` and includes the
+  /// complete lowering tuple so unrelated packages' parameters never perturb the stamp while any
+  /// lowering change gets its own slice.
+  pub effect fn packageBuildStamp(
+    self: &Self,
+    packageIdentity: &[u8],
+    allowedPackages: &[Bytes],
+    observing: bool,
+  ) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+    let mut output = run Semantic.stampTarget(self)
+    run RuntimeEncoding.field(&mut output, b"pkg")
+    run RuntimeEncoding.field(&mut output, packageIdentity)
+    if let Option<&FinalProfile>.Some {value} = move selectedProfile(&self.resolver) {
+      run RuntimeEncoding.field(&mut output, b"profile")
+      run FinalProfile.appendPackageIdentity(value, allowedPackages, &mut output)
+    } else {
+      run RuntimeEncoding.field(&mut output, b"no-profile")
+    }
+    if observing {
+      run RuntimeEncoding.field(&mut output, b"obs=1")
+    } else {
+      run RuntimeEncoding.field(&mut output, b"obs=0")
+    }
+    run RuntimeEncoding.word(&mut output, if self.resolver.inlining { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.fastPathIr { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.coverage { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.direct { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.threads { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.directSize { 1 } else { 0 })
+    run RuntimeEncoding.word(&mut output, if self.resolver.lineTables { 1 } else { 0 })
+    let mut skipped = Bytes.make()
+    if !self.resolver.ssaSkipped.isEmpty() {
+      run self.resolver.ssaSkipped.appendCanonical(&mut skipped)
+    }
+    run RuntimeEncoding.field(&mut output, Bytes.asSlice(&skipped))
+    let pkgSettings = List<PackageSettings>.asSlice(&self.resolver.packageCodegen)
+    run appendPackageCodegenSettings(
+      &mut output,
+      pkgSettings,
+      self.resolver.programDebug,
+      Option<&[Bytes]>.some(allowedPackages),
+    )
+    return move output
+  }
+
+  /// The transitive dependency closure of `packageIdentity` in this store's package graph, always
+  /// including `packageIdentity` itself and `b"silk"`.
+  pub effect fn packageClosure(self: &Self, packageIdentity: &[u8]) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+    return run PackageGraph.transitiveClosure(&self.resolver.packages, packageIdentity)
+  }
+
+  /// The package keys adopted from immutable package cache slices during this run, for persisting
+  /// into `<image>.pkgs` to accelerate warm `placeAnchors` runs.
+  pub fn adoptedPackageKeys(self: &Self) -> &[Bytes] {
+    return List<Bytes>.asSlice(&self.borrowedPool.adoptedKeys)
+  }
+
+  /// The number of borrowed definitions currently held in this store's immutable package pool.
+  pub fn borrowedPoolCount(self: &Self) -> usize {
+    return List<EmissionAndAssembly.BorrowedEntry>.length(&self.borrowedPool.entries)
+  }
+
+  /// Creates an uncached `StoreMode.Transient` semantic store over the exact same source
+  /// revision, target, profile, package graph, and lowering settings as `self`, with zero adopted
+  /// cache state, zero borrowed pool entries, and empty origins. Used by `SILK_CACHE_VERIFY=1`.
+  pub effect fn freshCloneForVerify(self: &Self) -> Semantic ! OutOfMemoryError ? &mut Allocator {
+    let profile = match selectedProfile(&self.resolver) {
+      Option<&FinalProfile>.Some {value} => Option<FinalProfile>.some(run FinalProfile.copy(value))
+      Option<&FinalProfile>.None => Option<FinalProfile>.none()
+    }
+    let mut fresh = Semantic.cached(
+      run Revision.copy(SourceIndex.heldRevision(&self.resolver.source)),
+      MachineTarget.forId(MachineTarget.id(&self.resolver.target)),
+      move profile,
+    )
+    fresh.resolver.packages = run PackageGraph.copy(&self.resolver.packages)
+    fresh.resolver.checkingOnly = self.resolver.checkingOnly
+    fresh.resolver.codegenUnits = self.resolver.codegenUnits
+    fresh.resolver.inlining = self.resolver.inlining
+    fresh.resolver.fastPathIr = self.resolver.fastPathIr
+    fresh.resolver.coverage = self.resolver.coverage
+    fresh.resolver.trimsEmitted = self.resolver.trimsEmitted
+    fresh.resolver.direct = self.resolver.direct
+    fresh.resolver.threads = self.resolver.threads
+    fresh.resolver.directSize = self.resolver.directSize
+    fresh.resolver.lineTables = self.resolver.lineTables
+    fresh.resolver.ssaSkipped = run SsaSkipped.copy(&self.resolver.ssaSkipped)
+    fresh.resolver.programDebug = self.resolver.programDebug
+    let pkgSettings = List<PackageSettings>.asSlice(&self.resolver.packageCodegen)
+    let mut copiedSettings = List<PackageSettings>.make()
+    let mut at = usize.ZERO
+    while at < pkgSettings.length {
+      let opt = match &pkgSettings[at].optimization {
+        Option<Bytes>.Some {value} => Option<Bytes>.some(run Bytes.copy(value.asSlice()))
+        Option<Bytes>.None => Option<Bytes>.none()
+      }
+      run List<PackageSettings>.append(&mut copiedSettings, PackageSettings {
+        identity: run Bytes.copy(pkgSettings[at].identity.asSlice()),
+        optimization: move opt,
+        debug: pkgSettings[at].debug,
+      })
+      at = at + usize.ONE
+    }
+    fresh.resolver.packageCodegen = move copiedSettings
+    fresh.resolver.editorTables = self.resolver.editorTables
+    if let Option<ExecutionStorage>.Some {value} = &self.resolver.executionStorage {
+      fresh.resolver.executionStorage = Option<ExecutionStorage>.some(run ExecutionStorage.copy(&value))
+    }
+    if let Option<TraceDirective>.Some {value} = &self.resolver.traceDirective {
+      fresh.resolver.traceDirective = Option<TraceDirective>.some(run TraceDirective.copy(&value))
+    }
+    let retained = List<RetentionRoot>.asSlice(&self.resolver.retention)
+    let mut copiedRetention = List<RetentionRoot>.make()
+    let mut rAt = usize.ZERO
+    while rAt < retained.length {
+      run List<RetentionRoot>.append(&mut copiedRetention, run RetentionRoot.copy(&retained[rAt]))
+      rAt = rAt + usize.ONE
+    }
+    fresh.resolver.retention = move copiedRetention
+    let sup = List<ModuleId>.asSlice(&self.resolver.support)
+    let mut copiedSup = List<ModuleId>.make()
+    let mut sAt = usize.ZERO
+    while sAt < sup.length {
+      run List<ModuleId>.append(&mut copiedSup, ModuleId.copy(&sup[sAt]))
+      sAt = sAt + usize.ONE
+    }
+    fresh.resolver.support = move copiedSup
+    let linkSup = List<ModuleId>.asSlice(&self.resolver.linkOnlySupport)
+    let mut copiedLinkSup = List<ModuleId>.make()
+    let mut lsAt = usize.ZERO
+    while lsAt < linkSup.length {
+      run List<ModuleId>.append(&mut copiedLinkSup, ModuleId.copy(&linkSup[lsAt]))
+      lsAt = lsAt + usize.ONE
+    }
+    fresh.resolver.linkOnlySupport = move copiedLinkSup
+    if let Option<Discovery>.Some {value: disc} = &self.resolver.discovery {
+      let discExports = List<ModuleId>.asSlice(&disc.exports)
+      let mut copiedExports = List<ModuleId>.make()
+      let mut eAt = usize.ZERO
+      while eAt < discExports.length {
+        run List<ModuleId>.append(&mut copiedExports, ModuleId.copy(&discExports[eAt]))
+        eAt = eAt + usize.ONE
+      }
+      fresh.resolver.discovery = Option<Discovery>.some(Discovery {
+        root: ModuleId.copy(&disc.root),
+        directory: run Bytes.copy(disc.directory.asSlice()),
+        exports: move copiedExports,
+      })
+    }
+    return move fresh
+  }
+
+  /// Whether a `DeclarationCheckResult` recorded any backend gaps.
+  pub fn hasGaps(result: &DeclarationCheckResult) -> bool {
+    return List<Shared<BackendGap>>.length(&result.gaps) > usize.ZERO
+  }
+
+  /// Verifies that every `EscapeMemo` in `fresh` has empty `gaps` and agrees with any matching
+  /// `EscapeMemo` in `cached` on `checkedBoundary`, canonical rejection contents, and unchecked
+  /// count — explicitly excluding `discoveryScope` (which legitimately varies across cache scopes).
+  /// Returns `None` when sound, or `Some(detail)` describing the first mismatch.
+  pub effect fn verifyEscapeMemos(cached: &Self, fresh: &Self) -> Option<Bytes>
+    ! OutOfMemoryError ? &mut Allocator {
+    let freshMemos = List<EscapeMemo>.asSlice(&fresh.escapeMemos)
+    let cachedMemos = List<EscapeMemo>.asSlice(&cached.escapeMemos)
+    let mut f = usize.ZERO
+    while f < freshMemos.length {
+      let fm = &freshMemos[f]
+      if List<Shared<BackendGap>>.length(&fm.result.gaps) > usize.ZERO {
+        return Option<Bytes>.some(run Bytes.copy(b"fresh-escape-memo-had-gaps"))
+      }
+      if let Option<Bytes>.Some {value: fKey} = move run CacheAdoption.stableUnit(&fresh.resolver, fm.unit) {
+        let mut c = usize.ZERO
+        while c < cachedMemos.length {
+          let cm = &cachedMemos[c]
+          if let Option<Bytes>.Some {value: cKey} = move run CacheAdoption.stableUnit(&cached.resolver, cm.unit) {
+            if same(fKey.asSlice(), cKey.asSlice()) {
+              if !ContentHash.equals(cm.checkedBoundary, fm.checkedBoundary) {
+                return Option<Bytes>.some(run Bytes.copy(b"escape-checkedBoundary-mismatch"))
+              }
+              if List<UncheckedDeclaration>.length(&cm.result.unchecked) != List<UncheckedDeclaration>.length(&fm.result.unchecked) {
+                return Option<Bytes>.some(run Bytes.copy(b"escape-unchecked-count-mismatch"))
+              }
+              let cRej = List<Shared<Rejection>>.asSlice(&cm.result.rejections)
+              let fRej = List<Shared<Rejection>>.asSlice(&fm.result.rejections)
+              if cRej.length != fRej.length {
+                return Option<Bytes>.some(run Bytes.copy(b"escape-rejection-count-mismatch"))
+              }
+              if cRej.length > usize.ZERO {
+                let cDigests = run canonicalRejectionDigests(cRej)
+                let fDigests = run canonicalRejectionDigests(fRej)
+                if !sameHashList(List<ContentHash>.asSlice(&cDigests), List<ContentHash>.asSlice(&fDigests)) {
+                  return Option<Bytes>.some(run Bytes.copy(b"escape-rejection-content-mismatch"))
+                }
+              }
+              break
+            }
+          }
+          c = c + usize.ONE
+        }
+      }
+      f = f + usize.ONE
+    }
+    return Option<Bytes>.none()
   }
 
   /// The part of [`stampIdentity`] that names the target, which it leads with. A check root of an
@@ -855,11 +1082,12 @@ impl Semantic {
     self: &mut Self,
     request: &mut Request,
     rootPackage: &[ModuleId],
+    linkedExternal: &[ModuleId],
     runtime: &Option<ModuleId>,
   ) -> DeclarationCheckResult
     ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError
     ? &mut Allocator | &mut Types {
-    return run checkModules(&mut self.*, &mut request.*, rootPackage, runtime, true)
+    return run checkModules(&mut self.*, &mut request.*, rootPackage, linkedExternal, runtime, true)
   }
 
   /// Checks every active declaration loaded from the root package as the source writes it, like
@@ -872,11 +1100,12 @@ impl Semantic {
     self: &mut Self,
     request: &mut Request,
     rootPackage: &[ModuleId],
+    linkedExternal: &[ModuleId],
     runtime: &Option<ModuleId>,
   ) -> DeclarationCheckResult
     ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError
     ? &mut Allocator | &mut Types {
-    return run checkModules(&mut self.*, &mut request.*, rootPackage, runtime, false)
+    return run checkModules(&mut self.*, &mut request.*, rootPackage, linkedExternal, runtime, false)
   }
 
   /// Checks the declarations of the selected `runtime` module alone, as `silk check` runs it to
@@ -1017,6 +1246,56 @@ impl Semantic {
     self.resolver.packing = true
   }
 
+  /// Appends additional pack bodies (e.g. from adopted immutable package caches) to
+  /// `offeredBodies`, compacting any already-taken placeholder slots and deduplicating by digest
+  /// against both `packs` and `offeredBodies`.
+  pub effect fn appendOfferedPacks(self: &mut Self, bodies: List<BuildRecord.PackBody>) -> ()
+    ! OutOfMemoryError ? &mut Allocator {
+    self.resolver.packing = true
+    let prevTaken = Intrinsic.replace(self.resolver.offeredTaken, List<bool>.make())
+    self.resolver.offeredLookup = InternIndex.make()
+    let prevFlags = List<bool>.asSlice(&prevTaken)
+    if prevFlags.length == List<BuildRecord.PackBody>.length(&self.resolver.offeredBodies) {
+      let mut prevBodies = Intrinsic.replace(self.resolver.offeredBodies, List<BuildRecord.PackBody>.make())
+      let mut kept = List<BuildRecord.PackBody>.make()
+      while List<BuildRecord.PackBody>.length(&prevBodies) > usize.ZERO {
+        let last = List<BuildRecord.PackBody>.length(&prevBodies) - usize.ONE
+        let entry = List<BuildRecord.PackBody>.remove(&mut prevBodies, last)
+        if !prevFlags[last] {
+          run List<BuildRecord.PackBody>.append(&mut kept, move entry)
+        }
+      }
+      self.resolver.offeredBodies = move kept
+    }
+    let mut incoming = move bodies
+    while let Option<BuildRecord.PackBody>.Some { value: body } = move List<BuildRecord.PackBody>.pop(&mut incoming) {
+      let mut dup = false
+      let held = List<HeldPack>.asSlice(&self.resolver.packs)
+      let mut h = usize.ZERO
+      while h < held.length {
+        if !held[h].corrupt && ContentHash.equals(held[h].pack.digest, body.digest) {
+          dup = true
+          break
+        }
+        h = h + usize.ONE
+      }
+      if !dup {
+        let existing = List<BuildRecord.PackBody>.asSlice(&self.resolver.offeredBodies)
+        let mut at = usize.ZERO
+        while at < existing.length {
+          if ContentHash.equals(existing[at].digest, body.digest) {
+            dup = true
+            break
+          }
+          at = at + usize.ONE
+        }
+      }
+      if !dup {
+        run List<BuildRecord.PackBody>.append(&mut self.resolver.offeredBodies, move body)
+      }
+    }
+  }
+
   /// The resident body bytes of the pack named `digest` among those `offerPacks` gave or active
   /// held packs; none when absent or backed `OnDisk`.
   pub fn packBody(self: &Self, digest: ContentHash) -> Option<&[u8]> {
@@ -1129,11 +1408,12 @@ impl Semantic {
     self: &mut Self,
     request: &mut Request,
     rootPackage: &[ModuleId],
+    linkedExternal: &[ModuleId],
     runtime: &Option<ModuleId>,
   ) -> DeclarationCheckResult
     ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError
     ? &mut Allocator | &mut Types {
-    return run CheckAndEscapes.wholePackageCheck(&mut self.*, &mut request.*, rootPackage, runtime)
+    return run CheckAndEscapes.wholePackageCheck(&mut self.*, &mut request.*, rootPackage, linkedExternal, runtime)
   }
 
   /// Checks one module of the root package as `checkDeclarations` checks each of its modules: its
@@ -1197,17 +1477,32 @@ impl Semantic {
     run CheckAndEscapes.prepareDeclaration(&mut self.*, &mut request.*, declaration)
   }
 
-  /// The foreign symbol conflicts between modules of the root package, which no one module's
-  /// check can see. It may repeat a rejection a module's check reports.
+  /// The foreign symbol conflicts between modules of the root package and linked external
+  /// dependencies, plus active conformance coherence of linked external dependencies.
   pub effect fn checkForeignConflicts(
     self: &mut Self,
     request: &mut Request,
     rootPackage: &[ModuleId],
+    linkedExternal: &[ModuleId],
     runtime: &Option<ModuleId>,
   ) -> List<Shared<Rejection>>
     ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError
     ? &mut Allocator | &mut Types {
-    return run CheckAndEscapes.checkForeignConflicts(&mut self.*, &mut request.*, rootPackage, runtime)
+    return run CheckAndEscapes.checkForeignConflicts(&mut self.*, &mut request.*, rootPackage, linkedExternal, runtime)
+  }
+
+  /// Checks whole-program foreign symbol claims (`FFI-005`) across owned and linked external
+  /// modules and active conformance coherence (`Family.Coherence`) across linked external modules.
+  pub effect fn checkExternalStructure(
+    self: &mut Self,
+    request: &mut Request,
+    checked: &[ModuleId],
+    linkedExternal: &[ModuleId],
+    runtime: &Option<ModuleId>,
+  ) -> List<Shared<Rejection>>
+    ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError
+    ? &mut Allocator | &mut Types {
+    return run CheckAndEscapes.checkForeignConflicts(&mut self.*, &mut request.*, checked, linkedExternal, runtime)
   }
 
   /// The bodies structurally deferred by the last loaded-declaration sweep. This is coverage
@@ -1966,9 +2261,160 @@ impl Semantic {
   /// its dependencies'), then walks from the roots, where it checks and emits only reached
   /// instances, and joins their definitions in content-symbol order.
   pub effect fn buildArtifact(self: &mut Self, request: &mut Request, runtime: Option<&ModuleId>,
-    rootPackage: &[ModuleId], checked: &[ModuleId], closureNodes: usize) -> BackendBuild
+    rootPackage: &[ModuleId], checked: &[ModuleId], loaded: &[ModuleId], closureNodes: usize) -> BackendBuild
   ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError
   ? &mut Allocator | &mut Types {
-    return run EmissionAndAssembly.buildArtifact(&mut self.*, &mut request.*, move runtime, rootPackage, checked, closureNodes)
+    return run EmissionAndAssembly.buildArtifact(&mut self.*, &mut request.*, move runtime, rootPackage, checked, loaded, closureNodes)
   }
 }
+
+fn sameSettingBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn appendPackageCodegenSettings(
+  output: &mut Bytes,
+  settings: &[PackageSettings],
+  programDebug: bool,
+  allowedPackages: Option<&[Bytes]>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut matched = usize.ZERO
+  let mut at = usize.ZERO
+  while at < settings.length {
+    let entry = &settings[at]
+    let mut keep = true
+    if let Option<&[Bytes]>.Some { value: allowed } = allowedPackages {
+      keep = false
+      let id = Bytes.asSlice(&entry.identity)
+      let mut idx = usize.ZERO
+      while idx < allowed.length && !keep {
+        keep = sameSettingBytes(Bytes.asSlice(&allowed[idx]), id)
+        idx = idx + usize.ONE
+      }
+    }
+    if keep {
+      matched = matched + usize.ONE
+      run RuntimeEncoding.field(&mut output.*, Bytes.asSlice(&entry.identity))
+      match &entry.optimization {
+        Option<Bytes>.Some { value } => {
+          run RuntimeEncoding.word(&mut output.*, 1)
+          run RuntimeEncoding.field(&mut output.*, Bytes.asSlice(&value))
+        }
+        Option<Bytes>.None => {
+          run RuntimeEncoding.word(&mut output.*, 0)
+        }
+      }
+      match entry.debug {
+        Option<bool>.Some { value } => {
+          run RuntimeEncoding.word(&mut output.*, if value { 2 } else { 1 })
+        }
+        Option<bool>.None => {
+          run RuntimeEncoding.word(&mut output.*, 0)
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  if matched > usize.ZERO {
+    run RuntimeEncoding.word(&mut output.*, if programDebug { 1 } else { 0 })
+  }
+  return ()
+}
+
+fn hashLess(a: ContentHash, b: ContentHash) -> bool {
+  return a.high < b.high || (a.high == b.high && a.low < b.low)
+}
+
+struct RejectionKey {
+  code: RejectionCode,
+  module: ModuleId,
+  span: Span,
+  hasRelated: bool,
+  relatedModule: ModuleId,
+  relatedSpan: Span,
+}
+
+effect fn canonicalRejectionDigests(rejections: &[Shared<Rejection>]) -> List<ContentHash>
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut hashes = run List<ContentHash>.makeWithCapacity(rejections.length)
+  let mut at = usize.ZERO
+  while at < rejections.length {
+    let key = Shared<Rejection>.with<RejectionKey>(&rejections[at], |rej: &Rejection| -> RejectionKey {
+      return match &rej.related {
+        Option<RelatedSite>.Some { value: rel } => RejectionKey {
+          code: rej.code,
+          module: ModuleId.copy(&rej.module),
+          span: rej.span,
+          hasRelated: true,
+          relatedModule: ModuleId.copy(&rel.module),
+          relatedSpan: rel.span,
+        }
+        Option<RelatedSite>.None => RejectionKey {
+          code: rej.code,
+          module: ModuleId.copy(&rej.module),
+          span: rej.span,
+          hasRelated: false,
+          relatedModule: ModuleId.copy(&rej.module),
+          relatedSpan: Span.make(usize.ZERO, usize.ZERO),
+        }
+      }
+    })
+    let mut encoded = Bytes.make()
+    run RuntimeEncoding.field(&mut encoded, rejectionStableCode(key.code))
+    let mut modPkg = Bytes.make()
+    run ModuleId.appendPackage(&key.module, &mut modPkg)
+    run RuntimeEncoding.field(&mut encoded, modPkg.asSlice())
+    let mut modPath = Bytes.make()
+    run ModuleId.appendPath(&key.module, &mut modPath)
+    run RuntimeEncoding.field(&mut encoded, modPath.asSlice())
+    run RuntimeEncoding.word(&mut encoded, usize.toU64(key.span.start))
+    run RuntimeEncoding.word(&mut encoded, usize.toU64(key.span.end))
+    if key.hasRelated {
+      run RuntimeEncoding.word(&mut encoded, 1)
+      let mut relPkg = Bytes.make()
+      run ModuleId.appendPackage(&key.relatedModule, &mut relPkg)
+      run RuntimeEncoding.field(&mut encoded, relPkg.asSlice())
+      let mut relPath = Bytes.make()
+      run ModuleId.appendPath(&key.relatedModule, &mut relPath)
+      run RuntimeEncoding.field(&mut encoded, relPath.asSlice())
+      run RuntimeEncoding.word(&mut encoded, usize.toU64(key.relatedSpan.start))
+      run RuntimeEncoding.word(&mut encoded, usize.toU64(key.relatedSpan.end))
+    } else {
+      run RuntimeEncoding.word(&mut encoded, 0)
+    }
+    run List<ContentHash>.append(&mut hashes, ContentHash.of(encoded.asSlice()))
+    at = at + usize.ONE
+  }
+  // Insertion sort into canonical order for order-independent comparison.
+  let count = List<ContentHash>.length(&hashes)
+  let mut i = usize.ONE
+  while i < count {
+    let key = List<ContentHash>.get(&hashes, i)
+    let mut j = i
+    while j > usize.ZERO && hashLess(key, List<ContentHash>.get(&hashes, j - usize.ONE)) {
+      let prev = List<ContentHash>.get(&hashes, j - usize.ONE)
+      List<ContentHash>.set(&mut hashes, j, prev)
+      j = j - usize.ONE
+    }
+    List<ContentHash>.set(&mut hashes, j, key)
+    i = i + usize.ONE
+  }
+  return move hashes
+}
+
+fn sameHashList(left: &[ContentHash], right: &[ContentHash]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if !ContentHash.equals(left[at], right[at]) { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+

@@ -1,0 +1,1005 @@
+//! On-disk read/write, 5-level lock ordering, warm `<image>.pkgs` fast path, and atomic
+//! merge-on-publish for shared immutable package caches under
+//! `<sharedRoot>/semantic/<compiler>/packages/<pkgKey>/`.
+
+import driver.CacheGc
+import driver.CacheLayout
+import driver.CacheLayout { CachePolicy }
+import driver.DetachedWriter
+import driver.DetachedWriter { Held }
+import driver.ModuleSources as ModuleSourceFiles { ModuleSources }
+import driver.RootsReader { RootsSource }
+import semantic.BuildRecord
+import semantic.BuildRecord { PackBody, PackStorage }
+import semantic.CacheImage
+import semantic.ContentHash { ContentHash }
+import semantic.PackageCacheSlice as PackageSlice { ImmutablePackageSpec, SlicedPackage }
+import semantic.Query { Cycle }
+import semantic.RuntimeEncoding
+import semantic.Semantic { Request, Semantic }
+import semantic.StableKey
+import semantic.Types { Types }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem { AtomicWriteError, DirectoryEntry, FileError, FileSystem, Path }
+
+/// One immutable package (`silk` or an `external == true` dependency) participating in the shared
+/// immutable package cache.
+pub struct ImmutablePackage {
+  pub identity: Bytes,
+  pub pkgKey: Bytes,
+  pub allowedPackages: List<Bytes>,
+  pub dir: Path,
+  pub lock: Path,
+  pub origin: Path,
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn bytesLess(left: &[u8], right: &[u8]) -> bool {
+  let limit = if left.length < right.length { left.length } else { right.length }
+  let mut at = usize.ZERO
+  while at < limit {
+    if left[at] != right[at] { return left[at] < right[at] }
+    at = at + usize.ONE
+  }
+  return left.length < right.length
+}
+
+fn packageNameOfIdentity(identity: &[u8]) -> &[u8] {
+  let mut at = usize.ZERO
+  while at < identity.length {
+    if identity[at] == 64 {
+      return Slice.view<u8>(identity, usize.ZERO, at)
+    }
+    at = at + usize.ONE
+  }
+  return identity
+}
+
+effect fn appendHex(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  let mut shift: u64 = 60
+  while true {
+    let nibble = u64.toUsize(u64.bitAnd(u64.shiftRight(value, shift), 15))
+    let byte: [u8; 1] = [digits[nibble]]
+    run Bytes.append(&mut out.*, &byte)
+    if shift == 0 { break }
+    shift = shift - 4
+  }
+}
+
+effect fn digestHex(digest: ContentHash) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run appendHex(&mut out, digest.high)
+  run appendHex(&mut out, digest.low)
+  return move out
+}
+
+effect fn pathFromBytes(raw: &[u8]) -> Option<Path> ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(Path.fromBytes(raw)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+}
+
+effect fn suffixed(base: &[u8], suffix: &[u8]) -> Option<Path> ! OutOfMemoryError ? &mut Allocator {
+  let mut out = run Bytes.copy(base)
+  run Bytes.append(&mut out, suffix)
+  return run pathFromBytes(out.asSlice())
+}
+
+effect fn joinBytes(dir: &Path, name: &[u8]) -> Option<Path> ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(Path.joinBytes(dir, name)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Path>.none()
+      }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+}
+
+effect fn readFileOptional(path: &Path) -> Option<Bytes>
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  return match move run Effect.result(FileSystem.readFile(path)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => Option<Bytes>.some(move value)
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        Option<Bytes>.none()
+      }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+}
+
+effect fn writeAtomic(path: &Path, bytes: &[u8]) -> bool
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  if let Option<Path>.Some { value: parent } = move run Path.parent(path) {
+    drop run Effect.result(FileSystem.createDirectoriesRecursively(&parent))
+  }
+  return match move run Effect.result(
+    FileSystem.writeFileAtomic(path, bytes, FileSystem.replaceExisting(), FileSystem.buffered()),
+  ) {
+    Result<(), AtomicWriteError>.Success { .. } => true
+    Result<(), AtomicWriteError>.Failure { error } => {
+      drop error
+      false
+    }
+  }
+}
+
+effect fn listEntries(dir: &Path) -> List<DirectoryEntry>
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  return match move run Effect.result(FileSystem.listDirectory(dir)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError failure => {
+        drop failure
+        List<DirectoryEntry>.make()
+      }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+}
+
+/// Collects every immutable package (`silk` + `external == true` dependencies) loaded by `sources`
+/// for shared-mode immutable package caching. Returns an empty list in `CacheMode.Workspace`.
+pub effect fn collectImmutablePackages(
+  policy: &CachePolicy,
+  sources: &ModuleSources,
+  store: &Semantic,
+) -> List<ImmutablePackage>
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut result = List<ImmutablePackage>.make()
+  if !CacheLayout.isShared(policy) {
+    return move result
+  }
+  if let Option<&Path>.Some { value: stdlibRoot } = ModuleSourceFiles.standardLibrary(sources) {
+    let pkgKey = run CacheLayout.stdlibPackageKey(stdlibRoot)
+    if let Option<Path>.Some { value: dir } = move run CacheLayout.semanticPackageDir(policy, pkgKey.asSlice()) {
+      if let Option<Path>.Some { value: lock } = move run CacheLayout.semanticPackageLock(policy, pkgKey.asSlice()) {
+        if let Option<Path>.Some { value: origin } = move run pathFromBytes(Path.rawBytes(stdlibRoot)) {
+          let allowed = run Semantic.packageClosure(store, b"silk")
+          run List<ImmutablePackage>.append(&mut result, ImmutablePackage {
+            identity: run Bytes.copy(b"silk"),
+            pkgKey: move pkgKey,
+            allowedPackages: move allowed,
+            dir: move dir,
+            lock: move lock,
+            origin: move origin,
+          })
+        }
+      }
+    }
+  }
+  let count = ModuleSourceFiles.packageCount(sources)
+  let mut at = usize.ONE
+  while at < count {
+    if ModuleSourceFiles.packageIsExternalAt(sources, at) {
+      let identity = ModuleSourceFiles.packageIdentityAt(sources, at)
+      let name = packageNameOfIdentity(identity)
+      let srcRoot = ModuleSourceFiles.packageSourceRootAt(sources, at)
+      let pkgKey = run CacheLayout.externalPackageKey(name, identity, srcRoot)
+      if let Option<Path>.Some { value: dir } = move run CacheLayout.semanticPackageDir(policy, pkgKey.asSlice()) {
+        if let Option<Path>.Some { value: lock } = move run CacheLayout.semanticPackageLock(policy, pkgKey.asSlice()) {
+          if let Option<Path>.Some { value: origin } = move run pathFromBytes(Path.rawBytes(srcRoot)) {
+            let allowed = run Semantic.packageClosure(store, identity)
+            run List<ImmutablePackage>.append(&mut result, ImmutablePackage {
+              identity: run Bytes.copy(identity),
+              pkgKey: move pkgKey,
+              allowedPackages: move allowed,
+              dir: move dir,
+              lock: move lock,
+              origin: move origin,
+            })
+          }
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  return move result
+}
+
+effect fn sortedUniqueKeys(packages: &[ImmutablePackage]) -> List<Bytes>
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut keys = List<Bytes>.make()
+  let mut at = usize.ZERO
+  while at < packages.length {
+    let k = Bytes.asSlice(&packages[at].pkgKey)
+    let mut dup = false
+    let mut j = usize.ZERO
+    while j < List<Bytes>.length(&keys) {
+      if same(Bytes.asSlice(&List<Bytes>.asSlice(&keys)[j]), k) {
+        dup = true
+        break
+      }
+      j = j + usize.ONE
+    }
+    if !dup {
+      run List<Bytes>.append(&mut keys, run Bytes.copy(k))
+    }
+    at = at + usize.ONE
+  }
+  // Insertion sort (small N = number of immutable packages).
+  let mut i = usize.ONE
+  while i < List<Bytes>.length(&keys) {
+    let mut j = i
+    while j > usize.ZERO {
+      let prev = Bytes.asSlice(&List<Bytes>.asSlice(&keys)[j - usize.ONE])
+      let cur = Bytes.asSlice(&List<Bytes>.asSlice(&keys)[j])
+      if bytesLess(cur, prev) {
+        let mut slice = List<Bytes>.asMutSlice(&mut keys)
+        let tmp = Intrinsic.replace(slice[j], Bytes.make())
+        let shifted = Intrinsic.replace(slice[j - usize.ONE], move tmp)
+        drop Intrinsic.replace(slice[j], move shifted)
+        j = j - usize.ONE
+      } else {
+        break
+      }
+    }
+    i = i + usize.ONE
+  }
+  return move keys
+}
+
+/// Writes `<imagePath>.pkgs` storing the sorted set of immutable `pkgKey`s active for this scope.
+pub effect fn writePackageKeys(imagePath: &Path, packages: &[ImmutablePackage]) -> ()
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let pkgsPath = match move run suffixed(Path.rawBytes(imagePath), b".pkgs") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return () }
+  }
+  let sorted = run sortedUniqueKeys(packages)
+  let listed = List<Bytes>.asSlice(&sorted)
+  let mut out = Bytes.make()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    run Bytes.append(&mut out, Bytes.asSlice(&listed[at]))
+    run Bytes.append(&mut out, b"\n")
+    at = at + usize.ONE
+  }
+  drop run writeAtomic(&pkgsPath, out.asSlice())
+}
+
+/// Checks whether `<imagePath>.pkgs` exists and matches the exact sorted `pkgKey` set of `packages`.
+pub effect fn packageKeysMatch(imagePath: &Path, packages: &[ImmutablePackage]) -> bool
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let pkgsPath = match move run suffixed(Path.rawBytes(imagePath), b".pkgs") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return false }
+  }
+  let raw = match move run readFileOptional(&pkgsPath) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => { return false }
+  }
+  let mut recorded = List<Bytes>.make()
+  let bytes = raw.asSlice()
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= bytes.length {
+    if at == bytes.length || bytes[at] == 10 || bytes[at] == 13 {
+      if at > start {
+        run List<Bytes>.append(&mut recorded, run Bytes.copy(Slice.view<u8>(bytes, start, at - start)))
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  let expected = run sortedUniqueKeys(packages)
+  let recSlice = List<Bytes>.asSlice(&recorded)
+  let expSlice = List<Bytes>.asSlice(&expected)
+  if recSlice.length != expSlice.length { return false }
+  at = usize.ZERO
+  while at < recSlice.length {
+    if !same(Bytes.asSlice(&recSlice[at]), Bytes.asSlice(&expSlice[at])) { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+// --- Single-generation manifest codec for package slices ---
+// Matches the same `silk-cache-chain 1` format as `SemanticCache` (single baseGen, empty deltas).
+
+struct SliceManifest {
+  stamp: Bytes,
+  gen: u64,
+  nextGen: u64,
+}
+
+effect fn encodeManifest(stamp: &[u8], gen: u64, nextGen: u64) -> Bytes
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run RuntimeEncoding.field(&mut out, b"silk-cache-chain 1")
+  run RuntimeEncoding.field(&mut out, stamp)
+  run RuntimeEncoding.word(&mut out, gen)
+  run RuntimeEncoding.word(&mut out, nextGen)
+  run RuntimeEncoding.word(&mut out, 0)
+  let checksum = ContentHash.of(out.asSlice())
+  run RuntimeEncoding.word(&mut out, checksum.high)
+  run RuntimeEncoding.word(&mut out, checksum.low)
+  return move out
+}
+
+struct ManifestReader {
+  at: usize,
+  failed: bool,
+}
+
+fn readWord(bytes: &[u8], r: &mut ManifestReader) -> u64 {
+  if r.failed || r.at + 8 > bytes.length {
+    r.failed = true
+    return 0
+  }
+  let mut w: u64 = 0
+  let mut i = usize.ZERO
+  while i < 8 {
+    w = u64.bitOr(u64.shiftLeft(w, 8), u8.toU64(bytes[r.at + i]))
+    i = i + usize.ONE
+  }
+  r.at = r.at + 8
+  return w
+}
+
+effect fn readField(bytes: &[u8], r: &mut ManifestReader) -> Bytes
+  ! OutOfMemoryError ? &mut Allocator {
+  let len = readWord(bytes, &mut r.*)
+  if r.failed || len > usize.toU64(bytes.length - r.at) {
+    r.failed = true
+    return Bytes.make()
+  }
+  let n = u64.toUsize(len)
+  let start = r.at
+  r.at = r.at + n
+  return run Bytes.copy(Slice.view<u8>(bytes, start, n))
+}
+
+effect fn decodeManifest(bytes: &[u8]) -> Option<SliceManifest>
+  ! OutOfMemoryError ? &mut Allocator {
+  if bytes.length < 48 { return Option<SliceManifest>.none() }
+  let payloadLen = bytes.length - 16
+  let expected = ContentHash.of(Slice.view<u8>(bytes, usize.ZERO, payloadLen))
+  let mut checkReader = ManifestReader { at: payloadLen, failed: false }
+  let gotHigh = readWord(bytes, &mut checkReader)
+  let gotLow = readWord(bytes, &mut checkReader)
+  if checkReader.failed || gotHigh != expected.high || gotLow != expected.low {
+    return Option<SliceManifest>.none()
+  }
+  let mut r = ManifestReader { at: usize.ZERO, failed: false }
+  let magic = run readField(bytes, &mut r)
+  if r.failed || !same(magic.asSlice(), b"silk-cache-chain 1") {
+    return Option<SliceManifest>.none()
+  }
+  let stamp = run readField(bytes, &mut r)
+  let gen = readWord(bytes, &mut r)
+  let nextGen = readWord(bytes, &mut r)
+  let deltaCount = readWord(bytes, &mut r)
+  if r.failed || deltaCount != 0 || r.at != payloadLen {
+    return Option<SliceManifest>.none()
+  }
+  return Option<SliceManifest>.some(SliceManifest { stamp: move stamp, gen: gen, nextGen: nextGen })
+}
+
+effect fn segmentBase(slicePath: &[u8], gen: u64) -> Bytes
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut out = run Bytes.copy(slicePath)
+  run Bytes.append(&mut out, b".g")
+  run appendHex(&mut out, gen)
+  return move out
+}
+
+effect fn readSliceImage(slicePath: &Path, stamp: &[u8]) -> Option<CacheImage.Image>
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let manifestBytes = match move run readFileOptional(slicePath) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => { return Option<CacheImage.Image>.none() }
+  }
+  let manifest = match move run decodeManifest(manifestBytes.asSlice()) {
+    Option<SliceManifest>.Some { value } => move value
+    Option<SliceManifest>.None => { return Option<CacheImage.Image>.none() }
+  }
+  if !same(manifest.stamp.asSlice(), stamp) {
+    return Option<CacheImage.Image>.none()
+  }
+  let segBytes = run segmentBase(Path.rawBytes(slicePath), manifest.gen)
+  // Level 5: non-blocking shared lease on `.g<gen>.lease` before reading segment bytes.
+  let leasePath = match move run suffixed(segBytes.asSlice(), b".lease") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return Option<CacheImage.Image>.none() }
+  }
+  let lease = run DetachedWriter.tryHoldShared(&leasePath)
+  let segPath = match move run pathFromBytes(segBytes.asSlice()) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let rootsPath = match move run suffixed(segBytes.asSlice(), b".roots") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let graphBytes = match move run readFileOptional(&segPath) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let graph = match move run CacheImage.decodeGraph(graphBytes.asSlice(), stamp) {
+    Option<CacheImage.Graph>.Some { value } => move value
+    Option<CacheImage.Graph>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let rootsSource = match move run RootsSource.open(&rootsPath) {
+    Option<RootsSource>.Some { value } => move value
+    Option<RootsSource>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let roots = match move run CacheImage.openRoots(move rootsSource, stamp) {
+    Option<CacheImage.Roots>.Some { value } => move value
+    Option<CacheImage.Roots>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  let mut image = match move CacheImage.joined(move graph, move roots) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => {
+      drop lease
+      return Option<CacheImage.Image>.none()
+    }
+  }
+  if let Option<Held>.Some { value: held } = move lease {
+    run CacheImage.attachLease(&mut image, move held)
+  }
+  return Option<CacheImage.Image>.some(move image)
+}
+
+effect fn loadSlicePackBodies(slicePath: &Path, stamp: &[u8], packsDir: &Path) -> List<BuildRecord.PackBody>
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut bodies = List<BuildRecord.PackBody>.make()
+  let manifestBytes = match move run readFileOptional(slicePath) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => { return move bodies }
+  }
+  let manifest = match move run decodeManifest(manifestBytes.asSlice()) {
+    Option<SliceManifest>.Some { value } => move value
+    Option<SliceManifest>.None => { return move bodies }
+  }
+  if !same(manifest.stamp.asSlice(), stamp) {
+    return move bodies
+  }
+  let segBytes = run segmentBase(Path.rawBytes(slicePath), manifest.gen)
+  let listPath = match move run suffixed(segBytes.asSlice(), b".packlist") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return move bodies }
+  }
+  let raw = match move run readFileOptional(&listPath) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => { return move bodies }
+  }
+  let bytes = raw.asSlice()
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at <= bytes.length {
+    if at == bytes.length || bytes[at] == 10 || bytes[at] == 13 {
+      if at - start == 32 {
+        let hexName = Slice.view<u8>(bytes, start, 32)
+        if let Option<ContentHash>.Some { value: digest } = parseDigestHex(hexName) {
+          if let Result<Path, FileError | OutOfMemoryError>.Success { value: packPath } = move run Effect.result(
+            CacheLayout.shardedPath(packsDir, hexName),
+          ) {
+            if let Option<Bytes>.Some { value: bodyBytes } = move run readFileOptional(&packPath) {
+              if ContentHash.equals(ContentHash.of(bodyBytes.asSlice()), digest) {
+                run CacheGc.touchIfStale(&packPath)
+                run List<BuildRecord.PackBody>.append(&mut bodies, PackBody.loaded(digest, move bodyBytes))
+              }
+            }
+          }
+        }
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return move bodies
+}
+
+fn parseHex64(bytes: &[u8]) -> Option<u64> {
+  if bytes.length != 16 { return Option<u64>.none() }
+  let mut value: u64 = 0
+  let mut at = usize.ZERO
+  while at < 16 {
+    let b = bytes[at]
+    let d: u64 = if b >= 48 && b <= 57 {
+      u8.toU64(b - 48)
+    } else if b >= 97 && b <= 102 {
+      u8.toU64(b - 87)
+    } else {
+      return Option<u64>.none()
+    }
+    value = u64.bitOr(u64.shiftLeft(value, 4), d)
+    at = at + usize.ONE
+  }
+  return Option<u64>.some(value)
+}
+
+fn parseDigestHex(bytes: &[u8]) -> Option<ContentHash> {
+  if bytes.length != 32 { return Option<ContentHash>.none() }
+  let high = match parseHex64(Slice.view<u8>(bytes, usize.ZERO, 16)) {
+    Option<u64>.Some { value } => value
+    Option<u64>.None => { return Option<ContentHash>.none() }
+  }
+  let low = match parseHex64(Slice.view<u8>(bytes, 16, 16)) {
+    Option<u64>.Some { value } => value
+    Option<u64>.None => { return Option<ContentHash>.none() }
+  }
+  return Option<ContentHash>.some(ContentHash { high: high, low: low })
+}
+
+effect fn makeStamp(compiler: &[u8], identity: &[u8]) -> Bytes
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut stamp = Bytes.make()
+  run RuntimeEncoding.field(&mut stamp, compiler)
+  run RuntimeEncoding.field(&mut stamp, identity)
+  return move stamp
+}
+
+effect fn sliceName(prefix: &[u8], stamp: &[u8]) -> Bytes
+  ! OutOfMemoryError ? &mut Allocator {
+  let digest = ContentHash.of(stamp)
+  let mut out = run Bytes.copy(prefix)
+  run appendHex(&mut out, digest.high)
+  return move out
+}
+
+/// Adopts immutable package check and (when `building`) build slices into `store` following the
+/// strict 5-level lock hierarchy (`compilerLease` already held by caller -> `tryHoldShared` on
+/// `packages/<pkgKey>.lock` -> `.g<gen>.lease`).
+///
+/// Returns the held package shared leases, which the caller keeps alive until `store` finishes.
+pub effect fn adoptPackageCaches(
+  store: &mut Semantic,
+  request: &Request,
+  compiler: &[u8],
+  building: bool,
+  packsDir: Option<&Path>,
+  packages: &[ImmutablePackage],
+) -> List<Held>
+  ! Cycle | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut Types {
+  let mut leases = List<Held>.make()
+  if packages.length == usize.ZERO {
+    return move leases
+  }
+  let targetIdentity = run Semantic.stampTarget(&store.*)
+  let checkStamp = run makeStamp(compiler, targetIdentity.asSlice())
+  let checkFileName = run sliceName(b"check-", checkStamp.asSlice())
+
+  let mut at = usize.ZERO
+  while at < packages.length {
+    let pkg = &packages[at]
+    at = at + usize.ONE
+    // Level 3: non-blocking shared lease on `packages/<pkgKey>.lock` (skips if GC holds exclusive).
+    let pkgLease = match move run DetachedWriter.tryHoldShared(&pkg.lock) {
+      Option<Held>.Some { value } => move value
+      Option<Held>.None => { continue }
+    }
+    let mut used = false
+    if let Option<Path>.Some { value: checkPath } = move run joinBytes(&pkg.dir, checkFileName.asSlice()) {
+      if let Option<CacheImage.Image>.Some { value: rawCheckImg } = move run readSliceImage(&checkPath, checkStamp.asSlice()) {
+        let mut checkImg = move rawCheckImg
+        let adopted = run PackageSlice.adoptPackageCheck(&mut store.*, request, pkg.pkgKey.asSlice(), &mut checkImg)
+        if adopted.roots > usize.ZERO {
+          used = true
+          run CacheGc.touchIfStale(&checkPath)
+        }
+      }
+    }
+    if building {
+      let allowed = List<Bytes>.asSlice(&pkg.allowedPackages)
+      let buildId0 = run Semantic.packageBuildStamp(&store.*, pkg.identity.asSlice(), allowed, false)
+      let buildStamp0 = run makeStamp(compiler, buildId0.asSlice())
+      let buildName0 = run sliceName(b"built-0-", buildStamp0.asSlice())
+      let mut adoptedBuild = false
+      if let Option<Path>.Some { value: buildPath0 } = move run joinBytes(&pkg.dir, buildName0.asSlice()) {
+        if let Option<CacheImage.Image>.Some { value: buildImg0 } = move run readSliceImage(&buildPath0, buildStamp0.asSlice()) {
+          if let Option<&Path>.Some { value: pdir } = packsDir {
+            let bodies = run loadSlicePackBodies(&buildPath0, buildStamp0.asSlice(), pdir)
+            if List<BuildRecord.PackBody>.length(&bodies) > usize.ZERO {
+              run Semantic.appendOfferedPacks(&mut store.*, move bodies)
+            }
+          }
+          let count = run PackageSlice.adoptPackageBuild(&mut store.*, request, pkg.pkgKey.asSlice(), move buildImg0)
+          if count > usize.ZERO {
+            adoptedBuild = true
+            used = true
+            run CacheGc.touchIfStale(&buildPath0)
+          }
+        }
+      }
+      if !adoptedBuild {
+        let buildId1 = run Semantic.packageBuildStamp(&store.*, pkg.identity.asSlice(), allowed, true)
+        let buildStamp1 = run makeStamp(compiler, buildId1.asSlice())
+        let buildName1 = run sliceName(b"built-1-", buildStamp1.asSlice())
+        if let Option<Path>.Some { value: buildPath1 } = move run joinBytes(&pkg.dir, buildName1.asSlice()) {
+          if let Option<CacheImage.Image>.Some { value: buildImg1 } = move run readSliceImage(&buildPath1, buildStamp1.asSlice()) {
+            if let Option<&Path>.Some { value: pdir } = packsDir {
+              let bodies = run loadSlicePackBodies(&buildPath1, buildStamp1.asSlice(), pdir)
+              if List<BuildRecord.PackBody>.length(&bodies) > usize.ZERO {
+                run Semantic.appendOfferedPacks(&mut store.*, move bodies)
+              }
+            }
+            let count = run PackageSlice.adoptPackageBuild(&mut store.*, request, pkg.pkgKey.asSlice(), move buildImg1)
+            if count > usize.ZERO {
+              used = true
+              run CacheGc.touchIfStale(&buildPath1)
+            }
+          }
+        }
+      }
+    }
+    if used {
+      run List<Held>.append(&mut leases, move pkgLease)
+    } else {
+      drop pkgLease
+    }
+  }
+  return move leases
+}
+
+effect fn reapOldSliceGenerations(slicePath: &[u8], liveGen: u64) -> ()
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let base = match move run pathFromBytes(slicePath) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return () }
+  }
+  let parent = match move run Path.parent(&base) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return () }
+  }
+  let entries = run listEntries(&parent)
+  let files = entries.asSlice()
+  let mut minHeldGen: u64 = u64.MAX
+  let mut at = usize.ZERO
+  while at < files.length {
+    let raw = Path.rawBytes(&files[at].path)
+    if let Option<u64>.Some { value: gen } = parseSegmentGen(raw, slicePath, true) {
+      if gen != liveGen && gen < minHeldGen {
+        match move run DetachedWriter.tryHold(&files[at].path) {
+          Option<Held>.Some { value: h } => { drop h }
+          Option<Held>.None => { minHeldGen = gen }
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < files.length {
+    let raw = Path.rawBytes(&files[at].path)
+    if let Option<u64>.Some { value: gen } = parseSegmentGen(raw, slicePath, false) {
+      if gen != liveGen && gen < minHeldGen {
+        drop run Effect.result(FileSystem.removeFile(&files[at].path))
+      }
+    }
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < files.length {
+    let raw = Path.rawBytes(&files[at].path)
+    if let Option<u64>.Some { value: gen } = parseSegmentGen(raw, slicePath, true) {
+      if gen != liveGen && gen < minHeldGen {
+        if let Option<Held>.Some { value: h } = move run DetachedWriter.tryHold(&files[at].path) {
+          drop run Effect.result(FileSystem.removeFile(&files[at].path))
+          drop h
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+}
+
+fn parseSegmentGen(entryPath: &[u8], basePath: &[u8], wantLease: bool) -> Option<u64> {
+  if entryPath.length < basePath.length + 18 { return Option<u64>.none() }
+  if !same(Slice.view<u8>(entryPath, usize.ZERO, basePath.length), basePath) {
+    return Option<u64>.none()
+  }
+  if entryPath[basePath.length] != 46 || entryPath[basePath.length + usize.ONE] != 103 {
+    return Option<u64>.none()
+  }
+  let gen = match parseHex64(Slice.view<u8>(entryPath, basePath.length + 2, 16)) {
+    Option<u64>.Some { value } => value
+    Option<u64>.None => { return Option<u64>.none() }
+  }
+  let end = basePath.length + 18
+  let tail = Slice.view<u8>(entryPath, end, entryPath.length - end)
+  if wantLease {
+    if same(tail, b".lease") { return Option<u64>.some(gen) }
+    return Option<u64>.none()
+  }
+  if tail.length == usize.ZERO || same(tail, b".roots") || same(tail, b".packlist") {
+    return Option<u64>.some(gen)
+  }
+  return Option<u64>.none()
+}
+
+effect fn collectPackDigestsFromImage(image: &CacheImage.Image) -> Bytes
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  let roots = List<CacheImage.Root>.asSlice(&image.roots)
+  let mut r = usize.ZERO
+  while r < roots.length {
+    let key = Bytes.asSlice(&roots[r].key)
+    let mut reader = StableKey.reader()
+    let named = StableKey.readField(key, &mut reader)
+    if !StableKey.failed(&reader) && same(StableKey.view(key, named), b"silk.build.pack") {
+      let idSpan = StableKey.readField(key, &mut reader)
+      if StableKey.finished(key, &reader) && idSpan.end - idSpan.start == 16 {
+        let idBytes = StableKey.view(key, idSpan)
+        let mut hReader = ManifestReader { at: usize.ZERO, failed: false }
+        let high = readWord(idBytes, &mut hReader)
+        let low = readWord(idBytes, &mut hReader)
+        if !hReader.failed {
+          let hex = run digestHex(ContentHash { high: high, low: low })
+          run Bytes.append(&mut out, hex.asSlice())
+          run Bytes.append(&mut out, b"\n")
+        }
+      }
+    }
+    r = r + usize.ONE
+  }
+  return move out
+}
+
+effect fn writeOrigin(dir: &Path, origin: &Path) -> ()
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  if let Option<Path>.Some { value: originFile } = move run joinBytes(dir, b".origin") {
+    let mut text = run Bytes.copy(Path.rawBytes(origin))
+    run Bytes.append(&mut text, b"\n")
+    drop run writeAtomic(&originFile, text.asSlice())
+  }
+}
+
+effect fn publishOneSlice(
+  pkg: &ImmutablePackage,
+  sliceFileName: &[u8],
+  stamp: &[u8],
+  incoming: &CacheImage.Image,
+  isBuild: bool,
+  packBodies: &[BuildRecord.PackBody],
+  packsDir: Option<&Path>,
+) -> ()
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  // Level 3: non-blocking shared lease on `packages/<pkgKey>.lock`.
+  let pkgLease = match move run DetachedWriter.tryHoldShared(&pkg.lock) {
+    Option<Held>.Some { value } => move value
+    Option<Held>.None => { return () }
+  }
+  drop run Effect.result(FileSystem.createDirectoriesRecursively(&pkg.dir))
+  let slicePath = match move run joinBytes(&pkg.dir, sliceFileName) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      drop pkgLease
+      return ()
+    }
+  }
+  let lockPath = match move run suffixed(Path.rawBytes(&slicePath), b".lock") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      drop pkgLease
+      return ()
+    }
+  }
+  // Level 4: exclusive writer lock on `<slice>.lock`.
+  let writerLock = run DetachedWriter.hold(&lockPath)
+
+  // Write any new pack bodies into the shared sharded `packs/` pool before publishing the manifest.
+  if isBuild {
+    if let Option<&Path>.Some { value: pdir } = packsDir {
+      let mut bAt = usize.ZERO
+      while bAt < packBodies.length {
+        let hex = run digestHex(packBodies[bAt].digest)
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value: packPath } = move run Effect.result(
+          CacheLayout.shardedPath(pdir, hex.asSlice()),
+        ) {
+          let exists = match move run Effect.result(FileSystem.exists(&packPath)) {
+            Result<bool, FileError>.Success { value } => value
+            Result<bool, FileError>.Failure { error } => {
+              drop error
+              false
+            }
+          }
+          if !exists {
+            if let PackStorage.Loaded { bytes: bodyBytes } = &packBodies[bAt].storage {
+              drop run writeAtomic(&packPath, Bytes.asSlice(&bodyBytes))
+            }
+          }
+        }
+        bAt = bAt + usize.ONE
+      }
+    }
+  }
+
+  // Merge incoming slice onto any existing on-disk generation with the same stamp.
+  let mut newGen: u64 = 1
+  let mut merged = Option<CacheImage.Image>.none()
+  if let Option<Bytes>.Some { value: existingManifestBytes } = move run readFileOptional(&slicePath) {
+    if let Option<SliceManifest>.Some { value: existingManifest } = move run decodeManifest(existingManifestBytes.asSlice()) {
+      if existingManifest.nextGen > newGen {
+        newGen = existingManifest.nextGen
+      }
+      if same(existingManifest.stamp.asSlice(), stamp) {
+        if let Option<CacheImage.Image>.Some { value: rawExistingImg } = move run readSliceImage(&slicePath, stamp) {
+          let mut existingImg = move rawExistingImg
+          let leavesOk = run CacheImage.readLeaves(&mut existingImg)
+          let nodesOk = if leavesOk { run CacheImage.readNodes(&mut existingImg) } else { false }
+          if nodesOk {
+            if isBuild {
+              merged = Option<CacheImage.Image>.some(
+                run PackageSlice.mergePackageBuildImages(pkg.pkgKey.asSlice(), &existingImg, incoming),
+              )
+            } else {
+              merged = Option<CacheImage.Image>.some(
+                run PackageSlice.mergePackageCheckImages(&existingImg, incoming),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let segBytes = run segmentBase(Path.rawBytes(&slicePath), newGen)
+  let segPath = match move run pathFromBytes(segBytes.asSlice()) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      drop writerLock
+      drop pkgLease
+      return ()
+    }
+  }
+  let rootsPath = match move run suffixed(segBytes.asSlice(), b".roots") {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => {
+      drop writerLock
+      drop pkgLease
+      return ()
+    }
+  }
+  let toWrite: &CacheImage.Image = match &merged {
+    Option<CacheImage.Image>.Some { value } => &value
+    Option<CacheImage.Image>.None => incoming
+  }
+  if run CacheImage.writeFilesStreaming(toWrite, stamp, &segPath, &rootsPath, true) {
+    if isBuild {
+      let packListBytes = run collectPackDigestsFromImage(toWrite)
+      if let Option<Path>.Some { value: listPath } = move run suffixed(segBytes.asSlice(), b".packlist") {
+        drop run writeAtomic(&listPath, packListBytes.asSlice())
+      }
+    }
+    let manifestBytes = run encodeManifest(stamp, newGen, newGen + 1)
+    if run writeAtomic(&slicePath, manifestBytes.asSlice()) {
+      run writeOrigin(&pkg.dir, &pkg.origin)
+      run reapOldSliceGenerations(Path.rawBytes(&slicePath), newGen)
+    }
+  }
+
+  drop writerLock
+  drop pkgLease
+}
+
+/// Slices `image` (and, when `building`, `store`'s non-framed `capturedBuild`) by lowest covering
+/// immutable package and atomically merges each slice into `packages/<pkgKey>/`.
+pub effect fn publishPackageCaches(
+  store: &Semantic,
+  image: &CacheImage.Image,
+  compiler: &[u8],
+  building: bool,
+  packsDir: Option<&Path>,
+  packages: &[ImmutablePackage],
+) -> ()
+  ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  if packages.length == usize.ZERO {
+    return ()
+  }
+  let mut specs = List<ImmutablePackageSpec>.make()
+  let mut at = usize.ZERO
+  while at < packages.length {
+    let mut allowed = List<Bytes>.make()
+    let srcAllowed = List<Bytes>.asSlice(&packages[at].allowedPackages)
+    let mut a = usize.ZERO
+    while a < srcAllowed.length {
+      run List<Bytes>.append(&mut allowed, run Bytes.copy(Bytes.asSlice(&srcAllowed[a])))
+      a = a + usize.ONE
+    }
+    run List<ImmutablePackageSpec>.append(&mut specs, ImmutablePackageSpec {
+      identity: run Bytes.copy(Bytes.asSlice(&packages[at].identity)),
+      pkgKey: run Bytes.copy(Bytes.asSlice(&packages[at].pkgKey)),
+      allowedPackages: move allowed,
+    })
+    at = at + usize.ONE
+  }
+
+  let checkSlices = run PackageSlice.slicePackageChecks(image, List<ImmutablePackageSpec>.asSlice(&specs))
+  let targetIdentity = run Semantic.stampTarget(store)
+  let checkStamp = run makeStamp(compiler, targetIdentity.asSlice())
+  let checkFileName = run sliceName(b"check-", checkStamp.asSlice())
+  let checkListed = List<SlicedPackage>.asSlice(&checkSlices)
+  at = usize.ZERO
+  while at < checkListed.length {
+    let s = &checkListed[at]
+    run publishOneSlice(
+      &packages[s.pkgIndex],
+      checkFileName.asSlice(),
+      checkStamp.asSlice(),
+      &s.image,
+      false,
+      &[],
+      packsDir,
+    )
+    at = at + usize.ONE
+  }
+
+  if building {
+    let buildSlices = run PackageSlice.slicePackageBuilds(store, image, List<ImmutablePackageSpec>.asSlice(&specs))
+    let buildListed = List<SlicedPackage>.asSlice(&buildSlices)
+    at = usize.ZERO
+    while at < buildListed.length {
+      let s = &buildListed[at]
+      let pkg = &packages[s.pkgIndex]
+      let buildId = run Semantic.packageBuildStamp(
+        store,
+        pkg.identity.asSlice(),
+        List<Bytes>.asSlice(&pkg.allowedPackages),
+        s.observing,
+      )
+      let buildStamp = run makeStamp(compiler, buildId.asSlice())
+      let prefix: &[u8] = if s.observing { b"built-1-" } else { b"built-0-" }
+      let buildFileName = run sliceName(prefix, buildStamp.asSlice())
+      run publishOneSlice(
+        pkg,
+        buildFileName.asSlice(),
+        buildStamp.asSlice(),
+        &s.image,
+        true,
+        List<BuildRecord.PackBody>.asSlice(&s.packBodies),
+        packsDir,
+      )
+      at = at + usize.ONE
+    }
+  }
+}

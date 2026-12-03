@@ -152,21 +152,32 @@ In-memory callers register the root bytes with their resolver, just as they regi
 `shared/Value` belongs to the closure once. A source available to the resolver but unreachable from
 `app/Main` is not part of that compilation merely because it exists below the source root.
 
-Every loaded root-package module has its active nongeneric, provider-free declarations checked,
-even when no executable use reaches them. A dependency module, including a toolchain standard-
-library module, is checked where a use reaches its declarations. Generic and provider-dependent
-bodies retain existing symbolic contract typing where possible. Complete MIR and ownership
-verdicts require a concrete use; full standalone checking of unspecialized bodies is deferred.
-Bodies with unsupplied static inputs or generic-dependent static expansion defer whole-body typing.
-The standard library can itself be compiled as the root package to check its otherwise unreached
-closed declarations under the same rule.
+Declaration checking follows three tiers by package ownership:
+
+1. **Owned packages (root package and local path dependencies):** Every loaded module has its active
+   nongeneric, provider-free declarations checked, even when no executable use reaches them, and
+   reports warnings.
+2. **Immutable external dependencies (git checkouts, fetched archives, and transitive path
+   dependencies inside them):** Warnings are suppressed, and declaration bodies are checked lazily
+   when reached from owned declarations or artifact roots (matching the standard library). Loaded
+   external modules still participate in `param` schema registration, `FFI-005` foreign symbol
+   validation and conflict checks, `FFI-010` C exports and exported statics, and active
+   conformance coherence (`Family.Coherence`).
+3. **Standard library:** Warnings are suppressed and declarations are checked where a use reaches
+   them. The standard library can itself be compiled as the root package to check its otherwise
+   unreached closed declarations under the owned-package rule.
+
+Generic and provider-dependent bodies retain existing symbolic contract typing where possible.
+Complete MIR and ownership verdicts require a concrete use; full standalone checking of
+unspecialized bodies is deferred. Bodies with unsupplied static inputs or generic-dependent static
+expansion defer whole-body typing.
 
 `silk check` also follows each checked declaration into the instances it selects, so it reports
 what only a concrete instance can refuse: a selected `compileError`, a recursive specialization
-that never closes, or a local-shared access that escapes. `silk build` checks every declaration as
-its source writes it, then walks from the artifact's roots and checks each instance it emits. An
-instance no root of the artifact reaches is therefore not checked by a build, and what it refuses
-is an error of `silk check` alone.
+that never closes, or a local-shared access that escapes. `silk build` checks every owned
+declaration as its source writes it, then walks from the artifact's roots (including C exports of
+all loaded packages) and checks each instance it emits. An instance no root of the artifact reaches
+is therefore not checked by a build, and what it refuses is an error of `silk check` alone.
 
 **Boundary:** Loading still parses the whole source and makes its declarations available for static
 analysis. Declaration checking does not make every function executable or include it in the emitted

@@ -1,0 +1,789 @@
+//! Immutable package cache stamps, strict `Selector.Request` allowlist, exact `(symbol, textDigest)`
+//! pack binding, shared reader locks, `<image>.pkgs` matching, lowest-covering slicing, cold N-way
+//! borrowing, and atomic merge-on-publish.
+
+import driver.DetachedWriter
+import driver.PackageCacheIO
+import driver.PackageCacheIO { ImmutablePackage }
+import lexer.Span { Span }
+import semantic.AtomicRef { AtomicRef }
+import semantic.BuildRecord
+import semantic.BuildRecord { PackBody, PackStorage }
+import semantic.CacheImage as CacheImage
+import semantic.ContentHash { ContentHash }
+import semantic.DeclarationId { DeclarationId }
+import backend.CodegenUnits { CodegenUnit }
+import semantic.EmissionAndAssembly { HeldPack, TextPlace, buildRootKind, heldPlace }
+import semantic.FinalProfile {
+  Entry as FinalEntry,
+  FinalProfile,
+  Origin as FinalOrigin,
+  Problem as FinalProblem,
+}
+import semantic.InitialProfile {
+  InitialProfile as FrozenInitialProfile,
+  Input as ProfileInput,
+  Problem as InitialProblem,
+}
+import semantic.InternIndex { InternIndex }
+import semantic.ModuleId { InvalidModulePath, ModuleId }
+import semantic.PackageCacheSlice as PackageSlice { ImmutablePackageSpec, SlicedPackage }
+import semantic.PackageGraph { PackageGraph }
+import semantic.ProfileBinding { RegisteredShape }
+import semantic.ProfileShape
+import semantic.ProfileShape { Problem as ProfileShapeProblem, Registered as ProfileRegistered }
+import semantic.Query { Cycle }
+import semantic.RuntimeEncoding
+import semantic.Semantic {
+  BackendBuild,
+  ConflictingPackageSource,
+  RegisteredParameter,
+  RegistrationClosed,
+  Request,
+  Semantic,
+  staticClosureNodes,
+}
+import semantic.SemanticCaseSupport { present }
+import semantic.SourceIndex { RevisionMismatch }
+import semantic.SourceRevision { Revision }
+import semantic.StaticValue {
+  IntegerType as StaticIntegerType,
+  Sign as StaticSign,
+  Value as StaticData,
+}
+import semantic.Target { Id as TargetId, Target as MachineTarget }
+import semantic.Types { TypeTable, Types }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.testing.testing { AssertionError, Testing }
+
+fn target() -> MachineTarget {
+  return MachineTarget.forId(TargetId.X8664UnknownLinuxGnu)
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    return "/private/tmp"
+  } else {
+    return "/tmp"
+  }
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  drop error
+  return ()
+}
+
+effect fn cleanup(path: &Path) -> ()
+  ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+effect fn roundTripImage(image: &CacheImage.Image) -> Option<CacheImage.Image>
+  ! OutOfMemoryError ? &mut Allocator {
+  let encoded = run CacheImage.encode(image, b"silk-test-stamp")
+  return run CacheImage.decode(Bytes.asSlice(&encoded), b"silk-test-stamp")
+}
+
+effect fn decodedIndexEntries(image: &CacheImage.Image) -> usize
+  ! OutOfMemoryError ? &mut Allocator {
+  let roots = List<CacheImage.Root>.asSlice(&image.roots)
+  let mut at = usize.ZERO
+  while at < roots.length {
+    let mut exact = Span.make(usize.ZERO, usize.ZERO)
+    let kind = buildRootKind(Bytes.asSlice(&roots[at].key), &mut exact)
+    if kind == 10 {
+      if let Option<Bytes>.Some { value: raw } = move run CacheImage.readAnswer(image, at) {
+        if let Option<BuildRecord.PackageDefinitionIndex>.Some { value: idx } = move run BuildRecord.decodePackageIndex(raw.asSlice()) {
+          return List<BuildRecord.PackageEntry>.length(&idx.entries)
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  return usize.ZERO
+}
+
+effect fn publishTwoParamProfile(
+  initial: FrozenInitialProfile,
+  schemas: &[RegisteredShape],
+  depDecl: &DeclarationId,
+  depValue: u64,
+  otherDecl: &DeclarationId,
+  otherValue: u64,
+) -> Option<FinalProfile>
+  ! OutOfMemoryError
+  ? &mut Allocator | &mut Types {
+  let mut entries = List<FinalEntry>.make()
+  run List<FinalEntry>.append(&mut entries, FinalEntry {
+    declaration: DeclarationId.copy(depDecl),
+    value: run AtomicRef<StaticData>.make(StaticData.Integer {
+      ty: StaticIntegerType.I32,
+      sign: StaticSign.Positive,
+      magnitude: depValue,
+    }),
+    origin: FinalOrigin.Default { span: Span.make(usize.ZERO, usize.ONE) },
+  })
+  run List<FinalEntry>.append(&mut entries, FinalEntry {
+    declaration: DeclarationId.copy(otherDecl),
+    value: run AtomicRef<StaticData>.make(StaticData.Integer {
+      ty: StaticIntegerType.I32,
+      sign: StaticSign.Positive,
+      magnitude: otherValue,
+    }),
+    origin: FinalOrigin.Default { span: Span.make(usize.ZERO, usize.ONE) },
+  })
+  return match move run FinalProfile.publish(move initial, schemas, move entries, &[]) {
+    Result<FinalProfile, FinalProblem>.Success { value } => Option<FinalProfile>.some(move value)
+    Result<FinalProfile, FinalProblem>.Failure { .. } => Option<FinalProfile>.none()
+  }
+}
+
+test effect fn packageStampAndRequestAllowlist() -> ()
+  ! InvalidModulePath | InitialProblem | RegistrationClosed | ConflictingPackageSource | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  return run stampAndAllowlistClaims()
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn stampAndAllowlistClaims() -> ()
+  ! InvalidModulePath | InitialProblem | RegistrationClosed | ConflictingPackageSource | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator | &mut Types {
+  let app = run ModuleId.make(b"file", b"app@0.1.0", b"main.silk")
+  let dep = run ModuleId.make(b"file", b"dep@1.0.0", b"lib.silk")
+  let other = run ModuleId.make(b"file", b"other@1.0.0", b"lib.silk")
+  let mut graph = PackageGraph.single()
+  run PackageGraph.depend(&mut graph, b"app@0.1.0", b"dep", b"dep@1.0.0")
+  run PackageGraph.depend(&mut graph, b"app@0.1.0", b"other", b"other@1.0.0")
+  run PackageGraph.publish(&mut graph, b"dep@1.0.0", b"lib.silk")
+  run PackageGraph.publish(&mut graph, b"other@1.0.0", b"lib.silk")
+
+  let depSrc = "pub param Mode: i32 = 1\npub fn f() -> i32 { return Mode }\n"
+  let otherSrc = "pub param Flag: i32 = 1\npub fn g() -> i32 { return Flag }\n"
+  let appSrc = "import dep.lib { f }\nimport other.lib { g }\npub fn main() -> i32 { return f() + g() }\n"
+
+  let mut rev = run Revision.publish(&Revision.make(), &dep, &run present(depSrc))
+  rev = run Revision.publish(&rev, &other, &run present(otherSrc))
+  rev = run Revision.publish(&rev, &app, &run present(appSrc))
+
+  // Register `dep::Mode` and `other::Flag` parameter schemas.
+  let mut schemaStore = Semantic.make(run Revision.copy(&rev), target(), Option<FinalProfile>.none())
+  Semantic.selectPackages(&mut schemaStore, run PackageGraph.copy(&graph))
+  let mut schemaReq = Request.make()
+  run Request.registerSchemaModule(&mut schemaReq, &dep)
+  run Request.registerSchemaModule(&mut schemaReq, &other)
+  let t = target()
+  let registered = match move run ProfileShape.registered(&mut schemaStore, &mut schemaReq, &t) {
+    Result<ProfileRegistered, ProfileShapeProblem>.Success { value } => move value
+    Result<ProfileRegistered, ProfileShapeProblem>.Failure { .. } => {
+      run Testing.expect(false, "ProfileShape.registered succeeds for dep::Mode and other::Flag")
+      return ()
+    }
+  }
+  let params = List<RegisteredParameter>.asSlice(&registered.parameters)
+  run Testing.expect(params.length == 2, "two parameter schemas registered")
+  let depDecl = DeclarationId.copy(&params[usize.ZERO].identity)
+  let otherDecl = DeclarationId.copy(&params[usize.ONE].identity)
+  let schemas = List<RegisteredShape>.asSlice(&registered.schemas)
+
+  let mut input = ProfileInput.make()
+  input.target = Option<Bytes>.some(run Bytes.copy(b"x86_64-unknown-linux-gnu"))
+  let initialA = run FrozenInitialProfile.freeze(&input)
+  let initialB = run FrozenInitialProfile.freeze(&input)
+  let initialC = run FrozenInitialProfile.freeze(&input)
+
+  let profA = match move run publishTwoParamProfile(move initialA, schemas, &depDecl, 10, &otherDecl, 1) {
+    Option<FinalProfile>.Some { value } => move value
+    Option<FinalProfile>.None => {
+      run Testing.expect(false, "profA publishes")
+      return ()
+    }
+  }
+  let profB = match move run publishTwoParamProfile(move initialB, schemas, &depDecl, 10, &otherDecl, 2) {
+    Option<FinalProfile>.Some { value } => move value
+    Option<FinalProfile>.None => {
+      run Testing.expect(false, "profB publishes")
+      return ()
+    }
+  }
+  let profC = match move run publishTwoParamProfile(move initialC, schemas, &depDecl, 20, &otherDecl, 1) {
+    Option<FinalProfile>.Some { value } => move value
+    Option<FinalProfile>.None => {
+      run Testing.expect(false, "profC publishes")
+      return ()
+    }
+  }
+
+  let mut storeA = Semantic.make(run Revision.copy(&rev), target(), Option<FinalProfile>.some(move profA))
+  Semantic.selectPackages(&mut storeA, run PackageGraph.copy(&graph))
+  let mut storeB = Semantic.make(run Revision.copy(&rev), target(), Option<FinalProfile>.some(move profB))
+  Semantic.selectPackages(&mut storeB, run PackageGraph.copy(&graph))
+  let mut storeC = Semantic.make(run Revision.copy(&rev), target(), Option<FinalProfile>.some(move profC))
+  Semantic.selectPackages(&mut storeC, run PackageGraph.copy(&graph))
+
+  let depClosure = run Semantic.packageClosure(&storeA, b"dep@1.0.0")
+  let allowed = List<Bytes>.asSlice(&depClosure)
+
+  let stampA0 = run Semantic.packageBuildStamp(&storeA, b"dep@1.0.0", allowed, false)
+  let stampB0 = run Semantic.packageBuildStamp(&storeB, b"dep@1.0.0", allowed, false)
+  let stampC0 = run Semantic.packageBuildStamp(&storeC, b"dep@1.0.0", allowed, false)
+  run Testing.expect(
+    same(stampA0.asSlice(), stampB0.asSlice()),
+    "unrelated package parameter (`other::Flag`) does not perturb `dep` packageBuildStamp",
+  )
+  run Testing.expect(
+    !same(stampA0.asSlice(), stampC0.asSlice()),
+    "in-closure package parameter (`dep::Mode`) perturbs `dep` packageBuildStamp",
+  )
+
+  // Lowering toggle changes perturb `packageBuildStamp`, while `stampIdentity` stays compatible.
+  let baseIdentity = run Semantic.stampIdentity(&storeA)
+  let stampObs1 = run Semantic.packageBuildStamp(&storeA, b"dep@1.0.0", allowed, true)
+  run Testing.expect(!same(stampA0.asSlice(), stampObs1.asSlice()), "observing flag perturbs packageBuildStamp")
+
+  Semantic.selectInlining(&mut storeA, true)
+  let stampInline = run Semantic.packageBuildStamp(&storeA, b"dep@1.0.0", allowed, false)
+  let identityAfterInline = run Semantic.stampIdentity(&storeA)
+  run Testing.expect(!same(stampA0.asSlice(), stampInline.asSlice()), "inlining toggle perturbs packageBuildStamp")
+  run Testing.expect(same(baseIdentity.asSlice(), identityAfterInline.asSlice()), "build-only inlining toggle does not perturb shared stampIdentity")
+
+  Semantic.selectDirect(&mut storeA, true, true, false)
+  let stampDirect = run Semantic.packageBuildStamp(&storeA, b"dep@1.0.0", allowed, false)
+  run Testing.expect(!same(stampInline.asSlice(), stampDirect.asSlice()), "direct toggle perturbs packageBuildStamp")
+
+  Semantic.selectLineTables(&mut storeA, true)
+  let stampLines = run Semantic.packageBuildStamp(&storeA, b"dep@1.0.0", allowed, false)
+  run Testing.expect(!same(stampDirect.asSlice(), stampLines.asSlice()), "lineTables toggle perturbs packageBuildStamp")
+
+  // Strict `Selector.Request` allowlist.
+  let mut allowedDep = List<Bytes>.make()
+  run List<Bytes>.append(&mut allowedDep, run Bytes.copy(b"dep@1.0.0"))
+  let mut specs = List<ImmutablePackageSpec>.make()
+  run List<ImmutablePackageSpec>.append(&mut specs, ImmutablePackageSpec {
+    identity: run Bytes.copy(b"dep@1.0.0"),
+    pkgKey: run Bytes.copy(b"dep-0000000000000001"),
+    allowedPackages: move allowedDep,
+  })
+  let specSlice = List<ImmutablePackageSpec>.asSlice(&specs)
+
+  run Testing.expect(PackageSlice.classifyRequestFact(b"text:os", specSlice).isSome(), "text:* is allowed")
+  run Testing.expect(PackageSlice.classifyRequestFact(b"flag:debug", specSlice).isSome(), "flag:* is allowed")
+  run Testing.expect(PackageSlice.classifyRequestFact(b"set:features", specSlice).isSome(), "set:* is allowed")
+
+  let mut depParamFact = run Bytes.copy(b"parameter:")
+  run RuntimeEncoding.declaration(&mut depParamFact, &depDecl)
+  let mut otherParamFact = run Bytes.copy(b"parameter:")
+  run RuntimeEncoding.declaration(&mut otherParamFact, &otherDecl)
+
+  let depParamCls = PackageSlice.classifyRequestFact(depParamFact.asSlice(), specSlice)
+  let depParamIs0 = match depParamCls {
+    Option<usize>.Some { value } => value == usize.ZERO
+    Option<usize>.None => false
+  }
+  run Testing.expect(depParamIs0, "in-closure parameter:<decl> maps to its declaring immutable package")
+  run Testing.expect(PackageSlice.classifyRequestFact(otherParamFact.asSlice(), specSlice).isNone(), "out-of-closure parameter:<decl> is rejected")
+
+  run Testing.expect(PackageSlice.classifyRequestFact(b"application", specSlice).isNone(), "application fact is rejected")
+  run Testing.expect(PackageSlice.classifyRequestFact(b"selected-root", specSlice).isNone(), "selected-root fact is rejected")
+  run Testing.expect(PackageSlice.classifyRequestFact(b"trace-directive", specSlice).isNone(), "trace-directive fact is rejected")
+  run Testing.expect(PackageSlice.classifyRequestFact(b"report-foreign:foo", specSlice).isNone(), "report-foreign:* is rejected")
+  run Testing.expect(PackageSlice.classifyRequestFact(b"assembly-parameter:foo", specSlice).isNone(), "assembly-parameter:* is rejected")
+  return ()
+}
+
+test effect fn exactPackBindingAndSharedLocks() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  return run packBindingAndLocksExercise()
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn packBindingAndLocksExercise() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  // 1. Exact `(symbol, textDigest)` pack binding refuses a matching symbol with a different digest.
+  let digestGood = ContentHash.of(b"ir-body-v1")
+  let digestWrong = ContentHash.of(b"ir-body-v2")
+  let mut members = List<BuildRecord.Member>.make()
+  run List<BuildRecord.Member>.append(&mut members, BuildRecord.Member {
+    symbol: run Bytes.copy(b"dep_alpha"),
+    digest: digestGood,
+    offset: usize.ZERO,
+    length: 10,
+  })
+  let mut packs = List<HeldPack>.make()
+  run List<HeldPack>.append(&mut packs, HeldPack {
+    root: usize.MAX,
+    pack: BuildRecord.Pack {
+      digest: ContentHash.of(b"pack-1"),
+      members: move members,
+    },
+    storage: PackStorage.Loaded { bytes: Bytes.make() },
+    corrupt: false,
+  })
+  let mut places = List<TextPlace>.make()
+  run List<TextPlace>.append(&mut places, TextPlace { pack: usize.ZERO, member: usize.ZERO })
+  let mut lookup = InternIndex.make()
+  run InternIndex.record(&mut lookup, InternIndex.hashBytes(0, b"dep_alpha"))
+
+  let matched = heldPlace(
+    List<HeldPack>.asSlice(&packs),
+    List<TextPlace>.asSlice(&places),
+    &lookup,
+    b"dep_alpha",
+    digestGood,
+  )
+  let mismatched = heldPlace(
+    List<HeldPack>.asSlice(&packs),
+    List<TextPlace>.asSlice(&places),
+    &lookup,
+    b"dep_alpha",
+    digestWrong,
+  )
+  run Testing.expect(
+    matched.pack == usize.ZERO && matched.member == usize.ZERO,
+    "heldPlace binds when both symbol and textDigest match",
+  )
+  run Testing.expect(
+    mismatched.pack == usize.MAX && mismatched.member == usize.MAX,
+    "heldPlace refuses to bind when symbol matches but textDigest differs",
+  )
+
+  let parent = run Path.make(temporaryParent())
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-pkg-lock-case")
+  return run Effect.ensuring(lockAndPkgsClaims(&temporary.path), cleanup(&temporary.path))
+}
+
+effect fn copyPackBodies(src: &[BuildRecord.PackBody]) -> List<BuildRecord.PackBody>
+  ! OutOfMemoryError ? &mut Allocator {
+  let mut out = List<BuildRecord.PackBody>.make()
+  let mut at = usize.ZERO
+  while at < src.length {
+    let copied = match &src[at].storage {
+      PackStorage.Loaded { bytes } => PackBody.loaded(src[at].digest, run Bytes.copy(Bytes.asSlice(&bytes)))
+      PackStorage.OnDisk { path, size } => PackBody.onDisk(src[at].digest, run Bytes.copy(Bytes.asSlice(&path)), size)
+    }
+    run List<BuildRecord.PackBody>.append(&mut out, move copied)
+    at = at + usize.ONE
+  }
+  return move out
+}
+
+effect fn lockAndPkgsClaims(root: &Path) -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let lockPath = run Path.join(root, "pkg.lock")
+  let shared1 = run DetachedWriter.tryHoldShared(&lockPath)
+  let shared2 = run DetachedWriter.tryHoldShared(&lockPath)
+  let exclWhileShared = run DetachedWriter.tryHold(&lockPath)
+  run Testing.expect(
+    shared1.isSome() && shared2.isSome(),
+    "multiple concurrent tryHoldShared locks succeed simultaneously",
+  )
+  run Testing.expect(
+    exclWhileShared.isNone(),
+    "exclusive tryHold fails while shared reader locks are held",
+  )
+  drop exclWhileShared
+  drop shared1
+  drop shared2
+  let exclAfterDrop = run DetachedWriter.tryHold(&lockPath)
+  run Testing.expect(
+    exclAfterDrop.isSome(),
+    "exclusive tryHold succeeds after all shared reader locks are dropped",
+  )
+  drop exclAfterDrop
+
+  let imgPath = run Path.join(root, "scope/image")
+  let dummyDir = run Path.join(root, "pkg-a")
+  let mut pkgsA = List<ImmutablePackage>.make()
+  run List<ImmutablePackage>.append(&mut pkgsA, ImmutablePackage {
+    identity: run Bytes.copy(b"dep@1.0.0"),
+    pkgKey: run Bytes.copy(b"dep-0000000000000001"),
+    allowedPackages: List<Bytes>.make(),
+    dir: run Path.fromBytes(Path.rawBytes(&dummyDir)),
+    lock: run Path.fromBytes(Path.rawBytes(&lockPath)),
+    origin: run Path.fromBytes(Path.rawBytes(&dummyDir)),
+  })
+  run List<ImmutablePackage>.append(&mut pkgsA, ImmutablePackage {
+    identity: run Bytes.copy(b"silk"),
+    pkgKey: run Bytes.copy(b"silk-0000000000000001"),
+    allowedPackages: List<Bytes>.make(),
+    dir: run Path.fromBytes(Path.rawBytes(&dummyDir)),
+    lock: run Path.fromBytes(Path.rawBytes(&lockPath)),
+    origin: run Path.fromBytes(Path.rawBytes(&dummyDir)),
+  })
+  run PackageCacheIO.writePackageKeys(&imgPath, List<ImmutablePackage>.asSlice(&pkgsA))
+  let exactMatch = run PackageCacheIO.packageKeysMatch(&imgPath, List<ImmutablePackage>.asSlice(&pkgsA))
+  run Testing.expect(exactMatch, "packageKeysMatch returns true for identical package key set")
+
+  let mut pkgsShort = List<ImmutablePackage>.make()
+  run List<ImmutablePackage>.append(&mut pkgsShort, ImmutablePackage {
+    identity: run Bytes.copy(b"silk"),
+    pkgKey: run Bytes.copy(b"silk-0000000000000001"),
+    allowedPackages: List<Bytes>.make(),
+    dir: run Path.fromBytes(Path.rawBytes(&dummyDir)),
+    lock: run Path.fromBytes(Path.rawBytes(&lockPath)),
+    origin: run Path.fromBytes(Path.rawBytes(&dummyDir)),
+  })
+  let shortMatch = run PackageCacheIO.packageKeysMatch(&imgPath, List<ImmutablePackage>.asSlice(&pkgsShort))
+  run Testing.expect(!shortMatch, "packageKeysMatch returns false when package key set changes")
+  return ()
+}
+
+test effect fn coldNWayBorrowingAndMergePublish() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  return run borrowingAndMergeClaims()
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn borrowingAndMergeClaims() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator | &mut Types {
+  let dep = run ModuleId.make(b"file", b"dep@1.0.0", b"lib.silk")
+  let appA = run ModuleId.make(b"file", b"appa@0.1.0", b"main.silk")
+  let appB = run ModuleId.make(b"file", b"appb@0.1.0", b"main.silk")
+  let appC = run ModuleId.make(b"file", b"appc@0.1.0", b"main.silk")
+
+  let depSrc = "pub fn alpha(x: i32) -> i32 { return x + 1 }\npub fn beta(x: i32) -> i32 { return x * 2 }\n"
+  let srcA = "import dep.lib { alpha }\nexport \"C\" fn entry_a(x: i32) -> i32 { return alpha(x) }\n"
+  let srcB = "import dep.lib { alpha, beta }\nexport \"C\" fn entry_b(x: i32) -> i32 { return alpha(x) + beta(x) }\n"
+  let srcC = "import dep.lib { alpha, beta }\nexport \"C\" fn entry_c(x: i32) -> i32 { return beta(alpha(x)) }\n"
+
+  let mut graphA = PackageGraph.single()
+  run PackageGraph.depend(&mut graphA, b"appa@0.1.0", b"dep", b"dep@1.0.0")
+  run PackageGraph.publish(&mut graphA, b"dep@1.0.0", b"lib.silk")
+  let mut revA = run Revision.publish(&Revision.make(), &dep, &run present(depSrc))
+  revA = run Revision.publish(&revA, &appA, &run present(srcA))
+
+  let mut allowedDep = List<Bytes>.make()
+  run List<Bytes>.append(&mut allowedDep, run Bytes.copy(b"dep@1.0.0"))
+  let mut specs = List<ImmutablePackageSpec>.make()
+  run List<ImmutablePackageSpec>.append(&mut specs, ImmutablePackageSpec {
+    identity: run Bytes.copy(b"dep@1.0.0"),
+    pkgKey: run Bytes.copy(b"dep-0000000000000001"),
+    allowedPackages: move allowedDep,
+  })
+  let specSlice = List<ImmutablePackageSpec>.asSlice(&specs)
+
+  // Consumer A builds `appA` (calling `dep.alpha`) and slices `dep`'s build cache.
+  let mut storeA = Semantic.make(move revA, target(), Option<FinalProfile>.none())
+  Semantic.selectPackages(&mut storeA, move graphA)
+  let mut reqA = Request.forApplication(ModuleId.copy(&appA))
+  let builtA = run Semantic.buildArtifact(
+    &mut storeA,
+    &mut reqA,
+    Option<&ModuleId>.none(),
+    &[ModuleId.copy(&appA)],
+    &[ModuleId.copy(&appA)],
+    &[ModuleId.copy(&appA), ModuleId.copy(&dep)],
+    staticClosureNodes,
+  )
+  let builtAOk = match &builtA {
+    BackendBuild.Module { .. } => true
+    _ => false
+  }
+  run Testing.expect(builtAOk, "Consumer A builds appA cleanly")
+
+  let rawImgA = run Semantic.cacheImage(&mut storeA)
+  let mut imgAMut = match move run roundTripImage(&rawImgA) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => {
+      run Testing.expect(false, "Consumer A cache image round-trips")
+      return ()
+    }
+  }
+  let lA = run CacheImage.readLeaves(&mut imgAMut)
+  let nA = if lA { run CacheImage.readNodes(&mut imgAMut) } else { false }
+  run Testing.expect(nA, "Consumer A cache image reads leaves and nodes")
+
+  let mut buildSlicesA = run PackageSlice.slicePackageBuilds(&storeA, &imgAMut, specSlice)
+  run Testing.expect(
+    List<SlicedPackage>.length(&buildSlicesA) == usize.ONE,
+    "slicePackageBuilds produces one immutable build slice for `dep`",
+  )
+  let sliceA = match move List<SlicedPackage>.pop(&mut buildSlicesA) {
+    Option<SlicedPackage>.Some { value } => move value
+    Option<SlicedPackage>.None => { return () }
+  }
+  let sliceAImg = match move run roundTripImage(&sliceA.image) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => {
+      run Testing.expect(false, "sliceA build image round-trips")
+      return ()
+    }
+  }
+  let entriesA = run decodedIndexEntries(&sliceAImg)
+  run Testing.expect(
+    entriesA == usize.ONE && List<BuildRecord.PackBody>.length(&sliceA.packBodies) == usize.ONE,
+    "sliceA PackageDefinitionIndex has 1 entry (`alpha`) and 1 pure P-only pack body",
+  )
+
+  // Consumer B adopts Consumer A's `dep` build slice (cold build, NO own replay!) and builds `appB`
+  // calling both `dep.alpha` (borrowed!) and `dep.beta` (lowered fresh!).
+  let mut graphB = PackageGraph.single()
+  run PackageGraph.depend(&mut graphB, b"appb@0.1.0", b"dep", b"dep@1.0.0")
+  run PackageGraph.publish(&mut graphB, b"dep@1.0.0", b"lib.silk")
+  let mut revB = run Revision.publish(&Revision.make(), &dep, &run present(depSrc))
+  revB = run Revision.publish(&revB, &appB, &run present(srcB))
+  let mut storeB = Semantic.make(move revB, target(), Option<FinalProfile>.none())
+  Semantic.selectPackages(&mut storeB, move graphB)
+  let mut reqB = Request.forApplication(ModuleId.copy(&appB))
+
+  run Semantic.appendOfferedPacks(&mut storeB, run copyPackBodies(List<BuildRecord.PackBody>.asSlice(&sliceA.packBodies)))
+  let sliceAImgForB = match move run roundTripImage(&sliceA.image) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => { return () }
+  }
+  let borrowedB = run PackageSlice.adoptPackageBuild(&mut storeB, &reqB, b"dep-0000000000000001", move sliceAImgForB)
+  run Testing.expect(
+    borrowedB == usize.ONE && Semantic.borrowedPoolCount(&storeB) == usize.ONE,
+    "Consumer B adopts `alpha` from Consumer A's package build slice into borrowedPool",
+  )
+
+  let builtB = run Semantic.buildArtifact(
+    &mut storeB,
+    &mut reqB,
+    Option<&ModuleId>.none(),
+    &[ModuleId.copy(&appB)],
+    &[ModuleId.copy(&appB)],
+    &[ModuleId.copy(&appB), ModuleId.copy(&dep)],
+    staticClosureNodes,
+  )
+  let builtBOk = match &builtB {
+    BackendBuild.Module { .. } => true
+    _ => false
+  }
+  run Testing.expect(builtBOk, "Consumer B cold-builds appB using borrowed `alpha` + fresh `beta`")
+
+  let rawImgB = run Semantic.cacheImage(&mut storeB)
+  let mut imgBMut = match move run roundTripImage(&rawImgB) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => { return () }
+  }
+  let lB = run CacheImage.readLeaves(&mut imgBMut)
+  let nB = if lB { run CacheImage.readNodes(&mut imgBMut) } else { false }
+  run Testing.expect(nB, "Consumer B cache image reads leaves and nodes")
+
+  let mut buildSlicesB = run PackageSlice.slicePackageBuilds(&storeB, &imgBMut, specSlice)
+  run Testing.expect(
+    List<SlicedPackage>.length(&buildSlicesB) == usize.ONE,
+    "Consumer B slices its `dep` build definitions",
+  )
+  let sliceB = match move List<SlicedPackage>.pop(&mut buildSlicesB) {
+    Option<SlicedPackage>.Some { value } => move value
+    Option<SlicedPackage>.None => { return () }
+  }
+  let mut sliceAForMerge = match move run roundTripImage(&sliceA.image) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => { return () }
+  }
+  let mut sliceBForMerge = match move run roundTripImage(&sliceB.image) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => { return () }
+  }
+  let _la = run CacheImage.readLeaves(&mut sliceAForMerge)
+  let _na = run CacheImage.readNodes(&mut sliceAForMerge)
+  let _lb = run CacheImage.readLeaves(&mut sliceBForMerge)
+  let _nb = run CacheImage.readNodes(&mut sliceBForMerge)
+  let merged = run PackageSlice.mergePackageBuildImages(b"dep-0000000000000001", &sliceAForMerge, &sliceBForMerge)
+  let mergedRt = match move run roundTripImage(&merged) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => { return () }
+  }
+  let mergedEntries = run decodedIndexEntries(&mergedRt)
+  run Testing.expect(
+    mergedEntries == 2,
+    "mergePackageBuildImages unions Consumer A (`alpha`) and Consumer B (`beta`) into 2 definitions",
+  )
+
+  // Consumer C adopts the merged package build slice and gets BOTH `alpha` and `beta` in borrowedPool!
+  let mut graphC = PackageGraph.single()
+  run PackageGraph.depend(&mut graphC, b"appc@0.1.0", b"dep", b"dep@1.0.0")
+  run PackageGraph.publish(&mut graphC, b"dep@1.0.0", b"lib.silk")
+  let mut revC = run Revision.publish(&Revision.make(), &dep, &run present(depSrc))
+  revC = run Revision.publish(&revC, &appC, &run present(srcC))
+  let mut storeC = Semantic.make(move revC, target(), Option<FinalProfile>.none())
+  Semantic.selectPackages(&mut storeC, move graphC)
+  let mut reqC = Request.forApplication(ModuleId.copy(&appC))
+  run Semantic.appendOfferedPacks(&mut storeC, run copyPackBodies(List<BuildRecord.PackBody>.asSlice(&sliceA.packBodies)))
+  run Semantic.appendOfferedPacks(&mut storeC, run copyPackBodies(List<BuildRecord.PackBody>.asSlice(&sliceB.packBodies)))
+  let borrowedC = run PackageSlice.adoptPackageBuild(&mut storeC, &reqC, b"dep-0000000000000001", move mergedRt)
+  run Testing.expect(
+    borrowedC == 2 && Semantic.borrowedPoolCount(&storeC) == 2,
+    "Consumer C adopts both `alpha` and `beta` from the merged immutable package build slice",
+  )
+  let builtC = run Semantic.buildArtifact(
+    &mut storeC,
+    &mut reqC,
+    Option<&ModuleId>.none(),
+    &[ModuleId.copy(&appC)],
+    &[ModuleId.copy(&appC)],
+    &[ModuleId.copy(&appC), ModuleId.copy(&dep)],
+    staticClosureNodes,
+  )
+  let builtCOk = match &builtC {
+    BackendBuild.Module { .. } => true
+    _ => false
+  }
+  run Testing.expect(builtCOk, "Consumer C cold-builds appC cleanly from merged borrowedPool")
+
+  // Delta images (`baseNodeCount > 0`) referencing base-image nodes must safely produce 0 slices.
+  let mut deltaImg = CacheImage.makeDelta(5)
+  let _dn = run CacheImage.addNode(&mut deltaImg, &[CacheImage.nodeEdge(0)])
+  let deltaSlices = run PackageSlice.slicePackageChecks(&deltaImg, specSlice)
+  run Testing.expect(
+    List<SlicedPackage>.length(&deltaSlices) == usize.ZERO,
+    "slicePackageChecks ignores delta images referencing base-image nodes",
+  )
+  return ()
+}
+
+test effect fn appendOfferedPacksCompactsTakenPlaceholders() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut typeTable = TypeTable.make()
+  return run appendOfferedPacksClaims()
+    |> Effect.provideMut<Types>(&mut typeTable)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn appendOfferedPacksClaims() -> ()
+  ! InvalidModulePath | Cycle | RevisionMismatch | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator | &mut Types {
+  let app = run ModuleId.make(b"file", b"app@0.1.0", b"main.silk")
+  let helper = run ModuleId.make(b"file", b"app@0.1.0", b"helper.silk")
+  let helperSrc = "pub fn value() -> i32 { return 7 }\n"
+  let appSrc = "import helper\nexport \"C\" fn entry() -> i32 { return helper.value() }\n"
+
+  let mut rev1 = run Revision.publish(&Revision.make(), &helper, &run present(helperSrc))
+  rev1 = run Revision.publish(&rev1, &app, &run present(appSrc))
+  let mut store1 = Semantic.make(move rev1, target(), Option<FinalProfile>.none())
+  Semantic.offerPacks(&mut store1, List<PackBody>.make())
+  let mut req1 = Request.forApplication(ModuleId.copy(&app))
+  let built1 = run Semantic.buildArtifact(
+    &mut store1,
+    &mut req1,
+    Option<&ModuleId>.none(),
+    &[ModuleId.copy(&app), ModuleId.copy(&helper)],
+    &[ModuleId.copy(&app), ModuleId.copy(&helper)],
+    &[ModuleId.copy(&app), ModuleId.copy(&helper)],
+    staticClosureNodes,
+  )
+  let mut offered1 = List<PackBody>.make()
+  let mut expectedDigests = List<ContentHash>.make()
+  match &built1 {
+    BackendBuild.Module { units, .. } => {
+      let slice = List<CodegenUnit>.asSlice(&units)
+      let mut at = usize.ZERO
+      while at < slice.length {
+        let body = Bytes.asSlice(&slice[at].body)
+        if body.length > usize.ZERO {
+          run List<PackBody>.append(&mut offered1, PackBody.loaded(slice[at].digest, run Bytes.copy(body)))
+          run List<ContentHash>.append(&mut expectedDigests, slice[at].digest)
+        }
+        at = at + usize.ONE
+      }
+    }
+    _ => {
+      run Testing.expect(false, "initial packed build succeeds")
+      return ()
+    }
+  }
+  run Testing.expect(
+    List<PackBody>.length(&offered1) > usize.ZERO,
+    "initial build emits non-empty pack bodies",
+  )
+
+  let rawImg = run Semantic.cacheImage(&mut store1)
+  let img = match move run roundTripImage(&rawImg) {
+    Option<CacheImage.Image>.Some { value } => move value
+    Option<CacheImage.Image>.None => {
+      run Testing.expect(false, "cache image round-trips")
+      return ()
+    }
+  }
+
+  // Warm store adopts the image (taking offered packs into `resolver.packs`, leaving `offeredTaken`
+  // placeholders in `offeredBodies`), then appends additional package-cache pack bodies.
+  let mut rev2 = run Revision.publish(&Revision.make(), &helper, &run present(helperSrc))
+  rev2 = run Revision.publish(&rev2, &app, &run present(appSrc))
+  let mut store2 = Semantic.make(move rev2, target(), Option<FinalProfile>.none())
+  Semantic.offerPacks(&mut store2, run copyPackBodies(List<PackBody>.asSlice(&offered1)))
+  let req2 = Request.forApplication(ModuleId.copy(&app))
+  let _adopted = run Semantic.adoptImage(&mut store2, &req2, move img, false)
+  run Testing.expect(
+    Semantic.heldPackCount(&store2) > usize.ZERO,
+    "adoptImage holds pack bodies from offeredBodies",
+  )
+
+  let extraBytes = b"extra-package-pack-payload"
+  let extraDigest = ContentHash.of(extraBytes)
+  let mut extra = run copyPackBodies(List<PackBody>.asSlice(&offered1))
+  run List<PackBody>.append(&mut extra, PackBody.loaded(extraDigest, run Bytes.copy(extraBytes)))
+  run Semantic.appendOfferedPacks(&mut store2, move extra)
+
+  // Every held pack must still resolve to its non-empty body (never a zero-byte taken placeholder).
+  let expected = List<ContentHash>.asSlice(&expectedDigests)
+  let mut i = usize.ZERO
+  while i < expected.length {
+    let bodyOk = match Semantic.packBody(&store2, expected[i]) {
+      Option<&[u8]>.Some { value } => value.length > usize.ZERO
+      Option<&[u8]>.None => false
+    }
+    run Testing.expect(bodyOk, "packBody returns non-empty bytes after appendOfferedPacks")
+    i = i + usize.ONE
+  }
+
+  // `takePacks` must yield only live, non-empty, deduplicated pack bodies.
+  let taken = run Semantic.takePacks(&mut store2)
+  let takenSlice = List<PackBody>.asSlice(&taken)
+  let mut sawExtra = false
+  let mut ti = usize.ZERO
+  while ti < takenSlice.length {
+    let len = match &takenSlice[ti].storage {
+      PackStorage.Loaded { bytes } => Bytes.length(&bytes)
+      PackStorage.OnDisk { size, .. } => size
+    }
+    run Testing.expect(len > usize.ZERO, "takePacks never returns an empty taken-placeholder pack body")
+    if ContentHash.equals(takenSlice[ti].digest, extraDigest) {
+      sawExtra = true
+    }
+    let mut tj = ti + usize.ONE
+    while tj < takenSlice.length {
+      run Testing.expect(
+        !ContentHash.equals(takenSlice[ti].digest, takenSlice[tj].digest),
+        "takePacks contains no duplicate pack digests",
+      )
+      tj = tj + usize.ONE
+    }
+    ti = ti + usize.ONE
+  }
+  run Testing.expect(sawExtra, "takePacks includes the appended extra package pack body")
+  return ()
+}
+

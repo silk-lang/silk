@@ -600,6 +600,18 @@ pub debug: Option<bool>
 
 The backend debug-information override.
 
+<a id="Package.external"></a>
+
+### Field `external`
+
+```silk
+pub external: bool
+```
+
+Whether this package is an immutable external dependency, such as a git checkout, a fetched
+archive, or a transitive path dependency inside one. False for the root package, local path
+dependencies, and local overrides.
+
 <a id="Package.impl.Schema"></a>
 
 ## Implementation `Schema for Package`

@@ -419,6 +419,51 @@ without discarding objects or scopes belonging to other workspaces. Pass `silk c
 also clear the shared system cache. Automatic garbage collection runs at most once every 24 hours
 and never evicts files touched within the last hour.
 
+### Immutable package caches and external dependency checking
+
+External dependencies (git checkouts, fetched archives, and transitive paths inside them, marked
+`external = true` in `silk.build.request::Package`) follow two rules matching the standard library:
+
+- **Uniform warning capping**: all warnings (`MOD0007`, `SEM0254`, `SEM0255`, `SEM0273`, `SEM0274`,
+  and future warnings) are suppressed on external dependency and stdlib modules in both CLI and LSP
+  output. `hir.Usage` is skipped on those modules when populating `ImportSummaries` (`FORMAT 7`),
+  and cached entries upgrade in place without downgrading if a file is later checked as a local
+  module.
+- **Lazy checking and immutable package caches**: `silk check` and `silk build` sweep owned modules
+  (root package and local path dependencies / overrides) eagerly and check external dependency
+  bodies only on demand when reachable, while preserving `param` schema registration, `FFI-010`
+  export rooting, `FFI-005` foreign claim checking, active `impl` coherence (memoized under
+  `Family.ModuleCheck` `name = 9`, `CacheImage.FORMAT 20`), and root-invariant escape boundaries
+  (`BuildRecord.FORMAT 17`).
+
+In shared cache mode, immutable external dependencies publish reusable semantic packs under
+`<cache>/packages/<pkgKey>/` (with per-package `FinalProfile` projection, `observing`-partitioned
+`PackageDefinitionIndex`, atomic merge-on-publish, and strict 5-level advisory lock ordering).
+Tiered GC (`CacheGc`) protects immutable `packages/` behind a dedicated 30-day / 4 GiB tier,
+skips locked entries via `tryLockShared`, and removes stale `.tmp.*` files only after 24 hours.
+
+### Cache verification oracle (`SILK_CACHE_VERIFY=1`)
+
+Set `SILK_CACHE_VERIFY=1` to run the compiler's determinism and soundness oracle over an existing
+cache. In verify mode every cache skip gate (project reuse, `ImportSummaries`, semantic scope and
+package caches, codegen object caches, and direct Mach-O incremental linking) performs a read-only
+check of what the cache would have reused, executes a fresh computation from scratch, and compares
+the two. Any corrupt cache file (distinguished explicitly from `Absent` and benign `Stale`),
+digest mismatch, or tampered on-disk Mach-O code page (checked via full-file 4 KiB
+`CodeDirectory` verification) prints `silk: cache-verify mismatch [...]` on stderr and exits
+non-zero without overwriting the offending cache entry.
+
+### Direct Mach-O incremental patching (`SILKMCH4`)
+
+On `aarch64-apple-darwin` (and cross-compiling to it), the direct Mach-O linker maintains a
+two-section `<output>.machostate` (`SILKMCH4`) sidecar with independent SHA-256 checksums for its
+compact Header and Body. Unchanged rebuilds take a Header-only `Skipped` fast path without decoding
+the Body or re-running `MachOResolve.prepare`, guarded by a `NativeManifest` of resolved file
+digests and negative `-L`/`-F` search probes. Dirty Silk edits patch code, data, fixed-width
+`__DWARF` entries, and affected 4 KiB `CodeDirectory` hash slots in place (or into bounded
+headroom with headroom-covering compact unwind records for mixed native links) after verifying the
+on-disk bytes of every dirty page against its existing `CodeDirectory` slot.
+
 ## Tracing the compiler
 
 The compiler records its own work as OpenTelemetry spans and logs with `silk.trace`, the way a

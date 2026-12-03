@@ -262,14 +262,72 @@ pub effect fn signedFileHash(output: &Path, csDataOff: u64, size: u64, hashTable
   }
 }
 
-/// Clones, patches, re-signs and atomically publishes a fresh vnode on Darwin.
-/// Returns the complete refreshed CodeDirectory digest; `None` means cloning is unsupported.
+/// Result of APFS copy-on-write patching and partial 4 KiB CodeDirectory re-signing.
+pub union PatchSignedResult {
+  /// Clone, pre-write dirty-page check, patch, re-sign, and atomic rename succeeded.
+  Patched {
+    /// Refreshed SHA-256 digest of the updated CodeDirectory.
+    pub cdHash: [u8; 32],
+  },
+  /// Host OS or filesystem does not support APFS `clonefile`.
+  Unsupported,
+  /// An existing on-disk 4 KiB page touched by a patch did not match its CodeDirectory hash slot.
+  PageMismatch,
+}
+
+fn sameDigest32(a: &[u8], b: &[u8]) -> bool {
+  if a.length != 32 || b.length != 32 { return false }
+  let mut i = usize.ZERO
+  while i < 32 {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+/// Verifies the full CodeDirectory digest AND every 4 KiB code page hash slot in `output`.
+pub effect fn verifyCodeDirectory(
+  output: &Path,
+  csDataOff: u64,
+  size: u64,
+  hashTableFileOff: u64,
+  expectedCdHash: &[u8; 32],
+) -> bool ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let image = run FileSystem.readFile(output)
+  let bytes = Bytes.asSlice(&image)
+  if usize.toU64(bytes.length) != size || csDataOff > size || size - csDataOff < 28 {
+    return false
+  }
+  let off = u64.toUsize(csDataOff)
+  let cdLen = codeDirectoryLength(Slice.view<u8>(bytes, off, 28), size - csDataOff)
+  if cdLen == 0 { return false }
+  let cd = Slice.view<u8>(bytes, off + 20, u64.toUsize(cdLen))
+  if !validCodeDirectory(cd, csDataOff, hashTableFileOff) { return false }
+  let actualCd = Sha256.hash(cd)
+  if !sameDigest32(&actualCd, expectedCdHash) { return false }
+  let tailPage: u64 = if csDataOff % 4096 == 0 { 0 } else { 1 }
+  let slots = csDataOff / 4096 + tailPage
+  let mut page: u64 = 0
+  while page < slots {
+    let pageOff = page * 4096
+    let remaining = csDataOff - pageOff
+    let length = u64.toUsize(if remaining < 4096 { remaining } else { 4096 })
+    let digest = Sha256.hash(Slice.view<u8>(bytes, u64.toUsize(pageOff), length))
+    let slot = u64.toUsize(hashTableFileOff + page * 32)
+    if slot > bytes.length || bytes.length - slot < 32 { return false }
+    if !sameDigest32(&digest, Slice.view<u8>(bytes, slot, 32)) { return false }
+    page = page + 1
+  }
+  return true
+}
+
+/// Clones, pre-verifies touched 4 KiB pages, patches, re-signs and atomically publishes a fresh vnode on Darwin.
 pub effect fn cloneAndPatchSigned(
   output: &Path,
   patches: &[FilePatch],
   csDataOff: u64,
   csHashTableFileOff: u64,
-) -> Option<[u8; 32]>
+) -> PatchSignedResult
   ! FileError | OutOfMemoryError ? &mut Allocator {
   static if Intrinsic.targetOperatingSystem() == "darwin" {
     let src = run host(output)
@@ -281,7 +339,7 @@ pub effect fn cloneAndPatchSigned(
     if unsafe clonefile(srcPtr, dstPtr, 0) != 0 {
       let errorPointer = unsafe __error()
       let code = unsafe Pointer.read<i32>(errorPointer)
-      if code == 45 || code == 18 || code == 78 { return Option<[u8; 32]>.none() }
+      if code == 45 || code == 18 || code == 78 { return PatchSignedResult.Unsupported }
       fail FileSystem.errorWithCode(FileSystem.writeFileOperation(), FileSystem.other(), code)
     }
     let fd = unsafe open(dstPtr, 2)
@@ -297,24 +355,36 @@ pub effect fn cloneAndPatchSigned(
     }
     let result = move run Effect.result(patchSignedFd(fd, patches, csDataOff, csHashTableFileOff, i64.toU64(size)))
     let closed = unsafe close(fd)
-    let digest = match move result {
-      Result<[u8; 32], FileError | OutOfMemoryError>.Success {value} => value
-      Result<[u8; 32], FileError | OutOfMemoryError>.Failure {error} => {
+    let outcome = match move result {
+      Result<PatchSignedResult, FileError | OutOfMemoryError>.Success {value} => move value
+      Result<PatchSignedResult, FileError | OutOfMemoryError>.Failure {error} => {
         drop unsafe unlink(dstPtr)
         fail move error
       }
     }
-    if closed != 0 || unsafe chmod(dstPtr, 493) != 0 || unsafe rename(dstPtr, srcPtr) != 0 {
-      drop unsafe unlink(dstPtr)
-      fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.other())
+    match move outcome {
+      PatchSignedResult.Patched {cdHash} => {
+        if closed != 0 || unsafe chmod(dstPtr, 493) != 0 || unsafe rename(dstPtr, srcPtr) != 0 {
+          drop unsafe unlink(dstPtr)
+          fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.other())
+        }
+        return PatchSignedResult.Patched {cdHash: cdHash}
+      }
+      PatchSignedResult.PageMismatch => {
+        drop unsafe unlink(dstPtr)
+        return PatchSignedResult.PageMismatch
+      }
+      PatchSignedResult.Unsupported => {
+        drop unsafe unlink(dstPtr)
+        return PatchSignedResult.Unsupported
+      }
     }
-    return Option<[u8; 32]>.some(digest)
   } else {
     drop output
     drop patches
     drop csDataOff
     drop csHashTableFileOff
-    return Option<[u8; 32]>.none()
+    return PatchSignedResult.Unsupported
   }
 }
 
@@ -330,8 +400,9 @@ static if Intrinsic.targetOperatingSystem() == "darwin" {
     }
   }
 
-  effect fn patchSignedFd(fd: i32, patches: &[FilePatch], csDataOff: u64, hashOff: u64, size: u64) -> [u8; 32]
+  effect fn patchSignedFd(fd: i32, patches: &[FilePatch], csDataOff: u64, hashOff: u64, size: u64) -> PatchSignedResult
     ! FileError | OutOfMemoryError ? &mut Allocator {
+    // 1. Validate bounds and collect unique dirty 4 KiB pages before mutating any byte.
     let mut dirtyPages = List<u64>.make()
     let mut pi = usize.ZERO
     while pi < patches.length {
@@ -340,7 +411,6 @@ static if Intrinsic.targetOperatingSystem() == "darwin" {
       if offset > csDataOff || usize.toU64(data.length) > csDataOff - offset {
         fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
       }
-      run writeExact(fd, data, offset)
       if data.length > usize.ZERO {
         let mut page = offset / 4096
         let lastPage = (offset + usize.toU64(data.length) - 1) / 4096
@@ -361,9 +431,41 @@ static if Intrinsic.targetOperatingSystem() == "darwin" {
       }
       pi = pi + usize.ONE
     }
+
+    // 2. Pre-write dirty-page verification against existing CodeDirectory hash slots.
     let pages = List<u64>.asSlice(&dirtyPages)
     let mut pageBuf = run Bytes.zeroed(4096)
+    let mut slotBuf = run Bytes.zeroed(32)
     let mut i = usize.ZERO
+    while i < pages.length {
+      let pageOff = pages[i] * 4096
+      let remaining = csDataOff - pageOff
+      let length = u64.toUsize(if remaining < 4096 { remaining } else { 4096 })
+      let dest = Slice.viewMut<u8>(Bytes.asMutSlice(&mut pageBuf), usize.ZERO, length)
+      if !readExact(fd, move dest, pageOff) {
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+      }
+      let slot = hashOff + pages[i] * 32
+      if slot > size || size - slot < 32 {
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.tooLarge())
+      }
+      if !readExact(fd, Bytes.asMutSlice(&mut slotBuf), slot) {
+        fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
+      }
+      let existingDigest = Sha256.hash(Slice.view<u8>(Bytes.asSlice(&pageBuf), usize.ZERO, length))
+      if !sameDigest32(&existingDigest, Bytes.asSlice(&slotBuf)) {
+        return PatchSignedResult.PageMismatch
+      }
+      i = i + usize.ONE
+    }
+
+    // 3. Apply patches and recompute SHA-256 only for touched 4 KiB pages.
+    pi = usize.ZERO
+    while pi < patches.length {
+      run writeExact(fd, Bytes.asSlice(&patches[pi].bytes), patches[pi].offset)
+      pi = pi + usize.ONE
+    }
+    i = usize.ZERO
     while i < pages.length {
       let pageOff = pages[i] * 4096
       let remaining = csDataOff - pageOff
@@ -374,14 +476,11 @@ static if Intrinsic.targetOperatingSystem() == "darwin" {
       }
       let digest = Sha256.hash(Slice.view<u8>(Bytes.asSlice(&pageBuf), usize.ZERO, length))
       let slot = hashOff + pages[i] * 32
-      if slot > size || size - slot < 32 {
-        fail FileSystem.error(FileSystem.writeFileOperation(), FileSystem.tooLarge())
-      }
       run writeExact(fd, &digest, slot)
       i = i + usize.ONE
     }
     return match run hashCodeDirectoryFd(fd, csDataOff, size, hashOff) {
-      Option<[u8; 32]>.Some {value} => value
+      Option<[u8; 32]>.Some {value} => PatchSignedResult.Patched {cdHash: value}
       Option<[u8; 32]>.None => {
         fail FileSystem.error(FileSystem.readFileOperation(), FileSystem.other())
       }

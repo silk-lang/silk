@@ -1,0 +1,1089 @@
+//! Immutable package cache adoption, lowest-covering-package slicing, strict `Selector.Request`
+//! publish allowlisting, and atomic merge-on-publish helpers for `<sharedRoot>/semantic/<compiler>/packages/<pkgKey>/`.
+
+import backend.InstanceText {InstanceText as InstanceDefinition}
+import lexer.Span {Span}
+import semantic.BuildRecord
+import semantic.BuildRecord {PackBody, PackStorage}
+import semantic.CacheAdoption {
+  CheckAnswer,
+  CheckKey,
+  LeafPlacement,
+  adoptPackageCheckUnit,
+  holdPackAt,
+  placeImageLeaves,
+  readCheckAnswer,
+  readCheckKey,
+}
+import semantic.CacheImage
+import semantic.CacheImage {Merge}
+import semantic.ContentHash {ContentHash}
+import semantic.EmissionAndAssembly {
+  BorrowedEntry,
+  BorrowedPool,
+  CapturedBuild,
+  CapturedEntry,
+  HeldPack,
+  TextPlace,
+  buildPackKey,
+  buildRootKind,
+  digestHash,
+  digestOfBytes,
+  heldPlace,
+  packageIndexKey,
+}
+import semantic.InternIndex {InternIndex}
+import semantic.ModuleId {ModuleId}
+import semantic.Query {Cycle}
+import semantic.Semantic {Adopted, Request, Semantic}
+import semantic.SemanticInputs {same, selectRequest}
+import semantic.StableKey
+import semantic.Types {Types}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.collections.slice {Slice}
+import silk.core.option {Option}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.usize
+
+/// Describes one immutable package (`silk` or an `external == true` dependency) eligible to own
+/// check and build cache slices under `packages/<pkgKey>/`.
+pub struct ImmutablePackageSpec {
+  /// Canonical package identity (`b"silk"` or `b"<name>@<version>"`).
+  pub identity: Bytes,
+  /// Stable directory key (`silk-<hex16>` or `<name>-<hex16>`).
+  pub pkgKey: Bytes,
+  /// Transitive dependency closure (`PackageGraph.transitiveClosure(graph, identity)`), always
+  /// including `identity` itself and `b"silk"`.
+  pub allowedPackages: List<Bytes>,
+}
+
+/// One sliced check or build artifact ready to merge and persist into `packages/<pkgKey>/`.
+pub struct SlicedPackage {
+  pub pkgIndex: usize,
+  pub pkgKey: Bytes,
+  pub image: CacheImage.Image,
+  pub packBodies: List<BuildRecord.PackBody>,
+  pub observing: bool,
+}
+
+fn startsWith(bytes: &[u8], prefix: &[u8]) -> bool {
+  if bytes.length < prefix.length { return false }
+  let mut at = usize.ZERO
+  while at < prefix.length {
+    if bytes[at] != prefix[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn findPackage(packages: &[ImmutablePackageSpec], identity: &[u8]) -> usize {
+  let mut at = usize.ZERO
+  while at < packages.length {
+    if same(Bytes.asSlice(&packages[at].identity), identity) { return at }
+    at = at + usize.ONE
+  }
+  return usize.MAX
+}
+
+fn packageAllows(spec: &ImmutablePackageSpec, identity: &[u8]) -> bool {
+  let allowed = List<Bytes>.asSlice(&spec.allowedPackages)
+  let mut at = usize.ZERO
+  while at < allowed.length {
+    if same(Bytes.asSlice(&allowed[at]), identity) { return true }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+/// Strict `Selector.Request` allowlist for immutable package caches.
+///
+/// Allows ONLY `InitialProfile` facts (`text:*`, `flag:*`, `set:*`) — returning `Some(usize.MAX)`
+/// meaning valid for any immutable package — and `parameter:<decl>` whose declaring package is
+/// one of `packages` — returning `Some(pkgIndex)`. Rejects `application`, `selected-root`,
+/// `trace-directive`, `report-foreign:*`, `assembly-parameter:*`, and out-of-closure or unknown
+/// request facts by returning `None`.
+pub fn classifyRequestFact(fact: &[u8], packages: &[ImmutablePackageSpec]) -> Option<usize> {
+  if startsWith(fact, b"text:") || startsWith(fact, b"flag:") || startsWith(fact, b"set:") {
+    return Option<usize>.some(usize.MAX)
+  }
+  let paramPrefix = b"parameter:"
+  if startsWith(fact, paramPrefix) {
+    let encodedDecl = Slice.view<u8>(fact, paramPrefix.length, fact.length - paramPrefix.length)
+    // RuntimeEncoding.declaration encodes: field(origin), field(package), field(path), ...
+    let mut reader = StableKey.reader()
+    let _origin = StableKey.readField(encodedDecl, &mut reader)
+    let pkgSpan = StableKey.readField(encodedDecl, &mut reader)
+    if StableKey.failed(&reader) { return Option<usize>.none() }
+    let pkgIndex = findPackage(packages, StableKey.view(encodedDecl, pkgSpan))
+    if pkgIndex == usize.MAX { return Option<usize>.none() }
+    return Option<usize>.some(pkgIndex)
+  }
+  return Option<usize>.none()
+}
+
+// Extracts the package identity bytes from a module encoded at the start of `bytes` (`StableKey.module`).
+fn readModulePackageSpan(bytes: &[u8], reader: &mut StableKey.Reader) -> Span {
+  let _origin = StableKey.readField(bytes, &mut reader.*)
+  let pkg = StableKey.readField(bytes, &mut reader.*)
+  let _path = StableKey.readField(bytes, &mut reader.*)
+  return pkg
+}
+
+struct ImageOwnership {
+  // Per-node: true if the node transitively touches a forbidden leaf (mutable/local package,
+  // disallowed Selector.Request, Selector.ErasureMembers=16, or Selector.ErasedOrAmbient=17).
+  nodeForbidden: List<bool>,
+  // Per-node flat boolean matrix of size `nodeCount * pkgCount`: `nodeTouched[n * pkgCount + p]`.
+  nodeTouched: List<bool>,
+  pkgCount: usize,
+}
+
+effect fn analyzeImageOwnership(image: &CacheImage.Image, packages: &[ImmutablePackageSpec]) -> ImageOwnership
+  ! OutOfMemoryError ? &mut Allocator {
+  let pkgCount = packages.length
+  let leafCount = CacheImage.leafCount(image)
+  let leaves = CacheImage.leaves(image)
+  let mut leafForbidden = List<bool>.make()
+  let mut leafPkg = List<usize>.make()
+  run List<bool>.reserveExact(&mut leafForbidden, leafCount)
+  run List<usize>.reserveExact(&mut leafPkg, leafCount)
+  let mut cursor = CacheImage.keyCursor()
+  let mut l = usize.ZERO
+  while l < leafCount {
+    let leaf = &leaves[l]
+    let key = run CacheImage.keyAt(image, &mut cursor, l)
+    let mut forbidden = false
+    let mut pkg = usize.MAX
+    if !leaf.input {
+      let mut reader = StableKey.reader()
+      let pkgSpan = readModulePackageSpan(key, &mut reader)
+      if StableKey.failed(&reader) {
+        forbidden = true
+      } else {
+        pkg = findPackage(packages, StableKey.view(key, pkgSpan))
+        if pkg == usize.MAX { forbidden = true }
+      }
+    } else if leaf.selector == 16 || leaf.selector == 17 {
+      // Selector.ErasureMembers (16) and Selector.ErasedOrAmbient (17) are root-program-scoped.
+      forbidden = true
+    } else if leaf.selector == 13 {
+      // Selector.Request: apply the strict publish allowlist.
+      let mut reader = StableKey.reader()
+      StableKey.skipModule(key, &mut reader)
+      let tag = StableKey.readWord(key, &mut reader)
+      let factSpan = StableKey.readField(key, &mut reader)
+      if StableKey.failed(&reader) || tag != 13 || !StableKey.finished(key, &reader) {
+        forbidden = true
+      } else {
+        match classifyRequestFact(StableKey.view(key, factSpan), packages) {
+          Option<usize>.Some {value} => { pkg = value }
+          Option<usize>.None => { forbidden = true }
+        }
+      }
+    } else {
+      let mut reader = StableKey.reader()
+      let pkgSpan = readModulePackageSpan(key, &mut reader)
+      if StableKey.failed(&reader) {
+        forbidden = true
+      } else {
+        pkg = findPackage(packages, StableKey.view(key, pkgSpan))
+        if pkg == usize.MAX { forbidden = true }
+      }
+    }
+    run List<bool>.append(&mut leafForbidden, forbidden)
+    run List<usize>.append(&mut leafPkg, pkg)
+    l = l + usize.ONE
+  }
+
+  let nodeCount = CacheImage.nodeCount(image)
+  let mut nodeForbidden = List<bool>.make()
+  let mut nodeTouched = List<bool>.make()
+  run List<bool>.appendRepeated(&mut nodeForbidden, false, nodeCount)
+  run List<bool>.appendRepeated(&mut nodeTouched, false, nodeCount * pkgCount)
+  let lf = List<bool>.asSlice(&leafForbidden)
+  let lp = List<usize>.asSlice(&leafPkg)
+  let mut n = usize.ZERO
+  while n < nodeCount {
+    let edges = CacheImage.edgesOf(image, n)
+    let mut bad = false
+    let base = n * pkgCount
+    let mut e = usize.ZERO
+    while e < edges.length {
+      let target = CacheImage.target(edges[e])
+      if CacheImage.namesNode(edges[e]) {
+        if target >= nodeCount || List<bool>.get(&nodeForbidden, target) {
+          bad = true
+          break
+        }
+        let childBase = target * pkgCount
+        let mut p = usize.ZERO
+        while p < pkgCount {
+          if List<bool>.get(&nodeTouched, childBase + p) {
+            List<bool>.set(&mut nodeTouched, base + p, true)
+          }
+          p = p + usize.ONE
+        }
+      } else {
+        if target >= lf.length || lf[target] {
+          bad = true
+          break
+        }
+        if lp[target] != usize.MAX {
+          List<bool>.set(&mut nodeTouched, base + lp[target], true)
+        }
+      }
+      e = e + usize.ONE
+    }
+    List<bool>.set(&mut nodeForbidden, n, bad)
+    n = n + usize.ONE
+  }
+  return ImageOwnership {
+    nodeForbidden: move nodeForbidden,
+    nodeTouched: move nodeTouched,
+    pkgCount: pkgCount,
+  }
+}
+
+// Finds the unique lowest covering immutable package for `node` (and optional `ownerPkg`), or
+// `usize.MAX` if no immutable package uniquely covers every touched package.
+fn lowestCoveringPackage(
+  ownership: &ImageOwnership,
+  packages: &[ImmutablePackageSpec],
+  node: usize,
+  ownerPkg: usize,
+) -> usize {
+  if node >= List<bool>.length(&ownership.nodeForbidden) || List<bool>.get(&ownership.nodeForbidden, node) {
+    return usize.MAX
+  }
+  let pkgCount = ownership.pkgCount
+  let base = node * pkgCount
+  let touched = List<bool>.asSlice(&ownership.nodeTouched)
+  // Fast path: if the root's own declaring package covers all touched packages, it is the unique
+  // lowest covering package in the dependency DAG.
+  if ownerPkg < pkgCount {
+    let mut covered = true
+    let mut p = usize.ZERO
+    while p < pkgCount && covered {
+      if touched[base + p] && !packageAllows(&packages[ownerPkg], Bytes.asSlice(&packages[p].identity)) {
+        covered = false
+      }
+      p = p + usize.ONE
+    }
+    if covered { return ownerPkg }
+  }
+  // Otherwise find the unique immutable package covering `touched` (and `ownerPkg` if known)
+  // whose transitive closure is smallest and contained in every other covering package's closure.
+  let mut best = usize.MAX
+  let mut bestSize = usize.MAX
+  let mut candidate = usize.ZERO
+  while candidate < pkgCount {
+    let mut covered = true
+    if ownerPkg < pkgCount && !packageAllows(&packages[candidate], Bytes.asSlice(&packages[ownerPkg].identity)) {
+      covered = false
+    }
+    let mut p = usize.ZERO
+    while p < pkgCount && covered {
+      if touched[base + p] && !packageAllows(&packages[candidate], Bytes.asSlice(&packages[p].identity)) {
+        covered = false
+      }
+      p = p + usize.ONE
+    }
+    if covered {
+      let size = List<Bytes>.length(&packages[candidate].allowedPackages)
+      if size < bestSize {
+        best = candidate
+        bestSize = size
+      }
+    }
+    candidate = candidate + usize.ONE
+  }
+  if best == usize.MAX { return usize.MAX }
+  // Confirm `best` is uniquely minimal (every other covering package allows `best.identity`).
+  candidate = usize.ZERO
+  while candidate < pkgCount {
+    if candidate != best {
+      let mut covered = true
+      if ownerPkg < pkgCount && !packageAllows(&packages[candidate], Bytes.asSlice(&packages[ownerPkg].identity)) {
+        covered = false
+      }
+      let mut p = usize.ZERO
+      while p < pkgCount && covered {
+        if touched[base + p] && !packageAllows(&packages[candidate], Bytes.asSlice(&packages[p].identity)) {
+          covered = false
+        }
+        p = p + usize.ONE
+      }
+      if covered && !packageAllows(&packages[candidate], Bytes.asSlice(&packages[best].identity)) {
+        return usize.MAX
+      }
+    }
+    candidate = candidate + usize.ONE
+  }
+  return best
+}
+
+fn checkRootOwnerPackage(key: &[u8], packages: &[ImmutablePackageSpec]) -> usize {
+  // Check keys start with: word(family), word(profileFlag), module(origin, pkg, path)...
+  let mut reader = StableKey.reader()
+  let _family = StableKey.readWord(key, &mut reader)
+  let _profile = StableKey.readWord(key, &mut reader)
+  let pkgSpan = readModulePackageSpan(key, &mut reader)
+  if StableKey.failed(&reader) { return usize.MAX }
+  return findPackage(packages, StableKey.view(key, pkgSpan))
+}
+
+fn declarationOwnerPackage(declarationBytes: &[u8], packages: &[ImmutablePackageSpec]) -> usize {
+  let mut reader = StableKey.reader()
+  let pkgSpan = readModulePackageSpan(declarationBytes, &mut reader)
+  if StableKey.failed(&reader) { return usize.MAX }
+  return findPackage(packages, StableKey.view(declarationBytes, pkgSpan))
+}
+
+fn trailingCheckedBoundaryZero(bytes: &[u8]) -> bool {
+  if bytes.length < 40 { return false }
+  let start = bytes.length - 16
+  let mut at = start
+  while at < bytes.length {
+    if bytes[at] != 0 { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// Slices `image`'s immutable check roots (`kind == 0` excluding non-zero `checkedBoundary`,
+/// `kind == 3`, `kind == 4`) into one sub-image per immutable package in `packages` that owns at
+/// least one eligible root.
+pub effect fn slicePackageChecks(
+  image: &CacheImage.Image,
+  packages: &[ImmutablePackageSpec],
+) -> List<SlicedPackage> ! OutOfMemoryError ? &mut Allocator {
+  let mut slices = List<SlicedPackage>.make()
+  if packages.length == usize.ZERO || CacheImage.baseNodeCount(image) != usize.ZERO {
+    return move slices
+  }
+  let ownership = run analyzeImageOwnership(image, packages)
+  let mut perPkg = List<List<usize>>.make()
+  let mut p = usize.ZERO
+  while p < packages.length {
+    run List<List<usize>>.append(&mut perPkg, List<usize>.make())
+    p = p + usize.ONE
+  }
+  let roots = List<CacheImage.Root>.asSlice(&image.roots)
+  let mut r = usize.ZERO
+  while r < roots.length {
+    let root = &roots[r]
+    let mut exact = Span.make(usize.ZERO, usize.ZERO)
+    let kind = buildRootKind(Bytes.asSlice(&root.key), &mut exact)
+    if kind == 0 || kind == 3 || kind == 4 {
+      let mut eligible = true
+      let mut ownerPkg = usize.MAX
+      if kind == 0 {
+        ownerPkg = checkRootOwnerPackage(Bytes.asSlice(&root.key), packages)
+        // Exclude escape-check roots whose trailing 16-byte `checkedBoundary` is non-zero.
+        if CacheImage.rootHasEscapeCheckFlag(root) {
+          if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(image, r) {
+            if !trailingCheckedBoundaryZero(Bytes.asSlice(&ans)) {
+              eligible = false
+            }
+          } else {
+            eligible = false
+          }
+        }
+      }
+      if eligible {
+        let dest = lowestCoveringPackage(&ownership, packages, root.node, ownerPkg)
+        if dest != usize.MAX {
+          let mut buckets = List<List<usize>>.asMutSlice(&mut perPkg)
+          run List<usize>.append(&mut buckets[dest], r)
+        }
+      }
+    }
+    r = r + usize.ONE
+  }
+  p = usize.ZERO
+  while p < packages.length {
+    let chosen = List<usize>.asSlice(&List<List<usize>>.asSlice(&perPkg)[p])
+    if chosen.length > usize.ZERO {
+      let mut merge = Merge.make()
+      run Merge.add(&mut merge, image, chosen)
+      let subImage = Merge.finish(move merge)
+      run List<SlicedPackage>.append(&mut slices, SlicedPackage {
+        pkgIndex: p,
+        pkgKey: run Bytes.copy(Bytes.asSlice(&packages[p].pkgKey)),
+        image: move subImage,
+        packBodies: List<BuildRecord.PackBody>.make(),
+        observing: false,
+      })
+    }
+    p = p + usize.ONE
+  }
+  return move slices
+}
+
+// Finds the emitted text bytes for a definition either in `llvmValues[value].text` or via
+// `(symbol, textDigest)` in `packs`.
+fn definitionTextBytes<'a>(
+  llvmValues: &'a [InstanceDefinition],
+  packs: &'a [HeldPack],
+  members: &[TextPlace],
+  memberLookup: &InternIndex,
+  valueIndex: usize,
+  symbol: &[u8],
+  textDigest: ContentHash,
+) -> Option<&'a [u8]> {
+  if valueIndex < llvmValues.length {
+    let raw = Bytes.asSlice(&llvmValues[valueIndex].text)
+    if raw.length > usize.ZERO {
+      return Option<&'a [u8]>.some(raw)
+    }
+  }
+  let place = heldPlace(packs, members, memberLookup, symbol, textDigest)
+  if place.pack != usize.MAX {
+    let member = &List<BuildRecord.Member>.asSlice(&packs[place.pack].pack.members)[place.member]
+    return match &packs[place.pack].storage {
+      PackStorage.Loaded { bytes } => Option<&'a [u8]>.some(Slice.view<u8>(Bytes.asSlice(&bytes), member.offset, member.length))
+      PackStorage.OnDisk { .. } => Option<&'a [u8]>.none()
+    }
+  }
+  return Option<&'a [u8]>.none()
+}
+
+/// Slices a non-framed build's `image` (`!record.frames`) into per-package `built-{0,1}` slices
+/// containing keyed `kind == 10` `PackageDefinitionIndex`, pure `P`-only `PackBody` shards with
+/// `kind == 5`, retained `kind == 2` definitions, and `kind == 6` inline summaries selected via
+/// `CacheImage.reachedNodes(image, retainedKind2Roots)`.
+pub effect fn slicePackageBuilds(
+  thisStore: &Semantic,
+  image: &CacheImage.Image,
+  packages: &[ImmutablePackageSpec],
+) -> List<SlicedPackage> ! OutOfMemoryError ? &mut Allocator {
+  if packages.length == usize.ZERO || CacheImage.baseNodeCount(image) != usize.ZERO {
+    return List<SlicedPackage>.make()
+  }
+  if let Option<CapturedBuild>.Some {value: captured} = &thisStore.capturedBuild {
+    return run slicePackageBuildsCaptured(thisStore, &captured, image, packages)
+  }
+  return List<SlicedPackage>.make()
+}
+
+effect fn slicePackageBuildsCaptured(
+  thisStore: &Semantic,
+  captured: &CapturedBuild,
+  image: &CacheImage.Image,
+  packages: &[ImmutablePackageSpec],
+) -> List<SlicedPackage> ! OutOfMemoryError ? &mut Allocator {
+  let mut slices = List<SlicedPackage>.make()
+  // Never slice framed builds: frame selection depends on the whole application's call graph.
+  if captured.record.frames { return move slices }
+  let observing = captured.record.observing
+  let recorded = List<BuildRecord.Entry>.asSlice(&captured.record.entries)
+  let capturedEntries = List<CapturedEntry>.asSlice(&captured.entries)
+  if recorded.length == usize.ZERO || capturedEntries.length != recorded.length {
+    return move slices
+  }
+
+  let ownership = run analyzeImageOwnership(image, packages)
+  // Index `captured.record.entries` by `exact` digest (non-alias, known facts, non-framed).
+  let mut entryLookup = InternIndex.make()
+  let mut ei = usize.ZERO
+  while ei < recorded.length {
+    run InternIndex.record(&mut entryLookup, digestHash(recorded[ei].exact))
+    ei = ei + usize.ONE
+  }
+
+  // Build pack member lookup so replayed definitions whose `llvmValues[v].text` is empty can pull
+  // their exact text bytes from `thisStore.resolver.packs`.
+  let packs = List<HeldPack>.asSlice(&thisStore.resolver.packs)
+  let mut packMembers = List<TextPlace>.make()
+  let mut packLookup = InternIndex.make()
+  let mut packAt = usize.ZERO
+  while packAt < packs.length {
+    let listed = List<BuildRecord.Member>.asSlice(&packs[packAt].pack.members)
+    let mut mAt = usize.ZERO
+    while mAt < listed.length {
+      run InternIndex.record(&mut packLookup, InternIndex.hashBytes(0, Bytes.asSlice(&listed[mAt].symbol)))
+      run List<TextPlace>.append(&mut packMembers, TextPlace {pack: packAt, member: mAt})
+      mAt = mAt + usize.ONE
+    }
+    packAt = packAt + usize.ONE
+  }
+  let llvmValues = List<InstanceDefinition>.asSlice(&thisStore.resolver.llvmValues)
+
+  let mut perPkgDefRoots = List<List<usize>>.make()
+  let mut perPkgRecIdx = List<List<usize>>.make()
+  let mut p = usize.ZERO
+  while p < packages.length {
+    run List<List<usize>>.append(&mut perPkgDefRoots, List<usize>.make())
+    run List<List<usize>>.append(&mut perPkgRecIdx, List<usize>.make())
+    p = p + usize.ONE
+  }
+
+  let roots = List<CacheImage.Root>.asSlice(&image.roots)
+  let mut r = usize.ZERO
+  while r < roots.length {
+    let root = &roots[r]
+    let mut exactSpan = Span.make(usize.ZERO, usize.ZERO)
+    if buildRootKind(Bytes.asSlice(&root.key), &mut exactSpan) == 2 {
+      let exact = digestOfBytes(StableKey.view(Bytes.asSlice(&root.key), exactSpan))
+      let mut found = InternIndex.first(&entryLookup, digestHash(exact))
+      while found != usize.MAX {
+        if ContentHash.equals(recorded[found].exact, exact) && recorded[found].alias == usize.MAX {
+          break
+        }
+        found = InternIndex.after(&entryLookup, found)
+      }
+      if found != usize.MAX
+        && recorded[found].leaf == 0
+        && u64.bitAnd(recorded[found].facts.flags, BuildRecord.FACT_KNOWN) != 0
+        && u64.bitAnd(recorded[found].facts.flags, BuildRecord.FACT_FRAMED) == 0 {
+        let ownerPkg = declarationOwnerPackage(Bytes.asSlice(&recorded[found].declaration), packages)
+        let dest = lowestCoveringPackage(&ownership, packages, root.node, ownerPkg)
+        if dest != usize.MAX {
+          let mut defBuckets = List<List<usize>>.asMutSlice(&mut perPkgDefRoots)
+          let mut recBuckets = List<List<usize>>.asMutSlice(&mut perPkgRecIdx)
+          run List<usize>.append(&mut defBuckets[dest], r)
+          run List<usize>.append(&mut recBuckets[dest], found)
+        }
+      }
+    }
+    r = r + usize.ONE
+  }
+
+  p = usize.ZERO
+  while p < packages.length {
+    let defRoots = List<usize>.asSlice(&List<List<usize>>.asSlice(&perPkgDefRoots)[p])
+    let recIndices = List<usize>.asSlice(&List<List<usize>>.asSlice(&perPkgRecIdx)[p])
+    if defRoots.length > usize.ZERO {
+      // Build pure P-only PackBody and PackageDefinitionIndex from the retained definitions.
+      let mut index = BuildRecord.emptyPackageIndex(observing, captured.record.patterns)
+      let mut keptDefRoots = List<usize>.make()
+      let mut packBody = Bytes.make()
+      let mut packMemberList = List<BuildRecord.Member>.make()
+      let mut item = usize.ZERO
+      while item < defRoots.length {
+        let rootIdx = defRoots[item]
+        let recIdx = recIndices[item]
+        let ansBytes = match move run CacheImage.readAnswer(image, rootIdx) {
+          Option<Bytes>.Some {value} => move value
+          Option<Bytes>.None => {
+            item = item + usize.ONE
+            continue
+          }
+        }
+        let mut usable = true
+        if Bytes.length(&ansBytes) > usize.ZERO {
+          match move run BuildRecord.decodeDefinition(Bytes.asSlice(&ansBytes)) {
+            Option<InstanceDefinition>.Some {value: def} => {
+              match definitionTextBytes(
+                llvmValues,
+                packs,
+                List<TextPlace>.asSlice(&packMembers),
+                &packLookup,
+                capturedEntries[recIdx].value,
+                Bytes.asSlice(&def.symbol),
+                def.textDigest,
+              ) {
+                Option<&[u8]>.Some {value: textBytes} => {
+                  let offset = Bytes.length(&packBody)
+                  run Bytes.append(&mut packBody, textBytes)
+                  run List<BuildRecord.Member>.append(&mut packMemberList, BuildRecord.Member {
+                    symbol: run Bytes.copy(Bytes.asSlice(&def.symbol)),
+                    digest: def.textDigest,
+                    offset: offset,
+                    length: textBytes.length,
+                  })
+                }
+                Option<&[u8]>.None => { usable = false }
+              }
+            }
+            Option<InstanceDefinition>.None => { usable = false }
+          }
+        }
+        if usable {
+          let rec = &recorded[recIdx]
+          let recRefs = List<BuildRecord.Reference>.asSlice(&rec.references)
+          let mut pkgRefs = List<BuildRecord.PackageReference>.make()
+          run List<BuildRecord.PackageReference>.reserveExact(&mut pkgRefs, recRefs.length)
+          let mut refAt = usize.ZERO
+          while refAt < recRefs.length {
+            let targetIdx = recRefs[refAt].target
+            run List<BuildRecord.PackageReference>.append(&mut pkgRefs, BuildRecord.PackageReference {
+              targetExact: recorded[targetIdx].exact,
+              edge: recRefs[refAt].edge,
+            })
+            refAt = refAt + usize.ONE
+          }
+          run List<BuildRecord.PackageEntry>.append(&mut index.entries, BuildRecord.PackageEntry {
+            exact: rec.exact,
+            hash: rec.hash,
+            family: rec.family,
+            declaration: run Bytes.copy(Bytes.asSlice(&rec.declaration)),
+            references: move pkgRefs,
+            summary: rec.summary,
+            facts: run BuildRecord.copyFacts(&rec.facts),
+          })
+          run List<usize>.append(&mut keptDefRoots, rootIdx)
+        }
+        item = item + usize.ONE
+      }
+
+      if List<usize>.length(&keptDefRoots) > usize.ZERO {
+        // Select `kind == 6` inline summary roots reached by `keptDefRoots`.
+        let reached = run CacheImage.reachedNodes(image, List<usize>.asSlice(&keptDefRoots))
+        let mut carriedRoots = List<usize>.make()
+        run List<usize>.appendSlice(&mut carriedRoots, List<usize>.asSlice(&keptDefRoots))
+        r = usize.ZERO
+        while r < roots.length {
+          let mut sumSpan = Span.make(usize.ZERO, usize.ZERO)
+          if buildRootKind(Bytes.asSlice(&roots[r].key), &mut sumSpan) == 6
+            && List<bool>.get(&reached, roots[r].node) {
+            run List<usize>.append(&mut carriedRoots, r)
+          }
+          r = r + usize.ONE
+        }
+
+        let mut merge = Merge.make()
+        run Merge.add(&mut merge, image, List<usize>.asSlice(&carriedRoots))
+        let mut subImage = Merge.finish(move merge)
+
+        let mut bodies = List<BuildRecord.PackBody>.make()
+        if List<BuildRecord.Member>.length(&packMemberList) > usize.ZERO {
+          let packDigest = ContentHash.of(Bytes.asSlice(&packBody))
+          let packMeta = BuildRecord.Pack {digest: packDigest, members: move packMemberList}
+          let packNode = run CacheImage.addNode(&mut subImage, &[])
+          run List<CacheImage.Root>.append(
+            &mut subImage.roots,
+            CacheImage.makeRoot(run buildPackKey(packDigest), packNode, run BuildRecord.encodePack(&packMeta)),
+          )
+          run List<BuildRecord.PackBody>.append(&mut bodies, PackBody.loaded(packDigest, move packBody))
+        }
+
+        let indexNode = run CacheImage.addNode(&mut subImage, &[])
+        run List<CacheImage.Root>.append(
+          &mut subImage.roots,
+          CacheImage.makeRoot(
+            run packageIndexKey(Bytes.asSlice(&packages[p].pkgKey)),
+            indexNode,
+            run BuildRecord.encodePackageIndex(&index),
+          ),
+        )
+
+        run List<SlicedPackage>.append(&mut slices, SlicedPackage {
+          pkgIndex: p,
+          pkgKey: run Bytes.copy(Bytes.asSlice(&packages[p].pkgKey)),
+          image: move subImage,
+          packBodies: move bodies,
+          observing: observing,
+        })
+      }
+    }
+    p = p + usize.ONE
+  }
+  return move slices
+}
+
+/// Adopts an immutable package's `check-<targetDigest>` slice into `thisStore` without replacing
+/// `thisStore.heldImage`, `thisStore.replay`, `thisStore.carriedRoots`, or `thisStore.resolver.packs`.
+pub effect fn adoptPackageCheck(
+  thisStore: &mut Semantic,
+  request: &Request,
+  pkgKey: &[u8],
+  image: &mut CacheImage.Image,
+) -> Adopted ! Cycle | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let mut adopted = Adopted {roots: usize.ZERO, stale: usize.ZERO, nodes: usize.ZERO, changedLeaves: usize.ZERO, hadBuild: false}
+  let leavesOk = run CacheImage.readLeaves(&mut image.*)
+  let nodesOk = if leavesOk { run CacheImage.readNodes(&mut image.*) } else { false }
+  if !nodesOk {
+    return move adopted
+  }
+  run selectRequest(&mut thisStore.resolver, request)
+  let LeafPlacement {placed, positional, unplaced, changed} = move run placeImageLeaves(&mut thisStore.*, &image.*, false)
+  adopted.changedLeaves = changed
+  let nodes = CacheImage.nodeCount(&image.*)
+  let mut green = List<bool>.make()
+  let mut settled = List<bool>.make()
+  if unplaced == usize.ZERO {
+    run List<bool>.appendRepeated(&mut green, true, nodes)
+    run List<bool>.appendRepeated(&mut settled, true, nodes)
+  } else {
+    let mut at = usize.ZERO
+    while at < nodes {
+      let edges = CacheImage.edgesOf(&image.*, at)
+      let mut isGreen = true
+      let mut isSettled = true
+      let mut e = usize.ZERO
+      while e < edges.length && isSettled {
+        let target = CacheImage.target(edges[e])
+        if CacheImage.namesNode(edges[e]) {
+          isGreen = isGreen && List<bool>.get(&green, target)
+          isSettled = List<bool>.get(&settled, target)
+        } else if List<usize>.get(&placed, target) == usize.MAX {
+          isGreen = false
+          isSettled = List<bool>.get(&positional, target)
+        }
+        e = e + usize.ONE
+      }
+      run List<bool>.append(&mut green, isGreen)
+      run List<bool>.append(&mut settled, isSettled)
+      at = at + usize.ONE
+    }
+  }
+  let roots = List<CacheImage.Root>.asSlice(&image.roots)
+  let mut r = usize.ZERO
+  while r < roots.length {
+    let root = &roots[r]
+    let mut exact = Span.make(usize.ZERO, usize.ZERO)
+    let kind = buildRootKind(Bytes.asSlice(&root.key), &mut exact)
+    if kind == 0 && (List<bool>.get(&green, root.node) || List<bool>.get(&settled, root.node)) {
+      if let Option<CheckKey>.Some {value: check} = move run readCheckKey(Bytes.asSlice(&root.key)) {
+        if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(&image.*, r) {
+          if let Option<CheckAnswer>.Some {value: kept} = move run readCheckAnswer(Bytes.asSlice(&ans), Option<&ModuleId>.some(&check.module)) {
+            if run adoptPackageCheckUnit(&mut thisStore.*, Bytes.asSlice(&root.key), move check, move kept) {
+              adopted.roots = adopted.roots + usize.ONE
+            }
+          }
+        }
+      }
+    }
+    r = r + usize.ONE
+  }
+  if adopted.roots > usize.ZERO {
+    run BorrowedPool.recordKey(&mut thisStore.borrowedPool, pkgKey)
+  }
+  return move adopted
+}
+
+/// Adopts an immutable package's `built-{0,1}-<pkgBuildDigest>` slice into `thisStore.borrowedPool`,
+/// holding its green packs (with `root = usize.MAX`) and binding each green `kind == 2` definition
+/// by exact `(symbol, textDigest)` match.
+pub effect fn adoptPackageBuild(
+  thisStore: &mut Semantic,
+  request: &Request,
+  pkgKey: &[u8],
+  image: CacheImage.Image,
+) -> usize ! Cycle | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let mut img = move image
+  let leavesOk = run CacheImage.readLeaves(&mut img)
+  let nodesOk = if leavesOk { run CacheImage.readNodes(&mut img) } else { false }
+  if !nodesOk {
+    return usize.ZERO
+  }
+  run selectRequest(&mut thisStore.resolver, request)
+  let LeafPlacement {placed, positional, unplaced, changed: _} = move run placeImageLeaves(&mut thisStore.*, &img, false)
+  let nodes = CacheImage.nodeCount(&img)
+  let mut green = List<bool>.make()
+  let mut settled = List<bool>.make()
+  if unplaced == usize.ZERO {
+    run List<bool>.appendRepeated(&mut green, true, nodes)
+    run List<bool>.appendRepeated(&mut settled, true, nodes)
+  } else {
+    let mut at = usize.ZERO
+    while at < nodes {
+      let edges = CacheImage.edgesOf(&img, at)
+      let mut isGreen = true
+      let mut isSettled = true
+      let mut e = usize.ZERO
+      while e < edges.length && isSettled {
+        let target = CacheImage.target(edges[e])
+        if CacheImage.namesNode(edges[e]) {
+          isGreen = isGreen && List<bool>.get(&green, target)
+          isSettled = List<bool>.get(&settled, target)
+        } else if List<usize>.get(&placed, target) == usize.MAX {
+          isGreen = false
+          isSettled = List<bool>.get(&positional, target)
+        }
+        e = e + usize.ONE
+      }
+      run List<bool>.append(&mut green, isGreen)
+      run List<bool>.append(&mut settled, isSettled)
+      at = at + usize.ONE
+    }
+  }
+
+  // Locate `kind == 9` PackageDefinitionIndex and hold green `kind == 5` packs.
+  let mut pkgIndex = Option<BuildRecord.PackageDefinitionIndex>.none()
+  let mut greenDefs = List<usize>.make()
+  let mut greenDefExacts = List<ContentHash>.make()
+  let mut greenDefLookup = InternIndex.make()
+  let roots = List<CacheImage.Root>.asSlice(&img.roots)
+  let mut r = usize.ZERO
+  while r < roots.length {
+    let root = &roots[r]
+    let mut exactSpan = Span.make(usize.ZERO, usize.ZERO)
+    let kind = buildRootKind(Bytes.asSlice(&root.key), &mut exactSpan)
+    if kind == 10 {
+      if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(&img, r) {
+        pkgIndex = run BuildRecord.decodePackageIndex(Bytes.asSlice(&ans))
+      }
+    } else if kind == 5 && List<bool>.get(&green, root.node) {
+      if thisStore.resolver.packing {
+        if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(&img, r) {
+          run holdPackAt(&mut thisStore.*, usize.MAX, Bytes.asSlice(&ans))
+        }
+      }
+    } else if kind == 2 && (List<bool>.get(&green, root.node) || List<bool>.get(&settled, root.node)) {
+      let exact = digestOfBytes(StableKey.view(Bytes.asSlice(&root.key), exactSpan))
+      run InternIndex.record(&mut greenDefLookup, digestHash(exact))
+      run List<usize>.append(&mut greenDefs, r)
+      run List<ContentHash>.append(&mut greenDefExacts, exact)
+    }
+    r = r + usize.ONE
+  }
+
+  let mut decodedIndex = match move pkgIndex {
+    Option<BuildRecord.PackageDefinitionIndex>.Some {value} => move value
+    Option<BuildRecord.PackageDefinitionIndex>.None => { return usize.ZERO }
+  }
+  if let Option<bool>.Some {value: existingObs} = thisStore.borrowedPool.observing {
+    if existingObs != decodedIndex.observing { return usize.ZERO }
+  } else {
+    thisStore.borrowedPool.observing = Option<bool>.some(decodedIndex.observing)
+  }
+
+  // Index currently held packs (including newly added packs from this slice) for exact binding.
+  let packs = List<HeldPack>.asSlice(&thisStore.resolver.packs)
+  let mut members = List<TextPlace>.make()
+  let mut memberLookup = InternIndex.make()
+  let mut packAt = usize.ZERO
+  while packAt < packs.length {
+    let listed = List<BuildRecord.Member>.asSlice(&packs[packAt].pack.members)
+    let mut mAt = usize.ZERO
+    while mAt < listed.length {
+      run InternIndex.record(&mut memberLookup, InternIndex.hashBytes(0, Bytes.asSlice(&listed[mAt].symbol)))
+      run List<TextPlace>.append(&mut members, TextPlace {pack: packAt, member: mAt})
+      mAt = mAt + usize.ONE
+    }
+    packAt = packAt + usize.ONE
+  }
+
+  let poolImageIdx = List<CacheImage.Image>.length(&thisStore.borrowedPool.images)
+  let greenDefSlice = List<usize>.asSlice(&greenDefs)
+  let greenExactSlice = List<ContentHash>.asSlice(&greenDefExacts)
+  let mut added = usize.ZERO
+  while List<BuildRecord.PackageEntry>.length(&decodedIndex.entries) > usize.ZERO {
+    let pe = List<BuildRecord.PackageEntry>.remove(&mut decodedIndex.entries, usize.ZERO)
+    // Skip if another already-adopted package slice already provides this exact digest.
+    let existingEntries = List<BorrowedEntry>.asSlice(&thisStore.borrowedPool.entries)
+    let mut dup = false
+    let mut hit = InternIndex.first(&thisStore.borrowedPool.lookup, digestHash(pe.exact))
+    while hit != usize.MAX {
+      if ContentHash.equals(existingEntries[hit].exact, pe.exact) {
+        dup = true
+        break
+      }
+      hit = InternIndex.after(&thisStore.borrowedPool.lookup, hit)
+    }
+    if dup { continue }
+
+    // Find matching green `kind == 2` root in `img`.
+    let mut defPos = InternIndex.first(&greenDefLookup, digestHash(pe.exact))
+    let mut defRoot = usize.MAX
+    while defPos != usize.MAX {
+      if ContentHash.equals(greenExactSlice[defPos], pe.exact) {
+        defRoot = greenDefSlice[defPos]
+        break
+      }
+      defPos = InternIndex.after(&greenDefLookup, defPos)
+    }
+    if defRoot == usize.MAX { continue }
+
+    let ansBytes = match move run CacheImage.readAnswer(&img, defRoot) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => { continue }
+    }
+    let mut definition = Option<InstanceDefinition>.none()
+    let mut place = TextPlace {pack: usize.MAX, member: usize.MAX}
+    let mut isHeld = false
+    if Bytes.length(&ansBytes) == usize.ZERO {
+      isHeld = true
+    } else if let Option<InstanceDefinition>.Some {value: def} = move run BuildRecord.decodeDefinition(Bytes.asSlice(&ansBytes)) {
+      place = heldPlace(packs, List<TextPlace>.asSlice(&members), &memberLookup, Bytes.asSlice(&def.symbol), def.textDigest)
+      if place.pack != usize.MAX {
+        isHeld = true
+        definition = Option<InstanceDefinition>.some(move def)
+      }
+    }
+    if !isHeld { continue }
+
+    run InternIndex.record(&mut thisStore.borrowedPool.lookup, digestHash(pe.exact))
+    run List<BorrowedEntry>.append(&mut thisStore.borrowedPool.entries, BorrowedEntry {
+      exact: pe.exact,
+      hash: pe.hash,
+      family: pe.family,
+      declaration: move pe.declaration,
+      references: move pe.references,
+      summary: pe.summary,
+      facts: move pe.facts,
+      poolImage: poolImageIdx,
+      root: defRoot,
+      definition: move definition,
+      place: place,
+      held: true,
+    })
+    added = added + usize.ONE
+  }
+  if added > usize.ZERO {
+    run List<CacheImage.Image>.append(&mut thisStore.borrowedPool.images, move img)
+    run BorrowedPool.recordKey(&mut thisStore.borrowedPool, pkgKey)
+  }
+  return added
+}
+
+/// Atomically merges an incoming package check slice (`incoming`) onto an existing on-disk slice
+/// (`existing`), keeping incoming roots on key collision so multiple consumers building different
+/// subsets of one immutable package accumulate a union of cached checks.
+pub effect fn mergePackageCheckImages(
+  existing: &CacheImage.Image,
+  incoming: &CacheImage.Image,
+) -> CacheImage.Image ! OutOfMemoryError ? &mut Allocator {
+  let incomingRoots = List<CacheImage.Root>.asSlice(&incoming.roots)
+  let mut incKeys = InternIndex.make()
+  let mut incIndices = List<usize>.make()
+  let mut r = usize.ZERO
+  while r < incomingRoots.length {
+    run InternIndex.record(&mut incKeys, InternIndex.hashBytes(0, Bytes.asSlice(&incomingRoots[r].key)))
+    run List<usize>.append(&mut incIndices, r)
+    r = r + usize.ONE
+  }
+  let existingRoots = List<CacheImage.Root>.asSlice(&existing.roots)
+  let mut keptExisting = List<usize>.make()
+  r = usize.ZERO
+  while r < existingRoots.length {
+    let key = Bytes.asSlice(&existingRoots[r].key)
+    let mut dup = false
+    let mut hit = InternIndex.first(&incKeys, InternIndex.hashBytes(0, key))
+    while hit != usize.MAX {
+      if same(Bytes.asSlice(&incomingRoots[hit].key), key) {
+        dup = true
+        break
+      }
+      hit = InternIndex.after(&incKeys, hit)
+    }
+    if !dup {
+      run List<usize>.append(&mut keptExisting, r)
+    }
+    r = r + usize.ONE
+  }
+  let mut merge = Merge.make()
+  if List<usize>.length(&keptExisting) > usize.ZERO {
+    run Merge.add(&mut merge, existing, List<usize>.asSlice(&keptExisting))
+  }
+  if List<usize>.length(&incIndices) > usize.ZERO {
+    run Merge.add(&mut merge, incoming, List<usize>.asSlice(&incIndices))
+  }
+  return Merge.finish(move merge)
+}
+
+/// Atomically merges an incoming package build slice (`incoming`) onto an existing on-disk slice
+/// (`existing`) for `pkgKey`, unioning their `PackageDefinitionIndex` entries (deduplicated by
+/// `exact`, with `incoming` winning on collision) alongside their `kind == 2`, `kind == 5`, and
+/// `kind == 6` roots.
+pub effect fn mergePackageBuildImages(
+  pkgKey: &[u8],
+  existing: &CacheImage.Image,
+  incoming: &CacheImage.Image,
+) -> CacheImage.Image ! OutOfMemoryError ? &mut Allocator {
+  let mut incIndex = Option<BuildRecord.PackageDefinitionIndex>.none()
+  let mut extIndex = Option<BuildRecord.PackageDefinitionIndex>.none()
+  let incomingRoots = List<CacheImage.Root>.asSlice(&incoming.roots)
+  let existingRoots = List<CacheImage.Root>.asSlice(&existing.roots)
+
+  let mut incOther = List<usize>.make()
+  let mut incKeys = InternIndex.make()
+  let mut incKeyRoots = List<usize>.make()
+  let mut r = usize.ZERO
+  while r < incomingRoots.length {
+    let mut span = Span.make(usize.ZERO, usize.ZERO)
+    let kind = buildRootKind(Bytes.asSlice(&incomingRoots[r].key), &mut span)
+    if kind == 10 {
+      if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(incoming, r) {
+        incIndex = run BuildRecord.decodePackageIndex(Bytes.asSlice(&ans))
+      }
+    } else {
+      run List<usize>.append(&mut incOther, r)
+      run InternIndex.record(&mut incKeys, InternIndex.hashBytes(0, Bytes.asSlice(&incomingRoots[r].key)))
+      run List<usize>.append(&mut incKeyRoots, r)
+    }
+    r = r + usize.ONE
+  }
+
+  let mut extOther = List<usize>.make()
+  r = usize.ZERO
+  while r < existingRoots.length {
+    let mut span = Span.make(usize.ZERO, usize.ZERO)
+    let kind = buildRootKind(Bytes.asSlice(&existingRoots[r].key), &mut span)
+    if kind == 10 {
+      if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(existing, r) {
+        extIndex = run BuildRecord.decodePackageIndex(Bytes.asSlice(&ans))
+      }
+    } else {
+      let key = Bytes.asSlice(&existingRoots[r].key)
+      let mut dup = false
+      let mut hit = InternIndex.first(&incKeys, InternIndex.hashBytes(0, key))
+      while hit != usize.MAX {
+        if same(Bytes.asSlice(&incomingRoots[List<usize>.get(&incKeyRoots, hit)].key), key) {
+          dup = true
+          break
+        }
+        hit = InternIndex.after(&incKeys, hit)
+      }
+      if !dup {
+        run List<usize>.append(&mut extOther, r)
+      }
+    }
+    r = r + usize.ONE
+  }
+
+  let mut merged = match move incIndex {
+    Option<BuildRecord.PackageDefinitionIndex>.Some {value} => move value
+    Option<BuildRecord.PackageDefinitionIndex>.None => {
+      return run CacheImage.copy(existing)
+    }
+  }
+  let mut seenExact = InternIndex.make()
+  let mut idxAt = usize.ZERO
+  while idxAt < List<BuildRecord.PackageEntry>.length(&merged.entries) {
+    let exact = List<BuildRecord.PackageEntry>.asSlice(&merged.entries)[idxAt].exact
+    run InternIndex.record(&mut seenExact, digestHash(exact))
+    idxAt = idxAt + usize.ONE
+  }
+  if let Option<BuildRecord.PackageDefinitionIndex>.Some {value: rawOlder} = move extIndex {
+    let mut older = move rawOlder
+    if older.observing == merged.observing && older.patterns == merged.patterns {
+      while List<BuildRecord.PackageEntry>.length(&older.entries) > usize.ZERO {
+        let pe = List<BuildRecord.PackageEntry>.remove(&mut older.entries, usize.ZERO)
+        let curEntries = List<BuildRecord.PackageEntry>.asSlice(&merged.entries)
+        let mut dup = false
+        let mut hit = InternIndex.first(&seenExact, digestHash(pe.exact))
+        while hit != usize.MAX {
+          if ContentHash.equals(curEntries[hit].exact, pe.exact) {
+            dup = true
+            break
+          }
+          hit = InternIndex.after(&seenExact, hit)
+        }
+        if !dup {
+          run InternIndex.record(&mut seenExact, digestHash(pe.exact))
+          run List<BuildRecord.PackageEntry>.append(&mut merged.entries, move pe)
+        }
+      }
+    }
+  }
+
+  let mut merge = Merge.make()
+  if List<usize>.length(&extOther) > usize.ZERO {
+    run Merge.add(&mut merge, existing, List<usize>.asSlice(&extOther))
+  }
+  if List<usize>.length(&incOther) > usize.ZERO {
+    run Merge.add(&mut merge, incoming, List<usize>.asSlice(&incOther))
+  }
+  let mut out = Merge.finish(move merge)
+  let indexNode = run CacheImage.addNode(&mut out, &[])
+  run List<CacheImage.Root>.append(
+    &mut out.roots,
+    CacheImage.makeRoot(run packageIndexKey(pkgKey), indexNode, run BuildRecord.encodePackageIndex(&merged)),
+  )
+  return move out
+}

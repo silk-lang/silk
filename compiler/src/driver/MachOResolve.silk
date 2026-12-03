@@ -16,6 +16,9 @@ import silk.collections.bytes {Bytes}
 import silk.collections.list {List}
 import silk.collections.slice {Slice}
 import silk.core.effect {Effect}
+import silk.core.order {Order, Ordering}
+import silk.core.ownership {Copy}
+import silk.core.result {Result}
 import silk.crypto.sha2 {Sha256}
 import silk.io.writer {Writer, WriterError}
 import silk.io.writer_native {StderrWriter}
@@ -24,6 +27,32 @@ import silk.num.u32
 import silk.num.u64
 import silk.num.usize
 import silk.system.filesystem {FileError, FileSystem, Path}
+
+/// One on-disk native input file read during resolution (object, archive, dylib, or `.tbd`).
+pub struct ResolvedFile {
+  /// Exact raw path read during resolution.
+  pub path: Bytes,
+  /// SHA-256 content digest observed when read.
+  pub digest: [u8; 32],
+}
+
+/// Complete on-disk file and negative-probe provenance of a native Mach-O link resolution.
+pub struct NativeManifest {
+  /// Ordered unique files read during resolution.
+  pub resolvedFiles: List<ResolvedFile>,
+  /// Ordered unique candidate paths probed with `exists == false` during `-L`/`-F`/reexport search.
+  pub absentProbes: List<Bytes>,
+}
+
+impl NativeManifest {
+  /// Creates an empty native resolution manifest.
+  pub fn empty() -> NativeManifest {
+    return NativeManifest {
+      resolvedFiles: List<ResolvedFile>.make(),
+      absentProbes: List<Bytes>.make(),
+    }
+  }
+}
 
 /// A full-link input with Silk's six canonical sections first and native sections appended.
 pub struct Prepared {
@@ -34,6 +63,56 @@ pub struct Prepared {
   pub fingerprint: ContentHash,
   /// Native identity plus resolution-relevant Silk symbol shape, excluding Silk bodies.
   pub resolutionFingerprint: ContentHash,
+  /// On-disk files read and negative search probes observed during resolution.
+  pub manifest: NativeManifest,
+}
+
+struct ManifestBuilder {
+  files: List<ResolvedFile>,
+  fileIndex: InternIndex,
+  probes: List<Bytes>,
+  probeIndex: InternIndex,
+}
+
+impl ManifestBuilder {
+  fn make() -> Self {
+    return Self {
+      files: List<ResolvedFile>.make(),
+      fileIndex: InternIndex.make(),
+      probes: List<Bytes>.make(),
+      probeIndex: InternIndex.make(),
+    }
+  }
+
+  effect fn recordFile(self: &mut Self, path: &[u8], digest: [u8; 32]) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    let h = InternIndex.hashBytes(0, path)
+    let entries = List<ResolvedFile>.asSlice(&self.files)
+    let mut at = InternIndex.first(&self.fileIndex, h)
+    while at != usize.MAX {
+      if same(Bytes.asSlice(&entries[at].path), path) { return () }
+      at = InternIndex.after(&self.fileIndex, at)
+    }
+    run List<ResolvedFile>.append(&mut self.files, ResolvedFile {path: run Bytes.copy(path), digest: digest})
+    run InternIndex.record(&mut self.fileIndex, h)
+  }
+
+  effect fn recordAbsentProbe(self: &mut Self, path: &[u8]) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    let h = InternIndex.hashBytes(0, path)
+    let entries = List<Bytes>.asSlice(&self.probes)
+    let mut at = InternIndex.first(&self.probeIndex, h)
+    while at != usize.MAX {
+      if same(Bytes.asSlice(&entries[at]), path) { return () }
+      at = InternIndex.after(&self.probeIndex, at)
+    }
+    run List<Bytes>.append(&mut self.probes, run Bytes.copy(path))
+    run InternIndex.record(&mut self.probeIndex, h)
+  }
+
+  fn finish(self: Self) -> NativeManifest {
+    return NativeManifest {resolvedFiles: move self.files, absentProbes: move self.probes}
+  }
 }
 
 struct LazyArchive {
@@ -42,6 +121,20 @@ struct LazyArchive {
   archive: MachOArchive.Archive,
   selected: Bytes,
 }
+
+struct ArchiveEntryRef {
+  archive: usize,
+  entry: usize,
+  member: usize,
+}
+impl Copy for ArchiveEntryRef {}
+
+fn compareArchiveEntryRef(a: &ArchiveEntryRef, b: &ArchiveEntryRef) -> Ordering {
+  if a.archive < b.archive { return Ordering.Less }
+  if a.archive > b.archive { return Ordering.Greater }
+  return Order.compare(&a.entry, &b.entry)
+}
+impl Order for ArchiveEntryRef { compare: compareArchiveEntryRef }
 
 struct DynamicRequest {
   name: Bytes,
@@ -58,13 +151,133 @@ fn hashBytes(hash: &mut Stream, bytes: &[u8]) -> () {
   ContentHash.append(&mut hash.*, bytes)
 }
 
-effect fn read(path: &[u8], hash: &mut Stream) -> Bytes
+/// Computes a deterministic fingerprint over declared native inputs and `sdkRoot` without disk I/O.
+pub fn fingerprintDeclaredInputs(inputs: &[NativeLinkInput], sdkRoot: &[u8]) -> ContentHash {
+  let mut h = ContentHash.stream()
+  hashBytes(&mut h, sdkRoot)
+  ContentHash.appendWord(&mut h, usize.toU64(inputs.length), 8)
+  let mut i = usize.ZERO
+  while i < inputs.length {
+    match &inputs[i] {
+      NativeLinkInput.SearchPath {path} => {
+        ContentHash.appendByte(&mut h, 1)
+        hashBytes(&mut h, Path.rawBytes(&path))
+      }
+      NativeLinkInput.FrameworkSearchPath {path} => {
+        ContentHash.appendByte(&mut h, 2)
+        hashBytes(&mut h, Path.rawBytes(&path))
+      }
+      NativeLinkInput.RPath {value} => {
+        ContentHash.appendByte(&mut h, 3)
+        hashBytes(&mut h, Bytes.asSlice(&value))
+      }
+      NativeLinkInput.Object {path, memberName} => {
+        ContentHash.appendByte(&mut h, 4)
+        hashBytes(&mut h, Path.rawBytes(&path))
+        hashBytes(&mut h, Bytes.asSlice(&memberName))
+      }
+      NativeLinkInput.StaticArchive {path} => {
+        ContentHash.appendByte(&mut h, 5)
+        hashBytes(&mut h, Path.rawBytes(&path))
+      }
+      NativeLinkInput.Library {name, linkage, weak, needed, entry} => {
+        ContentHash.appendByte(&mut h, 6)
+        hashBytes(&mut h, Bytes.asSlice(&name))
+        ContentHash.appendByte(&mut h, if linkage == Linkage.Static { 1 } else { 0 })
+        ContentHash.appendByte(&mut h, if weak { 1 } else { 0 })
+        ContentHash.appendByte(&mut h, if needed { 1 } else { 0 })
+        hashBytes(&mut h, Bytes.asSlice(&entry))
+      }
+      NativeLinkInput.Framework {name, weak, needed, entry} => {
+        ContentHash.appendByte(&mut h, 7)
+        hashBytes(&mut h, Bytes.asSlice(&name))
+        ContentHash.appendByte(&mut h, if weak { 1 } else { 0 })
+        ContentHash.appendByte(&mut h, if needed { 1 } else { 0 })
+        hashBytes(&mut h, Bytes.asSlice(&entry))
+      }
+      NativeLinkInput.LinkerScript {entry, ..} => {
+        ContentHash.appendByte(&mut h, 8)
+        hashBytes(&mut h, Bytes.asSlice(&entry))
+      }
+      NativeLinkInput.Sources {entry, ..} => {
+        ContentHash.appendByte(&mut h, 9)
+        hashBytes(&mut h, Bytes.asSlice(&entry))
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move h)
+}
+
+/// Validates that every recorded negative probe is still absent and every resolved native file
+/// still matches its recorded SHA-256 digest on disk.
+pub effect fn verifyManifest(manifest: &NativeManifest) -> bool
+! OutOfMemoryError ? &mut Allocator | &mut FileSystem {
+  let probes = List<Bytes>.asSlice(&manifest.absentProbes)
+  let mut i = usize.ZERO
+  while i < probes.length {
+    let pathRes = move run Effect.result(Path.fromBytes(Bytes.asSlice(&probes[i])))
+    let file = match move pathRes {
+      Result<Path, FileError | OutOfMemoryError>.Success {value} => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure {error} => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        FileError ignored => {
+          drop ignored
+          return false
+        }
+      }
+    }
+    let existsRes = run Effect.result(FileSystem.exists(&file))
+    let present = match move existsRes {
+      Result<bool, FileError>.Success {value} => value
+      Result<bool, FileError>.Failure {error} => {
+        drop error
+        return false
+      }
+    }
+    if present { return false }
+    i = i + usize.ONE
+  }
+  let files = List<ResolvedFile>.asSlice(&manifest.resolvedFiles)
+  i = usize.ZERO
+  while i < files.length {
+    let pathRes = move run Effect.result(Path.fromBytes(Bytes.asSlice(&files[i].path)))
+    let file = match move pathRes {
+      Result<Path, FileError | OutOfMemoryError>.Success {value} => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure {error} => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        FileError ignored => {
+          drop ignored
+          return false
+        }
+      }
+    }
+    let readRes = move run Effect.result(FileSystem.readFile(&file))
+    let bytes = match move readRes {
+      Result<Bytes, FileError | OutOfMemoryError>.Success {value} => move value
+      Result<Bytes, FileError | OutOfMemoryError>.Failure {error} => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        FileError ignored => {
+          drop ignored
+          return false
+        }
+      }
+    }
+    let digest = Sha256.hash(Bytes.asSlice(&bytes))
+    if !same(&digest, &files[i].digest) { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn read(path: &[u8], hash: &mut Stream, manifest: &mut ManifestBuilder) -> Bytes
 ! FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let file = run Path.fromBytes(path)
   let bytes = run FileSystem.readFile(&file)
   hashBytes(&mut hash.*, path)
   let digest = Sha256.hash(Bytes.asSlice(&bytes))
   ContentHash.append(&mut hash.*, &digest)
+  run manifest.recordFile(path, digest)
   return move bytes
 }
 
@@ -82,7 +295,7 @@ effect fn joined(root: &[u8], suffix: &[u8]) -> Bytes ! OutOfMemoryError ? &mut 
 }
 
 // One search directory is exhausted before trying the next, so user paths win over the SDK.
-effect fn search(name: &[u8], framework: bool, paths: &[Bytes]) -> Bytes
+effect fn search(name: &[u8], framework: bool, paths: &[Bytes], manifest: &mut ManifestBuilder) -> Bytes
 ! LinkError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut stem = Bytes.make()
   if framework {
@@ -99,15 +312,17 @@ effect fn search(name: &[u8], framework: bool, paths: &[Bytes]) -> Bytes
     let mut stub = run Bytes.copy(Bytes.asSlice(&base))
     run Bytes.append(&mut stub, b".tbd")
     if run exists(Bytes.asSlice(&stub)) { return move stub }
+    run manifest.recordAbsentProbe(Bytes.asSlice(&stub))
     let mut binary = run Bytes.copy(Bytes.asSlice(&base))
     if !framework { run Bytes.append(&mut binary, b".dylib") }
     if run exists(Bytes.asSlice(&binary)) { return move binary }
+    run manifest.recordAbsentProbe(Bytes.asSlice(&binary))
     at = at + usize.ONE
   }
   run MachOInput.linkError2(if framework { b"framework not found: " } else { b"library not found: " }, name)
 }
 
-effect fn reexportPath(name: &[u8], sdk: &[u8]) -> Bytes
+effect fn reexportPath(name: &[u8], sdk: &[u8], manifest: &mut ManifestBuilder) -> Bytes
 ! LinkError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   if name.length == usize.ZERO || name[0] != 47 || sdk.length == usize.ZERO {
     run MachOInput.linkError2(b"reexport needs a selected SDK: ", name)
@@ -119,13 +334,15 @@ effect fn reexportPath(name: &[u8], sdk: &[u8]) -> Bytes
   let mut stub = run Bytes.copy(Slice.view<u8>(full, usize.ZERO, length))
   run Bytes.append(&mut stub, b".tbd")
   if run exists(Bytes.asSlice(&stub)) { return move stub }
+  run manifest.recordAbsentProbe(Bytes.asSlice(&stub))
   if run exists(full) { return move binary }
+  run manifest.recordAbsentProbe(full)
   run MachOInput.linkError2(b"reexport not found in selected SDK: ", name)
 }
 
-effect fn library(path: &[u8], hash: &mut Stream) -> TbdLibrary
+effect fn library(path: &[u8], hash: &mut Stream, manifest: &mut ManifestBuilder) -> TbdLibrary
 ! LinkError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
-  let bytes = run read(path, &mut hash.*)
+  let bytes = run read(path, &mut hash.*, &mut manifest.*)
   let b = Bytes.asSlice(&bytes)
   if path.length >= 4 && same(Slice.view<u8>(path, path.length - 4, 4), b".tbd") {
     return run MachOInput.parseTbdV4(b)
@@ -142,7 +359,7 @@ effect fn appendNames(to: &mut List<Bytes>, names: &[Bytes]) -> () ! OutOfMemory
 }
 
 // Iterative per-root traversal gives cycle-safe reexports without consuming dylib ordinals.
-effect fn flatten(lib: &mut TbdLibrary, sdk: &[u8], hash: &mut Stream) -> ()
+effect fn flatten(lib: &mut TbdLibrary, sdk: &[u8], hash: &mut Stream, manifest: &mut ManifestBuilder) -> ()
 ! LinkError | FileError | OutOfMemoryError ? &mut Allocator | &mut FileSystem {
   let mut pending = List<Bytes>.make()
   run appendNames(&mut pending, List<Bytes>.asSlice(&lib.reexports))
@@ -154,8 +371,8 @@ effect fn flatten(lib: &mut TbdLibrary, sdk: &[u8], hash: &mut Stream) -> ()
     at = at + usize.ONE
     if MachOTapi.contains(List<Bytes>.asSlice(&visited), name) { continue }
     run MachOTapi.appendUnique(&mut visited, name)
-    let path = run reexportPath(name, sdk)
-    let mut child = run library(Bytes.asSlice(&path), &mut hash.*)
+    let path = run reexportPath(name, sdk, &mut manifest.*)
+    let mut child = run library(Bytes.asSlice(&path), &mut hash.*, &mut manifest.*)
     run lib.addExports(List<Bytes>.asSlice(&child.exports))
     run appendNames(&mut lib.weakExports, List<Bytes>.asSlice(&child.weakExports))
     run appendNames(&mut lib.threadLocalExports, List<Bytes>.asSlice(&child.threadLocalExports))
@@ -267,6 +484,7 @@ impl SymbolNames {
 struct References {
   symbols: SymbolNames,
   strong: List<bool>,
+  strongQueue: List<usize>,
 }
 
 effect fn reference(refs: &mut References, weak: &SymbolNames, name: &[u8]) -> ()
@@ -275,8 +493,10 @@ effect fn reference(refs: &mut References, weak: &SymbolNames, name: &[u8]) -> (
   let strong = weak.find(name) == usize.MAX
   if at == List<bool>.length(&refs.strong) {
     run List<bool>.append(&mut refs.strong, strong)
-  } else if strong {
+    if strong { run List<usize>.append(&mut refs.strongQueue, at) }
+  } else if strong && !List<bool>.get(&refs.strong, at) {
     List<bool>.set(&mut refs.strong, at, true)
+    run List<usize>.append(&mut refs.strongQueue, at)
   }
 }
 
@@ -425,51 +645,97 @@ effect fn options(unit: &InputUnit, start: &mut usize, requests: &mut List<Dynam
 effect fn applyPrevious(dylibs: &mut List<TbdLibrary>, deployment: u32) -> ()
 ! OutOfMemoryError ? &mut Allocator {
   let count = List<TbdLibrary>.length(&dylibs.*)
+  let mut dylibIdx = InternIndex.make()
+  let mut dylibIdxTargets = List<usize>.make()
   let mut i = usize.ZERO
   while i < count {
-    while List<MachOTapi.Previous>.length(&List<TbdLibrary>.asSlice(&dylibs.*)[i].previous) != usize.ZERO {
-      let lib = &mut List<TbdLibrary>.asMutSlice(&mut dylibs.*)[i]
-      let d = List<MachOTapi.Previous>.remove(&mut lib.previous, usize.ZERO)
+    let name = Bytes.asSlice(&List<TbdLibrary>.asSlice(&dylibs.*)[i].installName)
+    run InternIndex.record(&mut dylibIdx, InternIndex.hashBytes(0, name))
+    run List<usize>.append(&mut dylibIdxTargets, i)
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < count {
+    let prevCount = List<MachOTapi.Previous>.length(&List<TbdLibrary>.asSlice(&dylibs.*)[i].previous)
+    if prevCount == usize.ZERO {
+      i = i + usize.ONE
+      continue
+    }
+    let prevList = Intrinsic.replace(
+      List<TbdLibrary>.asMutSlice(&mut dylibs.*)[i].previous,
+      List<MachOTapi.Previous>.make(),
+    )
+    let directives = List<MachOTapi.Previous>.asSlice(&prevList)
+    let mut movedNames = SymbolNames.make()
+    let mut anyMoved = false
+    let mut p = usize.ZERO
+    while p < directives.length {
+      let d = &directives[p]
       if deployment >= d.start && deployment < d.end {
-        let origin = &mut List<TbdLibrary>.asMutSlice(&mut dylibs.*)[i]
         if Bytes.length(&d.symbol) == usize.ZERO {
+          let origin = &mut List<TbdLibrary>.asMutSlice(&mut dylibs.*)[i]
           origin.installName = run Bytes.copy(Bytes.asSlice(&d.installName))
           if d.hasCompatibilityVersion { origin.compatibilityVersion = d.compatibilityVersion }
+          run InternIndex.record(&mut dylibIdx, InternIndex.hashBytes(0, Bytes.asSlice(&d.installName)))
+          run List<usize>.append(&mut dylibIdxTargets, i)
         } else {
-          let mut previous = TbdLibrary.make()
-          previous.installName = run Bytes.copy(Bytes.asSlice(&d.installName))
-          previous.currentVersion = d.currentVersion
-          previous.compatibilityVersion = d.compatibilityVersion
-          previous.weak = origin.weak
-          previous.needed = origin.needed
-          run previous.addExport(Bytes.asSlice(&d.symbol))
-          let mut e = usize.ZERO
-          while e < List<Bytes>.length(&origin.exports) {
-            if same(Bytes.asSlice(&List<Bytes>.asSlice(&origin.exports)[e]), Bytes.asSlice(&d.symbol)) {
-              drop List<Bytes>.remove(&mut origin.exports, e)
-              break
-            }
-            e = e + usize.ONE
-          }
+          let symName = Bytes.asSlice(&d.symbol)
+          let targetInstall = Bytes.asSlice(&d.installName)
+          let originWeak = List<TbdLibrary>.asSlice(&dylibs.*)[i].weak
+          let originNeeded = List<TbdLibrary>.asSlice(&dylibs.*)[i].needed
+          drop run movedNames.add(symName)
+          anyMoved = true
           let loaded = List<TbdLibrary>.asMutSlice(&mut dylibs.*)
           let mut existing = usize.MAX
-          let mut n = usize.ZERO
-          while n < loaded.length {
-            if same(Bytes.asSlice(&loaded[n].installName), Bytes.asSlice(&d.installName)) {
-              existing = n
+          let mut probe = InternIndex.first(&dylibIdx, InternIndex.hashBytes(0, targetInstall))
+          let targets = List<usize>.asSlice(&dylibIdxTargets)
+          while probe != usize.MAX {
+            let candidate = targets[probe]
+            if same(Bytes.asSlice(&loaded[candidate].installName), targetInstall) {
+              existing = candidate
               break
             }
-            n = n + usize.ONE
+            probe = InternIndex.after(&dylibIdx, probe)
           }
           if existing == usize.MAX {
-            run previous.rebuildIndex()
+            let mut previous = TbdLibrary.make()
+            previous.installName = run Bytes.copy(targetInstall)
+            previous.currentVersion = d.currentVersion
+            previous.compatibilityVersion = d.compatibilityVersion
+            previous.weak = originWeak
+            previous.needed = originNeeded
+            run previous.addExport(symName)
+            let newIdx = List<TbdLibrary>.length(&dylibs.*)
             run List<TbdLibrary>.append(&mut dylibs.*, move previous)
+            run InternIndex.record(&mut dylibIdx, InternIndex.hashBytes(0, targetInstall))
+            run List<usize>.append(&mut dylibIdxTargets, newIdx)
           } else {
-            run MachOTapi.appendUnique(&mut loaded[existing].exports, Bytes.asSlice(&d.symbol))
-            loaded[existing].weak = loaded[existing].weak && previous.weak
-            loaded[existing].needed = loaded[existing].needed || previous.needed
+            run loaded[existing].addExport(symName)
+            loaded[existing].weak = loaded[existing].weak && originWeak
+            loaded[existing].needed = loaded[existing].needed || originNeeded
           }
         }
+      }
+      p = p + usize.ONE
+    }
+    if anyMoved {
+      let origin = &mut List<TbdLibrary>.asMutSlice(&mut dylibs.*)[i]
+      let expLen = List<Bytes>.length(&origin.exports)
+      let mut write = usize.ZERO
+      let mut read = usize.ZERO
+      while read < expLen {
+        let mut exports = List<Bytes>.asMutSlice(&mut origin.exports)
+        if movedNames.find(Bytes.asSlice(&exports[read])) == usize.MAX {
+          if write != read {
+            let kept = Intrinsic.replace(exports[read], Bytes.make())
+            exports[write] = move kept
+          }
+          write = write + usize.ONE
+        }
+        read = read + usize.ONE
+      }
+      if write != expLen {
+        List<Bytes>.truncate(&mut origin.exports, write)
       }
     }
     i = i + usize.ONE
@@ -487,6 +753,7 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
 ! LinkError | FileError | OutOfMemoryError | WriterError ? &mut Allocator | &mut FileSystem {
   let mut unit = move silk
   let mut hash = ContentHash.stream()
+  let mut manifest = ManifestBuilder.make()
   hashBytes(&mut hash, sdkRoot)
   let mut libraries = List<Bytes>.make()
   let mut frameworks = List<Bytes>.make()
@@ -521,14 +788,18 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
     run List<Bytes>.append(&mut frameworks, run joined(sdkRoot, b"Library/Frameworks"))
   }
   let mut mixed = false
-  let mut refs = References {symbols: SymbolNames.make(), strong: List<bool>.make()}
+  let mut refs = References {
+    symbols: SymbolNames.make(),
+    strong: List<bool>.make(),
+    strongQueue: List<usize>.make(),
+  }
   let mut tracking = false
   i = usize.ZERO
   while i < inputs.length {
     match &inputs[i] {
       NativeLinkInput.Object {path, ..} => {
         hashBytes(&mut hash, b"object")
-        let bytes = run read(Path.rawBytes(&path), &mut hash)
+        let bytes = run read(Path.rawBytes(&path), &mut hash, &mut manifest)
         let native = run MachONative.parseRelocatable(Bytes.asSlice(&bytes))
         run warnMinos(native.minos, deployment, Path.rawBytes(&path))
         if !tracking && (List<Bytes>.length(&unit.weakRefs) != usize.ZERO
@@ -542,7 +813,7 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
       }
       NativeLinkInput.StaticArchive {path} => {
         hashBytes(&mut hash, b"archive")
-        let bytes = run read(Path.rawBytes(&path), &mut hash)
+        let bytes = run read(Path.rawBytes(&path), &mut hash, &mut manifest)
         let archive = run MachOArchive.parseArchive(Bytes.asSlice(&bytes))
         let selected = run Bytes.zeroed(List<MachOArchive.Member>.length(&archive.members))
         run List<LazyArchive>.append(&mut archives, LazyArchive {
@@ -572,48 +843,82 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
   if mixed { run MachOUnwind.appendSilkRecords(&mut unit) }
   let mut optionAt = usize.ZERO
   run options(&unit, &mut optionAt, &mut requests)
-  let mut changed = List<LazyArchive>.length(&archives) != usize.ZERO
+  let hasArchives = List<LazyArchive>.length(&archives) != usize.ZERO
   let mut definitions = SymbolNames.make()
-  if changed {
+  if hasArchives {
     if !tracking {
       run recordReferences(&mut refs, &unit)
       tracking = true
     }
     run recordDefinitions(&mut definitions, &unit)
-  }
-  while changed {
-    changed = false
-    // Newly referenced names become eligible on the next pass, from the first archive.
-    let generation = List<Bytes>.length(&refs.symbols.names)
-    let lazy = List<LazyArchive>.asMutSlice(&mut archives)
+    // Index all archive symbol entries once; process only newly strong references per generation
+    // in exact `(archive, entry)` order.
+    let mut archiveRefs = List<ArchiveEntryRef>.make()
+    let mut archiveSymIdx = InternIndex.make()
+    let lazyRead = List<LazyArchive>.asSlice(&archives)
     let mut a = usize.ZERO
-    while a < lazy.length {
-      let entries = List<MachOArchive.IndexEntry>.asSlice(&lazy[a].archive.symbols)
+    while a < lazyRead.length {
+      let entries = List<MachOArchive.IndexEntry>.asSlice(&lazyRead[a].archive.symbols)
+      let memberCount = Bytes.length(&lazyRead[a].selected)
       let mut e = usize.ZERO
       while e < entries.length {
-        let name = Bytes.asSlice(&entries[e].symbol)
         let member = entries[e].member
-        if member >= Bytes.length(&lazy[a].selected) { run MachOInput.linkError(b"archive index member exceeds archive") }
-        let ref = refs.symbols.find(name)
-        if ref < generation && List<bool>.get(&refs.strong, ref)
-          && Bytes.asSlice(&lazy[a].selected)[member] == 0
-          && definitions.find(name) == usize.MAX {
-          let members = List<MachOArchive.Member>.asSlice(&lazy[a].archive.members)
-          let m = &members[member]
-          let native = run MachONative.parseRelocatable(Slice.view<u8>(Bytes.asSlice(&lazy[a].bytes), m.offset, m.size))
-          run warnMinos(native.minos, deployment, Bytes.asSlice(&lazy[a].path))
-          ContentHash.appendWord(&mut hash, usize.toU64(member), 8)
-          let mut selected = Bytes.asMutSlice(&mut lazy[a].selected)
-          selected[member] = 1
-          run recordDefinitions(&mut definitions, &native)
-          run recordReferences(&mut refs, &native)
-          run appendUnit(&mut unit, move native)
-          run options(&unit, &mut optionAt, &mut requests)
-          changed = true
-        }
+        if member >= memberCount { run MachOInput.linkError(b"archive index member exceeds archive") }
+        run List<ArchiveEntryRef>.append(&mut archiveRefs, ArchiveEntryRef {archive: a, entry: e, member: member})
+        run InternIndex.record(&mut archiveSymIdx, InternIndex.hashBytes(0, Bytes.asSlice(&entries[e].symbol)))
         e = e + usize.ONE
       }
       a = a + usize.ONE
+    }
+    let archiveRefSlice = List<ArchiveEntryRef>.asSlice(&archiveRefs)
+    let mut candidates = List<ArchiveEntryRef>.make()
+    let mut queueStart = usize.ZERO
+    while queueStart < List<usize>.length(&refs.strongQueue) {
+      let queueEnd = List<usize>.length(&refs.strongQueue)
+      List<ArchiveEntryRef>.clear(&mut candidates)
+      let mut q = queueStart
+      while q < queueEnd {
+        let symIdx = List<usize>.get(&refs.strongQueue, q)
+        let name = Bytes.asSlice(&List<Bytes>.asSlice(&refs.symbols.names)[symIdx])
+        if definitions.find(name) == usize.MAX {
+          let mut slot = InternIndex.first(&archiveSymIdx, InternIndex.hashBytes(0, name))
+          while slot != usize.MAX {
+            let entryRef = archiveRefSlice[slot]
+            let symEntry = &List<MachOArchive.IndexEntry>.asSlice(&List<LazyArchive>.asSlice(&archives)[entryRef.archive].archive.symbols)[entryRef.entry]
+            if same(Bytes.asSlice(&symEntry.symbol), name) {
+              run List<ArchiveEntryRef>.append(&mut candidates, entryRef)
+            }
+            slot = InternIndex.after(&archiveSymIdx, slot)
+          }
+        }
+        q = q + usize.ONE
+      }
+      queueStart = queueEnd
+      if List<ArchiveEntryRef>.length(&candidates) == usize.ZERO { continue }
+      run List<ArchiveEntryRef>.sort(&mut candidates)
+      let candSlice = List<ArchiveEntryRef>.asSlice(&candidates)
+      let mut ci = usize.ZERO
+      while ci < candSlice.length {
+        let c = candSlice[ci]
+        let lazy = List<LazyArchive>.asMutSlice(&mut archives)
+        if Bytes.asSlice(&lazy[c.archive].selected)[c.member] == 0 {
+          let name = Bytes.asSlice(&List<MachOArchive.IndexEntry>.asSlice(&lazy[c.archive].archive.symbols)[c.entry].symbol)
+          if definitions.find(name) == usize.MAX {
+            let members = List<MachOArchive.Member>.asSlice(&lazy[c.archive].archive.members)
+            let m = &members[c.member]
+            let native = run MachONative.parseRelocatable(Slice.view<u8>(Bytes.asSlice(&lazy[c.archive].bytes), m.offset, m.size))
+            run warnMinos(native.minos, deployment, Bytes.asSlice(&lazy[c.archive].path))
+            ContentHash.appendWord(&mut hash, usize.toU64(c.member), 8)
+            let mut selected = Bytes.asMutSlice(&mut lazy[c.archive].selected)
+            selected[c.member] = 1
+            run recordDefinitions(&mut definitions, &native)
+            run recordReferences(&mut refs, &native)
+            run appendUnit(&mut unit, move native)
+            run options(&unit, &mut optionAt, &mut requests)
+          }
+        }
+        ci = ci + usize.ONE
+      }
     }
   }
   if tracking { unit.weakRefs = run takeWeakReferences(&mut refs) }
@@ -624,8 +929,8 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
   let system = if sdkRoot.length == usize.ZERO {
     run MachOInput.builtinLibSystem()
   } else {
-    let path = run search(b"System", false, List<Bytes>.asSlice(&libraries))
-    run library(Bytes.asSlice(&path), &mut hash)
+    let path = run search(b"System", false, List<Bytes>.asSlice(&libraries), &mut manifest)
+    run library(Bytes.asSlice(&path), &mut hash, &mut manifest)
   }
   run List<TbdLibrary>.append(&mut dylibs, move system)
   i = usize.ZERO
@@ -640,8 +945,8 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
       && (same(Bytes.asSlice(&req.name), b"System") || same(Bytes.asSlice(&req.name), b"System.B")) {
       run MachOInput.builtinLibSystem()
     } else {
-      let path = run search(Bytes.asSlice(&req.name), req.framework, paths)
-      run library(Bytes.asSlice(&path), &mut hash)
+      let path = run search(Bytes.asSlice(&req.name), req.framework, paths, &mut manifest)
+      run library(Bytes.asSlice(&path), &mut hash, &mut manifest)
     }
     lib.weak = req.weak
     lib.needed = req.needed
@@ -670,7 +975,7 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
     if loaded.length > usize.ONE {
       run List<usize>.append(&mut originals, List<Bytes>.length(&loaded[i].exports))
     }
-    run flatten(&mut loaded[i], sdkRoot, &mut hash)
+    run flatten(&mut loaded[i], sdkRoot, &mut hash, &mut manifest)
     i = i + usize.ONE
   }
   if loaded.length > usize.ONE {
@@ -704,5 +1009,6 @@ pub effect fn prepare(silk: InputUnit, inputs: &[NativeLinkInput], sdkRoot: &[u8
   return Prepared {
     unit: move normalized, dylibs: move dylibs, rpaths: move rpaths,
     fingerprint: fingerprint, resolutionFingerprint: ContentHash.finish(move shape),
+    manifest: manifest.finish(),
   }
 }
