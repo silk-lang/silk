@@ -1,0 +1,997 @@
+//! C23 constant expression evaluator (`CE-1`–`CE-6`) over `c.ConstVal`, `c.Int128`, `c.Type`,
+//! and `c.Layout`.
+//!
+//! Provides:
+//! - Decimal and hexadecimal floating-literal value parsing (`parseFloatSpelling`) respecting
+//!   C23 digit separators (`'`) and `FENV_ROUND` rounding.
+//! - Deep `ConstVal` cloning, recursive zero-value construction (for `{}` and default zero init),
+//!   and deterministic 128-bit `constValDigest` (for `constexpr` §4.3 `DeclCache` identity).
+//! - Exact 128-bit integer, `FENV_ROUND`-aware IEEE 754 floating-point, and pointer-addend
+//!   constant folding for unary, binary, and cast operations with overflow and div-by-zero
+//!   detection.
+
+import c.ConstVal as CV { ConstAddress, ConstVal, FloatBinOp, RoundMode }
+import c.Diag { DiagCode }
+import c.Int128 { I128, U128 }
+import c.Layout as Layout
+import c.Literal { FloatLiteralInfo, FloatRadix, FloatSuffix }
+import c.PragmaState { StdcRoundMode }
+import c.Type { ArrayKind, FieldSpec, ScalarKind, TagKind, TypeArena, TypeId, TypeKind }
+import c.TypedTree { BinaryOpKind, UnaryOpKind }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash, Stream as HashStream }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f64
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Outcome of folding one constant expression operation.
+pub union ConstEvalOutcome {
+  Value {
+    pub val: ConstVal,
+  },
+  Error {
+    pub code: DiagCode,
+  },
+  NotConstant,
+}
+
+/// Maps `PragmaState.StdcRoundMode` to `ConstVal.RoundMode`.
+pub fn roundModeFromStdc(m: StdcRoundMode) -> RoundMode {
+  return match m {
+    StdcRoundMode.Dynamic => RoundMode.Dynamic
+    StdcRoundMode.Downward => RoundMode.Downward
+    StdcRoundMode.ToNearest => RoundMode.Tonearest
+    StdcRoundMode.ToNearestFromZero => RoundMode.TonearestFromZero
+    StdcRoundMode.TowardZero => RoundMode.TowardZero
+    StdcRoundMode.Upward => RoundMode.Upward
+  }
+}
+
+/// Deep-clones a `ConstVal` (including recursive `Aggregate` elements and `Address` symbol names).
+pub effect fn cloneConstVal(v: &ConstVal) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match &v.* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, ty } => ConstVal.Int {
+      signedVal: signedVal,
+      unsignedVal: unsignedVal,
+      isSigned: isSigned,
+      ty: ty,
+    }
+    ConstVal.Float { value, bits, isFloat32, ty } => ConstVal.Float {
+      value: value,
+      bits: bits,
+      isFloat32: isFloat32,
+      ty: ty,
+    }
+    ConstVal.NullPtr { ty } => ConstVal.NullPtr { ty: ty }
+    ConstVal.Address { addr, ty } => ConstVal.Address {
+      addr: ConstAddress {
+        symbolId: addr.symbolId,
+        symbolName: run Bytes.copy(Bytes.asSlice(&addr.symbolName)),
+        byteAddend: addr.byteAddend,
+        isFunction: addr.isFunction,
+      },
+      ty: ty,
+    }
+    ConstVal.Aggregate { elements, activeUnionMember, isUnion, ty } => {
+      let s = List<ConstVal>.asSlice(&elements)
+      let mut out = run List<ConstVal>.makeWithCapacity(s.length)
+      let mut i = usize.ZERO
+      while i < s.length {
+        run List<ConstVal>.append(&mut out, run cloneConstVal(&s[i]))
+        i = i + usize.ONE
+      }
+      ConstVal.Aggregate {
+        elements: move out,
+        activeUnionMember: activeUnionMember,
+        isUnion: isUnion,
+        ty: ty,
+      }
+    }
+  }
+}
+
+/// Builds a default zero-initialized `ConstVal` for `ty` (`IN-5`, `IN-6`).
+pub effect fn zeroConstVal(
+  arena: &TypeArena,
+  ty: TypeId,
+  target: &CTarget,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let base = arena.unqualified(ty)
+  if !base.isValid() {
+    return ConstVal.fromSigned(I128.zero(), arena.intType())
+  }
+  let node = arena.node(base)
+  if node.kind == TypeKind.Atomic {
+    return run zeroConstVal(arena, node.inner, target)
+  }
+  if arena.isPointer(base) || arena.isNullPtrT(base) {
+    return ConstVal.nullPtr(base)
+  }
+  if arena.isFloating(base) {
+    let isF32 = node.kind == TypeKind.Scalar && node.scalar == ScalarKind.Float
+    return ConstVal.fromFloat(0.0, isF32, base)
+  }
+  if arena.isInteger(base) {
+    let isSigned = arena.isSignedInteger(base, target)
+    if isSigned {
+      return ConstVal.fromSigned(I128.zero(), base)
+    }
+    return ConstVal.fromUnsigned(U128.zero(), base)
+  }
+  if node.kind == TypeKind.Array {
+    let mut elems = List<ConstVal>.make()
+    if node.arrayKind == ArrayKind.Constant && node.arrayLen <= 4096 {
+      let count = u64.toUsize(node.arrayLen)
+      let mut i = usize.ZERO
+      while i < count {
+        run List<ConstVal>.append(&mut elems, run zeroConstVal(arena, node.inner, target))
+        i = i + usize.ONE
+      }
+    }
+    return ConstVal.Aggregate {
+      elements: move elems,
+      activeUnionMember: -1,
+      isUnion: false,
+      ty: base,
+    }
+  }
+  if node.kind == TypeKind.Tag {
+    let rec = arena.tagRecord(node.tag)
+    if rec.kind == TagKind.Enum {
+      let isSigned = arena.isSignedInteger(base, target)
+      if isSigned {
+        return ConstVal.fromSigned(I128.zero(), base)
+      }
+      return ConstVal.fromUnsigned(U128.zero(), base)
+    }
+    let fields = List<FieldSpec>.asSlice(&rec.fields)
+    let mut elems = List<ConstVal>.make()
+    let isUnion = rec.kind == TagKind.Union
+    let mut i = usize.ZERO
+    while i < fields.length {
+      run List<ConstVal>.append(&mut elems, run zeroConstVal(arena, fields[i].ty, target))
+      i = i + usize.ONE
+    }
+    return ConstVal.Aggregate {
+      elements: move elems,
+      activeUnionMember: if isUnion && fields.length > usize.ZERO { 0 } else { -1 },
+      isUnion: isUnion,
+      ty: base,
+    }
+  }
+  return ConstVal.fromSigned(I128.zero(), base)
+}
+
+/// Computes a deterministic 128-bit digest of a `ConstVal` (for `constexpr` §4.3 cache identity).
+pub fn constValDigest(v: &ConstVal) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  appendConstValHash(&mut stream, v)
+  return ContentHash.finish(move stream)
+}
+
+fn appendConstValHash(stream: &mut HashStream, v: &ConstVal) -> () {
+  match &v.* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, ty } => {
+      ContentHash.appendByte(&mut stream.*, 1)
+      ContentHash.appendByte(&mut stream.*, if isSigned { 1 } else { 0 })
+      ContentHash.appendWord(&mut stream.*, u32.toU64(ty.index), 4)
+      if isSigned {
+        ContentHash.appendWord(&mut stream.*, signedVal.hi, 8)
+        ContentHash.appendWord(&mut stream.*, signedVal.lo, 8)
+      } else {
+        ContentHash.appendWord(&mut stream.*, unsignedVal.hi, 8)
+        ContentHash.appendWord(&mut stream.*, unsignedVal.lo, 8)
+      }
+    }
+    ConstVal.Float { bits, isFloat32, ty, .. } => {
+      ContentHash.appendByte(&mut stream.*, 2)
+      ContentHash.appendByte(&mut stream.*, if isFloat32 { 1 } else { 0 })
+      ContentHash.appendWord(&mut stream.*, u32.toU64(ty.index), 4)
+      ContentHash.appendWord(&mut stream.*, bits, 8)
+    }
+    ConstVal.NullPtr { ty } => {
+      ContentHash.appendByte(&mut stream.*, 3)
+      ContentHash.appendWord(&mut stream.*, u32.toU64(ty.index), 4)
+    }
+    ConstVal.Address { addr, ty } => {
+      ContentHash.appendByte(&mut stream.*, 4)
+      ContentHash.appendWord(&mut stream.*, u32.toU64(ty.index), 4)
+      ContentHash.appendWord(&mut stream.*, u32.toU64(addr.symbolId), 4)
+      ContentHash.appendWord(&mut stream.*, i64.wrappingToU64(addr.byteAddend), 8)
+      ContentHash.append(&mut stream.*, Bytes.asSlice(&addr.symbolName))
+    }
+    ConstVal.Aggregate { elements, activeUnionMember, isUnion, ty } => {
+      ContentHash.appendByte(&mut stream.*, 5)
+      ContentHash.appendWord(&mut stream.*, u32.toU64(ty.index), 4)
+      ContentHash.appendByte(&mut stream.*, if isUnion { 1 } else { 0 })
+      ContentHash.appendWord(&mut stream.*, i32.wrappingToU64(activeUnionMember), 4)
+      let s = List<ConstVal>.asSlice(&elements)
+      ContentHash.appendWord(&mut stream.*, usize.toU64(s.length), 4)
+      let mut i = usize.ZERO
+      while i < s.length {
+        appendConstValHash(&mut stream.*, &s[i])
+        i = i + usize.ONE
+      }
+    }
+  }
+  return ()
+}
+
+// ---------------------------------------------------------------------------
+// Floating-literal value parser (`LEX-6`, `CE-2`)
+// ---------------------------------------------------------------------------
+
+fn hexDigitVal(b: u8) -> u32 {
+  if b >= 48 && b <= 57 { return u8.toU32(b - 48) }
+  if b >= 97 && b <= 102 { return u8.toU32(b - 97) + 10 }
+  if b >= 65 && b <= 70 { return u8.toU32(b - 65) + 10 }
+  return 255
+}
+
+fn pow10F64(exp: i32) -> f64 {
+  let mut result: f64 = 1.0
+  let mut base: f64 = 10.0
+  let mut e: i32 = if exp < 0 { -exp } else { exp }
+  while e > 0 {
+    if i32.bitAnd(e, 1) != 0 {
+      result = result * base
+    }
+    base = base * base
+    e = e / 2
+  }
+  if exp < 0 {
+    return 1.0 / result
+  }
+  return result
+}
+
+fn pow2F64(exp: i32) -> f64 {
+  let mut result: f64 = 1.0
+  let mut base: f64 = 2.0
+  let mut e: i32 = if exp < 0 { -exp } else { exp }
+  while e > 0 {
+    if i32.bitAnd(e, 1) != 0 {
+      result = result * base
+    }
+    base = base * base
+    e = e / 2
+  }
+  if exp < 0 {
+    return 1.0 / result
+  }
+  return result
+}
+
+/// Parses a validated C floating constant spelling (decimal or hexadecimal, including C23 digit
+/// separators) into IEEE `f64`, rounding to binary32 when `info.suffix == FloatSuffix.Float`.
+pub fn parseFloatSpelling(spelling: &[u8], info: FloatLiteralInfo, mode: RoundMode) -> f64 {
+  let mut i = usize.ZERO
+  let mut val: f64 = 0.0
+  if info.radix == FloatRadix.Hexadecimal {
+    // Skip `0x` / `0X`.
+    if spelling.length >= 2 {
+      i = 2
+    }
+    let mut afterDot = false
+    let mut fracScale: f64 = 1.0
+    while i < spelling.length {
+      let b = spelling[i]
+      if b == 39 {
+        i = i + usize.ONE
+        continue
+      }
+      if b == 46 {
+        afterDot = true
+        i = i + usize.ONE
+        continue
+      }
+      if b == 112 || b == 80 {
+        i = i + usize.ONE
+        break
+      }
+      let d = hexDigitVal(b)
+      if d > 15 {
+        break
+      }
+      let df = u32.toF64(d)
+      if !afterDot {
+        val = val * 16.0 + df
+      } else {
+        fracScale = fracScale * 16.0
+        val = val + df / fracScale
+      }
+      i = i + usize.ONE
+    }
+    let mut expSign: i32 = 1
+    if i < spelling.length && (spelling[i] == 43 || spelling[i] == 45) {
+      if spelling[i] == 45 { expSign = -1 }
+      i = i + usize.ONE
+    }
+    let mut expVal: i32 = 0
+    while i < spelling.length {
+      let b = spelling[i]
+      if b == 39 {
+        i = i + usize.ONE
+        continue
+      }
+      if b >= 48 && b <= 57 {
+        if expVal < 10000 {
+          expVal = expVal * 10 + u8.toI32(b - 48)
+        }
+        i = i + usize.ONE
+      } else {
+        break
+      }
+    }
+    val = val * pow2F64(expSign * expVal)
+  } else {
+    let mut afterDot = false
+    let mut fracScale: f64 = 1.0
+    while i < spelling.length {
+      let b = spelling[i]
+      if b == 39 {
+        i = i + usize.ONE
+        continue
+      }
+      if b == 46 {
+        afterDot = true
+        i = i + usize.ONE
+        continue
+      }
+      if b == 101 || b == 69 {
+        i = i + usize.ONE
+        break
+      }
+      if b >= 48 && b <= 57 {
+        let df = u8.toF64(b - 48)
+        if !afterDot {
+          val = val * 10.0 + df
+        } else {
+          fracScale = fracScale * 10.0
+          val = val + df / fracScale
+        }
+        i = i + usize.ONE
+      } else {
+        break
+      }
+    }
+    let mut expSign: i32 = 1
+    if i < spelling.length && (spelling[i] == 43 || spelling[i] == 45) {
+      if spelling[i] == 45 { expSign = -1 }
+      i = i + usize.ONE
+    }
+    let mut expVal: i32 = 0
+    while i < spelling.length {
+      let b = spelling[i]
+      if b == 39 {
+        i = i + usize.ONE
+        continue
+      }
+      if b >= 48 && b <= 57 {
+        if expVal < 10000 {
+          expVal = expVal * 10 + u8.toI32(b - 48)
+        }
+        i = i + usize.ONE
+      } else {
+        break
+      }
+    }
+    if expVal != 0 {
+      val = val * pow10F64(expSign * expVal)
+    }
+  }
+  if info.suffix == FloatSuffix.Float {
+    return CV.roundF64ToF32(val, mode)
+  }
+  return val
+}
+
+// ---------------------------------------------------------------------------
+// Conversion, unary, and binary constant folding (`CE-1`–`CE-5`)
+// ---------------------------------------------------------------------------
+
+/// Converts `val` of type `fromTy` to `toTy` (including int↔int, int↔float, float↔float,
+/// ptr↔int, `nullptr_t`→ptr/bool, and `0`→ptr).
+pub effect fn evalCastConst(
+  val: &ConstVal,
+  fromTy: TypeId,
+  toTy: TypeId,
+  arena: &TypeArena,
+  target: &CTarget,
+  roundMode: RoundMode,
+) -> ConstEvalOutcome
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let dst = arena.unqualified(toTy)
+  if !dst.isValid() || arena.isVoid(dst) {
+    return ConstEvalOutcome.NotConstant
+  }
+  // Bool target (`CV-2`).
+  if arena.isBool(dst) {
+    return match val.toBool() {
+      Option.Some { value: b } => ConstEvalOutcome.Value { val: ConstVal.fromBool(b, dst) }
+      Option.None => ConstEvalOutcome.NotConstant
+    }
+  }
+  // `nullptr_t` target (`CV-10`).
+  if arena.isNullPtrT(dst) {
+    return ConstEvalOutcome.Value { val: ConstVal.nullPtr(dst) }
+  }
+  // Pointer target (`CV-9`, `CV-11`, `CE-3`).
+  if arena.isPointer(dst) {
+    return match &val.* {
+      ConstVal.NullPtr { .. } => ConstEvalOutcome.Value { val: ConstVal.nullPtr(dst) }
+      ConstVal.Address { addr, .. } => ConstEvalOutcome.Value {
+        val: ConstVal.Address {
+          addr: ConstAddress {
+            symbolId: addr.symbolId,
+            symbolName: run Bytes.copy(Bytes.asSlice(&addr.symbolName)),
+            byteAddend: addr.byteAddend,
+            isFunction: addr.isFunction,
+          },
+          ty: dst,
+        },
+      }
+      ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+        let isZero = if isSigned { signedVal.isZero() } else { unsignedVal.isZero() }
+        if isZero {
+          ConstEvalOutcome.Value { val: ConstVal.nullPtr(dst) }
+        } else {
+          // Non-zero integer cast to pointer: represent as address with empty symbol and byteAddend.
+          let addend = if isSigned { signedVal.toI64Trunc() } else { u64.wrappingToI64(unsignedVal.lo) }
+          ConstEvalOutcome.Value {
+            val: ConstVal.Address {
+              addr: ConstAddress {
+                symbolId: u32.MAX,
+                symbolName: Bytes.make(),
+                byteAddend: addend,
+                isFunction: false,
+              },
+              ty: dst,
+            },
+          }
+        }
+      }
+      _ => ConstEvalOutcome.NotConstant
+    }
+  }
+  // Integer target (`CV-1`–`CV-3`).
+  if arena.isInteger(dst) {
+    let isSigned = arena.isSignedInteger(dst, target)
+    match &val.* {
+      ConstVal.Int { .. } => {
+        return match CV.convertToInt(val, dst, arena, target) {
+          Option.Some { value: cv } => ConstEvalOutcome.Value { val: move cv }
+          Option.None => ConstEvalOutcome.NotConstant
+        }
+      }
+      ConstVal.Float { .. } => {
+        return match CV.convertToInt(val, dst, arena, target) {
+          Option.Some { value: cv } => ConstEvalOutcome.Value { val: move cv }
+          Option.None => ConstEvalOutcome.Error { code: DiagCode.ConstExprOverflow }
+        }
+      }
+      ConstVal.NullPtr { .. } => {
+        if isSigned {
+          return ConstEvalOutcome.Value { val: ConstVal.fromSigned(I128.zero(), dst) }
+        }
+        return ConstEvalOutcome.Value { val: ConstVal.fromUnsigned(U128.zero(), dst) }
+      }
+      ConstVal.Address { addr, .. } => {
+        // Integer-derived addresses (`symbolId == u32.MAX`) fold to an exact integer constant
+        // (e.g. `(size_t)&(((struct S*)0)->field)`); symbol addresses cast to a pointer-sized
+        // integer remain a valid static link-time address constant (`CV-11`).
+        if addr.symbolId == u32.MAX {
+          let raw = ConstVal.fromSigned(I128.fromI64(addr.byteAddend), dst)
+          return match CV.convertToInt(&raw, dst, arena, target) {
+            Option.Some { value: cv } => ConstEvalOutcome.Value { val: move cv }
+            Option.None => ConstEvalOutcome.NotConstant
+          }
+        }
+        return ConstEvalOutcome.Value {
+          val: ConstVal.Address {
+            addr: ConstAddress {
+              symbolId: addr.symbolId,
+              symbolName: run Bytes.copy(Bytes.asSlice(&addr.symbolName)),
+              byteAddend: addr.byteAddend,
+              isFunction: addr.isFunction,
+            },
+            ty: dst,
+          },
+        }
+      }
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+  }
+  // Floating target (`CV-3`, `CV-4`, `CE-2`).
+  if arena.isFloating(dst) {
+    let isF32 = arena.node(dst).kind == TypeKind.Scalar && arena.node(dst).scalar == ScalarKind.Float
+    return match &val.* {
+      ConstVal.Float { value, .. } => {
+        let rounded = if isF32 { CV.roundF64ToF32(value, roundMode) } else { value }
+        ConstEvalOutcome.Value { val: ConstVal.fromFloat(rounded, isF32, dst) }
+      }
+      ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+        let f = CV.intToFloat(signedVal, unsignedVal, isSigned, isF32, roundMode)
+        ConstEvalOutcome.Value { val: ConstVal.fromFloat(f, isF32, dst) }
+      }
+      _ => ConstEvalOutcome.NotConstant
+    }
+  }
+  drop fromTy
+  return ConstEvalOutcome.NotConstant
+}
+
+/// Evaluates unary `+`, `-`, `~`, `!` on a constant value.
+pub effect fn evalUnaryConst(
+  op: UnaryOpKind,
+  val: &ConstVal,
+  resTy: TypeId,
+  arena: &TypeArena,
+  target: &CTarget,
+  roundMode: RoundMode,
+) -> ConstEvalOutcome
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let dst = arena.unqualified(resTy)
+  if op == UnaryOpKind.LogNot {
+    return match val.toBool() {
+      Option.Some { value: b } => ConstEvalOutcome.Value {
+        val: ConstVal.fromSigned(if b { I128.zero() } else { I128.one() }, dst),
+      }
+      Option.None => ConstEvalOutcome.NotConstant
+    }
+  }
+  if op == UnaryOpKind.Plus {
+    return run evalCastConst(val, val.typeId(), dst, arena, target, roundMode)
+  }
+  if op == UnaryOpKind.Minus {
+    let promoted = match run evalCastConst(val, val.typeId(), dst, arena, target, roundMode) {
+      ConstEvalOutcome.Value { val: v } => move v
+      ConstEvalOutcome.Error { code } => { return ConstEvalOutcome.Error { code: code } }
+      ConstEvalOutcome.NotConstant => { return ConstEvalOutcome.NotConstant }
+    }
+    return match &promoted {
+      ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+        let width = arena.integerWidthBits(dst, target)
+        if isSigned {
+          let neg = signedVal.neg()
+          let masked = neg.signExtendWidth(width)
+          ConstEvalOutcome.Value { val: ConstVal.fromSigned(masked, dst) }
+        } else {
+          let neg = U128.zero().sub(unsignedVal).maskWidth(width)
+          ConstEvalOutcome.Value { val: ConstVal.fromUnsigned(neg, dst) }
+        }
+      }
+      ConstVal.Float { value, isFloat32, .. } => {
+        ConstEvalOutcome.Value { val: ConstVal.fromFloat(-value, isFloat32, dst) }
+      }
+      _ => ConstEvalOutcome.NotConstant
+    }
+  }
+  if op == UnaryOpKind.BitNot {
+    let promoted = match run evalCastConst(val, val.typeId(), dst, arena, target, roundMode) {
+      ConstEvalOutcome.Value { val: v } => move v
+      ConstEvalOutcome.Error { code } => { return ConstEvalOutcome.Error { code: code } }
+      ConstEvalOutcome.NotConstant => { return ConstEvalOutcome.NotConstant }
+    }
+    return match &promoted {
+      ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+        let width = arena.integerWidthBits(dst, target)
+        if isSigned {
+          let inv = signedVal.bitNot().signExtendWidth(width)
+          ConstEvalOutcome.Value { val: ConstVal.fromSigned(inv, dst) }
+        } else {
+          let inv = unsignedVal.bitNot().maskWidth(width)
+          ConstEvalOutcome.Value { val: ConstVal.fromUnsigned(inv, dst) }
+        }
+      }
+      _ => ConstEvalOutcome.NotConstant
+    }
+  }
+  return ConstEvalOutcome.NotConstant
+}
+
+/// Evaluates binary arithmetic, shift, bitwise, relational, equality, and pointer-addend
+/// constant expressions (`CE-1`–`CE-3`).
+pub effect fn evalBinaryConst(
+  op: BinaryOpKind,
+  lhs: &ConstVal,
+  rhs: &ConstVal,
+  lhsTy: TypeId,
+  rhsTy: TypeId,
+  resTy: TypeId,
+  arena: &TypeArena,
+  target: &CTarget,
+  roundMode: RoundMode,
+) -> ConstEvalOutcome
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let dst = arena.unqualified(resTy)
+
+  // Pointer +/- integer address constant (`CE-3`).
+  if (op == BinaryOpKind.Add || op == BinaryOpKind.Sub)
+    && (arena.isPointer(lhsTy) || arena.isPointer(rhsTy)) {
+    if arena.isPointer(lhsTy) && arena.isInteger(rhsTy) {
+      let elemTy = arena.node(arena.unqualified(lhsTy)).inner
+      let elemSize: i64 = match run Layout.typeLayout(arena, elemTy, target) {
+        Option.Some { value: tl } => u64.wrappingToI64(tl.size)
+        Option.None => 1
+      }
+      let idx: i64 = match &rhs.* {
+        ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+          if isSigned { signedVal.toI64Trunc() } else { u64.wrappingToI64(unsignedVal.lo) }
+        }
+        _ => { return ConstEvalOutcome.NotConstant }
+      }
+      let delta = if op == BinaryOpKind.Add { idx * elemSize } else { -(idx * elemSize) }
+      return match &lhs.* {
+        ConstVal.Address { addr, .. } => ConstEvalOutcome.Value {
+          val: ConstVal.Address {
+            addr: ConstAddress {
+              symbolId: addr.symbolId,
+              symbolName: run Bytes.copy(Bytes.asSlice(&addr.symbolName)),
+              byteAddend: addr.byteAddend + delta,
+              isFunction: addr.isFunction,
+            },
+            ty: dst,
+          },
+        }
+        ConstVal.NullPtr { .. } => ConstEvalOutcome.Value {
+          val: ConstVal.Address {
+            addr: ConstAddress {
+              symbolId: u32.MAX,
+              symbolName: Bytes.make(),
+              byteAddend: delta,
+              isFunction: false,
+            },
+            ty: dst,
+          },
+        }
+        _ => ConstEvalOutcome.NotConstant
+      }
+    }
+    if op == BinaryOpKind.Add && arena.isInteger(lhsTy) && arena.isPointer(rhsTy) {
+      return run evalBinaryConst(op, rhs, lhs, rhsTy, lhsTy, resTy, arena, target, roundMode)
+    }
+    // Pointer - pointer on same symbol (or two integer-derived null pointers!).
+    if op == BinaryOpKind.Sub && arena.isPointer(lhsTy) && arena.isPointer(rhsTy) {
+      let elemTy = arena.node(arena.unqualified(lhsTy)).inner
+      let elemSize: i64 = match run Layout.typeLayout(arena, elemTy, target) {
+        Option.Some { value: tl } => if tl.size == 0 { 1 } else { u64.wrappingToI64(tl.size) }
+        Option.None => 1
+      }
+      match &lhs.* {
+        ConstVal.Address { addr: a1, .. } => {
+          match &rhs.* {
+            ConstVal.Address { addr: a2, .. } => {
+              if a1.symbolId == a2.symbolId {
+                let diff = (a1.byteAddend - a2.byteAddend) / elemSize
+                return ConstEvalOutcome.Value { val: ConstVal.fromSigned(I128.fromI64(diff), dst) }
+              }
+            }
+            ConstVal.NullPtr { .. } => {
+              if a1.symbolId == u32.MAX {
+                let diff = a1.byteAddend / elemSize
+                return ConstEvalOutcome.Value { val: ConstVal.fromSigned(I128.fromI64(diff), dst) }
+              }
+            }
+            _ => {}
+          }
+        }
+        _ => {}
+      }
+      return ConstEvalOutcome.NotConstant
+    }
+  }
+
+  // Pointer / `nullptr_t` equality (`==`, `!=`).
+  if (op == BinaryOpKind.Eq || op == BinaryOpKind.Ne)
+    && (arena.isPointer(lhsTy) || arena.isPointer(rhsTy) || arena.isNullPtrT(lhsTy) || arena.isNullPtrT(rhsTy)) {
+    let mut equal = false
+    let mut known = false
+    match &lhs.* {
+      ConstVal.NullPtr { .. } => {
+        match &rhs.* {
+          ConstVal.NullPtr { .. } => {
+            equal = true
+            known = true
+          }
+          ConstVal.Address { addr, .. } => {
+            if addr.symbolId == u32.MAX {
+              equal = addr.byteAddend == 0
+              known = true
+            } else {
+              equal = false
+              known = true
+            }
+          }
+          ConstVal.Int { .. } => {
+            equal = rhs.isZero()
+            known = true
+          }
+          _ => {}
+        }
+      }
+      ConstVal.Address { addr: a1, .. } => {
+        match &rhs.* {
+          ConstVal.NullPtr { .. } => {
+            equal = a1.symbolId == u32.MAX && a1.byteAddend == 0
+            known = true
+          }
+          ConstVal.Address { addr: a2, .. } => {
+            if a1.symbolId == a2.symbolId {
+              equal = a1.byteAddend == a2.byteAddend
+              known = true
+            }
+          }
+          _ => {}
+        }
+      }
+      _ => {}
+    }
+    if known {
+      let res = if op == BinaryOpKind.Eq { equal } else { !equal }
+      return ConstEvalOutcome.Value {
+        val: ConstVal.fromSigned(if res { I128.one() } else { I128.zero() }, dst),
+      }
+    }
+    return ConstEvalOutcome.NotConstant
+  }
+
+  // Determine common operand type for arithmetic / comparisons.
+  let isCmp = op == BinaryOpKind.Lt
+    || op == BinaryOpKind.Le
+    || op == BinaryOpKind.Gt
+    || op == BinaryOpKind.Ge
+    || op == BinaryOpKind.Eq
+    || op == BinaryOpKind.Ne
+  let isShift = op == BinaryOpKind.Shl || op == BinaryOpKind.Shr
+
+  let commonTy = if isShift {
+    dst
+  } else if isCmp {
+    if arena.isArithmetic(lhsTy) && arena.isArithmetic(rhsTy) {
+      // Promote both to their usual arithmetic common type for comparison.
+      if arena.isFloating(lhsTy) || arena.isFloating(rhsTy) {
+        if arena.node(arena.unqualified(lhsTy)).scalar == ScalarKind.LongDouble
+          || arena.node(arena.unqualified(rhsTy)).scalar == ScalarKind.LongDouble {
+          arena.longDoubleType()
+        } else if arena.node(arena.unqualified(lhsTy)).scalar == ScalarKind.Double
+          || arena.node(arena.unqualified(rhsTy)).scalar == ScalarKind.Double {
+          arena.doubleType()
+        } else {
+          arena.floatType()
+        }
+      } else {
+        // Choose the wider integer type between lhsTy and rhsTy.
+        let lw = arena.integerWidthBits(lhsTy, target)
+        let rw = arena.integerWidthBits(rhsTy, target)
+        if lw > rw {
+          arena.unqualified(lhsTy)
+        } else if rw > lw {
+          arena.unqualified(rhsTy)
+        } else if !arena.isSignedInteger(lhsTy, target) {
+          arena.unqualified(lhsTy)
+        } else {
+          arena.unqualified(rhsTy)
+        }
+      }
+    } else {
+      dst
+    }
+  } else {
+    dst
+  }
+
+  // Floating-point arithmetic & comparison (`CE-2`).
+  if arena.isFloating(commonTy) {
+    let lc = match run evalCastConst(lhs, lhsTy, commonTy, arena, target, roundMode) {
+      ConstEvalOutcome.Value { val: v } => move v
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    let rc = match run evalCastConst(rhs, rhsTy, commonTy, arena, target, roundMode) {
+      ConstEvalOutcome.Value { val: v } => move v
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    let a: f64 = match &lc {
+      ConstVal.Float { value, .. } => value
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    let b: f64 = match &rc {
+      ConstVal.Float { value, .. } => value
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    let isF32 = arena.node(commonTy).kind == TypeKind.Scalar && arena.node(commonTy).scalar == ScalarKind.Float
+    if isCmp {
+      let flag = match op {
+        BinaryOpKind.Lt => a < b
+        BinaryOpKind.Le => a <= b
+        BinaryOpKind.Gt => a > b
+        BinaryOpKind.Ge => a >= b
+        BinaryOpKind.Eq => a == b
+        BinaryOpKind.Ne => a != b
+        _ => false
+      }
+      return ConstEvalOutcome.Value {
+        val: ConstVal.fromSigned(if flag { I128.one() } else { I128.zero() }, dst),
+      }
+    }
+    let binOp = match op {
+      BinaryOpKind.Add => FloatBinOp.Add
+      BinaryOpKind.Sub => FloatBinOp.Sub
+      BinaryOpKind.Mul => FloatBinOp.Mul
+      BinaryOpKind.Div => FloatBinOp.Div
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    let res = CV.evalFloatBinary(binOp, a, b, isF32, roundMode)
+    return ConstEvalOutcome.Value { val: ConstVal.fromFloat(res, isF32, commonTy) }
+  }
+
+  // Integer arithmetic, shifts, bitwise, comparisons (`CE-1`, `CE-2`).
+  let lc = match run evalCastConst(lhs, lhsTy, commonTy, arena, target, roundMode) {
+    ConstEvalOutcome.Value { val: v } => move v
+    ConstEvalOutcome.Error { code } => { return ConstEvalOutcome.Error { code: code } }
+    ConstEvalOutcome.NotConstant => { return ConstEvalOutcome.NotConstant }
+  }
+  let rc = if isShift {
+    match run evalCastConst(rhs, rhsTy, arena.intType(), arena, target, roundMode) {
+      ConstEvalOutcome.Value { val: v } => move v
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+  } else {
+    match run evalCastConst(rhs, rhsTy, commonTy, arena, target, roundMode) {
+      ConstEvalOutcome.Value { val: v } => move v
+      ConstEvalOutcome.Error { code } => { return ConstEvalOutcome.Error { code: code } }
+      ConstEvalOutcome.NotConstant => { return ConstEvalOutcome.NotConstant }
+    }
+  }
+
+  let width = arena.integerWidthBits(commonTy, target)
+  let isSigned = arena.isSignedInteger(commonTy, target)
+
+  if isSigned {
+    let a = match &lc {
+      ConstVal.Int { signedVal, .. } => signedVal
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    let b = match &rc {
+      ConstVal.Int { signedVal, .. } => signedVal
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    if isCmp {
+      let flag = match op {
+        BinaryOpKind.Lt => a.lt(b)
+        BinaryOpKind.Le => a.le(b)
+        BinaryOpKind.Gt => a.gt(b)
+        BinaryOpKind.Ge => a.ge(b)
+        BinaryOpKind.Eq => a.equals(b)
+        BinaryOpKind.Ne => !a.equals(b)
+        _ => false
+      }
+      return ConstEvalOutcome.Value {
+        val: ConstVal.fromSigned(if flag { I128.one() } else { I128.zero() }, dst),
+      }
+    }
+    if op == BinaryOpKind.Div || op == BinaryOpKind.Mod {
+      if b.isZero() {
+        return ConstEvalOutcome.Error { code: DiagCode.ConstExprDivByZero }
+      }
+      return match a.divRem(b) {
+        Option.Some { value: dr } => {
+          if dr.overflow {
+            ConstEvalOutcome.Error { code: DiagCode.ConstExprOverflow }
+          } else {
+            let v = if op == BinaryOpKind.Div { dr.quot } else { dr.rem }
+            ConstEvalOutcome.Value { val: ConstVal.fromSigned(v.signExtendWidth(width), commonTy) }
+          }
+        }
+        Option.None => ConstEvalOutcome.Error { code: DiagCode.ConstExprDivByZero }
+      }
+    }
+    if op == BinaryOpKind.Shl || op == BinaryOpKind.Shr {
+      if b.isNegative() {
+        return ConstEvalOutcome.Error { code: DiagCode.ConstExprOverflow }
+      }
+      let sh = u64.toU32(b.lo)
+      if sh >= width {
+        return ConstEvalOutcome.Error { code: DiagCode.ConstExprOverflow }
+      }
+      let v = if op == BinaryOpKind.Shl {
+        a.shl(sh).signExtendWidth(width)
+      } else {
+        a.shrArith(sh).signExtendWidth(width)
+      }
+      return ConstEvalOutcome.Value { val: ConstVal.fromSigned(v, commonTy) }
+    }
+    let v = match op {
+      BinaryOpKind.Add => a.add(b).signExtendWidth(width)
+      BinaryOpKind.Sub => a.sub(b).signExtendWidth(width)
+      BinaryOpKind.Mul => a.mul(b).signExtendWidth(width)
+      BinaryOpKind.BitAnd => a.bitAnd(b).signExtendWidth(width)
+      BinaryOpKind.BitXor => a.bitXor(b).signExtendWidth(width)
+      BinaryOpKind.BitOr => a.bitOr(b).signExtendWidth(width)
+      _ => { return ConstEvalOutcome.NotConstant }
+    }
+    return ConstEvalOutcome.Value { val: ConstVal.fromSigned(v, commonTy) }
+  }
+
+  // Unsigned integer arithmetic / bitwise / shifts / comparisons.
+  let a = match &lc {
+    ConstVal.Int { unsignedVal, .. } => unsignedVal
+    _ => { return ConstEvalOutcome.NotConstant }
+  }
+  let b = match &rc {
+    ConstVal.Int { unsignedVal, signedVal, isSigned: rhsSig, .. } => {
+      if isShift {
+        if rhsSig && signedVal.isNegative() {
+          return ConstEvalOutcome.Error { code: DiagCode.ConstExprOverflow }
+        }
+        unsignedVal
+      } else {
+        unsignedVal
+      }
+    }
+    _ => { return ConstEvalOutcome.NotConstant }
+  }
+  if isCmp {
+    let flag = match op {
+      BinaryOpKind.Lt => a.lt(b)
+      BinaryOpKind.Le => a.le(b)
+      BinaryOpKind.Gt => a.gt(b)
+      BinaryOpKind.Ge => a.ge(b)
+      BinaryOpKind.Eq => a.equals(b)
+      BinaryOpKind.Ne => !a.equals(b)
+      _ => false
+    }
+    return ConstEvalOutcome.Value {
+      val: ConstVal.fromSigned(if flag { I128.one() } else { I128.zero() }, dst),
+    }
+  }
+  if op == BinaryOpKind.Div || op == BinaryOpKind.Mod {
+    if b.isZero() {
+      return ConstEvalOutcome.Error { code: DiagCode.ConstExprDivByZero }
+    }
+    return match a.divRem(b) {
+      Option.Some { value: dr } => {
+        let v = if op == BinaryOpKind.Div { dr.quot } else { dr.rem }
+        ConstEvalOutcome.Value { val: ConstVal.fromUnsigned(v.maskWidth(width), commonTy) }
+      }
+      Option.None => ConstEvalOutcome.Error { code: DiagCode.ConstExprDivByZero }
+    }
+  }
+  if op == BinaryOpKind.Shl || op == BinaryOpKind.Shr {
+    let sh = u64.toU32(b.lo)
+    if b.hi != 0 || sh >= width {
+      return ConstEvalOutcome.Error { code: DiagCode.ConstExprOverflow }
+    }
+    let v = if op == BinaryOpKind.Shl {
+      a.shl(sh).maskWidth(width)
+    } else {
+      a.shr(sh).maskWidth(width)
+    }
+    return ConstEvalOutcome.Value { val: ConstVal.fromUnsigned(v, commonTy) }
+  }
+  let v = match op {
+    BinaryOpKind.Add => a.add(b).maskWidth(width)
+    BinaryOpKind.Sub => a.sub(b).maskWidth(width)
+    BinaryOpKind.Mul => a.mul(b).maskWidth(width)
+    BinaryOpKind.BitAnd => a.bitAnd(b).maskWidth(width)
+    BinaryOpKind.BitXor => a.bitXor(b).maskWidth(width)
+    BinaryOpKind.BitOr => a.bitOr(b).maskWidth(width)
+    _ => { return ConstEvalOutcome.NotConstant }
+  }
+  return ConstEvalOutcome.Value { val: ConstVal.fromUnsigned(v, commonTy) }
+}
