@@ -14,9 +14,11 @@ within each package, and each dependency must name a package in the request.
 
 All filesystem paths are absolute. The request includes the source root and output path, the
 standard library, normalized profile, source packages, runtime composition, native inputs, and
-generated module source files. Parameters record their declaring module, type, documentation,
-default when available, and selected value. Integer parameters use decimal text to preserve
-their exact value through JSON tools.
+generated module source files. Each package records `external`, which is `true` for immutable
+external dependencies (git checkouts, fetched archives, and transitive path dependencies inside
+them) and `false` for the root package, local path dependencies, and local overrides. Parameters
+record their declaring module, type, documentation, default when available, and selected value.
+Integer parameters use decimal text to preserve their exact value through JSON tools.
 
 A request's optional `trace` record asks the compiler to record its own work on that request:
 `file` is the absolute path it appends OpenTelemetry spans and logs to, as OTLP JSON lines or, for
