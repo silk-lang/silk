@@ -1,0 +1,1665 @@
+//! Deterministic 9-triple C23 record/union/bit-field layout fuzzer & bundled Clang ground-truth
+//! oracle (§7 M3 Gate).
+//!
+//! Generates a reproducible corpus of C23 `struct` and `union` definitions (targeted ABI edge cases
+//! plus SplitMix64 PRNG stress records) covering all scalar types, `__int128`, `_BitInt(1..128)`,
+//! `_Atomic(T)`, nested & anonymous structs/unions, arrays, flexible array members, named/unnamed/
+//! zero-width/straddling bit-fields, member `alignas(N)`, tag `__attribute__((aligned(N)))`, and
+//! `#pragma pack(1|2|4|8|push|pop)` combinations.
+//!
+//! Invokes bundled Clang `23.1.5` (`--target=<triple> -std=c23 -fsyntax-only -Xclang
+//! -fdump-record-layouts-simple`) across all nine `semantic.CTarget` triples with zero external
+//! headers, parses exact bit-level sizes, alignments, and field offsets, and exposes a structured
+//! comparator ready to validate `c.Layout` (`CLayout`) directly once Wave 1 merges.
+
+import semantic.CTarget { CTarget }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+
+/// All nine canonical target triples covered by `semantic.CTarget` and the §7 M3 layout gate.
+pub fn allNineTriples() -> [&'static [u8]; 9] {
+  return [
+    b"aarch64-apple-darwin",
+    b"x86_64-apple-darwin",
+    b"aarch64-unknown-linux-gnu",
+    b"x86_64-unknown-linux-gnu",
+    b"x86_64-pc-windows-msvc",
+    b"wasm32-unknown-unknown",
+    b"wasm32-wasip1",
+    b"wasm32-wasip2",
+    b"wasm64-unknown-unknown",
+  ]
+}
+
+/// Scalar type kinds supported in generated C23 layout records.
+pub enum ScalarKind {
+  Bool,
+  Char,
+  SignedChar,
+  UnsignedChar,
+  Short,
+  UnsignedShort,
+  Int,
+  UnsignedInt,
+  Long,
+  UnsignedLong,
+  LongLong,
+  UnsignedLongLong,
+  Int128,
+  UInt128,
+  Float,
+  Double,
+  LongDouble,
+  Pointer,
+  /// Signed `_BitInt(N)` (`2 <= N <= 128`).
+  BitInt,
+  /// Unsigned `unsigned _BitInt(N)` (`1 <= N <= 128`).
+  UBitInt,
+}
+
+/// Kind of field type inside a generated [`RecordSpec`].
+pub enum FieldTypeKind {
+  Scalar,
+  NestedRecord,
+  AnonymousRecord,
+}
+
+/// Structured type of one member inside a [`RecordSpec`].
+pub struct FieldType {
+  pub kind: FieldTypeKind,
+  pub scalarKind: ScalarKind,
+  /// Bit width for `ScalarKind.BitInt` / `ScalarKind.UBitInt` (`0` otherwise).
+  pub bitIntWidth: u16,
+  /// Index into `RecordCorpus.records` when `kind` is `NestedRecord` or `AnonymousRecord`.
+  pub recordIndex: u32,
+  /// Whether wrapped in `_Atomic(...)` (valid for scalars and non-FAM structs).
+  pub isAtomic: bool,
+  /// Fixed array element count (`0` = not an array; `> 0` = `[arrayLen]`).
+  pub arrayLen: u32,
+  /// Optional second array dimension (`0` = 1D or scalar; `> 0` = `[arrayLen][arrayLen2]`).
+  pub arrayLen2: u32,
+  /// Whether this is a flexible array member (`T name[]`, last member of struct).
+  pub isFlexibleArray: bool,
+}
+
+impl Copy for FieldType {}
+
+impl FieldType {
+  pub fn scalar(kind: ScalarKind) -> FieldType {
+    return FieldType {
+      kind: FieldTypeKind.Scalar,
+      scalarKind: kind,
+      bitIntWidth: 0,
+      recordIndex: 0,
+      isAtomic: false,
+      arrayLen: 0,
+      arrayLen2: 0,
+      isFlexibleArray: false,
+    }
+  }
+
+  pub fn bitInt(signed: bool, width: u16) -> FieldType {
+    return FieldType {
+      kind: FieldTypeKind.Scalar,
+      scalarKind: if signed { ScalarKind.BitInt } else { ScalarKind.UBitInt },
+      bitIntWidth: width,
+      recordIndex: 0,
+      isAtomic: false,
+      arrayLen: 0,
+      arrayLen2: 0,
+      isFlexibleArray: false,
+    }
+  }
+
+  pub fn atomicScalar(kind: ScalarKind) -> FieldType {
+    let mut ty = FieldType.scalar(kind)
+    ty.isAtomic = true
+    return ty
+  }
+
+  pub fn record(index: u32) -> FieldType {
+    return FieldType {
+      kind: FieldTypeKind.NestedRecord,
+      scalarKind: ScalarKind.Int,
+      bitIntWidth: 0,
+      recordIndex: index,
+      isAtomic: false,
+      arrayLen: 0,
+      arrayLen2: 0,
+      isFlexibleArray: false,
+    }
+  }
+
+  pub fn atomicRecord(index: u32) -> FieldType {
+    let mut ty = FieldType.record(index)
+    ty.isAtomic = true
+    return ty
+  }
+
+  pub fn anonymous(index: u32) -> FieldType {
+    return FieldType {
+      kind: FieldTypeKind.AnonymousRecord,
+      scalarKind: ScalarKind.Int,
+      bitIntWidth: 0,
+      recordIndex: index,
+      isAtomic: false,
+      arrayLen: 0,
+      arrayLen2: 0,
+      isFlexibleArray: false,
+    }
+  }
+}
+
+/// One member declaration in a [`RecordSpec`].
+pub struct FieldSpec {
+  /// Member name (empty for unnamed bit-fields and anonymous structs/unions).
+  pub name: Bytes,
+  pub ty: FieldType,
+  pub isBitField: bool,
+  /// Bit-field width (`0` for zero-width `: 0`, `1..64` for sized bit-fields).
+  pub bitWidth: u16,
+  /// Member `alignas(N)` (`0` = none).
+  pub alignAs: u32,
+}
+
+/// One generated C23 `struct` or `union` definition.
+pub struct RecordSpec {
+  pub name: Bytes,
+  pub isUnion: bool,
+  /// True for inline anonymous helper records emitted inside a parent record (not top-level).
+  pub isAnonymousHelper: bool,
+  /// `#pragma pack(push, pack)` around this record (`0` = default alignment).
+  pub pack: u32,
+  /// Tag-level `__attribute__((aligned(N)))` (`0` = none).
+  pub tagAlign: u32,
+  pub fields: List<FieldSpec>,
+}
+
+/// Complete deterministic corpus of generated records.
+pub struct RecordCorpus {
+  pub seed: u64,
+  pub records: List<RecordSpec>,
+}
+
+/// Parsed layout of one record (exact bit-level ground truth from Clang or `CLayout`).
+pub struct RecordLayout {
+  pub name: Bytes,
+  pub isUnion: bool,
+  pub sizeBits: u64,
+  pub alignBits: u64,
+  /// Exact bit offset from byte 0 of the record for each direct field in declaration order.
+  pub fieldBitOffsets: List<u64>,
+}
+
+impl RecordLayout {
+  pub fn sizeBytes(self: &Self) -> u64 {
+    return self.sizeBits / 8
+  }
+
+  pub fn alignBytes(self: &Self) -> u64 {
+    return self.alignBits / 8
+  }
+}
+
+/// One detected discrepancy between Clang's ground-truth layout and a candidate layout.
+pub struct LayoutMismatch {
+  pub triple: Bytes,
+  pub recordName: Bytes,
+  pub detail: Bytes,
+}
+
+/// Host or bundled Clang executable descriptor.
+pub struct ClangTool {
+  pub path: Path,
+  /// True when `path` is Silk's multicall `llvm` binary (invoked as `llvm clang ...`).
+  pub isMulticall: bool,
+}
+
+/// Result of extracting record layouts for one target triple from bundled Clang `23.1.5`.
+pub struct ClangLayoutExtraction {
+  pub triple: Bytes,
+  pub exitCode: i32,
+  pub layouts: List<RecordLayout>,
+  pub stderr: Bytes,
+}
+
+/// SplitMix64 deterministic PRNG for reproducible fuzz record generation.
+struct Rng {
+  state: u64,
+}
+
+impl Rng {
+  fn make(seed: u64) -> Rng {
+    return Rng { state: seed }
+  }
+
+  fn next(self: &mut Self) -> u64 {
+    self.state = u64.wrappingAdd(self.state, 11400714819323198485)
+    let mut z = self.state
+    z = u64.wrappingMultiply(u64.bitXor(z, u64.shiftRight(z, 30)), 13787848793156543929)
+    z = u64.wrappingMultiply(u64.bitXor(z, u64.shiftRight(z, 27)), 10723151780598845931)
+    return u64.bitXor(z, u64.shiftRight(z, 31))
+  }
+
+  fn range(self: &mut Self, bound: u64) -> u64 {
+    if bound <= 1 {
+      return 0
+    }
+    return self.next() % bound
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  return text.length >= prefix.length && sameBytes(Slice.view<u8>(text, usize.ZERO, prefix.length), prefix)
+}
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == usize.ZERO {
+    return true
+  }
+  if haystack.length < needle.length {
+    return false
+  }
+  let limit = haystack.length - needle.length + usize.ONE
+  let mut i = usize.ZERO
+  while i < limit {
+    if sameBytes(Slice.view<u8>(haystack, i, needle.length), needle) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn appendDecimalU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out.*, b"0")
+    return ()
+  }
+  let mut buf: [u8; 24] = [0; 24]
+  let mut n = usize.ZERO
+  let mut rem = v
+  while rem > 0 {
+    buf[n] = u64.toU8(rem % 10) + 48
+    rem = rem / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let one: [u8; 1] = [buf[n]]
+    run Bytes.append(&mut out.*, &one)
+  }
+  return ()
+}
+
+fn parseDecimalU64(raw: &[u8], at: &mut usize) -> Option<u64> {
+  while at.* < raw.length && (raw[at.*] == 32 || raw[at.*] == 9) {
+    at.* = at.* + usize.ONE
+  }
+  if at.* >= raw.length || raw[at.*] < 48 || raw[at.*] > 57 {
+    return Option<u64>.none()
+  }
+  let mut acc: u64 = 0
+  while at.* < raw.length && raw[at.*] >= 48 && raw[at.*] <= 57 {
+    acc = acc * 10 + u8.toU64(raw[at.*] - 48)
+    at.* = at.* + usize.ONE
+  }
+  return Option<u64>.some(acc)
+}
+
+effect fn fieldName(prefix: &[u8], idx: u64) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(prefix)
+  run appendDecimalU64(&mut out, idx)
+  return move out
+}
+
+effect fn makeField(name: &[u8], ty: FieldType) -> FieldSpec
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return FieldSpec {
+    name: run Bytes.copy(name),
+    ty: ty,
+    isBitField: false,
+    bitWidth: 0,
+    alignAs: 0,
+  }
+}
+
+effect fn makeAlignedField(name: &[u8], ty: FieldType, alignAs: u32) -> FieldSpec
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return FieldSpec {
+    name: run Bytes.copy(name),
+    ty: ty,
+    isBitField: false,
+    bitWidth: 0,
+    alignAs: alignAs,
+  }
+}
+
+effect fn makeBitField(name: &[u8], ty: FieldType, bitWidth: u16) -> FieldSpec
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return FieldSpec {
+    name: run Bytes.copy(name),
+    ty: ty,
+    isBitField: true,
+    bitWidth: bitWidth,
+    alignAs: 0,
+  }
+}
+
+effect fn makeArrayField(name: &[u8], mut ty: FieldType, len: u32, len2: u32) -> FieldSpec
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  ty.arrayLen = len
+  ty.arrayLen2 = len2
+  return FieldSpec {
+    name: run Bytes.copy(name),
+    ty: ty,
+    isBitField: false,
+    bitWidth: 0,
+    alignAs: 0,
+  }
+}
+
+effect fn makeFamField(name: &[u8], mut ty: FieldType) -> FieldSpec
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  ty.isFlexibleArray = true
+  return FieldSpec {
+    name: run Bytes.copy(name),
+    ty: ty,
+    isBitField: false,
+    bitWidth: 0,
+    alignAs: 0,
+  }
+}
+
+effect fn pushRecord(
+  records: &mut List<RecordSpec>,
+  name: &[u8],
+  isUnion: bool,
+  isAnon: bool,
+  pack: u32,
+  tagAlign: u32,
+  fields: List<FieldSpec>,
+) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let idx = usize.toU32(List<RecordSpec>.length(&records.*))
+  run List<RecordSpec>.append(
+    &mut records.*,
+    RecordSpec {
+      name: run Bytes.copy(name),
+      isUnion: isUnion,
+      isAnonymousHelper: isAnon,
+      pack: pack,
+      tagAlign: tagAlign,
+      fields: move fields,
+    },
+  )
+  return idx
+}
+
+/// Returns a conservative upper bound on a scalar type's natural alignment across all 9 triples
+/// so generated `alignas(N)` values are always legal C23 (`N >= naturalAlign`).
+fn maxNaturalAlign(ty: FieldType) -> u32 {
+  if ty.isAtomic {
+    return 16
+  }
+  if ty.kind != FieldTypeKind.Scalar {
+    return 16
+  }
+  return match ty.scalarKind {
+    ScalarKind.Bool => 1
+    ScalarKind.Char => 1
+    ScalarKind.SignedChar => 1
+    ScalarKind.UnsignedChar => 1
+    ScalarKind.Short => 2
+    ScalarKind.UnsignedShort => 2
+    ScalarKind.Int => 4
+    ScalarKind.UnsignedInt => 4
+    ScalarKind.Float => 4
+    ScalarKind.Long => 8
+    ScalarKind.UnsignedLong => 8
+    ScalarKind.LongLong => 8
+    ScalarKind.UnsignedLongLong => 8
+    ScalarKind.Double => 8
+    ScalarKind.Pointer => 8
+    ScalarKind.LongDouble => 16
+    ScalarKind.Int128 => 16
+    ScalarKind.UInt128 => 16
+    ScalarKind.BitInt => 16
+    ScalarKind.UBitInt => 16
+  }
+}
+
+fn scalarFromIndex(idx: u64) -> ScalarKind {
+  let k = idx % 18
+  if k == 0 { return ScalarKind.Bool }
+  if k == 1 { return ScalarKind.Char }
+  if k == 2 { return ScalarKind.SignedChar }
+  if k == 3 { return ScalarKind.UnsignedChar }
+  if k == 4 { return ScalarKind.Short }
+  if k == 5 { return ScalarKind.UnsignedShort }
+  if k == 6 { return ScalarKind.Int }
+  if k == 7 { return ScalarKind.UnsignedInt }
+  if k == 8 { return ScalarKind.Long }
+  if k == 9 { return ScalarKind.UnsignedLong }
+  if k == 10 { return ScalarKind.LongLong }
+  if k == 11 { return ScalarKind.UnsignedLongLong }
+  if k == 12 { return ScalarKind.Int128 }
+  if k == 13 { return ScalarKind.UInt128 }
+  if k == 14 { return ScalarKind.Float }
+  if k == 15 { return ScalarKind.Double }
+  if k == 16 { return ScalarKind.LongDouble }
+  return ScalarKind.Pointer
+}
+
+fn bitIntWidthChoice(r: u64) -> u16 {
+  let widths: [u16; 18] = [2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 96, 128]
+  return widths[u64.toUsize(r % 18)]
+}
+
+/// Generates a deterministic corpus of targeted ABI edge-case records (~45 records) plus
+/// `randomCount` PRNG stress records covering all M3 layout constructs across all 9 triples.
+pub effect fn generateCorpus(seed: u64, randomCount: usize) -> RecordCorpus
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut records = List<RecordSpec>.make()
+
+  // --- Helper small structs (sizes 3, 6, 12, 16, 24) for nesting & `_Atomic(struct)` ---
+  let mut fS3 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fS3, run makeField(b"a", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut fS3, run makeField(b"b", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut fS3, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  let idxS3 = run pushRecord(&mut records, b"S_00_size3", false, false, 0, 0, move fS3)
+
+  let mut fS6 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fS6, run makeArrayField(b"v", FieldType.scalar(ScalarKind.Short), 3, 0))
+  let idxS6 = run pushRecord(&mut records, b"S_01_size6", false, false, 0, 0, move fS6)
+
+  let mut fS12 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fS12, run makeArrayField(b"v", FieldType.scalar(ScalarKind.Int), 3, 0))
+  let idxS12 = run pushRecord(&mut records, b"S_02_size12", false, false, 0, 0, move fS12)
+
+  let mut fS16 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fS16, run makeField(b"lo", FieldType.scalar(ScalarKind.UnsignedLongLong)))
+  run List<FieldSpec>.append(&mut fS16, run makeField(b"hi", FieldType.scalar(ScalarKind.UnsignedLongLong)))
+  let idxS16 = run pushRecord(&mut records, b"S_03_size16", false, false, 0, 0, move fS16)
+
+  let mut fS24 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fS24, run makeArrayField(b"v", FieldType.scalar(ScalarKind.LongLong), 3, 0))
+  let idxS24 = run pushRecord(&mut records, b"S_04_size24", false, false, 0, 0, move fS24)
+
+  // --- 05: All standard C23 scalars + `__int128` + `long double` + pointer ---
+  let mut f05 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_bool", FieldType.scalar(ScalarKind.Bool)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_char", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_schar", FieldType.scalar(ScalarKind.SignedChar)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_uchar", FieldType.scalar(ScalarKind.UnsignedChar)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_short", FieldType.scalar(ScalarKind.Short)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_ushort", FieldType.scalar(ScalarKind.UnsignedShort)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_int", FieldType.scalar(ScalarKind.Int)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_uint", FieldType.scalar(ScalarKind.UnsignedInt)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_long", FieldType.scalar(ScalarKind.Long)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_ulong", FieldType.scalar(ScalarKind.UnsignedLong)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_llong", FieldType.scalar(ScalarKind.LongLong)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_ullong", FieldType.scalar(ScalarKind.UnsignedLongLong)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_i128", FieldType.scalar(ScalarKind.Int128)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_u128", FieldType.scalar(ScalarKind.UInt128)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_flt", FieldType.scalar(ScalarKind.Float)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_dbl", FieldType.scalar(ScalarKind.Double)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_ldbl", FieldType.scalar(ScalarKind.LongDouble)))
+  run List<FieldSpec>.append(&mut f05, run makeField(b"f_ptr", FieldType.scalar(ScalarKind.Pointer)))
+  let idxAllScalars = run pushRecord(&mut records, b"S_05_all_scalars", false, false, 0, 0, move f05)
+
+  // --- 06: Reverse scalar order (padding between every field) ---
+  let mut f06 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f06, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"s0", FieldType.scalar(ScalarKind.Short)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"c1", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"i0", FieldType.scalar(ScalarKind.Int)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"c2", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"l0", FieldType.scalar(ScalarKind.Long)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"c3", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"p0", FieldType.scalar(ScalarKind.Pointer)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"c4", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"ld0", FieldType.scalar(ScalarKind.LongDouble)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"c5", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"q0", FieldType.scalar(ScalarKind.Int128)))
+  run List<FieldSpec>.append(&mut f06, run makeField(b"tail", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_06_staircase_padding", false, false, 0, 0, move f06)
+
+  // --- 07 & 08: `_BitInt(1..128)` signed & unsigned sweep ---
+  let mut f07 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f07, run makeField(b"u1", FieldType.bitInt(false, 1)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"s2", FieldType.bitInt(true, 2)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"u7", FieldType.bitInt(false, 7)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"s8", FieldType.bitInt(true, 8)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"u9", FieldType.bitInt(false, 9)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"s15", FieldType.bitInt(true, 15)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"u16", FieldType.bitInt(false, 16)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"s17", FieldType.bitInt(true, 17)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"u24", FieldType.bitInt(false, 24)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"s31", FieldType.bitInt(true, 31)))
+  run List<FieldSpec>.append(&mut f07, run makeField(b"u32", FieldType.bitInt(false, 32)))
+  drop run pushRecord(&mut records, b"S_07_bitint_small", false, false, 0, 0, move f07)
+
+  let mut f08 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"s33", FieldType.bitInt(true, 33)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c1", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"u48", FieldType.bitInt(false, 48)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c2", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"s63", FieldType.bitInt(true, 63)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c3", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"u64", FieldType.bitInt(false, 64)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c4", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"s65", FieldType.bitInt(true, 65)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c5", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"u96", FieldType.bitInt(false, 96)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c6", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"s127", FieldType.bitInt(true, 127)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"c7", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f08, run makeField(b"u128", FieldType.bitInt(false, 128)))
+  drop run pushRecord(&mut records, b"S_08_bitint_wide", false, false, 0, 0, move f08)
+
+  // --- 09: `_Atomic(T)` scalars & odd-sized structs (3, 6, 12, 16, 24 bytes) ---
+  let mut f09 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f09, run makeField(b"ab", FieldType.atomicScalar(ScalarKind.Bool)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"ac", FieldType.atomicScalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"as", FieldType.atomicScalar(ScalarKind.Short)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"ai", FieldType.atomicScalar(ScalarKind.Int)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"all", FieldType.atomicScalar(ScalarKind.LongLong)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"ap", FieldType.atomicScalar(ScalarKind.Pointer)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"a3", FieldType.atomicRecord(idxS3)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"a6", FieldType.atomicRecord(idxS6)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"a12", FieldType.atomicRecord(idxS12)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"a16", FieldType.atomicRecord(idxS16)))
+  run List<FieldSpec>.append(&mut f09, run makeField(b"a24", FieldType.atomicRecord(idxS24)))
+  drop run pushRecord(&mut records, b"S_09_atomics", false, false, 0, 0, move f09)
+
+  // --- 10: MSVC vs SysV mixed-type bit-field packing ---
+  let mut f10 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f10, run makeBitField(b"b0", FieldType.scalar(ScalarKind.Bool), 1))
+  run List<FieldSpec>.append(&mut f10, run makeBitField(b"c0", FieldType.scalar(ScalarKind.UnsignedChar), 3))
+  run List<FieldSpec>.append(&mut f10, run makeBitField(b"s0", FieldType.scalar(ScalarKind.UnsignedShort), 5))
+  run List<FieldSpec>.append(&mut f10, run makeBitField(b"i0", FieldType.scalar(ScalarKind.UnsignedInt), 7))
+  run List<FieldSpec>.append(&mut f10, run makeBitField(b"l0", FieldType.scalar(ScalarKind.UnsignedLong), 9))
+  run List<FieldSpec>.append(&mut f10, run makeBitField(b"ll0", FieldType.scalar(ScalarKind.UnsignedLongLong), 11))
+  run List<FieldSpec>.append(&mut f10, run makeField(b"tail", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_10_bf_mixed_types", false, false, 0, 0, move f10)
+
+  // --- 11: Same-type bit-field straddling storage unit boundaries ---
+  let mut f11 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f11, run makeBitField(b"a", FieldType.scalar(ScalarKind.UnsignedInt), 20))
+  run List<FieldSpec>.append(&mut f11, run makeBitField(b"b", FieldType.scalar(ScalarKind.UnsignedInt), 20))
+  run List<FieldSpec>.append(&mut f11, run makeBitField(b"c", FieldType.scalar(ScalarKind.UnsignedInt), 12))
+  run List<FieldSpec>.append(&mut f11, run makeBitField(b"d", FieldType.scalar(ScalarKind.UnsignedInt), 32))
+  run List<FieldSpec>.append(&mut f11, run makeBitField(b"e", FieldType.scalar(ScalarKind.UnsignedInt), 1))
+  drop run pushRecord(&mut records, b"S_11_bf_straddle_u32", false, false, 0, 0, move f11)
+
+  // --- 12: 64-bit bit-fields straddling & exact full width ---
+  let mut f12 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f12, run makeField(b"lead", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f12, run makeBitField(b"a", FieldType.scalar(ScalarKind.UnsignedLongLong), 40))
+  run List<FieldSpec>.append(&mut f12, run makeBitField(b"b", FieldType.scalar(ScalarKind.UnsignedLongLong), 30))
+  run List<FieldSpec>.append(&mut f12, run makeBitField(b"c", FieldType.scalar(ScalarKind.UnsignedLongLong), 64))
+  run List<FieldSpec>.append(&mut f12, run makeBitField(b"d", FieldType.scalar(ScalarKind.LongLong), 1))
+  drop run pushRecord(&mut records, b"S_12_bf_straddle_u64", false, false, 0, 0, move f12)
+
+  // --- 13: Zero-width bit-fields (`: 0`) at start, middle, consecutive, and end ---
+  let mut f13 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"", FieldType.scalar(ScalarKind.Int), 0))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"a", FieldType.scalar(ScalarKind.UnsignedInt), 3))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"", FieldType.scalar(ScalarKind.Short), 0))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"b", FieldType.scalar(ScalarKind.UnsignedChar), 5))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"", FieldType.scalar(ScalarKind.Int), 0))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"", FieldType.scalar(ScalarKind.LongLong), 0))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"c", FieldType.scalar(ScalarKind.UnsignedInt), 1))
+  run List<FieldSpec>.append(&mut f13, run makeBitField(b"", FieldType.scalar(ScalarKind.LongLong), 0))
+  drop run pushRecord(&mut records, b"S_13_bf_zero_width", false, false, 0, 0, move f13)
+
+  // --- 14 & 15: Unnamed bit-fields (tests AAPCS / x86-64 / Darwin / MSVC alignment rule!) ---
+  let mut f14 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f14, run makeField(b"a", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f14, run makeBitField(b"", FieldType.scalar(ScalarKind.Int), 5))
+  run List<FieldSpec>.append(&mut f14, run makeField(b"b", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_14_bf_unnamed_int", false, false, 0, 0, move f14)
+
+  let mut f15 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f15, run makeField(b"a", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f15, run makeBitField(b"", FieldType.scalar(ScalarKind.LongLong), 1))
+  run List<FieldSpec>.append(&mut f15, run makeField(b"b", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_15_bf_unnamed_llong", false, false, 0, 0, move f15)
+
+  // --- 16: Unnamed bit-field ONLY plus trailing `: 0` ---
+  let mut f16 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f16, run makeField(b"a", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f16, run makeBitField(b"", FieldType.scalar(ScalarKind.Int), 0))
+  drop run pushRecord(&mut records, b"S_16_bf_trailing_zero", false, false, 0, 0, move f16)
+
+  // --- 17: `_BitInt(N)` bit-fields ---
+  let mut f17 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f17, run makeBitField(b"a", FieldType.bitInt(false, 1), 1))
+  run List<FieldSpec>.append(&mut f17, run makeBitField(b"b", FieldType.bitInt(true, 17), 9))
+  run List<FieldSpec>.append(&mut f17, run makeBitField(b"c", FieldType.bitInt(false, 24), 15))
+  run List<FieldSpec>.append(&mut f17, run makeBitField(b"", FieldType.bitInt(true, 32), 0))
+  run List<FieldSpec>.append(&mut f17, run makeBitField(b"d", FieldType.bitInt(true, 65), 40))
+  run List<FieldSpec>.append(&mut f17, run makeBitField(b"e", FieldType.bitInt(false, 128), 64))
+  drop run pushRecord(&mut records, b"S_17_bf_bitint", false, false, 0, 0, move f17)
+
+  // --- 18: Bit-fields in `union` ---
+  let mut f18 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f18, run makeBitField(b"a", FieldType.scalar(ScalarKind.UnsignedInt), 5))
+  run List<FieldSpec>.append(&mut f18, run makeBitField(b"b", FieldType.scalar(ScalarKind.UnsignedLongLong), 37))
+  run List<FieldSpec>.append(&mut f18, run makeBitField(b"c", FieldType.bitInt(false, 24), 19))
+  run List<FieldSpec>.append(&mut f18, run makeField(b"d", FieldType.scalar(ScalarKind.Char)))
+  let idxUnionBf = run pushRecord(&mut records, b"U_18_bf_union", true, false, 0, 0, move f18)
+
+  // --- 19..22: `#pragma pack(1|2|4|8)` with scalars + bit-fields ---
+  let packs: [u32; 4] = [1, 2, 4, 8]
+  let mut pi = usize.ZERO
+  while pi < 4 {
+    let pk = packs[pi]
+    let mut fp = List<FieldSpec>.make()
+    run List<FieldSpec>.append(&mut fp, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+    run List<FieldSpec>.append(&mut fp, run makeField(b"s0", FieldType.scalar(ScalarKind.Short)))
+    run List<FieldSpec>.append(&mut fp, run makeField(b"i0", FieldType.scalar(ScalarKind.Int)))
+    run List<FieldSpec>.append(&mut fp, run makeField(b"d0", FieldType.scalar(ScalarKind.Double)))
+    run List<FieldSpec>.append(&mut fp, run makeField(b"q0", FieldType.scalar(ScalarKind.Int128)))
+    run List<FieldSpec>.append(&mut fp, run makeBitField(b"bf1", FieldType.scalar(ScalarKind.UnsignedInt), 7))
+    run List<FieldSpec>.append(&mut fp, run makeBitField(b"bf2", FieldType.scalar(ScalarKind.UnsignedInt), 10))
+    run List<FieldSpec>.append(&mut fp, run makeBitField(b"bf3", FieldType.scalar(ScalarKind.UnsignedLongLong), 25))
+    run List<FieldSpec>.append(&mut fp, run makeField(b"tail", FieldType.scalar(ScalarKind.Char)))
+    let name = run fieldName(b"S_19_pack_", u32.toU64(pk))
+    drop run pushRecord(&mut records, Bytes.asSlice(&name), false, false, pk, 0, move fp)
+    pi = pi + usize.ONE
+  }
+
+  // --- 23 & 24: `alignas(N)` on members + tag `__attribute__((aligned(N)))` ---
+  let mut f23 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f23, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f23, run makeAlignedField(b"c1", FieldType.scalar(ScalarKind.Char), 4))
+  run List<FieldSpec>.append(&mut f23, run makeAlignedField(b"s0", FieldType.scalar(ScalarKind.Short), 16))
+  run List<FieldSpec>.append(&mut f23, run makeAlignedField(b"i0", FieldType.scalar(ScalarKind.Int), 32))
+  run List<FieldSpec>.append(&mut f23, run makeAlignedField(b"c2", FieldType.scalar(ScalarKind.Char), 64))
+  run List<FieldSpec>.append(&mut f23, run makeField(b"tail", FieldType.scalar(ScalarKind.Char)))
+  let idxAligned = run pushRecord(&mut records, b"S_23_member_alignas", false, false, 0, 0, move f23)
+
+  let mut f24 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f24, run makeField(b"a", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f24, run makeField(b"b", FieldType.scalar(ScalarKind.Short)))
+  let idxTagAligned = run pushRecord(&mut records, b"S_24_tag_aligned32", false, false, 0, 32, move f24)
+
+  // --- 25 & 26: `#pragma pack(1)` + `alignas(16)` & `#pragma pack(2)` + nested aligned struct ---
+  let mut f25 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f25, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f25, run makeAlignedField(b"i0", FieldType.scalar(ScalarKind.Int), 16))
+  run List<FieldSpec>.append(&mut f25, run makeField(b"c1", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_25_pack1_alignas16", false, false, 1, 0, move f25)
+
+  let mut f26 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f26, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f26, run makeField(b"nested_aligned", FieldType.record(idxTagAligned)))
+  run List<FieldSpec>.append(&mut f26, run makeField(b"c1", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_26_pack2_nested_aligned", false, false, 2, 0, move f26)
+
+  // --- 27 & 28: Nested packed inside unpacked, unpacked inside packed ---
+  let mut f27Inner = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f27Inner, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f27Inner, run makeField(b"ll", FieldType.scalar(ScalarKind.LongLong)))
+  let idxPackedInner = run pushRecord(&mut records, b"S_27_packed_inner", false, false, 1, 0, move f27Inner)
+
+  let mut f28 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f28, run makeField(b"c0", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f28, run makeField(b"in_p", FieldType.record(idxPackedInner)))
+  run List<FieldSpec>.append(&mut f28, run makeField(b"i0", FieldType.scalar(ScalarKind.Int)))
+  drop run pushRecord(&mut records, b"S_28_unpacked_with_packed", false, false, 0, 0, move f28)
+
+  // --- 29 & 30: Anonymous struct & anonymous union nesting ---
+  let mut fAnonS = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fAnonS, run makeField(b"ax", FieldType.scalar(ScalarKind.Short)))
+  run List<FieldSpec>.append(&mut fAnonS, run makeBitField(b"abf", FieldType.scalar(ScalarKind.UnsignedInt), 13))
+  run List<FieldSpec>.append(&mut fAnonS, run makeField(b"ay", FieldType.scalar(ScalarKind.Char)))
+  let idxAnonS = run pushRecord(&mut records, b"Anon_29_s", false, true, 0, 0, move fAnonS)
+
+  let mut fAnonU = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut fAnonU, run makeField(b"u_d", FieldType.scalar(ScalarKind.Double)))
+  run List<FieldSpec>.append(&mut fAnonU, run makeArrayField(b"u_b", FieldType.scalar(ScalarKind.Char), 10, 0))
+  run List<FieldSpec>.append(&mut fAnonU, run makeField(b"", FieldType.anonymous(idxAnonS)))
+  let idxAnonU = run pushRecord(&mut records, b"Anon_30_u", true, true, 0, 0, move fAnonU)
+
+  let mut f31 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f31, run makeField(b"tag", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f31, run makeField(b"", FieldType.anonymous(idxAnonU)))
+  run List<FieldSpec>.append(&mut f31, run makeField(b"end", FieldType.scalar(ScalarKind.Short)))
+  drop run pushRecord(&mut records, b"S_31_nested_anon_su", false, false, 0, 0, move f31)
+
+  // --- 32..36: Flexible array members (char, short, int, double, aligned struct) ---
+  let mut f32 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f32, run makeField(b"n", FieldType.scalar(ScalarKind.Int)))
+  run List<FieldSpec>.append(&mut f32, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f32, run makeFamField(b"fam", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_32_fam_char_tailpad", false, false, 0, 0, move f32)
+
+  let mut f33 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f33, run makeField(b"n", FieldType.scalar(ScalarKind.LongLong)))
+  run List<FieldSpec>.append(&mut f33, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f33, run makeFamField(b"fam", FieldType.scalar(ScalarKind.Short)))
+  drop run pushRecord(&mut records, b"S_33_fam_short_tailpad", false, false, 0, 0, move f33)
+
+  let mut f34 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f34, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f34, run makeFamField(b"fam", FieldType.scalar(ScalarKind.Double)))
+  drop run pushRecord(&mut records, b"S_34_fam_double", false, false, 0, 0, move f34)
+
+  let mut f35 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f35, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f35, run makeFamField(b"fam", FieldType.record(idxAligned)))
+  drop run pushRecord(&mut records, b"S_35_fam_aligned_struct", false, false, 0, 0, move f35)
+
+  let mut f36 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f36, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f36, run makeBitField(b"bf", FieldType.scalar(ScalarKind.UnsignedInt), 5))
+  run List<FieldSpec>.append(&mut f36, run makeFamField(b"fam", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_36_fam_after_bf", false, false, 0, 0, move f36)
+
+  // --- 37..39: Arrays (1D, 2D, array of odd structs, union of arrays & structs) ---
+  let mut f37 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f37, run makeArrayField(b"a3", FieldType.record(idxS3), 3, 0))
+  run List<FieldSpec>.append(&mut f37, run makeArrayField(b"m2d", FieldType.scalar(ScalarKind.Short), 2, 3))
+  run List<FieldSpec>.append(&mut f37, run makeArrayField(b"bi_arr", FieldType.bitInt(false, 24), 3, 0))
+  run List<FieldSpec>.append(&mut f37, run makeField(b"tail", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_37_arrays_2d_bitint", false, false, 0, 0, move f37)
+
+  let mut f38 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f38, run makeField(b"s3", FieldType.record(idxS3)))
+  run List<FieldSpec>.append(&mut f38, run makeField(b"ubf", FieldType.record(idxUnionBf)))
+  run List<FieldSpec>.append(&mut f38, run makeField(b"all", FieldType.record(idxAllScalars)))
+  run List<FieldSpec>.append(&mut f38, run makeAlignedField(b"c", FieldType.scalar(ScalarKind.Char), 32))
+  drop run pushRecord(&mut records, b"U_38_union_composite", true, false, 0, 0, move f38)
+
+  // --- 39: `#pragma pack(1)` on union + aligned member ---
+  let mut f39 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f39, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  run List<FieldSpec>.append(&mut f39, run makeField(b"ll", FieldType.scalar(ScalarKind.LongLong)))
+  run List<FieldSpec>.append(&mut f39, run makeArrayField(b"b9", FieldType.scalar(ScalarKind.Char), 9, 0))
+  drop run pushRecord(&mut records, b"U_39_union_pack1", true, false, 1, 0, move f39)
+
+  // --- 40: Bit-fields with signed vs unsigned char/short/int/long/long long ---
+  let mut f40 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f40, run makeBitField(b"a", FieldType.scalar(ScalarKind.SignedChar), 4))
+  run List<FieldSpec>.append(&mut f40, run makeBitField(b"b", FieldType.scalar(ScalarKind.UnsignedChar), 5))
+  run List<FieldSpec>.append(&mut f40, run makeBitField(b"c", FieldType.scalar(ScalarKind.Short), 12))
+  run List<FieldSpec>.append(&mut f40, run makeBitField(b"d", FieldType.scalar(ScalarKind.Int), 17))
+  run List<FieldSpec>.append(&mut f40, run makeBitField(b"e", FieldType.scalar(ScalarKind.Long), 25))
+  run List<FieldSpec>.append(&mut f40, run makeBitField(b"f", FieldType.scalar(ScalarKind.LongLong), 33))
+  drop run pushRecord(&mut records, b"S_40_bf_signed_unsigned", false, false, 0, 0, move f40)
+
+  // --- 41: Deeply packed bit-fields with `: 0` under `#pragma pack(1)` ---
+  let mut f41 = List<FieldSpec>.make()
+  run List<FieldSpec>.append(&mut f41, run makeBitField(b"a", FieldType.scalar(ScalarKind.UnsignedInt), 3))
+  run List<FieldSpec>.append(&mut f41, run makeBitField(b"", FieldType.scalar(ScalarKind.UnsignedInt), 0))
+  run List<FieldSpec>.append(&mut f41, run makeBitField(b"b", FieldType.scalar(ScalarKind.UnsignedInt), 5))
+  run List<FieldSpec>.append(&mut f41, run makeField(b"c", FieldType.scalar(ScalarKind.Char)))
+  drop run pushRecord(&mut records, b"S_41_pack1_bf_zero", false, false, 1, 0, move f41)
+
+  // Track non-FAM, non-anonymous records eligible for nested random fields.
+  let mut nestable = List<u32>.make()
+  run List<u32>.append(&mut nestable, idxS3)
+  run List<u32>.append(&mut nestable, idxS6)
+  run List<u32>.append(&mut nestable, idxS12)
+  run List<u32>.append(&mut nestable, idxS16)
+  run List<u32>.append(&mut nestable, idxPackedInner)
+  run List<u32>.append(&mut nestable, idxUnionBf)
+  run List<u32>.append(&mut nestable, idxTagAligned)
+
+  // --- Deterministic PRNG stress records ---
+  let mut rng = Rng.make(seed)
+  let mut rIdx = usize.ZERO
+  while rIdx < randomCount {
+    let isUnion = rng.range(5) == 0
+    let packRoll = rng.range(10)
+    let pack: u32 = if packRoll == 0 { 1 }
+      else if packRoll == 1 { 2 }
+      else if packRoll == 2 { 4 }
+      else if packRoll == 3 { 8 }
+      else { 0 }
+    let tagAlignRoll = rng.range(12)
+    let tagAlign: u32 = if tagAlignRoll == 0 { 16 }
+      else if tagAlignRoll == 1 { 32 }
+      else { 0 }
+
+    let fieldCount = usize.ONE + u64.toUsize(rng.range(8))
+    let mut fields = List<FieldSpec>.make()
+    let mut hasNamedField = false
+    let mut fi = usize.ZERO
+    while fi < fieldCount {
+      let kindRoll = rng.range(100)
+      let fname = run fieldName(b"m_", usize.toU64(fi))
+      if kindRoll < 38 {
+        // Plain scalar (with occasional alignas)
+        let ty = FieldType.scalar(scalarFromIndex(rng.next()))
+        let mut alignAs: u32 = 0
+        if rng.range(6) == 0 {
+          let minA = maxNaturalAlign(ty)
+          let cand: u32 = match rng.range(4) {
+            0 => 4
+            1 => 8
+            2 => 16
+            _ => 32
+          }
+          if cand >= minA {
+            alignAs = cand
+          }
+        }
+        run List<FieldSpec>.append(&mut fields, run makeAlignedField(Bytes.asSlice(&fname), ty, alignAs))
+        hasNamedField = true
+      } else if kindRoll < 52 {
+        // `_BitInt(1..128)` scalar
+        let signed = rng.range(2) == 0
+        let w = if signed { bitIntWidthChoice(rng.next()) } else if rng.range(6) == 0 { 1 } else { bitIntWidthChoice(rng.next()) }
+        run List<FieldSpec>.append(&mut fields, run makeField(Bytes.asSlice(&fname), FieldType.bitInt(signed, w)))
+        hasNamedField = true
+      } else if kindRoll < 78 {
+        // Bit-field (named, unnamed, or zero-width `: 0`)
+        let bfSub = rng.range(10)
+        let bfTypeRoll = rng.range(7)
+        let mut bfTy = FieldType.scalar(ScalarKind.UnsignedInt)
+        let mut maxW: u16 = 32
+        if bfTypeRoll == 0 {
+          bfTy = FieldType.scalar(ScalarKind.Bool)
+          maxW = 1
+        } else if bfTypeRoll == 1 {
+          bfTy = FieldType.scalar(ScalarKind.UnsignedChar)
+          maxW = 8
+        } else if bfTypeRoll == 2 {
+          bfTy = FieldType.scalar(ScalarKind.Short)
+          maxW = 16
+        } else if bfTypeRoll == 3 {
+          bfTy = FieldType.scalar(ScalarKind.Int)
+          maxW = 32
+        } else if bfTypeRoll == 4 {
+          bfTy = FieldType.scalar(ScalarKind.UnsignedLong)
+          maxW = 32
+        } else if bfTypeRoll == 5 {
+          bfTy = FieldType.scalar(ScalarKind.UnsignedLongLong)
+          maxW = 64
+        } else {
+          let bw = bitIntWidthChoice(rng.next())
+          bfTy = FieldType.bitInt(false, bw)
+          maxW = if bw > 64 { 64 } else { bw }
+        }
+        if bfSub == 0 && !isUnion {
+          // Zero-width unnamed bit-field `: 0`
+          run List<FieldSpec>.append(&mut fields, run makeBitField(b"", bfTy, 0))
+        } else if bfSub == 1 {
+          // Unnamed sized bit-field
+          let w: u16 = 1 + u64.toU16(rng.range(u16.toU64(maxW)))
+          run List<FieldSpec>.append(&mut fields, run makeBitField(b"", bfTy, w))
+        } else {
+          let w: u16 = 1 + u64.toU16(rng.range(u16.toU64(maxW)))
+          run List<FieldSpec>.append(&mut fields, run makeBitField(Bytes.asSlice(&fname), bfTy, w))
+          hasNamedField = true
+        }
+      } else if kindRoll < 86 {
+        // `_Atomic(T)` scalar or small struct
+        if rng.range(3) == 0 {
+          let nLen = List<u32>.length(&nestable)
+          let pick = List<u32>.get(&nestable, u64.toUsize(rng.range(usize.toU64(nLen))))
+          run List<FieldSpec>.append(&mut fields, run makeField(Bytes.asSlice(&fname), FieldType.atomicRecord(pick)))
+        } else {
+          let aScalars: [ScalarKind; 6] = [
+            ScalarKind.Bool,
+            ScalarKind.Char,
+            ScalarKind.Short,
+            ScalarKind.Int,
+            ScalarKind.LongLong,
+            ScalarKind.Pointer,
+          ]
+          let sk = aScalars[u64.toUsize(rng.range(6))]
+          run List<FieldSpec>.append(&mut fields, run makeField(Bytes.asSlice(&fname), FieldType.atomicScalar(sk)))
+        }
+        hasNamedField = true
+      } else if kindRoll < 94 {
+        // Nested struct/union (or small 1D array of scalar/struct)
+        let nLen = List<u32>.length(&nestable)
+        let pick = List<u32>.get(&nestable, u64.toUsize(rng.range(usize.toU64(nLen))))
+        if rng.range(2) == 0 {
+          run List<FieldSpec>.append(&mut fields, run makeField(Bytes.asSlice(&fname), FieldType.record(pick)))
+        } else {
+          let arrLen = 1 + u64.toU32(rng.range(4))
+          run List<FieldSpec>.append(&mut fields, run makeArrayField(Bytes.asSlice(&fname), FieldType.scalar(scalarFromIndex(rng.next())), arrLen, 0))
+        }
+        hasNamedField = true
+      } else {
+        // Inline anonymous struct or union
+        let anonIsUnion = rng.range(2) == 0
+        let mut af = List<FieldSpec>.make()
+        let aName0 = run fieldName(b"af0_", usize.toU64(rIdx * 16 + fi))
+        let aName1 = run fieldName(b"af1_", usize.toU64(rIdx * 16 + fi))
+        run List<FieldSpec>.append(&mut af, run makeField(Bytes.asSlice(&aName0), FieldType.scalar(scalarFromIndex(rng.next()))))
+        run List<FieldSpec>.append(&mut af, run makeField(Bytes.asSlice(&aName1), FieldType.scalar(scalarFromIndex(rng.next()))))
+        let anonTag = run fieldName(b"Anon_fuzz_", usize.toU64(rIdx * 16 + fi))
+        let anonIdx = run pushRecord(&mut records, Bytes.asSlice(&anonTag), anonIsUnion, true, 0, 0, move af)
+        run List<FieldSpec>.append(&mut fields, run makeField(b"", FieldType.anonymous(anonIdx)))
+        hasNamedField = true
+      }
+      fi = fi + usize.ONE
+    }
+
+    // Ensure every struct/union has at least one named member (C23 6.7.2.1).
+    if !hasNamedField {
+      run List<FieldSpec>.append(&mut fields, run makeField(b"guard_m", FieldType.scalar(ScalarKind.Char)))
+    }
+
+    // Occasionally append a flexible array member to non-union structs.
+    let mut hasFam = false
+    if !isUnion && rng.range(8) == 0 {
+      let famTy = FieldType.scalar(scalarFromIndex(rng.next()))
+      run List<FieldSpec>.append(&mut fields, run makeFamField(b"fam_tail", famTy))
+      hasFam = true
+    }
+
+    let rName = if isUnion {
+      run fieldName(b"U_fuzz_", usize.toU64(rIdx))
+    } else {
+      run fieldName(b"S_fuzz_", usize.toU64(rIdx))
+    }
+    let recIdx = run pushRecord(&mut records, Bytes.asSlice(&rName), isUnion, false, pack, tagAlign, move fields)
+    if !hasFam && List<u32>.length(&nestable) < 24 {
+      run List<u32>.append(&mut nestable, recIdx)
+    }
+    rIdx = rIdx + usize.ONE
+  }
+
+  return RecordCorpus { seed: seed, records: move records }
+}
+
+effect fn emitScalarSpelling(out: &mut Bytes, scalar: ScalarKind, bitIntWidth: u16) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match scalar {
+    ScalarKind.Bool => { run Bytes.append(&mut out.*, b"bool") }
+    ScalarKind.Char => { run Bytes.append(&mut out.*, b"char") }
+    ScalarKind.SignedChar => { run Bytes.append(&mut out.*, b"signed char") }
+    ScalarKind.UnsignedChar => { run Bytes.append(&mut out.*, b"unsigned char") }
+    ScalarKind.Short => { run Bytes.append(&mut out.*, b"short") }
+    ScalarKind.UnsignedShort => { run Bytes.append(&mut out.*, b"unsigned short") }
+    ScalarKind.Int => { run Bytes.append(&mut out.*, b"int") }
+    ScalarKind.UnsignedInt => { run Bytes.append(&mut out.*, b"unsigned int") }
+    ScalarKind.Long => { run Bytes.append(&mut out.*, b"long") }
+    ScalarKind.UnsignedLong => { run Bytes.append(&mut out.*, b"unsigned long") }
+    ScalarKind.LongLong => { run Bytes.append(&mut out.*, b"long long") }
+    ScalarKind.UnsignedLongLong => { run Bytes.append(&mut out.*, b"unsigned long long") }
+    ScalarKind.Int128 => { run Bytes.append(&mut out.*, b"__int128") }
+    ScalarKind.UInt128 => { run Bytes.append(&mut out.*, b"unsigned __int128") }
+    ScalarKind.Float => { run Bytes.append(&mut out.*, b"float") }
+    ScalarKind.Double => { run Bytes.append(&mut out.*, b"double") }
+    ScalarKind.LongDouble => { run Bytes.append(&mut out.*, b"long double") }
+    ScalarKind.Pointer => { run Bytes.append(&mut out.*, b"void *") }
+    ScalarKind.BitInt => {
+      run Bytes.append(&mut out.*, b"_BitInt(")
+      run appendDecimalU64(&mut out.*, u16.toU64(bitIntWidth))
+      run Bytes.append(&mut out.*, b")")
+    }
+    ScalarKind.UBitInt => {
+      run Bytes.append(&mut out.*, b"unsigned _BitInt(")
+      run appendDecimalU64(&mut out.*, u16.toU64(bitIntWidth))
+      run Bytes.append(&mut out.*, b")")
+    }
+  }
+  return ()
+}
+
+effect fn emitRecordFields(
+  out: &mut Bytes,
+  records: &[RecordSpec],
+  fields: &[FieldSpec],
+  indent: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut i = usize.ZERO
+  while i < fields.length {
+    let f = &fields[i]
+    run Bytes.append(&mut out.*, indent)
+    if f.alignAs > 0 {
+      run Bytes.append(&mut out.*, b"alignas(")
+      run appendDecimalU64(&mut out.*, u32.toU64(f.alignAs))
+      run Bytes.append(&mut out.*, b") ")
+    }
+    match f.ty.kind {
+      FieldTypeKind.AnonymousRecord => {
+        let sub = &records[u32.toUsize(f.ty.recordIndex)]
+        run Bytes.append(&mut out.*, if sub.isUnion { b"union {\n" } else { b"struct {\n" })
+        let mut subIndent = run Bytes.copy(indent)
+        run Bytes.append(&mut subIndent, b"  ")
+        run emitRecordFields(&mut out.*, records, List<FieldSpec>.asSlice(&sub.fields), Bytes.asSlice(&subIndent))
+        run Bytes.append(&mut out.*, indent)
+        run Bytes.append(&mut out.*, b"};\n")
+      }
+      FieldTypeKind.NestedRecord => {
+        let sub = &records[u32.toUsize(f.ty.recordIndex)]
+        if f.ty.isAtomic {
+          run Bytes.append(&mut out.*, b"_Atomic(")
+        }
+        run Bytes.append(&mut out.*, if sub.isUnion { b"union " } else { b"struct " })
+        run Bytes.append(&mut out.*, Bytes.asSlice(&sub.name))
+        if f.ty.isAtomic {
+          run Bytes.append(&mut out.*, b")")
+        }
+        run Bytes.append(&mut out.*, b" ")
+        run Bytes.append(&mut out.*, Bytes.asSlice(&f.name))
+        if f.ty.isFlexibleArray {
+          run Bytes.append(&mut out.*, b"[]")
+        } else if f.ty.arrayLen > 0 {
+          run Bytes.append(&mut out.*, b"[")
+          run appendDecimalU64(&mut out.*, u32.toU64(f.ty.arrayLen))
+          run Bytes.append(&mut out.*, b"]")
+          if f.ty.arrayLen2 > 0 {
+            run Bytes.append(&mut out.*, b"[")
+            run appendDecimalU64(&mut out.*, u32.toU64(f.ty.arrayLen2))
+            run Bytes.append(&mut out.*, b"]")
+          }
+        }
+        run Bytes.append(&mut out.*, b";\n")
+      }
+      FieldTypeKind.Scalar => {
+        if f.ty.isAtomic {
+          run Bytes.append(&mut out.*, b"_Atomic(")
+          run emitScalarSpelling(&mut out.*, f.ty.scalarKind, f.ty.bitIntWidth)
+          run Bytes.append(&mut out.*, b")")
+        } else {
+          run emitScalarSpelling(&mut out.*, f.ty.scalarKind, f.ty.bitIntWidth)
+        }
+        if Bytes.length(&f.name) > usize.ZERO {
+          run Bytes.append(&mut out.*, b" ")
+          run Bytes.append(&mut out.*, Bytes.asSlice(&f.name))
+        }
+        if f.isBitField {
+          run Bytes.append(&mut out.*, b" : ")
+          run appendDecimalU64(&mut out.*, u16.toU64(f.bitWidth))
+        } else if f.ty.isFlexibleArray {
+          run Bytes.append(&mut out.*, b"[]")
+        } else if f.ty.arrayLen > 0 {
+          run Bytes.append(&mut out.*, b"[")
+          run appendDecimalU64(&mut out.*, u32.toU64(f.ty.arrayLen))
+          run Bytes.append(&mut out.*, b"]")
+          if f.ty.arrayLen2 > 0 {
+            run Bytes.append(&mut out.*, b"[")
+            run appendDecimalU64(&mut out.*, u32.toU64(f.ty.arrayLen2))
+            run Bytes.append(&mut out.*, b"]")
+          }
+        }
+        run Bytes.append(&mut out.*, b";\n")
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Emits self-contained header-free C23 source for every record in `corpus`, followed by a
+/// `sizeof(...)` enum forcing Clang to materialize and dump every top-level record's layout.
+pub effect fn emitCSource(corpus: &RecordCorpus) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"/* Generated by silk c.LayoutFuzz (seed=")
+  run appendDecimalU64(&mut out, corpus.seed)
+  run Bytes.append(&mut out, b") */\n")
+  let recs = List<RecordSpec>.asSlice(&corpus.records)
+  let mut i = usize.ZERO
+  while i < recs.length {
+    let r = &recs[i]
+    if r.isAnonymousHelper {
+      i = i + usize.ONE
+      continue
+    }
+    if r.pack > 0 {
+      run Bytes.append(&mut out, b"#pragma pack(push, ")
+      run appendDecimalU64(&mut out, u32.toU64(r.pack))
+      run Bytes.append(&mut out, b")\n")
+    }
+    run Bytes.append(&mut out, if r.isUnion { b"union " } else { b"struct " })
+    if r.tagAlign > 0 {
+      run Bytes.append(&mut out, b"__attribute__((aligned(")
+      run appendDecimalU64(&mut out, u32.toU64(r.tagAlign))
+      run Bytes.append(&mut out, b"))) ")
+    }
+    run Bytes.append(&mut out, Bytes.asSlice(&r.name))
+    run Bytes.append(&mut out, b" {\n")
+    run emitRecordFields(&mut out, recs, List<FieldSpec>.asSlice(&r.fields), b"  ")
+    run Bytes.append(&mut out, b"};\n")
+    if r.pack > 0 {
+      run Bytes.append(&mut out, b"#pragma pack(pop)\n")
+    }
+    i = i + usize.ONE
+  }
+
+  run Bytes.append(&mut out, b"enum {\n")
+  let mut k = usize.ZERO
+  let mut emitted = usize.ZERO
+  while k < recs.length {
+    let r = &recs[k]
+    if !r.isAnonymousHelper {
+      if emitted > usize.ZERO {
+        run Bytes.append(&mut out, b",\n")
+      }
+      run Bytes.append(&mut out, b"  _silk_fuzz_sz_")
+      run appendDecimalU64(&mut out, usize.toU64(k))
+      run Bytes.append(&mut out, if r.isUnion { b" = sizeof(union " } else { b" = sizeof(struct " })
+      run Bytes.append(&mut out, Bytes.asSlice(&r.name))
+      run Bytes.append(&mut out, b")")
+      emitted = emitted + usize.ONE
+    }
+    k = k + usize.ONE
+  }
+  run Bytes.append(&mut out, b"\n};\n")
+  return move out
+}
+
+/// Counts top-level (non-anonymous-helper) records in `corpus`.
+pub fn topLevelRecordCount(corpus: &RecordCorpus) -> usize {
+  let recs = List<RecordSpec>.asSlice(&corpus.records)
+  let mut n = usize.ZERO
+  let mut i = usize.ZERO
+  while i < recs.length {
+    if !recs[i].isAnonymousHelper {
+      n = n + usize.ONE
+    }
+    i = i + usize.ONE
+  }
+  return n
+}
+
+/// Parses Clang's `-Xclang -fdump-record-layouts-simple` output (both Itanium and MSVC formats),
+/// skipping anonymous inner records (`::(anonymous ...)`) and returning all named top-level records.
+pub effect fn parseClangLayoutDump(raw: &[u8]) -> List<RecordLayout>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<RecordLayout>.make()
+  let mut curName = Bytes.make()
+  let mut curIsUnion = false
+  let mut curValid = false
+  let mut curSize: u64 = 0
+  let mut curAlign: u64 = 0
+
+  let mut lineStart = usize.ZERO
+  let mut i = usize.ZERO
+  while i <= raw.length {
+    if i == raw.length || raw[i] == 10 {
+      let mut lineEnd = i
+      if lineEnd > lineStart && raw[lineEnd - usize.ONE] == 13 {
+        lineEnd = lineEnd - usize.ONE
+      }
+      let line = Slice.view<u8>(raw, lineStart, lineEnd - lineStart)
+      // Trim leading spaces.
+      let mut s = usize.ZERO
+      while s < line.length && (line[s] == 32 || line[s] == 9) {
+        s = s + usize.ONE
+      }
+      let trimmed = Slice.view<u8>(line, s, line.length - s)
+
+      if startsWith(trimmed, b"Type: ") {
+        let rest = Slice.view<u8>(trimmed, 6, trimmed.length - 6)
+        curValid = false
+        if !containsBytes(rest, b"::") {
+          if startsWith(rest, b"struct ") {
+            curName = run Bytes.copy(Slice.view<u8>(rest, 7, rest.length - 7))
+            curIsUnion = false
+            curValid = true
+            curSize = 0
+            curAlign = 0
+          } else if startsWith(rest, b"union ") {
+            curName = run Bytes.copy(Slice.view<u8>(rest, 6, rest.length - 6))
+            curIsUnion = true
+            curValid = true
+            curSize = 0
+            curAlign = 0
+          }
+        }
+      } else if curValid && startsWith(trimmed, b"Size:") {
+        let mut p: usize = 5
+        if let Option<u64>.Some { value } = parseDecimalU64(trimmed, &mut p) {
+          curSize = value
+        }
+      } else if curValid && startsWith(trimmed, b"Alignment:") {
+        let mut p: usize = 10
+        if let Option<u64>.Some { value } = parseDecimalU64(trimmed, &mut p) {
+          curAlign = value
+        }
+      } else if curValid && startsWith(trimmed, b"FieldOffsets: [") {
+        let mut offsets = List<u64>.make()
+        let mut p: usize = 15
+        while p < trimmed.length && trimmed[p] != 93 {
+          if let Option<u64>.Some { value } = parseDecimalU64(trimmed, &mut p) {
+            run List<u64>.append(&mut offsets, value)
+          }
+          while p < trimmed.length && (trimmed[p] == 44 || trimmed[p] == 32 || trimmed[p] == 9) {
+            p = p + usize.ONE
+          }
+        }
+        run List<RecordLayout>.append(
+          &mut out,
+          RecordLayout {
+            name: run Bytes.copy(Bytes.asSlice(&curName)),
+            isUnion: curIsUnion,
+            sizeBits: curSize,
+            alignBits: curAlign,
+            fieldBitOffsets: move offsets,
+          },
+        )
+        curValid = false
+      }
+      lineStart = i + usize.ONE
+    }
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+fn endsWithBytes(haystack: &[u8], suffix: &[u8]) -> bool {
+  if haystack.length < suffix.length {
+    return false
+  }
+  let base = haystack.length - suffix.length
+  let mut i = usize.ZERO
+  while i < suffix.length {
+    if haystack[base + i] != suffix[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn findBundledClangInToolchainsDir(toolchainsDir: &Path) -> Option<ClangTool>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if !run FileSystem.exists(toolchainsDir) {
+    return Option<ClangTool>.none()
+  }
+  let entries = match move run Effect.result(FileSystem.listDirectory(toolchainsDir)) {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => {
+      drop error
+      return Option<ClangTool>.none()
+    }
+  }
+  // `listDirectory` returns entries sorted by path bytes; scan newest-first.
+  let slice = List<DirectoryEntry>.asSlice(&entries)
+  let mut idx = slice.length
+  while idx > usize.ZERO {
+    idx = idx - usize.ONE
+    let llvmMulti = run Path.join(&slice[idx].path, "lib/silk/llvm/bin/llvm")
+    if run FileSystem.exists(&llvmMulti) {
+      return Option<ClangTool>.some(ClangTool { path: move llvmMulti, isMulticall: true })
+    }
+    let clangBin = run Path.join(&slice[idx].path, "lib/silk/llvm/bin/clang")
+    if run FileSystem.exists(&clangBin) {
+      return Option<ClangTool>.some(ClangTool { path: move clangBin, isMulticall: false })
+    }
+  }
+  return Option<ClangTool>.none()
+}
+
+/// Discovers bundled Silk LLVM Clang `23.1.5` (via `SILK_CLANG`, `$SILK_HOME/toolchains`, or
+/// `$HOME/.silk/toolchains`) or a matching host Clang `23.1.5` without requiring `PATH`.
+pub effect fn findClangTool() -> Option<ClangTool>
+  ! FileError | HostInputError | OutOfMemoryError
+  ? &mut FileSystem | &mut HostInput | &mut Allocator {
+  if let Option<Bytes>.Some { value: envClang } = move run HostInput.variableNamed("SILK_CLANG") {
+    let raw = Bytes.asSlice(&envClang)
+    if raw.length > usize.ZERO {
+      let p = run Path.fromBytes(raw)
+      if run FileSystem.exists(&p) {
+        let isMulti = endsWithBytes(raw, b"/llvm")
+        return Option<ClangTool>.some(ClangTool { path: move p, isMulticall: isMulti })
+      }
+    }
+  }
+  if let Option<Bytes>.Some { value: silkHome } = move run HostInput.variableNamed("SILK_HOME") {
+    let raw = Bytes.asSlice(&silkHome)
+    if raw.length > usize.ZERO {
+      let homePath = run Path.fromBytes(raw)
+      let tcDir = run Path.join(&homePath, "toolchains")
+      if let Option<ClangTool>.Some { value } = move run findBundledClangInToolchainsDir(&tcDir) {
+        return Option<ClangTool>.some(move value)
+      }
+    }
+  }
+  if let Option<Bytes>.Some { value: userHome } = move run HostInput.variableNamed("HOME") {
+    let raw = Bytes.asSlice(&userHome)
+    if raw.length > usize.ZERO {
+      let homePath = run Path.fromBytes(raw)
+      let tcDir = run Path.join(&homePath, ".silk/toolchains")
+      if let Option<ClangTool>.Some { value } = move run findBundledClangInToolchainsDir(&tcDir) {
+        return Option<ClangTool>.some(move value)
+      }
+    }
+  }
+  let directCandidates = [
+    "/opt/homebrew/opt/llvm/bin/clang",
+    "/usr/local/opt/llvm/bin/clang",
+    "/usr/bin/clang",
+  ]
+  let mut di = usize.ZERO
+  while di < directCandidates.length {
+    let p = run Path.make(directCandidates[di])
+    if run FileSystem.exists(&p) {
+      return Option<ClangTool>.some(ClangTool { path: move p, isMulticall: false })
+    }
+    di = di + usize.ONE
+  }
+  return Option<ClangTool>.none()
+}
+
+/// Invokes Clang `--target=<triple> -std=c23 -fsyntax-only -Xclang -fdump-record-layouts-simple`
+/// on `cFilePath` and parses every record's bit-level layout.
+pub effect fn extractClangLayouts(
+  tool: &ClangTool,
+  triple: &[u8],
+  cFilePath: &Path,
+) -> ClangLayoutExtraction
+  ! ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let mut req = run ChildProcess.request(&tool.path)
+  if tool.isMulticall {
+    run ChildProcess.addArgumentBytes(&mut req, b"clang")
+  }
+  let mut targetArg = run Bytes.copy(b"--target=")
+  run Bytes.append(&mut targetArg, triple)
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&targetArg))
+  run ChildProcess.addArgumentBytes(&mut req, b"-std=c23")
+  run ChildProcess.addArgumentBytes(&mut req, b"-nostdinc")
+  run ChildProcess.addArgumentBytes(&mut req, b"-fsyntax-only")
+  run ChildProcess.addArgumentBytes(&mut req, b"-Xclang")
+  run ChildProcess.addArgumentBytes(&mut req, b"-fdump-record-layouts-simple")
+  run ChildProcess.addArgumentBytes(&mut req, b"-Wno-everything")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(cFilePath))
+  let res = run ChildProcess.submit(&req)
+  let code = Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+  let layouts = if code == 0 {
+    run parseClangLayoutDump(ChildProcess.outputBytes(&res))
+  } else {
+    List<RecordLayout>.make()
+  }
+  return ClangLayoutExtraction {
+    triple: run Bytes.copy(triple),
+    exitCode: code,
+    layouts: move layouts,
+    stderr: run Bytes.copy(ChildProcess.errorBytes(&res)),
+  }
+}
+
+/// Looks up a parsed [`RecordLayout`] by exact record name.
+pub fn findLayout<'a>(layouts: &'a [RecordLayout], name: &[u8]) -> Option<&'a RecordLayout> {
+  let mut i = usize.ZERO
+  while i < layouts.length {
+    if sameBytes(Bytes.asSlice(&layouts[i].name), name) {
+      return Option<&'a RecordLayout>.some(&layouts[i])
+    }
+    i = i + usize.ONE
+  }
+  return Option<&'a RecordLayout>.none()
+}
+
+/// Compares `expected` (Clang ground truth) against `actual` (`CLayout`) for `triple`, returning
+/// every size, alignment, field-count, or bit-offset mismatch with exact diagnostic details.
+pub effect fn compareRecordLayouts(
+  triple: &[u8],
+  expected: &[RecordLayout],
+  actual: &[RecordLayout],
+) -> List<LayoutMismatch>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<LayoutMismatch>.make()
+  let mut i = usize.ZERO
+  while i < expected.length {
+    let exp = &expected[i]
+    let expName = Bytes.asSlice(&exp.name)
+    match findLayout(actual, expName) {
+      Option<&RecordLayout>.None => {
+        run List<LayoutMismatch>.append(
+          &mut out,
+          LayoutMismatch {
+            triple: run Bytes.copy(triple),
+            recordName: run Bytes.copy(expName),
+            detail: run Bytes.copy(b"missing layout in candidate output"),
+          },
+        )
+      }
+      Option<&RecordLayout>.Some { value: act } => {
+        if exp.sizeBits != act.sizeBits {
+          let mut d = run Bytes.copy(b"sizeof mismatch: expected ")
+          run appendDecimalU64(&mut d, exp.sizeBits / 8)
+          run Bytes.append(&mut d, b"B (")
+          run appendDecimalU64(&mut d, exp.sizeBits)
+          run Bytes.append(&mut d, b"b), actual ")
+          run appendDecimalU64(&mut d, act.sizeBits / 8)
+          run Bytes.append(&mut d, b"B (")
+          run appendDecimalU64(&mut d, act.sizeBits)
+          run Bytes.append(&mut d, b"b)")
+          run List<LayoutMismatch>.append(
+            &mut out,
+            LayoutMismatch {
+              triple: run Bytes.copy(triple),
+              recordName: run Bytes.copy(expName),
+              detail: move d,
+            },
+          )
+        }
+        if exp.alignBits != act.alignBits {
+          let mut d = run Bytes.copy(b"alignof mismatch: expected ")
+          run appendDecimalU64(&mut d, exp.alignBits / 8)
+          run Bytes.append(&mut d, b"B, actual ")
+          run appendDecimalU64(&mut d, act.alignBits / 8)
+          run Bytes.append(&mut d, b"B")
+          run List<LayoutMismatch>.append(
+            &mut out,
+            LayoutMismatch {
+              triple: run Bytes.copy(triple),
+              recordName: run Bytes.copy(expName),
+              detail: move d,
+            },
+          )
+        }
+        let expOffs = List<u64>.asSlice(&exp.fieldBitOffsets)
+        let actOffs = List<u64>.asSlice(&act.fieldBitOffsets)
+        if expOffs.length != actOffs.length {
+          let mut d = run Bytes.copy(b"field count mismatch: expected ")
+          run appendDecimalU64(&mut d, usize.toU64(expOffs.length))
+          run Bytes.append(&mut d, b", actual ")
+          run appendDecimalU64(&mut d, usize.toU64(actOffs.length))
+          run List<LayoutMismatch>.append(
+            &mut out,
+            LayoutMismatch {
+              triple: run Bytes.copy(triple),
+              recordName: run Bytes.copy(expName),
+              detail: move d,
+            },
+          )
+        } else {
+          let mut f = usize.ZERO
+          while f < expOffs.length {
+            if expOffs[f] != actOffs[f] {
+              let mut d = run Bytes.copy(b"field #")
+              run appendDecimalU64(&mut d, usize.toU64(f))
+              run Bytes.append(&mut d, b" bit-offset mismatch: expected ")
+              run appendDecimalU64(&mut d, expOffs[f])
+              run Bytes.append(&mut d, b" (byte ")
+              run appendDecimalU64(&mut d, expOffs[f] / 8)
+              run Bytes.append(&mut d, b":")
+              run appendDecimalU64(&mut d, expOffs[f] % 8)
+              run Bytes.append(&mut d, b"), actual ")
+              run appendDecimalU64(&mut d, actOffs[f])
+              run Bytes.append(&mut d, b" (byte ")
+              run appendDecimalU64(&mut d, actOffs[f] / 8)
+              run Bytes.append(&mut d, b":")
+              run appendDecimalU64(&mut d, actOffs[f] % 8)
+              run Bytes.append(&mut d, b")")
+              run List<LayoutMismatch>.append(
+                &mut out,
+                LayoutMismatch {
+                  triple: run Bytes.copy(triple),
+                  recordName: run Bytes.copy(expName),
+                  detail: move d,
+                },
+              )
+            }
+            f = f + usize.ONE
+          }
+        }
+      }
+    }
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+/// Formats one [`LayoutMismatch`] into a human-readable diagnostic line.
+pub effect fn formatMismatch(m: &LayoutMismatch) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"[")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.triple))
+  run Bytes.append(&mut out, b"] ")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.recordName))
+  run Bytes.append(&mut out, b": ")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.detail))
+  return move out
+}
+
+/// Serializes one target's extracted [`RecordLayout`] list as deterministic JSON.
+pub effect fn formatOracleJson(triple: &[u8], seed: u64, layouts: &[RecordLayout]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"{\n  \"triple\": \"")
+  run Bytes.append(&mut out, triple)
+  run Bytes.append(&mut out, b"\",\n  \"seed\": ")
+  run appendDecimalU64(&mut out, seed)
+  run Bytes.append(&mut out, b",\n  \"recordCount\": ")
+  run appendDecimalU64(&mut out, usize.toU64(layouts.length))
+  run Bytes.append(&mut out, b",\n  \"records\": [\n")
+  let mut i = usize.ZERO
+  while i < layouts.length {
+    let r = &layouts[i]
+    run Bytes.append(&mut out, b"    {\"name\": \"")
+    run Bytes.append(&mut out, Bytes.asSlice(&r.name))
+    run Bytes.append(&mut out, b"\", \"kind\": \"")
+    run Bytes.append(&mut out, if r.isUnion { b"union" } else { b"struct" })
+    run Bytes.append(&mut out, b"\", \"sizeBytes\": ")
+    run appendDecimalU64(&mut out, r.sizeBits / 8)
+    run Bytes.append(&mut out, b", \"alignBytes\": ")
+    run appendDecimalU64(&mut out, r.alignBits / 8)
+    run Bytes.append(&mut out, b", \"fieldBitOffsets\": [")
+    let offs = List<u64>.asSlice(&r.fieldBitOffsets)
+    let mut f = usize.ZERO
+    while f < offs.length {
+      if f > usize.ZERO {
+        run Bytes.append(&mut out, b", ")
+      }
+      run appendDecimalU64(&mut out, offs[f])
+      f = f + usize.ONE
+    }
+    run Bytes.append(&mut out, b"]}")
+    if i + usize.ONE < layouts.length {
+      run Bytes.append(&mut out, b",")
+    }
+    run Bytes.append(&mut out, b"\n")
+    i = i + usize.ONE
+  }
+  run Bytes.append(&mut out, b"  ]\n}\n")
+  return move out
+}
+
+/// Writes `fuzz_records.c` and nine deterministic `<triple>.json` Clang ground-truth oracle
+/// snapshots into `outDir`. Returns total record layouts written across all nine triples, or `0`
+/// if any triple failed Clang layout extraction.
+pub effect fn writeNineTripleOracleSnapshots(
+  tool: &ClangTool,
+  outDir: &Path,
+  seed: u64,
+  randomCount: usize,
+) -> usize
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  run FileSystem.createDirectoriesRecursively(outDir)
+  let corpus = run generateCorpus(seed, randomCount)
+  let expectedCount = topLevelRecordCount(&corpus)
+  let src = run emitCSource(&corpus)
+  let cFile = run Path.join(outDir, "fuzz_records.c")
+  run FileSystem.writeFile(&cFile, Bytes.asSlice(&src))
+
+  let triples = allNineTriples()
+  let mut total = usize.ZERO
+  let mut i = usize.ZERO
+  while i < triples.length {
+    let triple = triples[i]
+    let res = run extractClangLayouts(tool, triple, &cFile)
+    if res.exitCode != 0 {
+      return usize.ZERO
+    }
+    let layouts = List<RecordLayout>.asSlice(&res.layouts)
+    if layouts.length != expectedCount {
+      return usize.ZERO
+    }
+    let json = run formatOracleJson(triple, seed, layouts)
+    let mut name = run Bytes.copy(triple)
+    run Bytes.append(&mut name, b".json")
+    let outFile = run Path.joinBytes(outDir, Bytes.asSlice(&name))
+    run FileSystem.writeFile(&outFile, Bytes.asSlice(&json))
+    total = total + layouts.length
+    i = i + usize.ONE
+  }
+  return total
+}
+
+/// Verifies every triple in `allNineTriples()` resolves cleanly in `semantic.CTarget`.
+pub fn allNineTriplesResolve() -> bool {
+  let triples = allNineTriples()
+  let mut i = usize.ZERO
+  while i < triples.length {
+    if Option<CTarget>.isNone(&CTarget.resolve(triples[i])) {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
