@@ -6,12 +6,13 @@
 //! jump index for O(1) skipped-group jumps, detected include guard macro, and `#pragma once`.
 //!
 //! The byte-scanning hot paths (`prescanClean`, `scanHSpace`, `scanIdentRun`, `scanQuotedBody`,
-//! `scanLineCommentBody`, `scanBlockCommentBody`) are cleanly factored so `silk.simd` block
-//! classifiers drop in directly without changing any lexer logic.
+//! `scanLineCommentBody`) delegate to `silk.simd.byte_scan` 16/32-byte SIMD block scanners,
+//! while UTF-8 decoding, UAX #31 identifier checks, and UCN validation delegate to `c.Uax31`.
 
 import c.Ident as Ident { IdentTable }
 import c.Loc as Loc { PpDiag }
 import c.Standard { CStandard, LanguageMode }
+import c.Uax31 as Uax31 { UcnContext, UcnResult, Utf8Decode }
 import semantic.ContentHash { ContentHash }
 import semantic.InternIndex { InternIndex }
 import silk.collections.bytes { Bytes }
@@ -24,6 +25,7 @@ import silk.num.u16
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
+import silk.simd.byte_scan as ByteScan
 
 // Token kinds (`u8`).
 pub const TK_EOF: u8 = 0
@@ -221,18 +223,38 @@ fn isHSpace(b: u8) -> bool {
   return b == 32 || b == 9 || b == 11 || b == 12
 }
 
-// --- Cleanly factored hot-path byte scanners (ready for `silk.simd` drop-in, §5) ---
+// --- SIMD-accelerated hot-path byte scanners (`silk.simd.byte_scan`, §5) ---
+
+fn modeFromDialect(dialect: u32) -> LanguageMode {
+  if u32.bitAnd(dialect, DIALECT_DIGIT_SEPARATORS) != 0 {
+    return LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  }
+  if u32.bitAnd(dialect, DIALECT_UNICODE_LITERALS) != 0 {
+    return LanguageMode { standard: CStandard.C17, gnuExtensions: false }
+  }
+  if u32.bitAnd(dialect, DIALECT_LINE_COMMENTS) != 0 {
+    return LanguageMode { standard: CStandard.C99, gnuExtensions: false }
+  }
+  if u32.bitAnd(dialect, DIALECT_DIGRAPHS) != 0 {
+    return LanguageMode { standard: CStandard.C94, gnuExtensions: false }
+  }
+  return LanguageMode { standard: CStandard.C90, gnuExtensions: false }
+}
 
 /// Pre-scan (§5): returns `true` if `raw` is a clean ASCII file with no UTF-8 BOM, no `\r`, no
 /// non-ASCII bytes (`>= 0x80`), no backslash-newline splice, and (when enabled) no trigraphs.
 pub fn prescanClean(raw: &[u8], dialect: u32) -> bool {
   let checkTrigraphs = u32.bitAnd(dialect, DIALECT_TRIGRAPHS) != 0
+  let scan = ByteScan.scanSource(raw)
+  if scan.hasCarriageReturn || scan.hasNonAscii {
+    return false
+  }
+  if !scan.hasBackslash && (!checkTrigraphs || !scan.hasTrigraphPrefix) {
+    return true
+  }
   let mut at = usize.ZERO
   while at < raw.length {
     let b = raw[at]
-    if b >= 128 || b == 13 {
-      return false
-    }
     if b == 92 {
       if at + usize.ONE >= raw.length {
         return false
@@ -241,8 +263,7 @@ pub fn prescanClean(raw: &[u8], dialect: u32) -> bool {
       if next == 10 || next == 13 || next == 32 || next == 9 {
         return false
       }
-    }
-    if checkTrigraphs && b == 63 && at + 2 < raw.length && raw[at + usize.ONE] == 63 {
+    } else if checkTrigraphs && b == 63 && at + 2 < raw.length && raw[at + usize.ONE] == 63 {
       let c = raw[at + 2]
       if c == 61 || c == 40 || c == 47 || c == 41 || c == 39 || c == 60 || c == 33 || c == 62 || c == 45 {
         return false
@@ -253,20 +274,36 @@ pub fn prescanClean(raw: &[u8], dialect: u32) -> bool {
   return true
 }
 
-/// Advances from `at` past a run of horizontal whitespace bytes.
+/// Advances from `start` past a run of horizontal whitespace bytes via SIMD block scanning.
 fn scanHSpace(src: &[u8], start: usize) -> usize {
-  let mut at = start
-  while at < src.length && isHSpace(src[at]) {
-    at = at + usize.ONE
-  }
-  return at
+  return ByteScan.skipHorizontalWhitespace(src, start)
 }
 
-/// Advances from `at` past ASCII/UTF-8 identifier continuation bytes (stopping before `\`).
+/// Advances from `start` past ASCII/UTF-8 UAX #31 identifier continuation bytes (stopping before `\`).
 fn scanIdentRun(src: &[u8], start: usize) -> usize {
-  let mut at = start
-  while at < src.length && isIdentContinue(src[at]) {
-    at = at + usize.ONE
+  let mut at = ByteScan.scanAsciiIdentDollar(src, start)
+  while at < src.length {
+    let b = src[at]
+    if b < 128 {
+      if isIdentContinue(b) {
+        at = ByteScan.scanAsciiIdentDollar(src, at)
+      } else {
+        break
+      }
+    } else {
+      match Uax31.decodeUtf8(src, at) {
+        Utf8Decode.Scalar { codepoint, next } => {
+          if Uax31.isCIdentifierContinue(codepoint) {
+            at = next
+          } else {
+            break
+          }
+        }
+        Utf8Decode.Invalid { .. } => {
+          break
+        }
+      }
+    }
   }
   return at
 }
@@ -274,8 +311,16 @@ fn scanIdentRun(src: &[u8], start: usize) -> usize {
 /// Advances from `start` (just after opening quote) to the closing `quote`, `\n`, or EOF.
 fn scanQuotedBody(src: &[u8], start: usize, quote: u8) -> usize {
   let mut at = start
-  while at < src.length && src[at] != quote && src[at] != 10 {
-    if src[at] == 92 && at + usize.ONE < src.length && src[at + usize.ONE] != 10 {
+  while at < src.length {
+    at = ByteScan.scanStringLiteral(src, at, quote)
+    if at >= src.length {
+      break
+    }
+    let b = src[at]
+    if b == quote || b == 10 {
+      break
+    }
+    if b == 92 && at + usize.ONE < src.length && src[at + usize.ONE] != 10 {
       at = at + 2
     } else {
       at = at + usize.ONE
@@ -287,7 +332,11 @@ fn scanQuotedBody(src: &[u8], start: usize, quote: u8) -> usize {
 /// Advances from `start` (just after `//`) to `\n` or EOF.
 fn scanLineCommentBody(src: &[u8], start: usize) -> usize {
   let mut at = start
-  while at < src.length && src[at] != 10 {
+  while at < src.length {
+    at = ByteScan.scanLineComment(src, at)
+    if at >= src.length || src[at] == 10 {
+      break
+    }
     at = at + usize.ONE
   }
   return at
@@ -362,68 +411,6 @@ effect fn addLexDiag(
   return ()
 }
 
-// Validates UTF-8 byte sequence at `raw[at..]`, returning bytes consumed (1..=4) and setting
-// `valid = false` for invalid/overlong/surrogate/>U+10FFFF sequences (`TP-1`).
-fn validateUtf8Step(raw: &[u8], at: usize, valid: &mut bool) -> usize {
-  let b0 = raw[at]
-  if b0 < 128 {
-    valid.* = true
-    return usize.ONE
-  }
-  if b0 >= 194 && b0 <= 223 {
-    if at + usize.ONE < raw.length {
-      let b1 = raw[at + usize.ONE]
-      if b1 >= 128 && b1 <= 191 {
-        valid.* = true
-        return 2
-      }
-    }
-    valid.* = false
-    return usize.ONE
-  }
-  if b0 >= 224 && b0 <= 239 {
-    if at + 2 < raw.length {
-      let b1 = raw[at + usize.ONE]
-      let b2 = raw[at + 2]
-      let b1Ok = if b0 == 224 {
-        b1 >= 160 && b1 <= 191
-      } else if b0 == 237 {
-        b1 >= 128 && b1 <= 159
-      } else {
-        b1 >= 128 && b1 <= 191
-      }
-      if b1Ok && b2 >= 128 && b2 <= 191 {
-        valid.* = true
-        return 3
-      }
-    }
-    valid.* = false
-    return usize.ONE
-  }
-  if b0 >= 240 && b0 <= 244 {
-    if at + 3 < raw.length {
-      let b1 = raw[at + usize.ONE]
-      let b2 = raw[at + 2]
-      let b3 = raw[at + 3]
-      let b1Ok = if b0 == 240 {
-        b1 >= 144 && b1 <= 191
-      } else if b0 == 244 {
-        b1 >= 128 && b1 <= 143
-      } else {
-        b1 >= 128 && b1 <= 191
-      }
-      if b1Ok && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 {
-        valid.* = true
-        return 4
-      }
-    }
-    valid.* = false
-    return usize.ONE
-  }
-  valid.* = false
-  return usize.ONE
-}
-
 struct SplicedSource {
   bytes: Bytes,
   /// Physical 1-based line and column for every byte offset in `bytes` (only populated when
@@ -480,10 +467,7 @@ effect fn runPhase12(
   let mut phase1 = run Bytes.makeWithCapacity(raw.length)
   let mut p1Lines = run List<u32>.makeWithCapacity(raw.length)
   let mut p1Cols = run List<u32>.makeWithCapacity(raw.length)
-  let mut at = usize.ZERO
-  if raw.length >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191 {
-    at = 3
-  }
+  let mut at = if Uax31.hasUtf8Bom(raw) { 3 } else { usize.ZERO }
   let mut line: u32 = 1
   let mut col: u32 = 1
   let mut utf8Warned = false
@@ -491,7 +475,18 @@ effect fn runPhase12(
     let b = raw[at]
     if b >= 128 {
       let mut ok = true
-      let step = validateUtf8Step(raw, at, &mut ok)
+      let mut nextPos = at + usize.ONE
+      match Uax31.decodeUtf8(raw, at) {
+        Utf8Decode.Scalar { next, .. } => {
+          ok = true
+          nextPos = next
+        }
+        Utf8Decode.Invalid { next, .. } => {
+          ok = false
+          nextPos = next
+        }
+      }
+      let step = nextPos - at
       if !ok && !utf8Warned {
         utf8Warned = true
         run addLexDiag(
@@ -515,7 +510,7 @@ effect fn runPhase12(
         s = s + usize.ONE
       }
       col = col + 1
-      at = at + step
+      at = nextPos
       continue
     }
     if b == 13 {
@@ -1159,6 +1154,19 @@ impl TokenFile {
         at = scanQuotedBody(src, at + literalPrefixLen + usize.ONE, quote)
         if at < src.length && src[at] == quote {
           at = at + usize.ONE
+          if quote == 39 && at == start + literalPrefixLen + 2 {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_EMPTY_CHAR,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"empty character constant",
+            )
+          }
         } else {
           let diagCode = if quote == 34 { Loc.DIAG_UNTERMINATED_STRING } else { Loc.DIAG_UNTERMINATED_CHAR }
           let diagMsg = if quote == 34 {
@@ -1170,8 +1178,8 @@ impl TokenFile {
             &mut lexDiags,
             &mut diagStrings,
             diagCode,
-            Loc.GRP_NONE,
-            Loc.SEV_ERROR,
+            Loc.GRP_COMMENT,
+            Loc.SEV_WARNING,
             usize.toU32(List<Token>.length(&tokens)),
             lineNo,
             colNo,
@@ -1197,29 +1205,102 @@ impl TokenFile {
         continue
       }
 
-      // Identifier (including UCN `\uXXXX` / `\UXXXXXXXX` in C99+).
+      // Identifier (ASCII, UTF-8 UAX #31 `XID_Start`/`XID_Continue`, or UCN in C99+).
       let startUcn = if allowUcn { matchUcnLen(src, at) } else { usize.ZERO }
-      if isIdentStart(b) || startUcn > usize.ZERO {
+      let mut utf8StartNext = usize.ZERO
+      if b >= 128 {
+        if let Utf8Decode.Scalar { codepoint, next } = Uax31.decodeUtf8(src, at) {
+          if Uax31.isCIdentifierStart(codepoint) {
+            utf8StartNext = next
+          }
+        }
+      }
+      if isIdentStartAscii(b) || utf8StartNext > usize.ZERO || startUcn > usize.ZERO {
+        let lexMode = modeFromDialect(dialect)
+        let mut hasUcn = false
         if startUcn > usize.ZERO {
+          hasUcn = true
+          if let UcnResult.Error { .. } = Uax31.parseUcn(src, at, UcnContext.IdentifierStart, lexMode) {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_INVALID_UCN,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"invalid universal character name in identifier",
+            )
+          }
           at = at + startUcn
+        } else if utf8StartNext > usize.ZERO {
+          at = scanIdentRun(src, utf8StartNext)
         } else {
           at = scanIdentRun(src, at + usize.ONE)
         }
         while at < src.length {
-          if isIdentContinue(src[at]) {
+          if src[at] < 128 && isIdentContinue(src[at]) {
             at = scanIdentRun(src, at + usize.ONE)
             continue
+          }
+          if src[at] >= 128 {
+            if let Utf8Decode.Scalar { codepoint, next } = Uax31.decodeUtf8(src, at) {
+              if Uax31.isCIdentifierContinue(codepoint) {
+                at = scanIdentRun(src, next)
+                continue
+              }
+            }
           }
           if allowUcn {
             let uLen = matchUcnLen(src, at)
             if uLen > usize.ZERO {
+              hasUcn = true
+              if let UcnResult.Error { .. } = Uax31.parseUcn(src, at, UcnContext.IdentifierContinue, lexMode) {
+                run addLexDiag(
+                  &mut lexDiags,
+                  &mut diagStrings,
+                  Loc.DIAG_INVALID_UCN,
+                  Loc.GRP_NONE,
+                  Loc.SEV_ERROR,
+                  usize.toU32(List<Token>.length(&tokens)),
+                  lineNo,
+                  colNo,
+                  b"invalid universal character name in identifier",
+                )
+              }
               at = at + uLen
               continue
             }
           }
           break
         }
-        let id = run IdentTable.intern(&mut idents.*, Slice.view<u8>(src, start, at - start))
+        let id = if !hasUcn {
+          run IdentTable.intern(&mut idents.*, Slice.view<u8>(src, start, at - start))
+        } else {
+          let mut canon = Bytes.make()
+          let mut p = start
+          while p < at {
+            let uLen = matchUcnLen(src, p)
+            if uLen > usize.ZERO {
+              let ctx = if p == start { UcnContext.IdentifierStart } else { UcnContext.IdentifierContinue }
+              match Uax31.parseUcn(src, p, ctx, lexMode) {
+                UcnResult.Scalar { codepoint, .. } => {
+                  drop run Uax31.encodeUtf8(&mut canon, codepoint)
+                }
+                UcnResult.Error { .. } => {
+                  run Bytes.append(&mut canon, Slice.view<u8>(src, p, uLen))
+                }
+              }
+              p = p + uLen
+            } else {
+              let one: [u8; 1] = [src[p]]
+              run Bytes.append(&mut canon, &one)
+              p = p + usize.ONE
+            }
+          }
+          run IdentTable.intern(&mut idents.*, Bytes.asSlice(&canon))
+        }
         run emitToken(
           &mut tokens,
           &mut tokenIdents,
@@ -1256,9 +1337,26 @@ impl TokenFile {
               continue
             }
           }
-          if allowDigitSep && c == 39 && at + usize.ONE < src.length && isIdentContinue(src[at + usize.ONE]) {
-            at = at + 2
-            continue
+          if allowDigitSep && c == 39 && at + usize.ONE < src.length {
+            if isIdentContinue(src[at + usize.ONE]) {
+              at = at + 2
+              continue
+            }
+            if src[at + usize.ONE] == 39 && at + 2 < src.length && isIdentContinue(src[at + 2]) {
+              run addLexDiag(
+                &mut lexDiags,
+                &mut diagStrings,
+                Loc.DIAG_INVALID_DIGIT_SEP,
+                Loc.GRP_NONE,
+                Loc.SEV_ERROR,
+                usize.toU32(List<Token>.length(&tokens)),
+                lineNo,
+                colNo,
+                b"adjacent digit separators in numeric constant",
+              )
+              at = at + 3
+              continue
+            }
           }
           if isIdentContinue(c) || c == 46 {
             at = at + usize.ONE
