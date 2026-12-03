@@ -1,0 +1,1281 @@
+//! Translation Phases 6 and 7 C token stream over M2's preprocessed chunks (§3.2, §4.3, §5,
+//! `TP-6`, `TP-7`, `LEG-5`).
+//!
+//! `TokenStream` presents `PreprocessedUnit.chunks` as a single logical C token stream while
+//! preserving exact chunk boundaries so §4.3 `DeclCache` can attach to and replay whole
+//! file-scope declaration chunks without touching their tokens.
+//!
+//! Key capabilities:
+//! - **Phase 6 (`TP-6`, `LEG-5`)**: Adjacent string literal concatenation (including across chunk
+//!   boundaries), merging prefixes via `CharSet.mergeStringPrefix`, diagnosing conflicting prefixes
+//!   as an error in C23 (`TP-6`) and an implementation-defined warning through C17 (`LEG-5`), and
+//!   encoding each segment independently so escapes like `"\x12" "3"` never fuse across segments.
+//! - **Phase 7 (`TP-7`)**: Converts `TK_IDENT` via `Literal.lookupKeyword` per `-std` mode, parses
+//!   integer constants (`Literal.parseIntLiteral`), validates floating constants
+//!   (`Literal.validateFloatLiteral`), evaluates character constants (`CharSet.evalCharConstant`),
+//!   and diagnoses stray pp-tokens (e.g. `` ` ``, `#`, `##`).
+//! - **Lazy `#embed` (§5)**: Exposes `peekEmbedRun` / `consumeEmbedRun` for O(1) array-initializer
+//!   lowering AND lazily steps `EmbedCursor` to yield `IntConst` / `,` tokens in general
+//!   expressions without materializing one token per byte.
+//! - **Structured pragmas**: Exposes `TK_PRAGMA_TOKEN` inline as `CTokenKind.Pragma` with a parsed
+//!   `PragmaEvent` and payload slice.
+//! - **Body brace-matching (§3.2)**: Fast iterative brace-skipper recording exact `BodyRange`
+//!   coordinates while applying outliving pragmas (`#pragma pack`, `#pragma GCC visibility`).
+
+import c.CharSet as CharSet {
+  CharConstResult,
+  CharConstValue,
+  CharPrefix,
+  StringEncodeResult,
+}
+import c.Embed { EmbedCursor, EmbedPool, EmbedRun }
+import c.Ident as Ident { IdentTable }
+import c.Literal as Lit {
+  FloatLiteralInfo,
+  FloatLiteralResult,
+  FloatRadix,
+  FloatSuffix,
+  IntLiteralResult,
+  IntLiteralType,
+  IntLiteralValue,
+  IntRadix,
+  Keyword,
+}
+import c.Loc as Loc { LineCol, Loc as SourceLoc }
+import c.MacroTable as MT { ChunkPool, PpToken, TokenChunk }
+import c.PragmaState as PS { PragmaDiagKind, PragmaEvent, PragmaState }
+import c.Standard { LanguageMode }
+import c.Token as Tok
+import semantic.ContentHash { ContentHash }
+import semantic.CTarget { CTarget, IntKind }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Phase 7 C token kind.
+pub enum CTokenKind {
+  Eof,
+  Keyword,
+  Ident,
+  IntConst,
+  FloatConst,
+  CharConst,
+  StringLit,
+  Punct,
+  Pragma,
+  Invalid,
+}
+
+/// Diagnostic kind produced by `TokenStream` during Phase 6–7 conversion or body skipping.
+pub enum StreamDiagKind {
+  IncompatibleStringPrefixes,
+  InvalidStringEncoding,
+  InvalidCharLiteral,
+  InvalidIntLiteral,
+  InvalidFloatLiteral,
+  StrayToken,
+  UnclosedFunctionBody,
+  OutlivingPragmaError,
+}
+
+/// One diagnostic recorded by `TokenStream`.
+pub struct StreamDiag {
+  pub kind: StreamDiagKind,
+  pub isError: bool,
+  pub loc: SourceLoc,
+  pub lineCol: LineCol,
+}
+
+impl Copy for StreamDiag {}
+
+/// Reference to an unexpanded lazy `#embed` run sitting at the current stream position (§5).
+pub struct EmbedRunRef {
+  pub embedRunId: u32,
+  pub byteCount: usize,
+  pub loc: SourceLoc,
+  pub lineCol: LineCol,
+}
+
+impl Copy for EmbedRunRef {}
+
+/// Exact token coordinates of a skipped function body (`{ ... }`), ready for parallel body tasks
+/// in M4 (§3.2).
+pub struct BodyRange {
+  pub startChunkInstance: u32,
+  pub startTokenIndex: u32,
+  pub endChunkInstance: u32,
+  pub endTokenIndex: u32,
+  pub tokenCount: u32,
+  pub isBalanced: bool,
+  pub outlivingPragmaCount: u32,
+}
+
+impl Copy for BodyRange {}
+
+/// One Phase 7 C token yielded by `TokenStream`.
+pub struct CToken {
+  pub kind: CTokenKind,
+  /// `Keyword` when `kind == Keyword` (`Keyword.Auto` otherwise).
+  pub keyword: Keyword,
+  /// `IdentId` for `Ident` (and `Keyword`, for spelling lookup); `Ident.NONE` otherwise.
+  pub ident: u32,
+  /// `Tok.TK_*` constant when `kind == Punct`; `0` otherwise.
+  pub punct: u8,
+  /// Parsed integer value when `kind == IntConst`.
+  pub intVal: IntLiteralValue,
+  /// Validated float metadata when `kind == FloatConst` (raw spelling is in `dataArena`).
+  pub floatInfo: FloatLiteralInfo,
+  /// Evaluated character constant when `kind == CharConst`.
+  pub charVal: CharConstValue,
+  /// Merged string prefix when `kind == StringLit`.
+  pub stringPrefix: CharPrefix,
+  /// Code-unit width in bytes (`1`, `2`, or `4`) when `kind == StringLit`.
+  pub stringUnitWidth: u32,
+  /// Number of code units (excluding NUL terminator) when `kind == StringLit`.
+  pub stringUnitCount: u32,
+  /// Number of adjacent string literal tokens concatenated when `kind == StringLit`.
+  pub stringSegmentCount: u32,
+  /// Parsed pragma event when `kind == Pragma`.
+  pub pragmaEvent: PragmaEvent,
+  /// Byte range in `TokenStream.dataArena`:
+  /// - `StringLit`: encoded little-endian code units including NUL terminator.
+  /// - `FloatConst`: raw floating-constant spelling bytes.
+  /// - `Pragma`: pragma payload bytes (matching `PragmaEvent` label offsets).
+  pub dataStart: u32,
+  pub dataLen: u32,
+  /// Chunk-relative location of the token (first token for concatenated strings).
+  pub loc: SourceLoc,
+  /// Chunk-local physical 1-based `(line, col)`.
+  pub lineCol: LineCol,
+}
+
+impl Copy for CToken {}
+
+fn defaultIntVal() -> IntLiteralValue {
+  return IntLiteralValue {
+    value: 0,
+    radix: IntRadix.Decimal,
+    ty: IntLiteralType.Standard { kind: IntKind.Int },
+    isSigned: true,
+  }
+}
+
+fn defaultFloatInfo() -> FloatLiteralInfo {
+  return FloatLiteralInfo {
+    radix: FloatRadix.Decimal,
+    suffix: FloatSuffix.None,
+    hasFraction: false,
+    hasExponent: false,
+  }
+}
+
+fn defaultCharVal() -> CharConstValue {
+  return CharConstValue {
+    signedValue: 0,
+    unsignedValue: 0,
+    isSigned: true,
+    intKind: IntKind.Int,
+    isMultiChar: false,
+  }
+}
+
+fn makeBaseToken(kind: CTokenKind, loc: SourceLoc, lc: LineCol) -> CToken {
+  return CToken {
+    kind: kind,
+    keyword: Keyword.Auto,
+    ident: Ident.NONE,
+    punct: 0,
+    intVal: defaultIntVal(),
+    floatInfo: defaultFloatInfo(),
+    charVal: defaultCharVal(),
+    stringPrefix: CharPrefix.Plain,
+    stringUnitWidth: 0,
+    stringUnitCount: 0,
+    stringSegmentCount: 0,
+    pragmaEvent: PragmaEvent.Unknown,
+    dataStart: 0,
+    dataLen: 0,
+    loc: loc,
+    lineCol: lc,
+  }
+}
+
+/// Computes the canonical 128-bit §4.0/§4.3 spelling digest of one `TokenChunk`.
+///
+/// Covers all semantic preprocessing tokens (`TK_NEWLINE` and `TK_PLACEMARKER` are ignored) and
+/// uses `EmbedRun.spellingDigest` for lazy `#embed` tokens. Independent of file paths, global byte
+/// offsets, and include sites so moved/replayed chunks produce identical digests.
+pub fn computeChunkSpellingDigest(
+  chunk: &TokenChunk,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"c-chunk-spell-v1")
+  let toks = List<PpToken>.asSlice(&chunk.tokens)
+  let text = Bytes.asSlice(&chunk.text)
+  let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+  let mut count: u64 = 0
+  let mut i = usize.ZERO
+  while i < toks.length {
+    let t = toks[i]
+    if t.kind != Tok.TK_NEWLINE && t.kind != Tok.TK_PLACEMARKER {
+      count = count + 1
+      ContentHash.appendByte(&mut stream, t.kind)
+      if t.kind == Tok.TK_EMBED_RUN {
+        let rid = u32.toUsize(t.ident)
+        if rid < runs.length {
+          let dig = runs[rid].spellingDigest
+          ContentHash.appendWord(&mut stream, dig.high, 8)
+          ContentHash.appendWord(&mut stream, dig.low, 8)
+        } else {
+          ContentHash.appendWord(&mut stream, 0, 8)
+          ContentHash.appendWord(&mut stream, 0, 8)
+        }
+      } else {
+        let sp = MT.ppTokenBytes(t, text, idents)
+        ContentHash.appendWord(&mut stream, usize.toU64(sp.length), 4)
+        ContentHash.append(&mut stream, sp)
+      }
+    }
+    i = i + usize.ONE
+  }
+  ContentHash.appendWord(&mut stream, count, 8)
+  return ContentHash.finish(move stream)
+}
+
+// ---------------------------------------------------------------------------
+// Internal literal classification helpers
+// ---------------------------------------------------------------------------
+
+/// Splits a raw `TK_STRING` or `TK_CHAR` token spelling (e.g. `u8"hi"`, `L'a'`) into its
+/// `CharPrefix` and unquoted inner content slice.
+struct SplitQuoted {
+  prefix: CharPrefix,
+  contentStart: usize,
+  contentLen: usize,
+  valid: bool,
+}
+
+impl Copy for SplitQuoted {}
+
+fn splitQuotedLiteral(raw: &[u8], quoteByte: u8) -> SplitQuoted {
+  let mut qIdx = usize.ZERO
+  let mut foundQuote = false
+  while qIdx < raw.length {
+    if raw[qIdx] == quoteByte {
+      foundQuote = true
+      break
+    }
+    qIdx = qIdx + usize.ONE
+  }
+  if !foundQuote || qIdx + usize.ONE >= raw.length || raw[raw.length - usize.ONE] != quoteByte {
+    return SplitQuoted {
+      prefix: CharPrefix.Plain,
+      contentStart: usize.ZERO,
+      contentLen: usize.ZERO,
+      valid: false,
+    }
+  }
+  let prefBytes = Slice.view<u8>(raw, usize.ZERO, qIdx)
+  let pref = match CharSet.parsePrefix(prefBytes) {
+    Option.Some { value } => value
+    Option.None => {
+      return SplitQuoted {
+        prefix: CharPrefix.Plain,
+        contentStart: usize.ZERO,
+        contentLen: usize.ZERO,
+        valid: false,
+      }
+    }
+  }
+  let innerStart = qIdx + usize.ONE
+  let innerEnd = raw.length - usize.ONE
+  return SplitQuoted {
+    prefix: pref,
+    contentStart: innerStart,
+    contentLen: innerEnd - innerStart,
+    valid: true,
+  }
+}
+
+/// Returns `true` if a `TK_PP_NUMBER` spelling looks like a floating constant (contains `.`, a
+/// decimal exponent `e`/`E`, or a hex exponent `p`/`P`).
+fn looksLikeFloat(spelling: &[u8]) -> bool {
+  if spelling.length == usize.ZERO {
+    return false
+  }
+  let isHex = spelling.length >= 2
+    && spelling[0] == 48
+    && (spelling[usize.ONE] == 120 || spelling[usize.ONE] == 88)
+  let isBin = spelling.length >= 2
+    && spelling[0] == 48
+    && (spelling[usize.ONE] == 98 || spelling[usize.ONE] == 66)
+  let mut i = if isHex || isBin { 2 } else { usize.ZERO }
+  while i < spelling.length {
+    let b = spelling[i]
+    if b == 46 {
+      return true
+    }
+    if isHex {
+      if b == 112 || b == 80 {
+        return true
+      }
+    } else if !isBin {
+      if b == 101 || b == 69 {
+        return true
+      }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn isValidCPhase7Punct(kind: u8) -> bool {
+  return kind >= Tok.TK_LPAREN && kind <= Tok.TK_COMMA
+}
+
+fn chunkLineCol(chunk: &TokenChunk, tokIdx: usize) -> LineCol {
+  let locs = List<LineCol>.asSlice(&chunk.locs)
+  if tokIdx < locs.length {
+    return locs[tokIdx]
+  }
+  return LineCol { line: 1, col: 1 }
+}
+
+/// One raw string segment discovered during Phase 6 lookahead concatenation.
+struct StringSegRef {
+  chunkIdx: usize,
+  tokIdx: usize,
+  contentStart: usize,
+  contentLen: usize,
+  valid: bool,
+}
+
+impl Copy for StringSegRef {}
+
+/// Phase 6 & 7 C token stream over M2's preprocessed chunk list (§3.2, §4.3, §5).
+pub struct TokenStream {
+  pub chunkIds: List<u32>,
+  pub mode: LanguageMode,
+  /// Current chunk instance index (`0 .. chunkIds.length`).
+  chunkIdx: usize,
+  /// Current raw `PpToken` index within `chunkIds[chunkIdx]`.
+  tokIdx: usize,
+  /// Whether any semantic token has been consumed from `chunkIdx` (tracks clean chunk entry).
+  chunkConsumedAny: bool,
+  /// Active lazy `#embed` cursor state (§5).
+  inEmbed: bool,
+  embedRunId: u32,
+  embedCursor: EmbedCursor,
+  embedLoc: SourceLoc,
+  embedLineCol: LineCol,
+  /// Single-token lookahead slot (only populated by `peek`).
+  hasPeek: bool,
+  peekTok: CToken,
+  /// Arena storing encoded string literal bytes, float spellings, and pragma payloads.
+  pub dataArena: Bytes,
+  /// Diagnostics emitted during Phase 6–7 conversion and body skipping.
+  pub diags: List<StreamDiag>,
+  /// Count of Phase 7 errors emitted.
+  pub errorCount: u64,
+}
+
+impl TokenStream {
+  /// Constructs a `TokenStream` over `chunkIds` (from `PreprocessedUnit.chunks`) for `mode`.
+  pub effect fn make(chunkIds: &[u32], mode: LanguageMode) -> TokenStream
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut ids = run List<u32>.makeWithCapacity(chunkIds.length)
+    let mut i = usize.ZERO
+    while i < chunkIds.length {
+      run List<u32>.append(&mut ids, chunkIds[i])
+      i = i + usize.ONE
+    }
+    return TokenStream {
+      chunkIds: move ids,
+      mode: mode,
+      chunkIdx: usize.ZERO,
+      tokIdx: usize.ZERO,
+      chunkConsumedAny: false,
+      inEmbed: false,
+      embedRunId: 0,
+      embedCursor: EmbedCursor.make(usize.ZERO),
+      embedLoc: SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+      embedLineCol: LineCol { line: 1, col: 1 },
+      hasPeek: false,
+      peekTok: makeBaseToken(
+        CTokenKind.Eof,
+        SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+        LineCol { line: 1, col: 1 },
+      ),
+      dataArena: Bytes.make(),
+      diags: List<StreamDiag>.make(),
+      errorCount: 0,
+    }
+  }
+
+  /// Creates a `TokenStream` starting inside a previously recorded `BodyRange` (used for M4
+  /// parallel function-body checking over the exact skipped token range, §3.2).
+  pub effect fn makeForRange(
+    chunkIds: &[u32],
+    range: BodyRange,
+    mode: LanguageMode,
+  ) -> TokenStream
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut ts = run TokenStream.make(chunkIds, mode)
+    ts.chunkIdx = u32.toUsize(range.startChunkInstance)
+    ts.tokIdx = u32.toUsize(range.startTokenIndex)
+    ts.chunkConsumedAny = range.startTokenIndex > 0
+    return move ts
+  }
+
+  /// Returns the byte slice stored in `dataArena` for `tok` (encoded string bytes, float spelling,
+  /// or pragma payload).
+  pub fn tokenData(self: &Self, tok: CToken) -> &[u8] {
+    return Slice.view<u8>(
+      Bytes.asSlice(&self.dataArena),
+      u32.toUsize(tok.dataStart),
+      u32.toUsize(tok.dataLen),
+    )
+  }
+
+  /// Advances `(chunkIdx, tokIdx)` past `TK_NEWLINE`, `TK_PLACEMARKER`, and empty chunks.
+  fn skipTrivia(self: &mut Self, chunkPool: &ChunkPool) -> () {
+    let numChunks = List<u32>.length(&self.chunkIds)
+    let idSlice = List<u32>.asSlice(&self.chunkIds)
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+    while self.chunkIdx < numChunks {
+      let cid = u32.toUsize(idSlice[self.chunkIdx])
+      if cid >= chunks.length {
+        self.chunkIdx = self.chunkIdx + usize.ONE
+        self.tokIdx = usize.ZERO
+        self.chunkConsumedAny = false
+        continue
+      }
+      let toks = List<PpToken>.asSlice(&chunks[cid].tokens)
+      while self.tokIdx < toks.length {
+        let k = toks[self.tokIdx].kind
+        if k != Tok.TK_NEWLINE && k != Tok.TK_PLACEMARKER {
+          return ()
+        }
+        self.tokIdx = self.tokIdx + usize.ONE
+      }
+      self.chunkIdx = self.chunkIdx + usize.ONE
+      self.tokIdx = usize.ZERO
+      self.chunkConsumedAny = false
+    }
+    return ()
+  }
+
+  /// Returns `true` when no semantic tokens remain in the stream.
+  pub fn isAtEnd(self: &mut Self, chunkPool: &ChunkPool) -> bool {
+    if self.hasPeek {
+      return self.peekTok.kind == CTokenKind.Eof
+    }
+    if self.inEmbed && EmbedCursor.hasNext(&self.embedCursor) {
+      return false
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    return self.chunkIdx >= List<u32>.length(&self.chunkIds)
+  }
+
+  /// Returns `true` if the stream is cleanly positioned at the start of a non-empty chunk with no
+  /// tokens yet consumed from it and no lookahead/embed active (§4.3 chunk-cache attachment point).
+  pub fn atChunkStart(self: &mut Self, chunkPool: &ChunkPool) -> bool {
+    if self.hasPeek || self.inEmbed {
+      return false
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    if self.chunkIdx >= List<u32>.length(&self.chunkIds) {
+      return false
+    }
+    return !self.chunkConsumedAny
+  }
+
+  /// Returns the current chunk instance index (`u32.MAX` at EOF).
+  pub fn currentChunkInstance(self: &mut Self, chunkPool: &ChunkPool) -> u32 {
+    if self.hasPeek {
+      return self.peekTok.loc.chunkInstance
+    }
+    if self.inEmbed {
+      return self.embedLoc.chunkInstance
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    if self.chunkIdx >= List<u32>.length(&self.chunkIds) {
+      return Loc.NO_INSTANCE
+    }
+    return usize.toU32(self.chunkIdx)
+  }
+
+  /// Returns the shared `ChunkPool` ID of the current chunk (`Option.None` at EOF).
+  pub fn currentChunkId(self: &mut Self, chunkPool: &ChunkPool) -> Option<u32> {
+    if self.hasPeek {
+      let inst = self.peekTok.loc.chunkInstance
+      if inst == Loc.NO_INSTANCE {
+        return Option<u32>.none()
+      }
+      let idx = u32.toUsize(inst)
+      if idx >= List<u32>.length(&self.chunkIds) {
+        return Option<u32>.none()
+      }
+      return Option<u32>.some(List<u32>.get(&self.chunkIds, idx))
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    if self.chunkIdx >= List<u32>.length(&self.chunkIds) {
+      return Option<u32>.none()
+    }
+    return Option<u32>.some(List<u32>.get(&self.chunkIds, self.chunkIdx))
+  }
+
+  /// Computes the canonical §4.3 spelling digest of the current chunk (`Option.None` at EOF).
+  pub fn currentChunkSpellingDigest(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Option<ContentHash> {
+    let cid = match TokenStream.currentChunkId(&mut self.*, chunkPool) {
+      Option.Some { value } => u32.toUsize(value)
+      Option.None => { return Option<ContentHash>.none() }
+    }
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+    if cid >= chunks.length {
+      return Option<ContentHash>.none()
+    }
+    return Option<ContentHash>.some(computeChunkSpellingDigest(&chunks[cid], embedPool, idents))
+  }
+
+  /// Skips the entire current chunk in O(1) — called immediately after a §4.3 `DeclCache` replay
+  /// hit so none of the chunk's tokens are lexed or parsed.
+  pub fn skipCurrentChunk(self: &mut Self, chunkPool: &ChunkPool) -> () {
+    self.hasPeek = false
+    self.inEmbed = false
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    if self.chunkIdx < List<u32>.length(&self.chunkIds) {
+      self.chunkIdx = self.chunkIdx + usize.ONE
+      self.tokIdx = usize.ZERO
+      self.chunkConsumedAny = false
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    return ()
+  }
+
+  /// Fast path for array initializers (§5): returns `Some(EmbedRunRef)` if the next raw token is
+  /// an unexpanded `TK_EMBED_RUN`, without expanding any bytes.
+  pub fn peekEmbedRun(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+  ) -> Option<EmbedRunRef> {
+    if self.hasPeek || self.inEmbed {
+      return Option<EmbedRunRef>.none()
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    if self.chunkIdx >= List<u32>.length(&self.chunkIds) {
+      return Option<EmbedRunRef>.none()
+    }
+    let cid = u32.toUsize(List<u32>.get(&self.chunkIds, self.chunkIdx))
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+    let chunk = &chunks[cid]
+    let tok = List<PpToken>.get(&chunk.tokens, self.tokIdx)
+    if tok.kind != Tok.TK_EMBED_RUN {
+      return Option<EmbedRunRef>.none()
+    }
+    let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+    let rid = u32.toUsize(tok.ident)
+    let byteCount = if rid < runs.length { Bytes.length(&runs[rid].bytes) } else { usize.ZERO }
+    return Option<EmbedRunRef>.some(EmbedRunRef {
+      embedRunId: tok.ident,
+      byteCount: byteCount,
+      loc: SourceLoc {
+        chunkInstance: usize.toU32(self.chunkIdx),
+        tokenIndex: usize.toU32(self.tokIdx),
+      },
+      lineCol: chunkLineCol(chunk, self.tokIdx),
+    })
+  }
+
+  /// Consumes the `TK_EMBED_RUN` inspected by `peekEmbedRun` in O(1) without materializing tokens.
+  pub fn consumeEmbedRun(self: &mut Self, chunkPool: &ChunkPool) -> bool {
+    if self.hasPeek || self.inEmbed {
+      return false
+    }
+    TokenStream.skipTrivia(&mut self.*, chunkPool)
+    if self.chunkIdx >= List<u32>.length(&self.chunkIds) {
+      return false
+    }
+    let cid = u32.toUsize(List<u32>.get(&self.chunkIds, self.chunkIdx))
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+    let tok = List<PpToken>.get(&chunks[cid].tokens, self.tokIdx)
+    if tok.kind != Tok.TK_EMBED_RUN {
+      return false
+    }
+    self.tokIdx = self.tokIdx + usize.ONE
+    self.chunkConsumedAny = true
+    return true
+  }
+
+  effect fn recordDiag(
+    self: &mut Self,
+    kind: StreamDiagKind,
+    isError: bool,
+    loc: SourceLoc,
+    lc: LineCol,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if isError {
+      self.errorCount = self.errorCount + 1
+    }
+    run List<StreamDiag>.append(
+      &mut self.diags,
+      StreamDiag { kind: kind, isError: isError, loc: loc, lineCol: lc },
+    )
+    return ()
+  }
+
+  /// Steps one logical token from the active lazy `EmbedCursor`.
+  fn nextFromEmbed(self: &mut Self, embedPool: &EmbedPool) -> CToken {
+    let isComma = EmbedCursor.currentIsComma(&self.embedCursor)
+    if isComma {
+      EmbedCursor.advance(&mut self.embedCursor)
+      if !EmbedCursor.hasNext(&self.embedCursor) {
+        self.inEmbed = false
+      }
+      let mut t = makeBaseToken(CTokenKind.Punct, self.embedLoc, self.embedLineCol)
+      t.punct = Tok.TK_COMMA
+      return t
+    }
+    let byteIdx = EmbedCursor.currentByteIndex(&self.embedCursor)
+    EmbedCursor.advance(&mut self.embedCursor)
+    if !EmbedCursor.hasNext(&self.embedCursor) {
+      self.inEmbed = false
+    }
+    let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+    let rid = u32.toUsize(self.embedRunId)
+    let byteVal: u8 = if rid < runs.length && byteIdx < Bytes.length(&runs[rid].bytes) {
+      Bytes.asSlice(&runs[rid].bytes)[byteIdx]
+    } else {
+      0
+    }
+    let mut t = makeBaseToken(CTokenKind.IntConst, self.embedLoc, self.embedLineCol)
+    t.intVal = IntLiteralValue {
+      value: u8.toU64(byteVal),
+      radix: IntRadix.Decimal,
+      ty: IntLiteralType.Standard { kind: IntKind.Int },
+      isSigned: true,
+    }
+    return t
+  }
+
+  /// Phase 6 adjacent string literal concatenation + Phase 5 encoding (`TP-6`, `LEG-5`).
+  effect fn consumeStringLiteral(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    idents: &IdentTable,
+    target: &CTarget,
+  ) -> CToken
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let firstLoc = SourceLoc {
+      chunkInstance: usize.toU32(self.chunkIdx),
+      tokenIndex: usize.toU32(self.tokIdx),
+    }
+    let firstCid = u32.toUsize(List<u32>.get(&self.chunkIds, self.chunkIdx))
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+    let firstLc = chunkLineCol(&chunks[firstCid], self.tokIdx)
+
+    let mut segs = List<StringSegRef>.make()
+    let mut mergedPrefix = CharPrefix.Plain
+    let mut hasPrefixConflict = false
+    let mut conflictLoc = firstLoc
+    let mut conflictLc = firstLc
+    let mut anyInvalidSplit = false
+
+    // Collect all adjacent `TK_STRING` tokens (even across chunk boundaries).
+    let numChunks = List<u32>.length(&self.chunkIds)
+    while true {
+      let curChunkIdx = self.chunkIdx
+      let curTokIdx = self.tokIdx
+      let cid = u32.toUsize(List<u32>.get(&self.chunkIds, curChunkIdx))
+      let chunk = &chunks[cid]
+      let rawTok = List<PpToken>.get(&chunk.tokens, curTokIdx)
+      let rawBytes = MT.ppTokenBytes(rawTok, Bytes.asSlice(&chunk.text), idents)
+      let sp = splitQuotedLiteral(rawBytes, 34)
+      if !sp.valid {
+        anyInvalidSplit = true
+      } else {
+        match CharSet.mergeStringPrefix(mergedPrefix, sp.prefix) {
+          Option.Some { value } => {
+            mergedPrefix = value
+          }
+          Option.None => {
+            if !hasPrefixConflict {
+              hasPrefixConflict = true
+              conflictLoc = SourceLoc {
+                chunkInstance: usize.toU32(curChunkIdx),
+                tokenIndex: usize.toU32(curTokIdx),
+              }
+              conflictLc = chunkLineCol(chunk, curTokIdx)
+            }
+          }
+        }
+      }
+      run List<StringSegRef>.append(
+        &mut segs,
+        StringSegRef {
+          chunkIdx: curChunkIdx,
+          tokIdx: curTokIdx,
+          contentStart: sp.contentStart,
+          contentLen: sp.contentLen,
+          valid: sp.valid,
+        },
+      )
+      // Consume this token.
+      self.tokIdx = self.tokIdx + usize.ONE
+      self.chunkConsumedAny = true
+
+      // Peek ahead past trivia to see if the very next semantic token is another `TK_STRING`.
+      let savedChunk = self.chunkIdx
+      let savedTok = self.tokIdx
+      let savedConsumed = self.chunkConsumedAny
+      TokenStream.skipTrivia(&mut self.*, chunkPool)
+      if self.chunkIdx >= numChunks {
+        break
+      }
+      let nextCid = u32.toUsize(List<u32>.get(&self.chunkIds, self.chunkIdx))
+      let nextTok = List<PpToken>.get(&chunks[nextCid].tokens, self.tokIdx)
+      if nextTok.kind != Tok.TK_STRING {
+        // Restore only if we stayed on the same chunk? No — keeping skipped trivia at start of
+        // next chunk is fine as long as `chunkConsumedAny` is false when `self.chunkIdx != savedChunk`
+        // (which `skipTrivia` guarantees!). If we are still in `savedChunk`, restore consumed flag.
+        if self.chunkIdx == savedChunk {
+          self.chunkConsumedAny = savedConsumed
+        }
+        break
+      }
+      // Next token IS another `TK_STRING`: loop will consume it (and if it crossed into a new
+      // chunk, consuming it sets `chunkConsumedAny = true` on that chunk, soundly preventing
+      // chunk-cache replay on a mid-string-concatenation chunk!).
+      drop savedTok
+    }
+
+    if hasPrefixConflict {
+      // C23 (`TP-6`): constraint violation (error). C17 and earlier (`LEG-5`): impl-defined warning.
+      let isC23Mode = self.mode.isC23()
+      run TokenStream.recordDiag(
+        &mut self.*,
+        StreamDiagKind.IncompatibleStringPrefixes,
+        isC23Mode,
+        conflictLoc,
+        conflictLc,
+      )
+    }
+
+    let dataStart = usize.toU32(Bytes.length(&self.dataArena))
+    let unitWidth = CharSet.unitByteWidth(mergedPrefix, target)
+    let mut totalUnits = usize.ZERO
+    let mut encodingFailed = anyInvalidSplit
+
+    let segSlice = List<StringSegRef>.asSlice(&segs)
+    let mut s = usize.ZERO
+    while s < segSlice.length {
+      let seg = segSlice[s]
+      if seg.valid {
+        let cid = u32.toUsize(List<u32>.get(&self.chunkIds, seg.chunkIdx))
+        let chunk = &chunks[cid]
+        let rawTok = List<PpToken>.get(&chunk.tokens, seg.tokIdx)
+        let rawBytes = MT.ppTokenBytes(rawTok, Bytes.asSlice(&chunk.text), idents)
+        let content = Slice.view<u8>(rawBytes, seg.contentStart, seg.contentLen)
+        match run CharSet.encodeStringLiteral(mergedPrefix, content, target, self.mode) {
+          StringEncodeResult.Encoded { encoded } => {
+            run Bytes.append(&mut self.dataArena, Bytes.asSlice(&encoded.bytes))
+            totalUnits = totalUnits + encoded.unitCount
+          }
+          StringEncodeResult.Error { .. } => {
+            if !encodingFailed {
+              encodingFailed = true
+              let errLoc = SourceLoc {
+                chunkInstance: usize.toU32(seg.chunkIdx),
+                tokenIndex: usize.toU32(seg.tokIdx),
+              }
+              run TokenStream.recordDiag(
+                &mut self.*,
+                StreamDiagKind.InvalidStringEncoding,
+                true,
+                errLoc,
+                chunkLineCol(chunk, seg.tokIdx),
+              )
+            }
+          }
+        }
+      } else {
+        run TokenStream.recordDiag(
+          &mut self.*,
+          StreamDiagKind.InvalidStringEncoding,
+          true,
+          firstLoc,
+          firstLc,
+        )
+      }
+      s = s + usize.ONE
+    }
+    run CharSet.appendNul(&mut self.dataArena, mergedPrefix, target)
+    let dataLen = usize.toU32(Bytes.length(&self.dataArena)) - dataStart
+
+    let mut tok = makeBaseToken(CTokenKind.StringLit, firstLoc, firstLc)
+    tok.stringPrefix = mergedPrefix
+    tok.stringUnitWidth = unitWidth
+    tok.stringUnitCount = usize.toU32(totalUnits)
+    tok.stringSegmentCount = usize.toU32(segSlice.length)
+    tok.dataStart = dataStart
+    tok.dataLen = dataLen
+    return tok
+  }
+
+  /// Reads and consumes the next Phase 7 C token from the stream.
+  effect fn readNextToken(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+    target: &CTarget,
+  ) -> CToken
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    while true {
+      if self.inEmbed && EmbedCursor.hasNext(&self.embedCursor) {
+        return TokenStream.nextFromEmbed(&mut self.*, embedPool)
+      }
+      self.inEmbed = false
+      TokenStream.skipTrivia(&mut self.*, chunkPool)
+      let numChunks = List<u32>.length(&self.chunkIds)
+      if self.chunkIdx >= numChunks {
+        return makeBaseToken(
+          CTokenKind.Eof,
+          SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+          LineCol { line: 1, col: 1 },
+        )
+      }
+
+      let curChunkIdx = self.chunkIdx
+      let curTokIdx = self.tokIdx
+      let cid = u32.toUsize(List<u32>.get(&self.chunkIds, curChunkIdx))
+      let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+      let chunk = &chunks[cid]
+      let raw = List<PpToken>.get(&chunk.tokens, curTokIdx)
+      let loc = SourceLoc {
+        chunkInstance: usize.toU32(curChunkIdx),
+        tokenIndex: usize.toU32(curTokIdx),
+      }
+      let lc = chunkLineCol(chunk, curTokIdx)
+
+      // Lazy `#embed` run (`§5`): open cursor on demand; skip if 0 bytes.
+      if raw.kind == Tok.TK_EMBED_RUN {
+        self.tokIdx = self.tokIdx + usize.ONE
+        self.chunkConsumedAny = true
+        let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+        let rid = u32.toUsize(raw.ident)
+        let byteCount = if rid < runs.length { Bytes.length(&runs[rid].bytes) } else { usize.ZERO }
+        if byteCount == usize.ZERO {
+          continue
+        }
+        self.inEmbed = true
+        self.embedRunId = raw.ident
+        self.embedCursor = EmbedCursor.make(byteCount)
+        self.embedLoc = loc
+        self.embedLineCol = lc
+        return TokenStream.nextFromEmbed(&mut self.*, embedPool)
+      }
+
+      // Phase 6 adjacent string concatenation (`TP-6`, `LEG-5`).
+      if raw.kind == Tok.TK_STRING {
+        return run TokenStream.consumeStringLiteral(&mut self.*, chunkPool, idents, target)
+      }
+
+      // Consume the raw token for all remaining kinds.
+      self.tokIdx = self.tokIdx + usize.ONE
+      self.chunkConsumedAny = true
+
+      if raw.kind == Tok.TK_IDENT {
+        let spelling = MT.ppTokenBytes(raw, Bytes.asSlice(&chunk.text), idents)
+        match Lit.lookupKeyword(spelling, self.mode) {
+          Option.Some { value } => {
+            let mut t = makeBaseToken(CTokenKind.Keyword, loc, lc)
+            t.keyword = value
+            t.ident = raw.ident
+            return t
+          }
+          Option.None => {
+            let mut t = makeBaseToken(CTokenKind.Ident, loc, lc)
+            t.ident = raw.ident
+            return t
+          }
+        }
+      }
+
+      if raw.kind == Tok.TK_PP_NUMBER {
+        let spelling = MT.ppTokenBytes(raw, Bytes.asSlice(&chunk.text), idents)
+        if looksLikeFloat(spelling) {
+          return match Lit.validateFloatLiteral(spelling, self.mode) {
+            FloatLiteralResult.Valid { info } => {
+              let start = usize.toU32(Bytes.length(&self.dataArena))
+              run Bytes.append(&mut self.dataArena, spelling)
+              let mut t = makeBaseToken(CTokenKind.FloatConst, loc, lc)
+              t.floatInfo = info
+              t.dataStart = start
+              t.dataLen = usize.toU32(spelling.length)
+              t
+            }
+            FloatLiteralResult.Error { .. } => {
+              run TokenStream.recordDiag(&mut self.*, StreamDiagKind.InvalidFloatLiteral, true, loc, lc)
+              makeBaseToken(CTokenKind.Invalid, loc, lc)
+            }
+          }
+        }
+        return match Lit.parseIntLiteral(spelling, target, self.mode) {
+          IntLiteralResult.Value { literal } => {
+            let mut t = makeBaseToken(CTokenKind.IntConst, loc, lc)
+            t.intVal = literal
+            t
+          }
+          IntLiteralResult.Error { .. } => {
+            run TokenStream.recordDiag(&mut self.*, StreamDiagKind.InvalidIntLiteral, true, loc, lc)
+            makeBaseToken(CTokenKind.Invalid, loc, lc)
+          }
+        }
+      }
+
+      if raw.kind == Tok.TK_CHAR {
+        let spelling = MT.ppTokenBytes(raw, Bytes.asSlice(&chunk.text), idents)
+        let sp = splitQuotedLiteral(spelling, 39)
+        if !sp.valid {
+          run TokenStream.recordDiag(&mut self.*, StreamDiagKind.InvalidCharLiteral, true, loc, lc)
+          return makeBaseToken(CTokenKind.Invalid, loc, lc)
+        }
+        let content = Slice.view<u8>(spelling, sp.contentStart, sp.contentLen)
+        return match CharSet.evalCharConstant(sp.prefix, content, target, self.mode) {
+          CharConstResult.Value { value } => {
+            let mut t = makeBaseToken(CTokenKind.CharConst, loc, lc)
+            t.charVal = value
+            t
+          }
+          CharConstResult.Error { .. } => {
+            run TokenStream.recordDiag(&mut self.*, StreamDiagKind.InvalidCharLiteral, true, loc, lc)
+            makeBaseToken(CTokenKind.Invalid, loc, lc)
+          }
+        }
+      }
+
+      if isValidCPhase7Punct(raw.kind) {
+        let mut t = makeBaseToken(CTokenKind.Punct, loc, lc)
+        t.punct = raw.kind
+        return t
+      }
+
+      if raw.kind == Tok.TK_PRAGMA_TOKEN {
+        let payload = MT.ppTokenBytes(raw, Bytes.asSlice(&chunk.text), idents)
+        let start = usize.toU32(Bytes.length(&self.dataArena))
+        run Bytes.append(&mut self.dataArena, payload)
+        let ev = PS.parsePragmaPayload(payload)
+        let mut t = makeBaseToken(CTokenKind.Pragma, loc, lc)
+        t.pragmaEvent = ev
+        t.dataStart = start
+        t.dataLen = usize.toU32(payload.length)
+        return t
+      }
+
+      // Stray preprocessing token (`TK_OTHER`, `#`, `##`, etc.) surviving past Phase 4 (`TP-7`).
+      run TokenStream.recordDiag(&mut self.*, StreamDiagKind.StrayToken, true, loc, lc)
+      return makeBaseToken(CTokenKind.Invalid, loc, lc)
+    }
+    return makeBaseToken(
+      CTokenKind.Eof,
+      SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+      LineCol { line: 1, col: 1 },
+    )
+  }
+
+  /// Peeks the next Phase 7 C token without advancing past it.
+  pub effect fn peek(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+    target: &CTarget,
+  ) -> CToken
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasPeek {
+      let tok = run TokenStream.readNextToken(&mut self.*, chunkPool, embedPool, idents, target)
+      self.peekTok = tok
+      self.hasPeek = true
+    }
+    return self.peekTok
+  }
+
+  /// Non-mutating two-token lookahead checking whether the next two semantic tokens are `[` `[`
+  /// (introducing a C23 `[[ ... ]]` attribute specifier sequence, `AT-1`).
+  pub fn peekIsDoubleLBracket(self: &Self, chunkPool: &ChunkPool) -> bool {
+    if self.inEmbed {
+      return false
+    }
+    let numChunks = List<u32>.length(&self.chunkIds)
+    let idSlice = List<u32>.asSlice(&self.chunkIds)
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+
+    let mut ci = self.chunkIdx
+    let mut ti = self.tokIdx
+    let mut needCount: u32 = 2
+
+    if self.hasPeek {
+      if self.peekTok.kind != CTokenKind.Punct || self.peekTok.punct != Tok.TK_LBRACKET {
+        return false
+      }
+      needCount = 1
+    }
+
+    while ci < numChunks && needCount > 0 {
+      let cid = u32.toUsize(idSlice[ci])
+      if cid >= chunks.length {
+        ci = ci + usize.ONE
+        ti = usize.ZERO
+        continue
+      }
+      let toks = List<PpToken>.asSlice(&chunks[cid].tokens)
+      while ti < toks.length && needCount > 0 {
+        let k = toks[ti].kind
+        ti = ti + usize.ONE
+        if k == Tok.TK_NEWLINE || k == Tok.TK_PLACEMARKER {
+          continue
+        }
+        if k != Tok.TK_LBRACKET {
+          return false
+        }
+        needCount = needCount - 1
+      }
+      if needCount > 0 {
+        ci = ci + usize.ONE
+        ti = usize.ZERO
+      }
+    }
+    return needCount == 0
+  }
+
+  /// Consumes and returns the next Phase 7 C token.
+  pub effect fn next(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+    target: &CTarget,
+  ) -> CToken
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.hasPeek {
+      self.hasPeek = false
+      return self.peekTok
+    }
+    return run TokenStream.readNextToken(&mut self.*, chunkPool, embedPool, idents, target)
+  }
+
+  /// Fast iterative brace-matching skip for a function body when the opening `{` has ALREADY been
+  /// consumed at `openBraceLoc` (§3.2).
+  ///
+  /// Records exact start/end token coordinates and applies any outliving pragmas (`#pragma pack`,
+  /// `#pragma GCC visibility`) encountered inside the body to `pragmaState`.
+  pub effect fn skipAfterOpenBrace(
+    self: &mut Self,
+    openBraceLoc: SourceLoc,
+    chunkPool: &ChunkPool,
+    pragmaState: &mut PragmaState,
+  ) -> BodyRange
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut depth: u32 = 1
+    let mut count: u32 = 1
+    let mut outlivingCount: u32 = 0
+    let mut lastChunk = openBraceLoc.chunkInstance
+    let mut lastTok = openBraceLoc.tokenIndex
+
+    // Check buffered lookahead token first if caller peeked after `{`.
+    if self.hasPeek {
+      let pt = self.peekTok
+      self.hasPeek = false
+      if pt.kind == CTokenKind.Eof {
+        run TokenStream.recordDiag(
+          &mut self.*,
+          StreamDiagKind.UnclosedFunctionBody,
+          true,
+          openBraceLoc,
+          LineCol { line: 1, col: 1 },
+        )
+        return BodyRange {
+          startChunkInstance: openBraceLoc.chunkInstance,
+          startTokenIndex: openBraceLoc.tokenIndex,
+          endChunkInstance: lastChunk,
+          endTokenIndex: lastTok,
+          tokenCount: count,
+          isBalanced: false,
+          outlivingPragmaCount: outlivingCount,
+        }
+      }
+      count = count + 1
+      lastChunk = pt.loc.chunkInstance
+      lastTok = pt.loc.tokenIndex
+      if pt.kind == CTokenKind.Punct && pt.punct == Tok.TK_LBRACE {
+        depth = depth + 1
+      } else if pt.kind == CTokenKind.Punct && pt.punct == Tok.TK_RBRACE {
+        depth = depth - 1
+      } else if pt.kind == CTokenKind.Pragma {
+        let payload = Slice.view<u8>(
+          Bytes.asSlice(&self.dataArena),
+          u32.toUsize(pt.dataStart),
+          u32.toUsize(pt.dataLen),
+        )
+        if PS.isOutlivingPragma(pt.pragmaEvent) {
+          outlivingCount = outlivingCount + 1
+          let d = run PragmaState.applyOutlivingPayload(&mut pragmaState.*, payload)
+          if d != PragmaDiagKind.None {
+            run TokenStream.recordDiag(
+              &mut self.*,
+              StreamDiagKind.OutlivingPragmaError,
+              false,
+              pt.loc,
+              pt.lineCol,
+            )
+          }
+        }
+      }
+      if depth == 0 {
+        return BodyRange {
+          startChunkInstance: openBraceLoc.chunkInstance,
+          startTokenIndex: openBraceLoc.tokenIndex,
+          endChunkInstance: lastChunk,
+          endTokenIndex: lastTok,
+          tokenCount: count,
+          isBalanced: true,
+          outlivingPragmaCount: outlivingCount,
+        }
+      }
+    }
+
+    // Discard any active `#embed` cursor (an embed run contains only integers and commas, never
+    // braces or pragmas).
+    self.inEmbed = false
+
+    let numChunks = List<u32>.length(&self.chunkIds)
+    let chunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+
+    while self.chunkIdx < numChunks {
+      let cid = u32.toUsize(List<u32>.get(&self.chunkIds, self.chunkIdx))
+      if cid >= chunks.length {
+        self.chunkIdx = self.chunkIdx + usize.ONE
+        self.tokIdx = usize.ZERO
+        self.chunkConsumedAny = false
+        continue
+      }
+      let chunk = &chunks[cid]
+      let toks = List<PpToken>.asSlice(&chunk.tokens)
+      let text = Bytes.asSlice(&chunk.text)
+      while self.tokIdx < toks.length {
+        let raw = toks[self.tokIdx]
+        let curIdx = self.tokIdx
+        self.tokIdx = self.tokIdx + usize.ONE
+        if raw.kind == Tok.TK_NEWLINE || raw.kind == Tok.TK_PLACEMARKER {
+          continue
+        }
+        self.chunkConsumedAny = true
+        count = count + 1
+        lastChunk = usize.toU32(self.chunkIdx)
+        lastTok = usize.toU32(curIdx)
+
+        if raw.kind == Tok.TK_LBRACE {
+          depth = depth + 1
+        } else if raw.kind == Tok.TK_RBRACE {
+          depth = depth - 1
+          if depth == 0 {
+            return BodyRange {
+              startChunkInstance: openBraceLoc.chunkInstance,
+              startTokenIndex: openBraceLoc.tokenIndex,
+              endChunkInstance: lastChunk,
+              endTokenIndex: lastTok,
+              tokenCount: count,
+              isBalanced: true,
+              outlivingPragmaCount: outlivingCount,
+            }
+          }
+        } else if raw.kind == Tok.TK_PRAGMA_TOKEN {
+          let payload = Slice.view<u8>(
+            text,
+            u32.toUsize(raw.textStart),
+            u32.toUsize(raw.textLen),
+          )
+          let ev = PS.parsePragmaPayload(payload)
+          if PS.isOutlivingPragma(ev) {
+            outlivingCount = outlivingCount + 1
+            let d = run PragmaState.applyOutlivingPayload(&mut pragmaState.*, payload)
+            if d != PragmaDiagKind.None {
+              run TokenStream.recordDiag(
+                &mut self.*,
+                StreamDiagKind.OutlivingPragmaError,
+                false,
+                SourceLoc { chunkInstance: lastChunk, tokenIndex: lastTok },
+                chunkLineCol(chunk, curIdx),
+              )
+            }
+          }
+        }
+      }
+      self.chunkIdx = self.chunkIdx + usize.ONE
+      self.tokIdx = usize.ZERO
+      self.chunkConsumedAny = false
+    }
+
+    run TokenStream.recordDiag(
+      &mut self.*,
+      StreamDiagKind.UnclosedFunctionBody,
+      true,
+      openBraceLoc,
+      LineCol { line: 1, col: 1 },
+    )
+    return BodyRange {
+      startChunkInstance: openBraceLoc.chunkInstance,
+      startTokenIndex: openBraceLoc.tokenIndex,
+      endChunkInstance: lastChunk,
+      endTokenIndex: lastTok,
+      tokenCount: count,
+      isBalanced: false,
+      outlivingPragmaCount: outlivingCount,
+    }
+  }
+
+  /// Fast iterative brace-matching skip when the opening `{` is the next token in the stream.
+  pub effect fn skipFunctionBody(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+    target: &CTarget,
+    pragmaState: &mut PragmaState,
+  ) -> Option<BodyRange>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let p = run TokenStream.peek(&mut self.*, chunkPool, embedPool, idents, target)
+    if p.kind != CTokenKind.Punct || p.punct != Tok.TK_LBRACE {
+      return Option<BodyRange>.none()
+    }
+    let open = run TokenStream.next(&mut self.*, chunkPool, embedPool, idents, target)
+    let range = run TokenStream.skipAfterOpenBrace(&mut self.*, open.loc, chunkPool, &mut pragmaState.*)
+    return Option<BodyRange>.some(range)
+  }
+}
