@@ -6,7 +6,86 @@ Deterministic content fingerprints for build inputs and completed output trees.
 
 Import as `Fingerprint` with `import silk.build.fingerprint as Fingerprint`.
 
-Public declarations: 6.
+Public declarations: 9.
+
+<a id="StatCache"></a>
+
+## `StatCache`
+
+```silk
+pub struct StatCache
+```
+
+Per-key-pass cache of filesystem metadata, canonical paths, directory listings, and `silk.toml`
+package-root probes shared across repeated fingerprint calls.
+
+### When to use
+
+Create one `StatCache` with [`StatCache.make`](#StatCache.impl.make) when fingerprinting several overlapping trees or
+packages for a single build-step key, and pass it to [`recordedWithCache`](#recordedWithCache) and
+[`recordedPackageWithCache`](#recordedPackageWithCache).
+
+### Details
+
+Entries are keyed by raw path bytes and retained for the lifetime of the cache without
+re-querying the operating system. Create a fresh cache for each step key computation so later
+edits or step outputs are never served from stale metadata.
+
+<a id="StatCache.impl"></a>
+
+## Implementation `StatCache`
+
+```silk
+impl StatCache
+```
+
+<a id="StatCache.impl.make"></a>
+
+### Associated function `make`
+
+```silk
+pub fn make() -> StatCache
+```
+
+Returns an empty [`StatCache`](#StatCache) with no recorded entries.
+
+#### Details
+
+No memory is allocated until the first filesystem lookup is memoized.
+
+<a id="StatCache.impl.statusCalls"></a>
+
+### Method `statusCalls`
+
+```silk
+pub fn statusCalls(self: &Self) -> usize
+```
+
+Returns how many uncached `lstat` calls this cache has issued to the operating system.
+
+#### Details
+
+On targets without POSIX `lstat` support, this counter remains zero.
+
+<a id="StatCache.impl.listingCalls"></a>
+
+### Method `listingCalls`
+
+```silk
+pub fn listingCalls(self: &Self) -> usize
+```
+
+Returns how many uncached directory listings this cache has read through `FileSystem`.
+
+<a id="StatCache.impl.markerCalls"></a>
+
+### Method `markerCalls`
+
+```silk
+pub fn markerCalls(self: &Self) -> usize
+```
+
+Returns how many uncached `silk.toml` package-root existence probes this cache has issued.
 
 <a id="field"></a>
 
@@ -61,6 +140,39 @@ The record is named by the status of every file in the tree: device, inode, size
 time and status-change time. A changed, replaced or touched file therefore selects a different
 record and is read again. A host without file status reads the contents every time.
 
+<a id="recordedWithCache"></a>
+
+## `recordedWithCache`
+
+```silk
+pub effect fn recordedWithCache(
+  hash: &mut Sha256,
+  input: &Path,
+  completion: bool,
+  records: &Path,
+  cache: &mut StatCache,
+) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator
+```
+
+Adds the digest [`path`](#path) computes for `input`, reading file contents only when a file's status
+changed since the digest was recorded under `records`, and reusing metadata from `cache`.
+
+### Details
+
+The record is named by the status of every file in the tree: device, inode, size, modification
+time and status-change time. `cache` memoizes filesystem metadata, canonical paths, directory
+listings, and `silk.toml` probes so overlapping walks within a single step key avoid duplicate
+system calls while producing the exact same digest as [`recorded`](#recorded). A host without file status
+reads the contents every time.
+
+### Errors
+
+- `FileError` if `input` cannot be resolved, inspected, listed, or read, or if a symbolic link
+  escapes `input` or names an unsupported file type.
+- `OutOfMemoryError` if the allocator cannot allocate buffers or cache entries.
+
 <a id="recordedPackage"></a>
 
 ## `recordedPackage`
@@ -72,6 +184,40 @@ pub effect fn recordedPackage(hash: &mut Sha256, input: &Path, output: &Path, re
 ```
 
 Adds the digest [`package`](#package) computes for `input`, recorded as [`recorded`](#recorded) describes.
+
+<a id="recordedPackageWithCache"></a>
+
+## `recordedPackageWithCache`
+
+```silk
+pub effect fn recordedPackageWithCache(
+  hash: &mut Sha256,
+  input: &Path,
+  output: &Path,
+  records: &Path,
+  cache: &mut StatCache,
+) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator
+```
+
+Adds the digest [`package`](#package) computes for `input`, reading file contents only when a file's
+status changed since the digest was recorded under `records`, and reusing metadata from `cache`.
+
+### Details
+
+Excludes `build`, `.git`, and `node_modules` at package roots (the root itself and any
+subdirectory containing `silk.toml`), excludes `output` at any depth by exact lexical path, and
+records escaping symbolic links by their canonical target path without following them. `cache`
+memoizes filesystem metadata, canonical paths, directory listings, and `silk.toml` probes so
+overlapping walks within a single step key avoid duplicate system calls while producing the
+exact same digest as [`recordedPackage`](#recordedPackage).
+
+### Errors
+
+- `FileError` if `input` cannot be resolved, inspected, listed, or read, or if an entry names
+  an unsupported file type.
+- `OutOfMemoryError` if the allocator cannot allocate buffers or cache entries.
 
 <a id="package"></a>
 

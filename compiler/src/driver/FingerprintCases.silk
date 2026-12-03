@@ -1,0 +1,953 @@
+//! Byte-for-byte parity between the single-`lstat` fingerprint traversal and the original
+//! canonical-per-entry reference algorithm, plus `StatCache` deduplication across overlapping
+//! `trees` and `packages` walks.
+
+import silk.build.fingerprint as Fingerprint { StatCache }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.crypto.sha2 { Sha256 }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem {
+  AtomicWriteError,
+  DirectoryEntry,
+  DirectoryInfo,
+  Durability,
+  FileError,
+  FileInfo,
+  FileSystem,
+  Path,
+  PublicationPolicy,
+}
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.testing.testing { AssertionError, Testing }
+
+static if (Intrinsic.targetOperatingSystem() == "darwin"
+  && (Intrinsic.targetArchitecture() == "aarch64" || Intrinsic.targetArchitecture() == "x86_64")
+  && Intrinsic.targetAbi() == "apple"
+  && Intrinsic.profileText("libc") == "system")
+  || (Intrinsic.targetOperatingSystem() == "linux"
+    && Intrinsic.targetAbi() == "gnu"
+    && Intrinsic.profileText("libc") == "gnu"
+    && (Intrinsic.targetArchitecture() == "aarch64"
+      || Intrinsic.targetArchitecture() == "x86_64")) {
+  import silk.collections.slice { Slice }
+  import silk.core.option { Option }
+  import silk.core.result { Result }
+  import silk.num.i32
+  import silk.num.i64
+  import silk.num.u32
+  import silk.num.u64
+  import silk.platform.native.file { FileStatus, NativeFile, NativeFileError }
+  import silk.system.child_process { ChildProcess, ProcessError, ProcessOutcome }
+  import silk.system.child_process_native { OsChildProcess }
+  import silk.system.file_time as FileTime
+  import silk.system.host_path as HostPath
+  import silk.text.string { String }
+
+  effect fn isCaseInsensitiveVolume(root: &Path) -> bool
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let lower = run Path.join(root, ".case-probe-lower")
+    let upper = run Path.join(root, ".CASE-PROBE-LOWER")
+    run FileSystem.writeFile(&lower, b"probe")
+    let insensitive = run FileSystem.exists(&upper)
+    run FileSystem.removeFile(&lower)
+    return insensitive
+  }
+
+  effect fn makeFifo(path: &Path) -> bool
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let mut bin = run Path.make("/usr/bin/mkfifo")
+    if !run FileSystem.exists(&bin) {
+      bin = run Path.make("/bin/mkfifo")
+    }
+    let mut request = run ChildProcess.request(&bin)
+    run ChildProcess.addArgumentBytes(&mut request, Path.rawBytes(path))
+    let mut provider = OsChildProcess.make()
+    let outcome = run Effect.result(
+      ChildProcess.submit(&request) |> Effect.provideMut<ChildProcess>(&mut provider),
+    )
+    return match move outcome {
+      Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Success { value } => {
+        match ChildProcess.exitCode(&value) {
+          Option<i32>.Some { value: code } => code == 0
+          Option<i32>.None => false
+        }
+      }
+      Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+        ProcessError failure => {
+          drop failure
+          false
+        }
+      }
+    }
+  }
+
+  effect fn makeSymlink(target: &[u8], linkPath: &Path) -> ()
+    ! FileError {
+    match move run Effect.result(NativeFile.symbolicLink(target, Path.rawBytes(linkPath))) {
+      Result<(), NativeFileError>.Success { .. } => {}
+      Result<(), NativeFileError>.Failure { error } => {
+        fail FileSystem.errorWithCode(FileSystem.writeFileOperation(), FileSystem.other(), error.code)
+      }
+    }
+  }
+
+  // Original reference status-stamp routine for byte-for-byte parity testing.
+  effect fn refStatus(path: &Path) -> FileStatus
+    ! FileError {
+    return match move run Effect.result(NativeFile.status(Path.rawBytes(path), true)) {
+      Result<FileStatus, NativeFileError>.Success { value } => value
+      Result<FileStatus, NativeFileError>.Failure { error } => {
+        fail FileSystem.errorWithCode(FileSystem.statOperation(), FileSystem.other(), error.code)
+      }
+    }
+  }
+
+  fn refNumber(hash: &mut Sha256, value: u64) -> () {
+    let mut rest = value
+    let mut at = usize.ZERO
+    let mut bytes: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    while at < 8 {
+      bytes[at] = u64.toU8(rest % 256)
+      rest = rest / 256
+      at = at + usize.ONE
+    }
+    hash.update(&bytes)
+  }
+
+  effect fn refStamp(hash: &mut Sha256, path: &Path, newest: &mut i64) -> ()
+    ! FileError {
+    let found = run refStatus(path)
+    refNumber(&mut hash, found.device)
+    refNumber(&mut hash, found.inode)
+    refNumber(&mut hash, found.size)
+    refNumber(&mut hash, i64.wrappingToU64(found.modified.seconds))
+    refNumber(&mut hash, u32.toU64(found.modified.nanoseconds))
+    refNumber(&mut hash, i64.wrappingToU64(found.changed.seconds))
+    refNumber(&mut hash, u32.toU64(found.changed.nanoseconds))
+    if found.modified.seconds > newest.* {
+      newest.* = found.modified.seconds
+    }
+    if found.changed.seconds > newest.* {
+      newest.* = found.changed.seconds
+    }
+  }
+
+  effect fn refCanonical(path: &Path) -> Bytes
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    return match move run HostPath.canonicalBytes(Path.rawBytes(path)) {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => {
+        fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
+      }
+    }
+  }
+
+  // Exact copy of the pre-PR2 canonical-per-entry + FileSystem.stat reference traversal.
+  effect fn refVisit(
+    hash: &mut Sha256,
+    input: &Path,
+    completion: bool,
+    package: bool,
+    output: Option<&Path>,
+    root: &Bytes,
+    ancestors: &mut List<Bytes>,
+    status: bool,
+    newest: &mut i64,
+  ) -> ()
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let real = run refCanonical(input)
+    let base = root.asSlice()
+    let current = real.asSlice()
+    let mut prefix: usize = 0
+    while prefix < base.length && prefix < current.length && base[prefix] == current[prefix] {
+      prefix = prefix + 1
+    }
+    if prefix != base.length
+      || (current.length > base.length && base.length > 1 && current[base.length] != 47) {
+      if package {
+        Fingerprint.field(&mut hash, b"outside")
+        Fingerprint.field(&mut hash, current)
+        return ()
+      }
+      fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
+    }
+    let active = ancestors.asSlice()
+    let mut parent: usize = 0
+    while parent < active.length {
+      if active[parent].asSlice() == current {
+        Fingerprint.field(&mut hash, b"cycle")
+        Fingerprint.field(&mut hash, Slice.view<u8>(current, base.length, current.length - base.length))
+        return ()
+      }
+      parent = parent + 1
+    }
+    run ancestors.append(move real)
+    match move run FileSystem.stat(input) {
+      FileInfo _file => {
+        Fingerprint.field(&mut hash, b"file")
+        if status {
+          run refStamp(&mut hash, input, &mut newest.*)
+        } else {
+          let contents = run FileSystem.readFile(input)
+          Fingerprint.field(&mut hash, contents.asSlice())
+        }
+      }
+      DirectoryInfo _directory => {
+        Fingerprint.field(&mut hash, b"directory")
+        let packageRoot = package
+          && (ancestors.length() == 1 || run FileSystem.exists(&run Path.join(input, "silk.toml")))
+        let entries = run FileSystem.listDirectory(input)
+        let children = entries.asSlice()
+        let mut names = List<string>.make()
+        let mut at = usize.ZERO
+        while at < children.length {
+          let child = match move Path.name(&children[at].path) {
+            Option<string>.Some { value } => value
+            Option<string>.None => {
+              fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
+            }
+          }
+          let excluded = match output {
+            Option<&Path>.Some { value } => Path.rawBytes(value) == Path.rawBytes(&children[at].path)
+            Option<&Path>.None => false
+          }
+          if !excluded && (!completion || child != ".complete")
+            && (!packageRoot || (child != "build" && child != ".git" && child != "node_modules")) {
+            run names.append(child)
+          }
+          at = at + usize.ONE
+        }
+        run names.sort()
+        let ordered = names.asSlice()
+        at = usize.ZERO
+        while at < ordered.length {
+          Fingerprint.field(&mut hash, String.utf8Bytes(ordered[at]))
+          let child = run Path.join(input, ordered[at])
+          run refVisit(
+            &mut hash,
+            &child,
+            false,
+            package,
+            output,
+            root,
+            &mut ancestors.*,
+            status,
+            &mut newest.*,
+          )
+          at = at + usize.ONE
+        }
+        Fingerprint.field(&mut hash, b"end")
+      }
+    }
+    let last = ancestors.length() - 1
+    drop ancestors.remove(last)
+  }
+
+  effect fn refPathDigest(input: &Path, completion: bool) -> [u8; 32]
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let mut hash = Sha256.make()
+    let root = run refCanonical(input)
+    let mut ancestors = List<Bytes>.make()
+    let mut newest: i64 = 0
+    run refVisit(
+      &mut hash,
+      input,
+      completion,
+      false,
+      Option<&Path>.none(),
+      &root,
+      &mut ancestors,
+      false,
+      &mut newest,
+    )
+    return hash.finish()
+  }
+
+  effect fn refPackageDigest(input: &Path, output: &Path) -> [u8; 32]
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let mut hash = Sha256.make()
+    let root = run refCanonical(input)
+    let mut ancestors = List<Bytes>.make()
+    let mut newest: i64 = 0
+    run refVisit(
+      &mut hash,
+      input,
+      false,
+      true,
+      Option<&Path>.some(output),
+      &root,
+      &mut ancestors,
+      false,
+      &mut newest,
+    )
+    return hash.finish()
+  }
+
+  effect fn refRecordedDigest(
+    input: &Path,
+    completion: bool,
+    package: bool,
+    output: Option<&Path>,
+    records: &Path,
+  ) -> [u8; 32]
+    ! FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let mut hash = Sha256.make()
+    let root = run refCanonical(input)
+    Fingerprint.field(&mut hash, b"recorded")
+    let mut status = Sha256.make()
+    Fingerprint.field(&mut status, b"silk-build-status-v1")
+    let mut newest: i64 = 0
+    let mut walked = List<Bytes>.make()
+    run refVisit(
+      &mut status,
+      input,
+      completion,
+      package,
+      output,
+      &root,
+      &mut walked,
+      true,
+      &mut newest,
+    )
+    let key = status.finish()
+    let record = run Path.join(records, (run Fingerprint.name(&key)).view())
+    if run FileSystem.exists(&record) {
+      let written = run refStatus(&record)
+      if written.modified.seconds > newest + 1 {
+        let bytes = run FileSystem.readFile(&record)
+        if bytes.length() == 32 {
+          Fingerprint.field(&mut hash, bytes.asSlice())
+          return hash.finish()
+        }
+      }
+    }
+    let mut contents = Sha256.make()
+    let mut ancestors = List<Bytes>.make()
+    run refVisit(
+      &mut contents,
+      input,
+      completion,
+      package,
+      output,
+      &root,
+      &mut ancestors,
+      false,
+      &mut newest,
+    )
+    let digest = contents.finish()
+    run FileSystem.createDirectoriesRecursively(records)
+    run FileSystem.writeFile(&record, &digest)
+    Fingerprint.field(&mut hash, &digest)
+    return hash.finish()
+  }
+}
+
+fn sameDigest(left: &[u8; 32], right: &[u8; 32]) -> bool {
+  let mut at = usize.ZERO
+  while at < 32 {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn temporaryParent() -> string<'static> {
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    return "/private/tmp"
+  } else {
+    return "/tmp"
+  }
+}
+
+effect fn ignoreCleanup(error: FileError | OutOfMemoryError) -> () {
+  drop error
+  return ()
+}
+
+effect fn cleanup(path: &Path) -> ()
+  ? &mut FileSystem | &mut Allocator {
+  return run Effect.catchAll(FileSystem.removeDirectoryRecursively(path), ignoreCleanup)
+}
+
+// Counting FileSystem wrapper over MachineFileSystem for verifying StatCache deduplication.
+struct CountingFs {
+  native: MachineFileSystem,
+  pkgPrefix: Bytes,
+  pkgStatCalls: usize,
+  listCalls: usize,
+  readCalls: usize,
+}
+
+fn startsWith(bytes: &[u8], prefix: &[u8]) -> bool {
+  if bytes.length < prefix.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < prefix.length {
+    if bytes[at] != prefix[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+impl FileSystem for CountingFs {
+  effect fn readFile(self: &mut Self, path: &Path) -> Bytes
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    self.readCalls = self.readCalls + usize.ONE
+    return run FileSystem.readFile(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn writeFile(self: &mut Self, path: &Path, bytes: &[u8]) -> () ! FileError {
+    return run FileSystem.writeFile(path, bytes) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn createFile(self: &mut Self, path: &Path, bytes: &[u8]) -> () ! FileError {
+    return run FileSystem.createFile(path, bytes) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn writeFileAtomic(
+    self: &mut Self,
+    path: &Path,
+    bytes: &[u8],
+    policy: PublicationPolicy,
+    durability: Durability,
+  ) -> () ! AtomicWriteError {
+    return run FileSystem.writeFileAtomic(path, bytes, move policy, move durability)
+      |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn syncDirectory(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.syncDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn stat(self: &mut Self, path: &Path) -> FileInfo | DirectoryInfo ! FileError {
+    if startsWith(Path.rawBytes(path), Bytes.asSlice(&self.pkgPrefix)) {
+      self.pkgStatCalls = self.pkgStatCalls + usize.ONE
+    }
+    return run FileSystem.stat(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn listDirectory(self: &mut Self, path: &Path) -> List<DirectoryEntry>
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    self.listCalls = self.listCalls + usize.ONE
+    return run FileSystem.listDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn createDirectory(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.createDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn removeFile(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.removeFile(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn removeDirectory(self: &mut Self, path: &Path) -> () ! FileError {
+    return run FileSystem.removeDirectory(path) |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+
+  effect fn createTemporaryDirectory(
+    self: &mut Self,
+    parent: &Path,
+    prefix: &[u8],
+  ) -> Path
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    return run FileSystem.createTemporaryDirectory(parent, prefix)
+      |> Effect.provideMut<FileSystem>(&mut self.native)
+  }
+}
+
+effect fn parityClaims(root: &Path) -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  static if (Intrinsic.targetOperatingSystem() == "darwin"
+    && (Intrinsic.targetArchitecture() == "aarch64" || Intrinsic.targetArchitecture() == "x86_64")
+    && Intrinsic.targetAbi() == "apple"
+    && Intrinsic.profileText("libc") == "system")
+    || (Intrinsic.targetOperatingSystem() == "linux"
+      && Intrinsic.targetAbi() == "gnu"
+      && Intrinsic.profileText("libc") == "gnu"
+      && (Intrinsic.targetArchitecture() == "aarch64"
+        || Intrinsic.targetArchitecture() == "x86_64")) {
+    let outsideFile = run Path.join(root, "outside.txt")
+    run FileSystem.writeFile(&outsideFile, b"external target")
+
+    // 1. Plain tree with internal symlinks, sibling dir symlink, cycles, empty dir, and .complete.
+    let tree = run Path.join(root, "tree")
+    let sub = run Path.join(&tree, "sub")
+    let emptyDir = run Path.join(&tree, "empty")
+    run FileSystem.createDirectoriesRecursively(&sub)
+    run FileSystem.createDirectoriesRecursively(&emptyDir)
+    let fileA = run Path.join(&tree, "a.silk")
+    let fileB = run Path.join(&sub, "b.silk")
+    let rootComplete = run Path.join(&tree, ".complete")
+    let subComplete = run Path.join(&sub, ".complete")
+    run FileSystem.writeFile(&fileA, b"pub const A: i32 = 1\n")
+    run FileSystem.writeFile(&fileB, b"pub const B: i32 = 2\n")
+    run FileSystem.writeFile(&rootComplete, b"done")
+    run FileSystem.writeFile(&subComplete, b"nested-complete")
+    run makeSymlink(b"a.silk", &run Path.join(&tree, "link_a.silk"))
+    run makeSymlink(b"sub", &run Path.join(&tree, "link_sub"))
+    run makeSymlink(b".", &run Path.join(&sub, "self_cycle"))
+    run makeSymlink(b"..", &run Path.join(&sub, "parent_cycle"))
+
+    // Top-level symlink to the tree as well.
+    let topLink = run Path.join(root, "tree_link")
+    run makeSymlink(b"tree", &topLink)
+
+    let mut newPathHash = Sha256.make()
+    run Fingerprint.path(&mut newPathHash, &tree, false)
+    let newPathDigest = newPathHash.finish()
+    let oldPathDigest = run refPathDigest(&tree, false)
+    run Testing.expect(
+      sameDigest(&newPathDigest, &oldPathDigest),
+      "Fingerprint.path matches reference algorithm byte-for-byte with internal symlinks and cycles",
+    )
+
+    let mut newCompHash = Sha256.make()
+    run Fingerprint.path(&mut newCompHash, &tree, true)
+    let newCompDigest = newCompHash.finish()
+    let oldCompDigest = run refPathDigest(&tree, true)
+    run Testing.expect(
+      sameDigest(&newCompDigest, &oldCompDigest) && !sameDigest(&newPathDigest, &newCompDigest),
+      "Fingerprint.path(completion=true) matches reference and excludes root .complete only",
+    )
+
+    let mut newTopLinkHash = Sha256.make()
+    run Fingerprint.path(&mut newTopLinkHash, &topLink, false)
+    let newTopLinkDigest = newTopLinkHash.finish()
+    let oldTopLinkDigest = run refPathDigest(&topLink, false)
+    run Testing.expect(
+      sameDigest(&newTopLinkDigest, &oldTopLinkDigest),
+      "Fingerprint.path through a top-level symlink matches reference",
+    )
+
+    // Recorded path: miss, then aged record hit, then edit miss.
+    let recordsNew = run Path.join(root, "records-new")
+    let recordsOld = run Path.join(root, "records-old")
+    let mut recNewMiss = Sha256.make()
+    run Fingerprint.recorded(&mut recNewMiss, &tree, false, &recordsNew)
+    let recNewMissDigest = recNewMiss.finish()
+    let recOldMissDigest = run refRecordedDigest(
+      &tree,
+      false,
+      false,
+      Option<&Path>.none(),
+      &recordsOld,
+    )
+    run Testing.expect(
+      sameDigest(&recNewMissDigest, &recOldMissDigest),
+      "Fingerprint.recorded miss matches reference byte-for-byte",
+    )
+
+    // Backdate every file in `tree` by 10 seconds so the written record is strictly newer than newest+1.
+    let now = match run FileTime.modifiedSeconds(&fileA) {
+      Option<i64>.Some { value } => value
+      Option<i64>.None => 1000
+    }
+    let oldTime = now - 60
+    let _t1 = run FileTime.setModifiedSeconds(&fileA, oldTime)
+    let _t2 = run FileTime.setModifiedSeconds(&fileB, oldTime)
+    let _t3 = run FileTime.setModifiedSeconds(&rootComplete, oldTime)
+    let _t4 = run FileTime.setModifiedSeconds(&subComplete, oldTime)
+    // Rewrite record under new timestamps so `recalled` sees written.mtime > newest + 1.
+    let mut recPrimeNew = Sha256.make()
+    run Fingerprint.recorded(&mut recPrimeNew, &tree, false, &recordsNew)
+    let recPrimeNewDigest = recPrimeNew.finish()
+    let recPrimeOldDigest = run refRecordedDigest(
+      &tree,
+      false,
+      false,
+      Option<&Path>.none(),
+      &recordsOld,
+    )
+    run Testing.expect(
+      sameDigest(&recPrimeNewDigest, &recPrimeOldDigest),
+      "Fingerprint.recorded matches reference after timestamp update",
+    )
+    // Second call hits recalled record and matches reference hit byte-for-byte.
+    let mut recNewHit = Sha256.make()
+    run Fingerprint.recorded(&mut recNewHit, &tree, false, &recordsNew)
+    let recNewHitDigest = recNewHit.finish()
+    let recOldHitDigest = run refRecordedDigest(
+      &tree,
+      false,
+      false,
+      Option<&Path>.none(),
+      &recordsOld,
+    )
+    run Testing.expect(
+      sameDigest(&recNewHitDigest, &recOldHitDigest) && sameDigest(&recNewHitDigest, &recNewMissDigest),
+      "Fingerprint.recorded hit matches reference and miss digest byte-for-byte",
+    )
+
+    // Editing a file inside `tree` misses the recalled record and produces a distinct digest matching reference.
+    run FileSystem.writeFile(&fileA, b"pub const A: i32 = 99\n")
+    let mut recNewEdited = Sha256.make()
+    run Fingerprint.recorded(&mut recNewEdited, &tree, false, &recordsNew)
+    let recNewEditedDigest = recNewEdited.finish()
+    let recOldEditedDigest = run refRecordedDigest(
+      &tree,
+      false,
+      false,
+      Option<&Path>.none(),
+      &recordsOld,
+    )
+    run Testing.expect(
+      sameDigest(&recNewEditedDigest, &recOldEditedDigest)
+        && !sameDigest(&recNewEditedDigest, &recNewHitDigest),
+      "Fingerprint.recorded edit invalidates recalled record and matches reference",
+    )
+
+    // 2. Escaping symlink fails in plain path() / recorded() with InvalidPath.
+    let escapeTree = run Path.join(root, "escape-tree")
+    run FileSystem.createDirectoriesRecursively(&escapeTree)
+    run makeSymlink(Path.rawBytes(&outsideFile), &run Path.join(&escapeTree, "out.txt"))
+    let mut escHash = Sha256.make()
+    let escResult = run Effect.result(Fingerprint.path(&mut escHash, &escapeTree, false))
+    let escFailed = match move escResult {
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => failure.reason.code == FileSystem.invalidPath().code
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+      Result<(), FileError | OutOfMemoryError>.Success { .. } => false
+    }
+    run Testing.expect(escFailed, "escaping symlink fails Fingerprint.path with InvalidPath")
+
+    // 3. Package fingerprinting: root exclusions, nested real silk.toml, broken symlink silk.toml,
+    //    escaping symlink ("outside"), lexical output exclusion, and APFS case-insensitive SILK.TOML.
+    let pkg = run Path.join(root, "pkg")
+    let pkgSrc = run Path.join(&pkg, "src")
+    let pkgBuild = run Path.join(&pkg, "build")
+    let pkgGit = run Path.join(&pkg, ".git")
+    let pkgNode = run Path.join(&pkg, "node_modules")
+    let nestedReal = run Path.join(&pkg, "nested-real")
+    let nestedRealBuild = run Path.join(&nestedReal, "build")
+    let customOut = run Path.join(&pkgSrc, "custom-out")
+    run FileSystem.createDirectoriesRecursively(&pkgSrc)
+    run FileSystem.createDirectoriesRecursively(&pkgBuild)
+    run FileSystem.createDirectoriesRecursively(&pkgGit)
+    run FileSystem.createDirectoriesRecursively(&pkgNode)
+    run FileSystem.createDirectoriesRecursively(&nestedRealBuild)
+    run FileSystem.createDirectoriesRecursively(&customOut)
+    run FileSystem.writeFile(&run Path.join(&pkg, "silk.toml"), b"[package]\nname = \"pkg\"\n")
+    run FileSystem.writeFile(&run Path.join(&pkgSrc, "main.silk"), b"pub fn main() -> i32 { return 0 }\n")
+    run FileSystem.writeFile(&run Path.join(&pkgBuild, "ignored.o"), b"ignored-root-build")
+    run FileSystem.writeFile(&run Path.join(&pkgGit, "HEAD"), b"ref: refs/heads/main\n")
+    run FileSystem.writeFile(&run Path.join(&pkgNode, "dep.js"), b"module.exports = 1\n")
+    run FileSystem.writeFile(&run Path.join(&nestedReal, "silk.toml"), b"[package]\nname = \"sub\"\n")
+    run FileSystem.writeFile(&run Path.join(&nestedRealBuild, "ignored.o"), b"ignored-nested-build")
+    run FileSystem.writeFile(&run Path.join(&customOut, "artifact"), b"excluded-output")
+    run makeSymlink(Path.rawBytes(&outsideFile), &run Path.join(&pkg, "ext-link"))
+    // Sibling symlink to `src` checks that `output` exclusion is strictly lexical.
+    run makeSymlink(b"src", &run Path.join(&pkg, "src-alias"))
+
+    let insensitive = run isCaseInsensitiveVolume(root)
+    if insensitive {
+      let nestedUpper = run Path.join(&pkg, "nested-upper")
+      let nestedUpperBuild = run Path.join(&nestedUpper, "build")
+      run FileSystem.createDirectoriesRecursively(&nestedUpperBuild)
+      run FileSystem.writeFile(&run Path.join(&nestedUpper, "SILK.TOML"), b"[package]\nname = \"up\"\n")
+      run FileSystem.writeFile(&run Path.join(&nestedUpperBuild, "ignored.o"), b"ignored-upper-build")
+    }
+
+    let mut newPkgHash = Sha256.make()
+    run Fingerprint.package(&mut newPkgHash, &pkg, &customOut)
+    let newPkgDigest = newPkgHash.finish()
+    let oldPkgDigest = run refPackageDigest(&pkg, &customOut)
+    run Testing.expect(
+      sameDigest(&newPkgDigest, &oldPkgDigest),
+      "Fingerprint.package matches reference across nested silk.toml, outside link, lexical output exclusion, and APFS case",
+    )
+
+    // Verify nested-real/build/ignored.o is excluded.
+    run FileSystem.writeFile(&run Path.join(&nestedRealBuild, "ignored.o"), b"changed-nested-build")
+    let mut afterIgnoredHash = Sha256.make()
+    run Fingerprint.package(&mut afterIgnoredHash, &pkg, &customOut)
+    let afterIgnoredDigest = afterIgnoredHash.finish()
+    run Testing.expect(
+      sameDigest(&newPkgDigest, &afterIgnoredDigest),
+      "nested real silk.toml excludes nested build/",
+    )
+
+    if insensitive {
+      let nestedUpperBuildFile = run Path.join(&pkg, "nested-upper/build/ignored.o")
+      run FileSystem.writeFile(&nestedUpperBuildFile, b"changed-upper-build")
+      let mut afterUpperHash = Sha256.make()
+      run Fingerprint.package(&mut afterUpperHash, &pkg, &customOut)
+      let afterUpperDigest = afterUpperHash.finish()
+      run Testing.expect(
+        sameDigest(&newPkgDigest, &afterUpperDigest),
+        "case-insensitive SILK.TOML excludes nested build/ on APFS",
+      )
+    }
+
+    // Broken symlink named `silk.toml` in a subdirectory must NOT mark it as a package root:
+    // because `"build"` sorts before `"silk.toml"`, entering `build/` hits its FIFO (`WrongType`)
+    // rather than skipping `build/` and hitting the broken `silk.toml` (`InvalidPath`).
+    let brokenPkg = run Path.join(root, "pkg-broken-marker")
+    let brokenSub = run Path.join(&brokenPkg, "sub")
+    let brokenSubBuild = run Path.join(&brokenSub, "build")
+    let brokenOut = run Path.join(&brokenPkg, "out")
+    run FileSystem.createDirectoriesRecursively(&brokenSubBuild)
+    run makeSymlink(b"does-not-exist", &run Path.join(&brokenSub, "silk.toml"))
+    run Testing.expect(
+      run makeFifo(&run Path.join(&brokenSubBuild, "pipe")),
+      "mkfifo creates pipe inside broken-marker build/",
+    )
+    let mut brokenNewHash = Sha256.make()
+    let brokenNewReason = match move run Effect.result(
+      Fingerprint.package(&mut brokenNewHash, &brokenPkg, &brokenOut),
+    ) {
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => failure.reason.code
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+      Result<(), FileError | OutOfMemoryError>.Success { .. } => -1
+    }
+    let brokenOldReason = match move run Effect.result(refPackageDigest(&brokenPkg, &brokenOut)) {
+      Result<[u8; 32], FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => failure.reason.code
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+      Result<[u8; 32], FileError | OutOfMemoryError>.Success { .. } => -1
+    }
+    run Testing.expect(
+      brokenNewReason == FileSystem.wrongType().code && brokenOldReason == FileSystem.wrongType().code,
+      "broken symlink silk.toml preserves FileSystem.exists=false semantics and enters build/ just like reference",
+    )
+
+    // recordedPackage parity with reference.
+    let mut newRecPkg = Sha256.make()
+    run Fingerprint.recordedPackage(&mut newRecPkg, &pkg, &customOut, &recordsNew)
+    let newRecPkgDigest = newRecPkg.finish()
+    let oldRecPkgDigest = run refRecordedDigest(
+      &pkg,
+      false,
+      true,
+      Option<&Path>.some(&customOut),
+      &recordsOld,
+    )
+    run Testing.expect(
+      sameDigest(&newRecPkgDigest, &oldRecPkgDigest),
+      "Fingerprint.recordedPackage matches reference byte-for-byte",
+    )
+
+    // 4. FIFO / non-regular file refusal.
+    let fifoDir = run Path.join(root, "fifo-dir")
+    run FileSystem.createDirectoriesRecursively(&fifoDir)
+    let fifoPath = run Path.join(&fifoDir, "pipe")
+    run Testing.expect(run makeFifo(&fifoPath), "mkfifo creates test named pipe")
+    let mut fifoHash = Sha256.make()
+    let fifoResult = run Effect.result(Fingerprint.path(&mut fifoHash, &fifoDir, false))
+    let fifoRefused = match move fifoResult {
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => failure.reason.code == FileSystem.wrongType().code
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+      Result<(), FileError | OutOfMemoryError>.Success { .. } => false
+    }
+    run Testing.expect(fifoRefused, "FIFO entry fails Fingerprint.path with WrongType")
+
+    let mut fifoRecHash = Sha256.make()
+    let fifoRecResult = run Effect.result(
+      Fingerprint.recorded(&mut fifoRecHash, &fifoDir, false, &recordsNew),
+    )
+    let fifoRecRefused = match move fifoRecResult {
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => failure.reason.code == FileSystem.wrongType().code
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+      Result<(), FileError | OutOfMemoryError>.Success { .. } => false
+    }
+    run Testing.expect(fifoRecRefused, "FIFO entry fails Fingerprint.recorded with WrongType")
+
+    // Symlink pointing to a FIFO inside the tree also fails with WrongType.
+    let fifoLinkDir = run Path.join(root, "fifo-link-dir")
+    run FileSystem.createDirectoriesRecursively(&fifoLinkDir)
+    let innerFifo = run Path.join(&fifoLinkDir, "pipe")
+    run Testing.expect(run makeFifo(&innerFifo), "mkfifo creates symlink-target pipe")
+    run makeSymlink(b"pipe", &run Path.join(&fifoLinkDir, "a_link"))
+    let mut fifoLinkHash = Sha256.make()
+    let fifoLinkResult = run Effect.result(Fingerprint.path(&mut fifoLinkHash, &fifoLinkDir, false))
+    let fifoLinkRefused = match move fifoLinkResult {
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError failure => failure.reason.code == FileSystem.wrongType().code
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+      Result<(), FileError | OutOfMemoryError>.Success { .. } => false
+    }
+    run Testing.expect(fifoLinkRefused, "symlink to FIFO fails Fingerprint.path with WrongType")
+  }
+}
+
+effect fn statCacheClaims(root: &Path) -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let pkg = run Path.join(root, "cached-pkg")
+  let src = run Path.join(&pkg, "src")
+  let sub = run Path.join(&src, "sub")
+  let out = run Path.join(&pkg, "build")
+  let records = run Path.join(root, "records-stat-cache")
+  run FileSystem.createDirectoriesRecursively(&sub)
+  run FileSystem.createDirectoriesRecursively(&out)
+  run FileSystem.writeFile(&run Path.join(&pkg, "silk.toml"), b"[package]\nname = \"demo\"\n")
+  run FileSystem.writeFile(&run Path.join(&pkg, "README.md"), b"hello\n")
+  run FileSystem.writeFile(&run Path.join(&src, "main.silk"), b"pub fn main() -> i32 { return 0 }\n")
+  run FileSystem.writeFile(&run Path.join(&sub, "util.silk"), b"pub const X: i32 = 1\n")
+
+  // Reference uncached digests for `trees` (`src`) and `packages` (`pkg`).
+  let mut refTreeHash = Sha256.make()
+  run Fingerprint.recorded(&mut refTreeHash, &src, false, &records)
+  let refTreeDigest = refTreeHash.finish()
+  let mut refPkgHash = Sha256.make()
+  run Fingerprint.recordedPackage(&mut refPkgHash, &pkg, &out, &records)
+  let refPkgDigest = refPkgHash.finish()
+
+  // Run both walks under one shared StatCache and a counting FileSystem provider.
+  let mut counting = CountingFs {
+    native: run MachineFileSystem.make(),
+    pkgPrefix: run Bytes.copy(Path.rawBytes(&pkg)),
+    pkgStatCalls: usize.ZERO,
+    listCalls: usize.ZERO,
+    readCalls: usize.ZERO,
+  }
+  let mut cache = StatCache.make()
+
+  // Walk 1: `trees` walk over `<pkg>/src`.
+  let mut h1 = Sha256.make()
+  run Fingerprint.recordedWithCache(&mut h1, &src, false, &records, &mut cache)
+    |> Effect.provideMut<FileSystem>(&mut counting)
+  let d1 = h1.finish()
+  run Testing.expect(
+    sameDigest(&d1, &refTreeDigest),
+    "recordedWithCache produces identical digest to recorded",
+  )
+  let lstatsAfterTree = cache.statusCalls()
+  let listsAfterTree = cache.listingCalls()
+  let markersAfterTree = cache.markerCalls()
+  let fsListsAfterTree = counting.listCalls
+
+  // Walk 1b: repeating the exact same `trees` walk must issue ZERO additional OS calls.
+  let mut h1b = Sha256.make()
+  run Fingerprint.recordedWithCache(&mut h1b, &src, false, &records, &mut cache)
+    |> Effect.provideMut<FileSystem>(&mut counting)
+  let d1b = h1b.finish()
+  run Testing.expect(
+    sameDigest(&d1b, &refTreeDigest) && cache.statusCalls() == lstatsAfterTree
+      && cache.listingCalls() == listsAfterTree
+      && cache.markerCalls() == markersAfterTree
+      && counting.listCalls == fsListsAfterTree,
+    "repeating recordedWithCache with shared StatCache issues zero duplicate lstat/list/marker calls",
+  )
+
+  // Walk 2: `packages` walk over `<pkg>` (which overlaps `<pkg>/src` and `<pkg>/src/sub`).
+  let mut h2 = Sha256.make()
+  run Fingerprint.recordedPackageWithCache(&mut h2, &pkg, &out, &records, &mut cache)
+    |> Effect.provideMut<FileSystem>(&mut counting)
+  let d2 = h2.finish()
+  run Testing.expect(
+    sameDigest(&d2, &refPkgDigest),
+    "recordedPackageWithCache produces identical digest to recordedPackage",
+  )
+  let lstatsAfterPkg = cache.statusCalls()
+  let listsAfterPkg = cache.listingCalls()
+  let markersAfterPkg = cache.markerCalls()
+  let fsListsAfterPkg = counting.listCalls
+  // Only `<pkg>` itself is a new directory to list (`<pkg>/src` and `<pkg>/src/sub` were cached!).
+  run Testing.expect(
+    listsAfterPkg == listsAfterTree + usize.ONE && fsListsAfterPkg == fsListsAfterTree + usize.ONE,
+    "overlapping packages walk lists only <pkg> and reuses cached <pkg>/src listings",
+  )
+  static if (Intrinsic.targetOperatingSystem() == "darwin"
+    && (Intrinsic.targetArchitecture() == "aarch64" || Intrinsic.targetArchitecture() == "x86_64")
+    && Intrinsic.targetAbi() == "apple"
+    && Intrinsic.profileText("libc") == "system")
+    || (Intrinsic.targetOperatingSystem() == "linux"
+      && Intrinsic.targetAbi() == "gnu"
+      && Intrinsic.profileText("libc") == "gnu"
+      && (Intrinsic.targetArchitecture() == "aarch64"
+        || Intrinsic.targetArchitecture() == "x86_64")) {
+    // Entries in `<pkg>` outside `<pkg>/src`: `<pkg>`, `<pkg>/silk.toml`, `<pkg>/README.md` (3 new lstats; `build` is excluded before recursion, `src` and its 3 descendants hit cache!).
+    run Testing.expect(
+      lstatsAfterPkg == lstatsAfterTree + 3,
+      "overlapping packages walk reuses all cached lstats under <pkg>/src",
+    )
+  }
+  // `silk.toml` existence was probed once for `src` and once for `src/sub` (2 markers).
+  run Testing.expect(
+    markersAfterPkg == 2,
+    "packages walk probes silk.toml once per non-root directory",
+  )
+
+  // Walk 2b: repeating `packages` walk issues ZERO new lstat, listDirectory, or exists("silk.toml") calls.
+  let pkgStatsBeforeRepeat = counting.pkgStatCalls
+  let mut h2b = Sha256.make()
+  run Fingerprint.recordedPackageWithCache(&mut h2b, &pkg, &out, &records, &mut cache)
+    |> Effect.provideMut<FileSystem>(&mut counting)
+  let d2b = h2b.finish()
+  run Testing.expect(
+    sameDigest(&d2b, &refPkgDigest) && cache.statusCalls() == lstatsAfterPkg
+      && cache.listingCalls() == listsAfterPkg
+      && cache.markerCalls() == markersAfterPkg
+      && counting.listCalls == fsListsAfterPkg
+      && counting.pkgStatCalls == pkgStatsBeforeRepeat,
+    "repeating recordedPackageWithCache issues zero duplicate lstat, listDirectory, or silk.toml marker probes",
+  )
+}
+
+effect fn exercise() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let parent = run Path.make(temporaryParent())
+  let temporary = run FileSystem.temporaryDirectory(&parent, "silk-fp-case")
+  return run Effect.ensuring(runAll(&temporary.path), cleanup(&temporary.path))
+}
+
+effect fn runAll(root: &Path) -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  run parityClaims(root)
+  run statCacheClaims(root)
+}
+
+test effect fn fingerprintSingleLstatParityAndStatCacheDedup() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut files = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  return run exercise()
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+}

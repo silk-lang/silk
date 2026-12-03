@@ -1,37 +1,326 @@
 //! Deterministic content fingerprints for build inputs and completed output trees.
 
 import silk.collections.bytes { Bytes }
+import silk.collections.hash { Hash }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
 import silk.core.option { Option }
-import silk.system.host_path as HostPath
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
 import silk.crypto.sha2 { Sha256 }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
-import silk.system.file_time as FileTime
-import silk.system.filesystem { DirectoryInfo, FileError, FileInfo, FileSystem, Path }
-import silk.text.string { InvalidUtf8, String }
-import silk.num.u8
-import silk.num.u64
-import silk.num.usize
 import silk.num.i64
 import silk.num.u32
-import silk.core.effect { Effect }
-import silk.core.result { Result }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.file_time as FileTime
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_path as HostPath
+import silk.text.string { InvalidUtf8, String }
 
-static if Intrinsic.targetOperatingSystem() == "linux"
-  || Intrinsic.targetOperatingSystem() == "darwin" {
-  import silk.platform.native.file { FileStatus, NativeFile, NativeFileError }
+struct CachedStatus {
+  mode: u32,
+  device: u64,
+  inode: u64,
+  size: u64,
+  modifiedSeconds: i64,
+  modifiedNanoseconds: u32,
+  changedSeconds: i64,
+  changedNanoseconds: u32,
+}
+
+impl Copy for CachedStatus {}
+
+struct StatusEntry {
+  path: Bytes,
+  status: CachedStatus,
+}
+
+struct CanonicalEntry {
+  path: Bytes,
+  canonical: Bytes,
+}
+
+struct ListingEntry {
+  path: Bytes,
+  names: List<String>,
+}
+
+struct MarkerEntry {
+  path: Bytes,
+  present: bool,
+}
+
+struct PathIndex {
+  buckets: List<usize>,
+  hashes: List<u64>,
+  next: List<usize>,
+}
+
+impl PathIndex {
+  fn make() -> PathIndex {
+    return PathIndex {
+      buckets: List<usize>.make(),
+      hashes: List<u64>.make(),
+      next: List<usize>.make(),
+    }
+  }
+
+  fn first(self: &Self, hashed: u64) -> usize {
+    let count = self.buckets.length()
+    if count == usize.ZERO {
+      return usize.MAX
+    }
+    let mask = usize.toU64(count - usize.ONE)
+    return self.buckets.asSlice()[u64.toUsize(u64.bitAnd(hashed, mask))]
+  }
+
+  fn after(self: &Self, entry: usize) -> usize {
+    return self.next.asSlice()[entry]
+  }
+
+  effect fn record(self: &mut Self, hashed: u64) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let entry = self.hashes.length()
+    let needed = entry + usize.ONE
+    if self.buckets.length() == usize.ZERO || needed * 4 > self.buckets.length() * 3 {
+      let mut capacity: usize = 64
+      while capacity < needed * 2 {
+        capacity = capacity * 2
+      }
+      let mut rebuilt = run List<usize>.makeWithCapacity(capacity)
+      let mut at = usize.ZERO
+      while at < capacity {
+        run rebuilt.append(usize.MAX)
+        at = at + usize.ONE
+      }
+      let mask = usize.toU64(capacity - usize.ONE)
+      let oldHashes = self.hashes.asSlice()
+      let nexts = self.next.asMutSlice()
+      let slots = rebuilt.asMutSlice()
+      at = usize.ZERO
+      while at < entry {
+        let slot = u64.toUsize(u64.bitAnd(oldHashes[at], mask))
+        nexts[at] = slots[slot]
+        slots[slot] = at
+        at = at + usize.ONE
+      }
+      self.buckets = move rebuilt
+    }
+    let mask = usize.toU64(self.buckets.length() - usize.ONE)
+    let slot = u64.toUsize(u64.bitAnd(hashed, mask))
+    let prior = self.buckets.asSlice()[slot]
+    run self.hashes.append(hashed)
+    run self.next.append(prior)
+    let slots = self.buckets.asMutSlice()
+    slots[slot] = entry
+  }
+}
+
+fn hashBytes(bytes: &[u8]) -> u64 {
+  let seed = Hash.seed(0)
+  let mut hashed = Hash.mix(&seed, usize.toU64(bytes.length))
+  let mut offset = usize.ZERO
+  while offset < bytes.length {
+    let mut word: u64 = 0
+    let mut shift: u64 = 0
+    let mut index = offset
+    while index < bytes.length && index < offset + 8 {
+      word = u64.bitOr(word, u64.shiftLeft(u8.toU64(bytes[index]), shift))
+      shift = shift + 8
+      index = index + usize.ONE
+    }
+    hashed = Hash.combine(hashed, word)
+    offset = index
+  }
+  return hashed
+}
+
+/// Per-key-pass cache of filesystem metadata, canonical paths, directory listings, and `silk.toml`
+/// package-root probes shared across repeated fingerprint calls.
+///
+/// # When to use
+///
+/// Create one `StatCache` with [`StatCache.make`] when fingerprinting several overlapping trees or
+/// packages for a single build-step key, and pass it to [`recordedWithCache`] and
+/// [`recordedPackageWithCache`].
+///
+/// # Details
+///
+/// Entries are keyed by raw path bytes and retained for the lifetime of the cache without
+/// re-querying the operating system. Create a fresh cache for each step key computation so later
+/// edits or step outputs are never served from stale metadata.
+pub struct StatCache {
+  lstatIndex: PathIndex,
+  lstats: List<StatusEntry>,
+  statIndex: PathIndex,
+  stats: List<StatusEntry>,
+  canonicalIndex: PathIndex,
+  canonicals: List<CanonicalEntry>,
+  listingIndex: PathIndex,
+  listings: List<ListingEntry>,
+  markerIndex: PathIndex,
+  markers: List<MarkerEntry>,
+  lstatCount: usize,
+  listingCount: usize,
+  markerCount: usize,
+}
+
+impl StatCache {
+  /// Returns an empty [`StatCache`] with no recorded entries.
+  ///
+  /// # Details
+  ///
+  /// No memory is allocated until the first filesystem lookup is memoized.
+  pub fn make() -> StatCache {
+    return StatCache {
+      lstatIndex: PathIndex.make(),
+      lstats: List<StatusEntry>.make(),
+      statIndex: PathIndex.make(),
+      stats: List<StatusEntry>.make(),
+      canonicalIndex: PathIndex.make(),
+      canonicals: List<CanonicalEntry>.make(),
+      listingIndex: PathIndex.make(),
+      listings: List<ListingEntry>.make(),
+      markerIndex: PathIndex.make(),
+      markers: List<MarkerEntry>.make(),
+      lstatCount: usize.ZERO,
+      listingCount: usize.ZERO,
+      markerCount: usize.ZERO,
+    }
+  }
+
+  /// Returns how many uncached `lstat` calls this cache has issued to the operating system.
+  ///
+  /// # Details
+  ///
+  /// On targets without POSIX `lstat` support, this counter remains zero.
+  pub fn statusCalls(self: &Self) -> usize {
+    return self.lstatCount
+  }
+
+  /// Returns how many uncached directory listings this cache has read through `FileSystem`.
+  pub fn listingCalls(self: &Self) -> usize {
+    return self.listingCount
+  }
+
+  /// Returns how many uncached `silk.toml` package-root existence probes this cache has issued.
+  pub fn markerCalls(self: &Self) -> usize {
+    return self.markerCount
+  }
+}
+
+static if (Intrinsic.targetOperatingSystem() == "darwin"
+  && (Intrinsic.targetArchitecture() == "aarch64" || Intrinsic.targetArchitecture() == "x86_64")
+  && Intrinsic.targetAbi() == "apple"
+  && Intrinsic.profileText("libc") == "system")
+  || (Intrinsic.targetOperatingSystem() == "linux"
+    && Intrinsic.targetAbi() == "gnu"
+    && Intrinsic.profileText("libc") == "gnu"
+    && (Intrinsic.targetArchitecture() == "aarch64"
+      || Intrinsic.targetArchitecture() == "x86_64")) {
+  import silk.num.i32
+  import silk.system.filesystem { FileReason }
+  import silk.platform.native.file {
+    FileStatus,
+    NativeFile,
+    NativeFileError,
+    TYPE_DIRECTORY,
+    TYPE_FILE,
+    TYPE_MASK,
+    TYPE_SYMBOLIC_LINK
+  }
+
+  fn nativeReason(code: i32) -> FileReason {
+    if code == 2 {
+      return FileSystem.notFound()
+    }
+    if code == 13 || code == 1 {
+      return FileSystem.permissionDenied()
+    }
+    if code == 20 || code == 21 {
+      return FileSystem.wrongType()
+    }
+    if code == 22 {
+      return FileSystem.invalidPath()
+    }
+    static if Intrinsic.targetOperatingSystem() == "darwin" {
+      if code == 62 || code == 63 {
+        return FileSystem.invalidPath()
+      }
+    } else {
+      if code == 36 || code == 40 {
+        return FileSystem.invalidPath()
+      }
+    }
+    return FileSystem.other()
+  }
+
+  fn fromNativeStatus(found: FileStatus) -> CachedStatus {
+    return CachedStatus {
+      mode: found.mode,
+      device: found.device,
+      inode: found.inode,
+      size: found.size,
+      modifiedSeconds: found.modified.seconds,
+      modifiedNanoseconds: found.modified.nanoseconds,
+      changedSeconds: found.changed.seconds,
+      changedNanoseconds: found.changed.nanoseconds,
+    }
+  }
 
   // A file's status as the system reports it. Any write, replacement or metadata change moves
   // at least one of these fields.
-  effect fn status(path: &Path) -> FileStatus
+  effect fn nativeStatus(path: &Path, followLinks: bool) -> CachedStatus
     ! FileError {
-    return match move run Effect.result(NativeFile.status(Path.rawBytes(path), true)) {
-      Result<FileStatus, NativeFileError>.Success { value } => value
+    return match move run Effect.result(NativeFile.status(Path.rawBytes(path), followLinks)) {
+      Result<FileStatus, NativeFileError>.Success { value } => fromNativeStatus(value)
       Result<FileStatus, NativeFileError>.Failure { error } => {
-        fail FileSystem.errorWithCode(FileSystem.statOperation(), FileSystem.other(), error.code)
+        fail FileSystem.errorWithCode(FileSystem.statOperation(), nativeReason(error.code), error.code)
       }
     }
+  }
+
+  effect fn cachedLstat(cache: &mut StatCache, path: &Path) -> CachedStatus
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    let raw = Path.rawBytes(path)
+    let hashed = hashBytes(raw)
+    let entries = cache.lstats.asSlice()
+    let mut at = cache.lstatIndex.first(hashed)
+    while at != usize.MAX {
+      if entries[at].path.asSlice() == raw {
+        return entries[at].status
+      }
+      at = cache.lstatIndex.after(at)
+    }
+    cache.lstatCount = cache.lstatCount + usize.ONE
+    let found = run nativeStatus(path, false)
+    run cache.lstats.append(StatusEntry { path: run Bytes.copy(raw), status: found })
+    run cache.lstatIndex.record(hashed)
+    return found
+  }
+
+  effect fn cachedStat(cache: &mut StatCache, path: &Path) -> CachedStatus
+    ! FileError | OutOfMemoryError
+    ? &mut Allocator {
+    let raw = Path.rawBytes(path)
+    let hashed = hashBytes(raw)
+    let entries = cache.stats.asSlice()
+    let mut at = cache.statIndex.first(hashed)
+    while at != usize.MAX {
+      if entries[at].path.asSlice() == raw {
+        return entries[at].status
+      }
+      at = cache.statIndex.after(at)
+    }
+    let found = run nativeStatus(path, true)
+    run cache.stats.append(StatusEntry { path: run Bytes.copy(raw), status: found })
+    run cache.statIndex.record(hashed)
+    return found
   }
 
   fn number(hash: &mut Sha256, value: u64) -> () {
@@ -47,21 +336,19 @@ static if Intrinsic.targetOperatingSystem() == "linux"
   }
 
   // Adds a file's status in place of its contents and raises `newest` to its latest change.
-  effect fn stamp(hash: &mut Sha256, path: &Path, newest: &mut i64) -> ()
-    ! FileError {
-    let found = run status(path)
+  fn stampStatus(hash: &mut Sha256, found: CachedStatus, newest: &mut i64) -> () {
     number(&mut hash, found.device)
     number(&mut hash, found.inode)
     number(&mut hash, found.size)
-    number(&mut hash, i64.wrappingToU64(found.modified.seconds))
-    number(&mut hash, u32.toU64(found.modified.nanoseconds))
-    number(&mut hash, i64.wrappingToU64(found.changed.seconds))
-    number(&mut hash, u32.toU64(found.changed.nanoseconds))
-    if found.modified.seconds > newest.* {
-      newest.* = found.modified.seconds
+    number(&mut hash, i64.wrappingToU64(found.modifiedSeconds))
+    number(&mut hash, u32.toU64(found.modifiedNanoseconds))
+    number(&mut hash, i64.wrappingToU64(found.changedSeconds))
+    number(&mut hash, u32.toU64(found.changedNanoseconds))
+    if found.modifiedSeconds > newest.* {
+      newest.* = found.modifiedSeconds
     }
-    if found.changed.seconds > newest.* {
-      newest.* = found.changed.seconds
+    if found.changedSeconds > newest.* {
+      newest.* = found.changedSeconds
     }
   }
 
@@ -74,8 +361,8 @@ static if Intrinsic.targetOperatingSystem() == "linux"
     if !run FileSystem.exists(record) {
       return Option<Bytes>.none()
     }
-    let written = run status(record)
-    if written.modified.seconds <= newest + 1 {
+    let written = run nativeStatus(record, true)
+    if written.modifiedSeconds <= newest + 1 {
       return Option<Bytes>.none()
     }
     let bytes = run FileSystem.readFile(record)
@@ -84,6 +371,138 @@ static if Intrinsic.targetOperatingSystem() == "linux"
     }
     return Option<Bytes>.some(move bytes)
   }
+
+  effect fn joinCanonical(parent: &[u8], child: &[u8]) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let isRoot = parent.length == usize.ONE && parent[usize.ZERO] == 47
+    let mut joined = run Bytes.makeWithCapacity(parent.length + child.length + usize.ONE)
+    run joined.append(parent)
+    if !isRoot {
+      run joined.append(b"/")
+    }
+    run joined.append(child)
+    return move joined
+  }
+} else {
+  import silk.system.filesystem { DirectoryInfo, FileInfo }
+}
+
+effect fn cachedCanonical(cache: &mut StatCache, path: &Path) -> Bytes
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let raw = Path.rawBytes(path)
+  let hashed = hashBytes(raw)
+  let entries = cache.canonicals.asSlice()
+  let mut at = cache.canonicalIndex.first(hashed)
+  while at != usize.MAX {
+    if entries[at].path.asSlice() == raw {
+      return run Bytes.copy(entries[at].canonical.asSlice())
+    }
+    at = cache.canonicalIndex.after(at)
+  }
+  let resolved = run canonical(path)
+  let copy = run Bytes.copy(resolved.asSlice())
+  run cache.canonicals.append(CanonicalEntry { path: run Bytes.copy(raw), canonical: move copy })
+  run cache.canonicalIndex.record(hashed)
+  return move resolved
+}
+
+effect fn cachedExistsSilkToml(cache: &mut StatCache, directory: &Path) -> bool
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let raw = Path.rawBytes(directory)
+  let hashed = hashBytes(raw)
+  let entries = cache.markers.asSlice()
+  let mut at = cache.markerIndex.first(hashed)
+  while at != usize.MAX {
+    if entries[at].path.asSlice() == raw {
+      return entries[at].present
+    }
+    at = cache.markerIndex.after(at)
+  }
+  cache.markerCount = cache.markerCount + usize.ONE
+  let marker = run Path.join(directory, "silk.toml")
+  let present = run FileSystem.exists(&marker)
+  run cache.markers.append(MarkerEntry { path: run Bytes.copy(raw), present: present })
+  run cache.markerIndex.record(hashed)
+  return present
+}
+
+effect fn cachedListDirectory(cache: &mut StatCache, directory: &Path) -> usize
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let raw = Path.rawBytes(directory)
+  let hashed = hashBytes(raw)
+  let entries = cache.listings.asSlice()
+  let mut at = cache.listingIndex.first(hashed)
+  while at != usize.MAX {
+    if entries[at].path.asSlice() == raw {
+      return at
+    }
+    at = cache.listingIndex.after(at)
+  }
+  cache.listingCount = cache.listingCount + usize.ONE
+  let listed = run FileSystem.listDirectory(directory)
+  let children = listed.asSlice()
+  let mut borrowed = List<string>.make()
+  let mut childAt = usize.ZERO
+  while childAt < children.length {
+    let child = match move Path.name(&children[childAt].path) {
+      Option<string>.Some { value } => value
+      Option<string>.None => {
+        fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
+      }
+    }
+    run borrowed.append(child)
+    childAt = childAt + usize.ONE
+  }
+  run borrowed.sort()
+  let ordered = borrowed.asSlice()
+  let mut owned = run List<String>.makeWithCapacity(ordered.length)
+  childAt = usize.ZERO
+  while childAt < ordered.length {
+    run owned.append(run String.copy(ordered[childAt]))
+    childAt = childAt + usize.ONE
+  }
+  let index = cache.listings.length()
+  run cache.listings.append(ListingEntry { path: run Bytes.copy(raw), names: move owned })
+  run cache.listingIndex.record(hashed)
+  return index
+}
+
+// Whether `expected` equals `Path.join(parent, child)` without allocating a joined path.
+fn matchesJoinedPath(expected: &[u8], parent: &[u8], child: &[u8]) -> bool {
+  let isRoot = parent.length == usize.ONE && parent[usize.ZERO] == 47
+  let separator = if isRoot {
+    usize.ZERO
+  } else {
+    usize.ONE
+  }
+  if expected.length != parent.length + separator + child.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < parent.length {
+    if expected[at] != parent[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  if separator == usize.ONE {
+    if expected[parent.length] != 47 {
+      return false
+    }
+  }
+  let offset = parent.length + separator
+  at = usize.ZERO
+  while at < child.length {
+    if expected[offset + at] != child[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
 }
 
 /// Adds a length-delimited byte string to a SHA-256 stream.
@@ -122,7 +541,8 @@ pub effect fn name(digest: &[u8; 32]) -> String
 pub effect fn path(hash: &mut Sha256, input: &Path, completion: bool) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let root = run canonical(input)
+  let mut cache = StatCache.make()
+  let root = run cachedCanonical(&mut cache, input)
   let mut ancestors = List<Bytes>.make()
   let mut newest: i64 = 0
   return run visit(
@@ -132,9 +552,11 @@ pub effect fn path(hash: &mut Sha256, input: &Path, completion: bool) -> ()
     false,
     Option<&Path>.none(),
     &root,
+    run Bytes.copy(root.asSlice()),
     &mut ancestors,
     false,
     &mut newest,
+    &mut cache,
   )
 }
 
@@ -147,14 +569,105 @@ pub effect fn path(hash: &mut Sha256, input: &Path, completion: bool) -> ()
 pub effect fn recorded(hash: &mut Sha256, input: &Path, completion: bool, records: &Path) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  return run remembered(&mut hash, input, completion, false, Option<&Path>.none(), records)
+  let mut cache = StatCache.make()
+  return run remembered(
+    &mut hash,
+    input,
+    completion,
+    false,
+    Option<&Path>.none(),
+    records,
+    &mut cache,
+  )
+}
+
+/// Adds the digest [`path`] computes for `input`, reading file contents only when a file's status
+/// changed since the digest was recorded under `records`, and reusing metadata from `cache`.
+///
+/// # Details
+///
+/// The record is named by the status of every file in the tree: device, inode, size, modification
+/// time and status-change time. `cache` memoizes filesystem metadata, canonical paths, directory
+/// listings, and `silk.toml` probes so overlapping walks within a single step key avoid duplicate
+/// system calls while producing the exact same digest as [`recorded`]. A host without file status
+/// reads the contents every time.
+///
+/// # Errors
+///
+/// - `FileError` if `input` cannot be resolved, inspected, listed, or read, or if a symbolic link
+///   escapes `input` or names an unsupported file type.
+/// - `OutOfMemoryError` if the allocator cannot allocate buffers or cache entries.
+pub effect fn recordedWithCache(
+  hash: &mut Sha256,
+  input: &Path,
+  completion: bool,
+  records: &Path,
+  cache: &mut StatCache,
+) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return run remembered(
+    &mut hash,
+    input,
+    completion,
+    false,
+    Option<&Path>.none(),
+    records,
+    &mut cache.*,
+  )
 }
 
 /// Adds the digest [`package`] computes for `input`, recorded as [`recorded`] describes.
 pub effect fn recordedPackage(hash: &mut Sha256, input: &Path, output: &Path, records: &Path) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  return run remembered(&mut hash, input, false, true, Option<&Path>.some(output), records)
+  let mut cache = StatCache.make()
+  return run remembered(
+    &mut hash,
+    input,
+    false,
+    true,
+    Option<&Path>.some(output),
+    records,
+    &mut cache,
+  )
+}
+
+/// Adds the digest [`package`] computes for `input`, reading file contents only when a file's
+/// status changed since the digest was recorded under `records`, and reusing metadata from `cache`.
+///
+/// # Details
+///
+/// Excludes `build`, `.git`, and `node_modules` at package roots (the root itself and any
+/// subdirectory containing `silk.toml`), excludes `output` at any depth by exact lexical path, and
+/// records escaping symbolic links by their canonical target path without following them. `cache`
+/// memoizes filesystem metadata, canonical paths, directory listings, and `silk.toml` probes so
+/// overlapping walks within a single step key avoid duplicate system calls while producing the
+/// exact same digest as [`recordedPackage`].
+///
+/// # Errors
+///
+/// - `FileError` if `input` cannot be resolved, inspected, listed, or read, or if an entry names
+///   an unsupported file type.
+/// - `OutOfMemoryError` if the allocator cannot allocate buffers or cache entries.
+pub effect fn recordedPackageWithCache(
+  hash: &mut Sha256,
+  input: &Path,
+  output: &Path,
+  records: &Path,
+  cache: &mut StatCache,
+) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return run remembered(
+    &mut hash,
+    input,
+    false,
+    true,
+    Option<&Path>.some(output),
+    records,
+    &mut cache.*,
+  )
 }
 
 effect fn remembered(
@@ -164,13 +677,21 @@ effect fn remembered(
   package: bool,
   output: Option<&Path>,
   records: &Path,
+  cache: &mut StatCache,
 ) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let root = run canonical(input)
+  let root = run cachedCanonical(&mut cache.*, input)
   field(&mut hash, b"recorded")
-  static if Intrinsic.targetOperatingSystem() == "linux"
-    || Intrinsic.targetOperatingSystem() == "darwin" {
+  static if (Intrinsic.targetOperatingSystem() == "darwin"
+    && (Intrinsic.targetArchitecture() == "aarch64" || Intrinsic.targetArchitecture() == "x86_64")
+    && Intrinsic.targetAbi() == "apple"
+    && Intrinsic.profileText("libc") == "system")
+    || (Intrinsic.targetOperatingSystem() == "linux"
+      && Intrinsic.targetAbi() == "gnu"
+      && Intrinsic.profileText("libc") == "gnu"
+      && (Intrinsic.targetArchitecture() == "aarch64"
+        || Intrinsic.targetArchitecture() == "x86_64")) {
     let mut status = Sha256.make()
     field(&mut status, b"silk-build-status-v1")
     let mut newest: i64 = 0
@@ -182,9 +703,11 @@ effect fn remembered(
       package,
       output,
       &root,
+      run Bytes.copy(root.asSlice()),
       &mut walked,
       true,
       &mut newest,
+      &mut cache.*,
     )
     let key = status.finish()
     let record = run Path.join(records, (run name(&key)).view())
@@ -202,9 +725,11 @@ effect fn remembered(
       package,
       output,
       &root,
+      run Bytes.copy(root.asSlice()),
       &mut ancestors,
       false,
       &mut newest,
+      &mut cache.*,
     )
     let digest = contents.finish()
     run FileSystem.createDirectoriesRecursively(records)
@@ -221,9 +746,11 @@ effect fn remembered(
       package,
       output,
       &root,
+      run Bytes.copy(root.asSlice()),
       &mut ancestors,
       false,
       &mut newest,
+      &mut cache.*,
     )
     let digest = contents.finish()
     field(&mut hash, &digest)
@@ -236,7 +763,8 @@ effect fn remembered(
 pub effect fn package(hash: &mut Sha256, input: &Path, output: &Path) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let root = run canonical(input)
+  let mut cache = StatCache.make()
+  let root = run cachedCanonical(&mut cache, input)
   let mut ancestors = List<Bytes>.make()
   let mut newest: i64 = 0
   return run visit(
@@ -246,9 +774,11 @@ pub effect fn package(hash: &mut Sha256, input: &Path, output: &Path) -> ()
     true,
     Option<&Path>.some(output),
     &root,
+    run Bytes.copy(root.asSlice()),
     &mut ancestors,
     false,
     &mut newest,
+    &mut cache,
   )
 }
 
@@ -259,110 +789,213 @@ effect fn visit(
   package: bool,
   output: Option<&Path>,
   root: &Bytes,
+  currentCanonical: Bytes,
   ancestors: &mut List<Bytes>,
   status: bool,
   newest: &mut i64,
+  cache: &mut StatCache,
 ) -> ()
   ! FileError | OutOfMemoryError
   ? &mut FileSystem | &mut Allocator {
-  let real = run canonical(input)
-  let base = root.asSlice()
-  let current = real.asSlice()
-  let mut prefix: usize = 0
-  while prefix < base.length && prefix < current.length && base[prefix] == current[prefix] {
-    prefix = prefix + 1
-  }
-  if prefix != base.length
-    || (current.length > base.length && base.length > 1 && current[base.length] != 47) {
-    if package {
-      // A link out of the package, such as pnpm's `node_modules/react -> ../../.pnpm/...`. Its
-      // target names it; what lies outside the package is not part of the package.
-      field(&mut hash, b"outside")
-      field(&mut hash, current)
-      return ()
+  static if (Intrinsic.targetOperatingSystem() == "darwin"
+    && (Intrinsic.targetArchitecture() == "aarch64" || Intrinsic.targetArchitecture() == "x86_64")
+    && Intrinsic.targetAbi() == "apple"
+    && Intrinsic.profileText("libc") == "system")
+    || (Intrinsic.targetOperatingSystem() == "linux"
+      && Intrinsic.targetAbi() == "gnu"
+      && Intrinsic.profileText("libc") == "gnu"
+      && (Intrinsic.targetArchitecture() == "aarch64"
+        || Intrinsic.targetArchitecture() == "x86_64")) {
+    let mut entryStatus = run cachedLstat(&mut cache.*, input)
+    let mut entryType = entryStatus.mode & TYPE_MASK
+    let mut resolvedCanonical = move currentCanonical
+    if entryType == TYPE_SYMBOLIC_LINK {
+      resolvedCanonical = run cachedCanonical(&mut cache.*, input)
+      let base = root.asSlice()
+      let current = resolvedCanonical.asSlice()
+      let mut prefix: usize = 0
+      while prefix < base.length && prefix < current.length && base[prefix] == current[prefix] {
+        prefix = prefix + 1
+      }
+      if prefix != base.length
+        || (current.length > base.length && base.length > 1 && current[base.length] != 47) {
+        if package {
+          // A link out of the package, such as pnpm's `node_modules/react -> ../../.pnpm/...`. Its
+          // target names it; what lies outside the package is not part of the package.
+          field(&mut hash, b"outside")
+          field(&mut hash, current)
+          return ()
+        }
+        run Effect.logError(
+          "{} leads outside {}, so the build cannot fingerprint it\n",
+          &.(shown(Path.rawBytes(input)), shown(base)),
+        )
+        fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
+      }
+      let active = ancestors.asSlice()
+      let mut parent: usize = 0
+      while parent < active.length {
+        if active[parent].asSlice() == current {
+          // A link back to a directory this walk is inside, such as `Headers/ruby/ruby -> .` in the
+          // macOS SDK's Ruby.framework. The digest already covers that directory, so name it by its
+          // place below the root instead of walking it again.
+          field(&mut hash, b"cycle")
+          field(&mut hash, Slice.view<u8>(current, base.length, current.length - base.length))
+          return ()
+        }
+        parent = parent + 1
+      }
+      entryStatus = run cachedStat(&mut cache.*, input)
+      entryType = entryStatus.mode & TYPE_MASK
     }
-    run Effect.logError(
-      "{} leads outside {}, so the build cannot fingerprint it\n",
-      &.(shown(Path.rawBytes(input)), shown(base)),
-    )
-    fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
-  }
-  let active = ancestors.asSlice()
-  let mut parent: usize = 0
-  while parent < active.length {
-    if active[parent].asSlice() == current {
-      // A link back to a directory this walk is inside, such as `Headers/ruby/ruby -> .` in the
-      // macOS SDK's Ruby.framework. The digest already covers that directory, so name it by its
-      // place below the root instead of walking it again.
-      field(&mut hash, b"cycle")
-      field(&mut hash, Slice.view<u8>(current, base.length, current.length - base.length))
-      return ()
-    }
-    parent = parent + 1
-  }
-  run ancestors.append(move real)
-  match move run FileSystem.stat(input) {
-    FileInfo _file => {
+    if entryType == TYPE_FILE {
       field(&mut hash, b"file")
       if status {
-        static if Intrinsic.targetOperatingSystem() == "linux"
-          || Intrinsic.targetOperatingSystem() == "darwin" {
-          run stamp(&mut hash, input, &mut newest.*)
-        }
+        stampStatus(&mut hash, entryStatus, &mut newest.*)
       } else {
         let contents = run FileSystem.readFile(input)
         field(&mut hash, contents.asSlice())
       }
+      return ()
     }
-    DirectoryInfo _directory => {
+    if entryType == TYPE_DIRECTORY {
+      run ancestors.append(move resolvedCanonical)
       field(&mut hash, b"directory")
       let packageRoot = package
-        && (ancestors.length() == 1 || run FileSystem.exists(&run Path.join(input, "silk.toml")))
-      let entries = run FileSystem.listDirectory(input)
-      let children = entries.asSlice()
-      let mut names = List<string>.make()
+        && (ancestors.length() == 1 || run cachedExistsSilkToml(&mut cache.*, input))
+      let listingIndex = run cachedListDirectory(&mut cache.*, input)
+      let childCount = cache.listings.asSlice()[listingIndex].names.length()
+      let inputBytes = Path.rawBytes(input)
       let mut at = usize.ZERO
-      while at < children.length {
-        let child = match move Path.name(&children[at].path) {
-          Option<string>.Some { value } => value
-          Option<string>.None => {
-            fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
-          }
-        }
+      while at < childCount {
+        let childName = run String.copy(
+          cache.listings.asSlice()[listingIndex].names.asSlice()[at].view(),
+        )
+        let childView = childName.view()
         let excluded = match output {
-          Option<&Path>.Some { value } => Path.rawBytes(value) == Path.rawBytes(&children[at].path)
+          Option<&Path>.Some { value } => matchesJoinedPath(
+            Path.rawBytes(value),
+            inputBytes,
+            String.utf8Bytes(childView),
+          )
           Option<&Path>.None => false
         }
-        if !excluded && (!completion || child != ".complete")
-          && (!packageRoot || (child != "build" && child != ".git" && child != "node_modules")) {
-          run names.append(child)
+        if !excluded && (!completion || childView != ".complete")
+          && (!packageRoot
+            || (childView != "build" && childView != ".git" && childView != "node_modules")) {
+          field(&mut hash, String.utf8Bytes(childView))
+          let childPath = run Path.join(input, childView)
+          let parentCanonical = ancestors.asSlice()[ancestors.length() - 1].asSlice()
+          let childCanonical = run joinCanonical(parentCanonical, String.utf8Bytes(childView))
+          run visit(
+            &mut hash,
+            &childPath,
+            false,
+            package,
+            output,
+            root,
+            move childCanonical,
+            &mut ancestors.*,
+            status,
+            &mut newest.*,
+            &mut cache.*,
+          )
         }
-        at = at + usize.ONE
-      }
-      run names.sort()
-      let ordered = names.asSlice()
-      at = usize.ZERO
-      while at < ordered.length {
-        field(&mut hash, String.utf8Bytes(ordered[at]))
-        let child = run Path.join(input, ordered[at])
-        run visit(
-          &mut hash,
-          &child,
-          false,
-          package,
-          output,
-          root,
-          &mut ancestors.*,
-          status,
-          &mut newest.*,
-        )
         at = at + usize.ONE
       }
       field(&mut hash, b"end")
+      let last = ancestors.length() - 1
+      drop ancestors.remove(last)
+      return ()
     }
+    fail FileSystem.error(FileSystem.statOperation(), FileSystem.wrongType())
+  } else {
+    drop currentCanonical
+    let real = run cachedCanonical(&mut cache.*, input)
+    let base = root.asSlice()
+    let current = real.asSlice()
+    let mut prefix: usize = 0
+    while prefix < base.length && prefix < current.length && base[prefix] == current[prefix] {
+      prefix = prefix + 1
+    }
+    if prefix != base.length
+      || (current.length > base.length && base.length > 1 && current[base.length] != 47) {
+      if package {
+        field(&mut hash, b"outside")
+        field(&mut hash, current)
+        return ()
+      }
+      run Effect.logError(
+        "{} leads outside {}, so the build cannot fingerprint it\n",
+        &.(shown(Path.rawBytes(input)), shown(base)),
+      )
+      fail FileSystem.error(FileSystem.pathOperation(), FileSystem.invalidPath())
+    }
+    let active = ancestors.asSlice()
+    let mut parent: usize = 0
+    while parent < active.length {
+      if active[parent].asSlice() == current {
+        field(&mut hash, b"cycle")
+        field(&mut hash, Slice.view<u8>(current, base.length, current.length - base.length))
+        return ()
+      }
+      parent = parent + 1
+    }
+    run ancestors.append(move real)
+    match move run FileSystem.stat(input) {
+      FileInfo _file => {
+        field(&mut hash, b"file")
+        let contents = run FileSystem.readFile(input)
+        field(&mut hash, contents.asSlice())
+      }
+      DirectoryInfo _directory => {
+        field(&mut hash, b"directory")
+        let packageRoot = package
+          && (ancestors.length() == 1 || run cachedExistsSilkToml(&mut cache.*, input))
+        let listingIndex = run cachedListDirectory(&mut cache.*, input)
+        let childCount = cache.listings.asSlice()[listingIndex].names.length()
+        let inputBytes = Path.rawBytes(input)
+        let mut at = usize.ZERO
+        while at < childCount {
+          let childName = run String.copy(
+            cache.listings.asSlice()[listingIndex].names.asSlice()[at].view(),
+          )
+          let childView = childName.view()
+          let excluded = match output {
+            Option<&Path>.Some { value } => matchesJoinedPath(
+              Path.rawBytes(value),
+              inputBytes,
+              String.utf8Bytes(childView),
+            )
+            Option<&Path>.None => false
+          }
+          if !excluded && (!completion || childView != ".complete")
+            && (!packageRoot
+              || (childView != "build" && childView != ".git" && childView != "node_modules")) {
+            field(&mut hash, String.utf8Bytes(childView))
+            let childPath = run Path.join(input, childView)
+            run visit(
+              &mut hash,
+              &childPath,
+              false,
+              package,
+              output,
+              root,
+              Bytes.make(),
+              &mut ancestors.*,
+              status,
+              &mut newest.*,
+              &mut cache.*,
+            )
+          }
+          at = at + usize.ONE
+        }
+        field(&mut hash, b"end")
+      }
+    }
+    let last = ancestors.length() - 1
+    drop ancestors.remove(last)
   }
-  let last = ancestors.length() - 1
-  drop ancestors.remove(last)
 }
 
 // `bytes` as text for a report, or a placeholder when they are not UTF-8.
