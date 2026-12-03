@@ -433,7 +433,7 @@ External dependencies (git checkouts, fetched archives, and transitive paths ins
   (root package and local path dependencies / overrides) eagerly and check external dependency
   bodies only on demand when reachable, while preserving `param` schema registration, `FFI-010`
   export rooting, `FFI-005` foreign claim checking, active `impl` coherence (memoized under
-  `Family.ModuleCheck` `name = 9`, `CacheImage.FORMAT 19`), and root-invariant escape boundaries
+  `Family.ModuleCheck` `name = 9`, `CacheImage.FORMAT 20`), and root-invariant escape boundaries
   (`BuildRecord.FORMAT 17`).
 
 In shared cache mode, immutable external dependencies publish reusable semantic packs under

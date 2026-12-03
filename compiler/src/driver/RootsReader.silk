@@ -30,6 +30,9 @@ import silk.num.u64
 import silk.num.usize
 import silk.system.filesystem { AtomicWriteError, FileError, FileSystem, Path }
 
+// 256 KiB write buffer for sequential `StreamingFile` writes on POSIX and Windows.
+const STREAM_WRITE_BUFFER: usize = 262144
+
 static if Intrinsic.targetOperatingSystem() == "linux"
   || Intrinsic.targetOperatingSystem() == "darwin" {
   import silk.mem.pointer { Pointer }
@@ -64,11 +67,11 @@ static if Intrinsic.targetOperatingSystem() == "linux"
     }
   }
 
-  effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+  effect fn openFileHandleFromBytes(path: &[u8]) -> Option<FileHandle>
     ! OutOfMemoryError
-    ? &mut FileSystem | &mut Allocator {
+    ? &mut Allocator {
     let flags = OPEN_READ_ONLY | OPEN_CLOSE_ON_EXEC
-    let fd = match move run Effect.result(NativeFile.open(Path.rawBytes(path), flags, 0)) {
+    let fd = match move run Effect.result(NativeFile.open(path, flags, 0)) {
       Result<i32, NativeFileError>.Success { value } => value
       Result<i32, NativeFileError>.Failure { error } => {
         drop error
@@ -89,6 +92,30 @@ static if Intrinsic.targetOperatingSystem() == "linux"
       return Option<FileHandle>.none()
     }
     return Option<FileHandle>.some(FileHandle { fd: fd, size: status.size })
+  }
+
+  effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    return run openFileHandleFromBytes(Path.rawBytes(path))
+  }
+
+  effect fn readFileBytesHost(path: &[u8]) -> Option<Bytes>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let handle = match move run openFileHandleFromBytes(path) {
+      Option<FileHandle>.Some { value } => move value
+      Option<FileHandle>.None => {
+        return Option<Bytes>.none()
+      }
+    }
+    return run readAllFromHandle(move handle)
+  }
+
+  effect fn removeFileBytesHost(path: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    drop run Effect.result(NativeFile.remove(path))
   }
 
   effect fn readHandleRange(handle: &FileHandle, offset: u64, count: usize) -> Option<Bytes>
@@ -121,13 +148,37 @@ static if Intrinsic.targetOperatingSystem() == "linux"
     return Option<Bytes>.some(move output)
   }
 
-  /// A sequential streaming writer that writes to a temporary sibling file and atomically replaces
-  /// the destination on [`StreamingFile.commit`], removing the temporary file if dropped uncommitted.
+  // Writes all bytes of `bytes` directly to `fd`, retrying short writes; returns false on I/O error.
+  effect fn writeDirect(fd: i32, bytes: &[u8]) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut written = usize.ZERO
+    while written < bytes.length {
+      let slice = Slice.view<u8>(bytes, written, bytes.length - written)
+      let n = match move run Effect.result(NativeFile.write(fd, slice, Option<u64>.none())) {
+        Result<usize, NativeFileError>.Success { value } => value
+        Result<usize, NativeFileError>.Failure { error } => {
+          drop error
+          return false
+        }
+      }
+      if n == usize.ZERO {
+        return false
+      }
+      written = written + n
+    }
+    return true
+  }
+
+  /// A sequential streaming writer that buffers writes up to 256 KiB to a temporary sibling file
+  /// and atomically replaces the destination on [`StreamingFile.commit`], removing the temporary
+  /// file if dropped uncommitted.
   pub struct StreamingFile {
     fd: i32,
     tempPath: Path,
     tempCPath: Bytes,
     targetPath: Path,
+    buffer: Bytes,
     committed: bool,
   }
 
@@ -188,37 +239,63 @@ static if Intrinsic.targetOperatingSystem() == "linux"
           tempPath: move tempPath,
           tempCPath: move tempCPath,
           targetPath: move targetCopy,
+          buffer: Bytes.make(),
           committed: false,
         },
       )
     }
 
-    /// Writes all bytes of `bytes` sequentially to the temporary file; returns false on I/O failure.
+    effect fn flush(self: &mut StreamingFile) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      if Bytes.length(&self.buffer) == usize.ZERO {
+        return true
+      }
+      let ok = run writeDirect(self.fd, Bytes.asSlice(&self.buffer))
+      Bytes.clear(&mut self.buffer)
+      return ok
+    }
+
+    /// Writes all bytes of `bytes` sequentially to the temporary file through a 256 KiB buffer
+    /// (bypassing the buffer when it is empty and `bytes.length >= 262144`); returns false on I/O
+    /// failure.
     pub effect fn writeAll(self: &mut StreamingFile, bytes: &[u8]) -> bool
       ! OutOfMemoryError
       ? &mut Allocator {
-      let mut written = usize.ZERO
-      while written < bytes.length {
-        let slice = Slice.view<u8>(bytes, written, bytes.length - written)
-        let n = match move run Effect.result(NativeFile.write(self.fd, slice, Option<u64>.none())) {
-          Result<usize, NativeFileError>.Success { value } => value
-          Result<usize, NativeFileError>.Failure { error } => {
-            drop error
-            return false
-          }
-        }
-        if n == usize.ZERO {
+      if bytes.length == usize.ZERO {
+        return true
+      }
+      let buffered = Bytes.length(&self.buffer)
+      if buffered == usize.ZERO && bytes.length >= STREAM_WRITE_BUFFER {
+        return run writeDirect(self.fd, bytes)
+      }
+      if buffered > usize.ZERO && bytes.length > STREAM_WRITE_BUFFER - buffered {
+        if !run self.flush() {
           return false
         }
-        written = written + n
+        if bytes.length >= STREAM_WRITE_BUFFER {
+          return run writeDirect(self.fd, bytes)
+        }
+      }
+      if Bytes.capacity(&self.buffer) < STREAM_WRITE_BUFFER {
+        let extra = STREAM_WRITE_BUFFER - Bytes.length(&self.buffer)
+        run Bytes.reserveExact(&mut self.buffer, extra)
+      }
+      run Bytes.append(&mut self.buffer, bytes)
+      if Bytes.length(&self.buffer) >= STREAM_WRITE_BUFFER {
+        return run self.flush()
       }
       return true
     }
 
-    /// Closes the temporary file and atomically replaces the destination path.
+    /// Flushes buffered bytes, closes the temporary file, and atomically replaces the destination
+    /// path. On flush or close failure, leaves `committed` false so `Drop` removes the temp file.
     pub effect fn commit(self: &mut StreamingFile) -> bool
       ! OutOfMemoryError
       ? &mut FileSystem | &mut Allocator {
+      if !run self.flush() {
+        return false
+      }
       if self.fd >= 0 {
         let closed = run Effect.result(NativeFile.close(self.fd))
         self.fd = -1
@@ -322,9 +399,9 @@ static if Intrinsic.targetOperatingSystem() == "linux"
       }
     }
 
-    effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+    effect fn openWideFileHandle(path: &Path) -> Option<FileHandle>
       ! OutOfMemoryError
-      ? &mut FileSystem | &mut Allocator {
+      ? &mut Allocator {
       let wide = match move run WindowsHostPath.wide(path) {
         Option<List<u16>>.Some { value } => move value
         Option<List<u16>>.None => {
@@ -358,6 +435,44 @@ static if Intrinsic.targetOperatingSystem() == "linux"
         return Option<FileHandle>.none()
       }
       return Option<FileHandle>.some(FileHandle { handle: raw, size: i64.toU64(info.endOfFile) })
+    }
+
+    effect fn openFileHandle(path: &Path) -> Option<FileHandle>
+      ! OutOfMemoryError
+      ? &mut FileSystem | &mut Allocator {
+      return run openWideFileHandle(path)
+    }
+
+    effect fn readFileBytesHost(path: &[u8]) -> Option<Bytes>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let parsed = match move run parseHostPath(path) {
+        Option<Path>.Some { value } => move value
+        Option<Path>.None => {
+          return Option<Bytes>.none()
+        }
+      }
+      let handle = match move run openWideFileHandle(&parsed) {
+        Option<FileHandle>.Some { value } => move value
+        Option<FileHandle>.None => {
+          return Option<Bytes>.none()
+        }
+      }
+      return run readAllFromHandle(move handle)
+    }
+
+    effect fn removeFileBytesHost(path: &[u8]) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let parsed = match move run parseHostPath(path) {
+        Option<Path>.Some { value } => move value
+        Option<Path>.None => {
+          return ()
+        }
+      }
+      if let Option<List<u16>>.Some { value: wide } = move run WindowsHostPath.wide(&parsed) {
+        let _removed = unsafe DeleteFileW(Pointer.fromSlice(List<u16>.asSlice(&wide)))
+      }
     }
 
     effect fn readHandleRange(handle: &FileHandle, offset: u64, count: usize) -> Option<Bytes>
@@ -401,13 +516,41 @@ static if Intrinsic.targetOperatingSystem() == "linux"
       return Option<Bytes>.some(move output)
     }
 
-    /// A sequential streaming writer for Windows that writes to a temporary sibling file and
-    /// atomically replaces the destination on [`StreamingFile.commit`].
+    // Writes all bytes of `bytes` directly to `handle`, retrying partial writes; false on I/O error.
+    effect fn writeDirect(handle: ?*mut u8, bytes: &[u8]) -> bool
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      let mut written = usize.ZERO
+      while written < bytes.length {
+        let mut step = bytes.length - written
+        if step > 1073741824 {
+          step = 1073741824
+        }
+        let mut done: u32 = 0
+        let slice = Slice.view<u8>(bytes, written, step)
+        let ok = unsafe WriteFile(
+          handle,
+          Pointer.fromSlice<u8>(slice),
+          usize.toU32(step),
+          Pointer.fromMutRef(&mut done),
+          Pointer.null<u8>(),
+        )
+        if ok == 0 || done == 0 {
+          return false
+        }
+        written = written + u32.toUsize(done)
+      }
+      return true
+    }
+
+    /// A sequential streaming writer for Windows that buffers writes up to 256 KiB to a temporary
+    /// sibling file and atomically replaces the destination on [`StreamingFile.commit`].
     pub struct StreamingFile {
       handle: ?*mut u8,
       tempPath: Path,
       tempWide: List<u16>,
       targetPath: Path,
+      buffer: Bytes,
       committed: bool,
     }
 
@@ -475,42 +618,64 @@ static if Intrinsic.targetOperatingSystem() == "linux"
             tempPath: move tempPath,
             tempWide: move tempWide,
             targetPath: move targetCopy,
+            buffer: Bytes.make(),
             committed: false,
           },
         )
       }
 
-      /// Writes all bytes of `bytes` sequentially to the temporary file; returns false on I/O failure.
+      effect fn flush(self: &mut StreamingFile) -> bool
+        ! OutOfMemoryError
+        ? &mut Allocator {
+        if Bytes.length(&self.buffer) == usize.ZERO {
+          return true
+        }
+        let ok = run writeDirect(self.handle, Bytes.asSlice(&self.buffer))
+        Bytes.clear(&mut self.buffer)
+        return ok
+      }
+
+      /// Writes all bytes of `bytes` sequentially to the temporary file through a 256 KiB buffer
+      /// (bypassing the buffer when it is empty and `bytes.length >= 262144`); returns false on
+      /// I/O failure.
       pub effect fn writeAll(self: &mut StreamingFile, bytes: &[u8]) -> bool
         ! OutOfMemoryError
         ? &mut Allocator {
-        let mut written = usize.ZERO
-        while written < bytes.length {
-          let mut step = bytes.length - written
-          if step > 1073741824 {
-            step = 1073741824
-          }
-          let mut done: u32 = 0
-          let slice = Slice.view<u8>(bytes, written, step)
-          let ok = unsafe WriteFile(
-            self.handle,
-            Pointer.fromSlice<u8>(slice),
-            usize.toU32(step),
-            Pointer.fromMutRef(&mut done),
-            Pointer.null<u8>(),
-          )
-          if ok == 0 || done == 0 {
+        if bytes.length == usize.ZERO {
+          return true
+        }
+        let buffered = Bytes.length(&self.buffer)
+        if buffered == usize.ZERO && bytes.length >= STREAM_WRITE_BUFFER {
+          return run writeDirect(self.handle, bytes)
+        }
+        if buffered > usize.ZERO && bytes.length > STREAM_WRITE_BUFFER - buffered {
+          if !run self.flush() {
             return false
           }
-          written = written + u32.toUsize(done)
+          if bytes.length >= STREAM_WRITE_BUFFER {
+            return run writeDirect(self.handle, bytes)
+          }
+        }
+        if Bytes.capacity(&self.buffer) < STREAM_WRITE_BUFFER {
+          let extra = STREAM_WRITE_BUFFER - Bytes.length(&self.buffer)
+          run Bytes.reserveExact(&mut self.buffer, extra)
+        }
+        run Bytes.append(&mut self.buffer, bytes)
+        if Bytes.length(&self.buffer) >= STREAM_WRITE_BUFFER {
+          return run self.flush()
         }
         return true
       }
 
-      /// Closes the temporary file and atomically replaces the destination path.
+      /// Flushes buffered bytes, closes the temporary file, and atomically replaces the
+      /// destination path. On flush or close failure, leaves `committed` false so `Drop` removes
+      /// the temporary file.
       pub effect fn commit(self: &mut StreamingFile) -> bool
         ! OutOfMemoryError
         ? &mut FileSystem | &mut Allocator {
+        if !run self.flush() {
+          return false
+        }
         if !Pointer.isNull(self.handle) && Pointer.address(self.handle) != usize.MAX {
           let ok = unsafe CloseHandle(self.handle)
           self.handle = Pointer.null<u8>()
@@ -561,6 +726,16 @@ static if Intrinsic.targetOperatingSystem() == "linux"
         run Bytes.copy(Slice.view<u8>(Bytes.asSlice(&handle.bytes), u64.toUsize(offset), count)),
       )
     }
+
+    effect fn readFileBytesHost(_path: &[u8]) -> Option<Bytes>
+      ! OutOfMemoryError
+      ? &mut Allocator {
+      return Option<Bytes>.none()
+    }
+
+    effect fn removeFileBytesHost(_path: &[u8]) -> ()
+      ! OutOfMemoryError
+      ? &mut Allocator {}
 
     /// Buffered fallback streaming writer for WASI and other hosts.
     pub struct StreamingFile {
@@ -631,12 +806,10 @@ static if Intrinsic.targetOperatingSystem() == "linux"
   }
 }
 
-effect fn tempSiblingPath(target: &Path) -> Option<Path>
+effect fn parseHostPath(bytes: &[u8]) -> Option<Path>
   ! OutOfMemoryError
   ? &mut Allocator {
-  let mut raw = run Bytes.copy(Path.rawBytes(target))
-  run Bytes.append(&mut raw, b".tmp.stream")
-  return match move run Effect.result(Path.fromBytes(Bytes.asSlice(&raw))) {
+  return match move run Effect.result(Path.fromBytes(bytes)) {
     Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
     Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
       FileError failure => {
@@ -650,7 +823,41 @@ effect fn tempSiblingPath(target: &Path) -> Option<Path>
   }
 }
 
-/// A read-only random-access backing source for a FORMAT 15 `.roots` file.
+effect fn readAllFromHandle(handle: FileHandle) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if handle.size > usize.toU64(usize.MAX) {
+    return Option<Bytes>.none()
+  }
+  return run readHandleRange(&handle, 0, u64.toUsize(handle.size))
+}
+
+effect fn tempSiblingPath(target: &Path) -> Option<Path>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut raw = run Bytes.copy(Path.rawBytes(target))
+  run Bytes.append(&mut raw, b".tmp.stream")
+  return run parseHostPath(Bytes.asSlice(&raw))
+}
+
+/// Reads all bytes of the regular file at `path` directly via OS syscalls without keeping a file
+/// descriptor open and without requiring a `FileSystem` capability; returns `None` when the file is
+/// missing, not a regular file, cannot be read completely, or on WASI.
+pub effect fn readFileBytes(path: &[u8]) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run readFileBytesHost(path)
+}
+
+/// Best-effort removes the host file at `path` via OS syscalls without requiring a `FileSystem`
+/// capability; silently ignores missing paths and is a no-op on WASI.
+pub effect fn removeFileBytes(path: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run removeFileBytesHost(path)
+}
+
+/// A read-only random-access backing source for a semantic cache `.roots` file.
 pub union RootsSource {
   /// Backed by an open OS file handle using `pread` (POSIX) or `ReadFile(OVERLAPPED)` (Windows).
   File { handle: FileHandle },
