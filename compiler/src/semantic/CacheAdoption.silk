@@ -17,6 +17,7 @@ import semantic.DeclarationTable
 import semantic.StableKey
 import semantic.CacheImage
 import semantic.BuildRecord
+import semantic.BuildRecord {PackBody, PackStorage}
 import semantic.StaticTemplate
 import semantic.ModuleId {ModuleId}
 import semantic.PackageGraph {PackageGraph}
@@ -34,6 +35,7 @@ import silk.collections.bytes {Bytes}
 import silk.core.effect {Effect}
 import silk.collections.hash {Word}
 import silk.core.option {Option}
+import silk.core.ownership {Copy}
 import silk.core.result {Result}
 import silk.mem.shared {Shared}
 import silk.num.u8
@@ -71,6 +73,7 @@ import semantic.ResolverState {
   ModuleCheckMemo,
   Resolver,
   appendCheckedModule,
+  recordCorruptPack,
 }
 import semantic.SemanticInputs {
   BackendInstance,
@@ -98,19 +101,25 @@ import semantic.EmissionAndAssembly {
   CapturedEntry,
   HeldPack,
   ReplayState,
+  buildActivePacksKey,
   buildEntryKey,
   buildPackKey,
   buildRecordKey,
   buildRootKind,
   buildSummaryKey,
+  decodeActivePacks,
   digestBytes,
+  digestHash,
   digestOfBytes,
+  encodeActivePacks,
   escapeEntryKey,
   escapeRecordKey,
   imageDiscoveryRecord,
   imageEscapeRecord,
+  packKeyDigest,
   rootIdentity,
 }
+import driver.RootsReader
 import semantic.CheckAndEscapes {keepDeclaration, listedOrdinal, recordLoaded}
 import semantic.Semantic {Semantic}
 
@@ -461,6 +470,8 @@ pub struct Adopted {
   pub nodes: usize,
   /// Source files and inputs that read differently now.
   pub changedLeaves: usize,
+  /// Whether the adopted image held a valid build record and active pack set.
+  pub hadBuild: bool,
 }
 
 // Whether `leaf` records only where a span sits: a location in a declaration, or a source
@@ -480,8 +491,18 @@ fn unchangedLeaf(leaf: &CacheImage.Leaf, fileModule: usize) -> bool {
 // (`unchangedLeaf`): unchanged, with no input of the store behind it.
 fn unplacedInput() -> usize { return usize.MAX - usize.ONE }
 
-// The unplaced inputs of an adopted image (`unplacedInput`): each one's stable key digest, the
-// module whose file it reads and that file's digest then, and the value it recorded.
+// One unmaterialized carried input reference inside a module's CSR bucket.
+pub struct CarriedEntryRef {
+  pub leafIdx: usize,
+  pub digest: ContentHash,
+  pub text: ContentHash,
+}
+
+impl Copy for CarriedEntryRef {}
+
+// The unplaced inputs of an adopted image (`unplacedInput`): eager/materialized lookup entries
+// plus per-module CSR buckets backed by `snapshot` so keys are unpacked lazily on demand only
+// for queried unchanged modules.
 pub struct CarriedInputs {
   pub lookup: InternIndex,
   pub keys: List<ContentHash>,
@@ -489,6 +510,12 @@ pub struct CarriedInputs {
   pub files: List<ContentHash>,
   pub digests: List<ContentHash>,
   pub texts: List<ContentHash>,
+  pub snapshot: CacheImage.KeyReaderSnapshot,
+  pub moduleStarts: List<usize>,
+  pub moduleEntries: List<CarriedEntryRef>,
+  pub moduleFileDigests: List<ContentHash>,
+  pub materialized: List<bool>,
+  pub materializedModules: usize,
 }
 
 impl CarriedInputs {
@@ -497,21 +524,125 @@ impl CarriedInputs {
 }
 
 pub fn noCarriedInputs() -> CarriedInputs {
-  return CarriedInputs {lookup: InternIndex.make(), keys: List<ContentHash>.make(), modules: List<usize>.make(),
-    files: List<ContentHash>.make(), digests: List<ContentHash>.make(), texts: List<ContentHash>.make()}
+  return CarriedInputs {
+    lookup: InternIndex.make(),
+    keys: List<ContentHash>.make(),
+    modules: List<usize>.make(),
+    files: List<ContentHash>.make(),
+    digests: List<ContentHash>.make(),
+    texts: List<ContentHash>.make(),
+    snapshot: CacheImage.emptyKeyReaderSnapshot(),
+    moduleStarts: List<usize>.make(),
+    moduleEntries: List<CarriedEntryRef>.make(),
+    moduleFileDigests: List<ContentHash>.make(),
+    materialized: List<bool>.make(),
+    materializedModules: usize.ZERO,
+  }
 }
 
-// Keeps the input leaf `leaf`, whose stable key is `key` and whose file, of module `module`, read
-// `file` and reads so still, for `carriedInput`.
-effect fn carryInput(carried: &mut CarriedInputs, key: &[u8], leaf: &CacheImage.Leaf, module: usize, file: ContentHash) -> ()
+// Materializes one module's CSR bucket of carried inputs on demand, unpacking keys from
+// `carried.snapshot` without touching any other module.
+effect fn materializeModuleCarried(carried: &mut CarriedInputs, ordinal: usize) -> ()
 ! OutOfMemoryError ? &mut Allocator {
-  let digest = ContentHash.of(key)
-  run InternIndex.record(&mut carried.lookup, digest.low)
-  run List<ContentHash>.append(&mut carried.keys, digest)
-  run List<usize>.append(&mut carried.modules, module)
-  run List<ContentHash>.append(&mut carried.files, file)
-  run List<ContentHash>.append(&mut carried.digests, leaf.digest)
-  run List<ContentHash>.append(&mut carried.texts, leaf.text)
+  if ordinal >= List<bool>.length(&carried.materialized) {
+    return ()
+  }
+  if List<bool>.get(&carried.materialized, ordinal) {
+    return ()
+  }
+  List<bool>.set(&mut carried.materialized, ordinal, true)
+  let start = List<usize>.get(&carried.moduleStarts, ordinal)
+  let end = List<usize>.get(&carried.moduleStarts, ordinal + usize.ONE)
+  if start >= end {
+    return ()
+  }
+  carried.materializedModules = carried.materializedModules + usize.ONE
+  let file = List<ContentHash>.get(&carried.moduleFileDigests, ordinal)
+  let mut cursor = CacheImage.keyCursor()
+  let mut at = start
+  while at < end {
+    let entry = List<CarriedEntryRef>.asSlice(&carried.moduleEntries)[at]
+    let key = run CacheImage.snapshotKeyAt(&carried.snapshot, &mut cursor, entry.leafIdx)
+    let digest = ContentHash.of(key)
+    run InternIndex.record(&mut carried.lookup, digest.low)
+    run List<ContentHash>.append(&mut carried.keys, digest)
+    run List<usize>.append(&mut carried.modules, ordinal)
+    run List<ContentHash>.append(&mut carried.files, file)
+    run List<ContentHash>.append(&mut carried.digests, entry.digest)
+    run List<ContentHash>.append(&mut carried.texts, entry.text)
+    at = at + usize.ONE
+  }
+}
+
+// Flushes any unmaterialized per-module CSR buckets into `carried.keys`/`lookup` before replacing
+// `snapshot` on a subsequent unlinked adoption. No-op in the common single-adoption case.
+effect fn flushCarriedBuckets(carried: &mut CarriedInputs) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count = List<bool>.length(&carried.materialized)
+  let mut m = usize.ZERO
+  while m < count {
+    run materializeModuleCarried(&mut carried.*, m)
+    m = m + usize.ONE
+  }
+  carried.snapshot = CacheImage.emptyKeyReaderSnapshot()
+  carried.moduleStarts = List<usize>.make()
+  carried.moduleEntries = List<CarriedEntryRef>.make()
+  carried.moduleFileDigests = List<ContentHash>.make()
+  carried.materialized = List<bool>.make()
+}
+
+// Installs deferred carried input leaves grouped by module ordinal in O(1) snapshot + O(N) CSR
+// scatter without invoking `keyAt` or hashing stable keys until a module is queried.
+effect fn installDeferredCarried(
+  carried: &mut CarriedInputs,
+  image: &CacheImage.Image,
+  deferLeaves: &List<usize>,
+  deferModules: &List<usize>,
+  deferDigests: &List<ContentHash>,
+  deferTexts: &List<ContentHash>,
+  moduleCounts: &List<usize>,
+  moduleFileDigests: &List<ContentHash>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  run flushCarriedBuckets(&mut carried.*)
+  carried.snapshot = run CacheImage.snapshotKeyReaders(image)
+  let moduleCount = List<usize>.length(moduleCounts)
+  let countSlice = List<usize>.asSlice(moduleCounts)
+  run List<usize>.reserveExact(&mut carried.moduleStarts, moduleCount + usize.ONE)
+  run List<usize>.append(&mut carried.moduleStarts, usize.ZERO)
+  let mut cursors = List<usize>.make()
+  run List<usize>.reserveExact(&mut cursors, moduleCount)
+  let mut running = usize.ZERO
+  let mut m = usize.ZERO
+  while m < moduleCount {
+    run List<usize>.append(&mut cursors, running)
+    running = running + countSlice[m]
+    run List<usize>.append(&mut carried.moduleStarts, running)
+    m = m + usize.ONE
+  }
+  let fileDigests = List<ContentHash>.asSlice(moduleFileDigests)
+  run List<ContentHash>.reserveExact(&mut carried.moduleFileDigests, moduleCount)
+  m = usize.ZERO
+  while m < moduleCount {
+    run List<ContentHash>.append(&mut carried.moduleFileDigests, fileDigests[m])
+    m = m + usize.ONE
+  }
+  run List<bool>.appendRepeated(&mut carried.materialized, false, moduleCount)
+  let zero = ContentHash {high: 0, low: 0}
+  run List<CarriedEntryRef>.appendRepeated(&mut carried.moduleEntries,
+    CarriedEntryRef {leafIdx: usize.ZERO, digest: zero, text: zero}, running)
+  let leafSlice = List<usize>.asSlice(deferLeaves)
+  let modSlice = List<usize>.asSlice(deferModules)
+  let digestSlice = List<ContentHash>.asSlice(deferDigests)
+  let textSlice = List<ContentHash>.asSlice(deferTexts)
+  let mut entryMut = List<CarriedEntryRef>.asMutSlice(&mut carried.moduleEntries)
+  let mut cursorMut = List<usize>.asMutSlice(&mut cursors)
+  let mut i = usize.ZERO
+  while i < leafSlice.length {
+    let targetMod = modSlice[i]
+    let slot = cursorMut[targetMod]
+    entryMut[slot] = CarriedEntryRef {leafIdx: leafSlice[i], digest: digestSlice[i], text: textSlice[i]}
+    cursorMut[targetMod] = slot + usize.ONE
+    i = i + usize.ONE
+  }
 }
 
 // The carried input (`carryInput`) that `selector` of `module`, whose ordinal is `ordinal`, names
@@ -519,10 +650,39 @@ effect fn carryInput(carried: &mut CarriedInputs, key: &[u8], leaf: &CacheImage.
 // read, as `placeLeaf` takes it for an input of an unchanged file.
 pub effect fn carriedInput(resolver: &mut Resolver, module: &ModuleId, ordinal: usize, selector: &SourceSelector) -> usize
 ! OutOfMemoryError ? &mut Allocator {
-  if List<ContentHash>.length(&resolver.carried.keys) == usize.ZERO { return usize.MAX }
+  if List<ContentHash>.length(&resolver.carried.keys) == usize.ZERO
+    && List<CarriedEntryRef>.length(&resolver.carried.moduleEntries) == usize.ZERO {
+    return usize.MAX
+  }
   // A resolution or request input reads the manifests or the request, which no image leaf vouches for.
   if let SourceSelector.Resolution {..} = &selector.* { return usize.MAX }
   if let SourceSelector.Request {..} = &selector.* { return usize.MAX }
+  if ordinal < List<bool>.length(&resolver.carried.materialized)
+    && !List<bool>.get(&resolver.carried.materialized, ordinal) {
+    let start = List<usize>.get(&resolver.carried.moduleStarts, ordinal)
+    let end = List<usize>.get(&resolver.carried.moduleStarts, ordinal + usize.ONE)
+    if start < end {
+      let expectedFile = List<ContentHash>.get(&resolver.carried.moduleFileDigests, ordinal)
+      let current = run Effect.result(sourceDigest(&mut resolver.*, module))
+      let mut now = ContentHash {high: 0, low: 0}
+      match move current {
+        Result<ContentHash, Cycle | OutOfMemoryError>.Success {value} => { now = value }
+        Result<ContentHash, Cycle | OutOfMemoryError>.Failure {error} => match move error {
+          Cycle {} => { return usize.MAX }
+          OutOfMemoryError {} => { fail OutOfMemoryError {} }
+        }
+      }
+      if !ContentHash.equals(now, expectedFile) {
+        List<bool>.set(&mut resolver.carried.materialized, ordinal, true)
+        if List<ContentHash>.length(&resolver.carried.keys) == usize.ZERO { return usize.MAX }
+      } else {
+        run materializeModuleCarried(&mut resolver.carried, ordinal)
+      }
+    } else {
+      List<bool>.set(&mut resolver.carried.materialized, ordinal, true)
+    }
+  }
+  if List<ContentHash>.length(&resolver.carried.keys) == usize.ZERO { return usize.MAX }
   let mut key = Bytes.make()
   run StableKey.module(&mut key, module)
   let handle = Inputs.handle(selector)
@@ -1058,7 +1218,7 @@ pub effect fn adoptImage(thisStore: &mut Semantic, request: &Request, image: Cac
   // Detach before adopting proofs so a failed read remains an ordinary cold-cache miss.
   if linked && thisStore.resolver.revisable && thisStore.resolver.editorTables
     && !run CacheImage.detachSources(&mut held) {
-    return Adopted { roots: 0, stale: 0, nodes: 0, changedLeaves: 0 }
+    return Adopted { roots: 0, stale: 0, nodes: 0, changedLeaves: 0, hadBuild: false }
   }
   // An image whose nodes do not read is not adopted.
   return match move run adoptFrom(&mut thisStore.*, request, &mut held, linked) {
@@ -1066,7 +1226,7 @@ pub effect fn adoptImage(thisStore: &mut Semantic, request: &Request, image: Cac
       thisStore.heldImage = Option<CacheImage.Image>.some(move held)
       move value
     }
-    Option<Adopted>.None => Adopted {roots: usize.ZERO, stale: usize.ZERO, nodes: usize.ZERO, changedLeaves: usize.ZERO}
+    Option<Adopted>.None => Adopted {roots: usize.ZERO, stale: usize.ZERO, nodes: usize.ZERO, changedLeaves: usize.ZERO, hadBuild: false}
   }
 }
 
@@ -1202,6 +1362,12 @@ pub effect fn placeImageLeaves(thisStore: &mut Semantic, image: &CacheImage.Imag
   // Whether each changed leaf records only where a span sits (`positionalLeaf`).
   let mut positional = List<bool>.make()
   run List<bool>.appendRepeated(&mut positional, false, leaves.length)
+  let mut deferLeaves = List<usize>.make()
+  let mut deferModules = List<usize>.make()
+  let mut deferDigests = List<ContentHash>.make()
+  let mut deferTexts = List<ContentHash>.make()
+  let mut deferModuleCounts = List<usize>.make()
+  let mut deferModuleFiles = List<ContentHash>.make()
   at = usize.ZERO
   while at < leaves.length {
     if leaves[at].input {
@@ -1222,11 +1388,21 @@ pub effect fn placeImageLeaves(thisStore: &mut Semantic, image: &CacheImage.Imag
         List<usize>.set(&mut placed, at, unplacedInput())
       } else if !linked && unchangedLeaf(&leaves[at], fileModule) {
         // An unlinked store records no edge to an input, so an input that reads as the image
-        // recorded needs no input of its own here: a check that runs again captures what it reads.
-        // Its key is not read either.
+        // recorded needs no placement or key read now: defer it into a per-module bucket so a
+        // later query materializes only the modules that actually run again.
         List<usize>.set(&mut placed, at, unplacedInput())
-        run carryInput(&mut thisStore.resolver.carried, run CacheImage.keyAt(image, &mut keys, at), &leaves[at], fileModule,
-          leaves[file].digest)
+        let zero = ContentHash {high: 0, low: 0}
+        while List<usize>.length(&deferModuleCounts) <= fileModule {
+          run List<usize>.append(&mut deferModuleCounts, usize.ZERO)
+          run List<ContentHash>.append(&mut deferModuleFiles, zero)
+        }
+        let prevCount = List<usize>.get(&deferModuleCounts, fileModule)
+        List<usize>.set(&mut deferModuleCounts, fileModule, prevCount + usize.ONE)
+        List<ContentHash>.set(&mut deferModuleFiles, fileModule, leaves[file].digest)
+        run List<usize>.append(&mut deferLeaves, at)
+        run List<usize>.append(&mut deferModules, fileModule)
+        run List<ContentHash>.append(&mut deferDigests, leaves[at].digest)
+        run List<ContentHash>.append(&mut deferTexts, leaves[at].text)
       } else {
         List<usize>.set(&mut placed, at, run placeLeaf(&mut thisStore.resolver, &leaves[at], run CacheImage.keyAt(image, &mut keys, at), fileModule))
         if List<usize>.get(&placed, at) == usize.MAX {
@@ -1241,14 +1417,57 @@ pub effect fn placeImageLeaves(thisStore: &mut Semantic, image: &CacheImage.Imag
     }
     at = at + usize.ONE
   }
+  if List<usize>.length(&deferLeaves) > usize.ZERO {
+    run installDeferredCarried(
+      &mut thisStore.resolver.carried,
+      image,
+      &deferLeaves,
+      &deferModules,
+      &deferDigests,
+      &deferTexts,
+      &deferModuleCounts,
+      &deferModuleFiles,
+    )
+  }
   return LeafPlacement {placed: move placed, positional: move positional, unplaced: unplaced, changed: changed}
+}
+
+// Locates the unique `silk.build.active_packs` (`kind == 9`) root in `image`, returning
+// `usize.MAX` when absent or duplicated.
+pub fn findActivePacksRoot(image: &CacheImage.Image) -> usize {
+  let roots = List<CacheImage.Root>.asSlice(&image.roots)
+  let mut found = usize.MAX
+  let mut at = usize.ZERO
+  while at < roots.length {
+    let mut exact = Span.make(usize.ZERO, usize.ZERO)
+    if buildRootKind(Bytes.asSlice(&roots[at].key), &mut exact) == 9 {
+      if found != usize.MAX { return usize.MAX }
+      found = at
+    }
+    at = at + usize.ONE
+  }
+  return found
+}
+
+/// Reads and strictly validates the active pack digests listed by `image`'s `kind == 9`
+/// (`silk.build.active_packs`) root. Returns `None` if absent, duplicated, unreadable, or
+/// malformed.
+pub effect fn activePackDigests(image: &CacheImage.Image) -> Option<List<ContentHash>>
+  ! OutOfMemoryError ? &mut Allocator {
+  let root = findActivePacksRoot(image)
+  if root == usize.MAX { return Option<List<ContentHash>>.none() }
+  let bytes = match move run CacheImage.readAnswer(image, root) {
+    Option<Bytes>.Some {value} => move value
+    Option<Bytes>.None => { return Option<List<ContentHash>>.none() }
+  }
+  return run decodeActivePacks(Bytes.asSlice(&bytes))
 }
 
 // Adopts the nodes and roots of `image` whose leaves stand as `placement` finds them.
 pub effect fn adoptNodes(thisStore: &mut Semantic, image: &CacheImage.Image, linked: bool, placement: LeafPlacement) -> Adopted
   ! Cycle | OutOfMemoryError ? &mut Allocator | &mut Types {
   let LeafPlacement {placed, positional, unplaced, changed} = move placement
-  let mut adopted = Adopted {roots: usize.ZERO, stale: usize.ZERO, nodes: usize.ZERO, changedLeaves: changed}
+  let mut adopted = Adopted {roots: usize.ZERO, stale: usize.ZERO, nodes: usize.ZERO, changedLeaves: changed, hadBuild: false}
   let mut at = usize.ZERO
   let mut units = List<usize>.make()
   // Whether a node reads the same once positions are set aside: every leaf it reaches reads as
@@ -1322,6 +1541,18 @@ pub effect fn adoptNodes(thisStore: &mut Semantic, image: &CacheImage.Image, lin
   let mut conditionalDefinitions = List<usize>.make()
   let mut packRoots = List<usize>.make()
   thisStore.resolver.packs = List<HeldPack>.make()
+  let offeredCount = List<PackBody>.length(&thisStore.resolver.offeredBodies)
+  thisStore.resolver.offeredLookup = InternIndex.make()
+  thisStore.resolver.offeredTaken = List<bool>.make()
+  if offeredCount > usize.ZERO {
+    run List<bool>.appendRepeated(&mut thisStore.resolver.offeredTaken, false, offeredCount)
+    let offeredSlice = List<PackBody>.asSlice(&thisStore.resolver.offeredBodies)
+    let mut oi = usize.ZERO
+    while oi < offeredSlice.length {
+      run InternIndex.record(&mut thisStore.resolver.offeredLookup, digestHash(offeredSlice[oi].digest))
+      oi = oi + usize.ONE
+    }
+  }
   // Escape walk records sit beside them too; a check replays them (`replayEscapes`). A linked
   // store sees later revisions, which the image's green nodes do not describe.
   thisStore.escapeImage = EscapeImage.make()
@@ -1329,6 +1560,26 @@ pub effect fn adoptNodes(thisStore: &mut Semantic, image: &CacheImage.Image, lin
   let mut memberCondLeaves = List<usize>.make()
   let mut memberKeyCursor = CacheImage.keyCursor()
   let mut pendingConds = List<usize>.make()
+  // Locate and strictly validate the authoritative `kind == 9` active pack set before inspecting
+  // `kind == 5` pack roots. Fail closed: if `kind == 9` is absent, stale, duplicated, unreadable,
+  // or malformed, hold zero packs so no superseded pack from an earlier delta can ever replay.
+  let mut activePacksRoot = findActivePacksRoot(image)
+  let mut activePacksValid = false
+  let mut activePacks = DigestSet.make()
+  if activePacksRoot != usize.MAX && List<usize>.get(&units, roots[activePacksRoot].node) != usize.MAX {
+    if let Option<Bytes>.Some {value: rawActive} = move run CacheImage.readAnswer(image, activePacksRoot) {
+      if let Option<List<ContentHash>>.Some {value: digests} = move run decodeActivePacks(Bytes.asSlice(&rawActive)) {
+        let listed = List<ContentHash>.asSlice(&digests)
+        let mut i = usize.ZERO
+        while i < listed.length {
+          drop run DigestSet.add(&mut activePacks, listed[i])
+          i = i + usize.ONE
+        }
+        activePacksValid = true
+      }
+    }
+  }
+  if !activePacksValid { activePacksRoot = usize.MAX }
   at = usize.ZERO
   while at < roots.length {
     let root = &roots[at]
@@ -1340,6 +1591,7 @@ pub effect fn adoptNodes(thisStore: &mut Semantic, image: &CacheImage.Image, lin
       if node != usize.MAX { recordRoot = at - usize.ONE }
       continue
     }
+    if kind == 9 { continue }
     // Definitions with embedded site labels or debug locations read Origin and Layout inputs,
     // which are not positionalLeaf inputs: moving their sites must regenerate their text.
     // Other definitions can be reused when only diagnostic span projections moved.
@@ -1352,13 +1604,18 @@ pub effect fn adoptNodes(thisStore: &mut Semantic, image: &CacheImage.Image, lin
       continue
     }
     if kind == 6 { continue }
-    // A pack's text is held only with the body the cache offered for it.
+    // A pack's text is held only when listed in the authoritative `kind == 9` active pack set
+    // and accompanied by the body the cache offered for it.
     if kind == 5 {
-      if node != usize.MAX {
-        run List<usize>.append(&mut packRoots, at - usize.ONE)
-        if !linked && thisStore.resolver.packing {
-          if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(image, at - usize.ONE) {
-            run holdPack(&mut thisStore.*, at - usize.ONE, Bytes.asSlice(&ans))
+      if node != usize.MAX && activePacksValid {
+        if let Option<ContentHash>.Some {value: keyDigest} = packKeyDigest(Bytes.asSlice(&root.key), exact) {
+          if DigestSet.find(&activePacks, keyDigest) != usize.MAX {
+            run List<usize>.append(&mut packRoots, at - usize.ONE)
+            if !linked && thisStore.resolver.packing {
+              if let Option<Bytes>.Some {value: ans} = move run CacheImage.readAnswer(image, at - usize.ONE) {
+                run holdPack(&mut thisStore.*, at - usize.ONE, keyDigest, Bytes.asSlice(&ans))
+              }
+            }
           }
         }
       }
@@ -1482,32 +1739,83 @@ pub effect fn adoptNodes(thisStore: &mut Semantic, image: &CacheImage.Image, lin
     } else if loadedRoot { adopted.stale = adopted.stale + usize.ONE }
   }
   thisStore.replay = Option<ReplayState>.none()
+  adopted.hadBuild = recordRoot != usize.MAX && activePacksValid
   if recordRoot != usize.MAX {
     thisStore.replay = run ReplayState.read(image, recordRoot, List<usize>.asSlice(&greenDefinitions),
-      List<usize>.asSlice(&conditionalDefinitions), &conditions, List<HeldPack>.asSlice(&thisStore.resolver.packs), move packRoots)
+      List<usize>.asSlice(&conditionalDefinitions), &conditions, List<HeldPack>.asSlice(&thisStore.resolver.packs),
+      move packRoots, activePacksRoot)
   }
   return move adopted
 }
 
-// Holds the pack the image root at `root` describes with the body offered for it, when one was.
-pub effect fn holdPack(thisStore: &mut Semantic, root: usize, answer: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+// Holds the pack the image root at `root` describes with the body offered for it, when one was
+// and its decoded digest matches `expectedDigest` from the `kind == 5` key. Uses the O(P)
+// `offeredLookup` digest index when built, checking `ContentHash.equals` on candidates.
+pub effect fn holdPack(thisStore: &mut Semantic, root: usize, expectedDigest: ContentHash, answer: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
   let pack = match move run BuildRecord.decodePack(answer) {
     Option<BuildRecord.Pack>.Some {value} => move value
     Option<BuildRecord.Pack>.None => { return () }
   }
+  if !ContentHash.equals(pack.digest, expectedDigest) { return () }
   let members = List<BuildRecord.Member>.asSlice(&pack.members)
   let mut end = usize.ZERO
   if members.length > usize.ZERO { end = members[members.length - usize.ONE].offset + members[members.length - usize.ONE].length }
   let offered = List<BuildRecord.PackBody>.asSlice(&thisStore.resolver.offeredBodies)
-  let mut at = usize.ZERO
-  while at < offered.length {
-    if ContentHash.equals(offered[at].digest, pack.digest) && Bytes.length(&offered[at].bytes) >= end {
-      let taken = List<BuildRecord.PackBody>.remove(&mut thisStore.resolver.offeredBodies, at)
-      run List<HeldPack>.append(&mut thisStore.resolver.packs, HeldPack {root: root, pack: move pack, body: move taken.bytes})
-      return ()
+  let indexed = List<bool>.length(&thisStore.resolver.offeredTaken) == offered.length
+  let mut matched = usize.MAX
+  if indexed {
+    let takenSlice = List<bool>.asSlice(&thisStore.resolver.offeredTaken)
+    let mut candidate = InternIndex.first(&thisStore.resolver.offeredLookup, digestHash(pack.digest))
+    while candidate != usize.MAX {
+      if !takenSlice[candidate] && ContentHash.equals(offered[candidate].digest, pack.digest) {
+        matched = candidate
+        break
+      }
+      candidate = InternIndex.after(&thisStore.resolver.offeredLookup, candidate)
     }
-    at = at + usize.ONE
+  } else {
+    let mut at = usize.ZERO
+    while at < offered.length {
+      if ContentHash.equals(offered[at].digest, pack.digest) {
+        matched = at
+        break
+      }
+      at = at + usize.ONE
+    }
   }
+  if matched == usize.MAX {
+    return ()
+  }
+  let validSize = match &offered[matched].storage {
+    PackStorage.Loaded { bytes } => Bytes.length(&bytes) >= end
+    PackStorage.OnDisk { size, .. } => size >= end
+  }
+  if !validSize {
+    if let PackStorage.OnDisk { path, .. } = &offered[matched].storage {
+      run RootsReader.removeFileBytes(Bytes.asSlice(&path))
+    }
+    run recordCorruptPack(&mut thisStore.resolver, pack.digest)
+    if indexed {
+      List<bool>.set(&mut thisStore.resolver.offeredTaken, matched, true)
+    } else {
+      drop List<PackBody>.remove(&mut thisStore.resolver.offeredBodies, matched)
+    }
+    return ()
+  }
+  let taken = if indexed {
+    List<bool>.set(&mut thisStore.resolver.offeredTaken, matched, true)
+    let offeredMut = List<PackBody>.asMutSlice(&mut thisStore.resolver.offeredBodies)
+    Intrinsic.replace(
+      offeredMut[matched].storage,
+      PackStorage.Loaded { bytes: Bytes.make() },
+    )
+  } else {
+    List<PackBody>.remove(&mut thisStore.resolver.offeredBodies, matched).storage
+  }
+  run List<HeldPack>.append(
+    &mut thisStore.resolver.packs,
+    HeldPack { root: root, pack: move pack, storage: move taken, corrupt: false },
+  )
 }
 
 // Makes one root's module check current, resting on its adopted node unless that is
@@ -1621,16 +1929,41 @@ pub effect fn selectCheckImage(thisStore: &mut Semantic, application: &ModuleId,
   thisStore.resolver.activeImageScope = checkScope
 }
 
-/// The roots of `image` a build replays from: its build record, the definitions and packs it
-/// names, and the inline summaries.
+/// The roots of `image` a build replays from: its build record, the definitions and active packs
+/// (`kind == 5` filtered by `kind == 9`), the authoritative active pack root (`kind == 9`), and
+/// the inline summaries. If `kind == 9` is absent or malformed, no `kind == 5` pack roots are
+/// returned.
 pub effect fn buildRoots(image: &CacheImage.Image) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut activePacksValid = false
+  let mut activePacks = DigestSet.make()
+  if let Option<List<ContentHash>>.Some {value: digests} = move run activePackDigests(image) {
+    let listed = List<ContentHash>.asSlice(&digests)
+    let mut i = usize.ZERO
+    while i < listed.length {
+      drop run DigestSet.add(&mut activePacks, listed[i])
+      i = i + usize.ONE
+    }
+    activePacksValid = true
+  }
   let roots = List<CacheImage.Root>.asSlice(&image.roots)
   let mut kept = List<usize>.make()
   let mut at = usize.ZERO
   while at < roots.length {
     let mut exact = Span.make(usize.ZERO, usize.ZERO)
     let kind = buildRootKind(Bytes.asSlice(&roots[at].key), &mut exact)
-    if kind == 1 || kind == 2 || kind == 5 || kind == 6 { run List<usize>.append(&mut kept, at) }
+    if kind == 1 || kind == 2 || kind == 6 {
+      run List<usize>.append(&mut kept, at)
+    } else if kind == 9 {
+      if activePacksValid { run List<usize>.append(&mut kept, at) }
+    } else if kind == 5 {
+      if activePacksValid {
+        if let Option<ContentHash>.Some {value: digest} = packKeyDigest(Bytes.asSlice(&roots[at].key), exact) {
+          if DigestSet.find(&activePacks, digest) != usize.MAX {
+            run List<usize>.append(&mut kept, at)
+          }
+        }
+      }
+    }
     at = at + usize.ONE
   }
   return move kept
@@ -1643,13 +1976,21 @@ pub effect fn buildRoots(image: &CacheImage.Image) -> List<usize> ! OutOfMemoryE
 /// out and runs again in the next process. So is a check an unlinked `adoptCache` reused: it
 /// rests on nothing here, and its image carries it (`CacheImage.carry` with `Adopted.carried`).
 pub effect fn cacheImage(thisStore: &mut Semantic) -> CacheImage.Image ! Cycle | OutOfMemoryError ? &mut Allocator {
-  return run cacheImageAt(&mut thisStore.*, usize.ZERO)
+  return match move run cacheImageAt(&mut thisStore.*, usize.ZERO) {
+    Option<CacheImage.Image>.Some {value} => move value
+    Option<CacheImage.Image>.None => CacheImage.make()
+  }
 }
 
-/// Builds a write-once delta image containing only the checks, discovery records, and replayed
-/// escape checks produced in this store, referencing carried roots directly by their node indices
-/// in the adopted base image without unpacking or copying the base image.
+/// Builds a write-once delta image containing only the checks, discovery records, replayed
+/// escape checks, and updated build roots produced in this store, referencing carried roots
+/// directly by their node indices in the adopted base image without unpacking or copying the base
+/// image. Returns `None` when the store cannot safely emit a delta (for example, missing
+/// `capturedBuild` after a fresh build or an unfit build entry/record) so callers compact instead.
 pub effect fn cacheImageDelta(thisStore: &mut Semantic) -> Option<CacheImage.Image> ! Cycle | OutOfMemoryError ? &mut Allocator {
+  if thisStore.freshBuild && thisStore.capturedBuild.isNone() {
+    return Option<CacheImage.Image>.none()
+  }
   let mut baseNodes = usize.ZERO
   let mut carriedNodes = List<usize>.make()
   if let Option<CacheImage.Image>.Some {value: held} = &thisStore.heldImage {
@@ -1665,13 +2006,19 @@ pub effect fn cacheImageDelta(thisStore: &mut Semantic) -> Option<CacheImage.Ima
   } else {
     return Option<CacheImage.Image>.none()
   }
-  let mut delta = run cacheImageAt(&mut thisStore.*, baseNodes)
+  if baseNodes == usize.ZERO {
+    return Option<CacheImage.Image>.none()
+  }
+  let mut delta = match move run cacheImageAt(&mut thisStore.*, baseNodes) {
+    Option<CacheImage.Image>.Some {value} => move value
+    Option<CacheImage.Image>.None => { return Option<CacheImage.Image>.none() }
+  }
   run imageCarriedChecks(&mut thisStore.*, &mut delta, List<usize>.asSlice(&carriedNodes))
   run imageReplayedChecksWithBase(&thisStore.*, &mut delta, true)
   return Option<CacheImage.Image>.some(move delta)
 }
 
-effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage.Image ! Cycle | OutOfMemoryError ? &mut Allocator {
+effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> Option<CacheImage.Image> ! Cycle | OutOfMemoryError ? &mut Allocator {
   // Input digests and the file digests beside them must describe the same bytes.
   run reconcileSources(&mut thisStore.resolver)
   run settleSourceInputs(&mut thisStore.resolver)
@@ -1788,6 +2135,7 @@ effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage
   // definitions a replay took from the image this store read, and a record no build here
   // replaced, stay in that image, which the written one carries them from.
   thisStore.carriedBuild = List<usize>.make()
+  let carryExisting = baseNodes == usize.ZERO
   if let Option<CapturedBuild>.Some {value: captured} = &thisStore.capturedBuild {
     let entries = List<CapturedEntry>.asSlice(&captured.entries)
     let recorded = List<BuildRecord.Entry>.asSlice(&captured.record.entries)
@@ -1798,14 +2146,19 @@ effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage
       let exact = recorded[at].exact
       at = at + usize.ONE
       if entry.carried != usize.MAX {
-        run List<usize>.append(&mut thisStore.carriedBuild, entry.carried)
+        if carryExisting {
+          run List<usize>.append(&mut thisStore.carriedBuild, entry.carried)
+        }
         continue
       }
       if recorded[at - usize.ONE].alias != usize.MAX { continue }
       // An instance that emits no definition still names its references: its root rests on its
       // MIR alone and holds no answer.
       let mirNode = run imageUnit(&thisStore.resolver, &mut build, entry.mirUnit)
-      if mirNode >= unfit() { continue }
+      if mirNode >= unfit() {
+        if !carryExisting { return Option<CacheImage.Image>.none() }
+        continue
+      }
       let mut node = usize.MAX
       let mut answer = Bytes.make()
       List<usize>.clear(&mut edges)
@@ -1814,7 +2167,10 @@ effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage
       // emitted from, beside the MIR outside any frame its frame facts were read from.
       if entry.frameUnit != usize.MAX {
         let frameNode = run imageUnit(&thisStore.resolver, &mut build, entry.frameUnit)
-        if frameNode >= unfit() { continue }
+        if frameNode >= unfit() {
+          if !carryExisting { return Option<CacheImage.Image>.none() }
+          continue
+        }
         run List<usize>.append(&mut edges, CacheImage.nodeEdge(frameNode))
       }
       if entry.value == usize.MAX {
@@ -1822,7 +2178,10 @@ effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage
       } else {
         // A definition also rests on every layout its text was emitted against, which its MIR
         // need not read: a generic body indexes or views its element at the element's stride.
-        if !run emittedLayoutEdges(&thisStore.resolver, &mut build, entry.emissionUnit, &mut edges) { continue }
+        if !run emittedLayoutEdges(&thisStore.resolver, &mut build, entry.emissionUnit, &mut edges) {
+          if !carryExisting { return Option<CacheImage.Image>.none() }
+          continue
+        }
         node = run CacheImage.addNode(&mut build.image, List<usize>.asSlice(&edges))
         let values = List<InstanceDefinition>.asSlice(&thisStore.resolver.llvmValues)
         answer = run BuildRecord.encodeDefinition(&values[entry.value])
@@ -1832,29 +2191,54 @@ effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage
     // Each pack the build assembled rests on nothing: a replay holds it only for the definitions
     // it lists, each of which rests on its own units. A pack the build reused is carried.
     let fresh = List<BuildRecord.Pack>.asSlice(&thisStore.packedBuild.fresh)
+    let kept = List<usize>.asSlice(&thisStore.packedBuild.kept)
+    let keptDigests = List<ContentHash>.asSlice(&thisStore.packedBuild.keptDigests)
+    let mut activeDigests = run List<ContentHash>.makeWithCapacity(fresh.length + keptDigests.length)
     at = usize.ZERO
     while at < fresh.length {
       let node = run CacheImage.addNode(&mut build.image, &[])
       run List<CacheImage.Root>.append(&mut build.image.roots, CacheImage.makeRoot(run buildPackKey(fresh[at].digest), node,
         run BuildRecord.encodePack(&fresh[at])))
+      run List<ContentHash>.append(&mut activeDigests, fresh[at].digest)
       at = at + usize.ONE
     }
-    let kept = List<usize>.asSlice(&thisStore.packedBuild.kept)
     at = usize.ZERO
     while at < kept.length {
-      run List<usize>.append(&mut thisStore.carriedBuild, kept[at])
+      if carryExisting {
+        run List<usize>.append(&mut thisStore.carriedBuild, kept[at])
+      }
+      if at < keptDigests.length {
+        run List<ContentHash>.append(&mut activeDigests, keptDigests[at])
+      }
       at = at + usize.ONE
     }
+    // Always emit the authoritative `kind == 9` active pack digest list on both base and delta
+    // build saves so `applyDelta` overwrites any previous generation's list in place.
+    let activeNode = run CacheImage.addNode(&mut build.image, &[])
+    run List<CacheImage.Root>.append(
+      &mut build.image.roots,
+      CacheImage.makeRoot(
+        run buildActivePacksKey(),
+        activeNode,
+        run encodeActivePacks(List<ContentHash>.asSlice(&activeDigests)),
+      ),
+    )
     // A replayed record is the one the image read holds, on the guard reads that image recorded.
     if captured.carriedRecord != usize.MAX {
-      run List<usize>.append(&mut thisStore.carriedBuild, captured.carriedRecord)
+      if carryExisting {
+        run List<usize>.append(&mut thisStore.carriedBuild, captured.carriedRecord)
+      }
     } else {
       let mut node = usize.MAX
       if captured.guard == usize.MAX {
         node = run CacheImage.addNode(&mut build.image, &[])
       } else {
         let guardNode = run imageUnit(&thisStore.resolver, &mut build, captured.guard)
-        if guardNode < unfit() { node = run CacheImage.addNode(&mut build.image, &[CacheImage.nodeEdge(guardNode)]) }
+        if guardNode < unfit() {
+          node = run CacheImage.addNode(&mut build.image, &[CacheImage.nodeEdge(guardNode)])
+        } else if !carryExisting {
+          return Option<CacheImage.Image>.none()
+        }
       }
       if node != usize.MAX {
         run List<CacheImage.Root>.append(&mut build.image.roots, CacheImage.makeRoot(run buildRecordKey(), node,
@@ -1862,31 +2246,37 @@ effect fn cacheImageAt(thisStore: &mut Semantic, baseNodes: usize) -> CacheImage
       }
     }
   } else if let Option<ReplayState>.Some {value: replay} = &thisStore.replay {
-    run List<usize>.append(&mut thisStore.carriedBuild, replay.recordRoot)
-    let held = List<usize>.asSlice(&replay.roots)
-    at = usize.ZERO
-    while at < held.length {
-      if held[at] != usize.MAX { run List<usize>.append(&mut thisStore.carriedBuild, held[at]) }
-      at = at + usize.ONE
-    }
-    let packRoots = List<usize>.asSlice(&replay.packRoots)
-    at = usize.ZERO
-    while at < packRoots.length {
-      run List<usize>.append(&mut thisStore.carriedBuild, packRoots[at])
-      at = at + usize.ONE
+    if carryExisting {
+      run List<usize>.append(&mut thisStore.carriedBuild, replay.recordRoot)
+      let held = List<usize>.asSlice(&replay.roots)
+      at = usize.ZERO
+      while at < held.length {
+        if held[at] != usize.MAX { run List<usize>.append(&mut thisStore.carriedBuild, held[at]) }
+        at = at + usize.ONE
+      }
+      let packRoots = List<usize>.asSlice(&replay.packRoots)
+      at = usize.ZERO
+      while at < packRoots.length {
+        run List<usize>.append(&mut thisStore.carriedBuild, packRoots[at])
+        at = at + usize.ONE
+      }
+      if replay.activePacksRoot != usize.MAX {
+        run List<usize>.append(&mut thisStore.carriedBuild, replay.activePacksRoot)
+      }
     }
   }
   // The summaries the definitions just written read.
   if let Option<CapturedBuild>.Some {..} = &thisStore.capturedBuild { run imageSummaries(&mut thisStore.*, &mut build) }
-  run carrySummaries(&mut thisStore.*)
-  let carryExisting = baseNodes == usize.ZERO
+  if carryExisting {
+    run carrySummaries(&mut thisStore.*)
+  }
   let consumeEncoded = !thisStore.resolver.revisable && thisStore.resolver.checkingOnly && carryExisting
   run imageEscapes(&mut thisStore.*, &mut build, consumeEncoded, carryExisting)
   run fileDigests(&mut thisStore.*, &mut build, usize.ZERO)
   let ImageBuild {image, nodes, files, inputs, fileModules, stack: _, cursors: _, edges: _, fileKey: _, leafKey: _} = move build
   thisStore.pendingImage = Option<PendingImage>.some(PendingImage {nodes: move nodes, files: move files, inputs: move inputs,
     fileModules: move fileModules, checks: move pending})
-  return move image
+  return Option<CacheImage.Image>.some(move image)
 }
 
 // Adds a root for each inline summary unit the image holds a node for, which a caller lowered

@@ -9,10 +9,14 @@ static if Intrinsic.targetOperatingSystem() != "windows" {
   import BuildBench { Bench, Env, Fault }
   import build.Definitions
   import build.TestReport as Reports
+  import silk.build.events { Work }
+  import silk.collections.bytes { Bytes }
   import silk.collections.list { List }
   import silk.core.option { Option }
   import silk.mem.allocator { Allocator, OutOfMemoryError }
+  import silk.num.u8
   import silk.num.u64
+  import silk.num.usize
   import silk.system.filesystem { FileSystem }
   import silk.text.string { String }
 
@@ -24,6 +28,8 @@ static if Intrinsic.targetOperatingSystem() != "windows" {
     ! Fault
     ? &mut FileSystem | &mut Allocator {
     run suite(&bench.*)
+    run bench.recordEvents()
+    run lazyPackLifecycle(&bench.*)
   }
 
   // The environment of every command: a Silk home of the suite's own, and no cache variable.
@@ -353,5 +359,209 @@ static if Intrinsic.targetOperatingSystem() != "windows" {
       "workspace mode keeps the cache in the project",
     )
     run bench.claim(!run bench.exists(tag.view()), "workspace mode leaves the shared cache alone")
+  }
+
+  effect fn lazyEnv(bench: &Bench) -> Env
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut env = run Env.of("SILK_HOME", (run bench.at("lazy/silk-home")).view())
+    run env.unset("SILK_CACHE_DIR")
+    run env.unset("SILK_CACHE_MODE")
+    run env.unset("SILK_CACHE_MAX_SIZE")
+    run env.unset("SILK_CACHE_MAX_AGE_DAYS")
+    return move env
+  }
+
+  effect fn shardedFiles(bench: &Bench, directory: string, suffix: string) -> List<String>
+    ! Fault
+    ? &mut FileSystem | &mut Allocator {
+    let mut found = List<String>.make()
+    let shards = run bench.entries(directory)
+    let held = shards.asSlice()
+    let mut at: usize = 0
+    while at < held.length {
+      let shard = run Definitions.concat(&[directory, "/", held[at].view()])
+      let files = if suffix == "" {
+        run bench.entries(shard.view())
+      } else {
+        run bench.entriesEnding(shard.view(), suffix)
+      }
+      let inner = files.asSlice()
+      let mut index: usize = 0
+      while index < inner.length {
+        run found.append(run Definitions.concat(&[shard.view(), "/", inner[index].view()]))
+        index = index + 1
+      }
+      at = at + 1
+    }
+    return move found
+  }
+
+  // Lazy shared packs end-to-end across driver paths: split dev hit with zero module loads,
+  // 1 missing `.o` pack materialization, late corrupt-pack self-repair via 1 bounded retry in
+  // `compileUnits`, intermediate `--emit llvm-bitcode`, and `runtime = "none"` `definesMain`.
+  effect fn lazyPackLifecycle(bench: &Bench) -> ()
+    ! Fault
+    ? &mut FileSystem | &mut Allocator {
+    let env = run lazyEnv(bench)
+    let std = bench.stdlib.view()
+
+    run bench.write(
+      "lazy/app/silk.toml",
+      "[package]\nname = \"lazy\"\nversion = \"0.1.0\"\nsilk-version = \"0.0.0\"\n",
+    )
+    run bench.write("lazy/app/src/alpha.silk", "pub fn alpha() -> i32 { return 10 }\n")
+    run bench.write("lazy/app/src/beta.silk", "pub fn beta() -> i32 { return 13 }\n")
+    run bench.write(
+      "lazy/app/src/main.silk",
+      "import alpha { alpha }\nimport beta { beta }\npub fn main() -> i32 { return alpha() + beta() }\n",
+    )
+
+    // 1. Cold shared split dev build populates `.o` objects and shared packs.
+    drop run bench.expectWith("lazy/app", &["run", "--stdlib", std], &env, 23)
+    let objs = run shardedFiles(bench, "lazy/silk-home/cache/v1/objects", ".o")
+    run bench.claim(objs.length() >= 3, "shared build populates split unit objects")
+    let comps = run unlocked(bench, "lazy/silk-home/cache/v1/semantic", "compilers")
+    run bench.claim(comps.length() == 1, "lazy shared build records one compiler tag")
+    let packsDir = run Definitions.concat(
+      &["lazy/silk-home/cache/v1/semantic/", comps.asSlice()[0].view(), "/packs"],
+    )
+    let packs = run shardedFiles(bench, packsDir.view(), "")
+    run bench.claim(packs.length() >= 3, "lazy shared build publishes shared unit packs")
+
+    // 2. Unchanged warm hit skips loading sources and compiles no objects; removing 1 `.o`
+    // materializes only that unit's pack via `unitBodyBytes`.
+    drop run bench.events()
+    drop run bench.expectWith("lazy/app", &["run", "--stdlib", std], &env, 23)
+    let hitEvents = run bench.events()
+    run BuildBench.claimEvents(
+      !BuildBench.worked(hitEvents.asSlice(), "lazy", Work.Load),
+      hitEvents.asSlice(),
+      "unchanged shared hit loads nothing",
+    )
+    let targetObj = objs.asSlice()[0].view()
+    run bench.remove(targetObj)
+    run bench.remove("lazy/app/build")
+    drop run bench.expectWith("lazy/app", &["run", "--stdlib", std], &env, 23)
+    run bench.claim(run bench.exists(targetObj), "missing single .o is regenerated from its pack")
+
+    // 3. Late corrupt-pack self-repair: keep pack byte lengths valid so Semantic stays stored,
+    // flip bytes in every pack, delete all `.o` files so `compileUnits` hits `unitBodyBytes`,
+    // triggers 1 bounded retry (`MissingPack`), self-repairs packs via `replace: true`, and
+    // succeeds cleanly on retry and subsequent cold-object rebuild.
+    let mut cleanPacks = List<Bytes>.make()
+    let packSlice = packs.asSlice()
+    let mut p: usize = 0
+    while p < packSlice.length {
+      let raw = run bench.read(packSlice[p].view())
+      run cleanPacks.append(run Bytes.copy(raw.asSlice()))
+      let mut bad = run Bytes.copy(raw.asSlice())
+      let mut mutSlice = bad.asMutSlice()
+      if mutSlice.length > 0 {
+        let mid = mutSlice.length / 2
+        mutSlice[mid] = u8.bitXor(mutSlice[mid], 255)
+      }
+      run bench.writeBytes(packSlice[p].view(), bad.asSlice())
+      p = p + 1
+    }
+    let objSlice = objs.asSlice()
+    let mut o: usize = 0
+    while o < objSlice.length {
+      run bench.remove(objSlice[o].view())
+      o = o + 1
+    }
+    run bench.remove("lazy/app/build")
+    drop run bench.expectWith("lazy/app", &["run", "--stdlib", std], &env, 23)
+    let cleanSlice = cleanPacks.asSlice()
+    p = 0
+    while p < packSlice.length {
+      run bench.claim(
+        run bench.exists(packSlice[p].view()),
+        "repaired pack exists on disk after bounded retry",
+      )
+      let repaired = run bench.read(packSlice[p].view())
+      run bench.claim(
+        repaired.asSlice() == cleanSlice[p].asSlice(),
+        "repaired pack matches clean pack bytes",
+      )
+      p = p + 1
+    }
+    o = 0
+    while o < objSlice.length {
+      run bench.remove(objSlice[o].view())
+      o = o + 1
+    }
+    run bench.remove("lazy/app/build")
+    drop run bench.expectWith("lazy/app", &["run", "--stdlib", std], &env, 23)
+
+    // 4. Intermediate `--emit llvm-bitcode` reads `OnDisk` packs via `compileIntermediateUnits`.
+    let bcOut = run bench.at("lazy/out.bc")
+    let bcRun = run Definitions.compile(
+      bench,
+      "lazy/app",
+      "lazy-bc",
+      "[settings]\nemit = \"llvm-bitcode\"\n",
+      &env,
+      "executable",
+      bcOut.view(),
+    )
+    run bcRun.expect(0)
+    run bench.claim(run bench.exists("lazy/out.bc"), "intermediate bitcode artifact is written")
+    let bcBytes = run bench.read("lazy/out.bc")
+    run bench.claim(bcBytes.length() > 0, "intermediate bitcode artifact is non-empty")
+
+    // 5. `runtime = "none"` `definesMain` works with `OnDisk` packs on warm hit and refuses missing main.
+    run bench.write(
+      "lazy/bare/silk.toml",
+      "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nsilk-version = \"0.0.0\"\n",
+    )
+    run bench.write("lazy/bare/src/helper.silk", "pub fn val() -> i32 { return 41 }\n")
+    run bench.write(
+      "lazy/bare/src/main.silk",
+      "import helper { val }\nexport \"C\" fn bare_entry() -> i32 as \"main\" { return val() }\n",
+    )
+    let bareCold = run Definitions.executable(
+      bench,
+      "lazy/bare",
+      "bare",
+      "[settings.profile]\nruntime = \"none\"\n",
+      &env,
+    )
+    run bareCold.expect(0)
+    let bareBin = run Definitions.artifact("lazy/bare", "bare")
+    run bench.runs("", bareBin.view(), 41)
+    run bench.remove("lazy/bare/build")
+    let bareWarm = run Definitions.executable(
+      bench,
+      "lazy/bare",
+      "bare",
+      "[settings.profile]\nruntime = \"none\"\n",
+      &env,
+    )
+    run bareWarm.expect(0)
+    run bench.runs("", bareBin.view(), 41)
+
+    run bench.write(
+      "lazy/bare-nomain/silk.toml",
+      "[package]\nname = \"bare-nomain\"\nversion = \"0.1.0\"\nsilk-version = \"0.0.0\"\n",
+    )
+    run bench.write("lazy/bare-nomain/src/main.silk", "pub fn helper() -> i32 { return 1 }\n")
+    let nomainCold = run Definitions.executable(
+      bench,
+      "lazy/bare-nomain",
+      "bare-nomain",
+      "[settings.profile]\nruntime = \"none\"\n",
+      &env,
+    )
+    run nomainCold.expect(2)
+    run bench.remove("lazy/bare-nomain/build")
+    let nomainWarm = run Definitions.executable(
+      bench,
+      "lazy/bare-nomain",
+      "bare-nomain",
+      "[settings.profile]\nruntime = \"none\"\n",
+      &env,
+    )
+    run nomainWarm.expect(2)
   }
 }
