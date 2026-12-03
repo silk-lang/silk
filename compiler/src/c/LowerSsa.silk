@@ -1,0 +1,2485 @@
+//! C23 typed function body (`c.Stmt.TypedBody`) -> `backend.SsaFunction` lowering (§3.2, §3.4,
+//! `CON-4`, `ENV-2`, `EX-1`–`EX-17`, `EX-19`, `EX-20`, `ST-1`–`ST-7`, `XD-1`).
+//!
+//! Lowers every M4 expression, statement, runtime initializer, VLA, bit-field access, aggregate
+//! copy, C ABI parameter/return/call (via `backend.CAbiClassifier` + `c.Layout.toAbiShape`), and
+//! variadic builtin (`va_start`/`va_arg`/`va_copy`/`va_end`) into a finished, verifiable
+//! `backend.SsaFunction` ready for `SsaPipeline.prepare` and direct target emission (`AArch64Emit`,
+//! `X86Emit`, `WasmEmission`).
+//!
+//! Clean `// M4-SSA-HOOK:` helpers mark the exact 5 attachment points for `silk-cc/m4-ssa-ir-emit`
+//! (`volatile` load/store, `StackSave`/`StackRestore`, `CallIndirect.fixedArgs`, `returnsTwice`,
+//! `strictFloat`).
+
+import backend.CAbiClassifier as CAbi { Classification, Extension, Passing, Piece, RegisterClass, Shape }
+import backend.SsaFunction {
+  AbiExtension,
+  Binary,
+  CallingConvention,
+  Cast,
+  Kind,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import c.ConstVal { ConstVal }
+import c.Embed { EmbedPool, EmbedRun }
+import c.Ident { IdentTable }
+import c.Layout as Layout { FieldLayout, RecordLayout }
+import c.LowerData as LD { CDataObject }
+import c.Parser as P { DeclSession }
+import c.Scope { DeclKind }
+import c.Standard { LanguageMode }
+import c.Stmt {
+  BodyLabelRecord,
+  LocalDecl,
+  NO_LABEL,
+  NO_STMT,
+  StaticLocalRecord,
+  StmtKind,
+  SwitchCaseEntry,
+  SwitchRecord,
+  TypedBody,
+  TypedStmt,
+}
+import c.Type {
+  ArrayKind,
+  FieldSpec,
+  QUAL_VOLATILE,
+  ScalarKind,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import c.TypedTree {
+  BinaryOpKind,
+  ExprKind,
+  InitItem,
+  InitKind,
+  NO_CONST,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  SC_THREAD_LOCAL,
+  TypedDecl,
+  TypedExpr,
+  UnaryOpKind,
+}
+import semantic.CTarget { CTarget }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Result of lowering one C function body into `SsaFunction` plus any function-local static data
+/// objects (static locals, string literals, `__func__`).
+pub struct LoweredBodySsa {
+  pub function: SsaFunction,
+  pub localObjects: List<CDataObject>,
+}
+
+/// Representation of an evaluated C lvalue (address + optional bit-field geometry).
+struct SizeAlign {
+  size: u64,
+  align: u64,
+}
+
+impl Copy for SizeAlign {}
+
+effect fn targetSizeAlign(types: &TypeArena, ty: TypeId, target: &CTarget) -> SizeAlign
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match run Layout.typeLayout(types, ty, target) {
+    Option.Some { value } => SizeAlign {
+      size: if value.size == 0 { 1 } else { value.size },
+      align: if value.alignment == 0 { 1 } else { u32.toU64(value.alignment) },
+    }
+    Option.None => SizeAlign { size: 1, align: 1 }
+  }
+}
+
+struct LValue {
+  addr: u64,
+  ty: TypeId,
+  isVolatile: bool,
+  isBitField: bool,
+  bitOffsetInUnit: u32,
+  bitWidth: u32,
+  storageUnitBytes: u32,
+  isSignedField: bool,
+}
+
+impl Copy for LValue {}
+
+fn plainLValue(addr: u64, ty: TypeId, isVolatile: bool) -> LValue {
+  return LValue {
+    addr: addr,
+    ty: ty,
+    isVolatile: isVolatile,
+    isBitField: false,
+    bitOffsetInUnit: 0,
+    bitWidth: 0,
+    storageUnitBytes: 0,
+    isSignedField: false,
+  }
+}
+
+fn maxU64(a: u64, b: u64) -> u64 {
+  return if a >= b { a } else { b }
+}
+
+fn alignUpU64(v: u64, align: u64) -> u64 {
+  if align <= 1 { return v }
+  let rem = v % align
+  if rem == 0 { return v }
+  return v + (align - rem)
+}
+
+fn toAbiExtension(ext: Extension) -> AbiExtension {
+  return match ext {
+    Extension.None => AbiExtension.None
+    Extension.Signed => AbiExtension.Signed
+    Extension.Unsigned => AbiExtension.Unsigned
+  }
+}
+
+fn pieceToSsaKind(piece: Piece, ptrBits: usize) -> Kind {
+  if piece.lanes != usize.ZERO {
+    let elem = if piece.class == RegisterClass.Floating {
+      Kind.float(piece.bits)
+    } else {
+      Kind.integer(piece.bits)
+    }
+    return Kind.vector(elem, piece.lanes)
+  }
+  return match piece.class {
+    RegisterClass.Unit => Kind.unit()
+    RegisterClass.Pointer => Kind.address(ptrBits)
+    RegisterClass.Floating => Kind.float(if piece.bits == 32 { 32 } else { 64 })
+    RegisterClass.X87 => Kind.float(64)
+    RegisterClass.Integer => Kind.integer(if piece.bits == 0 { 64 } else { piece.bits })
+  }
+}
+
+fn isVolatileType(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() { return false }
+  let n = types.node(ty)
+  return n.kind == TypeKind.Qualified && (n.quals.bits & QUAL_VOLATILE) != 0
+}
+
+fn isAggregateType(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() { return false }
+  let u = types.unqualified(ty)
+  let n = types.node(u)
+  if n.kind == TypeKind.Array { return true }
+  if n.kind == TypeKind.Tag {
+    let tk = types.tagRecord(n.tag).kind
+    return tk == TagKind.Struct || tk == TagKind.Union
+  }
+  return false
+}
+
+fn scalarBitWidth(types: &TypeArena, ty: TypeId, target: &CTarget) -> usize {
+  let u = types.unqualified(ty)
+  let n = types.node(u)
+  if n.kind == TypeKind.Pointer {
+    return u32.toUsize(target.pointerLayout().size) * 8
+  }
+  if n.kind == TypeKind.BitInt {
+    return u32.toUsize(n.bitIntWidth)
+  }
+  if n.kind == TypeKind.Tag && types.tagRecord(n.tag).kind == TagKind.Enum {
+    let under = types.tagRecord(n.tag).enumUnderlying
+    if under.isValid() {
+      return scalarBitWidth(types, under, target)
+    }
+    return 32
+  }
+  if n.kind == TypeKind.Scalar {
+    if n.scalar == ScalarKind.Bool { return usize.ONE }
+    if n.scalar == ScalarKind.Void { return usize.ZERO }
+    if n.scalar == ScalarKind.NullPtrT { return u32.toUsize(target.pointerLayout().size) * 8 }
+    return match Layout.scalarLayout(n.scalar, target) {
+      Option.Some { value } => u64.toUsize(value.size) * 8
+      Option.None => 32
+    }
+  }
+  if n.kind == TypeKind.Atomic {
+    return scalarBitWidth(types, n.inner, target)
+  }
+  return 32
+}
+
+/// Maps any scalar/pointer C type to its SSA `Kind` (aggregates live in memory behind `Address`).
+fn cTypeToSsaKind(types: &TypeArena, ty: TypeId, target: &CTarget) -> Kind {
+  if !ty.isValid() { return Kind.unit() }
+  let u = types.unqualified(ty)
+  let n = types.node(u)
+  let ptrBits = u32.toUsize(target.pointerLayout().size) * 8
+  if n.kind == TypeKind.Scalar {
+    return match n.scalar {
+      ScalarKind.Void => Kind.unit()
+      ScalarKind.Bool => Kind.integer(8)
+      ScalarKind.NullPtrT => Kind.address(ptrBits)
+      ScalarKind.Float => Kind.float(32)
+      ScalarKind.Double | ScalarKind.LongDouble => Kind.float(64)
+      _ => {
+        let bits = scalarBitWidth(types, u, target)
+        Kind.integer(if bits == usize.ZERO { 32 } else { bits })
+      }
+    }
+  }
+  if n.kind == TypeKind.Pointer || n.kind == TypeKind.Function {
+    return Kind.address(ptrBits)
+  }
+  if n.kind == TypeKind.BitInt {
+    let b = u32.toUsize(n.bitIntWidth)
+    return Kind.integer(if b <= 8 { 8 } else if b <= 16 { 16 } else if b <= 32 { 32 } else if b <= 64 { 64 } else { 128 })
+  }
+  if n.kind == TypeKind.Tag && types.tagRecord(n.tag).kind == TagKind.Enum {
+    let bits = scalarBitWidth(types, u, target)
+    return Kind.integer(if bits == usize.ZERO { 32 } else { bits })
+  }
+  if n.kind == TypeKind.Atomic {
+    return cTypeToSsaKind(types, n.inner, target)
+  }
+  return Kind.address(ptrBits)
+}
+
+fn isSignedCType(types: &TypeArena, ty: TypeId, target: &CTarget) -> bool {
+  if !ty.isValid() { return true }
+  let u = types.unqualified(ty)
+  let n = types.node(u)
+  if n.kind == TypeKind.BitInt { return n.bitIntSigned }
+  if n.kind == TypeKind.Tag && types.tagRecord(n.tag).kind == TagKind.Enum {
+    let under = types.tagRecord(n.tag).enumUnderlying
+    if under.isValid() { return isSignedCType(types, under, target) }
+    return true
+  }
+  if n.kind == TypeKind.Scalar {
+    return match n.scalar {
+      ScalarKind.Char => target.charSigned()
+      ScalarKind.SignedChar | ScalarKind.Short | ScalarKind.Int | ScalarKind.Long | ScalarKind.LongLong | ScalarKind.Int128 => true
+      _ => false
+    }
+  }
+  return false
+}
+
+fn isFloatCType(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() { return false }
+  let u = types.unqualified(ty)
+  let n = types.node(u)
+  if n.kind == TypeKind.Scalar {
+    return match n.scalar {
+      ScalarKind.Float | ScalarKind.Double | ScalarKind.LongDouble => true
+      _ => false
+    }
+  }
+  return false
+}
+
+fn isBoolCType(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() { return false }
+  let u = types.unqualified(ty)
+  let n = types.node(u)
+  return n.kind == TypeKind.Scalar && n.scalar == ScalarKind.Bool
+}
+
+// ---------------------------------------------------------------------------
+// M4-SSA-HOOK helpers (clean 5-minute drop-in when `silk-cc/m4-ssa-ir-emit` merges)
+// ---------------------------------------------------------------------------
+
+// M4-SSA-HOOK: volatile load (wire `volatile: bool` into `SsaFunction.loadVolatile` when merged)
+effect fn emitLoad(
+  f: &mut SsaFunction,
+  kind: Kind,
+  addr: u64,
+  offset: u64,
+  align: usize,
+  _isVolatile: bool,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run f.load(kind, addr, offset, align)
+}
+
+// M4-SSA-HOOK: volatile store (wire `volatile: bool` into `SsaFunction.storeVolatile` when merged)
+effect fn emitStore(
+  f: &mut SsaFunction,
+  val: u64,
+  addr: u64,
+  offset: u64,
+  align: usize,
+  _isVolatile: bool,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run f.store(val, addr, offset, align)
+}
+
+// M4-SSA-HOOK: StackSave (wire `SsaFunction.stackSave()` when merged)
+effect fn emitStackSave(f: &mut SsaFunction) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run f.null()
+}
+
+// M4-SSA-HOOK: StackRestore (wire `SsaFunction.stackRestore(savedSp)` when merged)
+effect fn emitStackRestore(_f: &mut SsaFunction, _savedSp: u64) -> () {
+  return ()
+}
+
+// M4-SSA-HOOK: CallIndirect.fixedArgs (wire `fixedArgs` into `Operation.CallIndirect` when merged)
+effect fn emitCallIndirect(
+  f: &mut SsaFunction,
+  callee: u64,
+  args: &[u64],
+  _fixedCount: usize,
+  r1: Kind,
+  r2: Kind,
+  r3: Kind,
+  r4: Kind,
+  abi: usize,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run f.callIndirectWithAbi4(callee, args, r1, r2, r3, r4, abi)
+}
+
+// M4-SSA-HOOK: returnsTwice / strictFloat function attributes
+fn markFunctionAttributes(_f: &mut SsaFunction, _returnsTwice: bool, _strictFloat: bool) -> () {
+  return ()
+}
+
+// ---------------------------------------------------------------------------
+// Lowering state for one function body
+// ---------------------------------------------------------------------------
+
+struct SsaLowerer {
+  f: SsaFunction,
+  localAddrs: List<u64>,
+  /// Runtime byte-size SSA values for VLA locals (`none()` for non-VLA locals).
+  vlaByteSizes: List<u64>,
+  /// Pre-created SSA basic block index for each `BodyLabelRecord` (user + `case`/`default` labels!).
+  labelBlocks: List<usize>,
+  /// Break target stack (for loops & switches).
+  breakTargets: List<usize>,
+  /// Continue target stack (for loops only).
+  continueTargets: List<usize>,
+  /// Return ABI classification & hidden `sret` pointer value (`none()` if direct/coerced/void).
+  retClass: Classification,
+  sretPtr: u64,
+  /// Function-local static data objects (static locals, string literals, `__func__`).
+  localObjects: List<CDataObject>,
+  target: CTarget,
+  mode: LanguageMode,
+  ptrBytes: u64,
+  ptrBits: usize,
+  funcName: u32,
+  returnTy: TypeId,
+  isMain: bool,
+  funcNameSym: Bytes,
+}
+
+impl SsaLowerer {
+  /// Returns `(size, alignment)` of `ty` (clamped to `>= 1`).
+  effect fn layoutOf(self: &Self, types: &TypeArena, ty: TypeId) -> SizeAlign
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run targetSizeAlign(types, ty, &self.target)
+  }
+
+  /// Ensures `val` has exact SSA `Kind` corresponding to `dstTy` (from `srcTy`), applying C
+  /// integer/float/pointer/bool conversions cleanly.
+  effect fn convertValue(
+    self: &mut Self,
+    val: u64,
+    srcTy: TypeId,
+    dstTy: TypeId,
+    types: &TypeArena,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if val == none() || !dstTy.isValid() {
+      return none()
+    }
+    let dstU = types.unqualified(dstTy)
+    if types.isVoid(dstU) {
+      return none()
+    }
+    let srcKind = self.f.kindOf(val)
+    let dstKind = cTypeToSsaKind(types, dstU, &self.target)
+    if dstKind.isUnit() {
+      return none()
+    }
+
+    // Conversion to `_Bool`: `val != 0` -> `i8` (`0` or `1`)!
+    if isBoolCType(types, dstU) {
+      let flag = run SsaLowerer.toBoolFlag(&mut self.*, val, srcTy, types)
+      return run self.f.cast(Cast.ZExt, flag, Kind.integer(8))
+    }
+
+    if srcKind.equals(dstKind) {
+      // Mask `_BitInt(N)` if narrower than container width.
+      let dn = types.node(dstU)
+      if dn.kind == TypeKind.BitInt && u32.toUsize(dn.bitIntWidth) < dstKind.bits {
+        return run SsaLowerer.maskBitInt(&mut self.*, val, u32.toUsize(dn.bitIntWidth), dn.bitIntSigned)
+      }
+      return val
+    }
+
+    // Address <-> Integer
+    if srcKind.isAddress() && dstKind.isInteger() {
+      let word = run self.f.cast(Cast.PtrToInt, val, Kind.integer(self.ptrBits))
+      if dstKind.bits == self.ptrBits { return word }
+      if dstKind.bits < self.ptrBits { return run self.f.cast(Cast.Trunc, word, dstKind) }
+      return run self.f.cast(Cast.ZExt, word, dstKind)
+    }
+    if srcKind.isInteger() && dstKind.isAddress() {
+      let word = if srcKind.bits == self.ptrBits {
+        val
+      } else if srcKind.bits < self.ptrBits {
+        if isSignedCType(types, srcTy, &self.target) {
+          run self.f.cast(Cast.SExt, val, Kind.integer(self.ptrBits))
+        } else {
+          run self.f.cast(Cast.ZExt, val, Kind.integer(self.ptrBits))
+        }
+      } else {
+        run self.f.cast(Cast.Trunc, val, Kind.integer(self.ptrBits))
+      }
+      return run self.f.cast(Cast.IntToPtr, word, dstKind)
+    }
+
+    // Float <-> Float
+    if srcKind.isFloat() && dstKind.isFloat() {
+      if dstKind.bits > srcKind.bits {
+        return run self.f.cast(Cast.FPExt, val, dstKind)
+      }
+      return run self.f.cast(Cast.FPTrunc, val, dstKind)
+    }
+
+    // Int -> Float
+    if srcKind.isInteger() && dstKind.isFloat() {
+      if isSignedCType(types, srcTy, &self.target) {
+        return run self.f.cast(Cast.SIToFP, val, dstKind)
+      }
+      return run self.f.cast(Cast.UIToFP, val, dstKind)
+    }
+
+    // Float -> Int
+    if srcKind.isFloat() && dstKind.isInteger() {
+      if isSignedCType(types, dstU, &self.target) {
+        return run self.f.cast(Cast.FPToSI, val, dstKind)
+      }
+      return run self.f.cast(Cast.FPToUI, val, dstKind)
+    }
+
+    // Int <-> Int
+    if srcKind.isInteger() && dstKind.isInteger() {
+      let res = if dstKind.bits < srcKind.bits {
+        run self.f.cast(Cast.Trunc, val, dstKind)
+      } else if isSignedCType(types, srcTy, &self.target) {
+        run self.f.cast(Cast.SExt, val, dstKind)
+      } else {
+        run self.f.cast(Cast.ZExt, val, dstKind)
+      }
+      let dn = types.node(dstU)
+      if dn.kind == TypeKind.BitInt && u32.toUsize(dn.bitIntWidth) < dstKind.bits {
+        return run SsaLowerer.maskBitInt(&mut self.*, res, u32.toUsize(dn.bitIntWidth), dn.bitIntSigned)
+      }
+      return res
+    }
+
+    return val
+  }
+
+  effect fn maskBitInt(self: &mut Self, val: u64, width: usize, isSigned: bool) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let k = self.f.kindOf(val)
+    if width >= k.bits || width == usize.ZERO {
+      return val
+    }
+    let shift = usize.toU64(k.bits - width)
+    let shC = run self.f.constant(k, shift)
+    let up = run self.f.binary(Binary.Shl, val, shC)
+    if isSigned {
+      return run self.f.binary(Binary.AShr, up, shC)
+    }
+    return run self.f.binary(Binary.LShr, up, shC)
+  }
+
+  /// Converts any scalar/pointer/float value to an SSA `i1` flag (`val != 0`).
+  effect fn toBoolFlag(self: &mut Self, val: u64, _srcTy: TypeId, _types: &TypeArena) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if val == none() {
+      return run self.f.flag(false)
+    }
+    let k = self.f.kindOf(val)
+    if k.equals(Kind.flag()) {
+      return val
+    }
+    if k.isFloat() {
+      let z = run self.f.exactConstant(k, 0, 0)
+      return run self.f.compare(Predicate.Une, val, z)
+    }
+    if k.isAddress() {
+      let n = run self.f.null()
+      return run self.f.compare(Predicate.Ne, val, n)
+    }
+    let z = run self.f.constant(k, 0)
+    return run self.f.compare(Predicate.Ne, val, z)
+  }
+
+  /// Loads a scalar or bit-field value from `lv` (aggregates return their address directly).
+  effect fn loadLValue(self: &mut Self, lv: LValue, types: &TypeArena) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if isAggregateType(types, lv.ty) {
+      return lv.addr
+    }
+    if lv.isBitField && lv.bitWidth > 0 {
+      let unitBytes = if lv.storageUnitBytes == 0 { 4 } else { lv.storageUnitBytes }
+      let unitBits = u32.toUsize(unitBytes) * 8
+      let unitKind = Kind.integer(unitBits)
+      let raw = run emitLoad(&mut self.f, unitKind, lv.addr, 0, usize.ONE, lv.isVolatile)
+      let shiftRight = u32.toU64(lv.bitOffsetInUnit)
+      let shifted = if shiftRight > 0 {
+        let sC = run self.f.constant(unitKind, shiftRight)
+        run self.f.binary(Binary.LShr, raw, sC)
+      } else {
+        raw
+      }
+      let dstKind = cTypeToSsaKind(types, lv.ty, &self.target)
+      let resized = if dstKind.bits < unitKind.bits {
+        run self.f.cast(Cast.Trunc, shifted, dstKind)
+      } else if dstKind.bits > unitKind.bits {
+        run self.f.cast(Cast.ZExt, shifted, dstKind)
+      } else {
+        shifted
+      }
+      return run SsaLowerer.maskBitInt(&mut self.*, resized, u32.toUsize(lv.bitWidth), lv.isSignedField)
+    }
+    let k = cTypeToSsaKind(types, lv.ty, &self.target)
+    if k.isUnit() { return none() }
+    let align = (run SsaLowerer.layoutOf(&self.*, types, lv.ty)).align
+    return run emitLoad(&mut self.f, k, lv.addr, 0, u64.toUsize(align), lv.isVolatile)
+  }
+
+  /// Stores `val` into `lv` (handling aggregate `copyBytes`, bit-field read-modify-write masking,
+  /// and volatile stores!).
+  effect fn storeLValue(self: &mut Self, lv: LValue, val: u64, valTy: TypeId, types: &TypeArena) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if isAggregateType(types, lv.ty) {
+      let sz = (run SsaLowerer.layoutOf(&self.*, types, lv.ty)).size
+      run self.f.copyBytes(lv.addr, val, sz)
+      return lv.addr
+    }
+    let converted = run SsaLowerer.convertValue(&mut self.*, val, valTy, lv.ty, types)
+    if lv.isBitField && lv.bitWidth > 0 {
+      let unitBytes = if lv.storageUnitBytes == 0 { 4 } else { lv.storageUnitBytes }
+      let unitBits = u32.toUsize(unitBytes) * 8
+      let unitKind = Kind.integer(unitBits)
+      let cur = run emitLoad(&mut self.f, unitKind, lv.addr, 0, usize.ONE, lv.isVolatile)
+      let cKind = self.f.kindOf(converted)
+      let wideVal = if cKind.bits < unitKind.bits {
+        run self.f.cast(Cast.ZExt, converted, unitKind)
+      } else if cKind.bits > unitKind.bits {
+        run self.f.cast(Cast.Trunc, converted, unitKind)
+      } else {
+        converted
+      }
+      let fieldMaskBits: u64 = if lv.bitWidth >= 64 {
+        u64.MAX
+      } else {
+        u64.shiftLeft(1, u32.toU64(lv.bitWidth)) - 1
+      }
+      let shift = u32.toU64(lv.bitOffsetInUnit)
+      let maskC = run self.f.constant(unitKind, fieldMaskBits)
+      let maskedVal = run self.f.binary(Binary.And, wideVal, maskC)
+      let positionedVal = if shift > 0 {
+        let sC = run self.f.constant(unitKind, shift)
+        run self.f.binary(Binary.Shl, maskedVal, sC)
+      } else {
+        maskedVal
+      }
+      let shiftedMask = u64.shiftLeft(fieldMaskBits, shift)
+      let clearMaskC = run self.f.constant(unitKind, u64.bitNot(shiftedMask))
+      let cleared = run self.f.binary(Binary.And, cur, clearMaskC)
+      let merged = run self.f.binary(Binary.Or, cleared, positionedVal)
+      run emitStore(&mut self.f, merged, lv.addr, 0, usize.ONE, lv.isVolatile)
+      // Return the truncated/sign-extended stored bit-field value per C 6.5.16!
+      return run SsaLowerer.maskBitInt(&mut self.*, converted, u32.toUsize(lv.bitWidth), lv.isSignedField)
+    }
+    let align = (run SsaLowerer.layoutOf(&self.*, types, lv.ty)).align
+    run emitStore(&mut self.f, converted, lv.addr, 0, u64.toUsize(align), lv.isVolatile)
+    return converted
+  }
+
+  /// Lowers a `TypedExpr` as an LValue (returns its address + optional bit-field metadata).
+  effect fn lowerLValue(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> LValue
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ex = body.typed.getExpr(exprId)
+    let isVol = isVolatileType(&session.types, ex.ty)
+
+    match ex.kind {
+      ExprKind.DeclRef => {
+        if ex.declScopeDepth > 0 && ex.declId != NO_DECL {
+          let lid = u32.toUsize(ex.declId)
+          if lid < List<LocalDecl>.length(&body.localDecls) {
+            let ld = List<LocalDecl>.get(&body.localDecls, lid)
+            if ld.isExtern {
+              let sp = IdentTable.spelling(idents, ld.name)
+              let isTls = u32.bitAnd(ld.storageClass, SC_THREAD_LOCAL) != 0
+              let addr = run self.f.symbolAddress(sp, 0, isTls)
+              return plainLValue(addr, ex.ty, isVol)
+            }
+            let addr = List<u64>.get(&self.localAddrs, lid)
+            return plainLValue(addr, ex.ty, isVol)
+          }
+        }
+        // File-scope object or function!
+        let sp = IdentTable.spelling(idents, ex.symIdent)
+        let mut isTls = false
+        if ex.declId != NO_DECL && u32.toUsize(ex.declId) < unitDecls.length {
+          isTls = u32.bitAnd(unitDecls[u32.toUsize(ex.declId)].storageClass, SC_THREAD_LOCAL) != 0
+        }
+        let addr = run self.f.symbolAddress(sp, 0, isTls)
+        return plainLValue(addr, ex.ty, isVol)
+      }
+      ExprKind.StringLit => {
+        let raw = Slice.view<u8>(
+          Bytes.asSlice(&body.typed.stringData),
+          u32.toUsize(ex.stringDataStart),
+          u32.toUsize(ex.stringDataLen),
+        )
+        let sym = run LD.internStringLiteral(&mut self.localObjects, raw, ex.stringUnitWidth)
+        let addr = run self.f.definedSymbolAddress(Bytes.asSlice(&sym), 0, false)
+        return plainLValue(addr, ex.ty, false)
+      }
+      ExprKind.FuncName => {
+        if Bytes.length(&self.funcNameSym) == usize.ZERO {
+          self.funcNameSym = run LD.emitFuncNameObject(&mut self.localObjects, IdentTable.spelling(idents, self.funcName))
+        }
+        let addr = run self.f.definedSymbolAddress(Bytes.asSlice(&self.funcNameSym), 0, false)
+        return plainLValue(addr, ex.ty, false)
+      }
+      ExprKind.UnaryOp => {
+        if ex.unaryOp == UnaryOpKind.Deref && ex.lhs != NO_EXPR {
+          let ptr = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+          return plainLValue(ptr, ex.ty, isVol)
+        }
+        let nullP = run self.f.null()
+        return plainLValue(nullP, ex.ty, isVol)
+      }
+      ExprKind.Subscript => {
+        let baseEx = body.typed.getExpr(ex.lhs)
+        let baseIsPtrOrArr = session.types.isPointer(baseEx.ty)
+          || session.types.node(session.types.unqualified(baseEx.ty)).kind == TypeKind.Array
+        let ptrExprId = if baseIsPtrOrArr { ex.lhs } else { ex.rhs }
+        let intExprId = if baseIsPtrOrArr { ex.rhs } else { ex.lhs }
+        let ptrVal = run SsaLowerer.lowerExpr(&mut self.*, ptrExprId, body, unitDecls, session, embedPool, idents)
+        let idxVal = run SsaLowerer.lowerExpr(&mut self.*, intExprId, body, unitDecls, session, embedPool, idents)
+        let idxEx2 = body.typed.getExpr(intExprId)
+        let idxWord = run SsaLowerer.convertValue(&mut self.*, idxVal, idxEx2.ty, session.types.scalar(ScalarKind.Long), &session.types)
+        let elemSz = (run SsaLowerer.layoutOf(&self.*, &session.types, ex.ty)).size
+        let byteOff = if elemSz == 1 {
+          idxWord
+        } else {
+          let strideC = run self.f.word(elemSz)
+          run self.f.binary(Binary.Mul, idxWord, strideC)
+        }
+        let addr = run self.f.indexed(ptrVal, byteOff)
+        return plainLValue(addr, ex.ty, isVol)
+      }
+      ExprKind.MemberAccess => {
+        let baseEx = body.typed.getExpr(ex.lhs)
+        let baseAddr = if ex.isArrow {
+          run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        } else {
+          let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+          lv.addr
+        }
+        let recTy = if ex.isArrow {
+          let pNode = session.types.node(session.types.unqualified(baseEx.ty))
+          session.types.unqualified(pNode.inner)
+        } else {
+          session.types.unqualified(baseEx.ty)
+        }
+        let recNode = session.types.node(recTy)
+        if recNode.kind == TypeKind.Tag {
+          if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(&session.types, recNode.tag, &self.target) {
+            let flays = List<FieldLayout>.asSlice(&rlay.fields)
+            let fi = u32.toUsize(ex.fieldIndex)
+            if fi < flays.length {
+              let fl = flays[fi]
+              if fl.isBitField && fl.bitWidth > 0 {
+                // Compute byte-aligned storage unit base and bit offset inside that unit.
+                let unitBytes = if fl.storageUnitBytes == 0 { 4 } else { fl.storageUnitBytes }
+                let unitBits = u32.toU64(unitBytes) * 8
+                let unitByteOff = (fl.bitOffset / unitBits) * u32.toU64(unitBytes)
+                let bitInUnit = u64.toU32(fl.bitOffset % unitBits)
+                let addr = if unitByteOff == 0 { baseAddr } else { run self.f.offset(baseAddr, unitByteOff) }
+                return LValue {
+                  addr: addr,
+                  ty: ex.ty,
+                  isVolatile: isVol || isVolatileType(&session.types, recTy),
+                  isBitField: true,
+                  bitOffsetInUnit: bitInUnit,
+                  bitWidth: fl.bitWidth,
+                  storageUnitBytes: unitBytes,
+                  isSignedField: isSignedCType(&session.types, ex.ty, &self.target),
+                }
+              }
+              let addr = if fl.byteOffset == 0 { baseAddr } else { run self.f.offset(baseAddr, fl.byteOffset) }
+              return plainLValue(addr, ex.ty, isVol || isVolatileType(&session.types, recTy))
+            }
+          }
+        }
+        return plainLValue(baseAddr, ex.ty, isVol)
+      }
+      ExprKind.CompoundLit => {
+        let lay = run SsaLowerer.layoutOf(&self.*, &session.types, ex.ty)
+        let sz = lay.size
+        let al = lay.align
+        let slotAddr = run self.f.slotOf(sz, al)
+        run self.f.fill(slotAddr, 0, sz)
+        if ex.lhs != NO_INIT {
+          run SsaLowerer.emitRuntimeInit(&mut self.*, slotAddr, ex.ty, ex.lhs, body, unitDecls, session, embedPool, idents)
+        }
+        return plainLValue(slotAddr, ex.ty, isVol)
+      }
+      ExprKind.GenericSelection => {
+        if ex.lhs != NO_EXPR {
+          return run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        }
+        let nullP = run self.f.null()
+        return plainLValue(nullP, ex.ty, isVol)
+      }
+      _ => {
+        // Fallback: materialize rvalue into a temp slot (e.g. struct-returning call `.field`).
+        let v = run SsaLowerer.lowerExpr(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+        if isAggregateType(&session.types, ex.ty) {
+          return plainLValue(v, ex.ty, isVol)
+        }
+        let lay = run SsaLowerer.layoutOf(&self.*, &session.types, ex.ty)
+        let sz = lay.size
+        let al = lay.align
+        let slot = run self.f.slotOf(sz, al)
+        if v != none() {
+          run self.f.store(v, slot, 0, u64.toUsize(al))
+        }
+        return plainLValue(slot, ex.ty, isVol)
+      }
+    }
+  }
+
+  /// Evaluates a C expression into an SSA value (for scalars/pointers) or an object address (for
+  /// aggregates & decayed arrays/functions).
+  effect fn lowerExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if exprId == NO_EXPR {
+      return none()
+    }
+    let ex = body.typed.getExpr(exprId)
+    let uqTy = session.types.unqualified(ex.ty)
+
+    match ex.kind {
+      ExprKind.IntLit | ExprKind.CharLit | ExprKind.BoolLit | ExprKind.EnumConstRef => {
+        let k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        if ex.constValIdx != NO_CONST {
+          match &session.getConstVal(ex.constValIdx).* {
+            ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+              let lo = if isSigned { signedVal.lo } else { unsignedVal.lo }
+              let hi = if isSigned { signedVal.hi } else { unsignedVal.hi }
+              if k.bits > 64 {
+                return run self.f.wideConstant(lo, hi)
+              }
+              return run self.f.constant(k, lo)
+            }
+            _ => {}
+          }
+        }
+        return run self.f.constant(k, 0)
+      }
+      ExprKind.FloatLit => {
+        let k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        if ex.constValIdx != NO_CONST {
+          match &session.getConstVal(ex.constValIdx).* {
+            ConstVal.Float { bits, isFloat32, .. } => {
+              if k.bits == 32 {
+                let b32 = if isFloat32 { bits } else {
+                  let d = run self.f.exactConstant(Kind.float(64), bits, 0)
+                  return run self.f.cast(Cast.FPTrunc, d, Kind.float(32))
+                }
+                return run self.f.exactConstant(Kind.float(32), b32, 0)
+              }
+              return run self.f.exactConstant(Kind.float(64), bits, 0)
+            }
+            _ => {}
+          }
+        }
+        return run self.f.exactConstant(k, 0, 0)
+      }
+      ExprKind.NullPtrLit => {
+        return run self.f.null()
+      }
+      ExprKind.StringLit | ExprKind.FuncName => {
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+        return lv.addr
+      }
+      ExprKind.SizeofType | ExprKind.AlignofType => {
+        let k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        if ex.constValIdx != NO_CONST {
+          match &session.getConstVal(ex.constValIdx).* {
+            ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+              return run self.f.constant(k, if isSigned { signedVal.lo } else { unsignedVal.lo })
+            }
+            _ => {}
+          }
+        }
+        return run self.f.constant(k, 0)
+      }
+      ExprKind.SizeofExpr => {
+        let k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        // Runtime VLA `sizeof(vla)` (`TY-17`)!
+        if ex.lhs != NO_EXPR {
+          let inner = body.typed.getExpr(ex.lhs)
+          if inner.kind == ExprKind.DeclRef && inner.declScopeDepth > 0 && inner.declId != NO_DECL {
+            let lid = u32.toUsize(inner.declId)
+            if lid < List<u64>.length(&self.vlaByteSizes) {
+              let vsz = List<u64>.get(&self.vlaByteSizes, lid)
+              if vsz != none() {
+                return run SsaLowerer.convertValue(&mut self.*, vsz, session.types.scalar(ScalarKind.UnsignedLong), uqTy, &session.types)
+              }
+            }
+          }
+        }
+        if ex.constValIdx != NO_CONST {
+          match &session.getConstVal(ex.constValIdx).* {
+            ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+              return run self.f.constant(k, if isSigned { signedVal.lo } else { unsignedVal.lo })
+            }
+            _ => {}
+          }
+        }
+        return run self.f.constant(k, 0)
+      }
+      ExprKind.DeclRef => {
+        // Array or function designator decays to its address!
+        let node = session.types.node(uqTy)
+        if node.kind == TypeKind.Array || node.kind == TypeKind.Function {
+          let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+          return lv.addr
+        }
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+        return run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+      }
+      ExprKind.Subscript | ExprKind.MemberAccess => {
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+        if session.types.node(uqTy).kind == TypeKind.Array {
+          return lv.addr
+        }
+        return run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+      }
+      ExprKind.CompoundLit => {
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+        if isAggregateType(&session.types, uqTy) {
+          return lv.addr
+        }
+        return run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+      }
+      ExprKind.GenericSelection => {
+        if ex.lhs != NO_EXPR {
+          return run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        }
+        return none()
+      }
+      ExprKind.Cast => {
+        let inner = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let innerEx = body.typed.getExpr(ex.lhs)
+        return run SsaLowerer.convertValue(&mut self.*, inner, innerEx.ty, ex.ty, &session.types)
+      }
+      ExprKind.UnaryOp => {
+        return run SsaLowerer.lowerUnaryOp(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.BinaryOp => {
+        return run SsaLowerer.lowerBinaryOp(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.Conditional => {
+        return run SsaLowerer.lowerConditional(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.Call => {
+        return run SsaLowerer.lowerCall(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.VaStart => {
+        let apLv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        run self.f.vaStart(apLv.addr)
+        return none()
+      }
+      ExprKind.VaEnd => {
+        let apLv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        run self.f.vaEnd(apLv.addr)
+        return none()
+      }
+      ExprKind.VaCopy => {
+        let dstLv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let srcLv = run SsaLowerer.lowerLValue(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+        run self.f.copyBytes(dstLv.addr, srcLv.addr, self.ptrBytes)
+        return none()
+      }
+      ExprKind.VaArg => {
+        return run SsaLowerer.lowerVaArg(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.Error => {
+        let k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        if k.isUnit() { return none() }
+        return run self.f.constant(k, 0)
+      }
+    }
+  }
+
+  /// Lowers `va_arg(ap, T)` for Darwin ARM64 (`va_list` is `char *` stepping across 8-byte-aligned
+  /// variadic stack slots; aligns up for 16-byte types, copies structs/scalars cleanly).
+  effect fn lowerVaArg(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let apLv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+    let argTy = TypeId { index: ex.extra }
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, argTy)
+    let sz = lay.size
+    let al = lay.align
+    let slotAlign = maxU64(8, al)
+    let stepBytes = alignUpU64(sz, 8)
+
+    let ptrKind = Kind.address(self.ptrBits)
+    let curPtr = run self.f.load(ptrKind, apLv.addr, 0, u64.toUsize(self.ptrBytes))
+    let alignedPtr = if slotAlign > 8 {
+      let curWord = run self.f.cast(Cast.PtrToInt, curPtr, Kind.integer(self.ptrBits))
+      let addC = run self.f.word(slotAlign - 1)
+      let maskC = run self.f.word(u64.bitNot(slotAlign - 1))
+      let bumped = run self.f.binary(Binary.Add, curWord, addC)
+      let alignedWord = run self.f.binary(Binary.And, bumped, maskC)
+      run self.f.cast(Cast.IntToPtr, alignedWord, ptrKind)
+    } else {
+      curPtr
+    }
+    let nextPtr = run self.f.offset(alignedPtr, stepBytes)
+    run self.f.store(nextPtr, apLv.addr, 0, u64.toUsize(self.ptrBytes))
+
+    if isAggregateType(&session.types, argTy) {
+      let tmp = run self.f.slotOf(sz, al)
+      run self.f.copyBytes(tmp, alignedPtr, sz)
+      return tmp
+    }
+    let k = cTypeToSsaKind(&session.types, argTy, &self.target)
+    return run self.f.load(k, alignedPtr, 0, u64.toUsize(al))
+  }
+
+  effect fn lowerUnaryOp(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    match ex.unaryOp {
+      UnaryOpKind.AddrOf => {
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        return lv.addr
+      }
+      UnaryOpKind.Deref => {
+        let ptr = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        if isAggregateType(&session.types, ex.ty) || session.types.isFunction(ex.ty) {
+          return ptr
+        }
+        return run SsaLowerer.loadLValue(&mut self.*, plainLValue(ptr, ex.ty, isVolatileType(&session.types, ex.ty)), &session.types)
+      }
+      UnaryOpKind.Plus => {
+        let v = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let srcEx = body.typed.getExpr(ex.lhs)
+        return run SsaLowerer.convertValue(&mut self.*, v, srcEx.ty, ex.ty, &session.types)
+      }
+      UnaryOpKind.Minus => {
+        let v = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let srcEx = body.typed.getExpr(ex.lhs)
+        let conv = run SsaLowerer.convertValue(&mut self.*, v, srcEx.ty, ex.ty, &session.types)
+        if isFloatCType(&session.types, ex.ty) {
+          return run self.f.negate(conv)
+        }
+        let k = self.f.kindOf(conv)
+        let z = run self.f.constant(k, 0)
+        return run self.f.binary(Binary.Sub, z, conv)
+      }
+      UnaryOpKind.BitNot => {
+        let v = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let srcEx = body.typed.getExpr(ex.lhs)
+        let conv = run SsaLowerer.convertValue(&mut self.*, v, srcEx.ty, ex.ty, &session.types)
+        let k = self.f.kindOf(conv)
+        let allOnes = if k.bits > 64 {
+          run self.f.wideConstant(u64.MAX, u64.MAX)
+        } else {
+          run self.f.constant(k, u64.MAX)
+        }
+        return run self.f.binary(Binary.Xor, conv, allOnes)
+      }
+      UnaryOpKind.LogNot => {
+        let v = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let srcEx = body.typed.getExpr(ex.lhs)
+        let flag = run SsaLowerer.toBoolFlag(&mut self.*, v, srcEx.ty, &session.types)
+        let oneF = run self.f.flag(true)
+        let inv = run self.f.binary(Binary.Xor, flag, oneF)
+        return run self.f.cast(Cast.ZExt, inv, Kind.integer(32))
+      }
+      UnaryOpKind.PreInc | UnaryOpKind.PreDec | UnaryOpKind.PostInc | UnaryOpKind.PostDec => {
+        let isInc = ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PostInc
+        let isPre = ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PreDec
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        let oldVal = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+        let newVal = if session.types.isPointer(lv.ty) {
+          let pNode = session.types.node(session.types.unqualified(lv.ty))
+          let stride = (run SsaLowerer.layoutOf(&self.*, &session.types, pNode.inner)).size
+          let delta = if isInc { stride } else { u64.wrappingSubtract(0, stride) }
+          run self.f.offset(oldVal, delta)
+        } else if isFloatCType(&session.types, lv.ty) {
+          let k = self.f.kindOf(oldVal)
+          let oneBits: u64 = if k.bits == 32 { 0x3F800000 } else { 0x3FF0000000000000 }
+          let oneC = run self.f.exactConstant(k, oneBits, 0)
+          run self.f.binary(if isInc { Binary.Add } else { Binary.Sub }, oldVal, oneC)
+        } else if isBoolCType(&session.types, lv.ty) {
+          if isInc {
+            run self.f.integer(8, 1)
+          } else {
+            let fl = run SsaLowerer.toBoolFlag(&mut self.*, oldVal, lv.ty, &session.types)
+            let tFlag = run self.f.flag(true)
+            let inv = run self.f.binary(Binary.Xor, fl, tFlag)
+            run self.f.cast(Cast.ZExt, inv, Kind.integer(8))
+          }
+        } else {
+          let k = self.f.kindOf(oldVal)
+          let oneC = run self.f.constant(k, 1)
+          run self.f.binary(if isInc { Binary.Add } else { Binary.Sub }, oldVal, oneC)
+        }
+        let stored = run SsaLowerer.storeLValue(&mut self.*, lv, newVal, lv.ty, &session.types)
+        return if isPre { stored } else { oldVal }
+      }
+    }
+  }
+
+  /// Performs one arithmetic/bitwise binary op on already-converted operands of type `opTy`.
+  effect fn applyBinOp(
+    self: &mut Self,
+    op: BinaryOpKind,
+    lhsVal: u64,
+    rhsVal: u64,
+    opTy: TypeId,
+    types: &TypeArena,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let isFlt = isFloatCType(types, opTy)
+    let isSig = isSignedCType(types, opTy, &self.target)
+    return match op {
+      BinaryOpKind.Add | BinaryOpKind.AddAssign => run self.f.binary(Binary.Add, lhsVal, rhsVal)
+      BinaryOpKind.Sub | BinaryOpKind.SubAssign => run self.f.binary(Binary.Sub, lhsVal, rhsVal)
+      BinaryOpKind.Mul | BinaryOpKind.MulAssign => run self.f.binary(Binary.Mul, lhsVal, rhsVal)
+      BinaryOpKind.Div | BinaryOpKind.DivAssign => run self.f.binary(if isFlt || isSig { Binary.SDiv } else { Binary.UDiv }, lhsVal, rhsVal)
+      BinaryOpKind.Mod | BinaryOpKind.ModAssign => run self.f.binary(if isSig { Binary.SRem } else { Binary.URem }, lhsVal, rhsVal)
+      BinaryOpKind.BitAnd | BinaryOpKind.AndAssign => run self.f.binary(Binary.And, lhsVal, rhsVal)
+      BinaryOpKind.BitXor | BinaryOpKind.XorAssign => run self.f.binary(Binary.Xor, lhsVal, rhsVal)
+      BinaryOpKind.BitOr | BinaryOpKind.OrAssign => run self.f.binary(Binary.Or, lhsVal, rhsVal)
+      BinaryOpKind.Shl | BinaryOpKind.ShlAssign => run self.f.binary(Binary.Shl, lhsVal, rhsVal)
+      BinaryOpKind.Shr | BinaryOpKind.ShrAssign => run self.f.binary(if isSig { Binary.AShr } else { Binary.LShr }, lhsVal, rhsVal)
+      _ => lhsVal
+    }
+  }
+
+  effect fn lowerBinaryOp(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    // 1. Comma operator: evaluate LHS for side effects, yield RHS.
+    if ex.binaryOp == BinaryOpKind.Comma {
+      drop run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+      return run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+    }
+
+    // 2. Short-circuit `&&` and `||` (`EX-13`, `EX-14`).
+    if ex.binaryOp == BinaryOpKind.LogAnd || ex.binaryOp == BinaryOpKind.LogOr {
+      let isAnd = ex.binaryOp == BinaryOpKind.LogAnd
+      let rhsBlk = run self.f.newBlock()
+      let mergeBlk = run self.f.newBlock()
+      let resParam = run self.f.addParameter(mergeBlk, Kind.integer(32))
+      let lhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+      let lhsFlag = run SsaLowerer.toBoolFlag(&mut self.*, lhsV, body.typed.getExpr(ex.lhs).ty, &session.types)
+      let shortVal = run self.f.integer(32, if isAnd { 0 } else { 1 })
+      let shortArgs = [shortVal]
+      if isAnd {
+        run self.f.branchWith(lhsFlag, rhsBlk, &[], mergeBlk, &shortArgs)
+      } else {
+        run self.f.branchWith(lhsFlag, mergeBlk, &shortArgs, rhsBlk, &[])
+      }
+      self.f.startBlock(rhsBlk)
+      let rhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+      let rhsFlag = run SsaLowerer.toBoolFlag(&mut self.*, rhsV, body.typed.getExpr(ex.rhs).ty, &session.types)
+      let rhsI32 = run self.f.cast(Cast.ZExt, rhsFlag, Kind.integer(32))
+      let rhsArgs = [rhsI32]
+      run self.f.jumpWith(mergeBlk, &rhsArgs)
+      self.f.startBlock(mergeBlk)
+      return resParam
+    }
+
+    // 3. Simple assignment `lhs = rhs` (`EX-16`).
+    if ex.binaryOp == BinaryOpKind.Assign {
+      let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+      let rhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+      let rhsEx = body.typed.getExpr(ex.rhs)
+      return run SsaLowerer.storeLValue(&mut self.*, lv, rhsV, rhsEx.ty, &session.types)
+    }
+
+    // 4. Compound assignment `lhs op= rhs` with SINGLE evaluation of LHS address (`EX-16`)!
+    let isCompound = match ex.binaryOp {
+      BinaryOpKind.MulAssign | BinaryOpKind.DivAssign | BinaryOpKind.ModAssign
+      | BinaryOpKind.AddAssign | BinaryOpKind.SubAssign
+      | BinaryOpKind.ShlAssign | BinaryOpKind.ShrAssign
+      | BinaryOpKind.AndAssign | BinaryOpKind.XorAssign | BinaryOpKind.OrAssign => true
+      _ => false
+    }
+    if isCompound {
+      let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+      let lhsCur = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+      let rhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+      let rhsEx = body.typed.getExpr(ex.rhs)
+      if session.types.isPointer(lv.ty)
+        && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign) {
+        let pNode = session.types.node(session.types.unqualified(lv.ty))
+        let stride = (run SsaLowerer.layoutOf(&self.*, &session.types, pNode.inner)).size
+        let idxW = run SsaLowerer.convertValue(&mut self.*, rhsV, rhsEx.ty, session.types.scalar(ScalarKind.Long), &session.types)
+        let strideC = run self.f.word(stride)
+        let scaled = if stride == 1 { idxW } else { run self.f.binary(Binary.Mul, idxW, strideC) }
+        let zeroW = run self.f.word(0)
+        let delta = if ex.binaryOp == BinaryOpKind.AddAssign { scaled } else { run self.f.binary(Binary.Sub, zeroW, scaled) }
+        let nextP = run self.f.indexed(lhsCur, delta)
+        return run SsaLowerer.storeLValue(&mut self.*, lv, nextP, lv.ty, &session.types)
+      }
+      // Compute common arithmetic type for the operation.
+      let opTy = if ex.binaryOp == BinaryOpKind.ShlAssign || ex.binaryOp == BinaryOpKind.ShrAssign {
+        if scalarBitWidth(&session.types, lv.ty, &self.target) < 32 { session.types.intType() } else { lv.ty }
+      } else {
+        SsaLowerer.commonArithType(&self.*, lv.ty, rhsEx.ty, &session.types)
+      }
+      let lConv = run SsaLowerer.convertValue(&mut self.*, lhsCur, lv.ty, opTy, &session.types)
+      let rConv = run SsaLowerer.convertValue(&mut self.*, rhsV, rhsEx.ty, opTy, &session.types)
+      let computed = run SsaLowerer.applyBinOp(&mut self.*, ex.binaryOp, lConv, rConv, opTy, &session.types)
+      return run SsaLowerer.storeLValue(&mut self.*, lv, computed, opTy, &session.types)
+    }
+
+    // 5. Normal binary expressions (pointer arithmetic, comparisons, arithmetic, bitwise, shifts).
+    let lhsEx = body.typed.getExpr(ex.lhs)
+    let rhsEx = body.typed.getExpr(ex.rhs)
+    let lhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+    let rhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+
+    let lhsIsPtr = session.types.isPointer(lhsEx.ty)
+      || session.types.node(session.types.unqualified(lhsEx.ty)).kind == TypeKind.Array
+      || session.types.isFunction(lhsEx.ty)
+    let rhsIsPtr = session.types.isPointer(rhsEx.ty)
+      || session.types.node(session.types.unqualified(rhsEx.ty)).kind == TypeKind.Array
+      || session.types.isFunction(rhsEx.ty)
+
+    // Pointer + int / int + pointer / pointer - int / pointer - pointer (`EX-6`).
+    if ex.binaryOp == BinaryOpKind.Add && (lhsIsPtr || rhsIsPtr) {
+      let pVal = if lhsIsPtr { lhsV } else { rhsV }
+      let pTy = if lhsIsPtr { lhsEx.ty } else { rhsEx.ty }
+      let iVal = if lhsIsPtr { rhsV } else { lhsV }
+      let iTy = if lhsIsPtr { rhsEx.ty } else { lhsEx.ty }
+      let pNode = session.types.node(session.types.unqualified(pTy))
+      let stride = (run SsaLowerer.layoutOf(&self.*, &session.types, pNode.inner)).size
+      let idxW = run SsaLowerer.convertValue(&mut self.*, iVal, iTy, session.types.scalar(ScalarKind.Long), &session.types)
+      let strideC = run self.f.word(stride)
+      let byteOff = if stride == 1 { idxW } else { run self.f.binary(Binary.Mul, idxW, strideC) }
+      return run self.f.indexed(pVal, byteOff)
+    }
+    if ex.binaryOp == BinaryOpKind.Sub && lhsIsPtr && !rhsIsPtr {
+      let pNode = session.types.node(session.types.unqualified(lhsEx.ty))
+      let stride = (run SsaLowerer.layoutOf(&self.*, &session.types, pNode.inner)).size
+      let idxW = run SsaLowerer.convertValue(&mut self.*, rhsV, rhsEx.ty, session.types.scalar(ScalarKind.Long), &session.types)
+      let strideC = run self.f.word(stride)
+      let byteOff = if stride == 1 { idxW } else { run self.f.binary(Binary.Mul, idxW, strideC) }
+      let zeroW = run self.f.word(0)
+      let negOff = run self.f.binary(Binary.Sub, zeroW, byteOff)
+      return run self.f.indexed(lhsV, negOff)
+    }
+    if ex.binaryOp == BinaryOpKind.Sub && lhsIsPtr && rhsIsPtr {
+      let pNode = session.types.node(session.types.unqualified(lhsEx.ty))
+      let stride = (run SsaLowerer.layoutOf(&self.*, &session.types, pNode.inner)).size
+      let wKind = Kind.integer(self.ptrBits)
+      let lInt = run self.f.cast(Cast.PtrToInt, lhsV, wKind)
+      let rInt = run self.f.cast(Cast.PtrToInt, rhsV, wKind)
+      let diff = run self.f.binary(Binary.Sub, lInt, rInt)
+      let strideC = run self.f.word(stride)
+      let elemDiff = if stride <= 1 { diff } else { run self.f.binary(Binary.SDiv, diff, strideC) }
+      return run SsaLowerer.convertValue(&mut self.*, elemDiff, session.types.scalar(ScalarKind.Long), ex.ty, &session.types)
+    }
+
+    // Comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) producing `int` (`0` or `1`).
+    let isCmp = match ex.binaryOp {
+      BinaryOpKind.Lt | BinaryOpKind.Le | BinaryOpKind.Gt | BinaryOpKind.Ge
+      | BinaryOpKind.Eq | BinaryOpKind.Ne => true
+      _ => false
+    }
+    if isCmp {
+      if lhsIsPtr || rhsIsPtr || self.f.kindOf(lhsV).isAddress() || self.f.kindOf(rhsV).isAddress() {
+        let pKind = Kind.address(self.ptrBits)
+        let lp = if self.f.kindOf(lhsV).isAddress() {
+          lhsV
+        } else {
+          let lw = run SsaLowerer.convertValue(&mut self.*, lhsV, lhsEx.ty, session.types.scalar(ScalarKind.UnsignedLong), &session.types)
+          run self.f.cast(Cast.IntToPtr, lw, pKind)
+        }
+        let rp = if self.f.kindOf(rhsV).isAddress() {
+          rhsV
+        } else {
+          let rw = run SsaLowerer.convertValue(&mut self.*, rhsV, rhsEx.ty, session.types.scalar(ScalarKind.UnsignedLong), &session.types)
+          run self.f.cast(Cast.IntToPtr, rw, pKind)
+        }
+        let pred = match ex.binaryOp {
+          BinaryOpKind.Eq => Predicate.Eq
+          BinaryOpKind.Ne => Predicate.Ne
+          BinaryOpKind.Lt => Predicate.Ult
+          BinaryOpKind.Le => Predicate.Ule
+          BinaryOpKind.Gt => Predicate.Ugt
+          BinaryOpKind.Ge => Predicate.Uge
+          _ => Predicate.Eq
+        }
+        let fl = run self.f.compare(pred, lp, rp)
+        return run self.f.cast(Cast.ZExt, fl, Kind.integer(32))
+      }
+      let cmpTy = SsaLowerer.commonArithType(&self.*, lhsEx.ty, rhsEx.ty, &session.types)
+      let lc = run SsaLowerer.convertValue(&mut self.*, lhsV, lhsEx.ty, cmpTy, &session.types)
+      let rc = run SsaLowerer.convertValue(&mut self.*, rhsV, rhsEx.ty, cmpTy, &session.types)
+      let isFlt = isFloatCType(&session.types, cmpTy)
+      let isSig = isSignedCType(&session.types, cmpTy, &self.target)
+      let pred = if isFlt {
+        match ex.binaryOp {
+          BinaryOpKind.Eq => Predicate.Oeq
+          BinaryOpKind.Ne => Predicate.Une
+          BinaryOpKind.Lt => Predicate.Olt
+          BinaryOpKind.Le => Predicate.Ole
+          BinaryOpKind.Gt => Predicate.Ogt
+          BinaryOpKind.Ge => Predicate.Oge
+          _ => Predicate.Oeq
+        }
+      } else if isSig {
+        match ex.binaryOp {
+          BinaryOpKind.Eq => Predicate.Eq
+          BinaryOpKind.Ne => Predicate.Ne
+          BinaryOpKind.Lt => Predicate.Slt
+          BinaryOpKind.Le => Predicate.Sle
+          BinaryOpKind.Gt => Predicate.Sgt
+          BinaryOpKind.Ge => Predicate.Sge
+          _ => Predicate.Eq
+        }
+      } else {
+        match ex.binaryOp {
+          BinaryOpKind.Eq => Predicate.Eq
+          BinaryOpKind.Ne => Predicate.Ne
+          BinaryOpKind.Lt => Predicate.Ult
+          BinaryOpKind.Le => Predicate.Ule
+          BinaryOpKind.Gt => Predicate.Ugt
+          BinaryOpKind.Ge => Predicate.Uge
+          _ => Predicate.Eq
+        }
+      }
+      let fl = run self.f.compare(pred, lc, rc)
+      return run self.f.cast(Cast.ZExt, fl, Kind.integer(32))
+    }
+
+    // Arithmetic / bitwise / shifts (wrapping two's complement per §3.4!).
+    let opTy = if ex.binaryOp == BinaryOpKind.Shl || ex.binaryOp == BinaryOpKind.Shr {
+      ex.ty
+    } else {
+      ex.ty
+    }
+    let lc = run SsaLowerer.convertValue(&mut self.*, lhsV, lhsEx.ty, opTy, &session.types)
+    let rc = run SsaLowerer.convertValue(&mut self.*, rhsV, rhsEx.ty, opTy, &session.types)
+    return run SsaLowerer.applyBinOp(&mut self.*, ex.binaryOp, lc, rc, opTy, &session.types)
+  }
+
+  fn commonArithType(self: &Self, a: TypeId, b: TypeId, types: &TypeArena) -> TypeId {
+    if isFloatCType(types, a) || isFloatCType(types, b) {
+      let wa = scalarBitWidth(types, a, &self.target)
+      let wb = scalarBitWidth(types, b, &self.target)
+      if isFloatCType(types, a) && isFloatCType(types, b) {
+        return if wa >= wb { a } else { b }
+      }
+      return if isFloatCType(types, a) { a } else { b }
+    }
+    let wa = scalarBitWidth(types, a, &self.target)
+    let wb = scalarBitWidth(types, b, &self.target)
+    if wa < 32 && wb < 32 {
+      return types.intType()
+    }
+    if wa > wb { return a }
+    if wb > wa { return b }
+    if !isSignedCType(types, a, &self.target) { return a }
+    return b
+  }
+
+  effect fn lowerConditional(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let thenBlk = run self.f.newBlock()
+    let elseBlk = run self.f.newBlock()
+    let mergeBlk = run self.f.newBlock()
+
+    let isVoid = session.types.isVoid(ex.ty)
+    let isAgg = isAggregateType(&session.types, ex.ty)
+    let resKind = if isVoid { Kind.unit() } else if isAgg { Kind.address(self.ptrBits) } else { cTypeToSsaKind(&session.types, ex.ty, &self.target) }
+    let resParam = if !resKind.isUnit() { run self.f.addParameter(mergeBlk, resKind) } else { none() }
+
+    let condV = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+    let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(ex.lhs).ty, &session.types)
+    run self.f.branchIf(condFlag, thenBlk, elseBlk)
+
+    self.f.startBlock(thenBlk)
+    let tv = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
+    if !resKind.isUnit() {
+      let tConv = if isAgg { tv } else { run SsaLowerer.convertValue(&mut self.*, tv, body.typed.getExpr(ex.rhs).ty, ex.ty, &session.types) }
+      let args = [tConv]
+      run self.f.jumpWith(mergeBlk, &args)
+    } else {
+      run self.f.jump(mergeBlk)
+    }
+
+    self.f.startBlock(elseBlk)
+    let ev = run SsaLowerer.lowerExpr(&mut self.*, ex.extra, body, unitDecls, session, embedPool, idents)
+    if !resKind.isUnit() {
+      let eConv = if isAgg { ev } else { run SsaLowerer.convertValue(&mut self.*, ev, body.typed.getExpr(ex.extra).ty, ex.ty, &session.types) }
+      let args = [eConv]
+      run self.f.jumpWith(mergeBlk, &args)
+    } else {
+      run self.f.jump(mergeBlk)
+    }
+
+    self.f.startBlock(mergeBlk)
+    return resParam
+  }
+
+  /// Lowers a direct or indirect C function call with full `backend.CAbiClassifier` marshalling
+  /// (`sret`, coerced register structs/HFAs, `byval`/indirect structs, narrow extensions, and
+  /// variadic default argument promotions!).
+  effect fn lowerCall(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let calleeEx = body.typed.getExpr(ex.lhs)
+    let calleeNode = session.types.node(session.types.unqualified(calleeEx.ty))
+    let fnTy = if calleeNode.kind == TypeKind.Pointer {
+      session.types.unqualified(calleeNode.inner)
+    } else {
+      session.types.unqualified(calleeEx.ty)
+    }
+    let fnNode = session.types.node(fnTy)
+    let isVariadic = fnNode.kind == TypeKind.Function && fnNode.isVariadic
+    let fixedParamCount = if fnNode.kind == TypeKind.Function { List<TypeId>.length(&fnNode.params) } else { usize.ZERO }
+    let retTy = ex.ty
+
+    // Detect direct call to a known function symbol vs indirect call through function pointer.
+    let mut isDirect = false
+    let mut directSym = Bytes.make()
+    if calleeEx.kind == ExprKind.DeclRef && calleeEx.declKind == DeclKind.Function {
+      isDirect = true
+      directSym = run Bytes.copy(IdentTable.spelling(idents, calleeEx.symIdent))
+    }
+    let calleePtr = if !isDirect {
+      run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+    } else {
+      none()
+    }
+
+    let tObj = self.target.target()
+    let retShape = match run Layout.toAbiShape(&session.types, retTy, &self.target) {
+      Option.Some { value } => move value
+      Option.None => Shape.unit()
+    }
+    let retCls = match run CAbi.classify(&retShape, &tObj, true) {
+      Option.Some { value } => move value
+      Option.None => CAbi.Classification {
+        size: usize.ZERO, alignment: usize.ONE, extension: Extension.None,
+        passing: Passing.Ignore, pieces: List<Piece>.make(), grouped: false,
+        byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Unit, directRegisters: usize.ZERO,
+      }
+    }
+
+    // Collect & classify call arguments.
+    let argStart = u32.toUsize(ex.rhs)
+    let argCount = u32.toUsize(ex.extra)
+    let callArgSlice = List<u32>.asSlice(&body.typed.callArgs)
+
+    let mut argClasses = List<Classification>.make()
+    let mut argTargetTys = List<TypeId>.make()
+    let mut ai = usize.ZERO
+    while ai < argCount {
+      let aExprId = callArgSlice[argStart + ai]
+      let aEx = body.typed.getExpr(aExprId)
+      let mut dstTy = aEx.ty
+      if fnNode.kind == TypeKind.Function && ai < fixedParamCount {
+        dstTy = List<TypeId>.get(&fnNode.params, ai)
+      } else {
+        // Default argument promotions for variadic / unprototyped args (`CV-1`)!
+        let u = session.types.unqualified(aEx.ty)
+        let an = session.types.node(u)
+        if an.kind == TypeKind.Scalar && an.scalar == ScalarKind.Float {
+          dstTy = session.types.scalar(ScalarKind.Double)
+        } else if session.types.isInteger(u) && scalarBitWidth(&session.types, u, &self.target) < 32 {
+          dstTy = session.types.intType()
+        } else if an.kind == TypeKind.Array || an.kind == TypeKind.Function {
+          dstTy = session.types.scalar(ScalarKind.UnsignedLong) // pointer width
+        }
+      }
+      run List<TypeId>.append(&mut argTargetTys, dstTy)
+      let sh = match run Layout.toAbiShape(&session.types, dstTy, &self.target) {
+        Option.Some { value } => move value
+        Option.None => Shape.pointer(u64.toUsize(self.ptrBytes))
+      }
+      let cls = match run CAbi.classify(&sh, &tObj, false) {
+        Option.Some { value } => move value
+        Option.None => CAbi.Classification {
+          size: u64.toUsize(self.ptrBytes), alignment: u64.toUsize(self.ptrBytes), extension: Extension.None,
+          passing: Passing.Direct, pieces: List<Piece>.make(), grouped: false,
+          byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Pointer, directRegisters: usize.ONE,
+        }
+      }
+      run List<Classification>.append(&mut argClasses, move cls)
+      ai = ai + usize.ONE
+    }
+    CAbi.assignArguments(&mut argClasses, &retCls, &tObj)
+
+    // Marshal SSA call arguments & ParameterAbi descriptors!
+    let mut fixedSsaArgs = List<u64>.make()
+    let mut tailSsaArgs = List<u64>.make()
+    let mut paramAbis = List<ParameterAbi>.make()
+
+    // Hidden `sret` pointer goes first when returning an indirect aggregate!
+    let mut sretSlot = none()
+    if retCls.passing == Passing.Indirect {
+      let rLay = run SsaLowerer.layoutOf(&self.*, &session.types, retTy)
+      let rSz = rLay.size
+      let rAl = rLay.align
+      sretSlot = run self.f.slotOf(rSz, rAl)
+      run List<u64>.append(&mut fixedSsaArgs, sretSlot)
+      run List<ParameterAbi>.append(
+        &mut paramAbis,
+        ParameterAbi {
+          extension: AbiExtension.None,
+          byvalSize: 0,
+          byvalAlignment: usize.ZERO,
+          sret: true,
+          groupRemaining: 0,
+          stackAlignment: usize.ZERO,
+        },
+      )
+    }
+
+    ai = usize.ZERO
+    while ai < argCount {
+      let aExprId = callArgSlice[argStart + ai]
+      let aEx = body.typed.getExpr(aExprId)
+      let dstTy = List<TypeId>.get(&argTargetTys, ai)
+      let isTail = isVariadic && ai >= fixedParamCount
+      let rawVal = run SsaLowerer.lowerExpr(&mut self.*, aExprId, body, unitDecls, session, embedPool, idents)
+      let cls = &List<Classification>.asSlice(&argClasses)[ai]
+
+      match cls.passing {
+        Passing.Ignore => {}
+        Passing.Direct => {
+          let conv = if session.types.isPointer(dstTy) || self.f.kindOf(rawVal).isAddress() {
+            if self.f.kindOf(rawVal).isAddress() {
+              rawVal
+            } else {
+              run SsaLowerer.convertValue(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+            }
+          } else {
+            run SsaLowerer.convertValue(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+          }
+          if isTail {
+            run List<u64>.append(&mut tailSsaArgs, conv)
+          } else {
+            run List<u64>.append(&mut fixedSsaArgs, conv)
+          }
+          run List<ParameterAbi>.append(
+            &mut paramAbis,
+            ParameterAbi {
+              extension: toAbiExtension(cls.extension),
+              byvalSize: 0,
+              byvalAlignment: usize.ZERO,
+              sret: false,
+              groupRemaining: 0,
+              stackAlignment: usize.ZERO,
+            },
+          )
+        }
+        Passing.Coerce => {
+          // Load each coerced register piece from the aggregate's address (`rawVal`)!
+          let pieces = List<Piece>.asSlice(&cls.pieces)
+          let mut pi = usize.ZERO
+          while pi < pieces.length {
+            let p = pieces[pi]
+            let pk = pieceToSsaKind(p, self.ptrBits)
+            let pVal = run self.f.load(pk, rawVal, usize.toU64(p.offset), usize.ONE)
+            if isTail {
+              run List<u64>.append(&mut tailSsaArgs, pVal)
+            } else {
+              run List<u64>.append(&mut fixedSsaArgs, pVal)
+            }
+            let grpRem: u8 = if cls.grouped { usize.toU8(pieces.length - pi) } else { 0 }
+            run List<ParameterAbi>.append(
+              &mut paramAbis,
+              ParameterAbi {
+                extension: AbiExtension.None,
+                byvalSize: 0,
+                byvalAlignment: usize.ZERO,
+                sret: false,
+                groupRemaining: grpRem,
+                stackAlignment: if cls.grouped && pi == usize.ZERO { cls.stackAlignment } else { usize.ZERO },
+              },
+            )
+            pi = pi + usize.ONE
+          }
+        }
+        Passing.Indirect => {
+          // Copy aggregate into a fresh caller stack slot (callee may mutate its parameter copy!).
+          let aLay = run SsaLowerer.layoutOf(&self.*, &session.types, dstTy)
+          let aSz = aLay.size
+          let aAl = aLay.align
+          let copySlot = run self.f.slotOf(aSz, aAl)
+          run self.f.copyBytes(copySlot, rawVal, aSz)
+          if isTail {
+            run List<u64>.append(&mut tailSsaArgs, copySlot)
+          } else {
+            run List<u64>.append(&mut fixedSsaArgs, copySlot)
+          }
+          run List<ParameterAbi>.append(
+            &mut paramAbis,
+            ParameterAbi {
+              extension: AbiExtension.None,
+              byvalSize: if cls.byval { aSz } else { 0 },
+              byvalAlignment: if cls.byval { u64.toUsize(aAl) } else { usize.ZERO },
+              sret: false,
+              groupRemaining: 0,
+              stackAlignment: usize.ZERO,
+            },
+          )
+        }
+      }
+      ai = ai + usize.ONE
+    }
+
+    // Determine SSA return result kinds (up to 4 coerced pieces!).
+    let mut r1 = Kind.unit()
+    let mut r2 = Kind.unit()
+    let mut r3 = Kind.unit()
+    let mut r4 = Kind.unit()
+    match retCls.passing {
+      Passing.Direct => {
+        r1 = cTypeToSsaKind(&session.types, retTy, &self.target)
+      }
+      Passing.Coerce => {
+        let ps = List<Piece>.asSlice(&retCls.pieces)
+        if ps.length >= 1 { r1 = pieceToSsaKind(ps[0], self.ptrBits) }
+        if ps.length >= 2 { r2 = pieceToSsaKind(ps[1], self.ptrBits) }
+        if ps.length >= 3 { r3 = pieceToSsaKind(ps[2], self.ptrBits) }
+        if ps.length >= 4 { r4 = pieceToSsaKind(ps[3], self.ptrBits) }
+      }
+      Passing.Indirect | Passing.Ignore => {}
+    }
+
+    let abiIdx = run self.f.addCallAbi(CallingConvention.C, toAbiExtension(retCls.extension), List<ParameterAbi>.asSlice(&paramAbis))
+    let firstRes = if isDirect {
+      if isVariadic {
+        run self.f.callVariadicWithAbi4(
+          Bytes.asSlice(&directSym),
+          List<u64>.asSlice(&fixedSsaArgs),
+          List<u64>.asSlice(&tailSsaArgs),
+          r1, r2, r3, r4, abiIdx,
+        )
+      } else {
+        run self.f.callWithAbi4(
+          Bytes.asSlice(&directSym),
+          List<u64>.asSlice(&fixedSsaArgs),
+          r1, r2, r3, r4, abiIdx,
+        )
+      }
+    } else {
+      let mut allArgs = List<u64>.make()
+      run List<u64>.appendSlice(&mut allArgs, List<u64>.asSlice(&fixedSsaArgs))
+      run List<u64>.appendSlice(&mut allArgs, List<u64>.asSlice(&tailSsaArgs))
+      run emitCallIndirect(
+        &mut self.f,
+        calleePtr,
+        List<u64>.asSlice(&allArgs),
+        if isVariadic { List<u64>.length(&fixedSsaArgs) } else { usize.MAX },
+        r1, r2, r3, r4, abiIdx,
+      )
+    }
+
+    // Reconstruct aggregate return value into a stack slot if coerced or indirect!
+    if retCls.passing == Passing.Indirect {
+      return sretSlot
+    }
+    if retCls.passing == Passing.Coerce {
+      let rLay = run SsaLowerer.layoutOf(&self.*, &session.types, retTy)
+      let rSz = rLay.size
+      let rAl = rLay.align
+      let retSlot = run self.f.slotOf(rSz, rAl)
+      let ps = List<Piece>.asSlice(&retCls.pieces)
+      let mut pi = usize.ZERO
+      while pi < ps.length && pi < 4 {
+        run self.f.store(firstRes + usize.toU64(pi), retSlot, usize.toU64(ps[pi].offset), usize.ONE)
+        pi = pi + usize.ONE
+      }
+      return retSlot
+    }
+    return firstRes
+  }
+
+  /// Emits runtime initialization of object storage at `dstAddr` from `initId`.
+  effect fn emitRuntimeInit(
+    self: &mut Self,
+    dstAddr: u64,
+    ty: TypeId,
+    initId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if initId == NO_INIT { return () }
+    let init = body.typed.getInit(initId)
+    let uq = session.types.unqualified(ty)
+
+    match init.kind {
+      InitKind.Zero | InitKind.Error => {
+        let sz = (run SsaLowerer.layoutOf(&self.*, &session.types, uq)).size
+        run self.f.fill(dstAddr, 0, sz)
+        return ()
+      }
+      InitKind.EmbedRun => {
+        let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+        let rid = u32.toUsize(init.embedRunId)
+        if rid < runs.length {
+          let src = Bytes.asSlice(&runs[rid].bytes)
+          let sym = run LD.internStringLiteral(&mut self.localObjects, src, 1)
+          let symAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&sym), 0, false)
+          run self.f.copyBytes(dstAddr, symAddr, usize.toU64(src.length))
+        }
+        return ()
+      }
+      InitKind.StringLit => {
+        if init.exprId != NO_EXPR {
+          let ex = body.typed.getExpr(init.exprId)
+          let raw = Slice.view<u8>(
+            Bytes.asSlice(&body.typed.stringData),
+            u32.toUsize(ex.stringDataStart),
+            u32.toUsize(ex.stringDataLen),
+          )
+          let sym = run LD.internStringLiteral(&mut self.localObjects, raw, ex.stringUnitWidth)
+          let symAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&sym), 0, false)
+          let sz = (run SsaLowerer.layoutOf(&self.*, &session.types, uq)).size
+          let copyLen = if usize.toU64(raw.length + u32.toUsize(ex.stringUnitWidth)) < sz {
+            usize.toU64(raw.length + u32.toUsize(ex.stringUnitWidth))
+          } else {
+            sz
+          }
+          run self.f.copyBytes(dstAddr, symAddr, copyLen)
+        }
+        return ()
+      }
+      InitKind.Expr => {
+        let v = run SsaLowerer.lowerExpr(&mut self.*, init.exprId, body, unitDecls, session, embedPool, idents)
+        let ex = body.typed.getExpr(init.exprId)
+        drop run SsaLowerer.storeLValue(&mut self.*, plainLValue(dstAddr, uq, false), v, ex.ty, &session.types)
+        return ()
+      }
+      InitKind.Aggregate => {
+        let sz = (run SsaLowerer.layoutOf(&self.*, &session.types, uq)).size
+        run self.f.fill(dstAddr, 0, sz)
+        let node = session.types.node(uq)
+        let items = List<InitItem>.asSlice(&body.typed.initItems)
+        let start = u32.toUsize(init.itemsStart)
+        let len = u32.toUsize(init.itemsLen)
+
+        if node.kind == TypeKind.Array {
+          let elemSz = (run SsaLowerer.layoutOf(&self.*, &session.types, node.inner)).size
+          let mut i = usize.ZERO
+          while i < len && start + i < items.length {
+            let it = items[start + i]
+            let off = u32.toU64(it.index) * elemSz
+            let elemAddr = if off == 0 { dstAddr } else { run self.f.offset(dstAddr, off) }
+            run SsaLowerer.emitRuntimeInit(&mut self.*, elemAddr, node.inner, it.initId, body, unitDecls, session, embedPool, idents)
+            i = i + usize.ONE
+          }
+          return ()
+        }
+        if node.kind == TypeKind.Tag {
+          if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(&session.types, node.tag, &self.target) {
+            let fields = List<FieldSpec>.asSlice(&session.types.tagRecord(node.tag).fields)
+            let flays = List<FieldLayout>.asSlice(&rlay.fields)
+            let mut i = usize.ZERO
+            while i < len && start + i < items.length {
+              let it = items[start + i]
+              let fi = u32.toUsize(it.index)
+              if fi < fields.length && fi < flays.length {
+                let fl = flays[fi]
+                if fl.isBitField && fl.bitWidth > 0 {
+                  let subInit = body.typed.getInit(it.initId)
+                  if subInit.kind == InitKind.Expr && subInit.exprId != NO_EXPR {
+                    let subV = run SsaLowerer.lowerExpr(&mut self.*, subInit.exprId, body, unitDecls, session, embedPool, idents)
+                    let subEx = body.typed.getExpr(subInit.exprId)
+                    let unitBytes = if fl.storageUnitBytes == 0 { 4 } else { fl.storageUnitBytes }
+                    let unitBits = u32.toU64(unitBytes) * 8
+                    let unitByteOff = (fl.bitOffset / unitBits) * u32.toU64(unitBytes)
+                    let bitInUnit = u64.toU32(fl.bitOffset % unitBits)
+                    let bfAddr = if unitByteOff == 0 { dstAddr } else { run self.f.offset(dstAddr, unitByteOff) }
+                    let lv = LValue {
+                      addr: bfAddr,
+                      ty: fields[fi].ty,
+                      isVolatile: false,
+                      isBitField: true,
+                      bitOffsetInUnit: bitInUnit,
+                      bitWidth: fl.bitWidth,
+                      storageUnitBytes: unitBytes,
+                      isSignedField: isSignedCType(&session.types, fields[fi].ty, &self.target),
+                    }
+                    drop run SsaLowerer.storeLValue(&mut self.*, lv, subV, subEx.ty, &session.types)
+                  }
+                } else {
+                  let fAddr = if fl.byteOffset == 0 { dstAddr } else { run self.f.offset(dstAddr, fl.byteOffset) }
+                  run SsaLowerer.emitRuntimeInit(&mut self.*, fAddr, fields[fi].ty, it.initId, body, unitDecls, session, embedPool, idents)
+                }
+              }
+              i = i + usize.ONE
+            }
+          }
+          return ()
+        }
+        return ()
+      }
+    }
+  }
+
+  /// Emits a `return` terminator matching the function's C ABI classification (`Direct`, `Coerce`
+  /// 1..4 pieces, `Indirect` `sret`, or `Ignore`/void).
+  effect fn emitReturn(
+    self: &mut Self,
+    retVal: u64,
+    retValTy: TypeId,
+    types: &TypeArena,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    match self.retClass.passing {
+      Passing.Ignore => {
+        run self.f.ret(none())
+        return ()
+      }
+      Passing.Direct => {
+        if retVal == none() {
+          let k = cTypeToSsaKind(types, self.returnTy, &self.target)
+          let z = if k.isFloat() { run self.f.exactConstant(k, 0, 0) } else if k.isAddress() { run self.f.null() } else { run self.f.constant(k, 0) }
+          run self.f.ret(z)
+          return ()
+        }
+        let retTy = self.returnTy
+        let conv = run SsaLowerer.convertValue(&mut self.*, retVal, retValTy, retTy, types)
+        run self.f.ret(conv)
+        return ()
+      }
+      Passing.Coerce => {
+        let pieces = List<Piece>.asSlice(&self.retClass.pieces)
+        let mut rVals: [u64; 4] = [none(), none(), none(), none()]
+        let mut pi = usize.ZERO
+        while pi < pieces.length && pi < 4 {
+          let p = pieces[pi]
+          let pk = pieceToSsaKind(p, self.ptrBits)
+          rVals[pi] = run self.f.load(pk, retVal, usize.toU64(p.offset), usize.ONE)
+          pi = pi + usize.ONE
+        }
+        if pieces.length == 1 {
+          run self.f.ret(rVals[0])
+        } else if pieces.length == 2 {
+          run self.f.retPair(rVals[0], rVals[1])
+        } else {
+          run self.f.retValues(rVals[0], rVals[1], rVals[2], rVals[3])
+        }
+        return ()
+      }
+      Passing.Indirect => {
+        if retVal != none() && self.sretPtr != none() {
+          let rSz = (run SsaLowerer.layoutOf(&self.*, types, self.returnTy)).size
+          run self.f.copyBytes(self.sretPtr, retVal, rSz)
+        }
+        run self.f.ret(none())
+        return ()
+      }
+    }
+  }
+
+  /// Lowers one `TypedStmt` into SSA blocks/instructions.
+  effect fn lowerStmt(
+    self: &mut Self,
+    stmtId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if stmtId == NO_STMT { return () }
+    let st = List<TypedStmt>.get(&body.stmts, u32.toUsize(stmtId))
+
+    match st.kind {
+      StmtKind.Null | StmtKind.StaticAssert | StmtKind.Fallthrough | StmtKind.Error => {
+        return ()
+      }
+      StmtKind.Expr => {
+        if self.f.isOpen() && st.exprId != NO_EXPR {
+          drop run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+        }
+        return ()
+      }
+      StmtKind.Decl => {
+        if !self.f.isOpen() || st.localDeclIdx == NO_DECL { return () }
+        let lid = u32.toUsize(st.localDeclIdx)
+        let ld = List<LocalDecl>.get(&body.localDecls, lid)
+        if ld.isStaticLocal || ld.isExtern {
+          return ()
+        }
+        if ld.isVla {
+          // Compute runtime VLA total byte size (`CON-4`, `TY-17`) and allocate via `dynamicSlot`!
+          let elemTy = SsaLowerer.vlaElementType(&session.types, ld.ty)
+          let eLay = run SsaLowerer.layoutOf(&self.*, &session.types, elemTy)
+          let elemSz = eLay.size
+          let elemAl = eLay.align
+          let mut totalBytes = run self.f.word(elemSz)
+          let vDims = List<u32>.asSlice(&body.vlaDimExprs)
+          let mut di: u32 = 0
+          while di < ld.vlaDimsLen {
+            let dimExprId = vDims[u32.toUsize(ld.vlaDimsStart + di)]
+            let dimVal = run SsaLowerer.lowerExpr(&mut self.*, dimExprId, body, unitDecls, session, embedPool, idents)
+            let dimW = run SsaLowerer.convertValue(&mut self.*, dimVal, body.typed.getExpr(dimExprId).ty, session.types.scalar(ScalarKind.UnsignedLong), &session.types)
+            totalBytes = run self.f.binary(Binary.Mul, totalBytes, dimW)
+            di = di + 1
+          }
+          let align = maxU64(elemAl, u32.toU64(ld.alignasBytes))
+          let vlaPtr = run self.f.dynamicSlot(totalBytes, align)
+          List<u64>.set(&mut self.localAddrs, lid, vlaPtr)
+          List<u64>.set(&mut self.vlaByteSizes, lid, totalBytes)
+          // `IN-5`: empty `{}` initializer on a VLA zero-fills all `totalBytes`!
+          if ld.initId != NO_INIT {
+            let zero8 = run self.f.integer(8, 0)
+            run self.f.fillCounted(vlaPtr, zero8, totalBytes)
+          }
+          return ()
+        }
+        let slotAddr = List<u64>.get(&self.localAddrs, lid)
+        if ld.initId != NO_INIT {
+          run SsaLowerer.emitRuntimeInit(&mut self.*, slotAddr, ld.ty, ld.initId, body, unitDecls, session, embedPool, idents)
+        }
+        return ()
+      }
+      StmtKind.Compound => {
+        let savedSp = if st.hasVla && self.f.isOpen() {
+          run emitStackSave(&mut self.f)
+        } else {
+          none()
+        }
+        let children = List<u32>.asSlice(&body.stmtChildren)
+        let start = u32.toUsize(st.childrenStart)
+        let len = u32.toUsize(st.childrenLen)
+        let mut i = usize.ZERO
+        while i < len && start + i < children.length {
+          run SsaLowerer.lowerStmt(&mut self.*, children[start + i], body, unitDecls, session, embedPool, idents)
+          i = i + usize.ONE
+        }
+        if st.hasVla && self.f.isOpen() && savedSp != none() {
+          run emitStackRestore(&mut self.f, savedSp)
+        }
+        return ()
+      }
+      StmtKind.Label | StmtKind.Case | StmtKind.Default => {
+        if st.labelId != NO_LABEL {
+          let targetBlk = List<usize>.get(&self.labelBlocks, u32.toUsize(st.labelId))
+          if self.f.isOpen() {
+            run self.f.jump(targetBlk)
+          }
+          self.f.startBlock(targetBlk)
+        }
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        return ()
+      }
+      StmtKind.Goto => {
+        if self.f.isOpen() && st.labelId != NO_LABEL {
+          let targetBlk = List<usize>.get(&self.labelBlocks, u32.toUsize(st.labelId))
+          run self.f.jump(targetBlk)
+        }
+        return ()
+      }
+      StmtKind.Break => {
+        if self.f.isOpen() && List<usize>.length(&self.breakTargets) > usize.ZERO {
+          let dst = List<usize>.get(&self.breakTargets, List<usize>.length(&self.breakTargets) - usize.ONE)
+          run self.f.jump(dst)
+        }
+        return ()
+      }
+      StmtKind.Continue => {
+        if self.f.isOpen() && List<usize>.length(&self.continueTargets) > usize.ZERO {
+          let dst = List<usize>.get(&self.continueTargets, List<usize>.length(&self.continueTargets) - usize.ONE)
+          run self.f.jump(dst)
+        }
+        return ()
+      }
+      StmtKind.Return => {
+        if !self.f.isOpen() { return () }
+        if st.exprId != NO_EXPR {
+          let rv = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+          let rEx = body.typed.getExpr(st.exprId)
+          run SsaLowerer.emitReturn(&mut self.*, rv, rEx.ty, &session.types)
+        } else {
+          let retTy = self.returnTy
+          run SsaLowerer.emitReturn(&mut self.*, none(), retTy, &session.types)
+        }
+        return ()
+      }
+      StmtKind.If => {
+        if !self.f.isOpen() {
+          // Still lower nested statements so any user/case labels inside are defined!
+          let deadThen = run self.f.newBlock()
+          self.f.startBlock(deadThen)
+          run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+          if st.auxStmt != NO_STMT {
+            let deadElse = run self.f.newBlock()
+            self.f.startBlock(deadElse)
+            run SsaLowerer.lowerStmt(&mut self.*, st.auxStmt, body, unitDecls, session, embedPool, idents)
+          }
+          return ()
+        }
+        let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+        let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+        let thenBlk = run self.f.newBlock()
+        let mergeBlk = run self.f.newBlock()
+        let elseBlk = if st.auxStmt != NO_STMT { run self.f.newBlock() } else { mergeBlk }
+        run self.f.branchIf(condFlag, thenBlk, elseBlk)
+
+        self.f.startBlock(thenBlk)
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        if self.f.isOpen() { run self.f.jump(mergeBlk) }
+
+        if st.auxStmt != NO_STMT {
+          self.f.startBlock(elseBlk)
+          run SsaLowerer.lowerStmt(&mut self.*, st.auxStmt, body, unitDecls, session, embedPool, idents)
+          if self.f.isOpen() { run self.f.jump(mergeBlk) }
+        }
+        self.f.startBlock(mergeBlk)
+        return ()
+      }
+      StmtKind.Switch => {
+        let afterBlk = run self.f.newBlock()
+        if self.f.isOpen() {
+          let ctrlV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+          let ctrlEx = body.typed.getExpr(st.exprId)
+          let ctrlKind = self.f.kindOf(ctrlV)
+          // Widen narrow switch control values to 32-bit/64-bit integer for SSA `switch`.
+          let swVal = if ctrlKind.isInteger() && ctrlKind.bits < 32 {
+            run SsaLowerer.convertValue(&mut self.*, ctrlV, ctrlEx.ty, session.types.intType(), &session.types)
+          } else {
+            ctrlV
+          }
+          let swRec = List<SwitchRecord>.get(&body.switches, u32.toUsize(st.switchIdx))
+          let otherwiseBlk = if swRec.hasDefault && swRec.defaultLabelId != NO_LABEL {
+            List<usize>.get(&self.labelBlocks, u32.toUsize(swRec.defaultLabelId))
+          } else {
+            afterBlk
+          }
+          let mut pairs = List<u64>.make()
+          let cases = List<SwitchCaseEntry>.asSlice(&body.switchCases)
+          let mut ci = usize.ZERO
+          let swBits = self.f.kindOf(swVal).bits
+          while ci < cases.length {
+            let c = cases[ci]
+            if c.switchIdx == st.switchIdx && !c.isDefault && c.labelId != NO_LABEL {
+              let rawBits = i64.wrappingToU64(c.value)
+              let maskedBits = if swBits < 64 {
+                u64.bitAnd(rawBits, u64.shiftLeft(1, usize.toU64(swBits)) - 1)
+              } else {
+                rawBits
+              }
+              let targetBlk = List<usize>.get(&self.labelBlocks, u32.toUsize(c.labelId))
+              run List<u64>.append(&mut pairs, maskedBits)
+              run List<u64>.append(&mut pairs, usize.toU64(targetBlk))
+            }
+            ci = ci + usize.ONE
+          }
+          run self.f.switch(swVal, List<u64>.asSlice(&pairs), otherwiseBlk)
+        }
+        run List<usize>.append(&mut self.breakTargets, afterBlk)
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.breakTargets)
+        if self.f.isOpen() { run self.f.jump(afterBlk) }
+        self.f.startBlock(afterBlk)
+        return ()
+      }
+      StmtKind.While => {
+        let condBlk = run self.f.newBlock()
+        let bodyBlk = run self.f.newBlock()
+        let afterBlk = run self.f.newBlock()
+        if self.f.isOpen() { run self.f.jump(condBlk) }
+        self.f.startBlock(condBlk)
+        let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+        let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+        run self.f.branchIf(condFlag, bodyBlk, afterBlk)
+
+        self.f.startBlock(bodyBlk)
+        run List<usize>.append(&mut self.breakTargets, afterBlk)
+        run List<usize>.append(&mut self.continueTargets, condBlk)
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueTargets)
+        drop List<usize>.pop(&mut self.breakTargets)
+        if self.f.isOpen() { run self.f.jump(condBlk) }
+        self.f.startBlock(afterBlk)
+        return ()
+      }
+      StmtKind.DoWhile => {
+        let bodyBlk = run self.f.newBlock()
+        let condBlk = run self.f.newBlock()
+        let afterBlk = run self.f.newBlock()
+        if self.f.isOpen() { run self.f.jump(bodyBlk) }
+
+        self.f.startBlock(bodyBlk)
+        run List<usize>.append(&mut self.breakTargets, afterBlk)
+        run List<usize>.append(&mut self.continueTargets, condBlk)
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueTargets)
+        drop List<usize>.pop(&mut self.breakTargets)
+        if self.f.isOpen() { run self.f.jump(condBlk) }
+
+        self.f.startBlock(condBlk)
+        let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+        let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+        run self.f.branchIf(condFlag, bodyBlk, afterBlk)
+
+        self.f.startBlock(afterBlk)
+        return ()
+      }
+      StmtKind.For => {
+        if st.auxStmt != NO_STMT {
+          run SsaLowerer.lowerStmt(&mut self.*, st.auxStmt, body, unitDecls, session, embedPool, idents)
+        } else if st.expr2Id != NO_EXPR && self.f.isOpen() {
+          drop run SsaLowerer.lowerExpr(&mut self.*, st.expr2Id, body, unitDecls, session, embedPool, idents)
+        }
+        let condBlk = run self.f.newBlock()
+        let bodyBlk = run self.f.newBlock()
+        let stepBlk = run self.f.newBlock()
+        let afterBlk = run self.f.newBlock()
+        if self.f.isOpen() { run self.f.jump(condBlk) }
+
+        self.f.startBlock(condBlk)
+        if st.exprId != NO_EXPR {
+          let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+          let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+          run self.f.branchIf(condFlag, bodyBlk, afterBlk)
+        } else {
+          run self.f.jump(bodyBlk)
+        }
+
+        self.f.startBlock(bodyBlk)
+        run List<usize>.append(&mut self.breakTargets, afterBlk)
+        run List<usize>.append(&mut self.continueTargets, stepBlk)
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueTargets)
+        drop List<usize>.pop(&mut self.breakTargets)
+        if self.f.isOpen() { run self.f.jump(stepBlk) }
+
+        self.f.startBlock(stepBlk)
+        if st.expr3Id != NO_EXPR {
+          drop run SsaLowerer.lowerExpr(&mut self.*, st.expr3Id, body, unitDecls, session, embedPool, idents)
+        }
+        run self.f.jump(condBlk)
+
+        self.f.startBlock(afterBlk)
+        return ()
+      }
+    }
+  }
+
+  fn vlaElementType(types: &TypeArena, ty: TypeId) -> TypeId {
+    let mut cur = types.unqualified(ty)
+    while cur.isValid() && types.node(cur).kind == TypeKind.Array && types.node(cur).arrayKind == ArrayKind.Variable {
+      cur = types.unqualified(types.node(cur).inner)
+    }
+    return cur
+  }
+}
+
+/// Lowers one checked [`TypedBody`] into a finished, verified `backend.SsaFunction` + any
+/// function-local static data objects (static locals, string literals, `__func__`).
+pub effect fn lowerFunctionBody(
+  linkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ptrBytes = u32.toU64(target.pointerLayout().size)
+  let ptrBits = u32.toUsize(target.pointerLayout().size) * 8
+  let tObj = target.target()
+
+  let mut f = run SsaFunction.make(linkSymbol, ptrBits)
+
+  // 1. Classify return type & parameters using `backend.CAbiClassifier` + `c.Layout.toAbiShape`!
+  let retShape = match run Layout.toAbiShape(&session.types, body.returnTy, target) {
+    Option.Some { value } => move value
+    Option.None => Shape.unit()
+  }
+  let retCls = match run CAbi.classify(&retShape, &tObj, true) {
+    Option.Some { value } => move value
+    Option.None => CAbi.Classification {
+      size: usize.ZERO, alignment: usize.ONE, extension: Extension.None,
+      passing: Passing.Ignore, pieces: List<Piece>.make(), grouped: false,
+      byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Unit, directRegisters: usize.ZERO,
+    }
+  }
+
+  f.setCallingConvention(CallingConvention.C, body.reconcileFacts.isVariadic, toAbiExtension(retCls.extension))
+  markFunctionAttributes(&mut f, false, false)
+
+  match retCls.passing {
+    Passing.Ignore | Passing.Indirect => { f.setResult(Kind.unit()) }
+    Passing.Direct => { f.setResult(cTypeToSsaKind(&session.types, body.returnTy, target)) }
+    Passing.Coerce => {
+      let ps = List<Piece>.asSlice(&retCls.pieces)
+      let k0 = if ps.length >= 1 { pieceToSsaKind(ps[0], ptrBits) } else { Kind.unit() }
+      let k1 = if ps.length >= 2 { pieceToSsaKind(ps[1], ptrBits) } else { Kind.unit() }
+      let k2 = if ps.length >= 3 { pieceToSsaKind(ps[2], ptrBits) } else { Kind.unit() }
+      let k3 = if ps.length >= 4 { pieceToSsaKind(ps[3], ptrBits) } else { Kind.unit() }
+      f.setResults4(k0, k1, k2, k3)
+    }
+  }
+
+  // Classify every parameter local (`ld.isParam`).
+  let ldSlice = List<LocalDecl>.asSlice(&body.localDecls)
+  let mut paramClasses = List<Classification>.make()
+  let mut paramLocalIndices = List<usize>.make()
+  let mut li = usize.ZERO
+  while li < ldSlice.length {
+    if ldSlice[li].isParam {
+      let sh = match run Layout.toAbiShape(&session.types, ldSlice[li].ty, target) {
+        Option.Some { value } => move value
+        Option.None => Shape.pointer(u64.toUsize(ptrBytes))
+      }
+      let cls = match run CAbi.classify(&sh, &tObj, false) {
+        Option.Some { value } => move value
+        Option.None => CAbi.Classification {
+          size: u64.toUsize(ptrBytes), alignment: u64.toUsize(ptrBytes), extension: Extension.None,
+          passing: Passing.Direct, pieces: List<Piece>.make(), grouped: false,
+          byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Pointer, directRegisters: usize.ONE,
+        }
+      }
+      run List<Classification>.append(&mut paramClasses, move cls)
+      run List<usize>.append(&mut paramLocalIndices, li)
+    }
+    li = li + usize.ONE
+  }
+  CAbi.assignArguments(&mut paramClasses, &retCls, &tObj)
+
+  // Declare SSA function arguments: hidden `sret` first if indirect return, then each param!
+  let mut sretPtr = none()
+  if retCls.passing == Passing.Indirect {
+    sretPtr = run f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+        extension: AbiExtension.None,
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: true,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+    f.setReturnAddress(sretPtr)
+  }
+
+  // Track SSA argument value indices per parameter (up to 4 coerced pieces per parameter).
+  let mut paramArgStart = List<usize>.make()
+  let mut paramArgCount = List<usize>.make()
+  let mut allParamSsaVals = List<u64>.make()
+  let mut pi = usize.ZERO
+  while pi < List<usize>.length(&paramLocalIndices) {
+    let localIdx = List<usize>.get(&paramLocalIndices, pi)
+    let pTy = ldSlice[localIdx].ty
+    let cls = &List<Classification>.asSlice(&paramClasses)[pi]
+    let start = List<u64>.length(&allParamSsaVals)
+    match cls.passing {
+      Passing.Ignore => {}
+      Passing.Direct => {
+        let aVal = run f.argument(cTypeToSsaKind(&session.types, pTy, target))
+        f.setArgumentAbi(
+          aVal,
+          ParameterAbi {
+            extension: toAbiExtension(cls.extension),
+            byvalSize: 0,
+            byvalAlignment: usize.ZERO,
+            sret: false,
+            groupRemaining: 0,
+            stackAlignment: usize.ZERO,
+          },
+        )
+        run List<u64>.append(&mut allParamSsaVals, aVal)
+      }
+      Passing.Coerce => {
+        let ps = List<Piece>.asSlice(&cls.pieces)
+        let mut k = usize.ZERO
+        while k < ps.length {
+          let aVal = run f.argument(pieceToSsaKind(ps[k], ptrBits))
+          let grpRem: u8 = if cls.grouped { usize.toU8(ps.length - k) } else { 0 }
+          f.setArgumentAbi(
+            aVal,
+            ParameterAbi {
+              extension: AbiExtension.None,
+              byvalSize: 0,
+              byvalAlignment: usize.ZERO,
+              sret: false,
+              groupRemaining: grpRem,
+              stackAlignment: if cls.grouped && k == usize.ZERO { cls.stackAlignment } else { usize.ZERO },
+            },
+          )
+          run List<u64>.append(&mut allParamSsaVals, aVal)
+          k = k + usize.ONE
+        }
+      }
+      Passing.Indirect => {
+        let pLay = run targetSizeAlign(&session.types, pTy, target)
+        let pSz = pLay.size
+        let pAl = pLay.align
+        let aVal = run f.argument(Kind.address(ptrBits))
+        f.setArgumentAbi(
+          aVal,
+          ParameterAbi {
+            extension: AbiExtension.None,
+            byvalSize: if cls.byval { pSz } else { 0 },
+            byvalAlignment: if cls.byval { u64.toUsize(pAl) } else { usize.ZERO },
+            sret: false,
+            groupRemaining: 0,
+            stackAlignment: usize.ZERO,
+          },
+        )
+        run List<u64>.append(&mut allParamSsaVals, aVal)
+      }
+    }
+    run List<usize>.append(&mut paramArgStart, start)
+    run List<usize>.append(&mut paramArgCount, List<u64>.length(&allParamSsaVals) - start)
+    pi = pi + usize.ONE
+  }
+
+  // 2. Create entry block, pre-create basic blocks for all user & switch labels, and allocate
+  //    stack slots for all non-VLA automatic locals & parameters!
+  let entryBlk = run f.newBlock()
+  let mut labelBlocks = List<usize>.make()
+  let lblCount = List<BodyLabelRecord>.length(&body.labels)
+  let mut lbi = usize.ZERO
+  while lbi < lblCount {
+    run List<usize>.append(&mut labelBlocks, run f.newBlock())
+    lbi = lbi + usize.ONE
+  }
+
+  f.startBlock(entryBlk)
+
+  // Lower static locals into `localObjects` first so their symbols are ready.
+  let mut localObjects = List<CDataObject>.make()
+  let slSlice = List<StaticLocalRecord>.asSlice(&body.staticLocals)
+  let mut sli = usize.ZERO
+  while sli < slSlice.length {
+    let cObj = run LD.lowerStaticLocal(&slSlice[sli], &body.typed, session, embedPool, target, &mut localObjects)
+    run List<CDataObject>.append(&mut localObjects, move cObj)
+    sli = sli + usize.ONE
+  }
+
+  let mut localAddrs = List<u64>.make()
+  let mut vlaByteSizes = List<u64>.make()
+  li = usize.ZERO
+  while li < ldSlice.length {
+    let ld = ldSlice[li]
+    run List<u64>.append(&mut vlaByteSizes, none())
+    if ld.isStaticLocal && ld.staticLocalIdx != NO_DECL {
+      let sl = &slSlice[u32.toUsize(ld.staticLocalIdx)]
+      let addr = run f.definedSymbolAddress(Bytes.asSlice(&sl.linkSymbol), 0, sl.isThreadLocal)
+      run List<u64>.append(&mut localAddrs, addr)
+    } else if ld.isExtern || ld.isVla {
+      run List<u64>.append(&mut localAddrs, none())
+    } else {
+      let lLay = run targetSizeAlign(&session.types, ld.ty, target)
+      let sz = lLay.size
+      let natAl = lLay.align
+      let align = maxU64(natAl, u32.toU64(ld.alignasBytes))
+      let slot = run f.slotOf(sz, align)
+      run List<u64>.append(&mut localAddrs, slot)
+    }
+    li = li + usize.ONE
+  }
+
+  // Copy incoming ABI parameter values into their local slots (reconstructing coerced structs!).
+  let allSsa = List<u64>.asSlice(&allParamSsaVals)
+  pi = usize.ZERO
+  while pi < List<usize>.length(&paramLocalIndices) {
+    let localIdx = List<usize>.get(&paramLocalIndices, pi)
+    let slot = List<u64>.get(&localAddrs, localIdx)
+    let pTy = ldSlice[localIdx].ty
+    let cls = &List<Classification>.asSlice(&paramClasses)[pi]
+    let start = List<usize>.get(&paramArgStart, pi)
+    let count = List<usize>.get(&paramArgCount, pi)
+    match cls.passing {
+      Passing.Ignore => {}
+      Passing.Direct => {
+        if count >= 1 {
+          let al = (run targetSizeAlign(&session.types, pTy, target)).align
+          run f.store(allSsa[start], slot, 0, u64.toUsize(al))
+        }
+      }
+      Passing.Coerce => {
+        let ps = List<Piece>.asSlice(&cls.pieces)
+        let mut k = usize.ZERO
+        while k < count && k < ps.length {
+          run f.store(allSsa[start + k], slot, usize.toU64(ps[k].offset), usize.ONE)
+          k = k + usize.ONE
+        }
+      }
+      Passing.Indirect => {
+        if count >= 1 {
+          let sz = (run targetSizeAlign(&session.types, pTy, target)).size
+          run f.copyBytes(slot, allSsa[start], sz)
+        }
+      }
+    }
+    pi = pi + usize.ONE
+  }
+  drop allSsa
+
+  let mut lowerer = SsaLowerer {
+    f: move f,
+    localAddrs: move localAddrs,
+    vlaByteSizes: move vlaByteSizes,
+    labelBlocks: move labelBlocks,
+    breakTargets: List<usize>.make(),
+    continueTargets: List<usize>.make(),
+    retClass: move retCls,
+    sretPtr: sretPtr,
+    localObjects: move localObjects,
+    target: target.*,
+    mode: mode,
+    ptrBytes: ptrBytes,
+    ptrBits: ptrBits,
+    funcName: body.funcName,
+    returnTy: body.returnTy,
+    isMain: body.reconcileFacts.isMain,
+    funcNameSym: Bytes.make(),
+  }
+
+  // 3. Lower the root compound statement of the function body!
+  run SsaLowerer.lowerStmt(&mut lowerer, body.rootStmt, body, unitDecls, session, embedPool, idents)
+
+  // 4. Close fallthrough at the end of the function body (`ENV-2`: implicit `return 0;` in `main`
+  //    from C99+, void `ret(none())`, or zero-return fallback for non-void functions).
+  if lowerer.f.isOpen() {
+    if lowerer.isMain && P.isAtLeastC99(mode) && session.types.isInteger(body.returnTy) {
+      let z = run lowerer.f.constant(cTypeToSsaKind(&session.types, body.returnTy, target), 0)
+      run SsaLowerer.emitReturn(&mut lowerer, z, body.returnTy, &session.types)
+    } else if session.types.isVoid(body.returnTy) {
+      run lowerer.f.ret(none())
+    } else {
+      run SsaLowerer.emitReturn(&mut lowerer, none(), body.returnTy, &session.types)
+    }
+  }
+
+  run lowerer.f.finish()
+
+  return LoweredBodySsa {
+    function: move lowerer.f,
+    localObjects: move lowerer.localObjects,
+  }
+}

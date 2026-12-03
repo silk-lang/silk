@@ -1,0 +1,1691 @@
+//! C89–C23 function-body statement parser & semantic checker (`ST-1`–`ST-7`, `AT-3`, `CON-1`,
+//! `CON-2`, `CON-4`, `DE-7`, `DE-8`, `DE-11`, `TY-17`, `IN-5`, `LEG-4`, `LEG-7`, `LEG-8`,
+//! `LEG-14`, §3.2).
+//!
+//! Runs per function body over an isolated bounded `TokenStream` (`body.bodyRange`) and a
+//! read-only ordinal snapshot of the translation unit's file scope (`ScopeTable.snapshotAtOrdinal`),
+//! reusing `c.Parser` for all expressions, declarations, initializers, and constant evaluation.
+//! Never mutates the translation unit's file scope; records static locals, block-scope `extern`
+//! declarations, internal-linkage references, and reconciliation facts in [`TypedBody`] for
+//! `c.LowerData`, `c.LowerSsa`, and `c.Reconcile`.
+
+import c.Diag { DiagCode, Severity }
+import c.Embed { EmbedPool }
+import c.Ident as Ident { IdentTable }
+import c.Int128 { I128 }
+import c.Literal { Keyword }
+import c.MacroTable { ChunkPool }
+import c.Parser as P { DeclSession, Parser, ParserDiag }
+import c.Scope as Scope { DeclKind, Linkage, ScopeKind, ScopeTable }
+import c.Standard { LanguageMode }
+import c.Token as Tok
+import c.TokenStream { CToken, CTokenKind, StreamCheckpoint, TokenStream }
+import c.Type { ArrayKind, QUAL_CONST, TypeArena, TypeId, TypeKind }
+import c.TypedTree as TT {
+  ExprKind,
+  FunctionBodyRecord,
+  InitKind,
+  NO_CONST,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  SC_AUTO,
+  SC_CONSTEXPR,
+  SC_EXTERN,
+  SC_NONE,
+  SC_STATIC,
+  SC_THREAD_LOCAL,
+  SC_TYPEDEF,
+  Span,
+  TypedUnit,
+}
+import semantic.CTarget { CTarget }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+pub const NO_STMT: u32 = u32.MAX
+pub const NO_LABEL: u32 = u32.MAX
+pub const NO_SWITCH: u32 = u32.MAX
+
+/// Body-level semantic diagnostic category (maps cleanly onto M4 `DiagCode`s during integration).
+pub enum BodyDiagKind {
+  DuplicateLabel,
+  UndefinedLabel,
+  UnusedLabel,
+  GotoIntoVlaScope,
+  CaseOutsideSwitch,
+  DefaultOutsideSwitch,
+  DuplicateCaseValue,
+  DuplicateDefault,
+  CaseJumpIntoVlaScope,
+  SwitchExprNotInteger,
+  BreakOutsideLoopOrSwitch,
+  ContinueOutsideLoop,
+  ReturnValueInVoidFunc,
+  EmptyReturnInNonVoidFunc,
+  ReturnTypeIncompatible,
+  ReturnInNoreturnFunc,
+  FallthroughInvalidPlacement,
+  FallthroughNotBeforeCase,
+  ForInitInvalidStorageClass,
+  MixedDeclAndStmtPreC99,
+  LabelBeforeDeclPreC23,
+  LabelAtBlockEndPreC23,
+  StaticLocalInitNotConst,
+  VlaWithInvalidStorageClass,
+  InvalidBlockStorageClass,
+  ParserDiagnostic,
+}
+
+/// One diagnostic produced while checking a function body.
+pub struct BodyDiag {
+  pub kind: BodyDiagKind,
+  pub parserCode: DiagCode,
+  pub isError: bool,
+  pub span: Span,
+}
+
+impl Copy for BodyDiag {}
+
+/// Discriminant of a checked C statement in [`TypedBody.stmts`].
+pub enum StmtKind {
+  Compound,
+  Expr,
+  Null,
+  If,
+  Switch,
+  While,
+  DoWhile,
+  For,
+  Goto,
+  Continue,
+  Break,
+  Return,
+  Label,
+  Case,
+  Default,
+  Decl,
+  StaticAssert,
+  Fallthrough,
+  Error,
+}
+
+/// One arena-allocated checked statement inside [`TypedBody.stmts`].
+pub struct TypedStmt {
+  pub kind: StmtKind,
+  /// Primary child statement (`If.then`, `Switch.body`, `While.body`, `DoWhile.body`, `For.body`,
+  /// `Label.sub`, `Case.sub`, `Default.sub`), or `NO_STMT`.
+  pub bodyStmt: u32,
+  /// Secondary child statement (`If.else`, `For.initStmt`), or `NO_STMT`.
+  pub auxStmt: u32,
+  /// Primary expression (`Expr.expr`, `If.cond`, `Switch.cond`, `While.cond`, `DoWhile.cond`,
+  /// `For.cond`, `Return.expr`), or `NO_EXPR`.
+  pub exprId: u32,
+  /// Secondary expression (`For.initExpr` when expression-init, or `NO_EXPR`).
+  pub expr2Id: u32,
+  /// Tertiary expression (`For.stepExpr`), or `NO_EXPR`.
+  pub expr3Id: u32,
+  /// Slice in `TypedBody.stmtChildren` for `Compound` (or `Decl` multi-declarator group).
+  pub childrenStart: u32,
+  pub childrenLen: u32,
+  /// Local declaration index into `TypedBody.localDecls` (for `StmtKind.Decl`).
+  pub localDeclIdx: u32,
+  /// Target label ID for `Goto` / `Label` / `Case` / `Default` (`NO_LABEL` if none).
+  pub labelId: u32,
+  /// Switch record index into `TypedBody.switches` (for `Switch`, `Case`, `Default`).
+  pub switchIdx: u32,
+  /// Evaluated case value (for `StmtKind.Case`).
+  pub caseValue: i64,
+  /// Number of enclosing VLA scopes active at this statement (for `goto` / `break` / `continue`
+  /// stack restoration).
+  pub vlaDepth: u32,
+  /// Whether this `Compound` block declares any VLA (triggers `StackSave`/`StackRestore` hook).
+  pub hasVla: bool,
+  pub span: Span,
+}
+
+impl Copy for TypedStmt {}
+
+/// One parameter or local variable declaration inside a function body.
+pub struct LocalDecl {
+  pub localId: u32,
+  pub name: u32,
+  pub ty: TypeId,
+  pub storageClass: u32,
+  pub initId: u32,
+  pub constValIdx: u32,
+  pub alignasBytes: u32,
+  pub isParam: bool,
+  pub paramIndex: u32,
+  pub isStaticLocal: bool,
+  pub staticLocalIdx: u32,
+  pub isExtern: bool,
+  pub isVla: bool,
+  /// Slice in `TypedBody.vlaDimExprs` holding runtime VLA dimension expressions.
+  pub vlaDimsStart: u32,
+  pub vlaDimsLen: u32,
+  pub vlaScopeId: u32,
+  pub span: Span,
+}
+
+impl Copy for LocalDecl {}
+
+/// One `static` or `_Thread_local` local object declared inside a function body.
+pub struct StaticLocalRecord {
+  pub localId: u32,
+  pub name: u32,
+  pub linkSymbol: Bytes,
+  pub ty: TypeId,
+  pub initId: u32,
+  pub constValIdx: u32,
+  pub alignasBytes: u32,
+  pub isThreadLocal: bool,
+  pub isConst: bool,
+  /// `true` when non-`const` (forbidden inside an external-linkage `inline` function, C23 6.7.5p3).
+  pub isModifiable: bool,
+  pub span: Span,
+}
+
+/// One block-scope `extern` declaration recorded without mutating file scope (§3.2).
+pub struct BlockExternRecord {
+  pub name: u32,
+  pub kind: DeclKind,
+  pub ty: TypeId,
+  pub span: Span,
+}
+
+impl Copy for BlockExternRecord {}
+
+/// One reference to a file-scope internal-linkage identifier inside a function body (§3.2).
+pub struct InternalRefRecord {
+  pub name: u32,
+  pub fileDeclId: u32,
+  pub span: Span,
+}
+
+impl Copy for InternalRefRecord {}
+
+/// One `case` entry belonging to a `switch` statement (including nested Duff's-device cases!).
+pub struct SwitchCaseEntry {
+  pub switchIdx: u32,
+  pub isDefault: bool,
+  pub value: i64,
+  pub labelId: u32,
+  pub vlaDepth: u32,
+  pub span: Span,
+}
+
+impl Copy for SwitchCaseEntry {}
+
+/// Metadata for one `switch` statement in [`TypedBody.switches`].
+pub struct SwitchRecord {
+  pub switchIdx: u32,
+  pub ctrlTy: TypeId,
+  pub hasDefault: bool,
+  pub defaultLabelId: u32,
+  pub vlaDepthAtSwitch: u32,
+}
+
+impl Copy for SwitchRecord {}
+
+/// Metadata for one function-scoped label (user label or synthetic `case`/`default` label).
+pub struct BodyLabelRecord {
+  pub labelId: u32,
+  pub name: u32,
+  pub isSynthetic: bool,
+  pub isDefined: bool,
+  pub isUsed: bool,
+  pub vlaDepthAtDef: u32,
+  pub vlaStackStart: u32,
+  pub vlaStackLen: u32,
+  pub span: Span,
+}
+
+impl Copy for BodyLabelRecord {}
+
+struct VlaSnap {
+  start: u32,
+  len: u32,
+}
+
+impl Copy for VlaSnap {}
+
+struct PendingGoto {
+  stmtIdx: u32,
+  labelId: u32,
+  vlaStackStart: u32,
+  vlaStackLen: u32,
+  span: Span,
+}
+
+impl Copy for PendingGoto {}
+
+/// Whole-unit reconciliation facts returned by each function body (§3.2).
+pub struct BodyReconcileFacts {
+  pub declId: u32,
+  pub funcName: u32,
+  pub ordinal: u32,
+  pub definesModifiableStaticLocal: bool,
+  pub usesInternalLinkage: bool,
+  pub usesFuncName: bool,
+  pub hasReturnStmt: bool,
+  pub isMain: bool,
+  pub isVariadic: bool,
+  pub isNoreturn: bool,
+}
+
+impl Copy for BodyReconcileFacts {}
+
+/// Complete checked representation of one function body, ready for `c.LowerSsa`, `c.LowerData`,
+/// and `c.Reconcile`.
+pub struct TypedBody {
+  pub declId: u32,
+  pub funcName: u32,
+  pub funcTy: TypeId,
+  pub returnTy: TypeId,
+  pub ordinal: u32,
+  pub rootStmt: u32,
+  pub typed: TypedUnit,
+  pub stmts: List<TypedStmt>,
+  pub stmtChildren: List<u32>,
+  pub localDecls: List<LocalDecl>,
+  pub vlaDimExprs: List<u32>,
+  pub switches: List<SwitchRecord>,
+  pub switchCases: List<SwitchCaseEntry>,
+  pub labels: List<BodyLabelRecord>,
+  pub staticLocals: List<StaticLocalRecord>,
+  pub blockExterns: List<BlockExternRecord>,
+  pub internalRefs: List<InternalRefRecord>,
+  pub diags: List<BodyDiag>,
+  pub errorCount: u64,
+  pub reconcileFacts: BodyReconcileFacts,
+}
+
+fn makeStmt(kind: StmtKind, span: Span, vlaDepth: u32) -> TypedStmt {
+  return TypedStmt {
+    kind: kind,
+    bodyStmt: NO_STMT,
+    auxStmt: NO_STMT,
+    exprId: NO_EXPR,
+    expr2Id: NO_EXPR,
+    expr3Id: NO_EXPR,
+    childrenStart: 0,
+    childrenLen: 0,
+    localDeclIdx: NO_DECL,
+    labelId: NO_LABEL,
+    switchIdx: NO_SWITCH,
+    caseValue: 0,
+    vlaDepth: vlaDepth,
+    hasVla: false,
+    span: span,
+  }
+}
+
+effect fn appendDecimalU32(out: &mut Bytes, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v >= 10 {
+    run appendDecimalU32(&mut out.*, v / 10)
+  }
+  let d: [u8; 1] = [u32.toU8(v % 10) + '0']
+  run Bytes.append(&mut out.*, &d)
+  return ()
+}
+
+fn isConstQualified(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() {
+    return false
+  }
+  let n = types.node(ty)
+  if n.kind == TypeKind.Qualified && (n.quals.bits & QUAL_CONST) != 0 {
+    return true
+  }
+  if n.kind == TypeKind.Array {
+    return isConstQualified(types, n.inner)
+  }
+  return false
+}
+
+fn isVariablyModifiedType(types: &TypeArena, ty: TypeId) -> bool {
+  if !ty.isValid() {
+    return false
+  }
+  let n = types.node(ty)
+  if n.kind == TypeKind.Array {
+    if n.arrayKind == ArrayKind.Variable || n.arrayKind == ArrayKind.Star {
+      return true
+    }
+    return isVariablyModifiedType(types, n.inner)
+  }
+  if n.kind == TypeKind.Qualified || n.kind == TypeKind.Pointer || n.kind == TypeKind.Atomic {
+    return isVariablyModifiedType(types, n.inner)
+  }
+  return false
+}
+
+struct BodyChecker {
+  parser: Parser,
+  funcName: u32,
+  funcTy: TypeId,
+  returnTy: TypeId,
+  isNoreturn: bool,
+  isVariadic: bool,
+  stmts: List<TypedStmt>,
+  stmtChildren: List<u32>,
+  localDecls: List<LocalDecl>,
+  vlaDimExprs: List<u32>,
+  switches: List<SwitchRecord>,
+  switchCases: List<SwitchCaseEntry>,
+  labels: List<BodyLabelRecord>,
+  labelVlaStacks: List<u32>,
+  pendingGotos: List<PendingGoto>,
+  staticLocals: List<StaticLocalRecord>,
+  blockExterns: List<BlockExternRecord>,
+  diags: List<BodyDiag>,
+  errorCount: u64,
+  parserDiagCursor: usize,
+  loopDepth: u32,
+  switchStack: List<u32>,
+  /// Stack of active VLA scope IDs (`vlaScopeId` per live VLA in enclosing blocks).
+  activeVlas: List<u32>,
+  nextVlaId: u32,
+  hasReturnStmt: bool,
+  definesModifiableStaticLocal: bool,
+  usesFuncName: bool,
+}
+
+impl BodyChecker {
+  effect fn emit(self: &mut Self, kind: BodyDiagKind, isError: bool, span: Span) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if isError {
+      self.errorCount = self.errorCount + 1
+    }
+    run List<BodyDiag>.append(
+      &mut self.diags,
+      BodyDiag {
+        kind: kind,
+        parserCode: DiagCode.UnexpectedToken,
+        isError: isError,
+        span: span,
+      },
+    )
+    return ()
+  }
+
+  effect fn drainParserDiags(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run Parser.drainStreamDiags(&mut self.parser)
+    let total = List<ParserDiag>.length(&self.parser.diags)
+    while self.parserDiagCursor < total {
+      let pd = List<ParserDiag>.get(&self.parser.diags, self.parserDiagCursor)
+      self.parserDiagCursor = self.parserDiagCursor + usize.ONE
+      let isErr = pd.code.defaultSeverity() == Severity.Error
+      if isErr {
+        self.errorCount = self.errorCount + 1
+      }
+      run List<BodyDiag>.append(
+        &mut self.diags,
+        BodyDiag {
+          kind: BodyDiagKind.ParserDiagnostic,
+          parserCode: pd.code,
+          isError: isErr,
+          span: pd.span,
+        },
+      )
+    }
+    return ()
+  }
+
+  fn currentVlaDepth(self: &Self) -> u32 {
+    return usize.toU32(List<u32>.length(&self.activeVlas))
+  }
+
+  effect fn snapshotActiveVlas(self: &mut Self) -> VlaSnap
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let start = usize.toU32(List<u32>.length(&self.labelVlaStacks))
+    let s = List<u32>.asSlice(&self.activeVlas)
+    let mut i = usize.ZERO
+    while i < s.length {
+      run List<u32>.append(&mut self.labelVlaStacks, s[i])
+      i = i + usize.ONE
+    }
+    return VlaSnap { start: start, len: usize.toU32(s.length) }
+  }
+
+  /// Returns `true` if jumping from `srcStack` to `dstStack` enters any VLA scope not active at `src`.
+  fn jumpsIntoVla(self: &Self, srcStart: u32, srcLen: u32, dstStart: u32, dstLen: u32) -> bool {
+    if dstLen == 0 {
+      return false
+    }
+    let all = List<u32>.asSlice(&self.labelVlaStacks)
+    let mut j: u32 = 0
+    while j < dstLen {
+      let targetVla = all[u32.toUsize(dstStart + j)]
+      let mut found = false
+      let mut i: u32 = 0
+      while i < srcLen {
+        if all[u32.toUsize(srcStart + i)] == targetVla {
+          found = true
+          break
+        }
+        i = i + 1
+      }
+      if !found {
+        return true
+      }
+      j = j + 1
+    }
+    return false
+  }
+
+  effect fn addStmt(self: &mut Self, st: TypedStmt) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = usize.toU32(List<TypedStmt>.length(&self.stmts))
+    run List<TypedStmt>.append(&mut self.stmts, st)
+    return id
+  }
+
+  effect fn allocSyntheticLabel(self: &mut Self, span: Span) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = usize.toU32(List<BodyLabelRecord>.length(&self.labels))
+    let snap = run BodyChecker.snapshotActiveVlas(&mut self.*)
+    run List<BodyLabelRecord>.append(
+      &mut self.labels,
+      BodyLabelRecord {
+        labelId: id,
+        name: Ident.NONE,
+        isSynthetic: true,
+        isDefined: true,
+        isUsed: true,
+        vlaDepthAtDef: snap.len,
+        vlaStackStart: snap.start,
+        vlaStackLen: snap.len,
+        span: span,
+      },
+    )
+    return id
+  }
+
+  effect fn getOrCreateUserLabel(
+    self: &mut Self,
+    name: u32,
+    isDef: bool,
+    span: Span,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let len = List<BodyLabelRecord>.length(&self.labels)
+    let mut i = usize.ZERO
+    while i < len {
+      let cur = List<BodyLabelRecord>.get(&self.labels, i)
+      if !cur.isSynthetic && cur.name == name {
+        if isDef {
+          if cur.isDefined {
+            run BodyChecker.emit(&mut self.*, BodyDiagKind.DuplicateLabel, true, span)
+            return cur.labelId
+          }
+          let snap = run BodyChecker.snapshotActiveVlas(&mut self.*)
+          let mut updated = cur
+          updated.isDefined = true
+          updated.vlaDepthAtDef = snap.len
+          updated.vlaStackStart = snap.start
+          updated.vlaStackLen = snap.len
+          updated.span = span
+          List<BodyLabelRecord>.set(&mut self.labels, i, updated)
+        } else {
+          let mut updated = cur
+          updated.isUsed = true
+          List<BodyLabelRecord>.set(&mut self.labels, i, updated)
+        }
+        return cur.labelId
+      }
+      i = i + usize.ONE
+    }
+    let id = usize.toU32(len)
+    let mut vStart: u32 = 0
+    let mut vLen: u32 = 0
+    if isDef {
+      let snap = run BodyChecker.snapshotActiveVlas(&mut self.*)
+      vStart = snap.start
+      vLen = snap.len
+    }
+    run List<BodyLabelRecord>.append(
+      &mut self.labels,
+      BodyLabelRecord {
+        labelId: id,
+        name: name,
+        isSynthetic: false,
+        isDefined: isDef,
+        isUsed: !isDef,
+        vlaDepthAtDef: vLen,
+        vlaStackStart: vStart,
+        vlaStackLen: vLen,
+        span: span,
+      },
+    )
+    return id
+  }
+
+  /// Checks whether the next non-pragma tokens are `<ident> :` (a labeled statement).
+  effect fn isUserLabelAhead(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let t0 = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+    if t0.kind != CTokenKind.Ident {
+      return false
+    }
+    let cp = TokenStream.save(&self.parser.stream)
+    drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+    let t1 = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+    let isLbl = P.isPunct(t1, Tok.TK_COLON)
+    TokenStream.restore(&mut self.parser.stream, cp)
+    return isLbl
+  }
+
+  /// Checks whether the next tokens form a C23 `[[fallthrough]];` null statement (`AT-3`).
+  effect fn checkNextIsCaseOrDefault(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let cp = TokenStream.save(&self.parser.stream)
+    // Skip any leading attributes or user labels before checking for `case`/`default`.
+    let mut found = false
+    let mut guard: u32 = 0
+    while guard < 16 {
+      guard = guard + 1
+      let tok = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isKw(tok, Keyword.Case) || P.isKw(tok, Keyword.Default) {
+        found = true
+        break
+      }
+      if tok.kind == CTokenKind.Ident {
+        drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+        if P.isPunct(run Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_COLON) {
+          drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+          continue
+        }
+      }
+      break
+    }
+    TokenStream.restore(&mut self.parser.stream, cp)
+    return found
+  }
+
+  /// Parses one block-scope declaration (may contain multiple init-declarators) and appends
+  /// `StmtKind.Decl` statement IDs to `outStmts`.
+  effect fn parseBlockDeclaration(
+    self: &mut Self,
+    forInit: bool,
+    outStmts: &mut List<u32>,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let firstTok = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+    if P.isKw(firstTok, Keyword.StaticAssert) || P.isKw(firstTok, Keyword.UnderscoreStaticAssert)
+      || (firstTok.kind == CTokenKind.Ident && !P.isAtLeastC11(self.parser.mode)
+        && P.sameBytes(IdentTable.spelling(idents, firstTok.ident), b"_Static_assert")) {
+      run Parser.parseStaticAssert(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let vd = BodyChecker.currentVlaDepth(&self.*)
+      let stId = run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.StaticAssert, Span.fromToken(firstTok), vd))
+      run List<u32>.append(&mut outStmts.*, stId)
+      return ()
+    }
+
+    let specs = run Parser.parseDeclSpecs(&mut self.parser, false, &mut session.*, chunkPool, embedPool, idents)
+    run BodyChecker.drainParserDiags(&mut self.*)
+    let afterSpecs = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+    if P.isPunct(afterSpecs, Tok.TK_SEMI) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      return ()
+    }
+
+    let isTypedef = u32.bitAnd(specs.storageClass, SC_TYPEDEF) != 0
+    let isExtern = u32.bitAnd(specs.storageClass, SC_EXTERN) != 0
+    let isStatic = u32.bitAnd(specs.storageClass, SC_STATIC) != 0
+    let isThreadLocal = u32.bitAnd(specs.storageClass, SC_THREAD_LOCAL) != 0
+    let isAuto = u32.bitAnd(specs.storageClass, SC_AUTO) != 0
+    let isConstexpr = u32.bitAnd(specs.storageClass, SC_CONSTEXPR) != 0
+    let isAutoInference = self.parser.mode.isC23() && isAuto && !specs.hasExplicitType
+
+    if forInit && (isTypedef || isExtern || isStatic || isThreadLocal) {
+      run BodyChecker.emit(&mut self.*, BodyDiagKind.ForInitInvalidStorageClass, true, specs.storageSpan)
+    }
+    if isThreadLocal && !isStatic && !isExtern {
+      run BodyChecker.emit(&mut self.*, BodyDiagKind.InvalidBlockStorageClass, true, specs.storageSpan)
+    }
+
+    while true {
+      let decl = run Parser.parseDeclarator(&mut self.parser, specs.ty, false, &mut session.*, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+
+      let mut finalTy = decl.ty
+      let mut initId = NO_INIT
+      let mut constValIdx = NO_CONST
+      let mut isVla = !isTypedef && !isExtern && !isStatic && isVariablyModifiedType(&session.types, finalTy)
+
+      if isVariablyModifiedType(&session.types, finalTy) && (isStatic || isExtern || isThreadLocal) {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.VlaWithInvalidStorageClass, true, decl.nameSpan)
+      }
+
+      // Underspecified C23 `auto` / `constexpr` hides name during its own initializer (`CON-1`).
+      let hideDuringInit = (isAutoInference || isConstexpr) && decl.name != Ident.NONE
+      if hideDuringInit {
+        run ScopeTable.beginUnderspecified(&mut self.parser.scope, decl.name)
+      }
+
+      if let Option<CToken>.Some { value: _eq } = run Parser.eatPunct(&mut self.parser, Tok.TK_EQ, chunkPool, embedPool, idents) {
+        if isAutoInference {
+          let eId = run Parser.parseAssignExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+          run BodyChecker.drainParserDiags(&mut self.*)
+          let ex = self.parser.typed.getExpr(eId)
+          let lvTy = session.types.lvalueConvert(ex.ty)
+          let infTy = run session.types.decay(lvTy)
+          finalTy = infTy
+          initId = run self.parser.typed.addInit(TT.TypedInit {
+            kind: InitKind.Expr,
+            ty: finalTy,
+            exprId: eId,
+            itemsStart: 0,
+            itemsLen: 0,
+            activeUnionMember: -1,
+            embedRunId: 0,
+            embedByteCount: 0,
+            isConst: ex.isConstExpr,
+            constValIdx: ex.constValIdx,
+            span: ex.span,
+          })
+          constValIdx = ex.constValIdx
+        } else {
+          let requireConst = isStatic || isThreadLocal || isConstexpr
+          initId = run Parser.parseInitializer(&mut self.parser, finalTy, isConstexpr, requireConst, &mut session.*, chunkPool, embedPool, idents)
+          run BodyChecker.drainParserDiags(&mut self.*)
+          let ti = self.parser.typed.getInit(initId)
+          finalTy = ti.ty
+          constValIdx = ti.constValIdx
+          if isStatic && !ti.isConst && ti.kind != InitKind.Zero && ti.kind != InitKind.EmbedRun && ti.kind != InitKind.StringLit {
+            run BodyChecker.emit(&mut self.*, BodyDiagKind.StaticLocalInitNotConst, true, ti.span)
+          }
+          // `IN-5`: empty `{}` initializer is valid on VLAs in C23; non-empty init on VLA is rejected.
+          if isVla && ti.kind != InitKind.Zero {
+            run BodyChecker.emit(&mut self.*, BodyDiagKind.VlaWithInvalidStorageClass, true, ti.span)
+          }
+        }
+      }
+
+      if hideDuringInit {
+        ScopeTable.finishUnderspecified(&mut self.parser.scope, decl.name)
+      }
+
+      if decl.name != Ident.NONE {
+        let dKind = if isTypedef {
+          DeclKind.Typedef
+        } else if session.types.isFunction(finalTy) {
+          DeclKind.Function
+        } else {
+          DeclKind.Object
+        }
+        let linkage = if isExtern || dKind == DeclKind.Function {
+          Linkage.External
+        } else {
+          Linkage.None
+        }
+
+        if isTypedef {
+          let dDig = Scope.computeDeclDigest(dKind, Linkage.None, P.typeDigest(&session.types, finalTy), false, false, 0)
+          drop run ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, dKind, Linkage.None, finalTy.index, NO_DECL, dDig, decl.nameSpan.toLoc(), false, false)
+        } else if isExtern || (dKind == DeclKind.Function) {
+          // Record block-scope `extern` for unit-end reconciliation WITHOUT mutating file scope!
+          run List<BlockExternRecord>.append(
+            &mut self.blockExterns,
+            BlockExternRecord {
+              name: decl.name,
+              kind: dKind,
+              ty: finalTy,
+              span: decl.nameSpan,
+            },
+          )
+          let localIdx = usize.toU32(List<LocalDecl>.length(&self.localDecls))
+          run List<LocalDecl>.append(
+            &mut self.localDecls,
+            LocalDecl {
+              localId: localIdx,
+              name: decl.name,
+              ty: finalTy,
+              storageClass: specs.storageClass,
+              initId: initId,
+              constValIdx: constValIdx,
+              alignasBytes: specs.alignasBytes,
+              isParam: false,
+              paramIndex: 0,
+              isStaticLocal: false,
+              staticLocalIdx: NO_DECL,
+              isExtern: true,
+              isVla: false,
+              vlaDimsStart: 0,
+              vlaDimsLen: 0,
+              vlaScopeId: 0,
+              span: decl.span,
+            },
+          )
+          let dDig = Scope.computeDeclDigest(dKind, Linkage.External, P.typeDigest(&session.types, finalTy), false, false, 0)
+          drop run ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, dKind, Linkage.External, finalTy.index, localIdx, dDig, decl.nameSpan.toLoc(), false, false)
+        } else {
+          let localIdx = usize.toU32(List<LocalDecl>.length(&self.localDecls))
+          let mut slIdx = NO_DECL
+          if isStatic {
+            slIdx = usize.toU32(List<StaticLocalRecord>.length(&self.staticLocals))
+            let mut sym = run Bytes.copy(b"__c_sl_")
+            run Bytes.append(&mut sym, IdentTable.spelling(idents, self.funcName))
+            run Bytes.append(&mut sym, b"_")
+            run appendDecimalU32(&mut sym, slIdx)
+            let isCst = isConstQualified(&session.types, finalTy) || isConstexpr
+            let isMod = !isCst
+            if isMod {
+              self.definesModifiableStaticLocal = true
+            }
+            run List<StaticLocalRecord>.append(
+              &mut self.staticLocals,
+              StaticLocalRecord {
+                localId: localIdx,
+                name: decl.name,
+                linkSymbol: move sym,
+                ty: finalTy,
+                initId: initId,
+                constValIdx: constValIdx,
+                alignasBytes: specs.alignasBytes,
+                isThreadLocal: isThreadLocal,
+                isConst: isCst,
+                isModifiable: isMod,
+                span: decl.span,
+              },
+            )
+          }
+
+          let vlaDimsStart = usize.toU32(List<u32>.length(&self.vlaDimExprs))
+          let vds = List<u32>.asSlice(&decl.vlaDimExprs)
+          let mut vi = usize.ZERO
+          while vi < vds.length {
+            run List<u32>.append(&mut self.vlaDimExprs, vds[vi])
+            vi = vi + usize.ONE
+          }
+          let vlaDimsLen = usize.toU32(vds.length)
+          if vlaDimsLen > 0 {
+            isVla = true
+          }
+          let mut vlaId: u32 = 0
+          if isVla {
+            vlaId = self.nextVlaId
+            self.nextVlaId = self.nextVlaId + 1
+            run List<u32>.append(&mut self.activeVlas, vlaId)
+          }
+
+          run List<LocalDecl>.append(
+            &mut self.localDecls,
+            LocalDecl {
+              localId: localIdx,
+              name: decl.name,
+              ty: finalTy,
+              storageClass: specs.storageClass,
+              initId: initId,
+              constValIdx: constValIdx,
+              alignasBytes: specs.alignasBytes,
+              isParam: false,
+              paramIndex: 0,
+              isStaticLocal: isStatic,
+              staticLocalIdx: slIdx,
+              isExtern: false,
+              isVla: isVla,
+              vlaDimsStart: vlaDimsStart,
+              vlaDimsLen: vlaDimsLen,
+              vlaScopeId: vlaId,
+              span: decl.span,
+            },
+          )
+          let dDig = Scope.computeDeclDigest(dKind, linkage, P.typeDigest(&session.types, finalTy), false, true, 0)
+          drop run ScopeTable.declareOrdinary(&mut self.parser.scope, decl.name, dKind, linkage, finalTy.index, localIdx, dDig, decl.nameSpan.toLoc(), false, true)
+          if specs.hasAlignas && specs.alignasBytes > 0 {
+            run Parser.recordDeclAlignas(&mut self.parser, decl.name, specs.alignasBytes)
+          }
+          if isConstexpr && constValIdx != NO_CONST {
+            run Parser.recordConstexprVal(&mut self.parser, decl.name, constValIdx)
+          }
+          // Static locals are initialized once statically in `LowerData`, not at runtime.
+          if !isStatic {
+            let mut st = makeStmt(StmtKind.Decl, decl.span, BodyChecker.currentVlaDepth(&self.*))
+            st.localDeclIdx = localIdx
+            let stId = run BodyChecker.addStmt(&mut self.*, st)
+            run List<u32>.append(&mut outStmts.*, stId)
+          }
+        }
+      }
+
+      if Option<CToken>.isNone(&run Parser.eatPunct(&mut self.parser, Tok.TK_COMMA, chunkPool, embedPool, idents)) {
+        break
+      }
+    }
+
+    drop run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+    run BodyChecker.drainParserDiags(&mut self.*)
+    return ()
+  }
+
+  /// Parses a compound statement `{ block-item-list }` (`ST-2`).
+  effect fn parseCompoundStmt(
+    self: &mut Self,
+    pushNewScope: bool,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let lb = run Parser.expectPunct(&mut self.parser, Tok.TK_LBRACE, chunkPool, embedPool, idents)
+    run BodyChecker.drainParserDiags(&mut self.*)
+    let startSpan = Span.fromToken(lb)
+
+    if pushNewScope {
+      run ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
+    }
+    let savedVlaCount = List<u32>.length(&self.activeVlas)
+    let mut items = List<u32>.make()
+    let mut sawStmt = false
+
+    while true {
+      let tok = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      if tok.kind == CTokenKind.Eof || P.isPunct(tok, Tok.TK_RBRACE) {
+        break
+      }
+      let cpItem = TokenStream.save(&self.parser.stream)
+      // Disambiguate user label `<ident> :` vs declaration!
+      let isLabel = run BodyChecker.isUserLabelAhead(&mut self.*, chunkPool, embedPool, idents)
+      if !isLabel && !P.isKw(tok, Keyword.Case) && !P.isKw(tok, Keyword.Default)
+        && (P.isKw(tok, Keyword.StaticAssert) || P.isKw(tok, Keyword.UnderscoreStaticAssert)
+          || (run Parser.canStartDeclSpec(&mut self.parser, tok, chunkPool, idents))) {
+        // Check if `[[fallthrough]];` (attribute statement, NOT a declaration!).
+        let isFallthroughAttr = TokenStream.peekIsDoubleLBracket(&self.parser.stream, chunkPool)
+        let mut parsedAsAttrStmt = false
+        if isFallthroughAttr {
+          let cpAttr = TokenStream.save(&self.parser.stream)
+          let attrs = run Parser.parseAttrs(&mut self.parser, chunkPool, embedPool, idents)
+          let afterAttr = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+          if P.isPunct(afterAttr, Tok.TK_SEMI) {
+            parsedAsAttrStmt = true
+            let semi = run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+            let sp = Span.merge(Span.fromToken(tok), Span.fromToken(semi))
+            let vdAttr = BodyChecker.currentVlaDepth(&self.*)
+            if attrs.isFallthrough {
+              if List<u32>.length(&self.switchStack) == usize.ZERO {
+                run BodyChecker.emit(&mut self.*, BodyDiagKind.FallthroughInvalidPlacement, true, sp)
+              } else if !(run BodyChecker.checkNextIsCaseOrDefault(&mut self.*, chunkPool, embedPool, idents)) {
+                run BodyChecker.emit(&mut self.*, BodyDiagKind.FallthroughNotBeforeCase, true, sp)
+              }
+              let stId = run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Fallthrough, sp, vdAttr))
+              run List<u32>.append(&mut items, stId)
+            } else {
+              let stId = run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Null, sp, vdAttr))
+              run List<u32>.append(&mut items, stId)
+            }
+            sawStmt = true
+          } else {
+            TokenStream.restore(&mut self.parser.stream, cpAttr)
+          }
+        }
+        if !parsedAsAttrStmt {
+          if sawStmt && !P.isAtLeastC99(self.parser.mode) {
+            run BodyChecker.emit(&mut self.*, BodyDiagKind.MixedDeclAndStmtPreC99, true, Span.fromToken(tok))
+          }
+          run BodyChecker.parseBlockDeclaration(&mut self.*, false, &mut items, &mut session.*, chunkPool, embedPool, idents)
+        }
+      } else {
+        let stId = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+        run List<u32>.append(&mut items, stId)
+        sawStmt = true
+      }
+      if StreamCheckpoint.samePosition(cpItem, TokenStream.save(&self.parser.stream)) {
+        drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      }
+    }
+
+    let rb = run Parser.expectPunct(&mut self.parser, Tok.TK_RBRACE, chunkPool, embedPool, idents)
+    run BodyChecker.drainParserDiags(&mut self.*)
+    let blockHadVla = List<u32>.length(&self.activeVlas) > savedVlaCount
+    while List<u32>.length(&self.activeVlas) > savedVlaCount {
+      drop List<u32>.pop(&mut self.activeVlas)
+    }
+    if pushNewScope {
+      ScopeTable.popScope(&mut self.parser.scope)
+    }
+
+    let cStart = usize.toU32(List<u32>.length(&self.stmtChildren))
+    let itSlice = List<u32>.asSlice(&items)
+    let mut i = usize.ZERO
+    while i < itSlice.length {
+      run List<u32>.append(&mut self.stmtChildren, itSlice[i])
+      i = i + usize.ONE
+    }
+    let mut st = makeStmt(StmtKind.Compound, Span.merge(startSpan, Span.fromToken(rb)), usize.toU32(savedVlaCount))
+    st.childrenStart = cStart
+    st.childrenLen = usize.toU32(itSlice.length)
+    st.hasVla = blockHadVla
+    return run BodyChecker.addStmt(&mut self.*, st)
+  }
+
+  /// Parses one statement (`ST-1`–`ST-6`).
+  effect fn parseStmt(
+    self: &mut Self,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tok = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+    let startSpan = Span.fromToken(tok)
+    let vlaDepth = BodyChecker.currentVlaDepth(&self.*)
+
+    // Leading C23 statement attributes (`[[fallthrough]];`, `[[likely]]`, etc., `AT-3`).
+    if TokenStream.peekIsDoubleLBracket(&self.parser.stream, chunkPool) {
+      let attrs = run Parser.parseAttrs(&mut self.parser, chunkPool, embedPool, idents)
+      let after = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      if attrs.isFallthrough {
+        if P.isPunct(after, Tok.TK_SEMI) {
+          let semi = run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+          let sp = Span.merge(startSpan, Span.fromToken(semi))
+          if List<u32>.length(&self.switchStack) == usize.ZERO {
+            run BodyChecker.emit(&mut self.*, BodyDiagKind.FallthroughInvalidPlacement, true, sp)
+          } else if !(run BodyChecker.checkNextIsCaseOrDefault(&mut self.*, chunkPool, embedPool, idents)) {
+            run BodyChecker.emit(&mut self.*, BodyDiagKind.FallthroughNotBeforeCase, true, sp)
+          }
+          return run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Fallthrough, sp, vlaDepth))
+        }
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.FallthroughInvalidPlacement, true, startSpan)
+      }
+      return run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+    }
+
+    // Compound statement `{ ... }`.
+    if P.isPunct(tok, Tok.TK_LBRACE) {
+      return run BodyChecker.parseCompoundStmt(&mut self.*, true, &mut session.*, chunkPool, embedPool, idents)
+    }
+
+    // Null statement `;`.
+    if P.isPunct(tok, Tok.TK_SEMI) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      return run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Null, startSpan, vlaDepth))
+    }
+
+    // Labeled statement `<ident> : [stmt | decl | }]` (`ST-1`).
+    if run BodyChecker.isUserLabelAhead(&mut self.*, chunkPool, embedPool, idents) {
+      let idTok = run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let colon = run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let lblSpan = Span.merge(Span.fromToken(idTok), Span.fromToken(colon))
+      let labelId = run BodyChecker.getOrCreateUserLabel(&mut self.*, idTok.ident, true, lblSpan)
+      let nextTok = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      let mut subStmt = NO_STMT
+      if P.isPunct(nextTok, Tok.TK_RBRACE) {
+        // C23 allows label immediately before `}` (`ST-1`); pre-C23 rejects!
+        if !self.parser.mode.isC23() {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.LabelAtBlockEndPreC23, true, lblSpan)
+        }
+        subStmt = run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Null, lblSpan, vlaDepth))
+      } else if !(run BodyChecker.isUserLabelAhead(&mut self.*, chunkPool, embedPool, idents))
+        && !P.isKw(nextTok, Keyword.Case) && !P.isKw(nextTok, Keyword.Default)
+        && (run Parser.canStartDeclSpec(&mut self.parser, nextTok, chunkPool, idents)) {
+        // C23 allows label before declaration (`ST-1`); pre-C23 rejects!
+        if !self.parser.mode.isC23() {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.LabelBeforeDeclPreC23, true, lblSpan)
+        }
+        let mut declStmts = List<u32>.make()
+        run BodyChecker.parseBlockDeclaration(&mut self.*, false, &mut declStmts, &mut session.*, chunkPool, embedPool, idents)
+        if List<u32>.length(&declStmts) == usize.ONE {
+          subStmt = List<u32>.get(&declStmts, usize.ZERO)
+        } else {
+          let cStart = usize.toU32(List<u32>.length(&self.stmtChildren))
+          let ds = List<u32>.asSlice(&declStmts)
+          let mut di = usize.ZERO
+          while di < ds.length {
+            run List<u32>.append(&mut self.stmtChildren, ds[di])
+            di = di + usize.ONE
+          }
+          let mut grp = makeStmt(StmtKind.Compound, lblSpan, vlaDepth)
+          grp.childrenStart = cStart
+          grp.childrenLen = usize.toU32(ds.length)
+          subStmt = run BodyChecker.addStmt(&mut self.*, grp)
+        }
+      } else {
+        subStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      }
+      let mut st = makeStmt(StmtKind.Label, lblSpan, vlaDepth)
+      st.labelId = labelId
+      st.bodyStmt = subStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `case const-expr : stmt` (`ST-1`, `ST-4`, Duff's device!).
+    if P.isKw(tok, Keyword.Case) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let valExprId = run Parser.parseConditionalExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let colon = run Parser.expectPunct(&mut self.parser, Tok.TK_COLON, chunkPool, embedPool, idents)
+      let caseSpan = Span.merge(startSpan, Span.fromToken(colon))
+      let mut caseVal: i64 = 0
+      if let Option<I128>.Some { value: iv } = run Parser.evalIntConstExpr(&mut self.parser, valExprId, &session.*) {
+        caseVal = iv.toI64Trunc()
+      }
+      run BodyChecker.drainParserDiags(&mut self.*)
+
+      let mut swIdx = NO_SWITCH
+      let mut lblId = NO_LABEL
+      if List<u32>.length(&self.switchStack) == usize.ZERO {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.CaseOutsideSwitch, true, caseSpan)
+      } else {
+        swIdx = List<u32>.get(&self.switchStack, List<u32>.length(&self.switchStack) - usize.ONE)
+        let swRec = List<SwitchRecord>.get(&self.switches, u32.toUsize(swIdx))
+        if vlaDepth > swRec.vlaDepthAtSwitch {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.CaseJumpIntoVlaScope, true, caseSpan)
+        }
+        // Check duplicate case value in this `switch`.
+        let mut isDupCase = false
+        let cs = List<SwitchCaseEntry>.asSlice(&self.switchCases)
+        let mut ci = usize.ZERO
+        while ci < cs.length {
+          if cs[ci].switchIdx == swIdx && !cs[ci].isDefault && cs[ci].value == caseVal {
+            isDupCase = true
+            break
+          }
+          ci = ci + usize.ONE
+        }
+        drop cs
+        if isDupCase {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.DuplicateCaseValue, true, caseSpan)
+        }
+        lblId = run BodyChecker.allocSyntheticLabel(&mut self.*, caseSpan)
+        run List<SwitchCaseEntry>.append(
+          &mut self.switchCases,
+          SwitchCaseEntry {
+            switchIdx: swIdx,
+            isDefault: false,
+            value: caseVal,
+            labelId: lblId,
+            vlaDepth: vlaDepth,
+            span: caseSpan,
+          },
+        )
+      }
+      let nextT = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      let subStmt = if P.isPunct(nextT, Tok.TK_RBRACE) {
+        if !self.parser.mode.isC23() {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.LabelAtBlockEndPreC23, true, caseSpan)
+        }
+        run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Null, caseSpan, vlaDepth))
+      } else {
+        run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      }
+      let mut st = makeStmt(StmtKind.Case, caseSpan, vlaDepth)
+      st.switchIdx = swIdx
+      st.labelId = lblId
+      st.caseValue = caseVal
+      st.bodyStmt = subStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `default : stmt` (`ST-1`, `ST-4`).
+    if P.isKw(tok, Keyword.Default) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let colon = run Parser.expectPunct(&mut self.parser, Tok.TK_COLON, chunkPool, embedPool, idents)
+      let defSpan = Span.merge(startSpan, Span.fromToken(colon))
+      let mut swIdx = NO_SWITCH
+      let mut lblId = NO_LABEL
+      if List<u32>.length(&self.switchStack) == usize.ZERO {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.DefaultOutsideSwitch, true, defSpan)
+      } else {
+        swIdx = List<u32>.get(&self.switchStack, List<u32>.length(&self.switchStack) - usize.ONE)
+        let mut swRec = List<SwitchRecord>.get(&self.switches, u32.toUsize(swIdx))
+        if vlaDepth > swRec.vlaDepthAtSwitch {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.CaseJumpIntoVlaScope, true, defSpan)
+        }
+        if swRec.hasDefault {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.DuplicateDefault, true, defSpan)
+        } else {
+          lblId = run BodyChecker.allocSyntheticLabel(&mut self.*, defSpan)
+          swRec.hasDefault = true
+          swRec.defaultLabelId = lblId
+          List<SwitchRecord>.set(&mut self.switches, u32.toUsize(swIdx), swRec)
+          run List<SwitchCaseEntry>.append(
+            &mut self.switchCases,
+            SwitchCaseEntry {
+              switchIdx: swIdx,
+              isDefault: true,
+              value: 0,
+              labelId: lblId,
+              vlaDepth: vlaDepth,
+              span: defSpan,
+            },
+          )
+        }
+      }
+      let nextT = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      let subStmt = if P.isPunct(nextT, Tok.TK_RBRACE) {
+        if !self.parser.mode.isC23() {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.LabelAtBlockEndPreC23, true, defSpan)
+        }
+        run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Null, defSpan, vlaDepth))
+      } else {
+        run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      }
+      let mut st = makeStmt(StmtKind.Default, defSpan, vlaDepth)
+      st.switchIdx = swIdx
+      st.labelId = lblId
+      st.bodyStmt = subStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `if ( cond ) then [else else]` (`ST-4`, C99+ block scope).
+    if P.isKw(tok, Keyword.If) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isAtLeastC99(self.parser.mode) {
+        run ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
+      }
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+      let condId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let thenStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      let mut elseStmt = NO_STMT
+      if P.isKw(run Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Keyword.Else) {
+        drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+        elseStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      }
+      if P.isAtLeastC99(self.parser.mode) {
+        ScopeTable.popScope(&mut self.parser.scope)
+      }
+      let mut st = makeStmt(StmtKind.If, startSpan, vlaDepth)
+      st.exprId = condId
+      st.bodyStmt = thenStmt
+      st.auxStmt = elseStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `switch ( expr ) body` (`ST-4`, supports Duff's device!).
+    if P.isKw(tok, Keyword.Switch) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isAtLeastC99(self.parser.mode) {
+        run ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
+      }
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+      let ctrlId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let ctrlEx = self.parser.typed.getExpr(ctrlId)
+      if !session.types.isInteger(ctrlEx.ty) && ctrlEx.kind != ExprKind.Error {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.SwitchExprNotInteger, true, ctrlEx.span)
+      }
+      let swIdx = usize.toU32(List<SwitchRecord>.length(&self.switches))
+      run List<SwitchRecord>.append(
+        &mut self.switches,
+        SwitchRecord {
+          switchIdx: swIdx,
+          ctrlTy: ctrlEx.ty,
+          hasDefault: false,
+          defaultLabelId: NO_LABEL,
+          vlaDepthAtSwitch: vlaDepth,
+        },
+      )
+      run List<u32>.append(&mut self.switchStack, swIdx)
+      let bodyStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      drop List<u32>.pop(&mut self.switchStack)
+      if P.isAtLeastC99(self.parser.mode) {
+        ScopeTable.popScope(&mut self.parser.scope)
+      }
+      let mut st = makeStmt(StmtKind.Switch, startSpan, vlaDepth)
+      st.exprId = ctrlId
+      st.bodyStmt = bodyStmt
+      st.switchIdx = swIdx
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `while ( cond ) body` (`ST-5`).
+    if P.isKw(tok, Keyword.While) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isAtLeastC99(self.parser.mode) {
+        run ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
+      }
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+      let condId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      self.loopDepth = self.loopDepth + 1
+      let bodyStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      self.loopDepth = self.loopDepth - 1
+      if P.isAtLeastC99(self.parser.mode) {
+        ScopeTable.popScope(&mut self.parser.scope)
+      }
+      let mut st = makeStmt(StmtKind.While, startSpan, vlaDepth)
+      st.exprId = condId
+      st.bodyStmt = bodyStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `do body while ( cond );` (`ST-5`).
+    if P.isKw(tok, Keyword.Do) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isAtLeastC99(self.parser.mode) {
+        run ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
+      }
+      self.loopDepth = self.loopDepth + 1
+      let bodyStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      self.loopDepth = self.loopDepth - 1
+      let wTok = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isKw(wTok, Keyword.While) {
+        drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      } else {
+        run Parser.emitDiag(&mut self.parser, DiagCode.ExpectedToken, Span.fromToken(wTok))
+      }
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+      let condId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      if P.isAtLeastC99(self.parser.mode) {
+        ScopeTable.popScope(&mut self.parser.scope)
+      }
+      let mut st = makeStmt(StmtKind.DoWhile, startSpan, vlaDepth)
+      st.exprId = condId
+      st.bodyStmt = bodyStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `for ( [decl | expr] ; [cond] ; [step] ) body` (`ST-5`, C99+ 6.8.6).
+    if P.isKw(tok, Keyword.For) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isAtLeastC99(self.parser.mode) {
+        run ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
+      }
+      let savedVlaFor = List<u32>.length(&self.activeVlas)
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+      let mut initStmt = NO_STMT
+      let mut initExpr = NO_EXPR
+      let tInit = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isPunct(tInit, Tok.TK_SEMI) {
+        drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      } else if run Parser.canStartDeclSpec(&mut self.parser, tInit, chunkPool, idents) {
+        if !P.isAtLeastC99(self.parser.mode) {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.MixedDeclAndStmtPreC99, true, Span.fromToken(tInit))
+        }
+        let mut declItems = List<u32>.make()
+        run BodyChecker.parseBlockDeclaration(&mut self.*, true, &mut declItems, &mut session.*, chunkPool, embedPool, idents)
+        if List<u32>.length(&declItems) == usize.ONE {
+          initStmt = List<u32>.get(&declItems, usize.ZERO)
+        } else if List<u32>.length(&declItems) > usize.ONE {
+          let cStart = usize.toU32(List<u32>.length(&self.stmtChildren))
+          let ds = List<u32>.asSlice(&declItems)
+          let mut di = usize.ZERO
+          while di < ds.length {
+            run List<u32>.append(&mut self.stmtChildren, ds[di])
+            di = di + usize.ONE
+          }
+          let mut grp = makeStmt(StmtKind.Compound, Span.fromToken(tInit), BodyChecker.currentVlaDepth(&self.*))
+          grp.childrenStart = cStart
+          grp.childrenLen = usize.toU32(ds.length)
+          initStmt = run BodyChecker.addStmt(&mut self.*, grp)
+        }
+      } else {
+        initExpr = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+        drop run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      }
+
+      let mut condId = NO_EXPR
+      if !P.isPunct(run Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_SEMI) {
+        condId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      }
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+
+      let mut stepId = NO_EXPR
+      if !P.isPunct(run Parser.peek(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_RPAREN) {
+        stepId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      }
+      drop run Parser.expectPunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+
+      self.loopDepth = self.loopDepth + 1
+      let bodyStmt = run BodyChecker.parseStmt(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      self.loopDepth = self.loopDepth - 1
+
+      while List<u32>.length(&self.activeVlas) > savedVlaFor {
+        drop List<u32>.pop(&mut self.activeVlas)
+      }
+      if P.isAtLeastC99(self.parser.mode) {
+        ScopeTable.popScope(&mut self.parser.scope)
+      }
+      let mut st = makeStmt(StmtKind.For, startSpan, vlaDepth)
+      st.auxStmt = initStmt
+      st.expr2Id = initExpr
+      st.exprId = condId
+      st.expr3Id = stepId
+      st.bodyStmt = bodyStmt
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // `goto ident ;` (`ST-6`, checked against VLA scopes after body parse!).
+    if P.isKw(tok, Keyword.Goto) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let targetTok = run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let semi = run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let sp = Span.merge(startSpan, Span.fromToken(semi))
+      let mut lblId = NO_LABEL
+      if targetTok.kind == CTokenKind.Ident {
+        lblId = run BodyChecker.getOrCreateUserLabel(&mut self.*, targetTok.ident, false, sp)
+      } else {
+        run Parser.emitDiag(&mut self.parser, DiagCode.ExpectedToken, Span.fromToken(targetTok))
+        run BodyChecker.drainParserDiags(&mut self.*)
+      }
+      let mut st = makeStmt(StmtKind.Goto, sp, vlaDepth)
+      st.labelId = lblId
+      let stIdx = run BodyChecker.addStmt(&mut self.*, st)
+      if lblId != NO_LABEL {
+        let snap = run BodyChecker.snapshotActiveVlas(&mut self.*)
+        run List<PendingGoto>.append(
+          &mut self.pendingGotos,
+          PendingGoto {
+            stmtIdx: stIdx,
+            labelId: lblId,
+            vlaStackStart: snap.start,
+            vlaStackLen: snap.len,
+            span: sp,
+          },
+        )
+      }
+      return stIdx
+    }
+
+    // `continue ;` (`ST-6`).
+    if P.isKw(tok, Keyword.Continue) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let semi = run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let sp = Span.merge(startSpan, Span.fromToken(semi))
+      if self.loopDepth == 0 {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.ContinueOutsideLoop, true, sp)
+      }
+      return run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Continue, sp, vlaDepth))
+    }
+
+    // `break ;` (`ST-6`).
+    if P.isKw(tok, Keyword.Break) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      let semi = run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let sp = Span.merge(startSpan, Span.fromToken(semi))
+      if self.loopDepth == 0 && List<u32>.length(&self.switchStack) == usize.ZERO {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.BreakOutsideLoopOrSwitch, true, sp)
+      }
+      return run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Break, sp, vlaDepth))
+    }
+
+    // `return [expr] ;` (`ST-6`).
+    if P.isKw(tok, Keyword.Return) {
+      drop run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+      self.hasReturnStmt = true
+      let isVoidRet = session.types.isVoid(self.returnTy)
+      let mut retExpr = NO_EXPR
+      let nextT = run Parser.peek(&mut self.parser, chunkPool, embedPool, idents)
+      if P.isPunct(nextT, Tok.TK_SEMI) {
+        let semi = run Parser.next(&mut self.parser, chunkPool, embedPool, idents)
+        let sp = Span.merge(startSpan, Span.fromToken(semi))
+        if !isVoidRet {
+          // C90 permits `return;` in non-void functions (UB if caller uses value); C99+ constraint!
+          let isErr = P.isAtLeastC99(self.parser.mode)
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.EmptyReturnInNonVoidFunc, isErr, sp)
+        }
+        if self.isNoreturn {
+          run BodyChecker.emit(&mut self.*, BodyDiagKind.ReturnInNoreturnFunc, false, sp)
+        }
+        return run BodyChecker.addStmt(&mut self.*, makeStmt(StmtKind.Return, sp, vlaDepth))
+      }
+      retExpr = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+      let semi = run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      run BodyChecker.drainParserDiags(&mut self.*)
+      let sp = Span.merge(startSpan, Span.fromToken(semi))
+      if isVoidRet {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.ReturnValueInVoidFunc, true, sp)
+      }
+      if self.isNoreturn {
+        run BodyChecker.emit(&mut self.*, BodyDiagKind.ReturnInNoreturnFunc, false, sp)
+      }
+      let mut st = makeStmt(StmtKind.Return, sp, vlaDepth)
+      st.exprId = retExpr
+      return run BodyChecker.addStmt(&mut self.*, st)
+    }
+
+    // Expression statement `expr ;` (`ST-3`).
+    let eId = run Parser.parseExpr(&mut self.parser, &mut session.*, chunkPool, embedPool, idents)
+    let semi = run Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+    run BodyChecker.drainParserDiags(&mut self.*)
+    let mut st = makeStmt(StmtKind.Expr, Span.merge(startSpan, Span.fromToken(semi)), vlaDepth)
+    st.exprId = eId
+    return run BodyChecker.addStmt(&mut self.*, st)
+  }
+}
+
+/// Parses and checks one function body (`body`) against the translation unit's file-scope ordinal
+/// snapshot (`fileScope`) without mutating `fileScope` (§3.2).
+pub effect fn parseFunctionBody(
+  unitChunks: &[u32],
+  body: &FunctionBodyRecord,
+  funcDecl: TT.TypedDecl,
+  fileScope: &ScopeTable,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> TypedBody
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let fnNode = session.types.node(session.types.unqualified(funcDecl.ty))
+  let retTy = if fnNode.kind == TypeKind.Function { fnNode.inner } else { session.types.intType() }
+  let isVar = fnNode.kind == TypeKind.Function && fnNode.isVariadic
+
+  let mut parser = run Parser.makeForBody(unitChunks, body, fileScope, mode, target, hosted)
+
+  // Push parameter scope (depth 1) and bind every named parameter!
+  run ScopeTable.pushScope(&mut parser.scope, ScopeKind.Block)
+  let mut localDecls = List<LocalDecl>.make()
+  let pNames = List<u32>.asSlice(&body.paramNames)
+  let pTypes = List<TypeId>.asSlice(&body.paramTypes)
+  let mut pi = usize.ZERO
+  while pi < pTypes.length {
+    let pName = if pi < pNames.length { pNames[pi] } else { Ident.NONE }
+    let pTy = pTypes[pi]
+    let localIdx = usize.toU32(List<LocalDecl>.length(&localDecls))
+    run List<LocalDecl>.append(
+      &mut localDecls,
+      LocalDecl {
+        localId: localIdx,
+        name: pName,
+        ty: pTy,
+        storageClass: SC_NONE,
+        initId: NO_INIT,
+        constValIdx: NO_CONST,
+        alignasBytes: 0,
+        isParam: true,
+        paramIndex: usize.toU32(pi),
+        isStaticLocal: false,
+        staticLocalIdx: NO_DECL,
+        isExtern: false,
+        isVla: false,
+        vlaDimsStart: 0,
+        vlaDimsLen: 0,
+        vlaScopeId: 0,
+        span: funcDecl.span,
+      },
+    )
+    if pName != Ident.NONE {
+      let dDig = Scope.computeDeclDigest(DeclKind.Object, Linkage.None, P.typeDigest(&session.types, pTy), false, true, 0)
+      drop run ScopeTable.declareOrdinary(&mut parser.scope, pName, DeclKind.Object, Linkage.None, pTy.index, localIdx, dDig, funcDecl.span.toLoc(), false, true)
+    }
+    pi = pi + usize.ONE
+  }
+
+  let mut checker = BodyChecker {
+    parser: move parser,
+    funcName: body.funcName,
+    funcTy: funcDecl.ty,
+    returnTy: retTy,
+    isNoreturn: funcDecl.isNoreturn,
+    isVariadic: isVar,
+    stmts: List<TypedStmt>.make(),
+    stmtChildren: List<u32>.make(),
+    localDecls: move localDecls,
+    vlaDimExprs: List<u32>.make(),
+    switches: List<SwitchRecord>.make(),
+    switchCases: List<SwitchCaseEntry>.make(),
+    labels: List<BodyLabelRecord>.make(),
+    labelVlaStacks: List<u32>.make(),
+    pendingGotos: List<PendingGoto>.make(),
+    staticLocals: List<StaticLocalRecord>.make(),
+    blockExterns: List<BlockExternRecord>.make(),
+    diags: List<BodyDiag>.make(),
+    errorCount: 0,
+    parserDiagCursor: usize.ZERO,
+    loopDepth: 0,
+    switchStack: List<u32>.make(),
+    activeVlas: List<u32>.make(),
+    nextVlaId: 1,
+    hasReturnStmt: false,
+    definesModifiableStaticLocal: false,
+    usesFuncName: false,
+  }
+
+  let rootStmt = run BodyChecker.parseCompoundStmt(&mut checker, true, &mut session.*, chunkPool, embedPool, idents)
+  run BodyChecker.drainParserDiags(&mut checker)
+  ScopeTable.popScope(&mut checker.parser.scope)
+
+  // Post-body label & goto validation (`ST-1`, `ST-6`, `TY-17`):
+  // 1. Every `goto` must target a defined label and must NOT jump into any VLA scope.
+  let gotoCount = List<PendingGoto>.length(&checker.pendingGotos)
+  let mut gi = usize.ZERO
+  while gi < gotoCount {
+    let g = List<PendingGoto>.get(&checker.pendingGotos, gi)
+    let lbl = List<BodyLabelRecord>.get(&checker.labels, u32.toUsize(g.labelId))
+    if !lbl.isDefined {
+      run BodyChecker.emit(&mut checker, BodyDiagKind.UndefinedLabel, true, g.span)
+    } else if BodyChecker.jumpsIntoVla(&checker, g.vlaStackStart, g.vlaStackLen, lbl.vlaStackStart, lbl.vlaStackLen) {
+      run BodyChecker.emit(&mut checker, BodyDiagKind.GotoIntoVlaScope, true, g.span)
+    }
+    gi = gi + usize.ONE
+  }
+
+  // 2. Unused user labels produce a warning (`ST-1`).
+  let lblCount = List<BodyLabelRecord>.length(&checker.labels)
+  let mut li = usize.ZERO
+  while li < lblCount {
+    let lbl = List<BodyLabelRecord>.get(&checker.labels, li)
+    if !lbl.isSynthetic && lbl.isDefined && !lbl.isUsed {
+      run BodyChecker.emit(&mut checker, BodyDiagKind.UnusedLabel, false, lbl.span)
+    }
+    li = li + usize.ONE
+  }
+
+  // Check if `__func__` was referenced in any expression of this body.
+  let exprs = List<TT.TypedExpr>.asSlice(&checker.parser.typed.exprs)
+  let mut ei = usize.ZERO
+  while ei < exprs.length {
+    if exprs[ei].kind == ExprKind.FuncName {
+      checker.usesFuncName = true
+      break
+    }
+    ei = ei + usize.ONE
+  }
+  drop exprs
+
+  // Collect internal-linkage file-scope references recorded by `Parser`.
+  let mut internalRefs = List<InternalRefRecord>.make()
+  let inNames = List<u32>.asSlice(&checker.parser.usedInternalNames)
+  let inDecls = List<u32>.asSlice(&checker.parser.usedInternalDecls)
+  let inSpans = List<Span>.asSlice(&checker.parser.usedInternalSpans)
+  let mut ii = usize.ZERO
+  while ii < inNames.length {
+    run List<InternalRefRecord>.append(
+      &mut internalRefs,
+      InternalRefRecord {
+        name: inNames[ii],
+        fileDeclId: inDecls[ii],
+        span: inSpans[ii],
+      },
+    )
+    ii = ii + usize.ONE
+  }
+  drop inNames
+  drop inDecls
+  drop inSpans
+
+  let isMain = P.sameBytes(IdentTable.spelling(idents, body.funcName), b"main")
+  let facts = BodyReconcileFacts {
+    declId: body.declId,
+    funcName: body.funcName,
+    ordinal: body.ordinal,
+    definesModifiableStaticLocal: checker.definesModifiableStaticLocal,
+    usesInternalLinkage: List<InternalRefRecord>.length(&internalRefs) > usize.ZERO,
+    usesFuncName: checker.usesFuncName,
+    hasReturnStmt: checker.hasReturnStmt,
+    isMain: isMain,
+    isVariadic: checker.isVariadic,
+    isNoreturn: checker.isNoreturn,
+  }
+
+  checker.parser.typed.stringData = move checker.parser.stream.dataArena
+  return TypedBody {
+    declId: body.declId,
+    funcName: body.funcName,
+    funcTy: checker.funcTy,
+    returnTy: checker.returnTy,
+    ordinal: body.ordinal,
+    rootStmt: rootStmt,
+    typed: move checker.parser.typed,
+    stmts: move checker.stmts,
+    stmtChildren: move checker.stmtChildren,
+    localDecls: move checker.localDecls,
+    vlaDimExprs: move checker.vlaDimExprs,
+    switches: move checker.switches,
+    switchCases: move checker.switchCases,
+    labels: move checker.labels,
+    staticLocals: move checker.staticLocals,
+    blockExterns: move checker.blockExterns,
+    internalRefs: move internalRefs,
+    diags: move checker.diags,
+    errorCount: checker.errorCount,
+    reconcileFacts: facts,
+  }
+}
