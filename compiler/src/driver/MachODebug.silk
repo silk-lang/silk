@@ -66,6 +66,56 @@ pub struct DwarfSections {
   pub debugStr: Bytes,
 }
 
+/// Fixed byte size of one `DW_TAG_subprogram` DIE (`1 + 4 + 8 + 8 + 4 + 4`).
+pub fn subprogramDieSize() -> u64 { return 29 }
+
+/// Per-span layout metadata recorded by [`encodeDwarfIncremental`] for O(dirty) DWARF patching.
+pub struct SpanDwarfLayout {
+  /// Index in the input `spans` slice.
+  pub spanIndex: usize,
+  /// Byte offset of this function's 29-byte `DW_TAG_subprogram` DIE inside `__debug_info`.
+  pub dieRelOff: u64,
+  /// Byte offset of this function's NUL-terminated name inside `__debug_str`.
+  pub nameStrOff: u64,
+  /// Byte offset of this function's line-number sequence inside `__debug_line`.
+  pub lineRelOff: u64,
+  /// Allocated byte capacity for this function's line-number sequence inside `__debug_line`.
+  pub lineCap: u64,
+  /// High 64 bits of [`hashLocations`] for this function.
+  pub locHashHigh: u64,
+  /// Low 64 bits of [`hashLocations`] for this function.
+  pub locHashLow: u64,
+}
+impl Copy for SpanDwarfLayout {}
+
+/// Encoded DWARF sections together with incremental patching cursors and per-span offsets.
+pub struct DwarfBuild {
+  pub sections: DwarfSections,
+  pub spans: List<SpanDwarfLayout>,
+  pub lineCursor: u64,
+  pub lineLimit: u64,
+  pub infoCursor: u64,
+  pub infoLimit: u64,
+  pub strCursor: u64,
+  pub strLimit: u64,
+  pub minPc: u64,
+  pub maxPc: u64,
+}
+
+impl DwarfBuild {
+  /// Returns an empty DWARF build.
+  pub fn empty() -> DwarfBuild {
+    return DwarfBuild {
+      sections: DwarfSections.empty(),
+      spans: List<SpanDwarfLayout>.make(),
+      lineCursor: 0, lineLimit: 0,
+      infoCursor: 0, infoLimit: 0,
+      strCursor: 0, strLimit: 0,
+      minPc: 0, maxPc: 0,
+    }
+  }
+}
+
 impl DwarfSections {
   /// Returns an empty set of DWARF sections (when `--debug false` or no spans are present).
   pub fn empty() -> DwarfSections {
@@ -91,6 +141,13 @@ fn sameBytes(a: &[u8], b: &[u8]) -> bool {
     i = i + usize.ONE
   }
   return true
+}
+
+fn boundedDwarfHeadroom(base: u64, minBytes: u64, maxBytes: u64) -> u64 {
+  let quarter = base / 4
+  if quarter < minBytes { return minBytes }
+  if quarter > maxBytes { return maxBytes }
+  return quarter
 }
 
 effect fn writeUleb128(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -122,6 +179,20 @@ effect fn writeSleb128(out: &mut Bytes, value: i64) -> () ! OutOfMemoryError ? &
     b = u8.bitOr(b, 0x80)
     run AArch64Encode.byte(&mut out.*, b)
   }
+}
+
+/// Computes a deterministic 128-bit digest of one function's DWARF source-location inputs.
+pub fn hashLocations(fileIndex: usize, origin: u64, locations: &[u64]) -> ContentHash {
+  let mut h = ContentHash.stream()
+  ContentHash.appendWord(&mut h, usize.toU64(fileIndex), 8)
+  ContentHash.appendWord(&mut h, origin, 8)
+  ContentHash.appendWord(&mut h, usize.toU64(locations.length), 8)
+  let mut i = usize.ZERO
+  while i < locations.length {
+    ContentHash.appendWord(&mut h, locations[i], 8)
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move h)
 }
 
 impl DebugLineMap {
@@ -179,6 +250,21 @@ impl DebugLineMap {
     return SymbolSource {fileIndex: usize.ZERO, origin: 0}
   }
 
+  /// Hashes only the ordered DWARF source file table (`self.files`).
+  pub fn filesHash(self: &Self) -> ContentHash {
+    let mut hash = ContentHash.stream()
+    let files = List<Bytes>.asSlice(&self.files)
+    ContentHash.appendWord(&mut hash, usize.toU64(files.length), 8)
+    let mut at = usize.ZERO
+    while at < files.length {
+      let file = Bytes.asSlice(&files[at])
+      ContentHash.appendWord(&mut hash, usize.toU64(file.length), 8)
+      ContentHash.append(&mut hash, file)
+      at = at + usize.ONE
+    }
+    return ContentHash.finish(move hash)
+  }
+
   /// Hashes the ordered DWARF file table and the location attached to each symbol.
   pub fn fingerprint(self: &Self) -> ContentHash {
     let mut hash = ContentHash.stream()
@@ -218,14 +304,131 @@ effect fn internDebugStr(strtab: &mut Bytes, s: &[u8]) -> u64 ! OutOfMemoryError
   return off
 }
 
+/// Encodes one function's self-contained DWARF v4 `__debug_line` program sequence
+/// (`DW_LNE_set_address` ... `DW_LNE_end_sequence`).
+pub effect fn encodeLineSequence(
+  vaddr: u64,
+  codeSize: u64,
+  fileIndex: usize,
+  origin: u64,
+  locations: &[u64],
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut line = Bytes.make()
+  // `DW_LNE_set_address`
+  run AArch64Encode.byte(&mut line, 0)
+  run AArch64Encode.byte(&mut line, 9)
+  run AArch64Encode.byte(&mut line, 2)
+  run AArch64Encode.u64Le(&mut line, vaddr)
+
+  if fileIndex != usize.ONE {
+    run AArch64Encode.byte(&mut line, 4) // DW_LNS_set_file
+    run writeUleb128(&mut line, usize.toU64(fileIndex))
+  }
+
+  let mut curOff: u64 = 0
+  let mut curLine: i64 = 1
+  let mut curCol: u64 = 0
+  let mut emittedAny = false
+
+  let mut li = usize.ZERO
+  while li + usize.ONE < locations.length {
+    let off = locations[li]
+    let relPlace = locations[li + usize.ONE]
+    let placed = absolutePlace(origin, relPlace)
+    if placed != 0 && off >= curOff && off < codeSize {
+      let ln = u64.shiftRight(placed, 24)
+      let col = u64.bitAnd(placed, 16777215)
+      if ln > 0 {
+        let deltaPc = off - curOff
+        if deltaPc > 0 {
+          run AArch64Encode.byte(&mut line, 2) // DW_LNS_advance_pc
+          run writeUleb128(&mut line, deltaPc)
+          curOff = off
+        }
+        let targetLine = u64.toI64(ln)
+        if targetLine != curLine {
+          run AArch64Encode.byte(&mut line, 3) // DW_LNS_advance_line
+          run writeSleb128(&mut line, targetLine - curLine)
+          curLine = targetLine
+        }
+        if col != curCol {
+          run AArch64Encode.byte(&mut line, 5) // DW_LNS_set_column
+          run writeUleb128(&mut line, col)
+          curCol = col
+        }
+        run AArch64Encode.byte(&mut line, 1) // DW_LNS_copy
+        emittedAny = true
+      }
+    }
+    li = li + 2
+  }
+
+  if !emittedAny && origin != 0 {
+    let origLine = u64.shiftRight(origin, 24)
+    let origCol = u64.bitAnd(origin, 16777215)
+    if origLine > 0 {
+      let targetLine = u64.toI64(origLine)
+      if targetLine != curLine {
+        run AArch64Encode.byte(&mut line, 3)
+        run writeSleb128(&mut line, targetLine - curLine)
+      }
+      if origCol != curCol {
+        run AArch64Encode.byte(&mut line, 5)
+        run writeUleb128(&mut line, origCol)
+      }
+      run AArch64Encode.byte(&mut line, 1)
+    }
+  }
+
+  if codeSize > curOff {
+    run AArch64Encode.byte(&mut line, 2)
+    run writeUleb128(&mut line, codeSize - curOff)
+  }
+  run AArch64Encode.byte(&mut line, 0)
+  run AArch64Encode.byte(&mut line, 1)
+  run AArch64Encode.byte(&mut line, 1) // DW_LNE_end_sequence
+  return move line
+}
+
+/// Encodes one fixed 29-byte `DW_TAG_subprogram` DIE (abbrev 2 with fixed `DW_FORM_data4` file/line).
+pub effect fn encodeSubprogramDie(
+  nameOff: u64,
+  vaddr: u64,
+  codeSize: u64,
+  fileIndex: usize,
+  origin: u64,
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let declLine = u64.shiftRight(origin, 24)
+  let mut out = run Bytes.makeWithCapacity(29)
+  run AArch64Encode.byte(&mut out, 2)
+  run AArch64Encode.u32Le(&mut out, nameOff)
+  run AArch64Encode.u64Le(&mut out, vaddr)
+  run AArch64Encode.u64Le(&mut out, codeSize)
+  run AArch64Encode.u32Le(&mut out, usize.toU64(fileIndex))
+  run AArch64Encode.u32Le(&mut out, if declLine > 0 { declLine } else { 1 })
+  return move out
+}
+
 /// Encodes complete DWARF v4 `__debug_line`, `__debug_info`, `__debug_abbrev`, and `__debug_str`
 /// sections from `files` and `spans` for embedding inside a Mach-O `__DWARF` segment.
 pub effect fn encodeDwarf(
   files: &[Bytes],
   spans: &[FunctionDebugSpan],
 ) -> DwarfSections ! OutOfMemoryError ? &mut Allocator {
+  let built = run encodeDwarfIncremental(files, spans, false)
+  return move built.sections
+}
+
+/// Encodes DWARF v4 sections and, when `incremental` is true, reserves padded headroom in
+/// `__debug_line` (`DW_LNS_set_basic_block` `0x07` padding), `__debug_info` (null-DIE `0x00`
+/// padding), and `__debug_str` (`0x00` padding) while returning per-span file offsets.
+pub effect fn encodeDwarfIncremental(
+  files: &[Bytes],
+  spans: &[FunctionDebugSpan],
+  incremental: bool,
+) -> DwarfBuild ! OutOfMemoryError ? &mut Allocator {
   if files.length == usize.ZERO || spans.length == usize.ZERO {
-    return DwarfSections.empty()
+    return DwarfBuild.empty()
   }
 
   // 1. Encode DWARF v4 `__debug_line`.
@@ -265,6 +468,7 @@ pub effect fn encodeDwarf(
   let headerEnd = Bytes.length(&line)
   AArch64Encode.patchU32(&mut line, headerLenPos, usize.toU64(headerEnd - headerStart))
 
+  let mut spanLayouts = List<SpanDwarfLayout>.make()
   let mut minPc = u64.MAX
   let mut maxPc: u64 = 0
   let mut si = usize.ZERO
@@ -274,89 +478,55 @@ pub effect fn encodeDwarf(
       if sp.vaddr < minPc { minPc = sp.vaddr }
       if sp.vaddr + sp.codeSize > maxPc { maxPc = sp.vaddr + sp.codeSize }
 
-      // `DW_LNE_set_address`
-      run AArch64Encode.byte(&mut line, 0)
-      run AArch64Encode.byte(&mut line, 9)
-      run AArch64Encode.byte(&mut line, 2)
-      run AArch64Encode.u64Le(&mut line, sp.vaddr)
-
-      if sp.fileIndex != usize.ONE {
-        run AArch64Encode.byte(&mut line, 4) // DW_LNS_set_file
-        run writeUleb128(&mut line, usize.toU64(sp.fileIndex))
-      }
-
-      let mut curOff: u64 = 0
-      let mut curLine: i64 = 1
-      let mut curCol: u64 = 0
-      let mut emittedAny = false
-
-      let locs = List<u64>.asSlice(&sp.locations)
-      let mut li = usize.ZERO
-      while li + usize.ONE < locs.length {
-        let off = locs[li]
-        let relPlace = locs[li + usize.ONE]
-        let placed = absolutePlace(sp.origin, relPlace)
-        if placed != 0 && off >= curOff && off < sp.codeSize {
-          let ln = u64.shiftRight(placed, 24)
-          let col = u64.bitAnd(placed, 16777215)
-          if ln > 0 {
-            let deltaPc = off - curOff
-            if deltaPc > 0 {
-              run AArch64Encode.byte(&mut line, 2) // DW_LNS_advance_pc
-              run writeUleb128(&mut line, deltaPc)
-              curOff = off
-            }
-            let targetLine = u64.toI64(ln)
-            if targetLine != curLine {
-              run AArch64Encode.byte(&mut line, 3) // DW_LNS_advance_line
-              run writeSleb128(&mut line, targetLine - curLine)
-              curLine = targetLine
-            }
-            if col != curCol {
-              run AArch64Encode.byte(&mut line, 5) // DW_LNS_set_column
-              run writeUleb128(&mut line, col)
-              curCol = col
-            }
-            run AArch64Encode.byte(&mut line, 1) // DW_LNS_copy
-            emittedAny = true
-          }
-        }
-        li = li + 2
-      }
-
-      if !emittedAny && sp.origin != 0 {
-        let origLine = u64.shiftRight(sp.origin, 24)
-        let origCol = u64.bitAnd(sp.origin, 16777215)
-        if origLine > 0 {
-          let targetLine = u64.toI64(origLine)
-          if targetLine != curLine {
-            run AArch64Encode.byte(&mut line, 3)
-            run writeSleb128(&mut line, targetLine - curLine)
-          }
-          if origCol != curCol {
-            run AArch64Encode.byte(&mut line, 5)
-            run writeUleb128(&mut line, origCol)
-          }
-          run AArch64Encode.byte(&mut line, 1)
+      let seqOff = usize.toU64(Bytes.length(&line))
+      let seq = run encodeLineSequence(sp.vaddr, sp.codeSize, sp.fileIndex, sp.origin, List<u64>.asSlice(&sp.locations))
+      let seqLen = usize.toU64(Bytes.length(&seq))
+      run Bytes.append(&mut line, Bytes.asSlice(&seq))
+      let mut seqCap = seqLen
+      if incremental {
+        let extra: u64 = 16
+        seqCap = seqLen + extra
+        let mut pad: u64 = 0
+        while pad < extra {
+          run AArch64Encode.byte(&mut line, 7) // DW_LNS_set_basic_block (1-byte no-row pad)
+          pad = pad + 1
         }
       }
-
-      if sp.codeSize > curOff {
-        run AArch64Encode.byte(&mut line, 2)
-        run writeUleb128(&mut line, sp.codeSize - curOff)
-      }
-      run AArch64Encode.byte(&mut line, 0)
-      run AArch64Encode.byte(&mut line, 1)
-      run AArch64Encode.byte(&mut line, 1) // DW_LNE_end_sequence
+      let lh = hashLocations(sp.fileIndex, sp.origin, List<u64>.asSlice(&sp.locations))
+      run List<SpanDwarfLayout>.append(&mut spanLayouts, SpanDwarfLayout {
+        spanIndex: si,
+        dieRelOff: 0,
+        nameStrOff: 0,
+        lineRelOff: seqOff,
+        lineCap: seqCap,
+        locHashHigh: lh.high,
+        locHashLow: lh.low,
+      })
     }
     si = si + usize.ONE
   }
 
-  let totalLineLen = Bytes.length(&line)
-  if totalLineLen < 4 || minPc == u64.MAX {
-    return DwarfSections.empty()
+  if Bytes.length(&line) < 4 || minPc == u64.MAX {
+    return DwarfBuild.empty()
   }
-  AArch64Encode.patchU32(&mut line, 0, usize.toU64(totalLineLen - 4))
+  let lineCursor = usize.toU64(Bytes.length(&line))
+  if incremental {
+    let extraLine = boundedDwarfHeadroom(lineCursor, 16384, 1048576)
+    let mut k: u64 = 0
+    let padChunk: [u8; 64] = [7; 64]
+    while k < extraLine {
+      let rem = extraLine - k
+      let n: usize = if rem < 64 { u64.toUsize(rem) } else { 64 }
+      let mut b = usize.ZERO
+      while b < n {
+        run AArch64Encode.byte(&mut line, padChunk[b])
+        b = b + usize.ONE
+      }
+      k = k + usize.toU64(n)
+    }
+  }
+  let lineLimit = usize.toU64(Bytes.length(&line))
+  AArch64Encode.patchU32(&mut line, 0, lineLimit - 4)
 
   // 2. Encode `__debug_abbrev`:
   //    Abbrev 1: DW_TAG_compile_unit (0x11), DW_CHILDREN_yes (1)
@@ -370,8 +540,8 @@ pub effect fn encodeDwarf(
   //      DW_AT_name     (0x03) DW_FORM_strp (0x0E)
   //      DW_AT_low_pc   (0x11) DW_FORM_addr (0x01)
   //      DW_AT_high_pc  (0x12) DW_FORM_data8 (0x07)
-  //      DW_AT_decl_file(0x3A) DW_FORM_udata (0x0F)
-  //      DW_AT_decl_line(0x3B) DW_FORM_udata (0x0F)
+  //      DW_AT_decl_file(0x3A) DW_FORM_data4 (0x06)
+  //      DW_AT_decl_line(0x3B) DW_FORM_data4 (0x06)
   let mut abbrev = Bytes.make()
   let abbrevBytes: [u8; 34] = [
     1, 0x11, 1,
@@ -386,8 +556,8 @@ pub effect fn encodeDwarf(
     0x03, 0x0E,
     0x11, 0x01,
     0x12, 0x07,
-    0x3A, 0x0F,
-    0x3B, 0x0F,
+    0x3A, 0x06,
+    0x3B, 0x06,
     0, 0,
     0, 0,
   ]
@@ -415,32 +585,54 @@ pub effect fn encodeDwarf(
   run AArch64Encode.u64Le(&mut info, maxPc - minPc)
   run AArch64Encode.u32Le(&mut info, 0) // stmt_list = 0
 
-  // Subprogram DIEs (abbrev 2).
-  si = usize.ZERO
-  while si < spans.length {
-    let sp = &spans[si]
-    if sp.codeSize > 0 && sp.fileIndex > usize.ZERO {
-      let fnName = Bytes.asSlice(&sp.name)
-      let nameOff = run internDebugStr(&mut strtab, if fnName.length > usize.ZERO { fnName } else { b"<fn>" })
-      let declLine = u64.shiftRight(sp.origin, 24)
-      run AArch64Encode.byte(&mut info, 2)
-      run AArch64Encode.u32Le(&mut info, nameOff)
-      run AArch64Encode.u64Le(&mut info, sp.vaddr)
-      run AArch64Encode.u64Le(&mut info, sp.codeSize)
-      run writeUleb128(&mut info, usize.toU64(sp.fileIndex))
-      run writeUleb128(&mut info, if declLine > 0 { declLine } else { 1 })
-    }
-    si = si + usize.ONE
+  // Subprogram DIEs (abbrev 2, fixed 29 bytes each).
+  let layoutsMut = List<SpanDwarfLayout>.asMutSlice(&mut spanLayouts)
+  let mut li2 = usize.ZERO
+  while li2 < layoutsMut.length {
+    let sp = &spans[layoutsMut[li2].spanIndex]
+    let fnName = Bytes.asSlice(&sp.name)
+    let nameOff = run internDebugStr(&mut strtab, if fnName.length > usize.ZERO { fnName } else { b"<fn>" })
+    let dieOff = usize.toU64(Bytes.length(&info))
+    let die = run encodeSubprogramDie(nameOff, sp.vaddr, sp.codeSize, sp.fileIndex, sp.origin)
+    run Bytes.append(&mut info, Bytes.asSlice(&die))
+    layoutsMut[li2].dieRelOff = dieOff
+    layoutsMut[li2].nameStrOff = nameOff
+    li2 = li2 + usize.ONE
   }
+  drop layoutsMut
+  let infoCursor = usize.toU64(Bytes.length(&info))
   run AArch64Encode.byte(&mut info, 0) // end children of compile unit
+  if incremental {
+    let extraInfo = boundedDwarfHeadroom(infoCursor, 8192, 524288)
+    let pad = run Bytes.zeroed(u64.toUsize(extraInfo))
+    run Bytes.append(&mut info, Bytes.asSlice(&pad))
+  }
+  let infoLimit = usize.toU64(Bytes.length(&info))
+  AArch64Encode.patchU32(&mut info, 0, infoLimit - 4)
 
-  let infoLen = Bytes.length(&info)
-  AArch64Encode.patchU32(&mut info, 0, usize.toU64(infoLen - 4))
+  let strCursor = usize.toU64(Bytes.length(&strtab))
+  if incremental {
+    let extraStr = boundedDwarfHeadroom(strCursor, 8192, 524288)
+    let pad = run Bytes.zeroed(u64.toUsize(extraStr))
+    run Bytes.append(&mut strtab, Bytes.asSlice(&pad))
+  }
+  let strLimit = usize.toU64(Bytes.length(&strtab))
 
-  return DwarfSections {
-    debugLine: move line,
-    debugInfo: move info,
-    debugAbbrev: move abbrev,
-    debugStr: move strtab,
+  return DwarfBuild {
+    sections: DwarfSections {
+      debugLine: move line,
+      debugInfo: move info,
+      debugAbbrev: move abbrev,
+      debugStr: move strtab,
+    },
+    spans: move spanLayouts,
+    lineCursor: lineCursor,
+    lineLimit: lineLimit,
+    infoCursor: infoCursor,
+    infoLimit: infoLimit,
+    strCursor: strCursor,
+    strLimit: strLimit,
+    minPc: minPc,
+    maxPc: maxPc,
   }
 }
