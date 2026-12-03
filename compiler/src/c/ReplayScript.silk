@@ -1,0 +1,973 @@
+//! Replay script engine, differential comparison, and counter budgets for
+//! `silk cc --replay script.toml` and `--differential` (§4.6).
+//!
+//! Supports all §4.6 edit kinds (`initial`, `trivia`, `trivia-in-body`, `body`,
+//! `signature`, `struct-field`, `macro`, `add`, `delete`, `rename`, `define`,
+//! `include-order`), emits and parses the standardized counter line per step,
+//! verifies counter ceilings/floors against `compiler/fixtures/replay/budgets.toml`
+//! without any wall-clock timing assertions, and compares cached vs fresh
+//! outputs and diagnostics under `--differential`.
+
+import c.Diag { ResolvedDiagnostic }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.schema.issue { SchemaError }
+import silk.schema.schema { Schema, Spec }
+import silk.schema.toml { SchemaToml }
+import silk.text.string { InvalidUtf8, String }
+
+/// Error raised when parsing or applying a replay script or budget file fails.
+pub struct ReplayScriptError {
+  pub reason: Bytes,
+}
+
+/// Every edit kind tracked by `silk cc --replay` (§4.6).
+pub enum EditKind {
+  Initial,
+  Trivia,
+  TriviaInBody,
+  Body,
+  Signature,
+  StructField,
+  Macro,
+  Add,
+  Delete,
+  Rename,
+  Define,
+  IncludeOrder,
+}
+
+/// Link mode reported on a replay counter line (§4.6).
+pub enum LinkMode {
+  /// No link step (e.g., `-E`, `-fsyntax-only`, or `-c`).
+  None,
+  /// Incremental/direct link via `DirectLink` (§4.5).
+  Direct,
+  /// Full system link.
+  Full,
+  /// Fragment relink without re-emitting unchanged fragments.
+  Relink,
+}
+
+/// One step's edit instruction parsed from `[[edit]]` in a replay `script.toml`.
+pub struct ReplayEdit {
+  pub kind: EditKind,
+  /// Target file/module path (or `"-"` for unit-level `define` / `include-order` edits).
+  pub file: String,
+  pub find: Option<String>,
+  pub replace: Option<String>,
+  pub to: Option<String>,
+  /// `-D` definitions to add or replace (for `define` edits).
+  pub defines: List<String>,
+  /// `-U` macro names to remove (for `define` edits).
+  pub undefs: List<String>,
+  /// Replacement `-I` include directory search list (for `include-order` edits).
+  pub includeDirs: List<String>,
+}
+
+/// Parsed replay script (`script.toml`).
+pub struct ReplayScript {
+  pub name: String,
+  pub inputs: List<String>,
+  pub defines: List<String>,
+  pub includeDirs: List<String>,
+  pub edits: List<ReplayEdit>,
+}
+
+/// One in-memory file inside a [`ReplayWorkspace`].
+pub struct ReplayFile {
+  pub path: String,
+  pub content: Bytes,
+}
+
+/// Mutable workspace state evolved step-by-step by [`ReplayWorkspace.applyEdit`].
+pub struct ReplayWorkspace {
+  pub files: List<ReplayFile>,
+  pub defines: List<String>,
+  pub includeDirs: List<String>,
+}
+
+/// Standardized §4.6 per-step counters (zero wall-clock timing fields).
+pub struct StepCounters {
+  pub filesLexed: u64,
+  pub inclusionsReplayed: u64,
+  pub inclusionsRun: u64,
+  pub declChunksReplayed: u64,
+  pub declChunksRun: u64,
+  pub bodiesReplayed: u64,
+  pub bodiesRun: u64,
+  pub fragmentsEmitted: u64,
+  pub linkMode: LinkMode,
+}
+
+impl Copy for StepCounters {}
+
+/// One emitted step record on the `silk-cc-replay` log stream.
+pub struct StepRecord {
+  pub step: u64,
+  pub kind: EditKind,
+  pub target: String,
+  pub counters: StepCounters,
+}
+
+/// One step's counter budget in `compiler/fixtures/replay/budgets.toml` (`[[cc-workspace.steps]]`).
+///
+/// Only deterministic count ceilings/floors and `link_mode` are permitted; no timing fields.
+pub struct CcStepBudget {
+  pub kind: String,
+  pub target: String,
+  pub maxFilesLexed: Option<u64>,
+  pub minInclusionsReplayed: Option<u64>,
+  pub maxInclusionsRun: Option<u64>,
+  pub minDeclChunksReplayed: Option<u64>,
+  pub maxDeclChunksRun: Option<u64>,
+  pub minBodiesReplayed: Option<u64>,
+  pub maxBodiesRun: Option<u64>,
+  pub maxFragmentsEmitted: Option<u64>,
+  pub linkMode: Option<String>,
+}
+
+impl Schema for CcStepBudget {
+  static fn spec() -> Spec<CcStepBudget> {
+    return Spec<CcStepBudget>.of()
+      |> Spec<CcStepBudget>.rename("maxFilesLexed", "max-files-lexed")
+      |> Spec<CcStepBudget>.rename("minInclusionsReplayed", "min-inclusions-replayed")
+      |> Spec<CcStepBudget>.rename("maxInclusionsRun", "max-inclusions-run")
+      |> Spec<CcStepBudget>.rename("minDeclChunksReplayed", "min-decl-chunks-replayed")
+      |> Spec<CcStepBudget>.rename("maxDeclChunksRun", "max-decl-chunks-run")
+      |> Spec<CcStepBudget>.rename("minBodiesReplayed", "min-bodies-replayed")
+      |> Spec<CcStepBudget>.rename("maxBodiesRun", "max-bodies-run")
+      |> Spec<CcStepBudget>.rename("maxFragmentsEmitted", "max-fragments-emitted")
+      |> Spec<CcStepBudget>.rename("linkMode", "link-mode")
+      |> Spec<CcStepBudget>.strict()
+  }
+}
+
+/// One C replay workspace's budgets from `budgets.toml` (`[[cc-workspace]]`).
+pub struct CcWorkspaceBudget {
+  pub name: String,
+  pub steps: List<CcStepBudget>,
+}
+
+impl Schema for CcWorkspaceBudget {
+  static fn spec() -> Spec<CcWorkspaceBudget> {
+    return Spec<CcWorkspaceBudget>.of() |> Spec<CcWorkspaceBudget>.strict()
+  }
+}
+
+/// Result of comparing cached vs fresh compilation for one `--differential` step.
+pub struct DifferentialReport {
+  pub step: u64,
+  pub outputMatches: bool,
+  pub diagnosticsMatch: bool,
+  pub differences: List<String>,
+}
+
+// Raw TOML schema shapes for decoding `script.toml` and `budgets.toml`.
+struct RawEdit {
+  pub kind: String,
+  pub file: Option<String>,
+  pub module: Option<String>,
+  pub find: Option<String>,
+  pub replace: Option<String>,
+  pub to: Option<String>,
+  pub defines: Option<List<String>>,
+  pub undefs: Option<List<String>>,
+  pub includeDirs: Option<List<String>>,
+}
+
+impl Schema for RawEdit {
+  static fn spec() -> Spec<RawEdit> {
+    return Spec<RawEdit>.of()
+      |> Spec<RawEdit>.rename("includeDirs", "include-dirs")
+      |> Spec<RawEdit>.strict()
+  }
+}
+
+struct RawScript {
+  pub name: Option<String>,
+  pub inputs: Option<List<String>>,
+  pub defines: Option<List<String>>,
+  pub includeDirs: Option<List<String>>,
+  pub edit: Option<List<RawEdit>>,
+}
+
+impl Schema for RawScript {
+  static fn spec() -> Spec<RawScript> {
+    return Spec<RawScript>.of()
+      |> Spec<RawScript>.rename("includeDirs", "include-dirs")
+      |> Spec<RawScript>.strict()
+  }
+}
+
+struct RawBudgetsDoc {
+  pub ccWorkspace: Option<List<CcWorkspaceBudget>>,
+}
+
+impl Schema for RawBudgetsDoc {
+  static fn spec() -> Spec<RawBudgetsDoc> {
+    // Non-strict at top level so Silk `[[workspace]]` entries in budgets.toml are ignored cleanly.
+    return Spec<RawBudgetsDoc>.of()
+      |> Spec<RawBudgetsDoc>.rename("ccWorkspace", "cc-workspace")
+  }
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < left.length {
+    if left[i] != right[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn startsWith(slice: &[u8], prefix: &[u8]) -> bool {
+  return slice.length >= prefix.length && sameBytes(Slice.view<u8>(slice, usize.ZERO, prefix.length), prefix)
+}
+
+effect fn failText(msg: &[u8]) -> ReplayScriptError
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return ReplayScriptError { reason: run Bytes.copy(msg) }
+}
+
+effect fn appendDecimalU64(out: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value == 0 {
+    run Bytes.append(&mut out, b"0")
+    return ()
+  }
+  let mut digits: [u8; 20] = [0; 20]
+  let mut count = usize.ZERO
+  let mut rem = value
+  while rem > 0 {
+    digits[count] = u64.toU8(rem % 10) + 48
+    rem = rem / 10
+    count = count + usize.ONE
+  }
+  while count > usize.ZERO {
+    count = count - usize.ONE
+    let ch: [u8; 1] = [digits[count]]
+    run Bytes.append(&mut out, &ch)
+  }
+  return ()
+}
+
+fn parseDecimalU64(text: &[u8]) -> Option<u64> {
+  if text.length == usize.ZERO {
+    return Option<u64>.none()
+  }
+  let mut acc: u64 = 0
+  let mut i = usize.ZERO
+  while i < text.length {
+    let ch = text[i]
+    if ch < 48 || ch > 57 {
+      return Option<u64>.none()
+    }
+    acc = acc * 10 + u8.toU64(ch - 48)
+    i = i + usize.ONE
+  }
+  return Option<u64>.some(acc)
+}
+
+fn findBytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+  if needle.length == usize.ZERO {
+    return Option<usize>.some(usize.ZERO)
+  }
+  if haystack.length < needle.length {
+    return Option<usize>.none()
+  }
+  let limit = haystack.length - needle.length + usize.ONE
+  let mut i = usize.ZERO
+  while i < limit {
+    if sameBytes(Slice.view<u8>(haystack, i, needle.length), needle) {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+fn macroNamePart(spec: &[u8]) -> &[u8] {
+  let mut i = usize.ZERO
+  while i < spec.length {
+    if spec[i] == 61 {
+      return Slice.view<u8>(spec, usize.ZERO, i)
+    }
+    i = i + usize.ONE
+  }
+  return spec
+}
+
+impl EditKind {
+  /// Canonical kebab-case name matching `script.toml` and `budgets.toml` (§4.6).
+  pub fn spelling(self: Self) -> &'static [u8] {
+    return match self {
+      EditKind.Initial => b"initial"
+      EditKind.Trivia => b"trivia"
+      EditKind.TriviaInBody => b"trivia-in-body"
+      EditKind.Body => b"body"
+      EditKind.Signature => b"signature"
+      EditKind.StructField => b"struct-field"
+      EditKind.Macro => b"macro"
+      EditKind.Add => b"add"
+      EditKind.Delete => b"delete"
+      EditKind.Rename => b"rename"
+      EditKind.Define => b"define"
+      EditKind.IncludeOrder => b"include-order"
+    }
+  }
+
+  /// Parses an edit kind name from `script.toml` or a replay log line.
+  pub fn parse(text: &[u8]) -> Option<EditKind> {
+    if sameBytes(text, b"initial") { return Option<EditKind>.some(EditKind.Initial) }
+    if sameBytes(text, b"trivia") { return Option<EditKind>.some(EditKind.Trivia) }
+    if sameBytes(text, b"trivia-in-body") { return Option<EditKind>.some(EditKind.TriviaInBody) }
+    if sameBytes(text, b"body") { return Option<EditKind>.some(EditKind.Body) }
+    if sameBytes(text, b"signature") { return Option<EditKind>.some(EditKind.Signature) }
+    if sameBytes(text, b"struct-field") { return Option<EditKind>.some(EditKind.StructField) }
+    if sameBytes(text, b"macro") { return Option<EditKind>.some(EditKind.Macro) }
+    if sameBytes(text, b"add") { return Option<EditKind>.some(EditKind.Add) }
+    if sameBytes(text, b"delete") { return Option<EditKind>.some(EditKind.Delete) }
+    if sameBytes(text, b"rename") { return Option<EditKind>.some(EditKind.Rename) }
+    if sameBytes(text, b"define") { return Option<EditKind>.some(EditKind.Define) }
+    if sameBytes(text, b"include-order") { return Option<EditKind>.some(EditKind.IncludeOrder) }
+    return Option<EditKind>.none()
+  }
+}
+
+impl LinkMode {
+  /// Canonical lowercase spelling (`none`, `direct`, `full`, `relink`).
+  pub fn spelling(self: Self) -> &'static [u8] {
+    return match self {
+      LinkMode.None => b"none"
+      LinkMode.Direct => b"direct"
+      LinkMode.Full => b"full"
+      LinkMode.Relink => b"relink"
+    }
+  }
+
+  /// Parses a link mode label from a replay log line or budget.
+  pub fn parse(text: &[u8]) -> Option<LinkMode> {
+    if sameBytes(text, b"none") { return Option<LinkMode>.some(LinkMode.None) }
+    if sameBytes(text, b"direct") { return Option<LinkMode>.some(LinkMode.Direct) }
+    if sameBytes(text, b"full") { return Option<LinkMode>.some(LinkMode.Full) }
+    if sameBytes(text, b"relink") { return Option<LinkMode>.some(LinkMode.Relink) }
+    return Option<LinkMode>.none()
+  }
+}
+
+impl StepCounters {
+  /// Zeroed counter set with `LinkMode.None`.
+  pub fn zero() -> StepCounters {
+    return StepCounters {
+      filesLexed: 0,
+      inclusionsReplayed: 0,
+      inclusionsRun: 0,
+      declChunksReplayed: 0,
+      declChunksRun: 0,
+      bodiesReplayed: 0,
+      bodiesRun: 0,
+      fragmentsEmitted: 0,
+      linkMode: LinkMode.None,
+    }
+  }
+}
+
+impl StepRecord {
+  /// Formats the standardized §4.6 counter line for this step.
+  pub effect fn formatLine(self: &Self) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = Bytes.make()
+    run Bytes.append(&mut out, b"silk-cc-replay step=")
+    run appendDecimalU64(&mut out, self.step)
+    run Bytes.append(&mut out, b" kind=")
+    run Bytes.append(&mut out, self.kind.spelling())
+    run Bytes.append(&mut out, b" target=")
+    run Bytes.append(&mut out, String.utf8Bytes(self.target.view()))
+    run Bytes.append(&mut out, b" files_lexed=")
+    run appendDecimalU64(&mut out, self.counters.filesLexed)
+    run Bytes.append(&mut out, b" inclusions_replayed=")
+    run appendDecimalU64(&mut out, self.counters.inclusionsReplayed)
+    run Bytes.append(&mut out, b" inclusions_run=")
+    run appendDecimalU64(&mut out, self.counters.inclusionsRun)
+    run Bytes.append(&mut out, b" decl_chunks_replayed=")
+    run appendDecimalU64(&mut out, self.counters.declChunksReplayed)
+    run Bytes.append(&mut out, b" decl_chunks_run=")
+    run appendDecimalU64(&mut out, self.counters.declChunksRun)
+    run Bytes.append(&mut out, b" bodies_replayed=")
+    run appendDecimalU64(&mut out, self.counters.bodiesReplayed)
+    run Bytes.append(&mut out, b" bodies_run=")
+    run appendDecimalU64(&mut out, self.counters.bodiesRun)
+    run Bytes.append(&mut out, b" fragments_emitted=")
+    run appendDecimalU64(&mut out, self.counters.fragmentsEmitted)
+    run Bytes.append(&mut out, b" link_mode=")
+    run Bytes.append(&mut out, self.counters.linkMode.spelling())
+    return move out
+  }
+
+  /// Parses one `silk-cc-replay step=...` log line into a [`StepRecord`].
+  pub effect fn parseLine(line: &[u8]) -> Option<StepRecord>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !startsWith(line, b"silk-cc-replay ") {
+      return Option<StepRecord>.none()
+    }
+    let mut hasStep = false
+    let mut step: u64 = 0
+    let mut kind = Option<EditKind>.none()
+    let mut target = run String.copy("-")
+    let mut counters = StepCounters.zero()
+    let mut i: usize = 15
+    while i < line.length {
+      while i < line.length && (line[i] == 32 || line[i] == 13 || line[i] == 10) {
+        i = i + usize.ONE
+      }
+      if i >= line.length {
+        break
+      }
+      let start = i
+      while i < line.length && line[i] != 32 && line[i] != 13 && line[i] != 10 {
+        i = i + usize.ONE
+      }
+      let field = Slice.view<u8>(line, start, i - start)
+      let mut eq = usize.ZERO
+      let mut foundEq = false
+      while eq < field.length {
+        if field[eq] == 61 {
+          foundEq = true
+          break
+        }
+        eq = eq + usize.ONE
+      }
+      if !foundEq {
+        continue
+      }
+      let key = Slice.view<u8>(field, usize.ZERO, eq)
+      let val = Slice.view<u8>(field, eq + usize.ONE, field.length - eq - usize.ONE)
+      if sameBytes(key, b"step") {
+        if let Option<u64>.Some { value } = parseDecimalU64(val) {
+          step = value
+          hasStep = true
+        }
+      } else if sameBytes(key, b"kind") {
+        kind = EditKind.parse(val)
+      } else if sameBytes(key, b"target") {
+        target = match String.fromUtf8(val) {
+          Result<string, InvalidUtf8>.Success { value } => run String.copy(value)
+          Result<string, InvalidUtf8>.Failure { .. } => { return Option<StepRecord>.none() }
+        }
+      } else if sameBytes(key, b"files_lexed") {
+        counters.filesLexed = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"inclusions_replayed") {
+        counters.inclusionsReplayed = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"inclusions_run") {
+        counters.inclusionsRun = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"decl_chunks_replayed") {
+        counters.declChunksReplayed = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"decl_chunks_run") {
+        counters.declChunksRun = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"bodies_replayed") {
+        counters.bodiesReplayed = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"bodies_run") {
+        counters.bodiesRun = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"fragments_emitted") {
+        counters.fragmentsEmitted = Option<u64>.unwrapOr(parseDecimalU64(val), 0)
+      } else if sameBytes(key, b"link_mode") {
+        if let Option<LinkMode>.Some { value } = LinkMode.parse(val) {
+          counters.linkMode = value
+        }
+      }
+    }
+    if !hasStep {
+      return Option<StepRecord>.none()
+    }
+    return match kind {
+      Option<EditKind>.Some { value } => Option<StepRecord>.some(
+        StepRecord { step: step, kind: value, target: move target, counters: counters },
+      )
+      Option<EditKind>.None => Option<StepRecord>.none()
+    }
+  }
+}
+
+impl ReplayScript {
+  /// Parses a `script.toml` document into a validated [`ReplayScript`].
+  pub effect fn parse(tomlBytes: &[u8]) -> ReplayScript
+    ! ReplayScriptError | OutOfMemoryError
+    ? &mut Allocator {
+    let raw = match move run Effect.result(SchemaToml.decode<RawScript>(tomlBytes)) {
+      Result<RawScript, SchemaError | OutOfMemoryError>.Success { value } => move value
+      Result<RawScript, SchemaError | OutOfMemoryError>.Failure { error } => match move error {
+        SchemaError { .. } => {
+          fail run failText(b"invalid replay script TOML")
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+    let name = match move raw.name {
+      Option<String>.Some { value } => move value
+      Option<String>.None => run String.copy("")
+    }
+    let inputs = match move raw.inputs {
+      Option<List<String>>.Some { value } => move value
+      Option<List<String>>.None => List<String>.make()
+    }
+    let defines = match move raw.defines {
+      Option<List<String>>.Some { value } => move value
+      Option<List<String>>.None => List<String>.make()
+    }
+    let includeDirs = match move raw.includeDirs {
+      Option<List<String>>.Some { value } => move value
+      Option<List<String>>.None => List<String>.make()
+    }
+    let mut edits = List<ReplayEdit>.make()
+    if let Option<List<RawEdit>>.Some { value: editList } = move raw.edit {
+      let mut rawEdits = move editList
+      while List<RawEdit>.length(&rawEdits) > usize.ZERO {
+        let entry = List<RawEdit>.remove(&mut rawEdits, usize.ZERO)
+        let kind = match EditKind.parse(String.utf8Bytes(entry.kind.view())) {
+          Option<EditKind>.Some { value } => value
+          Option<EditKind>.None => {
+            fail run failText(b"unknown replay edit kind")
+          }
+        }
+        if kind == EditKind.Initial {
+          fail run failText(b"replay script must not declare an explicit 'initial' edit")
+        }
+        let file = match move entry.file {
+          Option<String>.Some { value } => move value
+          Option<String>.None => match move entry.module {
+            Option<String>.Some { value } => move value
+            Option<String>.None => run String.copy("-")
+          }
+        }
+        let editDefines = match move entry.defines {
+          Option<List<String>>.Some { value } => move value
+          Option<List<String>>.None => List<String>.make()
+        }
+        let editUndefs = match move entry.undefs {
+          Option<List<String>>.Some { value } => move value
+          Option<List<String>>.None => List<String>.make()
+        }
+        let editIncludeDirs = match move entry.includeDirs {
+          Option<List<String>>.Some { value } => move value
+          Option<List<String>>.None => List<String>.make()
+        }
+        // Validate per-kind required fields.
+        match kind {
+          EditKind.Rename => {
+            if entry.to.isNone() {
+              fail run failText(b"rename edit requires 'to'")
+            }
+          }
+          EditKind.Define => {
+            if List<String>.length(&editDefines) == usize.ZERO
+              && List<String>.length(&editUndefs) == usize.ZERO {
+              fail run failText(b"define edit requires 'defines' or 'undefs'")
+            }
+          }
+          EditKind.IncludeOrder => {
+            if List<String>.length(&editIncludeDirs) == usize.ZERO {
+              fail run failText(b"include-order edit requires 'include-dirs'")
+            }
+          }
+          _ => {
+            if entry.find.isNone() || entry.replace.isNone() {
+              fail run failText(b"text edit requires both 'find' and 'replace'")
+            }
+          }
+        }
+        run List<ReplayEdit>.append(
+          &mut edits,
+          ReplayEdit {
+            kind: kind,
+            file: move file,
+            find: move entry.find,
+            replace: move entry.replace,
+            to: move entry.to,
+            defines: move editDefines,
+            undefs: move editUndefs,
+            includeDirs: move editIncludeDirs,
+          },
+        )
+      }
+    }
+    return ReplayScript {
+      name: move name,
+      inputs: move inputs,
+      defines: move defines,
+      includeDirs: move includeDirs,
+      edits: move edits,
+    }
+  }
+}
+
+impl ReplayWorkspace {
+  /// Creates an empty replay workspace.
+  pub fn make() -> ReplayWorkspace {
+    return ReplayWorkspace {
+      files: List<ReplayFile>.make(),
+      defines: List<String>.make(),
+      includeDirs: List<String>.make(),
+    }
+  }
+
+  /// Adds or replaces a file in the workspace.
+  pub effect fn addFile(self: &mut Self, path: string, content: &[u8]) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<ReplayFile>.append(
+      &mut self.files,
+      ReplayFile { path: run String.copy(path), content: run Bytes.copy(content) },
+    )
+    return ()
+  }
+
+  /// Returns the current contents of `path`, if present.
+  pub fn fileContent(self: &Self, path: string) -> Option<&[u8]> {
+    let items = List<ReplayFile>.asSlice(&self.files)
+    let mut i = usize.ZERO
+    while i < items.length {
+      if items[i].path.view() == path {
+        return Option<&[u8]>.some(Bytes.asSlice(&items[i].content))
+      }
+      i = i + usize.ONE
+    }
+    return Option<&[u8]>.none()
+  }
+
+  /// Applies one [`ReplayEdit`] in-place to the workspace state.
+  pub effect fn applyEdit(self: &mut Self, edit: &ReplayEdit) -> ()
+    ! ReplayScriptError | OutOfMemoryError
+    ? &mut Allocator {
+    match edit.kind {
+      EditKind.Initial => {
+        return ()
+      }
+      EditKind.Rename => {
+        let newPath = match &edit.to {
+          Option<String>.Some { value } => value.view()
+          Option<String>.None => { fail run failText(b"rename edit missing 'to'") }
+        }
+        let targetPath = edit.file.view()
+        let items = List<ReplayFile>.asMutSlice(&mut self.files)
+        let mut i = usize.ZERO
+        while i < items.length {
+          if items[i].path.view() == targetPath {
+            items[i].path = run String.copy(newPath)
+            return ()
+          }
+          i = i + usize.ONE
+        }
+        fail run failText(b"rename edit target file not found")
+      }
+      EditKind.Define => {
+        // Remove any explicitly undefined macros first.
+        let undefs = List<String>.asSlice(&edit.undefs)
+        let mut u = usize.ZERO
+        while u < undefs.length {
+          let targetName = String.utf8Bytes(undefs[u].view())
+          let mut j = usize.ZERO
+          while j < List<String>.length(&self.defines) {
+            let cur = String.utf8Bytes(List<String>.asSlice(&self.defines)[j].view())
+            if sameBytes(macroNamePart(cur), targetName) {
+              let _removed = List<String>.remove(&mut self.defines, j)
+            } else {
+              j = j + usize.ONE
+            }
+          }
+          u = u + usize.ONE
+        }
+        // Apply/override each new define spec.
+        let defs = List<String>.asSlice(&edit.defines)
+        let mut d = usize.ZERO
+        while d < defs.length {
+          let newSpec = defs[d].view()
+          let newName = macroNamePart(String.utf8Bytes(newSpec))
+          let mut replaced = false
+          let mut j = usize.ZERO
+          while j < List<String>.length(&self.defines) {
+            let cur = String.utf8Bytes(List<String>.asSlice(&self.defines)[j].view())
+            if sameBytes(macroNamePart(cur), newName) {
+              let defsMut = List<String>.asMutSlice(&mut self.defines)
+              defsMut[j] = run String.copy(newSpec)
+              replaced = true
+              break
+            }
+            j = j + usize.ONE
+          }
+          if !replaced {
+            run List<String>.append(&mut self.defines, run String.copy(newSpec))
+          }
+          d = d + usize.ONE
+        }
+        return ()
+      }
+      EditKind.IncludeOrder => {
+        let mut nextDirs = List<String>.make()
+        let dirs = List<String>.asSlice(&edit.includeDirs)
+        let mut i = usize.ZERO
+        while i < dirs.length {
+          run List<String>.append(&mut nextDirs, run String.copy(dirs[i].view()))
+          i = i + usize.ONE
+        }
+        self.includeDirs = move nextDirs
+        return ()
+      }
+      _ => {
+        let needle = match &edit.find {
+          Option<String>.Some { value } => String.utf8Bytes(value.view())
+          Option<String>.None => { fail run failText(b"text edit missing 'find'") }
+        }
+        let replacement = match &edit.replace {
+          Option<String>.Some { value } => String.utf8Bytes(value.view())
+          Option<String>.None => { fail run failText(b"text edit missing 'replace'") }
+        }
+        let targetPath = edit.file.view()
+        let items = List<ReplayFile>.asMutSlice(&mut self.files)
+        let mut i = usize.ZERO
+        while i < items.length {
+          if items[i].path.view() == targetPath {
+            let cur = Bytes.asSlice(&items[i].content)
+            let pos = match findBytes(cur, needle) {
+              Option<usize>.Some { value } => value
+              Option<usize>.None => { fail run failText(b"edit 'find' text not found in target file") }
+            }
+            let mut updated = Bytes.make()
+            run Bytes.append(&mut updated, Slice.view<u8>(cur, usize.ZERO, pos))
+            run Bytes.append(&mut updated, replacement)
+            let after = pos + needle.length
+            run Bytes.append(&mut updated, Slice.view<u8>(cur, after, cur.length - after))
+            items[i].content = move updated
+            return ()
+          }
+          i = i + usize.ONE
+        }
+        fail run failText(b"edit target file not found")
+      }
+    }
+  }
+}
+
+/// Decodes `budgets.toml` and returns the `[[cc-workspace]]` entry named `workspaceName`.
+pub effect fn parseCcBudgets(tomlBytes: &[u8], workspaceName: string) -> CcWorkspaceBudget
+  ! ReplayScriptError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut doc = match move run Effect.result(SchemaToml.decode<RawBudgetsDoc>(tomlBytes)) {
+    Result<RawBudgetsDoc, SchemaError | OutOfMemoryError>.Success { value } => move value
+    Result<RawBudgetsDoc, SchemaError | OutOfMemoryError>.Failure { error } => match move error {
+      SchemaError { .. } => { fail run failText(b"invalid cc-workspace budgets TOML") }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+  let mut entries = match move doc.ccWorkspace {
+    Option<List<CcWorkspaceBudget>>.Some { value } => move value
+    Option<List<CcWorkspaceBudget>>.None => { fail run failText(b"budgets file has no [[cc-workspace]] entries") }
+  }
+  let mut found = Option<usize>.none()
+  let mut i = usize.ZERO
+  while i < List<CcWorkspaceBudget>.length(&entries) {
+    if List<CcWorkspaceBudget>.asSlice(&entries)[i].name.view() == workspaceName {
+      if found.isSome() {
+        fail run failText(b"duplicate [[cc-workspace]] name in budgets file")
+      }
+      found = Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return match found {
+    Option<usize>.Some { value } => List<CcWorkspaceBudget>.remove(&mut entries, value)
+    Option<usize>.None => { fail run failText(b"cc-workspace name not found in budgets file") }
+  }
+}
+
+effect fn pushFailure(failures: &mut List<String>, step: u64, detail: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut msg = Bytes.make()
+  run Bytes.append(&mut msg, b"step ")
+  run appendDecimalU64(&mut msg, step)
+  run Bytes.append(&mut msg, b": ")
+  run Bytes.append(&mut msg, detail)
+  let text = match String.fromUtf8(Bytes.asSlice(&msg)) {
+    Result<string, InvalidUtf8>.Success { value } => run String.copy(value)
+    Result<string, InvalidUtf8>.Failure { .. } => run String.copy("budget mismatch")
+  }
+  run List<String>.append(&mut failures, move text)
+  return ()
+}
+
+/// Checks observed [`StepRecord`]s against `budget`, returning human-readable failure messages
+/// (empty when all ceilings, floors, kinds, targets, and link modes pass).
+pub effect fn checkBudgets(budget: &CcWorkspaceBudget, steps: &[StepRecord]) -> List<String>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut failures = List<String>.make()
+  let expected = List<CcStepBudget>.asSlice(&budget.steps)
+  if steps.length != expected.length {
+    run List<String>.append(&mut failures, run String.copy("step count does not match budget"))
+    return move failures
+  }
+  let mut i = usize.ZERO
+  while i < expected.length {
+    let want = &expected[i]
+    let got = &steps[i]
+    let stepNum = got.step
+    if !sameBytes(got.kind.spelling(), String.utf8Bytes(want.kind.view())) {
+      run pushFailure(&mut failures, stepNum, b"edit kind does not match budget")
+    }
+    if want.target.view() != got.target.view() {
+      run pushFailure(&mut failures, stepNum, b"target does not match budget")
+    }
+    if let Option<u64>.Some { value: limit } = want.maxFilesLexed {
+      if got.counters.filesLexed > limit {
+        run pushFailure(&mut failures, stepNum, b"files_lexed exceeded budget ceiling")
+      }
+    }
+    if let Option<u64>.Some { value: floor } = want.minInclusionsReplayed {
+      if got.counters.inclusionsReplayed < floor {
+        run pushFailure(&mut failures, stepNum, b"inclusions_replayed fell below budget floor")
+      }
+    }
+    if let Option<u64>.Some { value: limit } = want.maxInclusionsRun {
+      if got.counters.inclusionsRun > limit {
+        run pushFailure(&mut failures, stepNum, b"inclusions_run exceeded budget ceiling")
+      }
+    }
+    if let Option<u64>.Some { value: floor } = want.minDeclChunksReplayed {
+      if got.counters.declChunksReplayed < floor {
+        run pushFailure(&mut failures, stepNum, b"decl_chunks_replayed fell below budget floor")
+      }
+    }
+    if let Option<u64>.Some { value: limit } = want.maxDeclChunksRun {
+      if got.counters.declChunksRun > limit {
+        run pushFailure(&mut failures, stepNum, b"decl_chunks_run exceeded budget ceiling")
+      }
+    }
+    if let Option<u64>.Some { value: floor } = want.minBodiesReplayed {
+      if got.counters.bodiesReplayed < floor {
+        run pushFailure(&mut failures, stepNum, b"bodies_replayed fell below budget floor")
+      }
+    }
+    if let Option<u64>.Some { value: limit } = want.maxBodiesRun {
+      if got.counters.bodiesRun > limit {
+        run pushFailure(&mut failures, stepNum, b"bodies_run exceeded budget ceiling")
+      }
+    }
+    if let Option<u64>.Some { value: limit } = want.maxFragmentsEmitted {
+      if got.counters.fragmentsEmitted > limit {
+        run pushFailure(&mut failures, stepNum, b"fragments_emitted exceeded budget ceiling")
+      }
+    }
+    if let Option<String>.Some { value: wantMode } = &want.linkMode {
+      if !sameBytes(got.counters.linkMode.spelling(), String.utf8Bytes(wantMode.view())) {
+        run pushFailure(&mut failures, stepNum, b"link_mode does not match budget")
+      }
+    }
+    i = i + usize.ONE
+  }
+  return move failures
+}
+
+impl DifferentialReport {
+  /// Returns true when cached and fresh runs produced byte-identical output and identical diagnostics.
+  pub fn isClean(self: &Self) -> bool {
+    return self.outputMatches && self.diagnosticsMatch && List<String>.length(&self.differences) == usize.ZERO
+  }
+
+  /// Formats `silk-cc-replay-differential step=<N> differences=<K>`.
+  pub effect fn formatLine(self: &Self) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = Bytes.make()
+    run Bytes.append(&mut out, b"silk-cc-replay-differential step=")
+    run appendDecimalU64(&mut out, self.step)
+    run Bytes.append(&mut out, b" differences=")
+    run appendDecimalU64(&mut out, usize.toU64(List<String>.length(&self.differences)))
+    return move out
+  }
+}
+
+/// Compares cached vs fresh compilation outputs and resolved diagnostics (§4.6 `--differential`).
+pub effect fn compareDifferential(
+  step: u64,
+  cachedOutput: &[u8],
+  cachedDiags: &[ResolvedDiagnostic],
+  freshOutput: &[u8],
+  freshDiags: &[ResolvedDiagnostic],
+) -> DifferentialReport
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut differences = List<String>.make()
+  let mut outputMatches = true
+  if !sameBytes(cachedOutput, freshOutput) {
+    outputMatches = false
+    let mut offset = usize.ZERO
+    let minLen = if cachedOutput.length < freshOutput.length {
+      cachedOutput.length
+    } else {
+      freshOutput.length
+    }
+    while offset < minLen && cachedOutput[offset] == freshOutput[offset] {
+      offset = offset + usize.ONE
+    }
+    let mut msg = Bytes.make()
+    run Bytes.append(&mut msg, b"output bytes differ at offset ")
+    run appendDecimalU64(&mut msg, usize.toU64(offset))
+    run pushFailure(&mut differences, step, Bytes.asSlice(&msg))
+  }
+
+  let mut diagnosticsMatch = true
+  if cachedDiags.length != freshDiags.length {
+    diagnosticsMatch = false
+    run pushFailure(&mut differences, step, b"diagnostic count differs between cached and fresh runs")
+  } else {
+    let mut i = usize.ZERO
+    while i < cachedDiags.length {
+      let left = &cachedDiags[i]
+      let right = &freshDiags[i]
+      let sameDiag = left.code == right.code
+        && left.severity == right.severity
+        && left.line == right.line
+        && left.col == right.col
+        && left.endLine == right.endLine
+        && left.endCol == right.endCol
+        && sameBytes(Bytes.asSlice(&left.file), Bytes.asSlice(&right.file))
+        && sameBytes(Bytes.asSlice(&left.message), Bytes.asSlice(&right.message))
+      if !sameDiag {
+        diagnosticsMatch = false
+        let mut msg = Bytes.make()
+        run Bytes.append(&mut msg, b"diagnostic mismatch at index ")
+        run appendDecimalU64(&mut msg, usize.toU64(i))
+        run pushFailure(&mut differences, step, Bytes.asSlice(&msg))
+      }
+      i = i + usize.ONE
+    }
+  }
+
+  return DifferentialReport {
+    step: step,
+    outputMatches: outputMatches,
+    diagnosticsMatch: diagnosticsMatch,
+    differences: move differences,
+  }
+}
