@@ -746,20 +746,20 @@ static fn small(value: u32) -> bool {
 ```
 
 A receiver call that borrows its subject, as `value.isSome()`, passes a static view of the value.
-The sealed scalar intrinsics such pure functions wrap evaluate with the semantics of their source
-operators: arithmetic and conversions stop evaluation on overflow, and checked forms return through
-their `present` and `absent` function values.
+The sealed scalar intrinsics such pure functions wrap evaluate with their runtime semantics: plain
+arithmetic, out-of-range shifts, and out-of-range conversions stop evaluation, wrapping and
+saturating forms, rotations, high multiplication, floating-point predicates and operations, and
+`char` conversions produce their exact values, and checked forms return through their `present` and
+`absent` function values.
 
 A body that holds static work, such as a `static for`, a `static if` or a `let static`, is checked
 for each static call as a `static fn` body with that call's argument values, so
 `Reflect.enumLabelOf(member)` names a member in static code as well as at runtime.
 
 **Boundary:** A pure function body is still checked as runtime code, so reaching a runtime-only
-operation inside it, such as a raw pointer read, stops static evaluation at that operation. A body
-with static work is checked for static evaluation under the rules of a `static fn` body, so an
-exclusive borrow in it stops static evaluation with `SEM0176`. A
-scalar intrinsic without a source operator, such as a wrapping or saturating form, is not yet
-evaluated.
+operation inside it, such as a raw pointer read or `Intrinsic.trap`, stops static evaluation at
+that operation. A body with static work is checked for static evaluation under the rules of a
+`static fn` body, so an exclusive borrow in it stops static evaluation with `SEM0176`.
 
 **Diagnostics:** A static call of an impure function reports `SEM0176` at the call. Work inside a
 pure body that static evaluation cannot perform reports `SEM0176` at that work, with the call in the
