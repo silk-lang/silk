@@ -1,0 +1,523 @@
+//! Unit tests for §4.4 `BodyCache`, `Instantiate`, and §5 `ParallelUnit`.
+//!
+//! Verifies:
+//! 1. BodyCache hits/misses across decl/tokens/mode/pragma keys, ident reads, tag versions,
+//!    folded `const` initializers, M6 callee SSA reads, and `--differential` `disableCache`.
+//! 2. `static inline` dual-unit instantiation with zero codegen yielding distinct static locals,
+//!    distinct function addresses, and ICF suppression when address is taken.
+//! 3. `extern` after `inline` binding change (`OmitFunction` -> `External`) without re-codegen,
+//!    preserving static locals even when `OmitFunction`.
+//! 4. Trivia-in-body line re-derivation on debug rows and diagnostics with zero re-codegen.
+//! 5. Deterministic parallel body compilation over `silk.concurrency.thread_pool` + position-sorted
+//!    diagnostic merging.
+
+import c.BodyCache {
+  BlockExternFact,
+  BodyCacheKey,
+  BodyCacheStore,
+  BodyLookupResult,
+  BodyReadEnv,
+  BodyReadSet,
+  BodyReconcileFacts,
+  CalleeSsaBinding,
+  ConstInitBinding,
+  FragmentTemplate,
+  LocalDataKind,
+  LocalDataPointerTemplate,
+  LocalDataTemplate,
+  TemplateDebugRow,
+  TemplateReloc,
+  TemplateRelocTarget,
+  computeTemplateDigest,
+}
+import c.Diag {
+  DiagCode,
+  PositionMap,
+  PragmaDelta,
+  ResolvedDiagnostic,
+  Severity,
+  SourcePos,
+  StoredDiagnostic,
+  WarnGroup,
+  WarningPolicy,
+}
+import c.Instantiate {
+  InstantiatedDataObject,
+  InstantiatedReloc,
+  ReconciledBinding,
+  ResolvedDebugRow,
+  SymbolBinding,
+  instantiateTemplate,
+}
+import c.Loc { Loc as SourceLoc }
+import c.ParallelUnit {
+  BodyJob,
+  BodyJobResult,
+  BodyWorker,
+  mergeAndSortDiagnostics,
+  runBodiesInParallel,
+}
+import c.Scope { DeclKind, Linkage, ScopeTable, TagKind }
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { SpawnError }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn hashTag(label: &[u8]) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, label)
+  return ContentHash.finish(move s)
+}
+
+effect fn makeSampleTemplate(
+  funcName: &[u8],
+  code: &[u8],
+  addressTaken: bool,
+  withWarningToken: u32,
+) -> FragmentTemplate
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let codeBytes = run Bytes.copy(code)
+
+  let mut relocs = List<TemplateReloc>.make()
+  run List<TemplateReloc>.append(
+    &mut relocs,
+    TemplateReloc {
+      offset: 4,
+      kind: 1,
+      addend: 0,
+      targetKind: TemplateRelocTarget.LocalDataSlot,
+      symbolName: Bytes.make(),
+      localDataSlot: 0,
+    },
+  )
+  run List<TemplateReloc>.append(
+    &mut relocs,
+    TemplateReloc {
+      offset: 12,
+      kind: 2,
+      addend: 0,
+      targetKind: TemplateRelocTarget.InternalUnitSymbol,
+      symbolName: run Bytes.copy(b"file_helper"),
+      localDataSlot: 0,
+    },
+  )
+  run List<TemplateReloc>.append(
+    &mut relocs,
+    TemplateReloc {
+      offset: 20,
+      kind: 2,
+      addend: 0,
+      targetKind: TemplateRelocTarget.SelfFunction,
+      symbolName: Bytes.make(),
+      localDataSlot: 0,
+    },
+  )
+
+  let mut localData = List<LocalDataTemplate>.make()
+  run List<LocalDataTemplate>.append(
+    &mut localData,
+    LocalDataTemplate {
+      slotId: 0,
+      kind: LocalDataKind.StaticLocal,
+      stem: run Bytes.copy(b"counter"),
+      bytes: run Bytes.copy(b"\x01\x00\x00\x00"),
+      align: 4,
+      isReadOnly: false,
+      isZeroFill: false,
+      isThreadLocal: false,
+      pointers: List<LocalDataPointerTemplate>.make(),
+    },
+  )
+  run List<LocalDataTemplate>.append(
+    &mut localData,
+    LocalDataTemplate {
+      slotId: 1,
+      kind: LocalDataKind.FuncName,
+      stem: run Bytes.copy(b"__func__"),
+      bytes: run Bytes.copy(funcName),
+      align: 1,
+      isReadOnly: true,
+      isZeroFill: false,
+      isThreadLocal: false,
+      pointers: List<LocalDataPointerTemplate>.make(),
+    },
+  )
+
+  let mut debugRows = List<TemplateDebugRow>.make()
+  run List<TemplateDebugRow>.append(
+    &mut debugRows,
+    TemplateDebugRow { codeOffset: 0, tokenIndex: withWarningToken, isStatement: true },
+  )
+
+  let mut diags = List<StoredDiagnostic>.make()
+  run List<StoredDiagnostic>.append(
+    &mut diags,
+    run StoredDiagnostic.make(DiagCode.UserWarning, withWarningToken, b"sample body diag", false),
+  )
+
+  let digest = computeTemplateDigest(
+    Bytes.asSlice(&codeBytes),
+    List<TemplateReloc>.asSlice(&relocs),
+    List<LocalDataTemplate>.asSlice(&localData),
+    List<TemplateDebugRow>.asSlice(&debugRows),
+  )
+
+  let mut internalRefs = List<Bytes>.make()
+  run List<Bytes>.append(&mut internalRefs, run Bytes.copy(b"file_helper"))
+
+  return FragmentTemplate {
+    codeBytes: move codeBytes,
+    relocs: move relocs,
+    localData: move localData,
+    undefinedRefs: List<Bytes>.make(),
+    internalRefs: move internalRefs,
+    diagnostics: move diags,
+    debugRows: move debugRows,
+    reconcileFacts: BodyReconcileFacts {
+      funcName: run Bytes.copy(funcName),
+      isInline: true,
+      hasStaticStorage: true,
+      hasExternDecl: false,
+      addressTaken: addressTaken,
+      usesModifiableStaticLocal: true,
+      usesInternalLinkageRef: true,
+      blockExternDecls: List<BlockExternFact>.make(),
+    },
+    templateDigest: digest,
+  }
+}
+
+effect fn testCacheHitsMissesAndDifferential() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let mut scope = run ScopeTable.make()
+  let loc = SourceLoc { chunkInstance: 0, tokenIndex: 1 }
+  let gDigest1 = hashTag(b"g_decl_v1")
+  let gDigest2 = hashTag(b"g_decl_v2")
+  let sDigest1 = hashTag(b"struct_S_v1")
+  let sDigest2 = hashTag(b"struct_S_v2")
+
+  drop run scope.declareOrdinary(10, DeclKind.Object, Linkage.External, 1, 1, gDigest1, loc, false, true)
+  let tag1 = run scope.declareTagInCurrentScope(20, TagKind.Struct, 2, loc)
+  drop run scope.completeTag(tag1, 2, sDigest1, loc)
+
+  let mut constB1 = List<ConstInitBinding>.make()
+  run List<ConstInitBinding>.append(&mut constB1, ConstInitBinding { name: 30, initDigest: hashTag(b"K_42") })
+  let mut constB2 = List<ConstInitBinding>.make()
+  run List<ConstInitBinding>.append(&mut constB2, ConstInitBinding { name: 30, initDigest: hashTag(b"K_99") })
+  let mut calleeB1 = List<CalleeSsaBinding>.make()
+  run List<CalleeSsaBinding>.append(&mut calleeB1, CalleeSsaBinding { calleeName: 40, ssaDigest: hashTag(b"callee_ssa_v1") })
+  let mut calleeB2 = List<CalleeSsaBinding>.make()
+  run List<CalleeSsaBinding>.append(&mut calleeB2, CalleeSsaBinding { calleeName: 40, ssaDigest: hashTag(b"callee_ssa_v2") })
+
+  let constS1 = List<ConstInitBinding>.asSlice(&constB1)
+  let constS2 = List<ConstInitBinding>.asSlice(&constB2)
+  let calleeS1 = List<CalleeSsaBinding>.asSlice(&calleeB1)
+  let calleeS2 = List<CalleeSsaBinding>.asSlice(&calleeB2)
+
+  let key = BodyCacheKey {
+    declDigest: hashTag(b"fn_decl_v1"),
+    tokensDigest: hashTag(b"fn_body_v1"),
+    modeHash: hashTag(b"c23-arm64"),
+    pragmaDigest: hashTag(b"pragma_default"),
+  }
+
+  let mut cache = run BodyCacheStore.make(false)
+  let env1 = BodyReadEnv { scope: &scope, constInits: constS1, calleeSsas: calleeS1 }
+
+  // 1. Cold lookup misses.
+  let miss0 = cache.lookup(key, &env1)
+  run Testing.expect(match miss0 { BodyLookupResult.Miss => true BodyLookupResult.Hit { .. } => false }, "cold body lookup misses")
+
+  // Insert with ident, tag, const-init, and callee reads.
+  let mut reads = BodyReadSet.empty()
+  run reads.recordIdent(10, true, false, gDigest1)
+  run reads.recordTag(20, true, TagKind.Struct, 2, true, sDigest1)
+  run reads.recordConstInit(30, true, hashTag(b"K_42"))
+  run reads.recordCallee(40, true, hashTag(b"callee_ssa_v1"))
+  let tpl = run makeSampleTemplate(b"inc", b"\xC0\x03\x5F\xD6", true, 5)
+  drop run cache.recordCompiled(key, move reads, move tpl)
+  run Testing.expect(cache.bodiesRun == 1 && cache.fragmentsEmitted == 1 && cache.bodiesReplayed == 0, "recordCompiled increments counters")
+
+  // 2. Matching lookup hits with zero re-run.
+  cache.resetStepCounters()
+  let hit1 = cache.lookup(key, &env1)
+  run Testing.expect(match hit1 { BodyLookupResult.Hit { .. } => true BodyLookupResult.Miss => false }, "unchanged body hits cache")
+  run Testing.expect(cache.bodiesReplayed == 1 && cache.bodiesRun == 0, "hit increments bodiesReplayed only")
+
+  // 3. Folded `const` initializer change invalidates!
+  let envConstChanged = BodyReadEnv { scope: &scope, constInits: constS2, calleeSsas: calleeS1 }
+  run Testing.expect(match cache.lookup(key, &envConstChanged) { BodyLookupResult.Miss => true _ => false }, "const init change invalidates body cache")
+
+  // 4. M6 callee SSA digest change invalidates!
+  let envCalleeChanged = BodyReadEnv { scope: &scope, constInits: constS1, calleeSsas: calleeS2 }
+  run Testing.expect(match cache.lookup(key, &envCalleeChanged) { BodyLookupResult.Miss => true _ => false }, "callee SSA change invalidates body cache")
+
+  // 5. File-scope ident decl digest change invalidates!
+  let mut scope2 = run ScopeTable.make()
+  drop run scope2.declareOrdinary(10, DeclKind.Object, Linkage.External, 1, 1, gDigest2, loc, false, true)
+  let tag2 = run scope2.declareTagInCurrentScope(20, TagKind.Struct, 2, loc)
+  drop run scope2.completeTag(tag2, 2, sDigest1, loc)
+  let envDeclChanged = BodyReadEnv { scope: &scope2, constInits: constS1, calleeSsas: calleeS1 }
+  run Testing.expect(match cache.lookup(key, &envDeclChanged) { BodyLookupResult.Miss => true _ => false }, "ident decl digest change invalidates body cache")
+
+  // 6. File-scope tag version/content change invalidates!
+  let mut scope3 = run ScopeTable.make()
+  drop run scope3.declareOrdinary(10, DeclKind.Object, Linkage.External, 1, 1, gDigest1, loc, false, true)
+  let tag3 = run scope3.declareTagInCurrentScope(20, TagKind.Struct, 2, loc)
+  drop run scope3.completeTag(tag3, 2, sDigest2, loc)
+  let envTagChanged = BodyReadEnv { scope: &scope3, constInits: constS1, calleeSsas: calleeS1 }
+  run Testing.expect(match cache.lookup(key, &envTagChanged) { BodyLookupResult.Miss => true _ => false }, "tag content change invalidates body cache")
+
+  // 7. `disableCache = true` (`--differential`) always misses.
+  let mut diffCache = run BodyCacheStore.make(true)
+  let tplDiff = run makeSampleTemplate(b"inc", b"\xC0\x03\x5F\xD6", false, 5)
+  drop run diffCache.recordCompiled(key, BodyReadSet.empty(), move tplDiff)
+  run Testing.expect(match diffCache.lookup(key, &env1) { BodyLookupResult.Miss => true _ => false }, "disableCache always misses for --differential")
+  return ()
+}
+
+effect fn testStaticInlineDualUnitAndExternAfterInline() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut Allocator {
+  let tpl = run makeSampleTemplate(b"inc", b"\x01\x02\x03\x04", true, 7)
+
+  let mut posA = PositionMap.make()
+  run posA.record(7, SourcePos { fileId: 1, file: run Bytes.copy(b"a.c"), line: 12, col: 3, endLine: 12, endCol: 9 })
+  let mut posB = PositionMap.make()
+  run posB.record(7, SourcePos { fileId: 2, file: run Bytes.copy(b"b.c"), line: 45, col: 5, endLine: 45, endCol: 11 })
+
+  let policy = WarningPolicy.default()
+  let emptyPragmas: [PragmaDelta; 0] = []
+
+  // Dual-unit instantiation of `static inline int inc(void)` from the SAME cached template!
+  let bindA = ReconciledBinding {
+    symbolName: run Bytes.copy(b"inc"),
+    binding: SymbolBinding.Internal,
+    qualifyInternalLinks: true,
+    allowIcf: true,
+  }
+  let bindB = ReconciledBinding {
+    symbolName: run Bytes.copy(b"inc"),
+    binding: SymbolBinding.Internal,
+    qualifyInternalLinks: true,
+    allowIcf: true,
+  }
+  let fragA = run instantiateTemplate(&tpl, b"tuA", &bindA, &posA, &policy, &emptyPragmas, false)
+  let fragB = run instantiateTemplate(&tpl, b"tuB", &bindB, &posB, &policy, &emptyPragmas, false)
+
+  // Distinct function link names -> distinct function addresses (6.2.2 & 6.5.10).
+  run Testing.expect(sameBytes(Bytes.asSlice(&fragA.linkName), b"__c_utuA_int_inc"), "tuA qualified internal func name")
+  run Testing.expect(sameBytes(Bytes.asSlice(&fragB.linkName), b"__c_utuB_int_inc"), "tuB qualified internal func name")
+  run Testing.expect(!fragA.allowIcf && !fragB.allowIcf, "addressTaken disables ICF to preserve unequal function pointers")
+
+  // Distinct unit-private static locals (6.2.4)!
+  let ldA = List<InstantiatedDataObject>.asSlice(&fragA.localData)
+  let ldB = List<InstantiatedDataObject>.asSlice(&fragB.localData)
+  run Testing.expect(ldA.length == 2 && ldB.length == 2, "both units materialize static local and __func__")
+  run Testing.expect(sameBytes(Bytes.asSlice(&ldA[0].symbolName), b"__c_utuA_inc_counter_0"), "tuA distinct static local")
+  run Testing.expect(sameBytes(Bytes.asSlice(&ldB[0].symbolName), b"__c_utuB_inc_counter_0"), "tuB distinct static local")
+
+  // Relocations rebound to each unit's own local data & internal helper!
+  let relA = List<InstantiatedReloc>.asSlice(&fragA.relocs)
+  let relB = List<InstantiatedReloc>.asSlice(&fragB.relocs)
+  run Testing.expect(sameBytes(Bytes.asSlice(&relA[0].targetSymbol), b"__c_utuA_inc_counter_0"), "tuA reloc points to tuA static local")
+  run Testing.expect(sameBytes(Bytes.asSlice(&relB[0].targetSymbol), b"__c_utuB_inc_counter_0"), "tuB reloc points to tuB static local")
+  run Testing.expect(sameBytes(Bytes.asSlice(&relA[1].targetSymbol), b"__c_utuA_int_file_helper"), "tuA internal ref bound to tuA")
+  run Testing.expect(sameBytes(Bytes.asSlice(&relB[1].targetSymbol), b"__c_utuB_int_file_helper"), "tuB internal ref bound to tuB")
+
+  // Trivia-in-body / different line numbers re-derived from PositionMap with zero re-codegen!
+  let dbgA = List<ResolvedDebugRow>.asSlice(&fragA.debugRows)
+  let dbgB = List<ResolvedDebugRow>.asSlice(&fragB.debugRows)
+  run Testing.expect(dbgA[0].line == 12 && dbgB[0].line == 45, "debug line rows derived from unit PositionMap")
+  let diagA = List<ResolvedDiagnostic>.asSlice(&fragA.diagnostics)
+  let diagB = List<ResolvedDiagnostic>.asSlice(&fragB.diagnostics)
+  run Testing.expect(diagA.length == 1 && diagA[0].line == 12 && diagB.length == 1 && diagB[0].line == 45, "diagnostics re-derived from PositionMap")
+  // Same cached template instantiated under `-w` suppresses warning without re-codegen (§4.0).
+  let mut quietPolicy = WarningPolicy.default()
+  quietPolicy.suppressAll = true
+  let fragQuiet = run instantiateTemplate(&tpl, b"tuA", &bindA, &posA, &quietPolicy, &emptyPragmas, false)
+  run Testing.expect(List<ResolvedDiagnostic>.length(&fragQuiet.diagnostics) == usize.ZERO, "-w suppresses cached body warning without re-codegen")
+
+  // `extern` after `inline` (§4.6): instantiate same template first as OmitFunction (inline only),
+  // then as External (after adding `extern int inc(void);`) with ZERO re-codegen!
+  let bindOmit = ReconciledBinding {
+    symbolName: run Bytes.copy(b"inc"),
+    binding: SymbolBinding.OmitFunction,
+    qualifyInternalLinks: true,
+    allowIcf: true,
+  }
+  let fragOmit = run instantiateTemplate(&tpl, b"tuC", &bindOmit, &posA, &policy, &emptyPragmas, false)
+  run Testing.expect(!fragOmit.emitCode && Bytes.length(&fragOmit.codeBytes) == usize.ZERO, "OmitFunction omits function body code")
+  // Static locals STILL exist per §4.4!
+  let ldOmit = List<InstantiatedDataObject>.asSlice(&fragOmit.localData)
+  run Testing.expect(ldOmit.length == 1 && sameBytes(Bytes.asSlice(&ldOmit[0].symbolName), b"__c_utuC_inc_counter_0"), "OmitFunction still materializes static local")
+
+  let bindExt = ReconciledBinding {
+    symbolName: run Bytes.copy(b"inc"),
+    binding: SymbolBinding.External,
+    qualifyInternalLinks: true,
+    allowIcf: true,
+  }
+  let fragExt = run instantiateTemplate(&tpl, b"tuC", &bindExt, &posA, &policy, &emptyPragmas, false)
+  run Testing.expect(fragExt.emitCode && sameBytes(Bytes.asSlice(&fragExt.linkName), b"inc"), "extern after inline emits external symbol `inc` with zero re-codegen")
+  run Testing.expect(Bytes.length(&fragExt.codeBytes) == 4, "external instantiation reuses cached code bytes")
+  return ()
+}
+
+struct DummyPayload {
+  pub workIters: u32,
+  pub tagByte: u8,
+}
+
+impl Copy for DummyPayload {}
+impl Transferable for DummyPayload {}
+
+effect fn compileDummyBodyInner(job: BodyJob<DummyPayload>) -> BodyJobResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  // Deterministic CPU work proportional to `workIters` so later ordinals finish faster than earlier ones.
+  let mut acc: u32 = job.ordinal
+  let mut k: u32 = 0
+  while k < job.payload.workIters {
+    acc = acc + (k ^ job.ordinal)
+    k = k + 1
+  }
+  let raw: [u8; 2] = [job.payload.tagByte, u32.toU8(acc & 0xFF)]
+  let code = run Bytes.copy(&raw)
+  let tpl = run makeSampleTemplate(b"par_fn", Bytes.asSlice(&code), false, job.ordinal)
+  return BodyJobResult {
+    ordinal: job.ordinal,
+    key: job.key,
+    reads: BodyReadSet.empty(),
+    template: move tpl,
+  }
+}
+
+struct DummyWorker {}
+
+impl Copy for DummyWorker {}
+impl Transferable for DummyWorker {}
+
+impl BodyWorker<DummyPayload> for DummyWorker {
+  effect fn compileBody(self: &Self, job: BodyJob<DummyPayload>) -> BodyJobResult
+    ! OutOfMemoryError {
+    let mut workerAlloc = Allocator.systemAllocatorProvider()
+    let out = run compileDummyBodyInner(move job) |> Effect.provideMut<Allocator>(&mut workerAlloc)
+    return move out
+  }
+}
+
+effect fn testParallelDeterministicOrdering() -> ()
+  ! AssertionError<'static> | OutOfMemoryError | SpawnError | Cancelled
+  ? &mut Allocator {
+  // Submit 8 jobs in REVERSE ordinal order with varying workloads across 4 worker threads.
+  let mut jobs = List<BodyJob<DummyPayload>>.make()
+  let mut idx: u32 = 8
+  while idx > 0 {
+    idx = idx - 1
+    let key = BodyCacheKey {
+      declDigest: hashTag(b"par_decl"),
+      tokensDigest: hashTag(b"par_toks"),
+      modeHash: hashTag(b"par_mode"),
+      pragmaDigest: hashTag(b"par_pragma"),
+    }
+    run List<BodyJob<DummyPayload>>.append(
+      &mut jobs,
+      BodyJob<DummyPayload> {
+        ordinal: idx,
+        key: key,
+        payload: DummyPayload { workIters: (8 - idx) * 200, tagByte: u32.toU8(65 + idx) },
+      },
+    )
+  }
+
+  let batch = run runBodiesInParallel(move jobs, 4, DummyWorker {})
+  run Testing.expect(batch.workerCount == 4, "pool ran with 4 worker threads")
+  let resSlice = List<BodyJobResult>.asSlice(&batch.results)
+  run Testing.expect(resSlice.length == 8, "all 8 body jobs completed")
+  let mut o: u32 = 0
+  while o < 8 {
+    let r = &resSlice[u32.toUsize(o)]
+    run Testing.expect(r.ordinal == o, "parallel results strictly sorted by ordinal")
+    let cb = Bytes.asSlice(&r.template.codeBytes)
+    run Testing.expect(cb.length == 2 && cb[0] == u32.toU8(65 + o), "payload matches ordinal deterministically")
+    o = o + 1
+  }
+
+  // Merge out-of-order diagnostic batches and verify strict source-position sorting (§3.2).
+  let mut batches = List<List<ResolvedDiagnostic>>.make()
+  let mut b1 = List<ResolvedDiagnostic>.make()
+  run List<ResolvedDiagnostic>.append(
+    &mut b1,
+    ResolvedDiagnostic {
+      code: DiagCode.PedanticWarning,
+      severity: Severity.Warning,
+      group: WarnGroup.Pedantic,
+      fileId: 1,
+      file: run Bytes.copy(b"main.c"),
+      line: 30,
+      col: 4,
+      endLine: 30,
+      endCol: 8,
+      message: run Bytes.copy(b"second"),
+    },
+  )
+  let mut b2 = List<ResolvedDiagnostic>.make()
+  run List<ResolvedDiagnostic>.append(
+    &mut b2,
+    ResolvedDiagnostic {
+      code: DiagCode.PedanticWarning,
+      severity: Severity.Warning,
+      group: WarnGroup.Pedantic,
+      fileId: 1,
+      file: run Bytes.copy(b"main.c"),
+      line: 5,
+      col: 2,
+      endLine: 5,
+      endCol: 6,
+      message: run Bytes.copy(b"first"),
+    },
+  )
+  run List<List<ResolvedDiagnostic>>.append(&mut batches, move b1)
+  run List<List<ResolvedDiagnostic>>.append(&mut batches, move b2)
+  let sorted = run mergeAndSortDiagnostics(move batches)
+  let ss = List<ResolvedDiagnostic>.asSlice(&sorted)
+  run Testing.expect(ss.length == 2 && ss[0].line == 5 && ss[1].line == 30, "merged diagnostics sorted deterministically by source position")
+  return ()
+}
+
+effect fn runAll() -> ()
+  ! AssertionError<'static> | OutOfMemoryError | SpawnError | Cancelled
+  ? &mut Allocator {
+  run testCacheHitsMissesAndDifferential()
+  run testStaticInlineDualUnitAndExternAfterInline()
+  run testParallelDeterministicOrdering()
+  return ()
+}
+
+test effect fn bodyCacheInstantiateAndParallelUnit() -> ()
+  ! AssertionError<'static> | OutOfMemoryError | SpawnError | Cancelled {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runAll() |> Effect.provideMut<Allocator>(&mut allocator)
+}

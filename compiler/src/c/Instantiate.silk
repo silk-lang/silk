@@ -1,0 +1,465 @@
+//! §4.4 Per-unit [`FragmentTemplate`] instantiation with zero code generation.
+//!
+//! Converts a shared, unit-independent [`FragmentTemplate`] from [`BodyCacheStore`] into a
+//! unit-concrete [`InstantiatedFragment`]:
+//! - Applies the final symbol name and binding decided by serial unit-end reconciliation (§3.2).
+//! - Creates this unit's own private local data objects (static locals, string/compound literals,
+//!   `__func__`) so two units sharing a cached `static inline` template still get distinct static
+//!   locals and distinct function addresses (C23 6.2.2, 6.2.4).
+//! - Materializes a function's static locals even when the function body itself is omitted
+//!   (`SymbolBinding.OmitFunction`, e.g., when every call was inlined per §4.4).
+//! - Rebinds internal-linkage references to this unit's symbols (unit-qualified in multi-TU
+//!   session links, plain TU-local symbol names in single-TU `-c` builds).
+//! - Resolves debug line rows and warning-option-free diagnostics through the unit's current
+//!   [`PositionMap`] and [`WarningPolicy`], so trivia edits re-derive line numbers with zero
+//!   re-codegen.
+
+import c.BodyCache {
+  FragmentTemplate,
+  LocalDataKind,
+  LocalDataPointerTemplate,
+  LocalDataTemplate,
+  TemplateDebugRow,
+  TemplateReloc,
+  TemplateRelocTarget,
+}
+import c.Diag {
+  PragmaDelta,
+  PositionMap,
+  ResolvedDiagnostic,
+  SourcePos,
+  StoredDiagnostic,
+  WarningPolicy,
+  replayDiagnostics,
+}
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.usize
+
+/// Final symbol emission binding chosen by unit-end reconciliation (§3.2).
+pub enum SymbolBinding {
+  /// Exported external-linkage definition visible across translation units.
+  External,
+  /// TU-local internal-linkage definition (`static` or `static inline`).
+  Internal,
+  /// No function code object is emitted (e.g., C99 `inline` without external definition, or
+  /// fully inlined internal function); static locals are STILL materialized per §4.4.
+  OmitFunction,
+}
+
+/// Reconciliation decision supplied when instantiating a [`FragmentTemplate`] into one unit.
+pub struct ReconciledBinding {
+  /// Base source/link name of the function (e.g., `foo`).
+  pub symbolName: Bytes,
+  /// Final linkage / emission decision from unit-end reconciliation.
+  pub binding: SymbolBinding,
+  /// When `true` (multi-TU session link), internal-linkage functions and refs receive a
+  /// unit-qualified link name so fragments from distinct units never collide (§4.4).
+  pub qualifyInternalLinks: bool,
+  /// `true` if `FragmentIcf` may fold identical code (false whenever function address is taken,
+  /// preserving C23 6.5.10 distinct function pointer inequality).
+  pub allowIcf: bool,
+}
+
+/// One resolved relocation in an [`InstantiatedFragment`]'s machine code.
+pub struct InstantiatedReloc {
+  pub offset: u32,
+  pub kind: u16,
+  pub addend: i64,
+  pub targetSymbol: Bytes,
+  pub targetIsInternal: bool,
+}
+
+/// One resolved pointer relocation inside an [`InstantiatedDataObject`].
+pub struct InstantiatedDataPointer {
+  pub offset: u32,
+  pub addend: i64,
+  pub targetSymbol: Bytes,
+  pub targetIsInternal: bool,
+}
+
+/// Unit-private local data object materialized from a [`LocalDataTemplate`].
+pub struct InstantiatedDataObject {
+  pub symbolName: Bytes,
+  pub kind: LocalDataKind,
+  pub bytes: Bytes,
+  pub align: u32,
+  pub isReadOnly: bool,
+  pub isZeroFill: bool,
+  pub isThreadLocal: bool,
+  pub pointers: List<InstantiatedDataPointer>,
+}
+
+/// Debug line-table row resolved through the unit's current [`PositionMap`].
+pub struct ResolvedDebugRow {
+  pub codeOffset: u32,
+  pub fileId: u32,
+  pub line: u32,
+  pub col: u32,
+  pub isStatement: bool,
+}
+
+impl Copy for ResolvedDebugRow {}
+
+/// Unit-concrete output produced by [`instantiateTemplate`] without running codegen.
+pub struct InstantiatedFragment {
+  /// `false` when `binding == SymbolBinding.OmitFunction`.
+  pub emitCode: bool,
+  pub linkName: Bytes,
+  pub binding: SymbolBinding,
+  pub allowIcf: bool,
+  pub codeBytes: Bytes,
+  pub relocs: List<InstantiatedReloc>,
+  pub localData: List<InstantiatedDataObject>,
+  pub debugRows: List<ResolvedDebugRow>,
+  pub diagnostics: List<ResolvedDiagnostic>,
+  pub canonicalDigest: ContentHash,
+}
+
+effect fn appendDecimalU32(out: &mut Bytes, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out, b"0")
+    return ()
+  }
+  let mut buf: [u8; 10] = [0; 10]
+  let mut n = v
+  let mut len = usize.ZERO
+  while n > 0 {
+    let digit = u32.toU8(n % 10)
+    buf[len] = 48 + digit
+    len = len + usize.ONE
+    n = n / 10
+  }
+  while len > usize.ZERO {
+    len = len - usize.ONE
+    let ch: [u8; 1] = [buf[len]]
+    run Bytes.append(&mut out, &ch)
+  }
+  return ()
+}
+
+/// Builds a unit-qualified internal link name (`__c_u<unitId>_int_<name>` when `qualify` is true).
+pub effect fn formatInternalSymbol(unitId: &[u8], name: &[u8], qualify: bool) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !qualify {
+    return run Bytes.copy(name)
+  }
+  let mut out = run Bytes.copy(b"__c_u")
+  run Bytes.append(&mut out, unitId)
+  run Bytes.append(&mut out, b"_int_")
+  run Bytes.append(&mut out, name)
+  return move out
+}
+
+/// Builds a unit-private local data symbol (`__c_u<unitId>_<func>_<stem>_<slot>`).
+pub effect fn formatLocalDataSymbol(
+  unitId: &[u8],
+  funcName: &[u8],
+  stem: &[u8],
+  slotId: u32,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__c_u")
+  run Bytes.append(&mut out, unitId)
+  run Bytes.append(&mut out, b"_")
+  run Bytes.append(&mut out, funcName)
+  run Bytes.append(&mut out, b"_")
+  run Bytes.append(&mut out, stem)
+  run Bytes.append(&mut out, b"_")
+  run appendDecimalU32(&mut out, slotId)
+  return move out
+}
+
+fn bindingTag(b: SymbolBinding) -> u8 {
+  return match b {
+    SymbolBinding.External => 1
+    SymbolBinding.Internal => 2
+    SymbolBinding.OmitFunction => 3
+  }
+}
+
+fn findLocalSymbol<'a>(
+  localSymbols: &'a [Bytes],
+  localData: &[LocalDataTemplate],
+  slotId: u32,
+) -> &'a [u8] {
+  let mut i = usize.ZERO
+  while i < localData.length {
+    if localData[i].slotId == slotId {
+      return Bytes.asSlice(&localSymbols[i])
+    }
+    i = i + usize.ONE
+  }
+  return b""
+}
+
+fn computeInstantiatedDigest(
+  emitCode: bool,
+  linkName: &[u8],
+  binding: SymbolBinding,
+  codeBytes: &[u8],
+  relocs: &[InstantiatedReloc],
+  localData: &[InstantiatedDataObject],
+  debugRows: &[ResolvedDebugRow],
+) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"c-inst-frag-v1")
+  ContentHash.appendByte(&mut s, if emitCode { 1 } else { 0 })
+  ContentHash.appendByte(&mut s, bindingTag(binding))
+  ContentHash.appendWord(&mut s, usize.toU64(linkName.length), 4)
+  ContentHash.append(&mut s, linkName)
+  ContentHash.appendWord(&mut s, usize.toU64(codeBytes.length), 8)
+  ContentHash.append(&mut s, codeBytes)
+
+  ContentHash.appendWord(&mut s, usize.toU64(relocs.length), 4)
+  let mut i = usize.ZERO
+  while i < relocs.length {
+    let r = &relocs[i]
+    ContentHash.appendWord(&mut s, u32.toU64(r.offset), 4)
+    ContentHash.appendWord(&mut s, u16.toU64(r.kind), 2)
+    ContentHash.appendWord(&mut s, i64.wrappingToU64(r.addend), 8)
+    ContentHash.appendByte(&mut s, if r.targetIsInternal { 1 } else { 0 })
+    let sym = Bytes.asSlice(&r.targetSymbol)
+    ContentHash.appendWord(&mut s, usize.toU64(sym.length), 4)
+    ContentHash.append(&mut s, sym)
+    i = i + usize.ONE
+  }
+
+  ContentHash.appendWord(&mut s, usize.toU64(localData.length), 4)
+  let mut d = usize.ZERO
+  while d < localData.length {
+    let ld = &localData[d]
+    let sym = Bytes.asSlice(&ld.symbolName)
+    ContentHash.appendWord(&mut s, usize.toU64(sym.length), 4)
+    ContentHash.append(&mut s, sym)
+    let raw = Bytes.asSlice(&ld.bytes)
+    ContentHash.appendWord(&mut s, usize.toU64(raw.length), 8)
+    ContentHash.append(&mut s, raw)
+    ContentHash.appendWord(&mut s, u32.toU64(ld.align), 4)
+    ContentHash.appendByte(&mut s, if ld.isReadOnly { 1 } else { 0 })
+    ContentHash.appendByte(&mut s, if ld.isZeroFill { 1 } else { 0 })
+    ContentHash.appendByte(&mut s, if ld.isThreadLocal { 1 } else { 0 })
+    d = d + usize.ONE
+  }
+
+  ContentHash.appendWord(&mut s, usize.toU64(debugRows.length), 4)
+  let mut rIdx = usize.ZERO
+  while rIdx < debugRows.length {
+    let row = debugRows[rIdx]
+    ContentHash.appendWord(&mut s, u32.toU64(row.codeOffset), 4)
+    ContentHash.appendWord(&mut s, u32.toU64(row.fileId), 4)
+    ContentHash.appendWord(&mut s, u32.toU64(row.line), 4)
+    ContentHash.appendWord(&mut s, u32.toU64(row.col), 4)
+    rIdx = rIdx + usize.ONE
+  }
+
+  return ContentHash.finish(move s)
+}
+
+/// Instantiates a cached [`FragmentTemplate`] for one translation unit without running codegen.
+pub effect fn instantiateTemplate(
+  template: &FragmentTemplate,
+  unitId: &[u8],
+  reconciled: &ReconciledBinding,
+  posMap: &PositionMap,
+  warningPolicy: &WarningPolicy,
+  outerPragmas: &[PragmaDelta],
+  inSystemHeader: bool,
+) -> InstantiatedFragment
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let baseName = Bytes.asSlice(&reconciled.symbolName)
+  let emitCode = reconciled.binding != SymbolBinding.OmitFunction
+  let linkName = match reconciled.binding {
+    SymbolBinding.External => run Bytes.copy(baseName)
+    SymbolBinding.Internal => run formatInternalSymbol(unitId, baseName, reconciled.qualifyInternalLinks)
+    SymbolBinding.OmitFunction => run formatInternalSymbol(unitId, baseName, reconciled.qualifyInternalLinks)
+  }
+
+  // Materialize distinct unit-private symbol names for all local data slots.
+  let ldTemplates = List<LocalDataTemplate>.asSlice(&template.localData)
+  let mut localSymbols = List<Bytes>.make()
+  let mut sIdx = usize.ZERO
+  while sIdx < ldTemplates.length {
+    let ld = &ldTemplates[sIdx]
+    let sym = run formatLocalDataSymbol(unitId, baseName, Bytes.asSlice(&ld.stem), ld.slotId)
+    run List<Bytes>.append(&mut localSymbols, move sym)
+    sIdx = sIdx + usize.ONE
+  }
+
+  // Create unit-private local data objects. Static locals are ALWAYS created even when
+  // `emitCode == false` (§4.4: callers into whom this function was inlined refer to them by symbol).
+  let mut localData = List<InstantiatedDataObject>.make()
+  let symSlice = List<Bytes>.asSlice(&localSymbols)
+  let mut dIdx = usize.ZERO
+  while dIdx < ldTemplates.length {
+    let ld = &ldTemplates[dIdx]
+    let includeSlot = emitCode || ld.kind == LocalDataKind.StaticLocal
+    if includeSlot {
+      let mut ptrs = List<InstantiatedDataPointer>.make()
+      let ptSlice = List<LocalDataPointerTemplate>.asSlice(&ld.pointers)
+      let mut pIdx = usize.ZERO
+      while pIdx < ptSlice.length {
+        let pt = &ptSlice[pIdx]
+        let resolvedSym = match pt.targetKind {
+          TemplateRelocTarget.ExternalSymbol => run Bytes.copy(Bytes.asSlice(&pt.symbolName))
+          TemplateRelocTarget.InternalUnitSymbol => run formatInternalSymbol(
+            unitId,
+            Bytes.asSlice(&pt.symbolName),
+            reconciled.qualifyInternalLinks,
+          )
+          TemplateRelocTarget.LocalDataSlot => run Bytes.copy(findLocalSymbol(symSlice, ldTemplates, pt.localDataSlot))
+          TemplateRelocTarget.SelfFunction => run Bytes.copy(Bytes.asSlice(&linkName))
+        }
+        let targetIsInternal = match pt.targetKind {
+          TemplateRelocTarget.ExternalSymbol => false
+          TemplateRelocTarget.InternalUnitSymbol => true
+          TemplateRelocTarget.LocalDataSlot => true
+          TemplateRelocTarget.SelfFunction => reconciled.binding != SymbolBinding.External
+        }
+        run List<InstantiatedDataPointer>.append(
+          &mut ptrs,
+          InstantiatedDataPointer {
+            offset: pt.offset,
+            addend: pt.addend,
+            targetSymbol: move resolvedSym,
+            targetIsInternal: targetIsInternal,
+          },
+        )
+        pIdx = pIdx + usize.ONE
+      }
+      run List<InstantiatedDataObject>.append(
+        &mut localData,
+        InstantiatedDataObject {
+          symbolName: run Bytes.copy(Bytes.asSlice(&symSlice[dIdx])),
+          kind: ld.kind,
+          bytes: run Bytes.copy(Bytes.asSlice(&ld.bytes)),
+          align: ld.align,
+          isReadOnly: ld.isReadOnly,
+          isZeroFill: ld.isZeroFill,
+          isThreadLocal: ld.isThreadLocal,
+          pointers: move ptrs,
+        },
+      )
+    }
+    dIdx = dIdx + usize.ONE
+  }
+
+  // Copy code bytes and rebind symbolic relocations when emitting code.
+  let codeBytes = if emitCode {
+    run Bytes.copy(Bytes.asSlice(&template.codeBytes))
+  } else {
+    Bytes.make()
+  }
+
+  let mut relocs = List<InstantiatedReloc>.make()
+  if emitCode {
+    let tplRelocs = List<TemplateReloc>.asSlice(&template.relocs)
+    let mut rIdx = usize.ZERO
+    while rIdx < tplRelocs.length {
+      let r = &tplRelocs[rIdx]
+      let targetSym = match r.targetKind {
+        TemplateRelocTarget.ExternalSymbol => run Bytes.copy(Bytes.asSlice(&r.symbolName))
+        TemplateRelocTarget.InternalUnitSymbol => run formatInternalSymbol(
+          unitId,
+          Bytes.asSlice(&r.symbolName),
+          reconciled.qualifyInternalLinks,
+        )
+        TemplateRelocTarget.LocalDataSlot => run Bytes.copy(findLocalSymbol(symSlice, ldTemplates, r.localDataSlot))
+        TemplateRelocTarget.SelfFunction => run Bytes.copy(Bytes.asSlice(&linkName))
+      }
+      let targetIsInternal = match r.targetKind {
+        TemplateRelocTarget.ExternalSymbol => false
+        TemplateRelocTarget.InternalUnitSymbol => true
+        TemplateRelocTarget.LocalDataSlot => true
+        TemplateRelocTarget.SelfFunction => reconciled.binding != SymbolBinding.External
+      }
+      run List<InstantiatedReloc>.append(
+        &mut relocs,
+        InstantiatedReloc {
+          offset: r.offset,
+          kind: r.kind,
+          addend: r.addend,
+          targetSymbol: move targetSym,
+          targetIsInternal: targetIsInternal,
+        },
+      )
+      rIdx = rIdx + usize.ONE
+    }
+  }
+
+  // Derive line tables from the unit's current PositionMap (zero re-codegen on trivia edits).
+  let mut debugRows = List<ResolvedDebugRow>.make()
+  if emitCode {
+    let tplRows = List<TemplateDebugRow>.asSlice(&template.debugRows)
+    let mut gIdx = usize.ZERO
+    while gIdx < tplRows.length {
+      let row = tplRows[gIdx]
+      let mut fileId: u32 = 0
+      let mut line: u32 = 0
+      let mut col: u32 = 0
+      if let Option<&SourcePos>.Some { value: found } = posMap.lookup(row.tokenIndex) {
+        fileId = found.fileId
+        line = found.line
+        col = found.col
+      }
+      run List<ResolvedDebugRow>.append(
+        &mut debugRows,
+        ResolvedDebugRow {
+          codeOffset: row.codeOffset,
+          fileId: fileId,
+          line: line,
+          col: col,
+          isStatement: row.isStatement,
+        },
+      )
+      gIdx = gIdx + usize.ONE
+    }
+  }
+
+  // Replay warning-option-free diagnostics through the unit's current PositionMap and WarningPolicy.
+  let diagnostics = run replayDiagnostics(
+    List<StoredDiagnostic>.asSlice(&template.diagnostics),
+    posMap,
+    warningPolicy,
+    outerPragmas,
+    inSystemHeader,
+  )
+
+  let digest = computeInstantiatedDigest(
+    emitCode,
+    Bytes.asSlice(&linkName),
+    reconciled.binding,
+    Bytes.asSlice(&codeBytes),
+    List<InstantiatedReloc>.asSlice(&relocs),
+    List<InstantiatedDataObject>.asSlice(&localData),
+    List<ResolvedDebugRow>.asSlice(&debugRows),
+  )
+
+  let effectiveAllowIcf = reconciled.allowIcf && !template.reconcileFacts.addressTaken
+
+  return InstantiatedFragment {
+    emitCode: emitCode,
+    linkName: move linkName,
+    binding: reconciled.binding,
+    allowIcf: effectiveAllowIcf,
+    codeBytes: move codeBytes,
+    relocs: move relocs,
+    localData: move localData,
+    debugRows: move debugRows,
+    diagnostics: move diagnostics,
+    canonicalDigest: digest,
+  }
+}
