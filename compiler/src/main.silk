@@ -21,7 +21,6 @@ import silk.build.manifest { Manifest as PackageManifest }
 import driver.CompilationDefinition as CompilationDefinitions
 import silk.mem.interned { Interned }
 import ReleaseVersion
-import CompilerBug
 import Tracing
 import Progress {
   Display as ProgressDisplay,
@@ -224,6 +223,7 @@ import driver.CacheGc
 import driver.CacheLayout
 import driver.CacheLayout { CacheMode, CachePolicy, CacheSelection, InvalidCacheOption }
 import driver.CacheStamp
+import driver.RootsReader
 import driver.SemanticCache as SemanticCache { CacheFile }
 import driver.CheckSnapshot as CheckSnapshot { Validation as CheckSnapshotValidation }
 import driver.ImportSummaries { ImportSummaries }
@@ -295,7 +295,7 @@ import semantic.InitialProfile {
   Problem as InitialProfileProblem,
   ProblemKind,
 }
-import semantic.ProfileBinding { BindingError, BindingIssue, Supplied }
+import semantic.ProfileBinding { BindingError, BindingIssue, Supplied, copySuppliedList }
 import semantic.ProfileShape { Problem as ShapeProblem }
 import semantic.SourceIndex { RevisionMismatch }
 import semantic.SourceLocations { absolutePlace }
@@ -320,6 +320,7 @@ import backend.Gap { Code as GapCode, Gap, Source as GapSource }
 import backend.InstanceKey { InstanceKey }
 import lexer.Span { Span }
 import semantic.BuildRecord
+import semantic.BuildRecord { PackStorage }
 import semantic.ContentHash { ContentHash }
 import semantic.DeclarationId { DeclarationId }
 import semantic.RuntimeEncoding
@@ -2272,6 +2273,23 @@ effect fn prepareDirectInputs(
 /// directory.
 ///
 /// With `printed`, a `wasm-text` build, the linked core module's text (`WasmText.print`) is
+// Result of lowering, compiling, and linking emitted units in `compileIr` / `compileIrIn`.
+union LinkOutcome {
+  Finished { status: i32 },
+  MissingPack { digests: List<ContentHash> },
+}
+
+/// Compiles `ir`, or when `units` is non-empty links their objects in place of it, and writes
+/// `output` (`--emit` `stage`, or `--stage`). When a `Final` build has no `units` and no
+/// `functionOrder` / `linkInputs`, compiles directly. On WASI/wasip2, writes `staged` then creates
+/// the module or component (`WasiTools`).
+///
+/// If an argument fails during native link preparation (invalid link input, bad compiler flag),
+/// returns `InvalidNativeLinkInput`. Any earlier failure is reported to stderr. On a non-zero exit
+/// status, leaves `output` untouched or removed.
+///
+/// The intermediate module and component are written in `scratch`, then replaced atomically onto
+/// `output` via `HostRename.replaceFile` — so on failure or cancellation no half-written output is
 /// written in place of the module, and a wasip2 build makes no component.
 @trace(name: "link")
 effect fn compileIr(
@@ -2282,7 +2300,7 @@ effect fn compileIr(
   sources: &ModuleSources,
   functionNames: &FunctionNames,
   units: &[CodegenUnit],
-  packs: &[BuildRecord.PackBody],
+  packs: &mut [BuildRecord.PackBody],
   output: &Path,
   form: Form,
   stage: Stage,
@@ -2303,7 +2321,7 @@ effect fn compileIr(
   explicit: Option<&CompilationRequest>,
   cachePolicy: &CachePolicy,
   progress: &mut Progress,
-) -> i32
+) -> LinkOutcome
   ! FileError
     | ProcessError
     | HostInputError
@@ -2324,7 +2342,7 @@ effect fn compileIr(
   let lock = run Path.fromBytes(Bytes.asSlice(&lockName))
   let held = run DetachedWriter.hold(&lock)
   let scratch = run FileSystem.createTemporaryDirectory(&parent, b".silk-")
-  let use = effect |resource: &mut Path| -> i32
+  let use = effect |resource: &mut Path| -> LinkOutcome
     ! FileError
       | ProcessError
       | HostInputError
@@ -2342,7 +2360,7 @@ effect fn compileIr(
       sources,
       functionNames,
       units,
-      packs,
+      &mut packs,
       output,
       form,
       stage,
@@ -2367,8 +2385,8 @@ effect fn compileIr(
     ))
     run releaseNativeInputs(&prepared)
     return match move result {
-      Result<i32, FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError | WriterError>.Success { value } => value
-      Result<i32, FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError | WriterError>.Failure { error } => { fail move error }
+      Result<LinkOutcome, FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError | WriterError>.Success { value } => move value
+      Result<LinkOutcome, FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError | WriterError>.Failure { error } => { fail move error }
     }
   }
   let release = effect |resource: &mut Path| -> ()
@@ -2379,7 +2397,7 @@ effect fn compileIr(
   }
   let status = run Effect.useReleaseNonParking(move scratch, move use, move release)
   drop held
-  return status
+  return move status
 }
 
 // The line tables of `module`, as `DebugInfo.encode` writes them: a subprogram for each function
@@ -2509,7 +2527,7 @@ effect fn compileIntermediateUnits(
   scratch: &Path,
   clang: &Path,
   units: &[CodegenUnit],
-  packs: &[BuildRecord.PackBody],
+  packs: &mut [BuildRecord.PackBody],
   lines: Option<&EmissionPlan>,
   sources: &ModuleSources,
   flags: &[Bytes],
@@ -2518,9 +2536,26 @@ effect fn compileIntermediateUnits(
   staged: &Path,
   output: &Path,
   progress: &mut Progress,
-) -> i32
+) -> LinkOutcome
   ! FileError | ProcessError | HostInputError | OutOfMemoryError | WriterError
   ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
+  let mut missingPacks = List<ContentHash>.make()
+  let mut checkAt: usize = 0
+  while checkAt < units.length {
+    if units[checkAt].stored {
+      let mut present = false
+      if let Option<&[u8]>.Some { .. } = move run unitBodyBytes(&units[checkAt], &mut packs) {
+        present = true
+      }
+      if !present {
+        run appendDistinctDigest(&mut missingPacks, units[checkAt].digest)
+      }
+    }
+    checkAt = checkAt + 1
+  }
+  if List<ContentHash>.length(&missingPacks) > usize.ZERO {
+    return LinkOutcome.MissingPack { digests: move missingPacks }
+  }
   let linker = run NativeToolchain.companion(clang, "llvm-link")
   let mut merge = run NativeToolchain.request(&linker)
   let merged = if stage == Stage.LlvmBitcode {
@@ -2540,7 +2575,12 @@ effect fn compileIntermediateUnits(
     run name.append(b".optimized.bc")
     let optimized = run Path.joinBytes(scratch, name.asSlice())
     let mut fragments = run Bytes.copy(unit.head.asSlice())
-    run fragments.append(unitBody(unit, packs))
+    if let Option<&[u8]>.Some { value: body } = move run unitBodyBytes(unit, &mut packs) {
+      run fragments.append(body)
+    } else {
+      run appendDistinctDigest(&mut missingPacks, unit.digest)
+      return LinkOutcome.MissingPack { digests: move missingPacks }
+    }
     let debug = run unitDebugInfo(lines, sources, fragments.asSlice(), unit)
     let bytes = if debug.length() > 0 {
       run Bitcode.compileDebug(fragments.asSlice(), debug.asSlice())
@@ -2574,14 +2614,14 @@ effect fn compileIntermediateUnits(
     run NativeToolchain.addPathArgument(&mut compile, &optimized)
     let status = run submitted(&compile, &mut progress.*)
     if status != 0 {
-      return status
+      return LinkOutcome.Finished { status: status }
     }
     run NativeToolchain.addPathArgument(&mut merge, &optimized)
     at = at + 1
   }
   let mergedStatus = run submitted(&merge, &mut progress.*)
   if mergedStatus != 0 {
-    return mergedStatus
+    return LinkOutcome.Finished { status: mergedStatus }
   }
   if stage != Stage.LlvmBitcode {
     let mut convert = run NativeToolchain.request(clang)
@@ -2611,14 +2651,14 @@ effect fn compileIntermediateUnits(
     run NativeToolchain.addPathArgument(&mut convert, staged)
     let status = run submitted(&convert, &mut progress.*)
     if status != 0 {
-      return status
+      return LinkOutcome.Finished { status: status }
     }
   }
   if !run HostRename.replaceFile(staged, output) {
     run writeError(b"silk: cannot publish the intermediate output\n")
-    return 2
+    return LinkOutcome.Finished { status: 2 }
   }
-  return 0
+  return LinkOutcome.Finished { status: 0 }
 }
 
 @trace(name: "link.prepare")
@@ -2631,7 +2671,7 @@ effect fn compileIrIn(
   sources: &ModuleSources,
   functionNames: &FunctionNames,
   requestedUnits: &[CodegenUnit],
-  packs: &[BuildRecord.PackBody],
+  packs: &mut [BuildRecord.PackBody],
   output: &Path,
   form: Form,
   stage: Stage,
@@ -2653,7 +2693,7 @@ effect fn compileIrIn(
   cachePolicy: &CachePolicy,
   prepared: &mut NativePreparation,
   progress: &mut Progress,
-) -> i32
+) -> LinkOutcome
   ! FileError
     | ProcessError
     | HostInputError
@@ -2700,7 +2740,7 @@ effect fn compileIrIn(
           b"silk: cannot find clang on PATH; set SILK_CLANG or pass --clang the path of the Clang executable\n",
         )
       }
-      return 2
+      return LinkOutcome.Finished { status: 2 }
     }
   }
 
@@ -2720,7 +2760,7 @@ effect fn compileIrIn(
       scratch,
       &clang,
       requestedUnits,
-      packs,
+      &mut packs,
       unitLines,
       sources,
       profileFlags,
@@ -2776,7 +2816,7 @@ effect fn compileIrIn(
     run writeError(b".\nDeclare Compilation.platform with target = \"")
     run writeError(Target.name(target))
     run writeError(b"\", root = \"<sysroot>\", linker = \"<ld.lld>\" }\n")
-    return 2
+    return LinkOutcome.Finished { status: 2 }
   }
   let merged = final
     && ((form == Form.Object
@@ -2865,7 +2905,7 @@ effect fn compileIrIn(
     if let Option<&CompilationRequest>.Some { value: request } = explicit {
       let configured = run CompilationPlatform.link(&mut process, &clang, scratch, request, library)
       if configured != 0 {
-        return configured
+        return LinkOutcome.Finished { status: configured }
       }
     }
   }
@@ -2904,7 +2944,7 @@ effect fn compileIrIn(
             run writeError(b"silk: cannot read the function order file ")
             run writeError(Path.rawBytes(listed))
             run writeError(b" that [native].function-order names\n")
-            return 2
+            return LinkOutcome.Finished { status: 2 }
           }
           OutOfMemoryError exhausted => {
             fail move exhausted
@@ -3102,7 +3142,7 @@ effect fn compileIrIn(
         probed = Option<Bytes>.some(move answer)
       }
       ClangVersion.Failed { status } => {
-        return status
+        return LinkOutcome.Finished { status: status }
       }
     }
   }
@@ -3293,7 +3333,7 @@ effect fn compileIrIn(
         Bytes.asSlice(&answer),
         List<Bytes>.asSlice(&unitFlags),
         units,
-        packs,
+        &mut packs,
         unitLines,
         sources,
         target,
@@ -3303,7 +3343,10 @@ effect fn compileIrIn(
       ) {
         UnitBuild.Objects { paths } => move paths
         UnitBuild.Failed { status } => {
-          return status
+          return LinkOutcome.Finished { status: status }
+        }
+        UnitBuild.MissingPack { digests } => {
+          return LinkOutcome.MissingPack { digests: move digests }
         }
       }
     }
@@ -3335,7 +3378,7 @@ effect fn compileIrIn(
     }
     let status = run prepareNativeInputs(sources, linkInputs, Option<&Path>.some(&clang), &probed,
       base.asSlice(), supply, output, cachePolicy, &mut prepared.*, &mut progress.*)
-    if status != 0 { return status }
+    if status != 0 { return LinkOutcome.Finished { status: status } }
     if compilesSources { nativeInputs = prepared.inputs.asSlice() }
   }
 
@@ -3361,7 +3404,7 @@ effect fn compileIrIn(
           probed = Option<Bytes>.some(move answer)
         }
         ClangVersion.Failed { status } => {
-          return status
+          return LinkOutcome.Finished { status: status }
         }
       }
     }
@@ -3480,7 +3523,7 @@ effect fn compileIrIn(
   if windows {
     let prepared = run WindowsLink.prepare(&mut process, &clang, scratch)
     if prepared != 0 {
-      return prepared
+      return LinkOutcome.Finished { status: prepared }
     }
   }
 
@@ -3508,7 +3551,7 @@ effect fn compileIrIn(
         SupplyError changed => {
           run Progress.clear(&mut progress.*)
           run reportSupply(&changed)
-          return 2
+          return LinkOutcome.Finished { status: 2 }
         }
         OutOfMemoryError exhausted => {
           fail move exhausted
@@ -3810,7 +3853,9 @@ effect fn compileIrIn(
     run removeQuietly(&componentPath)
     return ()
   }
-  return run Effect.useReleaseNonParking(move irPath, move use, move release)
+  return LinkOutcome.Finished {
+    status: run Effect.useReleaseNonParking(move irPath, move use, move release),
+  }
 }
 
 // Appends `digest` to a link command on a line of its own.
@@ -3969,11 +4014,26 @@ effect fn linkCommand(process: &ProcessRequest, staged: &[u8]) -> Bytes
   return move command
 }
 
-// The objects of a split build's codegen units, or the status of a compile that failed after
-// writing why.
+// The objects of a split build's codegen units, a missing/corrupt on-disk pack requiring
+// re-lowering, or the status of a compile that failed after writing why.
 union UnitBuild {
   Objects { paths: List<Path> },
   Failed { status: i32 },
+  MissingPack { digests: List<ContentHash> },
+}
+
+effect fn appendDistinctDigest(digests: &mut List<ContentHash>, digest: ContentHash) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let slice = List<ContentHash>.asSlice(&digests.*)
+  let mut at = usize.ZERO
+  while at < slice.length {
+    if ContentHash.equals(slice[at], digest) {
+      return ()
+    }
+    at = at + usize.ONE
+  }
+  run List<ContentHash>.append(&mut digests, digest)
 }
 
 // Whether `clang` is the Clang a release installs beside its compiler (`BundledLlvm`).
@@ -4343,7 +4403,7 @@ effect fn compileUnits(
   probed: &[u8],
   common: &[Bytes],
   units: &[CodegenUnit],
-  packs: &[BuildRecord.PackBody],
+  packs: &mut [BuildRecord.PackBody],
   unitLines: Option<&EmissionPlan>,
   sources: &ModuleSources,
   target: &Target,
@@ -4433,6 +4493,7 @@ effect fn compileUnits(
   let mut kept = List<List<Bytes>>.make()
   let mut inputs = List<Path>.make()
   let mut sizes = List<usize>.make()
+  let mut missingPacks = List<ContentHash>.make()
   at = usize.ZERO
   while at < missing.length {
     // A unit is written under its object's name: Clang records the file name in the object, which
@@ -4448,7 +4509,17 @@ effect fn compileUnits(
     run Bytes.append(&mut name, b".bc")
     let ir = run Path.joinBytes(scratch, Bytes.asSlice(&name))
     let mut fragments = run Bytes.copy(Bytes.asSlice(&units[missing[at]].head))
-    run Bytes.append(&mut fragments, unitBody(&units[missing[at]], packs))
+    let unitDigest = units[missing[at]].digest
+    let mut hasBody = false
+    if let Option<&[u8]>.Some { value: body } = move run unitBodyBytes(&units[missing[at]], &mut packs) {
+      run Bytes.append(&mut fragments, body)
+      hasBody = true
+    }
+    if !hasBody {
+      run appendDistinctDigest(&mut missingPacks, unitDigest)
+      at = at + usize.ONE
+      continue
+    }
     let debug = run unitDebugInfo(
       unitLines,
       sources,
@@ -4511,6 +4582,9 @@ effect fn compileUnits(
     at = at + usize.ONE
   }
   drop preparing
+  if List<ContentHash>.length(&missingPacks) > usize.ZERO {
+    return UnitBuild.MissingPack { digests: move missingPacks }
+  }
 
   // Without threads, each unit compiles below, one at a time. The workers' Clang runs report
   // nothing, so a ticker keeps the live line moving until they all end.
@@ -4544,7 +4618,16 @@ effect fn compileUnits(
       || !run CodegenCache.publish(&objects[missing[at]], Bytes.asSlice(&tag), sharedCache) {
       // A worker that failed early may not have written the input.
       let mut fragments = run Bytes.copy(Bytes.asSlice(&units[missing[at]].head))
-      run Bytes.append(&mut fragments, unitBody(&units[missing[at]], packs))
+      let unitDigest = units[missing[at]].digest
+      let mut hasBody = false
+      if let Option<&[u8]>.Some { value: body } = move run unitBodyBytes(&units[missing[at]], &mut packs) {
+        run Bytes.append(&mut fragments, body)
+        hasBody = true
+      }
+      if !hasBody {
+        run appendDistinctDigest(&mut missingPacks, unitDigest)
+        return UnitBuild.MissingPack { digests: move missingPacks }
+      }
       let debug = run unitDebugInfo(
         unitLines,
         sources,
@@ -5829,6 +5912,24 @@ effect fn walkWorkers() -> usize
   return cores
 }
 
+effect fn copyOptionalPath(path: &Option<Path>) -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  return match &path.* {
+    Option<Path>.Some { value } => Option<Path>.some(run Path.fromBytes(Path.rawBytes(&value)))
+    Option<Path>.None => Option<Path>.none()
+  }
+}
+
+effect fn copyOptionalBytes(value: &Option<Bytes>) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match &value.* {
+    Option<Bytes>.Some { value: bytes } => Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&bytes)))
+    Option<Bytes>.None => Option<Bytes>.none()
+  }
+}
+
 @trace(name: "unit.build")
 effect fn build(
   sourcePath: &Path,
@@ -5885,11 +5986,165 @@ effect fn build(
     | OutOfMemoryError
     | WriterError
   ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator | &mut Types {
-  let target = Target.forId(Target.id(InitialProfile.target(&profile)))
+  let mut missingPacks = List<ContentHash>.make()
+  let mut attemptWarned = run Bytes.copy(Bytes.asSlice(&warned.*))
+  let first = run buildAttempt(
+    sourcePath,
+    manifest,
+    cacheDirectory,
+    output,
+    display,
+    form,
+    requestedStage,
+    &standardLibrary,
+    &profile,
+    maxMemory,
+    stackSize,
+    List<Supplied>.asSlice(&bindings),
+    supplyRequest,
+    testing,
+    stats,
+    clang,
+    heading,
+    alias,
+    &knownCompiler,
+    abandon,
+    &mut progress.*,
+    &mut attemptWarned,
+    mir,
+    ignoreWarnings,
+    shareWalk,
+    incoming,
+    unsandboxedTools,
+    &publication,
+    task,
+    versions,
+    outputDirectory,
+    cachePolicy,
+    suppressReceipt,
+    extraRoots,
+    &[],
+    &mut missingPacks,
+  )
+  if List<ContentHash>.length(&missingPacks) > usize.ZERO {
+    let retryExclude = move missingPacks
+    let mut secondMissing = List<ContentHash>.make()
+    attemptWarned = run Bytes.copy(Bytes.asSlice(&warned.*))
+    let second = run buildAttempt(
+      sourcePath,
+      manifest,
+      cacheDirectory,
+      output,
+      display,
+      form,
+      requestedStage,
+      &standardLibrary,
+      &profile,
+      maxMemory,
+      stackSize,
+      List<Supplied>.asSlice(&bindings),
+      supplyRequest,
+      testing,
+      stats,
+      clang,
+      heading,
+      alias,
+      &knownCompiler,
+      abandon,
+      &mut progress.*,
+      &mut attemptWarned,
+      mir,
+      ignoreWarnings,
+      shareWalk,
+      incoming,
+      unsandboxedTools,
+      &publication,
+      task,
+      versions,
+      outputDirectory,
+      cachePolicy,
+      suppressReceipt,
+      extraRoots,
+      List<ContentHash>.asSlice(&retryExclude),
+      &mut secondMissing,
+    )
+    warned.* = move attemptWarned
+    if List<ContentHash>.length(&secondMissing) > usize.ZERO {
+      run writeError(b"silk: failed to repair missing or corrupt shared pack on bounded retry\n")
+      return Compiled.Finished { status: 1 }
+    }
+    return move second
+  }
+  warned.* = move attemptWarned
+  return move first
+}
+
+effect fn buildAttempt(
+  sourcePath: &Path,
+  manifest: Option<&Path>,
+  cacheDirectory: Option<&Path>,
+  output: &Path,
+  display: &Path,
+  form: Form,
+  requestedStage: Stage,
+  standardLibraryRef: &Option<Path>,
+  profile: &InitialProfile,
+  maxMemory: Option<u64>,
+  stackSize: Option<u64>,
+  bindingsSlice: &[Supplied],
+  supplyRequest: &SupplyRequest,
+  testing: bool,
+  stats: bool,
+  clang: &Option<Bytes>,
+  heading: &Option<Bytes>,
+  alias: Option<&[u8]>,
+  knownCompilerRef: &Option<Bytes>,
+  abandon: bool,
+  progress: &mut Progress,
+  warned: &mut Bytes,
+  mir: MirListing,
+  ignoreWarnings: bool,
+  shareWalk: bool,
+  incoming: Option<&CompilationRequest>,
+  unsandboxedTools: bool,
+  publicationRef: &Option<Path>,
+  task: bool,
+  versions: Versions,
+  outputDirectory: Option<&Path>,
+  cachePolicy: &CachePolicy,
+  suppressReceipt: bool,
+  extraRoots: &[Path],
+  excludeDigests: &[ContentHash],
+  missingPacks: &mut List<ContentHash>,
+) -> Compiled
+  ! ApplicationError
+    | FileError
+    | ProcessError
+    | HostInputError
+    | InvalidModulePath
+    | InvalidSourceRoot
+    | InvalidDependency
+    | MissingManifest
+    | InvalidBuildComposition
+    | MissingStandardLibrary
+    | InvalidNativeLinkInput
+    | TomlError
+    | RegistrationClosed
+    | ConflictingPackageSource
+    | Cycle
+    | RevisionMismatch
+    | OutOfMemoryError
+    | WriterError
+  ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator | &mut Types {
+  let standardLibrary = run copyOptionalPath(standardLibraryRef)
+  let bindings = run copySuppliedList(bindingsSlice)
+  let knownCompiler = run copyOptionalBytes(knownCompilerRef)
+  let publication = run copyOptionalPath(publicationRef)
+  let target = Target.forId(Target.id(InitialProfile.target(profile)))
   Trace.set("output", &Tracing.leaf(Path.rawBytes(output)))
   Trace.set("target", &Tracing.label(Target.name(&target)))
   Trace.set("testing", &testing)
-  if let Option<&[u8]>.Some { value } = move InitialProfile.text(&profile, b"optimization") {
+  if let Option<&[u8]>.Some { value } = move InitialProfile.text(profile, b"optimization") {
     Trace.set("optimization", &Tracing.label(value))
   }
 
@@ -5927,30 +6182,30 @@ effect fn build(
       world = run WasiTools.commandWorld(&standardLibrary)
     }
   }
-  let optimization = match move InitialProfile.text(&profile, b"optimization") {
+  let optimization = match move InitialProfile.text(profile, b"optimization") {
     Option<&[u8]>.Some { value } => run Bytes.copy(value)
     Option<&[u8]>.None => run invalidBuildProfile()
   }
-  let debug = match move InitialProfile.flag(&profile, b"debug") {
+  let debug = match move InitialProfile.flag(profile, b"debug") {
     Option<bool>.Some { value } => value
     Option<bool>.None => run invalidBuildProfile()
   }
-  let relocation = match move InitialProfile.text(&profile, b"relocation") {
+  let relocation = match move InitialProfile.text(profile, b"relocation") {
     Option<&[u8]>.Some { value } => run Bytes.copy(value)
     Option<&[u8]>.None => run invalidBuildProfile()
   }
-  let libc = match move InitialProfile.text(&profile, b"libc") {
+  let libc = match move InitialProfile.text(profile, b"libc") {
     Option<&[u8]>.Some { value } => run Bytes.copy(value)
     Option<&[u8]>.None => run invalidBuildProfile()
   }
-  let deployment = match move InitialProfile.text(&profile, b"deployment") {
+  let deployment = match move InitialProfile.text(profile, b"deployment") {
     Option<&[u8]>.Some { value } => run Bytes.copy(value)
     Option<&[u8]>.None => Bytes.make()
   }
 
   // The direct backend lowers each instance to wasm itself (`WasmLower`) and writes the module
   // (`WasmLink`), without LLVM.
-  let direct = match move InitialProfile.text(&profile, b"backend") {
+  let direct = match move InitialProfile.text(profile, b"backend") {
     Option<&[u8]>.Some { value } => same(value, b"direct")
     Option<&[u8]>.None => false
   }
@@ -5962,7 +6217,7 @@ effect fn build(
   if let Option<u64>.Some { value: bytes } = &stackSize {
     directStack = bytes
   }
-  let directThreads = match move InitialProfile.text(&profile, b"threading") {
+  let directThreads = match move InitialProfile.text(profile, b"threading") {
     Option<&[u8]>.Some { value } => same(value, b"multi")
     Option<&[u8]>.None => false
   }
@@ -5981,7 +6236,7 @@ effect fn build(
   let capturedMaxMemory = maxMemory
   let capturedStackSize = stackSize
   let mut profileFlags = run clangProfileFlags(
-    &profile,
+    profile,
     move maxMemory,
     move stackSize,
     &target,
@@ -6072,16 +6327,18 @@ effect fn build(
   // The cache file is read and decoded while the sources load.
   let sharedPacksDir = run CacheLayout.semanticPacksDir(cachePolicy)
   let mut prefetched = Option<SemanticCache.Prefetch>.none()
-  if let Option<&Path>.Some { value: directory } = &cacheDirectory {
-    if mode == StoreMode.Cached {
-      let mut identity = Bytes.make()
-      run InitialProfile.appendIdentity(&profile, &mut identity)
-      prefetched = run SemanticCache.prefetch(
-        directory,
-        true,
-        Bytes.asSlice(&identity),
-        borrowedPath(&sharedPacksDir),
-      )
+  if excludeDigests.length == usize.ZERO {
+    if let Option<&Path>.Some { value: directory } = &cacheDirectory {
+      if mode == StoreMode.Cached {
+        let mut identity = Bytes.make()
+        run InitialProfile.appendIdentity(profile, &mut identity)
+        prefetched = run SemanticCache.prefetch(
+          directory,
+          true,
+          Bytes.asSlice(&identity),
+          borrowedPath(&sharedPacksDir),
+        )
+      }
     }
   }
   let originDir = match manifest {
@@ -6093,7 +6350,7 @@ effect fn build(
     sourcePath,
     move manifest,
     move standardLibrary,
-    &profile,
+    profile,
     move bindings,
     testing,
     mode,
@@ -6142,8 +6399,8 @@ effect fn build(
       Stage.WasmText => "wasm-text"
       Stage.Interface => "interface"
     }
-    let name = run RequestCapture.artifactLabel(output, &profile, testing, emit)
-    let optimization = match move InitialProfile.text(&profile, b"optimization") {
+    let name = run RequestCapture.artifactLabel(output, profile, testing, emit)
+    let optimization = match move InitialProfile.text(profile, b"optimization") {
       Option<&[u8]>.Some { value } => value
       Option<&[u8]>.None => {
         fail InvalidSourceRoot {}
@@ -6162,7 +6419,7 @@ effect fn build(
       sourcePath,
       output,
       &generated,
-      &profile,
+      profile,
       capturedMaxMemory,
       capturedStackSize,
       testing,
@@ -6186,7 +6443,7 @@ effect fn build(
       run writeError(failure.asSlice())
       return Compiled.Finished { status: 2 }
     }
-    if !run capturePlatform(&mut captured, &profile) {
+    if !run capturePlatform(&mut captured, profile) {
       return Compiled.Finished { status: 2 }
     }
     run RequestCapture.write(&captured, &path)
@@ -6248,7 +6505,11 @@ effect fn build(
         List<Path>.asSlice(&loadedCaches),
         borrowedPath(&sharedPacksDir),
         cachePolicy.keptCompilers,
+        excludeDigests,
       )
+      if excludeDigests.length > usize.ZERO {
+        run Semantic.recordCorruptPacks(&mut store, excludeDigests)
+      }
       if CacheLayout.isShared(cachePolicy) && cache.isSome() {
         if let Option<Path>.Some { value: origin } = &originDir {
           run SemanticCache.recordScopeOrigin(directory, &origin)
@@ -6471,7 +6732,7 @@ effect fn build(
       }
     }
   }
-  let packs = run Semantic.takePacks(&mut store)
+  let mut packs = run Semantic.takePacks(&mut store)
   if stats {
     run writeStatistics(&Semantic.statistics(&store))
     run writeDeferredTemplates(Semantic.deferredStaticTemplates(&store))
@@ -7121,7 +7382,7 @@ effect fn build(
         if !direct && !split && form == Form.Executable && stage == Stage.Final
           && same(Bytes.asSlice(&optimization), b"speed")
           && !debug {
-          let requested = u64.toUsize(InitialProfile.unitCount(&profile))
+          let requested = u64.toUsize(InitialProfile.unitCount(profile))
           if requested > usize.ONE {
             let partitioning = Trace.span("codegen.partition")
 
@@ -7144,10 +7405,7 @@ effect fn build(
           && !same(Target.objectFormat(&target), b"wasm")
           && ModuleSourceFiles.nativeLinkInputs(&sources).length == usize.ZERO
           && !definesMain(Bytes.asSlice(&text))
-          && !unitsDefineMain(
-            List<CodegenUnit>.asSlice(&units),
-            List<BuildRecord.PackBody>.asSlice(&packs),
-          ) {
+          && !unitsDefineMain(List<CodegenUnit>.asSlice(&units)) {
           run writeHeaded(
             heading,
             &mut headed,
@@ -7198,7 +7456,7 @@ effect fn build(
             &sources,
             &functionNames,
             List<CodegenUnit>.asSlice(&units),
-            List<BuildRecord.PackBody>.asSlice(&packs),
+            List<BuildRecord.PackBody>.asMutSlice(&mut packs),
             output,
             form,
             stage,
@@ -7223,7 +7481,7 @@ effect fn build(
         )
         match move linked {
           Result<
-            i32,
+            LinkOutcome,
             FileError
               | ProcessError
               | HostInputError
@@ -7232,11 +7490,17 @@ effect fn build(
               | WriterError
           >.Success {
             value
-          } => {
-            status = value
+          } => match move value {
+            LinkOutcome.Finished { status: exitCode } => {
+              status = exitCode
+            }
+            LinkOutcome.MissingPack { digests } => {
+              missingPacks.* = move digests
+              status = 1
+            }
           }
           Result<
-            i32,
+            LinkOutcome,
             FileError
               | ProcessError
               | HostInputError
@@ -7386,7 +7650,7 @@ effect fn build(
     }
   }
   if !testing || status != 0 {
-    if !abandon {
+    if !abandon || List<ContentHash>.length(&missingPacks.*) > usize.ZERO {
       return Compiled.Finished { status: status }
     }
 
@@ -7519,11 +7783,12 @@ fn definesMain(ir: &[u8]) -> bool {
   return Bitcode.definesFunction(ir, b"main")
 }
 
-// Whether a unit of `units` defines `main`, reading a stored unit's body from `packs`.
-fn unitsDefineMain(units: &[CodegenUnit], packs: &[BuildRecord.PackBody]) -> bool {
+// Whether a unit of `units` defines `main`, reading precomputed unit metadata without loading
+// pack bodies.
+fn unitsDefineMain(units: &[CodegenUnit]) -> bool {
   let mut at = usize.ZERO
   while at < units.length {
-    if definesMain(unitBody(&units[at], packs)) {
+    if units[at].definesMain {
       return true
     }
     at = at + usize.ONE
@@ -7531,19 +7796,54 @@ fn unitsDefineMain(units: &[CodegenUnit], packs: &[BuildRecord.PackBody]) -> boo
   return false
 }
 
-// The body of `unit`: its own, or the stored pack body of its digest in `packs`.
-fn unitBody<'a>(unit: &'a CodegenUnit, packs: &'a [BuildRecord.PackBody]) -> &'a [u8] {
+// The body bytes of `unit`: its own `unit.body`, or loaded lazily and SHA-256 verified from
+// `OnDisk` storage on demand (unlinking any corrupt pack file via `RootsReader.removeFileBytes`).
+effect fn unitBodyBytes<'a>(
+  unit: &'a CodegenUnit,
+  packs: &'a mut [BuildRecord.PackBody],
+) -> Option<&'a [u8]>
+  ! OutOfMemoryError
+  ? &mut Allocator {
   if !unit.stored {
-    return Bytes.asSlice(&unit.body)
+    return Option<&'a [u8]>.some(Bytes.asSlice(&unit.body))
   }
   let mut at = usize.ZERO
   while at < packs.length {
     if ContentHash.equals(packs[at].digest, unit.digest) {
-      return Bytes.asSlice(&packs[at].bytes)
+      let mut diskPath = Option<Bytes>.none()
+      if let PackStorage.OnDisk { path, .. } = &packs[at].storage {
+        diskPath = Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&path)))
+      }
+      if let Option<Bytes>.Some { value: rawPath } = move diskPath {
+        let loaded = run RootsReader.readFileBytes(Bytes.asSlice(&rawPath))
+        let verified = match move loaded {
+          Option<Bytes>.Some { value: raw } => {
+            if ContentHash.equals(ContentHash.of(Bytes.asSlice(&raw)), packs[at].digest) {
+              Option<Bytes>.some(move raw)
+            } else {
+              Option<Bytes>.none()
+            }
+          }
+          Option<Bytes>.None => Option<Bytes>.none()
+        }
+        match move verified {
+          Option<Bytes>.Some { value: raw } => {
+            packs[at].storage = PackStorage.Loaded { bytes: move raw }
+          }
+          Option<Bytes>.None => {
+            run RootsReader.removeFileBytes(Bytes.asSlice(&rawPath))
+            return Option<&'a [u8]>.none()
+          }
+        }
+      }
+      return match &packs[at].storage {
+        PackStorage.Loaded { bytes } => Option<&'a [u8]>.some(Bytes.asSlice(&bytes))
+        PackStorage.OnDisk { .. } => Option<&'a [u8]>.none()
+      }
     }
     at = at + usize.ONE
   }
-  return CompilerBug.panic(b"a stored codegen unit has no pack body")
+  return Option<&'a [u8]>.none()
 }
 
 // Records the code and location of `diagnostic` as printed.
@@ -11619,6 +11919,7 @@ effect fn checkTarget(
         List<Path>.asSlice(&loadedCaches),
         borrowedPath(&sharedPacksDir),
         cachePolicy.keptCompilers,
+        &[],
       )
       if CacheLayout.isShared(cachePolicy) && cache.isSome() {
         run SemanticCache.recordScopeOrigin(&directory, Projects.directory(project))

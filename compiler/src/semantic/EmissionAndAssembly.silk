@@ -70,6 +70,7 @@ import semantic.RecordedKey
 import semantic.StableKey
 import semantic.CacheImage
 import semantic.BuildRecord
+import semantic.BuildRecord {PackStorage}
 import semantic.CostLedger as CostLedger {Ledger as CostTable, Site as CostSite}
 import semantic.Lifetime {CanonicalizationFailure}
 import semantic.ExecutionStorage {ExecutionStorage}
@@ -160,6 +161,7 @@ import semantic.ResolverState {
   ensureBackendWalkCache,
   hasCpuFeature,
   headerRejection,
+  recordCorruptPack,
 }
 import semantic.SemanticInputs {
   BackendInstance,
@@ -227,6 +229,7 @@ import semantic.ConformanceProve {toolchainModule}
 import semantic.CallResolution {rejectionCodeOf}
 import semantic.ExpressionAndCallCheck {anchoredSpan, instanceAnchor, nominalParts}
 import driver.HeapRelease
+import driver.RootsReader
 import semantic.BodyDriver {emptyMir, instanceMember}
 import semantic.MirLowering {
   DiscoveryDispatch,
@@ -1564,22 +1567,42 @@ struct CollectedText {
   member: usize,
 }
 
+// The bytes of a held pack's body, which must already be resident in memory (`PackStorage.Loaded`).
+fn heldPackBytes<'a>(held: &'a HeldPack) -> &'a [u8] {
+  return match &held.storage {
+    PackStorage.Loaded { bytes } => Bytes.asSlice(&bytes)
+    PackStorage.OnDisk { .. } => {
+      CompilerBug.panic(b"unmaterialized on-disk pack read during assembly")
+    }
+  }
+}
+
 // The text of one collected definition: a slice of its held pack's body, or its own.
 fn collectedBytes<'a>(resolver: &'a Resolver, collected: &CollectedText) -> &'a [u8] {
   if collected.pack != usize.MAX {
     let held = &List<HeldPack>.asSlice(&resolver.packs)[collected.pack]
     let member = &List<BuildRecord.Member>.asSlice(&held.pack.members)[collected.member]
-    return Slice.view<u8>(Bytes.asSlice(&held.body), member.offset, member.length)
+    return Slice.view<u8>(heldPackBytes(held), member.offset, member.length)
   }
   return Bytes.asSlice(&List<InstanceDefinition>.asSlice(&resolver.llvmValues)[collected.index].text)
 }
 
-// A pack an adoption found in the image it read, with the body the cache offered for it.
+// The byte length of one collected definition without reading on-disk pack bytes.
+fn collectedLength(resolver: &Resolver, collected: &CollectedText) -> usize {
+  if collected.pack != usize.MAX {
+    let held = &List<HeldPack>.asSlice(&resolver.packs)[collected.pack]
+    return List<BuildRecord.Member>.asSlice(&held.pack.members)[collected.member].length
+  }
+  return Bytes.length(&List<InstanceDefinition>.asSlice(&resolver.llvmValues)[collected.index].text)
+}
+
+// A pack an adoption found in the image it read, with the storage backing the cache offered for it.
 pub struct HeldPack {
   // The pack's root in that image.
   pub root: usize,
   pub pack: BuildRecord.Pack,
-  pub body: Bytes,
+  pub storage: BuildRecord.PackStorage,
+  pub corrupt: bool,
 }
 
 // What the last assembly left for the cache: a description of each body it assembled, which the
@@ -1821,23 +1844,23 @@ effect fn withUnemittedBodies(built: BackendBuild, unchecked: &[UncheckedDeclara
 
 @trace(name: "codegen.assemble")
 effect fn assembleEmission(
-  resolver: &Resolver,
+  resolver: &mut Resolver,
   reached: &[CollectedText],
   origins: &[u64],
   roots: &[BuildRoot],
   module: &ModuleId,
   span: Span,
   packed: &mut PackedBuild,
-) -> BackendBuild ! OutOfMemoryError ? &mut Allocator {
-  let assembled = run Effect.result(assembleEmissionChecked(resolver, reached, origins, roots, module, span, &mut packed.*))
+) -> Option<BackendBuild> ! OutOfMemoryError ? &mut Allocator {
+  let assembled = run Effect.result(assembleEmissionChecked(&mut resolver.*, reached, origins, roots, module, span, &mut packed.*))
   return match move assembled {
-    Result<BackendBuild, BackendGap | OutOfMemoryError>.Success {value} => move value
-    Result<BackendBuild, BackendGap | OutOfMemoryError>.Failure {error} => match move error {
+    Result<Option<BackendBuild>, BackendGap | OutOfMemoryError>.Success {value} => move value
+    Result<Option<BackendBuild>, BackendGap | OutOfMemoryError>.Failure {error} => match move error {
       BackendGap {code, owner, source} => {
         let mut gaps = List<Shared<BackendGap>>.make()
         run List<Shared<BackendGap>>.append(&mut gaps,
           run Shared<BackendGap>.make(BackendGap {code: code, owner: move owner, source: move source}))
-        return BackendBuild.Unsupported {gaps: move gaps}
+        return Option<BackendBuild>.some(BackendBuild.Unsupported {gaps: move gaps})
       }
       OutOfMemoryError {} => { fail OutOfMemoryError {} }
     }
@@ -1947,15 +1970,221 @@ effect fn collectedOrigins(resolver: &mut Resolver, reached: &[CollectedText]) -
   return move origins
 }
 
-effect fn assembleEmissionChecked(
+// Pre-computed unit layout produced from emission identities, pack membership, and `collectedLength`
+// without reading on-disk pack bytes.
+struct UnitPartition {
+  modules: List<ModuleId>,
+  groups: List<usize>,
+  unitModules: List<usize>,
+  unitShards: List<usize>,
+  unitGroups: List<usize>,
+  placed: List<usize>,
+  matched: List<usize>,
+  matching: List<usize>,
+  intact: List<bool>,
+}
+
+// Whether any `order` item belongs to a package with `optimization = "speed"` and no per-package
+// `debug` override (`settingGroups` `flowing == true`), checked without reading pack bytes.
+fn hasReachedFlowingSpeed(
   resolver: &Resolver,
+  reached: &[CollectedText],
+  plan: &EmissionPlan,
+  order: &[usize],
+) -> bool {
+  let packages = resolver.packageCodegen.asSlice()
+  let mut anyCandidate = false
+  let mut p = usize.ZERO
+  while p < packages.length {
+    if packages[p].debug.isNone() {
+      if let Option<Bytes>.Some { value } = &packages[p].optimization {
+        if value.asSlice() == b"speed" {
+          anyCandidate = true
+          break
+        }
+      }
+    }
+    p = p + usize.ONE
+  }
+  if !anyCandidate {
+    return false
+  }
+  let identities = List<EmissionIdentity>.asSlice(&plan.identities)
+  let mut at = usize.ZERO
+  while at < order.length {
+    let declaration = collectedDeclaration(&reached[identities[order[at]].representative])
+    let module = DeclarationId.moduleId(&declaration)
+    let matchesSpeed = ModuleId.withPackage<bool>(module, |name: &[u8]| -> bool {
+      let mut idx = usize.ZERO
+      while idx < packages.length {
+        if name == packages[idx].identity.asSlice() {
+          if packages[idx].debug.isNone() {
+            if let Option<Bytes>.Some { value } = &packages[idx].optimization {
+              return value.asSlice() == b"speed"
+            }
+          }
+          return false
+        }
+        idx = idx + usize.ONE
+      }
+      return false
+    })
+    if matchesSpeed {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Reads and verifies one `OnDisk` held pack, replacing its storage with `PackStorage.Loaded`. On
+// read error, length mismatch, or SHA-256 content-hash mismatch, unlinks the corrupt pack file,
+// records its digest in `resolver.corruptPacks`, marks `corrupt = true`, and returns false.
+effect fn materializePack(resolver: &mut Resolver, packIndex: usize) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  let heldSlice = List<HeldPack>.asSlice(&resolver.packs)
+  let held = &heldSlice[packIndex]
+  if held.corrupt {
+    return false
+  }
+  let digest = held.pack.digest
+  let members = List<BuildRecord.Member>.asSlice(&held.pack.members)
+  let mut expectedEnd = usize.ZERO
+  if members.length > usize.ZERO {
+    expectedEnd = members[members.length - usize.ONE].offset + members[members.length - usize.ONE].length
+  }
+  let mut onDiskPath = Bytes.make()
+  match &held.storage {
+    PackStorage.Loaded { .. } => {
+      return true
+    }
+    PackStorage.OnDisk { path, .. } => {
+      onDiskPath = run Bytes.copy(Bytes.asSlice(&path))
+    }
+  }
+  let loaded = run RootsReader.readFileBytes(Bytes.asSlice(&onDiskPath))
+  let validBytes = match move loaded {
+    Option<Bytes>.Some { value: raw } => {
+      let ok = Bytes.length(&raw) >= expectedEnd
+        && ContentHash.equals(ContentHash.of(Bytes.asSlice(&raw)), digest)
+      if ok {
+        Option<Bytes>.some(move raw)
+      } else {
+        Option<Bytes>.none()
+      }
+    }
+    Option<Bytes>.None => Option<Bytes>.none()
+  }
+  match move validBytes {
+    Option<Bytes>.Some { value: raw } => {
+      let heldMut = List<HeldPack>.asMutSlice(&mut resolver.packs)
+      heldMut[packIndex].storage = PackStorage.Loaded { bytes: move raw }
+      return true
+    }
+    Option<Bytes>.None => {
+      run RootsReader.removeFileBytes(Bytes.asSlice(&onDiskPath))
+      run recordCorruptPack(&mut resolver.*, digest)
+      let heldMut = List<HeldPack>.asMutSlice(&mut resolver.packs)
+      heldMut[packIndex].corrupt = true
+      return false
+    }
+  }
+}
+
+// Materializes only the `OnDisk` packs needed for `assembleEmissionChecked`: all packs used by
+// `order` under whole-module assembly, ICF, or flowing `speed` settings, or only packs referenced
+// by non-intact (`stored == false`) units in split dev builds. Returns false if any needed pack
+// is missing or fails content-hash verification.
+effect fn materializeNeededPacks(
+  resolver: &mut Resolver,
+  reached: &[CollectedText],
+  plan: &EmissionPlan,
+  order: &[usize],
+  whole: bool,
+  icf: bool,
+  cachedPartition: &mut Option<UnitPartition>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let packCount = List<HeldPack>.length(&resolver.packs)
+  if packCount == usize.ZERO {
+    return true
+  }
+  let mut anyOnDisk = false
+  let packs = List<HeldPack>.asSlice(&resolver.packs)
+  let mut pi = usize.ZERO
+  while pi < packCount {
+    if let PackStorage.OnDisk { .. } = &packs[pi].storage {
+      anyOnDisk = true
+      break
+    }
+    pi = pi + usize.ONE
+  }
+  if !anyOnDisk {
+    return true
+  }
+  let mut needPack = List<bool>.make()
+  run List<bool>.appendRepeated(&mut needPack, false, packCount)
+  let identities = List<EmissionIdentity>.asSlice(&plan.identities)
+  let materializeAll = whole || icf || hasReachedFlowingSpeed(&resolver.*, reached, plan, order)
+  if materializeAll {
+    let mut at = usize.ZERO
+    while at < order.length {
+      let collected = &reached[identities[order[at]].representative]
+      if collected.pack != usize.MAX {
+        List<bool>.set(&mut needPack, collected.pack, true)
+      }
+      at = at + usize.ONE
+    }
+  } else {
+    let part = run partitionUnits(&resolver.*, reached, plan, order)
+    let unitCount = List<usize>.length(&part.unitModules)
+    let intactSlice = List<bool>.asSlice(&part.intact)
+    let matchingSlice = List<usize>.asSlice(&part.matching)
+    let matchedSlice = List<usize>.asSlice(&part.matched)
+    let mut unitStored = List<bool>.make()
+    run List<bool>.reserveExact(&mut unitStored, unitCount)
+    let mut u = usize.ZERO
+    while u < unitCount {
+      let stored = intactSlice[u]
+        && matchingSlice[u] == List<BuildRecord.Member>.length(&packs[matchedSlice[u]].pack.members)
+      run List<bool>.append(&mut unitStored, stored)
+      u = u + usize.ONE
+    }
+    let storedSlice = List<bool>.asSlice(&unitStored)
+    let placedSlice = List<usize>.asSlice(&part.placed)
+    let mut at = usize.ZERO
+    while at < order.length {
+      if !storedSlice[placedSlice[at]] {
+        let collected = &reached[identities[order[at]].representative]
+        if collected.pack != usize.MAX {
+          List<bool>.set(&mut needPack, collected.pack, true)
+        }
+      }
+      at = at + usize.ONE
+    }
+    cachedPartition.* = Option<UnitPartition>.some(move part)
+  }
+  let mut ok = true
+  pi = usize.ZERO
+  while pi < packCount {
+    if List<bool>.get(&needPack, pi) {
+      if !run materializePack(&mut resolver.*, pi) {
+        ok = false
+      }
+    }
+    pi = pi + usize.ONE
+  }
+  return ok
+}
+
+effect fn assembleEmissionChecked(
+  resolver: &mut Resolver,
   reached: &[CollectedText],
   origins: &[u64],
   roots: &[BuildRoot],
   module: &ModuleId,
   span: Span,
   packed: &mut PackedBuild,
-) -> BackendBuild ! BackendGap | OutOfMemoryError ? &mut Allocator {
+) -> Option<BackendBuild> ! BackendGap | OutOfMemoryError ? &mut Allocator {
   let mut plan = EmissionPlan.empty()
   let values = List<InstanceDefinition>.asSlice(&resolver.llvmValues)
   let mut at = usize.ZERO
@@ -1972,16 +2201,16 @@ effect fn assembleEmissionChecked(
     return CompilerBug.panic(b"InstanceSymbolConflict")
   }
   EmissionPlan.placeOrigins(&mut plan, origins)
-  let foreign = match move run emissionDeclarations(resolver, reached) {
+  let foreign = match move run emissionDeclarations(&resolver.*, reached) {
     Result<List<LlvmCode.Declaration>, ForeignConflict>.Success {value} => move value
     Result<List<LlvmCode.Declaration>, ForeignConflict>.Failure {error} => {
-      return refusedBuild(run foreignConflictRejection(module, span, &error))
+      return Option<BackendBuild>.some(refusedBuild(run foreignConflictRejection(module, span, &error)))
     }
   }
-  let bound = match move run boundDeclarations(resolver, &plan, &foreign) {
+  let bound = match move run boundDeclarations(&resolver.*, &plan, &foreign) {
     Option<List<LlvmCode.Declaration>>.Some {value} => move value
     Option<List<LlvmCode.Declaration>>.None => {
-      return refusedBuild(run reject(resolver, module, RejectionCode.ForeignSymbolConflict, span))
+      return Option<BackendBuild>.some(refusedBuild(run reject(&resolver.*, module, RejectionCode.ForeignSymbolConflict, span)))
     }
   }
   let mut unitHead = Bytes.make()
@@ -2018,8 +2247,21 @@ effect fn assembleEmissionChecked(
     run Bytes.append(&mut text, Bytes.asSlice(&definedObjects))
   }
   let order = run emissionOrder(&plan)
+  let icf = !resolver.direct && !resolver.lineTables && !resolver.coverage
+  let mut cachedPartition = Option<UnitPartition>.none()
+  if !run materializeNeededPacks(
+    &mut resolver.*,
+    reached,
+    &plan,
+    List<usize>.asSlice(&order),
+    whole,
+    icf,
+    &mut cachedPartition,
+  ) {
+    return Option<BackendBuild>.none()
+  }
   let mut fold = FoldResult.empty()
-  if !resolver.direct && !resolver.lineTables && !resolver.coverage {
+  if icf {
     let orderSlice = List<usize>.asSlice(&order)
     let idSlice = List<EmissionIdentity>.asSlice(&plan.identities)
     let mut retainedIds = List<bool>.make()
@@ -2052,7 +2294,7 @@ effect fn assembleEmissionChecked(
         &mut icfItems,
         FragmentRef {
           symbol: Bytes.asSlice(&identity.symbol),
-          bytes: collectedBytes(resolver, collected),
+          bytes: collectedBytes(&resolver.*, collected),
           retained: mustKeep,
         },
       )
@@ -2061,7 +2303,7 @@ effect fn assembleEmissionChecked(
     fold = run FragmentIcf.foldBitcode(List<FragmentRef>.asSlice(&icfItems))
   }
   let unchecked = run appendResolvedDefinitions(
-    resolver,
+    &resolver.*,
     reached,
     &plan,
     List<usize>.asSlice(&order),
@@ -2099,37 +2341,30 @@ effect fn assembleEmissionChecked(
       List<usize>.asSlice(&order)
     }
     units = run assembleUnits(
-      resolver,
+      &resolver.*,
       reached,
       &plan,
       unitOrder,
       &fold,
+      move cachedPartition,
       Bytes.asSlice(&header),
       Bytes.asSlice(&definedObjects),
       Bytes.asSlice(&runtimeHead),
       &mut packed.*,
     )
   }
-  return BackendBuild.Module {text: move text, unchecked: move unchecked, plan: move plan, units: move units}
+  return Option<BackendBuild>.some(BackendBuild.Module {text: move text, unchecked: move unchecked, plan: move plan, units: move units})
 }
 
-// The codegen units of an assembled module: one per module whose instances it defines, or for a
-// module whose text exceeds `unitShardBytes`, a power of two of shards that split its definitions
-// by symbol hash, in the order of each unit's first definition; then one of `tail`, the exported
-// objects and the retained-root array, when there are any. A whole module in one unit made the
-// largest module's compile the critical path of every link and recompiled all of it after any
-// edit; a symbol keeps its shard while the module's shard count holds. Every unit's head is `header`, then for a definitions
-// unit each exported object's declaration and a declaration of each function of another unit its
-// body names; the body holds its definitions in emission order. So a unit's text changes only
-// when its own definitions or the signatures it names do.
-//
-// A definitions unit's body is also a pack (see `BuildRecord.Pack`), which `packed` describes. A
-// unit whose definitions are exactly a held pack's, in its order, is left `stored`: its body is
-// that pack's, unread, and its head is written from the names the pack lists.
-effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &EmissionPlan, order: &[usize], fold: &FoldResult, header: &[u8],
-  tail: &[u8], runtimeHead: &[u8], packed: &mut PackedBuild) -> List<CodegenUnit> ! OutOfMemoryError ? &mut Allocator {
+// Partitions `order` into `(module, shard, group)` units and measures pack match status using
+// `collectedLength` without reading on-disk pack bytes.
+effect fn partitionUnits(
+  resolver: &Resolver,
+  reached: &[CollectedText],
+  plan: &EmissionPlan,
+  order: &[usize],
+) -> UnitPartition ! OutOfMemoryError ? &mut Allocator {
   let identities = List<EmissionIdentity>.asSlice(&plan.identities)
-  let packs = List<HeldPack>.asSlice(&resolver.packs)
   // Each module's text size, which sets its shard count.
   let mut modules = List<ModuleId>.make()
   let mut moduleLookup = InternIndex.make()
@@ -2150,7 +2385,7 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
       run InternIndex.record(&mut moduleLookup, ModuleId.hash(module))
       run List<usize>.append(&mut moduleBytes, usize.ZERO)
     }
-    let total = List<usize>.get(&moduleBytes, found) + collectedBytes(resolver, collected).length
+    let total = List<usize>.get(&moduleBytes, found) + collectedLength(resolver, collected)
     List<usize>.set(&mut moduleBytes, found, total)
     run List<usize>.append(&mut moduleOf, found)
     at = at + usize.ONE
@@ -2209,6 +2444,65 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
     List<usize>.set(&mut matching, unit, next + usize.ONE)
     at = at + usize.ONE
   }
+  return UnitPartition {
+    modules: move modules,
+    groups: move groups,
+    unitModules: move unitModules,
+    unitShards: move unitShards,
+    unitGroups: move unitGroups,
+    placed: move placed,
+    matched: move matched,
+    matching: move matching,
+    intact: move intact,
+  }
+}
+
+// The codegen units of an assembled module: one per module whose instances it defines, or for a
+// module whose text exceeds `unitShardBytes`, a power of two of shards that split its definitions
+// by symbol hash, in the order of each unit's first definition; then one of `tail`, the exported
+// objects and the retained-root array, when there are any. A whole module in one unit made the
+// largest module's compile the critical path of every link and recompiled all of it after any
+// edit; a symbol keeps its shard while the module's shard count holds. Every unit's head is `header`, then for a definitions
+// unit each exported object's declaration and a declaration of each function of another unit its
+// body names; the body holds its definitions in emission order. So a unit's text changes only
+// when its own definitions or the signatures it names do.
+//
+// A definitions unit's body is also a pack (see `BuildRecord.Pack`), which `packed` describes. A
+// unit whose definitions are exactly a held pack's, in its order, is left `stored`: its body is
+// that pack's, unread, and its head is written from the names the pack lists.
+effect fn assembleUnits(
+  resolver: &Resolver,
+  reached: &[CollectedText],
+  plan: &EmissionPlan,
+  order: &[usize],
+  fold: &FoldResult,
+  cachedPartition: Option<UnitPartition>,
+  header: &[u8],
+  tail: &[u8],
+  runtimeHead: &[u8],
+  packed: &mut PackedBuild,
+) -> List<CodegenUnit> ! OutOfMemoryError ? &mut Allocator {
+  let identities = List<EmissionIdentity>.asSlice(&plan.identities)
+  let packs = List<HeldPack>.asSlice(&resolver.packs)
+  let part = if fold.foldedCount == usize.ZERO {
+    match move cachedPartition {
+      Option<UnitPartition>.Some { value } => move value
+      Option<UnitPartition>.None => run partitionUnits(resolver, reached, plan, order)
+    }
+  } else {
+    run partitionUnits(resolver, reached, plan, order)
+  }
+  let UnitPartition {
+    modules,
+    groups: _,
+    unitModules,
+    unitShards: _,
+    unitGroups,
+    placed,
+    matched,
+    matching,
+    intact,
+  } = move part
   let unitCount = List<usize>.length(&unitModules)
   // CSR bucketing of emission items by unit: one O(N) scatter instead of O(U * N) scans.
   let mut unitStarts = List<usize>.make()
@@ -2232,13 +2526,13 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
   let mut cursorMut = List<usize>.asMutSlice(&mut unitCursor)
   let mut itemsMut = List<usize>.asMutSlice(&mut unitItems)
   let mut sizesMut = List<usize>.asMutSlice(&mut unitSizes)
-  at = usize.ZERO
+  let mut at = usize.ZERO
   while at < order.length {
     let targetUnit = placedSlice[at]
     let pos = cursorMut[targetUnit]
     itemsMut[pos] = at
     cursorMut[targetUnit] = pos + usize.ONE
-    sizesMut[targetUnit] = sizesMut[targetUnit] + collectedBytes(resolver, &reached[identities[order[at]].representative]).length
+    sizesMut[targetUnit] = sizesMut[targetUnit] + collectedLength(resolver, &reached[identities[order[at]].representative])
     at = at + usize.ONE
   }
   drop sizesMut
@@ -2310,7 +2604,7 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
     let mut head = run Bytes.copy(header)
     if fold.foldedCount != usize.ZERO {
       let unitBytes = if unit < unitCount && stored {
-        Bytes.asSlice(&packs[List<usize>.get(&matched, unit)].body)
+        heldPackBytes(&packs[List<usize>.get(&matched, unit)])
       } else {
         Bytes.asSlice(&body)
       }
@@ -2324,6 +2618,7 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
       origins = ContentHash {high: List<u64>.get(&originHigh, unit), low: List<u64>.get(&originLow, unit)}
     }
     let mut owner = Bytes.make()
+    let mut definesMain = false
     if unit < unitCount {
       let group = unitGroups.asSlice()[unit]
       if group != usize.ZERO {
@@ -2331,9 +2626,34 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
       } else {
         owner = run ModuleId.copyPackage(&modules.asSlice()[unitModules.asSlice()[unit]])
       }
+      if stored {
+        let members = List<BuildRecord.Member>.asSlice(&packs[List<usize>.get(&matched, unit)].pack.members)
+        let mut mi = usize.ZERO
+        while mi < members.length {
+          if same(Bytes.asSlice(&members[mi].symbol), b"main") {
+            definesMain = true
+            break
+          }
+          mi = mi + usize.ONE
+        }
+      } else {
+        let start = List<usize>.get(&unitStarts, unit)
+        let stop = List<usize>.get(&unitStarts, unit + usize.ONE)
+        let items = List<usize>.asSlice(&unitItems)
+        let mut pos = start
+        while pos < stop {
+          if same(Bytes.asSlice(&identities[order[items[pos]]].symbol), b"main") {
+            definesMain = true
+            break
+          }
+          pos = pos + usize.ONE
+        }
+      }
+    } else {
+      definesMain = Bitcode.definesFunction(Bytes.asSlice(&body), b"main")
     }
     run List<CodegenUnit>.append(&mut units, CodegenUnit {owner: move owner, optimization: Option<Bytes>.none(), debug: Option<bool>.none(), head: move head, body: move body, digest: digest, origins: origins, stored: stored,
-      exports: Option<Bytes>.none()})
+      definesMain: definesMain, exports: Option<Bytes>.none()})
     unit = unit + usize.ONE
   }
   if runtimeHead.length > usize.ZERO {
@@ -2346,6 +2666,7 @@ effect fn assembleUnits(resolver: &Resolver, reached: &[CollectedText], plan: &E
       digest: ContentHash.of(b""),
       origins: ContentHash {high: 0, low: 0},
       stored: false,
+      definesMain: Bitcode.definesFunction(runtimeHead, b"main"),
       exports: Option<Bytes>.none(),
     })
   }
@@ -7357,15 +7678,20 @@ pub effect fn buildFromTimed(thisStore: &mut Semantic, module: &ModuleId, runtim
   }
   let mut packed = PackedBuild.make()
   let starts = run collectedOrigins(&mut thisStore.resolver, List<CollectedText>.asSlice(&emitted))
-  let assembled = run assembleEmission(
-    &thisStore.resolver,
+  let assembled = match move run assembleEmission(
+    &mut thisStore.resolver,
     List<CollectedText>.asSlice(&emitted),
     List<u64>.asSlice(&starts),
     roots,
     module,
     entrySpan,
     &mut packed,
-  )
+  ) {
+    Option<BackendBuild>.Some {value} => move value
+    Option<BackendBuild>.None => {
+      return CompilerBug.panic(b"unexpected unmaterialized pack in fresh build walk")
+    }
+  }
   // After assembly has copied all fragment bytes into `text`/`units`, `BuildRecord.encodeDefinition`
   // only reads `encoding`, `symbol`, `foreign`, and `borrow` — release the duplicate `.text` buffers
   // once erasures are settled so a retry walk after `closeErasures` never reads cleared text.
@@ -7812,8 +8138,12 @@ pub effect fn replayBuild(thisStore: &mut Semantic, state: &mut ReplayState, mod
   }
   let mut packed = PackedBuild.make()
   let starts = run collectedOrigins(&mut thisStore.resolver, List<CollectedText>.asSlice(&emitted))
-  let assembled = run assembleEmission(&thisStore.resolver, List<CollectedText>.asSlice(&emitted), List<u64>.asSlice(&starts), roots, module, entrySpan,
+  let assembledOpt = run assembleEmission(&mut thisStore.resolver, List<CollectedText>.asSlice(&emitted), List<u64>.asSlice(&starts), roots, module, entrySpan,
     &mut packed)
+  let assembled = match move assembledOpt {
+    Option<BackendBuild>.Some {value} => move value
+    Option<BackendBuild>.None => { return Option<BackendBuild>.none() }
+  }
   thisStore.packedBuild = move packed
   if let BackendBuild.Module {..} = &assembled {
     thisStore.capturedBuild = Option<CapturedBuild>.some(CapturedBuild {record: Intrinsic.replace(state.record, BuildRecord.make(false, false)),
@@ -8558,8 +8888,12 @@ pub effect fn rewalkBuild(thisStore: &mut Semantic, state: ReplayState, module: 
   }
   let mut packed = PackedBuild.make()
   let starts = run collectedOrigins(&mut thisStore.resolver, List<CollectedText>.asSlice(&emitted))
-  let assembled = run assembleEmission(&thisStore.resolver, List<CollectedText>.asSlice(&emitted), List<u64>.asSlice(&starts), roots, module, entrySpan,
+  let assembledOpt = run assembleEmission(&mut thisStore.resolver, List<CollectedText>.asSlice(&emitted), List<u64>.asSlice(&starts), roots, module, entrySpan,
     &mut packed)
+  let assembled = match move assembledOpt {
+    Option<BackendBuild>.Some {value} => move value
+    Option<BackendBuild>.None => { return Option<BackendBuild>.none() }
+  }
   thisStore.packedBuild = move packed
   if let BackendBuild.Module {..} = &assembled {
     // The entries copies lowered rest on units this process never ran, so this walk keeps no
