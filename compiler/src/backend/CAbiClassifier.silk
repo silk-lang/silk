@@ -1,0 +1,963 @@
+//! Target-neutral C calling convention classifier for scalars, pointers, vectors, structs,
+//! unions, 128-bit integers, `long double`, `_Complex`, `_BitInt`, decimals, and empty records.
+//!
+//! # When to use
+//! Build a [`Shape`] from your front end's layout (Silk `TypeLayouts` or C `CLayout`), call
+//! [`classify`] for each parameter and result, and call [`assignArguments`] across the parameter
+//! list to apply System V x86-64's all-or-memory register-exhaustion rule. This module imports
+//! only `semantic.Target` and the standard library, with no Silk `Type`, HIR, or MIR dependency.
+
+import semantic.Target {Id, Target}
+import silk.collections.list {List}
+import silk.core.option {Option}
+import silk.core.ownership {Copy}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.usize
+
+/// The caller or callee must extend this narrow integer lane to the target's argument register
+/// width (32 bits).
+pub enum Extension {
+  /// No sign or zero extension required.
+  None,
+  /// Sign-extend to 32 bits (`signext`).
+  Signed,
+  /// Zero-extend to 32 bits (`zeroext`).
+  Unsigned,
+}
+
+/// How one value crosses a C function boundary.
+pub enum Passing {
+  /// Passed or returned directly as one scalar, pointer, or vector value.
+  Direct,
+  /// Coerced into one or more register-sized [`Piece`]s reconstructed from storage.
+  Coerce,
+  /// Passed or returned through memory (caller copy or `byval` for parameters, `sret` for results).
+  Indirect,
+  /// Zero-sized empty aggregate contributing no machine value.
+  Ignore,
+}
+
+/// The target-neutral value class of a scalar or flattened composite leaf field.
+pub enum FieldClass {
+  /// Void / zero-sized unit.
+  Unit,
+  /// Fixed-width integer (1..=65535 bits, including `i128` and `_BitInt(N)`).
+  Integer,
+  /// IEEE 754 binary floating-point (16, 32, 64, or 128 bits, including binary64/binary128 `long double`).
+  Float,
+  /// x86 80-bit extended floating-point (`long double` on System V x86-64: 10 value bytes in 16-byte storage).
+  ExtendedFloat,
+  /// IEEE 754 decimal floating-point (`_Decimal32`, `_Decimal64`, `_Decimal128`).
+  Decimal,
+  /// Data or function pointer.
+  Pointer,
+  /// Fixed-width SIMD vector (`bits` = lane width, `lanes` = lane count, `floating` = float vs int lanes).
+  Vector,
+}
+
+/// The machine register bank assigned to a coerced [`Piece`] or direct value.
+pub enum RegisterClass {
+  /// No register (void / ignored).
+  Unit,
+  /// General-purpose integer register (or GPR pair for 128-bit integers).
+  Integer,
+  /// Floating-point or SIMD vector register (`xmm`/`s`/`d`/`q`/wasm float or `v128`).
+  Floating,
+  /// Address / pointer register.
+  Pointer,
+  /// x87 floating-point register stack (`st(0)`/`st(1)` for 80-bit `long double` returns on System V x86-64).
+  X87,
+}
+
+/// What kind of C value a [`Shape`] represents.
+pub enum ShapeKind {
+  /// A single scalar, pointer, vector, `i128`, `long double`, `_BitInt`, or decimal float.
+  Scalar,
+  /// A C struct, union, or fixed aggregate represented by its flattened leaf [`Field`]s.
+  /// Union members are represented naturally by overlapping byte offsets.
+  Composite,
+  /// A C `_Complex` value of two equal-sized components of `(scalarClass, bits)`.
+  Complex,
+}
+
+/// One flattened leaf field in a composite (struct, union, or array) at byte offset `offset`.
+pub struct Field {
+  /// Byte offset from the start of the enclosing object.
+  pub offset: usize,
+  /// Storage size of this leaf field in bytes.
+  pub size: usize,
+  /// Scalar or vector class of this leaf field.
+  pub class: FieldClass,
+  /// Exact bit width of the scalar or vector lane (e.g. `80` for x87, `1..=128+` for `_BitInt`).
+  pub bits: usize,
+  /// Vector lane count; zero for non-vector fields.
+  pub lanes: usize,
+  /// True when a `Vector` leaf has floating-point lanes.
+  pub floating: bool,
+}
+
+impl Copy for Field {}
+
+/// Target-neutral ABI layout input for one parameter or result.
+pub struct Shape {
+  /// Storage size in bytes (`0` for `void` or an empty record).
+  pub size: usize,
+  /// Storage alignment in bytes.
+  pub alignment: usize,
+  /// Whether this shape is a scalar, composite (struct/union), or `_Complex`.
+  pub kind: ShapeKind,
+  /// Scalar class (or element class for `ShapeKind.Complex`).
+  pub scalarClass: FieldClass,
+  /// Exact scalar bit width, complex component bit width, or vector lane bit width.
+  pub bits: usize,
+  /// Vector lane count for `FieldClass.Vector`; zero otherwise.
+  pub lanes: usize,
+  /// True for signed integer scalars needing sign extension when narrow.
+  pub signed: bool,
+  /// True for floating-point vector lanes (`FieldClass.Vector`).
+  pub floating: bool,
+  /// True when a composite contains any zero-size record member (rejected on Win64 where MS C
+  /// assigns empty structs 4 bytes).
+  pub hasEmptyMember: bool,
+  /// True when flattening the composite hit its leaf-field cap and was truncated, forcing memory
+  /// passing without allocating proportional to large array extents.
+  pub fieldLimitExceeded: bool,
+  /// Flattened leaf fields of a `ShapeKind.Composite` (overlapping offsets for union members).
+  pub fields: List<Field>,
+}
+
+impl Shape {
+  /// Constructs a `void` / unit scalar shape.
+  pub fn unit() -> Shape {
+    return Shape {
+      size: usize.ZERO,
+      alignment: usize.ONE,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.Unit,
+      bits: usize.ZERO,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: false,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs an integer scalar shape (including `i8..i64`, `i128`, and `_BitInt(N)`).
+  pub fn integer(size: usize, alignment: usize, bits: usize, signed: bool) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.Integer,
+      bits: bits,
+      lanes: usize.ZERO,
+      signed: signed,
+      floating: false,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs an IEEE binary floating-point scalar shape (`16`, `32`, `64`, or `128` bits).
+  pub fn float(size: usize, alignment: usize, bits: usize) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.Float,
+      bits: bits,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: true,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs an 80-bit x87 extended `long double` scalar shape (`16`-byte storage and alignment
+  /// on System V x86-64).
+  pub fn extendedFloat(size: usize, alignment: usize) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.ExtendedFloat,
+      bits: 80,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: true,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs an IEEE 754 decimal floating-point scalar shape (`32`, `64`, or `128` bits).
+  pub fn decimal(size: usize, alignment: usize, bits: usize) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.Decimal,
+      bits: bits,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: true,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs a pointer scalar shape of `size` bytes (4 or 8).
+  pub fn pointer(size: usize) -> Shape {
+    return Shape {
+      size: size,
+      alignment: size,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.Pointer,
+      bits: size * 8,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: false,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs a SIMD vector scalar shape of `lanes` lanes, each `laneBits` wide.
+  pub fn vector(size: usize, alignment: usize, laneBits: usize, lanes: usize, floating: bool) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Scalar,
+      scalarClass: FieldClass.Vector,
+      bits: laneBits,
+      lanes: lanes,
+      signed: false,
+      floating: floating,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs a `_Complex` shape whose real and imaginary components each have `(componentClass,
+  /// componentBits)` and half of `size`.
+  pub fn complex(size: usize, alignment: usize, componentClass: FieldClass, componentBits: usize) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Complex,
+      scalarClass: componentClass,
+      bits: componentBits,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: true,
+      hasEmptyMember: false,
+      fieldLimitExceeded: false,
+      fields: List<Field>.make(),
+    }
+  }
+
+  /// Constructs a composite (struct or union) shape from flattened leaf `fields`.
+  pub fn composite(
+    size: usize,
+    alignment: usize,
+    fields: List<Field>,
+    hasEmptyMember: bool,
+    fieldLimitExceeded: bool,
+  ) -> Shape {
+    return Shape {
+      size: size,
+      alignment: alignment,
+      kind: ShapeKind.Composite,
+      scalarClass: FieldClass.Unit,
+      bits: usize.ZERO,
+      lanes: usize.ZERO,
+      signed: false,
+      floating: false,
+      hasEmptyMember: hasEmptyMember,
+      fieldLimitExceeded: fieldLimitExceeded,
+      fields: move fields,
+    }
+  }
+}
+
+/// One register value and its byte offset inside a coerced aggregate or `_Complex` value.
+pub struct Piece {
+  /// Byte offset in the source object.
+  pub offset: usize,
+  /// Register class (`Integer`, `Floating`, `Pointer`, or `X87`).
+  pub class: RegisterClass,
+  /// Scalar or vector element width in bits (`80` for `X87`, `128` for `fp128`/`_Decimal128`).
+  pub bits: usize,
+  /// Vector lane count; zero denotes a scalar piece.
+  pub lanes: usize,
+}
+
+impl Copy for Piece {}
+
+/// The target-neutral classification of one C parameter or result.
+pub struct Classification {
+  /// Storage size in bytes.
+  pub size: usize,
+  /// Storage alignment in bytes.
+  pub alignment: usize,
+  /// Narrow-integer extension attribute (`None`, `Signed`, or `Unsigned`).
+  pub extension: Extension,
+  /// Passing mode (`Direct`, `Coerce`, `Indirect`, or `Ignore`).
+  pub passing: Passing,
+  /// Register pieces in storage order when `passing == Passing.Coerce`.
+  pub pieces: List<Piece>,
+  /// True when coerced pieces stay grouped as one homogeneous machine aggregate (AAPCS64 HFA/HVA
+  /// and 9..16-byte integer register pairs).
+  pub grouped: bool,
+  /// True when an indirect parameter uses stack-by-value (`byval`) rather than a caller copy pointer.
+  pub byval: bool,
+  /// Required stack alignment in bytes for indirect or aligned register-coerced arguments; zero
+  /// means no extra alignment attribute.
+  pub stackAlignment: usize,
+  /// Register bank consumed by a `Passing.Direct` value.
+  pub directClass: RegisterClass,
+  /// Number of registers of `directClass` consumed by a `Passing.Direct` argument (`2` for
+  /// `i128`/`_BitInt(65..=128)` on System V x86-64 and AArch64, `1` for normal scalars, `0` for `Unit`).
+  pub directRegisters: usize,
+}
+
+/// Reports whether C calling conventions are supported on `target`.
+pub fn supported(target: &Target) -> bool {
+  return match Target.id(target) {
+    Id.X8664UnknownLinuxGnu => true
+    Id.X8664PcWindowsMsvc => true
+    Id.X8664AppleDarwin => true
+    Id.Aarch64AppleDarwin => true
+    Id.Aarch64UnknownLinuxGnu => true
+    Id.Wasm32UnknownUnknown => true
+    Id.Wasm32Wasip1 => true
+    Id.Wasm32Wasip2 => true
+    Id.Wasm64UnknownUnknown => true
+  }
+}
+
+/// Reports whether narrow integer lanes (< 32 bits) are sign- or zero-extended to 32 bits at the C
+/// boundary. System V x86-64, Apple arm64, and WebAssembly require it; Linux AAPCS64 and Win64
+/// leave upper bits unspecified.
+pub fn extendsNarrowIntegers(target: &Target) -> bool {
+  return match Target.id(target) {
+    Id.Aarch64UnknownLinuxGnu => false
+    Id.X8664PcWindowsMsvc => false
+    _ => true
+  }
+}
+
+/// The CPU feature `target`'s C compilers need for a vector of `bits` bits at a C boundary, or
+/// `None` when its C ABI has no vector of that width: 128 bits on x86-64 (SSE2), 256 (AVX),
+/// 512 (AVX-512F); 64 and 128 bits on AArch64 (NEON); 128 bits on wasm32/wasm64 (`simd128`).
+pub fn vectorFeature(target: &Target, bits: usize) -> Option<&'static [u8]> {
+  let id = Target.id(target)
+  if id == Id.X8664UnknownLinuxGnu || id == Id.X8664AppleDarwin || id == Id.X8664PcWindowsMsvc {
+    if bits == 128 { return Option<&'static [u8]>.some(b"sse2") }
+    if bits == 256 { return Option<&'static [u8]>.some(b"avx") }
+    if bits == 512 { return Option<&'static [u8]>.some(b"avx512f") }
+    return Option<&'static [u8]>.none()
+  }
+  if isWasm(id) {
+    if bits == 128 { return Option<&'static [u8]>.some(b"simd128") }
+    return Option<&'static [u8]>.none()
+  }
+  if bits == 64 || bits == 128 { return Option<&'static [u8]>.some(b"neon") }
+  return Option<&'static [u8]>.none()
+}
+
+/// Maximum number of flattened leaf fields a composite needs before `target` forces memory passing.
+/// Callers flattening large arrays can stop collecting once this limit is reached and set
+/// `Shape.fieldLimitExceeded = true`.
+pub fn fieldLimit(target: &Target) -> usize {
+  let id = Target.id(target)
+  if isX86SysV(id) { return 17 }
+  if isWasm(id) { return 2 }
+  return 5
+}
+
+fn isX86SysV(id: Id) -> bool {
+  return id == Id.X8664UnknownLinuxGnu || id == Id.X8664AppleDarwin
+}
+
+fn isWin64(id: Id) -> bool {
+  return id == Id.X8664PcWindowsMsvc
+}
+
+fn isWasm(id: Id) -> bool {
+  return id == Id.Wasm32UnknownUnknown
+    || id == Id.Wasm32Wasip1
+    || id == Id.Wasm32Wasip2
+    || id == Id.Wasm64UnknownUnknown
+}
+
+fn maxUsize(a: usize, b: usize) -> usize {
+  if a >= b { return a }
+  return b
+}
+
+fn directResult(
+  shape: &Shape,
+  extension: Extension,
+  regClass: RegisterClass,
+  regs: usize,
+) -> Classification {
+  return Classification {
+    size: shape.size,
+    alignment: shape.alignment,
+    extension: extension,
+    passing: Passing.Direct,
+    pieces: List<Piece>.make(),
+    grouped: false,
+    byval: false,
+    stackAlignment: usize.ZERO,
+    directClass: regClass,
+    directRegisters: regs,
+  }
+}
+
+fn indirectResult(shape: &Shape, byval: bool, stackAlignment: usize) -> Classification {
+  return Classification {
+    size: shape.size,
+    alignment: shape.alignment,
+    extension: Extension.None,
+    passing: Passing.Indirect,
+    pieces: List<Piece>.make(),
+    grouped: false,
+    byval: byval,
+    stackAlignment: stackAlignment,
+    directClass: RegisterClass.Unit,
+    directRegisters: usize.ZERO,
+  }
+}
+
+fn fieldPieceBytes(field: Field) -> usize {
+  if field.size > usize.ZERO { return field.size }
+  if field.lanes != usize.ZERO { return field.bits * field.lanes / 8 }
+  return (field.bits + 7) / 8
+}
+
+fn fieldRegisterClass(field: Field, wasm: bool) -> RegisterClass {
+  return match field.class {
+    FieldClass.Unit => RegisterClass.Unit
+    FieldClass.Integer => RegisterClass.Integer
+    FieldClass.Float => RegisterClass.Floating
+    FieldClass.ExtendedFloat => RegisterClass.X87
+    FieldClass.Decimal => if wasm { RegisterClass.Integer } else { RegisterClass.Floating }
+    FieldClass.Pointer => RegisterClass.Pointer
+    FieldClass.Vector => if field.floating { RegisterClass.Floating } else { RegisterClass.Integer }
+  }
+}
+
+effect fn classifyScalar(shape: &Shape, target: &Target, result: bool) -> Option<Classification>
+! OutOfMemoryError ? &mut Allocator {
+  let id = Target.id(target)
+  let x86 = isX86SysV(id)
+  let win64 = isWin64(id)
+  let wasm = isWasm(id)
+  return match shape.scalarClass {
+    FieldClass.Unit => Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Unit, usize.ZERO))
+    FieldClass.Pointer => Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Pointer, usize.ONE))
+    FieldClass.Vector => Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Floating, usize.ONE))
+    FieldClass.Integer => {
+      let bits = if shape.bits != usize.ZERO { shape.bits } else { shape.size * 8 }
+      if bits == usize.ZERO {
+        return Option<Classification>.some(Classification {
+          size: shape.size,
+          alignment: shape.alignment,
+          extension: Extension.None,
+          passing: Passing.Ignore,
+          pieces: List<Piece>.make(),
+          grouped: false,
+          byval: x86 || wasm,
+          stackAlignment: if x86 { maxUsize(shape.alignment, 8) } else { shape.alignment },
+          directClass: RegisterClass.Unit,
+          directRegisters: usize.ZERO,
+        })
+      }
+      if bits > 128 {
+        let align = if x86 { maxUsize(shape.alignment, 8) } else { shape.alignment }
+        return Option<Classification>.some(indirectResult(shape, x86 || wasm, align))
+      }
+      if bits > 64 {
+        if win64 {
+          if result && bits == 128 {
+            let mut pieces = List<Piece>.make()
+            run List<Piece>.append(&mut pieces, Piece {offset: usize.ZERO, class: RegisterClass.Integer, bits: 64, lanes: 2})
+            return Option<Classification>.some(Classification {
+              size: shape.size,
+              alignment: shape.alignment,
+              extension: Extension.None,
+              passing: Passing.Coerce,
+              pieces: move pieces,
+              grouped: false,
+              byval: false,
+              stackAlignment: usize.ZERO,
+              directClass: RegisterClass.Unit,
+              directRegisters: usize.ZERO,
+            })
+          }
+          return Option<Classification>.some(indirectResult(shape, false, shape.alignment))
+        }
+        let regs: usize = if wasm { usize.ONE } else { 2 }
+        return Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Integer, regs))
+      }
+      let mut ext = Extension.None
+      if bits < 32 && extendsNarrowIntegers(target) {
+        ext = if shape.signed { Extension.Signed } else { Extension.Unsigned }
+      }
+      return Option<Classification>.some(directResult(shape, ext, RegisterClass.Integer, usize.ONE))
+    }
+    FieldClass.Float => {
+      let bits = if shape.bits != usize.ZERO { shape.bits } else { shape.size * 8 }
+      if bits == 128 && win64 {
+        return Option<Classification>.some(indirectResult(shape, false, shape.alignment))
+      }
+      return Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Floating, usize.ONE))
+    }
+    FieldClass.ExtendedFloat => {
+      if x86 && result {
+        return Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.X87, usize.ONE))
+      }
+      let align = if x86 { maxUsize(shape.alignment, 16) } else { shape.alignment }
+      return Option<Classification>.some(indirectResult(shape, x86 || wasm, align))
+    }
+    FieldClass.Decimal => {
+      if win64 {
+        if shape.size <= 8 {
+          return Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Integer, usize.ONE))
+        }
+        return Option<Classification>.some(indirectResult(shape, false, shape.alignment))
+      }
+      if wasm {
+        return Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Integer, usize.ONE))
+      }
+      return Option<Classification>.some(directResult(shape, Extension.None, RegisterClass.Floating, usize.ONE))
+    }
+  }
+}
+
+effect fn classifyComplex(shape: &Shape, target: &Target, result: bool) -> Option<Classification>
+! OutOfMemoryError ? &mut Allocator {
+  let id = Target.id(target)
+  let x86 = isX86SysV(id)
+  let win64 = isWin64(id)
+  let wasm = isWasm(id)
+  let elemSize = shape.size / 2
+
+  if shape.scalarClass == FieldClass.ExtendedFloat {
+    if x86 && result {
+      let mut pieces = List<Piece>.make()
+      run List<Piece>.append(&mut pieces, Piece {offset: usize.ZERO, class: RegisterClass.X87, bits: 80, lanes: usize.ZERO})
+      run List<Piece>.append(&mut pieces, Piece {offset: elemSize, class: RegisterClass.X87, bits: 80, lanes: usize.ZERO})
+      return Option<Classification>.some(Classification {
+        size: shape.size,
+        alignment: shape.alignment,
+        extension: Extension.None,
+        passing: Passing.Coerce,
+        pieces: move pieces,
+        grouped: false,
+        byval: false,
+        stackAlignment: usize.ZERO,
+        directClass: RegisterClass.Unit,
+        directRegisters: usize.ZERO,
+      })
+    }
+    let align = if x86 { maxUsize(shape.alignment, 16) } else { shape.alignment }
+    return Option<Classification>.some(indirectResult(shape, x86 || wasm, align))
+  }
+
+  if win64 {
+    if shape.size == 1 || shape.size == 2 || shape.size == 4 || shape.size == 8 {
+      let mut pieces = List<Piece>.make()
+      run List<Piece>.append(&mut pieces, Piece {offset: usize.ZERO, class: RegisterClass.Integer, bits: shape.size * 8, lanes: usize.ZERO})
+      return Option<Classification>.some(Classification {
+        size: shape.size,
+        alignment: shape.alignment,
+        extension: Extension.None,
+        passing: Passing.Coerce,
+        pieces: move pieces,
+        grouped: false,
+        byval: false,
+        stackAlignment: usize.ZERO,
+        directClass: RegisterClass.Unit,
+        directRegisters: usize.ZERO,
+      })
+    }
+    return Option<Classification>.some(indirectResult(shape, false, shape.alignment))
+  }
+
+  if wasm {
+    return Option<Classification>.some(indirectResult(shape, true, shape.alignment))
+  }
+
+  if !x86 {
+    // AArch64 (Darwin & Linux AAPCS64): `_Complex` is a 2-element HFA (`float`, `double`, or `fp128`).
+    let mut pieces = List<Piece>.make()
+    run List<Piece>.append(&mut pieces, Piece {offset: usize.ZERO, class: RegisterClass.Floating, bits: shape.bits, lanes: usize.ZERO})
+    run List<Piece>.append(&mut pieces, Piece {offset: elemSize, class: RegisterClass.Floating, bits: shape.bits, lanes: usize.ZERO})
+    let mut stackAlign = usize.ZERO
+    if id == Id.Aarch64UnknownLinuxGnu && !result {
+      stackAlign = maxUsize(shape.alignment, 8)
+    }
+    return Option<Classification>.some(Classification {
+      size: shape.size,
+      alignment: shape.alignment,
+      extension: Extension.None,
+      passing: Passing.Coerce,
+      pieces: move pieces,
+      grouped: !result,
+      byval: false,
+      stackAlignment: stackAlign,
+      directClass: RegisterClass.Unit,
+      directRegisters: usize.ZERO,
+    })
+  }
+
+  // System V x86-64: `_Complex float` packs into `<2 x float>` in one XMM register;
+  // `_Complex double` splits across two XMM registers; `_Complex _Float128` (32 bytes) is indirect.
+  if shape.bits == 16 || shape.bits == 32 {
+    let mut pieces = List<Piece>.make()
+    run List<Piece>.append(&mut pieces, Piece {offset: usize.ZERO, class: RegisterClass.Floating, bits: shape.bits, lanes: 2})
+    return Option<Classification>.some(Classification {
+      size: shape.size,
+      alignment: shape.alignment,
+      extension: Extension.None,
+      passing: Passing.Coerce,
+      pieces: move pieces,
+      grouped: false,
+      byval: true,
+      stackAlignment: maxUsize(shape.alignment, 8),
+      directClass: RegisterClass.Unit,
+      directRegisters: usize.ZERO,
+    })
+  }
+  if shape.bits == 64 {
+    let mut pieces = List<Piece>.make()
+    run List<Piece>.append(&mut pieces, Piece {offset: usize.ZERO, class: RegisterClass.Floating, bits: 64, lanes: usize.ZERO})
+    run List<Piece>.append(&mut pieces, Piece {offset: 8, class: RegisterClass.Floating, bits: 64, lanes: usize.ZERO})
+    return Option<Classification>.some(Classification {
+      size: shape.size,
+      alignment: shape.alignment,
+      extension: Extension.None,
+      passing: Passing.Coerce,
+      pieces: move pieces,
+      grouped: false,
+      byval: true,
+      stackAlignment: maxUsize(shape.alignment, 8),
+      directClass: RegisterClass.Unit,
+      directRegisters: usize.ZERO,
+    })
+  }
+  return Option<Classification>.some(indirectResult(shape, true, maxUsize(shape.alignment, 8)))
+}
+
+// Checks whether `fields` form an AAPCS64 Homogeneous Floating-point or Short-Vector Aggregate
+// (1..=4 elements of identical scalar float/decimal or 64/128-bit short-vector base type covering
+// `[0, shape.size)`). Supports both structs and unions with overlapping identical members.
+fn aarch64HomogeneousCount(fields: &[Field], totalSize: usize) -> usize {
+  if fields.length == usize.ZERO || totalSize == usize.ZERO { return usize.ZERO }
+  let first = fields[usize.ZERO]
+  let elemBytes = fieldPieceBytes(first)
+  if elemBytes == usize.ZERO || totalSize % elemBytes != usize.ZERO { return usize.ZERO }
+  let slotCount = totalSize / elemBytes
+  if slotCount == usize.ZERO || slotCount > 4 { return usize.ZERO }
+
+  let firstFloat = first.lanes == usize.ZERO && (first.class == FieldClass.Float || first.class == FieldClass.Decimal)
+  let firstVec = first.lanes != usize.ZERO && (elemBytes == 8 || elemBytes == 16)
+  if !firstFloat && !firstVec { return usize.ZERO }
+
+  let mut covered: [bool; 4] = [false, false, false, false]
+  let mut at = usize.ZERO
+  while at < fields.length {
+    let part = fields[at]
+    let partBytes = fieldPieceBytes(part)
+    if partBytes != elemBytes || part.offset % elemBytes != usize.ZERO { return usize.ZERO }
+    let slot = part.offset / elemBytes
+    if slot >= slotCount { return usize.ZERO }
+    if firstFloat {
+      if part.lanes != usize.ZERO || part.class != first.class || part.bits != first.bits {
+        return usize.ZERO
+      }
+    } else {
+      // AAPCS64 short-vector base types are distinguished by total byte size (8 or 16), not lane spelling.
+      if part.lanes == usize.ZERO || partBytes != elemBytes { return usize.ZERO }
+    }
+    covered[slot] = true
+    at = at + usize.ONE
+  }
+
+  let mut s = usize.ZERO
+  while s < slotCount {
+    if !covered[s] { return usize.ZERO }
+    s = s + usize.ONE
+  }
+  return slotCount
+}
+
+effect fn classifyComposite(shape: &Shape, target: &Target, result: bool) -> Option<Classification>
+! OutOfMemoryError ? &mut Allocator {
+  let id = Target.id(target)
+  let x86 = isX86SysV(id)
+  let win64 = isWin64(id)
+  let wasm = isWasm(id)
+
+  let mut out = Classification {
+    size: shape.size,
+    alignment: shape.alignment,
+    extension: Extension.None,
+    passing: Passing.Indirect,
+    pieces: List<Piece>.make(),
+    grouped: false,
+    byval: x86 || wasm,
+    stackAlignment: if x86 { maxUsize(shape.alignment, 8) } else { shape.alignment },
+    directClass: RegisterClass.Unit,
+    directRegisters: usize.ZERO,
+  }
+
+  if win64 {
+    if shape.size == usize.ZERO || shape.hasEmptyMember { return Option<Classification>.none() }
+    if shape.size == 1 || shape.size == 2 || shape.size == 4 || shape.size == 8 {
+      out.passing = Passing.Coerce
+      out.stackAlignment = usize.ZERO
+      run List<Piece>.append(&mut out.pieces, Piece {
+        offset: usize.ZERO,
+        class: RegisterClass.Integer,
+        bits: shape.size * 8,
+        lanes: usize.ZERO,
+      })
+    }
+    return Option<Classification>.some(move out)
+  }
+
+  if shape.size == usize.ZERO {
+    out.passing = Passing.Ignore
+    return Option<Classification>.some(move out)
+  }
+
+  let listed = List<Field>.asSlice(&shape.fields)
+
+  if wasm {
+    if !shape.fieldLimitExceeded && listed.length == usize.ONE && listed[usize.ZERO].lanes == usize.ZERO {
+      let only = listed[usize.ZERO]
+      if only.class != FieldClass.ExtendedFloat
+        && !(only.class == FieldClass.Integer && only.bits > 128)
+        && fieldPieceBytes(only) == shape.size {
+        out.passing = Passing.Coerce
+        run List<Piece>.append(&mut out.pieces, Piece {
+          offset: only.offset,
+          class: fieldRegisterClass(only, true),
+          bits: only.bits,
+          lanes: usize.ZERO,
+        })
+      }
+    }
+    return Option<Classification>.some(move out)
+  }
+
+  if !x86 {
+    // AArch64 (Apple Darwin & Linux AAPCS64).
+    if !shape.fieldLimitExceeded {
+      let hfaCount = aarch64HomogeneousCount(listed, shape.size)
+      if hfaCount > usize.ZERO {
+        let first = listed[usize.ZERO]
+        let elemBytes = fieldPieceBytes(first)
+        let pieceClass = fieldRegisterClass(first, false)
+        out.passing = Passing.Coerce
+        out.grouped = !result
+        out.stackAlignment = usize.ZERO
+        if id == Id.Aarch64UnknownLinuxGnu && !result {
+          out.stackAlignment = maxUsize(shape.alignment, 8)
+        }
+        let mut slot = usize.ZERO
+        while slot < hfaCount {
+          run List<Piece>.append(&mut out.pieces, Piece {
+            offset: slot * elemBytes,
+            class: pieceClass,
+            bits: first.bits,
+            lanes: first.lanes,
+          })
+          slot = slot + usize.ONE
+        }
+        return Option<Classification>.some(move out)
+      }
+    }
+    if shape.size <= 16 {
+      out.passing = Passing.Coerce
+      out.grouped = shape.size > 8
+      out.stackAlignment = usize.ZERO
+      let mut offset = usize.ZERO
+      while offset < shape.size {
+        let mut bits: usize = 64
+        if result && shape.size <= 8 { bits = shape.size * 8 }
+        run List<Piece>.append(&mut out.pieces, Piece {
+          offset: offset,
+          class: RegisterClass.Integer,
+          bits: bits,
+          lanes: usize.ZERO,
+        })
+        offset = offset + 8
+      }
+    }
+    return Option<Classification>.some(move out)
+  }
+
+  // System V x86-64 (Linux & macOS Intel).
+  if shape.fieldLimitExceeded { return Option<Classification>.some(move out) }
+
+  // A lone vector has one SSE eightbyte followed by SSEUP eightbytes, occupying one vector register.
+  if listed.length == usize.ONE && listed[usize.ZERO].lanes != usize.ZERO && shape.size == fieldPieceBytes(listed[usize.ZERO]) {
+    let only = listed[usize.ZERO]
+    out.passing = Passing.Coerce
+    run List<Piece>.append(&mut out.pieces, Piece {
+      offset: only.offset,
+      class: fieldRegisterClass(only, false),
+      bits: only.bits,
+      lanes: only.lanes,
+    })
+    return Option<Classification>.some(move out)
+  }
+
+  if shape.size > 16 { return Option<Classification>.some(move out) }
+
+  // Any field with x87 extended float or >128-bit `_BitInt`: only a lone x87 `long double` wrapper
+  // returned by value stays in `st(0)`; all other x87 or wide `_BitInt` composites pass in memory.
+  let mut hasX87 = false
+  let mut hasWideBitInt = false
+  let mut checkAt = usize.ZERO
+  while checkAt < listed.length {
+    if listed[checkAt].class == FieldClass.ExtendedFloat { hasX87 = true }
+    if listed[checkAt].class == FieldClass.Integer && listed[checkAt].bits > 128 { hasWideBitInt = true }
+    checkAt = checkAt + usize.ONE
+  }
+  if hasWideBitInt { return Option<Classification>.some(move out) }
+  if hasX87 {
+    if result && listed.length == usize.ONE && listed[usize.ZERO].offset == usize.ZERO && shape.size == 16 {
+      out.passing = Passing.Coerce
+      run List<Piece>.append(&mut out.pieces, Piece {
+        offset: usize.ZERO,
+        class: RegisterClass.X87,
+        bits: 80,
+        lanes: usize.ZERO,
+      })
+    }
+    return Option<Classification>.some(move out)
+  }
+
+  // A lone 16-byte binary128 or `_Decimal128` spans SSE + SSEUP into one 128-bit XMM register.
+  if shape.size == 16 && listed.length == usize.ONE && listed[usize.ZERO].offset == usize.ZERO
+    && fieldPieceBytes(listed[usize.ZERO]) == 16
+    && (listed[usize.ZERO].class == FieldClass.Float || listed[usize.ZERO].class == FieldClass.Decimal) {
+    out.passing = Passing.Coerce
+    run List<Piece>.append(&mut out.pieces, Piece {
+      offset: usize.ZERO,
+      class: RegisterClass.Floating,
+      bits: 128,
+      lanes: usize.ZERO,
+    })
+    return Option<Classification>.some(move out)
+  }
+
+  // Eightbyte classification: overlapping union fields merge naturally with INTEGER > SSE priority.
+  let mut offset = usize.ZERO
+  while offset < shape.size {
+    let mut integer = false
+    let mut double = false
+    let mut used = usize.ZERO
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let part = listed[at]
+      let end = part.offset + fieldPieceBytes(part)
+      if part.offset < offset + 8 && end > offset {
+        let isSse = part.class == FieldClass.Float || part.class == FieldClass.Decimal || part.lanes != usize.ZERO
+        if !isSse { integer = true }
+        if part.lanes != usize.ZERO && fieldPieceBytes(part) == 8 { double = true }
+        if (part.class == FieldClass.Float || part.class == FieldClass.Decimal) && part.bits >= 64 { double = true }
+        let mut extent = end - offset
+        if extent > 8 { extent = 8 }
+        if extent > used { used = extent }
+      }
+      at = at + usize.ONE
+    }
+    if used > usize.ZERO {
+      let mut piece = Piece {offset: offset, class: RegisterClass.Integer, bits: used * 8, lanes: usize.ZERO}
+      if !integer {
+        piece.class = RegisterClass.Floating
+        piece.bits = 32
+        if double { piece.bits = 64 }
+        else if used > 4 { piece.lanes = 2 }
+      }
+      run List<Piece>.append(&mut out.pieces, piece)
+    }
+    offset = offset + 8
+  }
+  out.passing = Passing.Coerce
+  return Option<Classification>.some(move out)
+}
+
+/// Classifies one target-neutral [`Shape`] as a C parameter (`result = false`) or return value
+/// (`result = true`) on `target`. Returns `None` if `target` is unsupported or `shape` violates a
+/// target constraint (such as an empty record on Win64).
+pub effect fn classify(shape: &Shape, target: &Target, result: bool) -> Option<Classification>
+! OutOfMemoryError ? &mut Allocator {
+  if !supported(target) { return Option<Classification>.none() }
+  return match shape.kind {
+    ShapeKind.Scalar => run classifyScalar(shape, target, result)
+    ShapeKind.Complex => run classifyComplex(shape, target, result)
+    ShapeKind.Composite => run classifyComposite(shape, target, result)
+  }
+}
+
+/// Applies System V x86-64's all-or-memory rule across `parameters`: when a coerced aggregate
+/// requires more integer or vector registers than remain available (accounting for an indirect
+/// `sret` result and preceding direct/coerced arguments), that parameter is demoted to
+/// `Passing.Indirect` with `byval = true`.
+pub fn assignArguments(parameters: &mut List<Classification>, result: &Classification, target: &Target) -> () {
+  if !isX86SysV(Target.id(target)) { return () }
+  let mut integers: usize = 6
+  let mut vectors: usize = 8
+  if result.passing == Passing.Indirect { integers = integers - usize.ONE }
+  let listed = List<Classification>.asMutSlice(&mut parameters.*)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let mut neededInteger = usize.ZERO
+    let mut neededVector = usize.ZERO
+    if listed[at].passing == Passing.Direct {
+      if listed[at].directClass == RegisterClass.Integer || listed[at].directClass == RegisterClass.Pointer {
+        neededInteger = listed[at].directRegisters
+      } else if listed[at].directClass == RegisterClass.Floating {
+        neededVector = listed[at].directRegisters
+      }
+    } else if listed[at].passing == Passing.Coerce {
+      let parts = List<Piece>.asSlice(&listed[at].pieces)
+      let mut part = usize.ZERO
+      while part < parts.length {
+        if parts[part].class == RegisterClass.Floating || parts[part].lanes != usize.ZERO {
+          neededVector = neededVector + usize.ONE
+        } else {
+          neededInteger = neededInteger + usize.ONE
+        }
+        part = part + usize.ONE
+      }
+      if neededInteger > integers || neededVector > vectors {
+        listed[at].passing = Passing.Indirect
+        listed[at].byval = true
+        at = at + usize.ONE
+        continue
+      }
+    }
+    if neededInteger <= integers { integers = integers - neededInteger }
+    if neededVector <= vectors { vectors = vectors - neededVector }
+    at = at + usize.ONE
+  }
+  return ()
+}
