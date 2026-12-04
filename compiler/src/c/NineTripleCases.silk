@@ -1,0 +1,674 @@
+//! M6 9-Triple Compilation, Cross-Linking, Wasm `TP-9` Clang Interop, and Live WASI
+//! `setjmp`/`longjmp` Gate Suite (`c.NineTripleCases`, §7 M6 Gate).
+//!
+//! Exercises Silk's real C23 frontend (`Preprocessor` -> `Parser` -> `Stmt` -> `Reconcile` ->
+//! `LowerData` -> `LowerSsa` -> `SsaPipeline`) -> `SsaLlvm` -> `Bitcode` -> target `.o` ->
+//! target linker across ALL 9 supported triples:
+//! 1. **Wasm `TP-9` Clang `.o` Interop** (`wasm32-unknown-unknown`): compiles `a.c` via Silk
+//!    `SsaLlvm` -> `.o` and `b.c` via bundled Clang `--target=wasm32-unknown-unknown -c` -> `.o`
+//!    (in BOTH directions!), links with `wasm-ld`, and executes LIVE in Node.js verifying `42`!
+//! 2. **Live WASI Hosted `<stdio.h>` + `<setjmp.h>` `setjmp`/`longjmp`** (`wasm32-wasip1`):
+//!    compiles a hosted WASI C23 program via Silk `SsaLlvm` (`-mexception-handling -mllvm
+//!    -wasm-enable-sjlj`), links via `wasm-ld` + `wasi-libc` + `__c_longjmp` tag + `rt.o`, and
+//!    executes LIVE on Node.js `require("wasi").WASI`, verifying `longjmp` jumps back across a
+//!    callee into its caller with preserved `volatile` & unmodified locals, stdout output, and
+//!    exit code `42`!
+//! 3. **All 9 Target Triples** (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+//!    `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`,
+//!    `wasm32-unknown-unknown`, `wasm64-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip2`):
+//!    compiles representative C23 programs (scalars, structs, unions, bit-fields, `_Atomic`,
+//!    `_Thread_local`, `<stdarg.h>` varargs, `setjmp` on hosted targets, freestanding on
+//!    `wasm32/64-unknown-unknown`), verifies object & linked binary formats (Mach-O, ELF64 via
+//!    `ld.lld`, PE/COFF `.exe` via `llvm-dlltool` + `lld-link`, Wasm32/Wasm64/WASI via `wasm-ld`),
+//!    and executes LIVE on host ARM64, Node.js Wasm, and Node.js WASI!
+
+import c.TargetLink as TL { CompileSsaOptions, TargetTools }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.platform.native.host_input { NativeHostInput }
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.host_input_native { OsHostInput }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == usize.ZERO { return true }
+  if haystack.length < needle.length { return false }
+  let limit = haystack.length - needle.length
+  let mut i = usize.ZERO
+  while i <= limit {
+    let mut j = usize.ZERO
+    let mut ok = true
+    while j < needle.length {
+      if haystack[i + j] != needle[j] {
+        ok = false
+        break
+      }
+      j = j + usize.ONE
+    }
+    if ok { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn cleanup(root: &Path) -> () ? &mut FileSystem | &mut Allocator {
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(root))
+}
+
+// =================================================================================================
+// 1. Wasm `TP-9`: Silk `SsaLlvm` `.o` <-> Bundled Clang `.o` Linked via `wasm-ld` & Run in Node.js
+// =================================================================================================
+
+const WASM_TP9_CALLER_C: &[u8] = b"""
+#include <stdint.h>
+
+struct Pair {
+  int32_t x;
+  int32_t y;
+};
+
+struct Bits {
+  unsigned int lo : 5;
+  unsigned int hi : 7;
+};
+
+extern int32_t clang_combine(struct Pair p, struct Bits b, int32_t k);
+
+int32_t wasm_tp9_entry(void) {
+  struct Pair p = { 13, 19 };
+  struct Bits b = { 6u, 4u };
+  return clang_combine(p, b, 0);
+}
+"""
+
+const WASM_TP9_CALLEE_C: &[u8] = b"""
+#include <stdint.h>
+
+struct Pair {
+  int32_t x;
+  int32_t y;
+};
+
+struct Bits {
+  unsigned int lo : 5;
+  unsigned int hi : 7;
+};
+
+int32_t clang_combine(struct Pair p, struct Bits b, int32_t k) {
+  return p.x + p.y + (int32_t)b.lo + (int32_t)b.hi + k;
+}
+"""
+
+effect fn compileClangWasmObj(
+  tools: &TargetTools,
+  srcPath: &Path,
+  builtinHdrDir: &Option<Path>,
+  outObj: &Path,
+) -> bool
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => { return false }
+  }
+  let mut req = run ChildProcess.request(&clang)
+  run ChildProcess.addArgument(&mut req, "--target=wasm32-unknown-unknown")
+  run ChildProcess.addArgument(&mut req, "-std=c23")
+  run ChildProcess.addArgument(&mut req, "-ffreestanding")
+  run ChildProcess.addArgument(&mut req, "-O0")
+  run ChildProcess.addArgument(&mut req, "-c")
+  if let Option<Path>.Some { value: inc } = &builtinHdrDir.* {
+    run ChildProcess.addArgument(&mut req, "-I")
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&inc))
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(srcPath))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outObj))
+  let out = run ChildProcess.submit(&req)
+  return Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1) == 0
+}
+
+effect fn verifyWasmTp9Interop(
+  tools: &TargetTools,
+  cwdBytes: &[u8],
+  root: &Path,
+) -> ()
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let tp9Dir = run Path.join(root, "wasm_tp9")
+  run FileSystem.createDirectoriesRecursively(&tp9Dir)
+
+  let callerC = run Path.join(&tp9Dir, "a_caller.c")
+  let calleeC = run Path.join(&tp9Dir, "b_callee.c")
+  run FileSystem.writeFile(&callerC, WASM_TP9_CALLER_C)
+  run FileSystem.writeFile(&calleeC, WASM_TP9_CALLEE_C)
+
+  let cwdPath = run Path.fromBytes(cwdBytes)
+  let hdrCand = run Path.join(&cwdPath, "compiler/headers/c")
+  let hdrOpt = if run FileSystem.exists(&hdrCand) {
+    Option<Path>.some(move hdrCand)
+  } else {
+    Option<Path>.none()
+  }
+
+  let fsOpts = run CompileSsaOptions.freestanding()
+
+  // Direction 1: `a.c` compiled by Silk `SsaLlvm` + `b.c` compiled by bundled Clang -> `wasm-ld` -> Node.js!
+  let silkCallerO = run Path.join(&tp9Dir, "a_silk.o")
+  let clangCalleeO = run Path.join(&tp9Dir, "b_clang.o")
+  let rA = run TL.compileCFileToSsaLlvmObject(tools, &callerC, Id.Wasm32UnknownUnknown, &fsOpts, cwdBytes, &tp9Dir, &silkCallerO)
+  run Testing.expect(rA.ok, "Wasm TP-9: Silk SsaLlvm compiles a.c to valid wasm32 .o")
+  run Testing.expect(run compileClangWasmObj(tools, &calleeC, &hdrOpt, &clangCalleeO), "Wasm TP-9: bundled Clang compiles b.c to wasm32 .o")
+
+  let wasmAB = run Path.join(&tp9Dir, "tp9_ab.wasm")
+  let exports: [&[u8]; 1] = [b"wasm_tp9_entry"]
+  let mut objsAB = List<Path>.make()
+  run List<Path>.append(&mut objsAB, move silkCallerO)
+  run List<Path>.append(&mut objsAB, move clangCalleeO)
+  let linkAB = run TL.linkWasmFreestanding(tools, List<Path>.asSlice(&objsAB), &exports, false, &wasmAB)
+  run Testing.expect(linkAB.ok, "Wasm TP-9: wasm-ld links Silk a.o + Clang b.o")
+
+  let execAB = run TL.runWasmFreestandingInNode(tools, &wasmAB, b"wasm_tp9_entry")
+  run Testing.expect(execAB.exitCode == 42, "Wasm TP-9: Silk caller + Clang callee executes live in Node.js returning 42")
+
+  // Direction 2: `a.c` compiled by bundled Clang + `b.c` compiled by Silk `SsaLlvm` -> `wasm-ld` -> Node.js!
+  let clangCallerO = run Path.join(&tp9Dir, "a_clang.o")
+  let silkCalleeO = run Path.join(&tp9Dir, "b_silk.o")
+  run Testing.expect(run compileClangWasmObj(tools, &callerC, &hdrOpt, &clangCallerO), "Wasm TP-9 reverse: bundled Clang compiles a.c to wasm32 .o")
+  let rB = run TL.compileCFileToSsaLlvmObject(tools, &calleeC, Id.Wasm32UnknownUnknown, &fsOpts, cwdBytes, &tp9Dir, &silkCalleeO)
+  run Testing.expect(rB.ok, "Wasm TP-9 reverse: Silk SsaLlvm compiles b.c to valid wasm32 .o")
+
+  let wasmBA = run Path.join(&tp9Dir, "tp9_ba.wasm")
+  let mut objsBA = List<Path>.make()
+  run List<Path>.append(&mut objsBA, move clangCallerO)
+  run List<Path>.append(&mut objsBA, move silkCalleeO)
+  let linkBA = run TL.linkWasmFreestanding(tools, List<Path>.asSlice(&objsBA), &exports, false, &wasmBA)
+  run Testing.expect(linkBA.ok, "Wasm TP-9 reverse: wasm-ld links Clang a.o + Silk b.o")
+
+  let execBA = run TL.runWasmFreestandingInNode(tools, &wasmBA, b"wasm_tp9_entry")
+  run Testing.expect(execBA.exitCode == 42, "Wasm TP-9 reverse: Clang caller + Silk callee executes live in Node.js returning 42")
+  return ()
+}
+
+// =================================================================================================
+// 2. Live WASI Hosted Program + `setjmp`/`longjmp` Jumping Back Into Caller (`wasm32-wasip1`)
+// =================================================================================================
+
+const WASI_SJLJ_PROGRAM_C: &[u8] = b"""
+#include <stdio.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+
+struct Record {
+  int a;
+  unsigned int bf : 6;
+};
+
+static int sum_va(int count, ...) {
+  va_list ap;
+  va_start(ap, count);
+  int acc = 0;
+  for (int i = 0; i < count; i++) {
+    acc += va_arg(ap, int);
+  }
+  va_end(ap);
+  return acc;
+}
+
+static void deep_callee(jmp_buf *env, volatile int *v, _Atomic int *counter) {
+  *v = 100;
+  atomic_fetch_add(counter, 5);
+  longjmp(*env, 7);
+}
+
+static void mid_callee(jmp_buf *env, volatile int *v, _Atomic int *counter) {
+  deep_callee(env, v, counter);
+}
+
+int main(void) {
+  jmp_buf env;
+  volatile int v = 10;
+  int kept = 32;
+  _Atomic int counter = 10;
+  struct Record r = { 3, 4u };
+
+  int rc = setjmp(env);
+  if (rc == 0) {
+    mid_callee(&env, &v, &counter);
+  }
+
+  int va_total = sum_va(3, 1, 2, 3);
+  int cval = atomic_load(&counter);
+  printf("wasi-sjlj rc=%d v=%d kept=%d c=%d va=%d r=%d\\n", rc, v, kept, cval, va_total, r.a + (int)r.bf);
+  if (rc == 7 && v == 100 && kept == 32 && cval == 15 && va_total == 6 && r.a + (int)r.bf == 7) {
+    return 42;
+  }
+  return 1;
+}
+"""
+
+effect fn verifyWasiHostedSetjmpLive(
+  tools: &TargetTools,
+  cwdBytes: &[u8],
+  root: &Path,
+) -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut HostInput | &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let wasiDir = run Path.join(root, "wasi_sjlj")
+  run FileSystem.createDirectoriesRecursively(&wasiDir)
+
+  let sysroot = match move run TL.discoverWasiSysroot(tools, &wasiDir) {
+    Option<TL.WasiSysroot>.Some { value } => move value
+    Option<TL.WasiSysroot>.None => {
+      run Testing.expect(false, "WASI sysroot (wasi-libc) must be available for M6 live WASI gate")
+      return ()
+    }
+  }
+
+  let mut opts = run CompileSsaOptions.hostedDefault()
+  opts.enableWasmSjlj = true
+  let incs = List<Bytes>.asSlice(&sysroot.includeDirs)
+  let mut ii = usize.ZERO
+  while ii < incs.length {
+    run List<Bytes>.append(&mut opts.systemIncludeDirs, run Bytes.copy(Bytes.asSlice(&incs[ii])))
+    ii = ii + usize.ONE
+  }
+
+  let wasiObj = run Path.join(&wasiDir, "wasi_sjlj.o")
+  let comp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    WASI_SJLJ_PROGRAM_C,
+    "wasi_sjlj.c",
+    Id.Wasm32Wasip1,
+    &opts,
+    cwdBytes,
+    &wasiDir,
+    &wasiObj,
+  )
+  if !comp.ok {
+    let errLog = run Path.make("/tmp/silk_m6_wasi_sjlj_comp_err.txt")
+    run FileSystem.writeFile(&errLog, Bytes.asSlice(&comp.detail))
+  }
+  run Testing.expect(comp.ok, "Silk C23 + SsaLlvm compiles hosted WASI <stdio.h>+<setjmp.h> program to wasm32-wasip1 .o")
+
+  let wasiBin = run Path.join(&wasiDir, "wasi_sjlj.wasm")
+  let mut objs = List<Path>.make()
+  run List<Path>.append(&mut objs, move wasiObj)
+  let linked = run TL.linkWasmWasi(tools, &sysroot, List<Path>.asSlice(&objs), true, &wasiDir, &wasiBin)
+  if !linked.ok {
+    let errLog = run Path.make("/tmp/silk_m6_wasi_sjlj_link_err.txt")
+    run FileSystem.writeFile(&errLog, Bytes.asSlice(&linked.detail))
+  }
+  run Testing.expect(linked.ok, "wasm-ld links Silk wasm32-wasip1 object + wasi-libc + SjLj runtime into valid .wasm")
+
+  let exec = run TL.runWasiInNode(tools, &wasiBin)
+  if exec.exitCode != 42 {
+    let errLog = run Path.make("/tmp/silk_m6_wasi_sjlj_exec_err.txt")
+    run FileSystem.writeFile(&errLog, Bytes.asSlice(&exec.stderr))
+  }
+  run Testing.expect(exec.exitCode == 42, "Hosted WASI setjmp/longjmp executes LIVE in Node.js WASI with exit code 42")
+  run Testing.expect(
+    containsBytes(Bytes.asSlice(&exec.stdout), b"wasi-sjlj rc=7 v=100 kept=32 c=15 va=6 r=7"),
+    "Hosted WASI printf reports exact preserved locals, atomic, varargs, and bit-fields after longjmp",
+  )
+
+  // Also verify `wasm32-wasip2` hosted compilation & `wasm-ld` link into a valid `.wasm` module!
+  let mut p2Opts = run CompileSsaOptions.hostedDefault()
+  ii = usize.ZERO
+  while ii < incs.length {
+    run List<Bytes>.append(&mut p2Opts.systemIncludeDirs, run Bytes.copy(Bytes.asSlice(&incs[ii])))
+    ii = ii + usize.ONE
+  }
+  let p2Obj = run Path.join(&wasiDir, "wasip2_smoke.o")
+  let p2Src = b"#include <stdio.h>\n#include <stdarg.h>\nstatic int addv(int n, ...) { va_list ap; va_start(ap, n); int s = 0; for (int i = 0; i < n; i++) s += va_arg(ap, int); va_end(ap); return s; }\nint main(void) { printf(\"wasip2=%d\\n\", addv(3, 10, 12, 20)); return 42; }\n"
+  let p2Comp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    p2Src,
+    "wasip2_smoke.c",
+    Id.Wasm32Wasip2,
+    &p2Opts,
+    cwdBytes,
+    &wasiDir,
+    &p2Obj,
+  )
+  run Testing.expect(p2Comp.ok, "Silk C23 + SsaLlvm compiles hosted wasm32-wasip2 program to valid .o")
+  let p2Bin = run Path.join(&wasiDir, "wasip2_smoke.wasm")
+  let mut p2Objs = List<Path>.make()
+  run List<Path>.append(&mut p2Objs, move p2Obj)
+  let p2Link = run TL.linkWasmWasi(tools, &sysroot, List<Path>.asSlice(&p2Objs), false, &wasiDir, &p2Bin)
+  run Testing.expect(p2Link.ok, "wasm-ld links wasm32-wasip2 object with wasi-libc into valid .wasm module")
+  return ()
+}
+
+// =================================================================================================
+// 3. Full 9-Triple C23 Gate Matrix (Scalars, Structs, Unions, Bit-fields, Atomics, TLS, Varargs,
+//    `setjmp` on Hosted Targets, Freestanding on `wasm32/64-unknown-unknown`)
+// =================================================================================================
+
+/// Portable freestanding C23 program exercising scalars, structs, unions, signed/unsigned bit-fields,
+/// `_Atomic`, `_Thread_local`, and `<stdarg.h>` varargs — returns `42` on every architecture.
+const PORTABLE_C23_PROGRAM_C: &[u8] = b"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+
+struct Box {
+  int32_t a;
+  int64_t b;
+  signed int bf_s : 5;
+  unsigned int bf_u : 7;
+};
+
+union Word {
+  uint32_t u;
+  int32_t s;
+};
+
+#ifndef SILK_NO_TLS
+_Thread_local int tls_acc = 11;
+#endif
+
+static _Atomic int g_atomic = 5;
+
+static int32_t sum_var(int n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  int32_t total = 0;
+  for (int i = 0; i < n; i++) {
+    total += va_arg(ap, int32_t);
+  }
+  va_end(ap);
+  return total;
+}
+
+static int32_t mix_box(struct Box bx, union Word w) {
+  return bx.a + (int32_t)bx.b + (int32_t)bx.bf_s + (int32_t)bx.bf_u + w.s;
+}
+
+int main(void) {
+  struct Box bx = { 4, 6, -3, 9u };
+  union Word w;
+  w.u = 2u;
+  int32_t m = mix_box(bx, w); // 4 + 6 - 3 + 9 + 2 = 18
+  int32_t v = sum_var(3, 2, 3, 4); // 9
+  int32_t prev = atomic_fetch_add(&g_atomic, 4); // prev = 5, now 9
+  int32_t cur = atomic_load(&g_atomic); // 9
+  int32_t t = 0;
+#ifndef SILK_NO_TLS
+  tls_acc += 1;
+  t = tls_acc - 6; // 12 - 6 = 6
+#else
+  t = 6;
+#endif
+  // Total = 18 + 9 + (cur - prev = 4 -> use prev=5 + t=6 + 4) = 18 + 9 + 9 + 6 = 42!
+  (void)prev;
+  return (int)(m + v + cur + t);
+}
+"""
+
+/// Hosted Darwin ARM64 C23 program additionally exercising `<stdio.h>` + `<setjmp.h>` live on host!
+const HOST_DARWIN_PROGRAM_C: &[u8] = b"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <setjmp.h>
+
+struct Box {
+  int32_t a;
+  unsigned int bf : 6;
+};
+
+_Thread_local int tls_v = 10;
+static _Atomic int g_at = 5;
+
+static int sum_va(int n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  int s = 0;
+  for (int i = 0; i < n; i++) s += va_arg(ap, int);
+  va_end(ap);
+  return s;
+}
+
+static void jump_back(jmp_buf *env, volatile int *flag) {
+  *flag = 20;
+  longjmp(*env, 3);
+}
+
+int main(void) {
+  jmp_buf env;
+  volatile int flag = 1;
+  int rc = setjmp(env);
+  if (rc == 0) {
+    jump_back(&env, &flag);
+  }
+  struct Box bx = { 2, 3u };
+  int a = atomic_fetch_add(&g_at, 4); // 5 -> 9
+  int va = sum_va(2, 1, 2); // 3
+  tls_v += 1; // 11
+  int total = flag + rc + bx.a + (int)bx.bf + a + va + (tls_v - 5); // 20 + 3 + 2 + 3 + 5 + 3 + 6 = 42
+  printf("darwin-arm64 total=%d\\n", total);
+  return total;
+}
+"""
+
+effect fn verifyAllNineTriples(
+  tools: &TargetTools,
+  cwdBytes: &[u8],
+  root: &Path,
+) -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut HostInput | &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let matDir = run Path.join(root, "nine_triples")
+  run FileSystem.createDirectoriesRecursively(&matDir)
+
+  // 1. `aarch64-apple-darwin` (hosted `<stdio.h>` + `<setjmp.h>` + TLS + atomics + varargs + bit-fields -> LIVE host execution!)
+  let dArmOpts = run CompileSsaOptions.hostedDefault()
+  let dArmObj = run Path.join(&matDir, "aarch64_darwin.o")
+  let dArmComp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    HOST_DARWIN_PROGRAM_C,
+    "host_darwin.c",
+    Id.Aarch64AppleDarwin,
+    &dArmOpts,
+    cwdBytes,
+    &matDir,
+    &dArmObj,
+  )
+  if !dArmComp.ok {
+    let errLog = run Path.make("/tmp/silk_m6_9triple_err.txt")
+    run FileSystem.writeFile(&errLog, Bytes.asSlice(&dArmComp.detail))
+  }
+  run Testing.expect(dArmComp.ok, "Triple 1/9 (aarch64-apple-darwin): C23 + SsaLlvm compiles to valid Mach-O ARM64 .o")
+  let dArmExe = run Path.join(&matDir, "aarch64_darwin_exe")
+  let mut dArmObjs = List<Path>.make()
+  run List<Path>.append(&mut dArmObjs, move dArmObj)
+  let dArmLink = run TL.linkHostDarwinExecutable(tools, List<Path>.asSlice(&dArmObjs), &dArmExe)
+  run Testing.expect(dArmLink.ok, "Triple 1/9 (aarch64-apple-darwin): links hosted Mach-O executable")
+  let dArmRun = run TL.runNativeBinary(&dArmExe)
+  run Testing.expect(dArmRun.exitCode == 42, "Triple 1/9 (aarch64-apple-darwin): executes LIVE on host ARM64 returning 42")
+  run Testing.expect(containsBytes(Bytes.asSlice(&dArmRun.stdout), b"darwin-arm64 total=42"), "Triple 1/9 (aarch64-apple-darwin): stdout matches")
+
+  // 2. `x86_64-apple-darwin` (Mach-O x86-64 object verification)
+  let fsOpts = run CompileSsaOptions.freestanding()
+  let dX64Obj = run Path.join(&matDir, "x86_64_darwin.o")
+  let dX64Comp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    PORTABLE_C23_PROGRAM_C,
+    "portable_dx64.c",
+    Id.X8664AppleDarwin,
+    &fsOpts,
+    cwdBytes,
+    &matDir,
+    &dX64Obj,
+  )
+  run Testing.expect(dX64Comp.ok, "Triple 2/9 (x86_64-apple-darwin): C23 + SsaLlvm compiles to valid Mach-O x86-64 .o")
+
+  // 3. `aarch64-unknown-linux-gnu` (ELF64 AArch64 object + `ld.lld` link verification)
+  let lArmObj = run Path.join(&matDir, "aarch64_linux.o")
+  let lArmComp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    PORTABLE_C23_PROGRAM_C,
+    "portable_larm.c",
+    Id.Aarch64UnknownLinuxGnu,
+    &fsOpts,
+    cwdBytes,
+    &matDir,
+    &lArmObj,
+  )
+  run Testing.expect(lArmComp.ok, "Triple 3/9 (aarch64-unknown-linux-gnu): C23 + SsaLlvm compiles to valid ELF64 AArch64 .o")
+  let lArmElf = run Path.join(&matDir, "aarch64_linux.elf")
+  let mut lArmObjs = List<Path>.make()
+  run List<Path>.append(&mut lArmObjs, move lArmObj)
+  let lArmLink = run TL.linkElfObjects(tools, List<Path>.asSlice(&lArmObjs), Id.Aarch64UnknownLinuxGnu, b"main", &lArmElf)
+  run Testing.expect(lArmLink.ok, "Triple 3/9 (aarch64-unknown-linux-gnu): ld.lld links valid ELF64 AArch64 binary")
+
+  // 4. `x86_64-unknown-linux-gnu` (ELF64 x86-64 object + `ld.lld` link verification)
+  let lX64Obj = run Path.join(&matDir, "x86_64_linux.o")
+  let lX64Comp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    PORTABLE_C23_PROGRAM_C,
+    "portable_lx64.c",
+    Id.X8664UnknownLinuxGnu,
+    &fsOpts,
+    cwdBytes,
+    &matDir,
+    &lX64Obj,
+  )
+  run Testing.expect(lX64Comp.ok, "Triple 4/9 (x86_64-unknown-linux-gnu): C23 + SsaLlvm compiles to valid ELF64 x86-64 .o")
+  let lX64Elf = run Path.join(&matDir, "x86_64_linux.elf")
+  let mut lX64Objs = List<Path>.make()
+  run List<Path>.append(&mut lX64Objs, move lX64Obj)
+  let lX64Link = run TL.linkElfObjects(tools, List<Path>.asSlice(&lX64Objs), Id.X8664UnknownLinuxGnu, b"main", &lX64Elf)
+  run Testing.expect(lX64Link.ok, "Triple 4/9 (x86_64-unknown-linux-gnu): ld.lld links valid ELF64 x86-64 binary")
+
+  // 5. `x86_64-pc-windows-msvc` (COFF x86-64 object + SDK-free `llvm-dlltool` + `lld-link` PE `.exe` verification!)
+  //    Uses freestanding Win64 C23 with scalars, structs, bit-fields, atomics, varargs, and `ExitProcess` import!
+  let mut winOpts = run CompileSsaOptions.freestanding()
+  run List<Bytes>.append(&mut winOpts.extraDefines, run Bytes.copy(b"SILK_NO_TLS=1"))
+  let winObj = run Path.join(&matDir, "x86_64_windows.o")
+  let winComp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    PORTABLE_C23_PROGRAM_C,
+    "portable_win64.c",
+    Id.X8664PcWindowsMsvc,
+    &winOpts,
+    cwdBytes,
+    &matDir,
+    &winObj,
+  )
+  run Testing.expect(winComp.ok, "Triple 5/9 (x86_64-pc-windows-msvc): C23 + SsaLlvm compiles to valid COFF x86-64 .o")
+  let winExe = run Path.join(&matDir, "x86_64_windows.exe")
+  let mut winObjs = List<Path>.make()
+  run List<Path>.append(&mut winObjs, move winObj)
+  let winLink = run TL.linkWindowsPe(tools, List<Path>.asSlice(&winObjs), b"main", &matDir, &winExe)
+  run Testing.expect(winLink.ok, "Triple 5/9 (x86_64-pc-windows-msvc): llvm-dlltool + lld-link produces valid PE/COFF .exe")
+
+  // 6. `wasm32-unknown-unknown` (freestanding Wasm32 object + `wasm-ld` + LIVE Node.js execution returning 42!)
+  let mut wasmOpts = run CompileSsaOptions.freestanding()
+  run List<Bytes>.append(&mut wasmOpts.extraDefines, run Bytes.copy(b"SILK_NO_TLS=1"))
+  let w32Obj = run Path.join(&matDir, "wasm32_free.o")
+  let w32Comp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    PORTABLE_C23_PROGRAM_C,
+    "portable_wasm32.c",
+    Id.Wasm32UnknownUnknown,
+    &wasmOpts,
+    cwdBytes,
+    &matDir,
+    &w32Obj,
+  )
+  run Testing.expect(w32Comp.ok, "Triple 6/9 (wasm32-unknown-unknown): C23 + SsaLlvm compiles to valid wasm32 .o")
+  let w32Bin = run Path.join(&matDir, "wasm32_free.wasm")
+  let exports: [&[u8]; 1] = [b"main"]
+  let mut w32Objs = List<Path>.make()
+  run List<Path>.append(&mut w32Objs, move w32Obj)
+  let w32Link = run TL.linkWasmFreestanding(tools, List<Path>.asSlice(&w32Objs), &exports, false, &w32Bin)
+  run Testing.expect(w32Link.ok, "Triple 6/9 (wasm32-unknown-unknown): wasm-ld links valid .wasm module")
+  let w32Run = run TL.runWasmFreestandingInNode(tools, &w32Bin, b"main")
+  run Testing.expect(w32Run.exitCode == 42, "Triple 6/9 (wasm32-unknown-unknown): executes LIVE in Node.js returning 42")
+
+  // 7. `wasm64-unknown-unknown` (freestanding Wasm64 object + `wasm-ld -mwasm64` valid `.wasm` module!)
+  let w64Obj = run Path.join(&matDir, "wasm64_free.o")
+  let w64Comp = run TL.compileCSourceToSsaLlvmObject(
+    tools,
+    PORTABLE_C23_PROGRAM_C,
+    "portable_wasm64.c",
+    Id.Wasm64UnknownUnknown,
+    &wasmOpts,
+    cwdBytes,
+    &matDir,
+    &w64Obj,
+  )
+  run Testing.expect(w64Comp.ok, "Triple 7/9 (wasm64-unknown-unknown): C23 + SsaLlvm compiles to valid wasm64 .o")
+  let w64Bin = run Path.join(&matDir, "wasm64_free.wasm")
+  let mut w64Objs = List<Path>.make()
+  run List<Path>.append(&mut w64Objs, move w64Obj)
+  let w64Link = run TL.linkWasmFreestanding(tools, List<Path>.asSlice(&w64Objs), &exports, true, &w64Bin)
+  run Testing.expect(w64Link.ok, "Triple 7/9 (wasm64-unknown-unknown): wasm-ld -mwasm64 links valid .wasm module")
+
+  // 8 & 9. `wasm32-wasip1` (live Node.js WASI `setjmp`/`longjmp`) + `wasm32-wasip2` (linked `.wasm`)!
+  run verifyWasiHostedSetjmpLive(tools, cwdBytes, root)
+  return ()
+}
+
+effect fn runSuite() -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  let mut files = run OsFileSystem.make("/")
+  let mut proc = OsChildProcess.make()
+  let snapshot = run unsafe NativeHostInput.environmentSnapshot()
+  let mut host = OsHostInput.make(move snapshot)
+  let mut clock = OsMonotonicClock.make()
+  let cwdBytes = run NativeHostInput.workingDirectory()
+
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/tmp"), b"silk-m6-9triple-")
+    |> Effect.provideMut<FileSystem>(&mut files)
+
+  let tools = run TL.discoverTools()
+    |> Effect.provideMut<HostInput>(&mut host)
+    |> Effect.provideMut<FileSystem>(&mut files)
+
+  run Effect.ensuring(
+    runSuiteInner(&tools, Bytes.asSlice(&cwdBytes), &root),
+    cleanup(&root),
+  )
+    |> Effect.provideMut<HostInput>(&mut host)
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+  return ()
+}
+
+effect fn runSuiteInner(
+  tools: &TargetTools,
+  cwdBytes: &[u8],
+  root: &Path,
+) -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut HostInput | &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  run verifyWasmTp9Interop(tools, cwdBytes, root)
+  run verifyAllNineTriples(tools, cwdBytes, root)
+  return ()
+}
+
+test effect fn cNineTripleAndWasiSjljGate() -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runSuite() |> Effect.provideMut<Allocator>(&mut allocator)
+}
