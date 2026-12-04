@@ -1,0 +1,1503 @@
+//! M4 end-to-end C compilation, §4.4 `BodyCache` integration, object emission (`-c`), multi-TU
+//! native linking, built-in header discovery, and M4 `--replay` execution (`c.CompileUnit`).
+//!
+//! Connects:
+//!   `Preprocessor` -> `Parser` (`DeclCache`) -> `Stmt` + `LowerSsa` + `SsaVerification` +
+//!   `SsaPipeline` + `AArch64Emit`/`X86Emit` (cached in `BodyCacheStore`) -> `Reconcile` ->
+//!   `LowerData` -> `AArch64MachOObject`/`X86ElfObject` (`-c`) or `MachOLink.link` (executable).
+
+import backend.AArch64Emit
+import backend.AArch64Helpers
+import backend.AArch64MachOObject
+import backend.AArch64Object {
+  Fragment as A64Fragment,
+  Function as A64Function,
+  Object as A64Object,
+  Pointer as A64Pointer,
+  Unsupported as A64Unsupported,
+  decode as decodeA64,
+}
+import backend.SsaPipeline
+import backend.SsaPipeline { Level, Skipped }
+import backend.SsaVerification
+import backend.X86ElfObject
+import backend.X86Emit
+import backend.X86Helpers
+import backend.X86Object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Object as X86DataObject,
+  Unsupported as X86Unsupported,
+  decode as decodeX86,
+}
+import c.BodyCache {
+  BlockExternFact,
+  BodyCacheKey,
+  BodyCacheStore,
+  BodyLookupResult,
+  BodyReadEnv,
+  BodyReadSet,
+  BodyReconcileFacts,
+  CalleeSsaBinding,
+  ConstInitBinding,
+  FragmentTemplate,
+  LocalDataKind,
+  LocalDataPointerTemplate,
+  LocalDataTemplate,
+  TemplateDebugRow,
+  TemplateReloc,
+}
+import c.ConstVal { ConstVal }
+import c.Depfile { DepEntry }
+import c.Diag as Diag {
+  DiagCode,
+  PositionMap as DiagPositionMap,
+  PragmaDelta,
+  ResolvedDiagnostic,
+  Severity,
+  SourcePos,
+  StoredDiagnostic,
+  WarningPolicy,
+}
+import c.Embed { EmbedPool, EmbedRun }
+import c.Ident { IdentTable }
+import c.LowerData as LD { CDataObject }
+import c.LowerSsa as LS
+import c.MacroTable as MT { ChunkPool, PpToken, TokenChunk }
+import c.Options { CcOptLevel }
+import c.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
+import c.Preprocessor {
+  PreprocessedUnit,
+  SearchPaths,
+}
+import c.Reconcile as Rec {
+  EmitFunctionSpec,
+  EmitObjectSpec,
+  ReconcileDiag,
+  ReconcileDiagKind,
+  SymbolBinding,
+}
+import c.Scope { DeclKind, ScopeTable }
+import c.Standard { LanguageMode }
+import c.Stmt as Stmt {
+  BlockExternRecord,
+  BodyDiag,
+  BodyDiagKind,
+  BodyLabelRecord,
+  BodyReconcileFacts as StmtReconcileFacts,
+  InternalRefRecord,
+  LocalDecl,
+  StaticLocalRecord,
+  SwitchCaseEntry,
+  SwitchRecord,
+  TypedBody,
+  TypedStmt,
+}
+import c.Token as Tok
+import c.Type { TypeArena, TypeId, TypeKind }
+import c.TypedTree {
+  ExprKind,
+  FunctionBodyRecord,
+  InitItem,
+  NO_DECL,
+  TypedDecl,
+  TypedExpr,
+  TypedInit,
+  TypedUnit,
+}
+import driver.HostRename
+import driver.MachOInput { LinkError }
+import driver.MachOLink
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+
+/// Default macOS deployment version used for Mach-O `-c` relocatable objects (macOS 14.0.0).
+const DARWIN_DEPLOY_VER: u32 = 0x000e_0000
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn containsBytes(list: &[Bytes], needle: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < list.length {
+    if sameBytes(Bytes.asSlice(&list[i]), needle) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn appendDecimalUsize(out: &mut Bytes, v: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == usize.ZERO {
+    run Bytes.append(&mut out.*, b"0")
+    return ()
+  }
+  let mut buf: [u8; 20] = [0; 20]
+  let mut n = usize.ZERO
+  let mut rem = v
+  while rem > usize.ZERO {
+    buf[n] = u64.toU8(usize.toU64(rem % 10)) + 48
+    rem = rem / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let ch: [u8; 1] = [buf[n]]
+    run Bytes.append(&mut out.*, &ch)
+  }
+  return ()
+}
+
+effect fn joinDir(dir: &[u8], rel: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(dir)
+  if out.length() > usize.ZERO && Bytes.asSlice(&out)[out.length() - usize.ONE] != 47 {
+    run Bytes.append(&mut out, b"/")
+  }
+  run Bytes.append(&mut out, rel)
+  return move out
+}
+
+fn parentDir(path: &[u8]) -> &[u8] {
+  let mut end = path.length
+  while end > usize.ONE && path[end - usize.ONE] == 47 {
+    end = end - usize.ONE
+  }
+  let mut slash = usize.MAX
+  let mut i = usize.ZERO
+  while i < end {
+    if path[i] == 47 {
+      slash = i
+    }
+    i = i + usize.ONE
+  }
+  if slash == usize.MAX || slash == usize.ZERO {
+    return b""
+  }
+  return Slice.view<u8>(path, usize.ZERO, slash)
+}
+
+fn findIdentId(idents: &IdentTable, spelling: &[u8]) -> Option<u32> {
+  let n = idents.count()
+  let mut i = usize.ZERO
+  while i < n {
+    let id = usize.toU32(i)
+    if sameBytes(idents.spelling(id), spelling) {
+      return Option<u32>.some(id)
+    }
+    i = i + usize.ONE
+  }
+  return Option<u32>.none()
+}
+
+/// Discovers Silk's compiler-owned C headers (`compiler/headers/c/stddef.h`) by walking up from
+/// `startDir` (and optional `inputPath`) and adds the directory as a system include search path.
+pub effect fn addBuiltinHeaderDirs(
+  paths: &mut SearchPaths,
+  startDir: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut cur = run Bytes.copy(startDir)
+  let mut depth: u32 = 0
+  while depth < 12 && Bytes.length(&cur) > usize.ZERO {
+    let cand1 = run joinDir(Bytes.asSlice(&cur), b"compiler/headers/c")
+    let probe1 = run joinDir(Bytes.asSlice(&cand1), b"stddef.h")
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&probe1))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        if let Result<bool, FileError>.Success { value: ok } = move run Effect.result(FileSystem.exists(&p)) {
+          if ok {
+            run SearchPaths.addSystemDir(&mut paths.*, Bytes.asSlice(&cand1))
+            return ()
+          }
+        }
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let cand2 = run joinDir(Bytes.asSlice(&cur), b"headers/c")
+    let probe2 = run joinDir(Bytes.asSlice(&cand2), b"stddef.h")
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&probe2))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p2 } => {
+        if let Result<bool, FileError>.Success { value: ok2 } = move run Effect.result(FileSystem.exists(&p2)) {
+          if ok2 {
+            run SearchPaths.addSystemDir(&mut paths.*, Bytes.asSlice(&cand2))
+            return ()
+          }
+        }
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let next = parentDir(Bytes.asSlice(&cur))
+    if next.length == usize.ZERO || sameBytes(next, Bytes.asSlice(&cur)) {
+      break
+    }
+    cur = run Bytes.copy(next)
+    depth = depth + 1
+  }
+  return ()
+}
+
+/// Maps `CcOptLevel` (`-O0`..`-Oz`) to `SsaPipeline.Level`.
+pub fn ssaOptLevel(opt: CcOptLevel) -> Level {
+  return match opt {
+    CcOptLevel.O0 => Level.None
+    CcOptLevel.Og => Level.None
+    CcOptLevel.Os => Level.Size
+    CcOptLevel.Oz => Level.Size
+    CcOptLevel.O1 => Level.Speed
+    CcOptLevel.O2 => Level.Speed
+    CcOptLevel.O3 => Level.Speed
+  }
+}
+
+/// Maps a [`BodyDiag`] to its stable M4 `DiagCode` (`C0161`–`C0182`).
+pub fn bodyDiagToCode(d: &BodyDiag) -> DiagCode {
+  return match d.kind {
+    BodyDiagKind.DuplicateLabel => DiagCode.DuplicateLabel
+    BodyDiagKind.UndefinedLabel => DiagCode.UndeclaredLabel
+    BodyDiagKind.UnusedLabel => DiagCode.DuplicateLabel
+    BodyDiagKind.GotoIntoVlaScope => DiagCode.JumpIntoVlaScope
+    BodyDiagKind.CaseOutsideSwitch => DiagCode.CaseOutsideSwitch
+    BodyDiagKind.DefaultOutsideSwitch => DiagCode.CaseOutsideSwitch
+    BodyDiagKind.DuplicateCaseValue => DiagCode.DuplicateCaseValue
+    BodyDiagKind.DuplicateDefault => DiagCode.MultipleDefaultLabels
+    BodyDiagKind.CaseJumpIntoVlaScope => DiagCode.JumpIntoVlaScope
+    BodyDiagKind.SwitchExprNotInteger => DiagCode.SwitchConditionNotInteger
+    BodyDiagKind.BreakOutsideLoopOrSwitch => DiagCode.BreakOutsideLoopOrSwitch
+    BodyDiagKind.ContinueOutsideLoop => DiagCode.ContinueOutsideLoop
+    BodyDiagKind.ReturnValueInVoidFunc => DiagCode.VoidFunctionReturnsValue
+    BodyDiagKind.EmptyReturnInNonVoidFunc => DiagCode.NonVoidFunctionReturnsEmpty
+    BodyDiagKind.ReturnTypeIncompatible => DiagCode.ReturnTypeIncompatible
+    BodyDiagKind.ReturnInNoreturnFunc => DiagCode.ReturnTypeIncompatible
+    BodyDiagKind.FallthroughInvalidPlacement => DiagCode.InvalidFallthroughPlacement
+    BodyDiagKind.FallthroughNotBeforeCase => DiagCode.InvalidFallthroughPlacement
+    BodyDiagKind.ForInitInvalidStorageClass => DiagCode.InvalidForDeclStorageClass
+    BodyDiagKind.MixedDeclAndStmtPreC99 => DiagCode.MixedDeclsAndCodeInC90
+    BodyDiagKind.LabelBeforeDeclPreC23 => DiagCode.LabelBeforeDeclPreC23
+    BodyDiagKind.LabelAtBlockEndPreC23 => DiagCode.LabelBeforeDeclPreC23
+    BodyDiagKind.StaticLocalInitNotConst => DiagCode.NonConstantStaticInitializer
+    BodyDiagKind.VlaWithInvalidStorageClass => DiagCode.VlaWithStaticOrExtern
+    BodyDiagKind.InvalidBlockStorageClass => DiagCode.BlockExternWithInitializer
+    BodyDiagKind.ParserDiagnostic => d.parserCode
+  }
+}
+
+/// Maps a [`ReconcileDiag`] to its stable M4 `DiagCode` (`C0183`–`C0185`).
+pub fn reconcileDiagToCode(d: &ReconcileDiag) -> DiagCode {
+  return match d.kind {
+    ReconcileDiagKind.UndefinedInternalLinkage => DiagCode.UndefinedInternalLinkage
+    ReconcileDiagKind.InlineDefModifiableStaticLocal => DiagCode.ExternalInlineRefersInternalOrStatic
+    ReconcileDiagKind.InlineDefRefersToInternal => DiagCode.ExternalInlineRefersInternalOrStatic
+    ReconcileDiagKind.InlineDeclNeverDefined => DiagCode.ExternalInlineNeverDefined
+    ReconcileDiagKind.TentativeDefIncompleteType => DiagCode.IncompleteTypeNotAllowed
+    ReconcileDiagKind.BlockExternTypeConflict => DiagCode.IncompatibleRedeclaration
+  }
+}
+
+fn defaultUnitFile(unit: &PreprocessedUnit) -> &[u8] {
+  let deps = List<DepEntry>.asSlice(&unit.dependencies)
+  if deps.length > usize.ZERO {
+    return Bytes.asSlice(&deps[0].path)
+  }
+  return b"<unit>"
+}
+
+/// Resolves body & reconciliation diagnostics into `out` through `policy`.
+pub effect fn appendBodyAndReconcileDiags(
+  out: &mut List<ResolvedDiagnostic>,
+  unit: &PreprocessedUnit,
+  bodies: &[TypedBody],
+  reconcileDiags: &[ReconcileDiag],
+  policy: &WarningPolicy,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let fileName = defaultUnitFile(unit)
+  let mut stored = List<StoredDiagnostic>.make()
+  let mut posMap = DiagPositionMap.make()
+  let mut pIdx: u32 = 0
+
+  let mut bi = usize.ZERO
+  while bi < bodies.length {
+    let bDiags = List<BodyDiag>.asSlice(&bodies[bi].diags)
+    let mut di = usize.ZERO
+    while di < bDiags.length {
+      let bd = bDiags[di]
+      let code = bodyDiagToCode(&bd)
+      let pos = SourcePos {
+        fileId: 0,
+        file: run Bytes.copy(fileName),
+        line: bd.span.line,
+        col: bd.span.col,
+        endLine: if bd.span.endLine > 0 { bd.span.endLine } else { bd.span.line },
+        endCol: if bd.span.endCol > 0 { bd.span.endCol } else { bd.span.col },
+      }
+      run posMap.record(pIdx, move pos)
+      run List<StoredDiagnostic>.append(
+        &mut stored,
+        StoredDiagnostic {
+          code: code,
+          group: code.defaultGroup(),
+          defaultSeverity: if bd.isError { Severity.Error } else { Severity.Warning },
+          tokenIndex: pIdx,
+          detail: Bytes.make(),
+          localPragmaOverrides: List<PragmaDelta>.make(),
+          fromSystemHeaderMacro: false,
+        },
+      )
+      pIdx = pIdx + 1
+      di = di + usize.ONE
+    }
+    bi = bi + usize.ONE
+  }
+
+  let mut ri = usize.ZERO
+  while ri < reconcileDiags.length {
+    let rd = reconcileDiags[ri]
+    let code = reconcileDiagToCode(&rd)
+    let pos = SourcePos {
+      fileId: 0,
+      file: run Bytes.copy(fileName),
+      line: rd.span.line,
+      col: rd.span.col,
+      endLine: if rd.span.endLine > 0 { rd.span.endLine } else { rd.span.line },
+      endCol: if rd.span.endCol > 0 { rd.span.endCol } else { rd.span.col },
+    }
+    run posMap.record(pIdx, move pos)
+    run List<StoredDiagnostic>.append(
+      &mut stored,
+      StoredDiagnostic {
+        code: code,
+        group: code.defaultGroup(),
+        defaultSeverity: if rd.isError { Severity.Error } else { Severity.Warning },
+        tokenIndex: pIdx,
+        detail: Bytes.make(),
+        localPragmaOverrides: List<PragmaDelta>.make(),
+        fromSystemHeaderMacro: false,
+      },
+    )
+    pIdx = pIdx + 1
+    ri = ri + usize.ONE
+  }
+
+  let noDeltas: [PragmaDelta; 0] = []
+  let resolved = run Diag.replayDiagnostics(
+    List<StoredDiagnostic>.asSlice(&stored),
+    &posMap,
+    policy,
+    &noDeltas,
+    false,
+  )
+  let rSlice = List<ResolvedDiagnostic>.asSlice(&resolved)
+  let mut k = usize.ZERO
+  while k < rSlice.length {
+    run List<ResolvedDiagnostic>.append(
+      &mut out.*,
+      ResolvedDiagnostic {
+        code: rSlice[k].code,
+        severity: rSlice[k].severity,
+        group: rSlice[k].group,
+        fileId: rSlice[k].fileId,
+        file: run Bytes.copy(Bytes.asSlice(&rSlice[k].file)),
+        line: rSlice[k].line,
+        col: rSlice[k].col,
+        endLine: rSlice[k].endLine,
+        endCol: rSlice[k].endCol,
+        message: run Bytes.copy(Bytes.asSlice(&rSlice[k].message)),
+      },
+    )
+    k = k + usize.ONE
+  }
+  return ()
+}
+
+/// Checks all function bodies and runs unit-end reconciliation for `-fsyntax-only` (so M4 body and
+/// reconciliation diagnostics `C0161`–`C0185` are reported accurately without codegen).
+pub effect fn checkBodiesAndReconcile(
+  unit: &PreprocessedUnit,
+  parsed: &ParseUnitResult,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  declSess: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  policy: &WarningPolicy,
+  outDiags: &mut List<ResolvedDiagnostic>,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let decls = List<TypedDecl>.asSlice(&parsed.typed.decls)
+  let bodyRecs = List<FunctionBodyRecord>.asSlice(&parsed.typed.bodies)
+  let mut bodies = List<TypedBody>.make()
+  let mut errors: u64 = 0
+  let mut bi = usize.ZERO
+  while bi < bodyRecs.length {
+    let fDecl = decls[u32.toUsize(bodyRecs[bi].declId)]
+    let tb = run Stmt.parseFunctionBody(
+      List<u32>.asSlice(&unit.chunks),
+      &bodyRecs[bi],
+      fDecl,
+      &parsed.scope,
+      mode,
+      target,
+      hosted,
+      &mut declSess.*,
+      chunkPool,
+      embedPool,
+      idents,
+    )
+    errors = errors + tb.errorCount
+    run List<TypedBody>.append(&mut bodies, move tb)
+    bi = bi + usize.ONE
+  }
+  let plan = run Rec.reconcileUnit(
+    &parsed.typed,
+    List<TypedBody>.asSlice(&bodies),
+    &declSess.types,
+    idents,
+    target,
+    mode,
+  )
+  errors = errors + plan.errorCount
+  run appendBodyAndReconcileDiags(
+    &mut outDiags.*,
+    unit,
+    List<TypedBody>.asSlice(&bodies),
+    List<ReconcileDiag>.asSlice(&plan.diags),
+    policy,
+  )
+  return errors
+}
+
+// ---------------------------------------------------------------------------
+// §4.4 BodyCache key & read-set extraction
+// ---------------------------------------------------------------------------
+
+/// Computes a trivia-free 128-bit spelling digest over a function's parameter names and expanded
+/// body tokens (`bodyRec.bodyRange`), ignoring comments, whitespace, and source positions.
+pub fn computeBodyTokensDigest(
+  unitChunks: &[u32],
+  bodyRec: &FunctionBodyRecord,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"c-body-tokens-v1")
+  let pNames = List<u32>.asSlice(&bodyRec.paramNames)
+  ContentHash.appendWord(&mut stream, usize.toU64(pNames.length), 4)
+  let mut pi = usize.ZERO
+  while pi < pNames.length {
+    if pNames[pi] != u32.MAX {
+      let sp = idents.spelling(pNames[pi])
+      ContentHash.appendWord(&mut stream, usize.toU64(sp.length), 4)
+      ContentHash.append(&mut stream, sp)
+    } else {
+      ContentHash.appendWord(&mut stream, 0, 4)
+    }
+    pi = pi + usize.ONE
+  }
+
+  let range = bodyRec.bodyRange
+  let allChunks = List<TokenChunk>.asSlice(&chunkPool.chunks)
+  let runs = List<EmbedRun>.asSlice(&embedPool.runs)
+  let startChunk = u32.toUsize(range.startChunkInstance)
+  let endChunk = u32.toUsize(range.endChunkInstance)
+  let mut count: u64 = 0
+  let mut ci = startChunk
+  while ci <= endChunk && ci < unitChunks.length {
+    let chunkId = u32.toUsize(unitChunks[ci])
+    if chunkId < allChunks.length {
+      let chunk = &allChunks[chunkId]
+      let toks = List<PpToken>.asSlice(&chunk.tokens)
+      let text = Bytes.asSlice(&chunk.text)
+      let tStart = if ci == startChunk { u32.toUsize(range.startTokenIndex) } else { usize.ZERO }
+      let tEnd = if ci == endChunk {
+        let e = u32.toUsize(range.endTokenIndex) + usize.ONE
+        if e < toks.length { e } else { toks.length }
+      } else {
+        toks.length
+      }
+      let mut ti = tStart
+      while ti < tEnd {
+        let t = toks[ti]
+        if t.kind != Tok.TK_NEWLINE && t.kind != Tok.TK_PLACEMARKER {
+          count = count + 1
+          ContentHash.appendByte(&mut stream, t.kind)
+          if t.kind == Tok.TK_EMBED_RUN {
+            let rid = u32.toUsize(t.ident)
+            if rid < runs.length {
+              let dig = runs[rid].spellingDigest
+              ContentHash.appendWord(&mut stream, dig.high, 8)
+              ContentHash.appendWord(&mut stream, dig.low, 8)
+            } else {
+              ContentHash.appendWord(&mut stream, 0, 8)
+              ContentHash.appendWord(&mut stream, 0, 8)
+            }
+          } else {
+            let sp = MT.ppTokenBytes(t, text, idents)
+            ContentHash.appendWord(&mut stream, usize.toU64(sp.length), 4)
+            ContentHash.append(&mut stream, sp)
+          }
+        }
+        ti = ti + usize.ONE
+      }
+    }
+    ci = ci + usize.ONE
+  }
+  ContentHash.appendWord(&mut stream, count, 8)
+  return ContentHash.finish(move stream)
+}
+
+/// Recursively records any file-scope tag read reached through `ty`.
+effect fn recordTagReadsFromType(
+  reads: &mut BodyReadSet,
+  ty: TypeId,
+  types: &TypeArena,
+  scope: &ScopeTable,
+  idents: &IdentTable,
+  depth: u32,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !ty.isValid() || depth > 16 {
+    return ()
+  }
+  let node = types.node(ty)
+  match node.kind {
+    TypeKind.Pointer => {
+      run recordTagReadsFromType(&mut reads.*, node.inner, types, scope, idents, depth + 1)
+    }
+    TypeKind.Array => {
+      run recordTagReadsFromType(&mut reads.*, node.inner, types, scope, idents, depth + 1)
+    }
+    TypeKind.Atomic => {
+      run recordTagReadsFromType(&mut reads.*, node.inner, types, scope, idents, depth + 1)
+    }
+    TypeKind.Qualified => {
+      run recordTagReadsFromType(&mut reads.*, node.inner, types, scope, idents, depth + 1)
+    }
+    TypeKind.Typedef => {
+      run recordTagReadsFromType(&mut reads.*, node.inner, types, scope, idents, depth + 1)
+    }
+    TypeKind.Function => {
+      run recordTagReadsFromType(&mut reads.*, node.inner, types, scope, idents, depth + 1)
+      let ps = List<TypeId>.asSlice(&node.params)
+      let mut i = usize.ZERO
+      while i < ps.length {
+        run recordTagReadsFromType(&mut reads.*, ps[i], types, scope, idents, depth + 1)
+        i = i + usize.ONE
+      }
+    }
+    TypeKind.Tag => {
+      let rec = types.tagRecord(node.tag)
+      let tagBytes = Bytes.asSlice(&rec.identity.tagName)
+      if tagBytes.length > usize.ZERO {
+        if let Option<u32>.Some { value: tagSym } = findIdentId(idents, tagBytes) {
+          match ScopeTable.peekFileTag(scope, tagSym) {
+            Option.Some { value: tr } => {
+              run reads.recordTag(tagSym, true, tr.kind, tr.version, tr.isComplete, tr.contentDigest)
+            }
+            Option.None => {}
+          }
+        }
+      }
+    }
+    _ => {}
+  }
+  return ()
+}
+
+/// Collects all file-scope identifier and tag reads performed while checking `tb`.
+effect fn collectBodyReads(
+  tb: &TypedBody,
+  bodyRec: &FunctionBodyRecord,
+  scope: &ScopeTable,
+  types: &TypeArena,
+  idents: &IdentTable,
+) -> BodyReadSet
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut reads = BodyReadSet.empty()
+  run recordTagReadsFromType(&mut reads, tb.returnTy, types, scope, idents, 0)
+  let pTypes = List<TypeId>.asSlice(&bodyRec.paramTypes)
+  let mut pi = usize.ZERO
+  while pi < pTypes.length {
+    run recordTagReadsFromType(&mut reads, pTypes[pi], types, scope, idents, 0)
+    pi = pi + usize.ONE
+  }
+
+  let exprs = List<TypedExpr>.asSlice(&tb.typed.exprs)
+  let mut ei = usize.ZERO
+  while ei < exprs.length {
+    let ex = exprs[ei]
+    run recordTagReadsFromType(&mut reads, ex.ty, types, scope, idents, 0)
+    if ex.kind == ExprKind.DeclRef && ex.declScopeDepth == 0 && ex.symIdent != u32.MAX {
+      match ScopeTable.peekFileOrdinary(scope, ex.symIdent) {
+        Option.Some { value: dr } => {
+          run reads.recordIdent(ex.symIdent, true, dr.kind == DeclKind.Typedef, dr.declDigest)
+        }
+        Option.None => {
+          run reads.recordIdent(ex.symIdent, false, false, ContentHash { high: 0, low: 0 })
+        }
+      }
+    }
+    ei = ei + usize.ONE
+  }
+  return move reads
+}
+
+/// Computes the canonical `BodyCacheKey` for one function definition in a TU.
+pub fn computeBodyKey(
+  unitChunks: &[u32],
+  bodyRec: &FunctionBodyRecord,
+  fDecl: &TypedDecl,
+  scope: &ScopeTable,
+  modeHash: ContentHash,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> BodyCacheKey {
+  let declDig = match ScopeTable.peekFileOrdinary(scope, fDecl.name) {
+    Option.Some { value: dr } => dr.declDigest
+    Option.None => fDecl.declDigest
+  }
+  let tokDig = computeBodyTokensDigest(unitChunks, bodyRec, chunkPool, embedPool, idents)
+  return BodyCacheKey {
+    declDigest: declDig,
+    tokensDigest: tokDig,
+    modeHash: modeHash,
+    pragmaDigest: bodyRec.pragmaDigest,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-TU internal-linkage symbol qualification & fragment helpers
+// ---------------------------------------------------------------------------
+
+effect fn qualifyNameIfLocal(name: &[u8], locals: &[Bytes], unitIdx: usize) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !containsBytes(locals, name) {
+    return Option<Bytes>.none()
+  }
+  let mut q = run Bytes.copy(b"__c_u")
+  run appendDecimalUsize(&mut q, unitIdx)
+  run Bytes.append(&mut q, b"_")
+  run Bytes.append(&mut q, name)
+  return Option<Bytes>.some(move q)
+}
+
+/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
+/// `__c_u<unitIdx>_` so multiple TUs linked into one executable never collide on `static` or
+/// `static inline` symbols (including distinct static locals & distinct function addresses).
+pub effect fn qualifyA64LocalSymbols(
+  frag: &mut A64Fragment,
+  locals: &[Bytes],
+  unitIdx: usize,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if locals.length == usize.ZERO {
+    return ()
+  }
+  let fns = List<A64Function>.asMutSlice(&mut frag.functions)
+  let mut fi = usize.ZERO
+  while fi < fns.length {
+    if let Option<Bytes>.Some { value: q } = move run qualifyNameIfLocal(Bytes.asSlice(&fns[fi].symbol), locals, unitIdx) {
+      fns[fi].symbol = move q
+      fns[fi].exported = Bytes.make()
+    }
+    let syms = List<Bytes>.asMutSlice(&mut fns[fi].symbols)
+    let mut si = usize.ZERO
+    while si < syms.length {
+      if let Option<Bytes>.Some { value: q } = move run qualifyNameIfLocal(Bytes.asSlice(&syms[si]), locals, unitIdx) {
+        syms[si] = move q
+      }
+      si = si + usize.ONE
+    }
+    fi = fi + usize.ONE
+  }
+
+  let objs = List<A64Object>.asMutSlice(&mut frag.objects)
+  let mut oi = usize.ZERO
+  while oi < objs.length {
+    if let Option<Bytes>.Some { value: q } = move run qualifyNameIfLocal(Bytes.asSlice(&objs[oi].symbol), locals, unitIdx) {
+      objs[oi].symbol = move q
+      objs[oi].exported = false
+    }
+    let ptrs = List<A64Pointer>.asMutSlice(&mut objs[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < ptrs.length {
+      if let Option<Bytes>.Some { value: q } = move run qualifyNameIfLocal(Bytes.asSlice(&ptrs[pi].symbol), locals, unitIdx) {
+        ptrs[pi].symbol = move q
+      }
+      pi = pi + usize.ONE
+    }
+    oi = oi + usize.ONE
+  }
+  return ()
+}
+
+fn a64FragNeedsInt128Helpers(frag: &A64Fragment) -> bool {
+  let fns = List<A64Function>.asSlice(&frag.functions)
+  let mut fi = usize.ZERO
+  while fi < fns.length {
+    let syms = List<Bytes>.asSlice(&fns[fi].symbols)
+    let mut si = usize.ZERO
+    while si < syms.length {
+      let s = Bytes.asSlice(&syms[si])
+      if sameBytes(s, b"__silk_udivti3")
+        || sameBytes(s, b"__silk_umodti3")
+        || sameBytes(s, b"__silk_divti3")
+        || sameBytes(s, b"__silk_modti3") {
+        return true
+      }
+      si = si + usize.ONE
+    }
+    fi = fi + usize.ONE
+  }
+  return false
+}
+
+fn x86FragNeedsInt128Helpers(frag: &X86Fragment) -> bool {
+  let fns = List<X86Function>.asSlice(&frag.functions)
+  let mut fi = usize.ZERO
+  while fi < fns.length {
+    let syms = List<Bytes>.asSlice(&fns[fi].symbols)
+    let mut si = usize.ZERO
+    while si < syms.length {
+      let s = Bytes.asSlice(&syms[si])
+      if sameBytes(s, b"__silk_udivti3")
+        || sameBytes(s, b"__silk_umodti3")
+        || sameBytes(s, b"__silk_divti3")
+        || sameBytes(s, b"__silk_modti3") {
+        return true
+      }
+      si = si + usize.ONE
+    }
+    fi = fi + usize.ONE
+  }
+  return false
+}
+
+effect fn appendA64Fragment(dst: &mut A64Fragment, src: A64Fragment) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let encoded = run src.encode()
+  let mut moved = run decodeA64(Bytes.asSlice(&encoded))
+  let mut revFns = List<A64Function>.make()
+  while List<A64Function>.length(&moved.functions) > usize.ZERO {
+    if let Option<A64Function>.Some { value } = move List<A64Function>.pop(&mut moved.functions) {
+      run List<A64Function>.append(&mut revFns, move value)
+    }
+  }
+  while List<A64Function>.length(&revFns) > usize.ZERO {
+    if let Option<A64Function>.Some { value } = move List<A64Function>.pop(&mut revFns) {
+      run List<A64Function>.append(&mut dst.functions, move value)
+    }
+  }
+  let mut revObjs = List<A64Object>.make()
+  while List<A64Object>.length(&moved.objects) > usize.ZERO {
+    if let Option<A64Object>.Some { value } = move List<A64Object>.pop(&mut moved.objects) {
+      run List<A64Object>.append(&mut revObjs, move value)
+    }
+  }
+  while List<A64Object>.length(&revObjs) > usize.ZERO {
+    if let Option<A64Object>.Some { value } = move List<A64Object>.pop(&mut revObjs) {
+      run List<A64Object>.append(&mut dst.objects, move value)
+    }
+  }
+  return ()
+}
+
+effect fn appendX86Fragment(dst: &mut X86Fragment, src: X86Fragment) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let encoded = run src.encode()
+  let mut moved = run decodeX86(Bytes.asSlice(&encoded))
+  let mut revFns = List<X86Function>.make()
+  while List<X86Function>.length(&moved.functions) > usize.ZERO {
+    if let Option<X86Function>.Some { value } = move List<X86Function>.pop(&mut moved.functions) {
+      run List<X86Function>.append(&mut revFns, move value)
+    }
+  }
+  while List<X86Function>.length(&revFns) > usize.ZERO {
+    if let Option<X86Function>.Some { value } = move List<X86Function>.pop(&mut revFns) {
+      run List<X86Function>.append(&mut dst.functions, move value)
+    }
+  }
+  let mut revObjs = List<X86DataObject>.make()
+  while List<X86DataObject>.length(&moved.objects) > usize.ZERO {
+    if let Option<X86DataObject>.Some { value } = move List<X86DataObject>.pop(&mut moved.objects) {
+      run List<X86DataObject>.append(&mut revObjs, move value)
+    }
+  }
+  while List<X86DataObject>.length(&revObjs) > usize.ZERO {
+    if let Option<X86DataObject>.Some { value } = move List<X86DataObject>.pop(&mut revObjs) {
+      run List<X86DataObject>.append(&mut dst.objects, move value)
+    }
+  }
+  return ()
+}
+
+// ---------------------------------------------------------------------------
+// Per-unit M4 compilation with persistent §4.4 BodyCacheStore
+// ---------------------------------------------------------------------------
+
+/// Result of compiling one translation unit through M4 body checking, caching, and target emission.
+pub struct CompiledUnit {
+  pub hasErrors: bool,
+  pub errorDetail: Bytes,
+  pub diagnostics: List<ResolvedDiagnostic>,
+  pub a64Fragment: A64Fragment,
+  pub x86Fragment: X86Fragment,
+  pub localSymbols: List<Bytes>,
+  pub declChunksReplayed: u64,
+  pub declChunksRun: u64,
+}
+
+effect fn addUniqueLocal(locals: &mut List<Bytes>, sym: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if sym.length > usize.ZERO && !containsBytes(List<Bytes>.asSlice(&locals.*), sym) {
+    run List<Bytes>.append(&mut locals.*, run Bytes.copy(sym))
+  }
+  return ()
+}
+
+/// Compiles one preprocessed translation unit through `Parser`, §4.4 `BodyCacheStore`, `Stmt`,
+/// `Reconcile`, `LowerData`, `LowerSsa`, `SsaPipeline`, and `AArch64Emit` or `X86Emit`.
+pub effect fn compileUnit(
+  unit: &PreprocessedUnit,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  optLevel: Level,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  policy: &WarningPolicy,
+  parserDiagsOut: &mut List<ResolvedDiagnostic>,
+) -> CompiledUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let targetId = target.id()
+  let isAarch64 = targetId == Id.Aarch64AppleDarwin
+  let isX86Linux = targetId == Id.X8664UnknownLinuxGnu
+
+  let parsed = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&unit.chunks),
+    mode,
+    target,
+    hosted,
+    modeHash,
+    &mut declSess.*,
+    chunkPool,
+    embedPool,
+    idents,
+  )
+
+  let mut allDiags = List<ResolvedDiagnostic>.make()
+  // Copy parser diagnostics passed in by caller or convert here.
+  let fileName = defaultUnitFile(unit)
+  let pDiags = List<ParserDiag>.asSlice(&parsed.diags)
+  if pDiags.length > usize.ZERO {
+    let mut stored = List<StoredDiagnostic>.make()
+    let mut posMap = DiagPositionMap.make()
+    let mut pi = usize.ZERO
+    while pi < pDiags.length {
+      let pd = pDiags[pi]
+      let tokKey = usize.toU32(pi)
+      run posMap.record(
+        tokKey,
+        SourcePos {
+          fileId: 0,
+          file: run Bytes.copy(fileName),
+          line: pd.span.line,
+          col: pd.span.col,
+          endLine: if pd.span.endLine > 0 { pd.span.endLine } else { pd.span.line },
+          endCol: if pd.span.endCol > 0 { pd.span.endCol } else { pd.span.col },
+        },
+      )
+      run List<StoredDiagnostic>.append(
+        &mut stored,
+        StoredDiagnostic {
+          code: pd.code,
+          group: pd.code.defaultGroup(),
+          defaultSeverity: pd.code.defaultSeverity(),
+          tokenIndex: tokKey,
+          detail: Bytes.make(),
+          localPragmaOverrides: List<PragmaDelta>.make(),
+          fromSystemHeaderMacro: false,
+        },
+      )
+      pi = pi + usize.ONE
+    }
+    let noDeltas: [PragmaDelta; 0] = []
+    let resolvedP = run Diag.replayDiagnostics(
+      List<StoredDiagnostic>.asSlice(&stored),
+      &posMap,
+      policy,
+      &noDeltas,
+      false,
+    )
+    let rpSlice = List<ResolvedDiagnostic>.asSlice(&resolvedP)
+    let mut k = usize.ZERO
+    while k < rpSlice.length {
+      run List<ResolvedDiagnostic>.append(
+        &mut allDiags,
+        ResolvedDiagnostic {
+          code: rpSlice[k].code,
+          severity: rpSlice[k].severity,
+          group: rpSlice[k].group,
+          fileId: rpSlice[k].fileId,
+          file: run Bytes.copy(Bytes.asSlice(&rpSlice[k].file)),
+          line: rpSlice[k].line,
+          col: rpSlice[k].col,
+          endLine: rpSlice[k].endLine,
+          endCol: rpSlice[k].endCol,
+          message: run Bytes.copy(Bytes.asSlice(&rpSlice[k].message)),
+        },
+      )
+      k = k + usize.ONE
+    }
+  }
+  drop parserDiagsOut
+
+  let mut a64Frag = A64Fragment.make()
+  let mut x86Frag = X86Fragment.make()
+  let mut localSymbols = List<Bytes>.make()
+  let mut errorDetail = Bytes.make()
+
+  if parsed.errorCount > 0 {
+    return CompiledUnit {
+      hasErrors: true,
+      errorDetail: move errorDetail,
+      diagnostics: move allDiags,
+      a64Fragment: move a64Frag,
+      x86Fragment: move x86Frag,
+      localSymbols: move localSymbols,
+      declChunksReplayed: parsed.declChunksReplayed,
+      declChunksRun: parsed.declChunksRun,
+    }
+  }
+
+  let decls = List<TypedDecl>.asSlice(&parsed.typed.decls)
+  let bodyRecs = List<FunctionBodyRecord>.asSlice(&parsed.typed.bodies)
+  let noConsts: [ConstInitBinding; 0] = []
+  let noCallees: [CalleeSsaBinding; 0] = []
+  let readEnv = BodyReadEnv {
+    scope: &parsed.scope,
+    constInits: &noConsts,
+    calleeSsas: &noCallees,
+  }
+
+  // First pass: check cache for every function body; only parse bodies on cache miss!
+  let mut bodies = List<TypedBody>.make()
+  let mut cacheHitIdx = List<u32>.make()
+  let mut bodyKeys = List<BodyCacheKey>.make()
+  let mut bodyErrors: u64 = 0
+
+  let mut bi = usize.ZERO
+  while bi < bodyRecs.length {
+    let fDecl = decls[u32.toUsize(bodyRecs[bi].declId)]
+    let key = computeBodyKey(
+      List<u32>.asSlice(&unit.chunks),
+      &bodyRecs[bi],
+      &fDecl,
+      &parsed.scope,
+      modeHash,
+      chunkPool,
+      embedPool,
+      idents,
+    )
+    run List<BodyCacheKey>.append(&mut bodyKeys, key)
+    match bodyCache.lookup(key, &readEnv) {
+      BodyLookupResult.Hit { entryIdx } => {
+        run List<u32>.append(&mut cacheHitIdx, entryIdx)
+        // Lightweight placeholder body carrying cached reconciliation facts (0 re-parsing!).
+        let tmpl = bodyCache.templateAt(entryIdx)
+        let mut stub = TypedBody {
+          declId: bodyRecs[bi].declId,
+          funcName: bodyRecs[bi].funcName,
+          funcTy: fDecl.ty,
+          returnTy: TypeId.invalid(),
+          ordinal: bodyRecs[bi].ordinal,
+          rootStmt: Stmt.NO_STMT,
+          typed: TypedUnit {
+            exprs: List<TypedExpr>.make(),
+            callArgs: List<u32>.make(),
+            inits: List<TypedInit>.make(),
+            initItems: List<InitItem>.make(),
+            decls: List<TypedDecl>.make(),
+            constVals: List<ConstVal>.make(),
+            bodies: List<FunctionBodyRecord>.make(),
+            stringData: Bytes.make(),
+            staticAssertsChecked: 0,
+          },
+          stmts: List<TypedStmt>.make(),
+          stmtChildren: List<u32>.make(),
+          localDecls: List<LocalDecl>.make(),
+          vlaDimExprs: List<u32>.make(),
+          switches: List<SwitchRecord>.make(),
+          switchCases: List<SwitchCaseEntry>.make(),
+          labels: List<BodyLabelRecord>.make(),
+          staticLocals: List<StaticLocalRecord>.make(),
+          blockExterns: List<BlockExternRecord>.make(),
+          internalRefs: List<InternalRefRecord>.make(),
+          diags: List<BodyDiag>.make(),
+          errorCount: 0,
+          reconcileFacts: StmtReconcileFacts {
+            declId: bodyRecs[bi].declId,
+            funcName: bodyRecs[bi].funcName,
+            ordinal: bodyRecs[bi].ordinal,
+            definesModifiableStaticLocal: tmpl.reconcileFacts.usesModifiableStaticLocal,
+            usesInternalLinkage: tmpl.reconcileFacts.usesInternalLinkageRef,
+            usesFuncName: false,
+            hasReturnStmt: false,
+            isMain: false,
+            isVariadic: false,
+            isNoreturn: false,
+          },
+        }
+        let irefs = List<Bytes>.asSlice(&tmpl.internalRefs)
+        let mut iri = usize.ZERO
+        while iri < irefs.length {
+          if let Option<u32>.Some { value: symId } = findIdentId(idents, Bytes.asSlice(&irefs[iri])) {
+            run List<InternalRefRecord>.append(
+              &mut stub.internalRefs,
+              InternalRefRecord { name: symId, fileDeclId: NO_DECL, span: fDecl.span },
+            )
+          }
+          iri = iri + usize.ONE
+        }
+        run List<TypedBody>.append(&mut bodies, move stub)
+      }
+      BodyLookupResult.Miss => {
+        run List<u32>.append(&mut cacheHitIdx, u32.MAX)
+        let tb = run Stmt.parseFunctionBody(
+          List<u32>.asSlice(&unit.chunks),
+          &bodyRecs[bi],
+          fDecl,
+          &parsed.scope,
+          mode,
+          target,
+          hosted,
+          &mut declSess.*,
+          chunkPool,
+          embedPool,
+          idents,
+        )
+        bodyErrors = bodyErrors + tb.errorCount
+        run List<TypedBody>.append(&mut bodies, move tb)
+      }
+    }
+    bi = bi + usize.ONE
+  }
+
+  let plan = run Rec.reconcileUnit(
+    &parsed.typed,
+    List<TypedBody>.asSlice(&bodies),
+    &declSess.types,
+    idents,
+    target,
+    mode,
+  )
+  run appendBodyAndReconcileDiags(
+    &mut allDiags,
+    unit,
+    List<TypedBody>.asSlice(&bodies),
+    List<ReconcileDiag>.asSlice(&plan.diags),
+    policy,
+  )
+  if bodyErrors > 0 || plan.errorCount > 0 {
+    return CompiledUnit {
+      hasErrors: true,
+      errorDetail: move errorDetail,
+      diagnostics: move allDiags,
+      a64Fragment: move a64Frag,
+      x86Fragment: move x86Frag,
+      localSymbols: move localSymbols,
+      declChunksReplayed: parsed.declChunksReplayed,
+      declChunksRun: parsed.declChunksRun,
+    }
+  }
+
+  // Lower file-scope data objects (explicit definitions + resolved tentative definitions).
+  let mut auxObjects = List<CDataObject>.make()
+  let objSpecs = List<EmitObjectSpec>.asSlice(&plan.objects)
+  let mut oi = usize.ZERO
+  while oi < objSpecs.length {
+    let os = &objSpecs[oi]
+    let d = decls[os.declIndex]
+    let cObj = run LD.lowerFileObject(
+      Bytes.asSlice(&os.linkSymbol),
+      d,
+      os.exported,
+      os.isInternal,
+      os.isTentativeZero,
+      &parsed.typed,
+      &declSess.*,
+      embedPool,
+      target,
+      &mut auxObjects,
+    )
+    if os.isInternal {
+      run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&os.linkSymbol))
+    }
+    if isAarch64 {
+      run List<A64Object>.append(&mut a64Frag.objects, run LD.toAArch64Object(&cObj))
+    } else if isX86Linux {
+      run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&cObj))
+    }
+    oi = oi + usize.ONE
+  }
+
+  // Emit or replay every reconciled function body!
+  let fnSpecs = List<EmitFunctionSpec>.asSlice(&plan.functions)
+  let bodySlice = List<TypedBody>.asSlice(&bodies)
+  let hitSlice = List<u32>.asSlice(&cacheHitIdx)
+  let keySlice = List<BodyCacheKey>.asSlice(&bodyKeys)
+  let skipped = Skipped.none()
+  let mut emitFailed = false
+
+  let mut fi = usize.ZERO
+  while fi < fnSpecs.length {
+    let fs = &fnSpecs[fi]
+    let bIdx = fs.bodyIndex
+    if fs.binding == SymbolBinding.Local {
+      run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&fs.linkSymbol))
+    }
+    if fs.binding != SymbolBinding.InlineOnly {
+      let hit = hitSlice[bIdx]
+      if hit != u32.MAX {
+        // Cache HIT: decode cached per-body fragment with ZERO SSA lowering or codegen!
+        let tmpl = bodyCache.templateAt(hit)
+        let locDatas = List<LocalDataTemplate>.asSlice(&tmpl.localData)
+        let mut ldi = usize.ZERO
+        while ldi < locDatas.length {
+          run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&locDatas[ldi].stem))
+          ldi = ldi + usize.ONE
+        }
+        if isAarch64 {
+          let cachedFrag = run decodeA64(Bytes.asSlice(&tmpl.codeBytes))
+          run appendA64Fragment(&mut a64Frag, move cachedFrag)
+        } else if isX86Linux {
+          let cachedFrag = run decodeX86(Bytes.asSlice(&tmpl.codeBytes))
+          run appendX86Fragment(&mut x86Frag, move cachedFrag)
+        }
+      } else {
+        // Cache MISS: lower body -> verify -> SSA pipeline -> target emit -> store in BodyCache!
+        let mut lowered = run LS.lowerFunctionBody(
+          Bytes.asSlice(&fs.linkSymbol),
+          &bodySlice[bIdx],
+          decls,
+          mode,
+          target,
+          &declSess.*,
+          embedPool,
+          idents,
+        )
+        run SsaVerification.verify(&lowered.function, b"c-lower")
+        run SsaPipeline.prepare(&mut lowered.function, optLevel, &skipped, isAarch64, false)
+
+        let mut singleA64 = A64Fragment.make()
+        let mut singleX86 = X86Fragment.make()
+        let mut localDataTemplates = List<LocalDataTemplate>.make()
+
+        if isAarch64 {
+          let emitRes = run Effect.result(
+            AArch64Emit.emit(
+              &lowered.function,
+              Bytes.asSlice(&fs.linkSymbol),
+              Bytes.asSlice(&fs.exportedSymbol),
+            ),
+          )
+          match move emitRes {
+            Result<A64Function, A64Unsupported | OutOfMemoryError>.Success { value: emitted } => {
+              run List<A64Function>.append(&mut singleA64.functions, move emitted)
+            }
+            Result<A64Function, A64Unsupported | OutOfMemoryError>.Failure { error } => match move error {
+              A64Unsupported u => {
+                emitFailed = true
+                run Bytes.append(&mut errorDetail, b"silk cc: aarch64 direct emit unsupported: ")
+                run Bytes.append(&mut errorDetail, Bytes.asSlice(&u.detail))
+                run Bytes.append(&mut errorDetail, b"\n")
+              }
+              OutOfMemoryError oom => { fail move oom }
+            }
+          }
+        } else if isX86Linux {
+          let emitRes = run Effect.result(
+            X86Emit.emit(
+              &lowered.function,
+              Bytes.asSlice(&fs.linkSymbol),
+              Bytes.asSlice(&fs.exportedSymbol),
+              optLevel,
+            ),
+          )
+          match move emitRes {
+            Result<X86Function, X86Unsupported | OutOfMemoryError>.Success { value: emitted } => {
+              run List<X86Function>.append(&mut singleX86.functions, move emitted)
+            }
+            Result<X86Function, X86Unsupported | OutOfMemoryError>.Failure { error } => match move error {
+              X86Unsupported u => {
+                emitFailed = true
+                run Bytes.append(&mut errorDetail, b"silk cc: x86_64 direct emit unsupported: ")
+                run Bytes.append(&mut errorDetail, Bytes.asSlice(&u.detail))
+                run Bytes.append(&mut errorDetail, b"\n")
+              }
+              OutOfMemoryError oom => { fail move oom }
+            }
+          }
+        } else {
+          emitFailed = true
+          run Bytes.append(&mut errorDetail, b"silk cc: direct M4 codegen currently supports aarch64-apple-darwin and x86_64-unknown-linux-gnu\n")
+        }
+
+        if !emitFailed {
+          let locObjs = List<CDataObject>.asSlice(&lowered.localObjects)
+          let mut li = usize.ZERO
+          while li < locObjs.length {
+            let symBytes = Bytes.asSlice(&locObjs[li].data.symbol)
+            run addUniqueLocal(&mut localSymbols, symBytes)
+            run List<LocalDataTemplate>.append(
+              &mut localDataTemplates,
+              LocalDataTemplate {
+                slotId: usize.toU32(li),
+                kind: LocalDataKind.StaticLocal,
+                stem: run Bytes.copy(symBytes),
+                bytes: Bytes.make(),
+                align: u64.toU32(locObjs[li].data.alignment),
+                isReadOnly: locObjs[li].data.readonly,
+                isZeroFill: locObjs[li].isZeroFill,
+                isThreadLocal: locObjs[li].data.local,
+                pointers: List<LocalDataPointerTemplate>.make(),
+              },
+            )
+            if isAarch64 {
+              run List<A64Object>.append(&mut singleA64.objects, run LD.toAArch64Object(&locObjs[li]))
+            } else if isX86Linux {
+              run List<X86DataObject>.append(&mut singleX86.objects, run LD.toX86Object(&locObjs[li]))
+            }
+            li = li + usize.ONE
+          }
+
+          let encodedBody = if isAarch64 {
+            run singleA64.encode()
+          } else {
+            run singleX86.encode()
+          }
+
+          // Record external reads & reconciliation facts in BodyCacheStore!
+          let reads = run collectBodyReads(&bodySlice[bIdx], &bodyRecs[bIdx], &parsed.scope, &declSess.types, idents)
+          let mut intRefNames = List<Bytes>.make()
+          let irSlice = List<InternalRefRecord>.asSlice(&bodySlice[bIdx].internalRefs)
+          let mut iri = usize.ZERO
+          while iri < irSlice.length {
+            run List<Bytes>.append(&mut intRefNames, run Bytes.copy(idents.spelling(irSlice[iri].name)))
+            iri = iri + usize.ONE
+          }
+          let facts = BodyReconcileFacts {
+            funcName: run Bytes.copy(Bytes.asSlice(&fs.linkSymbol)),
+            isInline: decls[u32.toUsize(bodyRecs[bIdx].declId)].isInline,
+            hasStaticStorage: fs.binding == SymbolBinding.Local,
+            hasExternDecl: fs.binding == SymbolBinding.External,
+            addressTaken: false,
+            usesModifiableStaticLocal: bodySlice[bIdx].reconcileFacts.definesModifiableStaticLocal,
+            usesInternalLinkageRef: irSlice.length > usize.ZERO,
+            blockExternDecls: List<BlockExternFact>.make(),
+          }
+          let tmpl = FragmentTemplate {
+            codeBytes: move encodedBody,
+            relocs: List<TemplateReloc>.make(),
+            localData: move localDataTemplates,
+            undefinedRefs: List<Bytes>.make(),
+            internalRefs: move intRefNames,
+            diagnostics: List<StoredDiagnostic>.make(),
+            debugRows: List<TemplateDebugRow>.make(),
+            reconcileFacts: move facts,
+            templateDigest: ContentHash { high: 0, low: 0 },
+          }
+          drop run bodyCache.recordCompiled(keySlice[bIdx], move reads, move tmpl)
+
+          if isAarch64 {
+            run appendA64Fragment(&mut a64Frag, move singleA64)
+          } else if isX86Linux {
+            run appendX86Fragment(&mut x86Frag, move singleX86)
+          }
+        }
+      }
+    }
+    fi = fi + usize.ONE
+  }
+
+  // Append deduplicated file-scope auxiliary string objects.
+  let auxSlice = List<CDataObject>.asSlice(&auxObjects)
+  let mut ai = usize.ZERO
+  while ai < auxSlice.length {
+    run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&auxSlice[ai].data.symbol))
+    if isAarch64 {
+      run List<A64Object>.append(&mut a64Frag.objects, run LD.toAArch64Object(&auxSlice[ai]))
+    } else if isX86Linux {
+      run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&auxSlice[ai]))
+    }
+    ai = ai + usize.ONE
+  }
+
+  return CompiledUnit {
+    hasErrors: emitFailed,
+    errorDetail: move errorDetail,
+    diagnostics: move allDiags,
+    a64Fragment: move a64Frag,
+    x86Fragment: move x86Frag,
+    localSymbols: move localSymbols,
+    declChunksReplayed: parsed.declChunksReplayed,
+    declChunksRun: parsed.declChunksRun,
+  }
+}
+
+/// Packs one compiled unit's fragment into a target relocatable object file (`.o`), embedding
+/// 128-bit division helpers as TU-local functions if referenced by the unit.
+pub effect fn packRelocatableObject(
+  compiled: &mut CompiledUnit,
+  target: &CTarget,
+) -> Result<Bytes, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tid = target.id()
+  if tid == Id.Aarch64AppleDarwin {
+    if a64FragNeedsInt128Helpers(&compiled.a64Fragment) {
+      run AArch64Helpers.appendAll(&mut compiled.a64Fragment.functions)
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_udivti3")
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_umodti3")
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_divti3")
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_modti3")
+    }
+    let res = run Effect.result(
+      AArch64MachOObject.packFragmentWithLocals(
+        &compiled.a64Fragment,
+        DARWIN_DEPLOY_VER,
+        List<Bytes>.asSlice(&compiled.localSymbols),
+      ),
+    )
+    return match move res {
+      Result<Bytes, A64Unsupported | OutOfMemoryError>.Success { value } => Result<Bytes, Bytes>.succeed(move value)
+      Result<Bytes, A64Unsupported | OutOfMemoryError>.Failure { error } => match move error {
+        A64Unsupported u => Result<Bytes, Bytes>.failResult(move u.detail)
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+  if tid == Id.X8664UnknownLinuxGnu {
+    if x86FragNeedsInt128Helpers(&compiled.x86Fragment) {
+      run X86Helpers.appendAll(&mut compiled.x86Fragment.functions)
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_udivti3")
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_umodti3")
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_divti3")
+      run addUniqueLocal(&mut compiled.localSymbols, b"__silk_modti3")
+    }
+    let res = run Effect.result(
+      X86ElfObject.packFragmentWithLocals(
+        &compiled.x86Fragment,
+        List<Bytes>.asSlice(&compiled.localSymbols),
+      ),
+    )
+    return match move res {
+      Result<Bytes, X86Unsupported | OutOfMemoryError>.Success { value } => Result<Bytes, Bytes>.succeed(move value)
+      Result<Bytes, X86Unsupported | OutOfMemoryError>.Failure { error } => match move error {
+        X86Unsupported u => Result<Bytes, Bytes>.failResult(move u.detail)
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+  return Result<Bytes, Bytes>.failResult(run Bytes.copy(b"unsupported object target"))
+}
+
+/// Links one or more compiled AArch64 translation units directly into a signed macOS ARM64
+/// executable via `driver.MachOLink.link`, appending 128-bit division helpers if needed.
+pub effect fn linkA64Executable(
+  units: &mut [CompiledUnit],
+) -> Result<Bytes, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut merged = A64Fragment.make()
+  let multiTu = units.length > usize.ONE
+  let mut i = usize.ZERO
+  while i < units.length {
+    if multiTu {
+      run qualifyA64LocalSymbols(
+        &mut units[i].a64Fragment,
+        List<Bytes>.asSlice(&units[i].localSymbols),
+        i,
+      )
+    }
+    let enc = run units[i].a64Fragment.encode()
+    let dec = run decodeA64(Bytes.asSlice(&enc))
+    run appendA64Fragment(&mut merged, move dec)
+    i = i + usize.ONE
+  }
+  if a64FragNeedsInt128Helpers(&merged) {
+    run AArch64Helpers.appendAll(&mut merged.functions)
+  }
+  let encoded = run merged.encode()
+  let res = run Effect.result(MachOLink.link(Bytes.asSlice(&encoded)))
+  return match move res {
+    Result<Bytes, LinkError | OutOfMemoryError>.Success { value } => Result<Bytes, Bytes>.succeed(move value)
+    Result<Bytes, LinkError | OutOfMemoryError>.Failure { error } => match move error {
+      LinkError le => Result<Bytes, Bytes>.failResult(move le.detail)
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+/// Marks `outPath` executable (`chmod 0755`) after writing a linked native binary.
+pub effect fn makeBinaryExecutable(pathBytes: &[u8]) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  match move run Effect.result(Path.fromBytes(pathBytes)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+      return run HostRename.makeExecutable(&p)
+    }
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return false }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
