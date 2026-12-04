@@ -1,0 +1,1078 @@
+//! §4.5 Project Session (`silk cc --project compile_commands.json`) over `silk.concurrency.thread_pool`.
+//!
+//! Compiles an entire C compilation database (`CompileDb`) in one process across one shared
+//! work-stealing [`ThreadPool`] (`-j N` / `--jobs N`):
+//! - Single-worker mode (`-j 1`): shares one `PpSession`, `DeclSession`, `BodyCacheStore`, and
+//!   mapped `PersistCache` in memory across every translation unit.
+//! - Multi-worker mode (`-j N`, `N > 1`): dispatches independent unit fibers across `N` OS threads
+//!   backed by read-only mapped `DiskCache` segments (`MappedFile`), joining in deterministic
+//!   entry order `0..M-1`.
+//! - When `-o <exe>` is given, links all units' fragments incrementally via
+//!   `MachOIncremental.linkOrPatchNative` (macOS ARM64) or `ElfIncremental.linkOrPatchPlain`
+//!   (Linux x86-64), patching changed functions in place!
+
+import backend.AArch64Object { Fragment as A64Fragment, decode as decodeA64 }
+import backend.X86Object { Fragment as X86Fragment, decode as decodeX86 }
+import driver.ElfIncremental { IncrementalResult as ElfIncrementalResult }
+import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
+import c.BodyCache { BodyCacheStore }
+import c.CompileDb { CompileDb, CompileDbError, CompileEntry }
+import c.CompileUnit as CU { CompiledUnit, OptOutputs, UnitCodegenConfig }
+import c.DeclCache as DC
+import c.Diag { ResolvedDiagnostic, Severity, WarningPolicy }
+import c.DiskCache { Key128, RetentionPolicy }
+import c.Options { CcAction, CcBackend, CcOptLevel, CcOptions, IncludeDir, IncludeDirKind, InvalidCcOption, MacroArg }
+import c.Parser { DeclSession }
+import c.PersistCache { CachedUnitFragment, PersistCache, makeNoOpBuildKey }
+import c.Predefs as Predefs { PpMode }
+import c.Preprocessor as PP { LoadedFile, PpSession, SearchPaths }
+import driver.NativeLinkInput { Linkage as NativeLinkage, NativeLinkInput }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id as TargetId, Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { SpawnError }
+import silk.concurrency.thread_pool { Pool, PoolFiber, ThreadPool }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.system.child_process { ChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+
+/// Outcome of running a `--project compile_commands.json` session.
+pub struct ProjectOutcome {
+  pub status: i32,
+  pub errors: Bytes,
+  pub unitsCompiled: usize,
+  pub unitsNoOp: usize,
+}
+
+/// One resolved unit job handed to a project-session worker fiber.
+struct ProjectUnitJob {
+  index: usize,
+  directory: Bytes,
+  sourcePath: Bytes,
+  outputPath: Bytes,
+  args: List<Bytes>,
+  targetId: TargetId,
+  emitFragment: bool,
+  noDiskCache: bool,
+  cacheDir: Bytes,
+  exeDir: Bytes,
+}
+
+impl Transferable for ProjectUnitJob {}
+
+/// Deterministic per-unit result returned from a project-session worker fiber.
+struct ProjectUnitResult {
+  index: usize,
+  ok: bool,
+  wasNoOp: bool,
+  errors: Bytes,
+  encodedA64: Bytes,
+  encodedX86: Bytes,
+  localSymbols: List<Bytes>,
+  cacheKey: Key128,
+  isTimeDependent: bool,
+  watchedPaths: List<Bytes>,
+  outputPath: Bytes,
+  objBytes: Bytes,
+}
+
+impl Transferable for ProjectUnitResult {}
+
+fn failUnitResult(index: usize, errors: Bytes) -> ProjectUnitResult {
+  return ProjectUnitResult {
+    index: index,
+    ok: false,
+    wasNoOp: false,
+    errors: move errors,
+    encodedA64: Bytes.make(),
+    encodedX86: Bytes.make(),
+    localSymbols: List<Bytes>.make(),
+    cacheKey: Key128 { high: 0, low: 0 },
+    isTimeDependent: true,
+    watchedPaths: List<Bytes>.make(),
+    outputPath: Bytes.make(),
+    objBytes: Bytes.make(),
+  }
+}
+
+struct WorkerBatchSpec {
+  targetId: TargetId,
+  noDiskCache: bool,
+  cacheDir: Bytes,
+  items: List<ProjectUnitJob>,
+}
+
+impl Transferable for WorkerBatchSpec {}
+
+struct WorkerPoolInput {
+  batches: List<WorkerBatchSpec>,
+  totalJobs: usize,
+}
+
+impl Transferable for WorkerPoolInput {}
+
+struct ResultBatch {
+  items: List<ProjectUnitResult>,
+}
+
+impl Transferable for ResultBatch {}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn baseName(path: &[u8]) -> &[u8] {
+  let mut lastSlash = usize.MAX
+  let mut i = usize.ZERO
+  while i < path.length {
+    if path[i] == 47 { lastSlash = i }
+    i = i + usize.ONE
+  }
+  if lastSlash == usize.MAX { return path }
+  return Slice.view<u8>(path, lastSlash + usize.ONE, path.length - lastSlash - usize.ONE)
+}
+
+fn dirName(path: &[u8]) -> &[u8] {
+  let mut lastSlash = usize.MAX
+  let mut i = usize.ZERO
+  while i < path.length {
+    if path[i] == 47 { lastSlash = i }
+    i = i + usize.ONE
+  }
+  if lastSlash == usize.MAX { return b"." }
+  if lastSlash == usize.ZERO { return b"/" }
+  return Slice.view<u8>(path, usize.ZERO, lastSlash)
+}
+
+fn defaultObjStem(inputPath: &[u8]) -> &[u8] {
+  let base = baseName(inputPath)
+  let mut dot = usize.MAX
+  let mut i = usize.ZERO
+  while i < base.length {
+    if base[i] == 46 { dot = i }
+    i = i + usize.ONE
+  }
+  if dot != usize.MAX && dot > usize.ZERO {
+    return Slice.view<u8>(base, usize.ZERO, dot)
+  }
+  return base
+}
+
+effect fn joinPath(dir: &[u8], rel: &[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  if rel.length > usize.ZERO && rel[0] == 47 {
+    return run Bytes.copy(rel)
+  }
+  let mut out = run Bytes.copy(dir)
+  if Bytes.length(&out) > usize.ZERO && Bytes.asSlice(&out)[Bytes.length(&out) - usize.ONE] != 47 {
+    run Bytes.append(&mut out, b"/")
+  }
+  run Bytes.append(&mut out, rel)
+  return move out
+}
+
+effect fn appendMacroDirective(out: &mut Bytes, isDefine: bool, spec: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if isDefine {
+    run Bytes.append(&mut out.*, b"#define ")
+    let mut eqPos = usize.MAX
+    let mut i = usize.ZERO
+    while i < spec.length {
+      if spec[i] == 61 {
+        eqPos = i
+        break
+      }
+      i = i + usize.ONE
+    }
+    if eqPos == usize.MAX {
+      run Bytes.append(&mut out.*, spec)
+      run Bytes.append(&mut out.*, b" 1\n")
+    } else {
+      run Bytes.append(&mut out.*, Slice.view<u8>(spec, usize.ZERO, eqPos))
+      run Bytes.append(&mut out.*, b" ")
+      run Bytes.append(&mut out.*, Slice.view<u8>(spec, eqPos + usize.ONE, spec.length - eqPos - usize.ONE))
+      run Bytes.append(&mut out.*, b"\n")
+    }
+  } else {
+    run Bytes.append(&mut out.*, b"#undef ")
+    run Bytes.append(&mut out.*, spec)
+    run Bytes.append(&mut out.*, b"\n")
+  }
+  return ()
+}
+
+/// Strips the leading compiler executable (`argv[0]`, plus optional `cc` subcommand) from a
+/// `compile_commands.json` argument vector.
+effect fn stripCompilerPrefix(rawArgs: &[Bytes], topOpts: &CcOptions) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  let mut i = usize.ZERO
+  if rawArgs.length > usize.ZERO {
+    let first = Bytes.asSlice(&rawArgs[0])
+    if first.length == usize.ZERO || first[0] != 45 {
+      i = usize.ONE
+      if i < rawArgs.length && sameBytes(Bytes.asSlice(&rawArgs[i]), b"cc") {
+        i = i + usize.ONE
+      }
+    }
+  }
+  while i < rawArgs.length {
+    let a = Bytes.asSlice(&rawArgs[i])
+    // Ignore flags commonly injected by CMake/Make that don't affect silk cc parsing.
+    if sameBytes(a, b"-pipe") || sameBytes(a, b"-MMD") || sameBytes(a, b"-MD") {
+      i = i + usize.ONE
+      continue
+    }
+    if sameBytes(a, b"-MF") || sameBytes(a, b"-MT") || sameBytes(a, b"-MQ") {
+      i = i + 2
+      continue
+    }
+    run List<Bytes>.append(&mut out, run Bytes.copy(a))
+    i = i + usize.ONE
+  }
+  if let Option<Bytes>.Some { value: t } = &topOpts.targetTriple {
+    run List<Bytes>.append(&mut out, run Bytes.copy(b"--target"))
+    run List<Bytes>.append(&mut out, run Bytes.copy(Bytes.asSlice(&t)))
+  }
+  if topOpts.optLevel != CcOptLevel.O0 {
+    let flag: &[u8] = match topOpts.optLevel {
+      CcOptLevel.O0 => b"-O0"
+      CcOptLevel.O1 => b"-O1"
+      CcOptLevel.O2 => b"-O2"
+      CcOptLevel.O3 => b"-O3"
+      CcOptLevel.Os => b"-Os"
+      CcOptLevel.Oz => b"-Oz"
+      CcOptLevel.Og => b"-Og"
+    }
+    run List<Bytes>.append(&mut out, run Bytes.copy(flag))
+  }
+  match topOpts.backend {
+    CcBackend.Direct => { run List<Bytes>.append(&mut out, run Bytes.copy(b"--backend=direct")) }
+    CcBackend.Llvm => { run List<Bytes>.append(&mut out, run Bytes.copy(b"--backend=llvm")) }
+    CcBackend.Auto => {}
+  }
+  return move out
+}
+
+effect fn openPersistFor(noDiskCache: bool, cacheDir: &[u8]) -> PersistCache
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if noDiskCache {
+    return PersistCache.disabled()
+  }
+  if cacheDir.length > usize.ZERO {
+    match move run Effect.result(Path.fromBytes(cacheDir)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        return run PersistCache.openAt(&p, RetentionPolicy.default())
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return PersistCache.disabled() }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+  return run PersistCache.openDefault()
+}
+
+effect fn collectWatchedPaths(
+  sources: &List<LoadedFile>,
+  paths: &SearchPaths,
+  extraInput: &[u8],
+) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  if extraInput.length > usize.ZERO {
+    run List<Bytes>.append(&mut out, run Bytes.copy(extraInput))
+  }
+  let fs = List<LoadedFile>.asSlice(sources)
+  let mut i = usize.ZERO
+  while i < fs.length {
+    run List<Bytes>.append(&mut out, run Bytes.copy(Bytes.asSlice(&fs[i].path)))
+    i = i + usize.ONE
+  }
+  let ds = List<Bytes>.asSlice(&paths.dirs)
+  i = usize.ZERO
+  while i < ds.length {
+    run List<Bytes>.append(&mut out, run Bytes.copy(Bytes.asSlice(&ds[i])))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn compileOneUnitCore(
+  job: &ProjectUnitJob,
+  session: &mut PpSession,
+  declSession: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  flushPersist: bool,
+) -> ProjectUnitResult
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let parsedRes = run Effect.result(CcOptions.parse(List<Bytes>.asSlice(&job.args)))
+  let opts = match move parsedRes {
+    Result<CcOptions, InvalidCcOption | OutOfMemoryError>.Success { value } => move value
+    Result<CcOptions, InvalidCcOption | OutOfMemoryError>.Failure { error } => match move error {
+      InvalidCcOption inv => {
+        let mut msg = run Bytes.copy(b"silk cc --project: ")
+        run Bytes.append(&mut msg, Bytes.asSlice(&inv.reason))
+        run Bytes.append(&mut msg, b"\n")
+        return failUnitResult(job.index, move msg)
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let resolvedTarget = match &opts.targetTriple {
+    Option<Bytes>.Some { value } => match CTarget.resolve(Bytes.asSlice(&value)) {
+      Option<CTarget>.Some { value: ct } => ct
+      Option<CTarget>.None => CTarget.forTarget(Target.forId(job.targetId))
+    }
+    Option<Bytes>.None => CTarget.forTarget(Target.forId(job.targetId))
+  }
+  let hosted = Option<bool>.unwrapOr(opts.hosted, true)
+  let ppMode = PpMode.fromTarget(opts.mode, &resolvedTarget, hosted)
+  let policy = run WarningPolicy.fromOptions(&opts)
+  let optLevel = CU.ssaOptLevel(opts.optLevel)
+  let unitCfg = UnitCodegenConfig.forLevel(optLevel)
+  let workingDir = Bytes.asSlice(&job.directory)
+  let srcPath = Bytes.asSlice(&job.sourcePath)
+  let outPath = Bytes.asSlice(&job.outputPath)
+  let exeDir = Bytes.asSlice(&job.exeDir)
+
+  let mut paths = SearchPaths.make()
+  let incSlice = List<IncludeDir>.asSlice(&opts.includeDirs)
+  let mut ii = usize.ZERO
+  while ii < incSlice.length {
+    let dir = &incSlice[ii]
+    let absDir = run joinPath(workingDir, Bytes.asSlice(&dir.path))
+    match dir.kind {
+      IncludeDirKind.Quote => { run SearchPaths.addQuoteDir(&mut paths, Bytes.asSlice(&absDir)) }
+      IncludeDirKind.User => { run SearchPaths.addDir(&mut paths, Bytes.asSlice(&absDir)) }
+      IncludeDirKind.System => { run SearchPaths.addSystemDir(&mut paths, Bytes.asSlice(&absDir)) }
+    }
+    ii = ii + usize.ONE
+  }
+  if !opts.noStdInc {
+    run CU.addBuiltinHeaderDirs(&mut paths, workingDir)
+    run CU.addBuiltinHeaderDirs(&mut paths, dirName(srcPath))
+    if exeDir.length > usize.ZERO {
+      run CU.addBuiltinHeaderDirs(&mut paths, exeDir)
+    }
+    if let Option<Bytes>.Some { value: sysroot } = &opts.sysroot {
+      let absSys = run joinPath(workingDir, Bytes.asSlice(&sysroot))
+      let sysInc = run joinPath(Bytes.asSlice(&absSys), b"usr/include")
+      run SearchPaths.addSystemDir(&mut paths, Bytes.asSlice(&sysInc))
+    } else {
+      run CU.addDefaultSdkIncludeDirs(&mut paths, &resolvedTarget, hosted)
+    }
+  }
+
+  let mut predefs = run Predefs.generateStandardPredefs(&ppMode)
+  if opts.usePthread {
+    run appendMacroDirective(&mut predefs, true, b"_REENTRANT=1")
+  }
+  let macroSlice = List<MacroArg>.asSlice(&opts.macroArgs)
+  let mut mi = usize.ZERO
+  while mi < macroSlice.length {
+    run appendMacroDirective(&mut predefs, macroSlice[mi].isDefine, Bytes.asSlice(&macroSlice[mi].spec))
+    mi = mi + usize.ONE
+  }
+
+  let tObj = resolvedTarget.target()
+  let tripleBytes = tObj.name()
+  let modeHash = DC.computeDeclModeHash(opts.mode, tripleBytes, ContentHash { high: if hosted { 1 } else { 0 }, low: 0 })
+
+  // Fast batch-`stat` no-op / cached-fragment check for both `-c` and linked `-o` project units!
+  let mut cacheKey = Key128 { high: 0, low: 0 }
+  if PersistCache.isEnabled(&session.sources.persist) {
+    let inArr: [Bytes; 1] = [run Bytes.copy(srcPath)]
+    if job.emitFragment {
+      let emptyOut: [Bytes; 0] = []
+      cacheKey = run makeNoOpBuildKey(
+        3,
+        tripleBytes,
+        0,
+        0,
+        modeHash,
+        ContentHash.of(Bytes.asSlice(&predefs)),
+        paths.digest,
+        &inArr,
+        &emptyOut,
+      )
+      if let Option<CachedUnitFragment>.Some { value: cached } = move run PersistCache.tryLoadUnitFragment(&mut session.sources.persist, cacheKey) {
+        return ProjectUnitResult {
+          index: job.index,
+          ok: true,
+          wasNoOp: true,
+          errors: move cached.stderrBytes,
+          encodedA64: move cached.encodedA64,
+          encodedX86: move cached.encodedX86,
+          localSymbols: move cached.localSymbols,
+          cacheKey: cacheKey,
+          isTimeDependent: false,
+          watchedPaths: List<Bytes>.make(),
+          outputPath: Bytes.make(),
+          objBytes: Bytes.make(),
+        }
+      }
+    } else {
+      let outArr: [Bytes; 1] = [run Bytes.copy(outPath)]
+      cacheKey = run makeNoOpBuildKey(
+        1,
+        tripleBytes,
+        0,
+        0,
+        modeHash,
+        ContentHash.of(Bytes.asSlice(&predefs)),
+        paths.digest,
+        &inArr,
+        &outArr,
+      )
+      if let Option<Bytes>.Some { value: cachedErr } = move run PersistCache.tryNoOpHit(&mut session.sources.persist, cacheKey) {
+        return ProjectUnitResult {
+          index: job.index,
+          ok: true,
+          wasNoOp: true,
+          errors: move cachedErr,
+          encodedA64: Bytes.make(),
+          encodedX86: Bytes.make(),
+          localSymbols: List<Bytes>.make(),
+          cacheKey: cacheKey,
+          isTimeDependent: false,
+          watchedPaths: List<Bytes>.make(),
+          outputPath: Bytes.make(),
+          objBytes: Bytes.make(),
+        }
+      }
+    }
+  }
+
+  let mut absForced = List<Bytes>.make()
+  let rawForced = List<Bytes>.asSlice(&opts.forcedIncludes)
+  let mut fi = usize.ZERO
+  while fi < rawForced.length {
+    run List<Bytes>.append(&mut absForced, run joinPath(workingDir, Bytes.asSlice(&rawForced[fi])))
+    fi = fi + usize.ONE
+  }
+
+  let unit = run PP.preprocessUnitWithIncludes(
+    &mut session.*,
+    &paths,
+    Bytes.asSlice(&predefs),
+    List<Bytes>.asSlice(&absForced),
+    srcPath,
+  )
+  let mut errOut = Bytes.make()
+  let mut hasErrors = unit.errorCount > 0
+  let mut dummyP = List<ResolvedDiagnostic>.make()
+  let mut compiled = run CU.compileUnitWithPersist(
+    &unit,
+    opts.mode,
+    &resolvedTarget,
+    hosted,
+    &unitCfg,
+    modeHash,
+    &mut declSession.*,
+    &mut bodyCache.*,
+    &mut session.sources.persist,
+    &session.chunkPool,
+    &session.embedPool,
+    &session.idents,
+    &policy,
+    &mut dummyP,
+  )
+  if compiled.hasErrors {
+    hasErrors = true
+    run Bytes.append(&mut errOut, Bytes.asSlice(&compiled.errorDetail))
+  }
+  let diagSlice = List<ResolvedDiagnostic>.asSlice(&compiled.diagnostics)
+  let mut di = usize.ZERO
+  while di < diagSlice.length {
+    if diagSlice[di].severity == Severity.Error {
+      hasErrors = true
+      run Bytes.append(&mut errOut, Bytes.asSlice(&diagSlice[di].message))
+      run Bytes.append(&mut errOut, b"\n")
+    }
+    di = di + usize.ONE
+  }
+  if hasErrors {
+    return failUnitResult(job.index, move errOut)
+  }
+
+  let watched = if !job.noDiskCache && !unit.isTimeDependent {
+    run collectWatchedPaths(&session.sources.files, &paths, srcPath)
+  } else {
+    List<Bytes>.make()
+  }
+
+  if job.emitFragment {
+    let encA64 = if resolvedTarget.id() == TargetId.Aarch64AppleDarwin {
+      run compiled.a64Fragment.encode()
+    } else {
+      Bytes.make()
+    }
+    let encX86 = if resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu {
+      run compiled.x86Fragment.encode()
+    } else {
+      Bytes.make()
+    }
+    if flushPersist && PersistCache.isEnabled(&session.sources.persist) && !unit.isTimeDependent {
+      run PersistCache.recordUnitFragment(
+        &mut session.sources.persist,
+        cacheKey,
+        unit.isTimeDependent,
+        List<Bytes>.asSlice(&watched),
+        Bytes.asSlice(&encA64),
+        Bytes.asSlice(&encX86),
+        List<Bytes>.asSlice(&compiled.localSymbols),
+        Bytes.asSlice(&errOut),
+      )
+    }
+    return ProjectUnitResult {
+      index: job.index,
+      ok: true,
+      wasNoOp: false,
+      errors: move errOut,
+      encodedA64: move encA64,
+      encodedX86: move encX86,
+      localSymbols: move compiled.localSymbols,
+      cacheKey: cacheKey,
+      isTimeDependent: unit.isTimeDependent,
+      watchedPaths: move watched,
+      outputPath: Bytes.make(),
+      objBytes: Bytes.make(),
+    }
+  }
+
+  let objBytes = match move run CU.packRelocatableObject(&mut compiled, &resolvedTarget) {
+    Result<Bytes, Bytes>.Success { value } => move value
+    Result<Bytes, Bytes>.Failure { error } => {
+      run Bytes.append(&mut errOut, b"silk cc --project: object emission failed: ")
+      run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+      run Bytes.append(&mut errOut, b"\n")
+      return failUnitResult(job.index, move errOut)
+    }
+  }
+
+  if outPath.length > usize.ZERO && !sameBytes(outPath, b"/dev/null") {
+    match move run Effect.result(Path.fromBytes(outPath)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: outP } => {
+        if let Option<Path>.Some { value: parent } = move run Path.parent(&outP) {
+          drop run Effect.result(FileSystem.createDirectoriesRecursively(&parent))
+        }
+        if let Result<(), FileError>.Failure { .. } = move run Effect.result(FileSystem.writeFile(&outP, Bytes.asSlice(&objBytes))) {
+          run Bytes.append(&mut errOut, b"silk cc --project: failed to write object `")
+          run Bytes.append(&mut errOut, outPath)
+          run Bytes.append(&mut errOut, b"`\n")
+          return failUnitResult(job.index, move errOut)
+        }
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {
+          return failUnitResult(job.index, run Bytes.copy(b"silk cc --project: invalid output object path\n"))
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+
+  if flushPersist && PersistCache.isEnabled(&session.sources.persist) && !unit.isTimeDependent {
+    let outArr: [Bytes; 1] = [run Bytes.copy(outPath)]
+    let artArr: [Bytes; 1] = [run Bytes.copy(Bytes.asSlice(&objBytes))]
+    run PersistCache.recordNoOpBuild(
+      &mut session.sources.persist,
+      cacheKey,
+      unit.isTimeDependent,
+      List<Bytes>.asSlice(&watched),
+      &outArr,
+      &artArr,
+      Bytes.asSlice(&errOut),
+    )
+  }
+
+  return ProjectUnitResult {
+    index: job.index,
+    ok: true,
+    wasNoOp: false,
+    errors: move errOut,
+    encodedA64: Bytes.make(),
+    encodedX86: Bytes.make(),
+    localSymbols: List<Bytes>.make(),
+    cacheKey: cacheKey,
+    isTimeDependent: unit.isTimeDependent,
+    watchedPaths: move watched,
+    outputPath: run Bytes.copy(outPath),
+    objBytes: move objBytes,
+  }
+}
+
+/// Executes a batch of project units on one persistent worker fiber, reusing a single `PpSession`,
+/// `DeclSession`, `BodyCacheStore`, and read-only mapped `DiskCache` across all units in its shard!
+effect fn runWorkerBatchFiber(spec: WorkerBatchSpec) -> ResultBatch ! OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut clock = OsMonotonicClock.make()
+  let items = run runWorkerBatchWithSystems(&spec)
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+  return ResultBatch { items: move items }
+}
+
+effect fn runWorkerBatchWithSystems(spec: &WorkerBatchSpec) -> List<ProjectUnitResult>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let defaultCt = CTarget.forTarget(Target.forId(spec.targetId))
+  let ppMode = PpMode.fromTarget(CcOptions.empty().mode, &defaultCt, true)
+  let mut session = run PpSession.makeWithMode(ppMode, false)
+  session.sources.persist = run openPersistFor(spec.noDiskCache, Bytes.asSlice(&spec.cacheDir))
+  let mut declSession = run DeclSession.make(false)
+  let mut bodyCache = run BodyCacheStore.make(false)
+  let jobSlice = List<ProjectUnitJob>.asSlice(&spec.items)
+  let mut out = run List<ProjectUnitResult>.makeWithCapacity(jobSlice.length)
+  let mut i = usize.ZERO
+  while i < jobSlice.length {
+    let r = run compileOneUnitCore(&jobSlice[i], &mut session, &mut declSession, &mut bodyCache, false)
+    run List<ProjectUnitResult>.append(&mut out, move r)
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn forkAndJoinProject(pool: Pool, input: WorkerPoolInput) -> ResultBatch ! OutOfMemoryError | Cancelled {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let results = run forkAndJoinProjectAlloc(move pool, move input.batches, input.totalJobs)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+  return ResultBatch { items: move results }
+}
+
+effect fn forkAndJoinProjectAlloc(
+  pool: Pool,
+  mut batches: List<WorkerBatchSpec>,
+  totalJobs: usize,
+) -> List<ProjectUnitResult>
+  ! OutOfMemoryError | Cancelled
+  ? &mut Allocator {
+  let mut fibers = List<PoolFiber<ResultBatch, OutOfMemoryError>>.make()
+  while List<WorkerBatchSpec>.length(&batches) > usize.ZERO {
+    let b = List<WorkerBatchSpec>.remove(&mut batches, usize.ZERO)
+    let f = run pool.fork(runWorkerBatchFiber(move b))
+    run List<PoolFiber<ResultBatch, OutOfMemoryError>>.append(&mut fibers, move f)
+  }
+  let mut unordered = run List<ProjectUnitResult>.makeWithCapacity(totalJobs)
+  while List<PoolFiber<ResultBatch, OutOfMemoryError>>.length(&fibers) > usize.ZERO {
+    let f = List<PoolFiber<ResultBatch, OutOfMemoryError>>.remove(&mut fibers, usize.ZERO)
+    let mut rb = run f.join()
+    while List<ProjectUnitResult>.length(&rb.items) > usize.ZERO {
+      let r = List<ProjectUnitResult>.remove(&mut rb.items, usize.ZERO)
+      run List<ProjectUnitResult>.append(&mut unordered, move r)
+    }
+  }
+  // Restore deterministic compile_commands.json entry order (0..totalJobs-1).
+  let mut ordered = run List<ProjectUnitResult>.makeWithCapacity(totalJobs)
+  let mut want = usize.ZERO
+  while want < totalJobs {
+    let mut foundIdx = usize.MAX
+    let uSlice = List<ProjectUnitResult>.asSlice(&unordered)
+    let mut ui = usize.ZERO
+    while ui < uSlice.length {
+      if uSlice[ui].index == want {
+        foundIdx = ui
+        break
+      }
+      ui = ui + usize.ONE
+    }
+    if foundIdx != usize.MAX {
+      let r = List<ProjectUnitResult>.remove(&mut unordered, foundIdx)
+      run List<ProjectUnitResult>.append(&mut ordered, move r)
+    }
+    want = want + usize.ONE
+  }
+  return move ordered
+}
+
+/// Runs a `silk cc --project <compile_commands.json>` session (§4.5).
+pub effect fn runProject(
+  opts: &CcOptions,
+  dbPathBytes: &[u8],
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  exeDir: &[u8],
+) -> ProjectOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  let absDb = run joinPath(workingDir, dbPathBytes)
+  let dbPath = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&absDb))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => {
+        return ProjectOutcome {
+          status: 2,
+          errors: run Bytes.copy(b"silk cc --project: invalid database path\n"),
+          unitsCompiled: 0,
+          unitsNoOp: 0,
+        }
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let entriesRes = run Effect.result(CompileDb.load(&dbPath))
+  let entries = match move entriesRes {
+    Result<List<CompileEntry>, CompileDbError | FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<CompileEntry>, CompileDbError | FileError | OutOfMemoryError>.Failure { error } => match move error {
+      CompileDbError ce => {
+        let mut msg = run Bytes.copy(b"silk cc --project: ")
+        run Bytes.append(&mut msg, Bytes.asSlice(&ce.message))
+        run Bytes.append(&mut msg, b"\n")
+        return ProjectOutcome { status: 2, errors: move msg, unitsCompiled: 0, unitsNoOp: 0 }
+      }
+      FileError _ => {
+        let mut msg = run Bytes.copy(b"silk cc --project: cannot read `")
+        run Bytes.append(&mut msg, Bytes.asSlice(&absDb))
+        run Bytes.append(&mut msg, b"`\n")
+        return ProjectOutcome { status: 2, errors: move msg, unitsCompiled: 0, unitsNoOp: 0 }
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let entrySlice = List<CompileEntry>.asSlice(&entries)
+  if entrySlice.length == usize.ZERO {
+    return ProjectOutcome { status: 0, errors: Bytes.make(), unitsCompiled: 0, unitsNoOp: 0 }
+  }
+
+  let linkExe = Option<Bytes>.isSome(&opts.output) && opts.action != CcAction.CompileObject
+  let cacheDirBytes = match &opts.cacheDir {
+    Option<Bytes>.Some { value } => run joinPath(workingDir, Bytes.asSlice(&value))
+    Option<Bytes>.None => Bytes.make()
+  }
+
+  let mut jobs = List<ProjectUnitJob>.make()
+  let mut i = usize.ZERO
+  while i < entrySlice.length {
+    let e = &entrySlice[i]
+    let srcPath = match move run Effect.result(CompileDb.resolveFile(e)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => run Bytes.copy(Path.rawBytes(&value))
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => run joinPath(Bytes.asSlice(&e.directory), Bytes.asSlice(&e.file))
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let outPath = match move run Effect.result(CompileDb.resolveOutput(e)) {
+      Result<Option<Path>, FileError | OutOfMemoryError>.Success { value: optP } => match move optP {
+        Option<Path>.Some { value: p } => run Bytes.copy(Path.rawBytes(&p))
+        Option<Path>.None => {
+          let mut stem = run Bytes.copy(defaultObjStem(Bytes.asSlice(&srcPath)))
+          run Bytes.append(&mut stem, b".o")
+          run joinPath(Bytes.asSlice(&e.directory), Bytes.asSlice(&stem))
+        }
+      }
+      Result<Option<Path>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => Bytes.make()
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let unitArgs = run stripCompilerPrefix(List<Bytes>.asSlice(&e.arguments), opts)
+    run List<ProjectUnitJob>.append(&mut jobs, ProjectUnitJob {
+      index: i,
+      directory: run Bytes.copy(Bytes.asSlice(&e.directory)),
+      sourcePath: move srcPath,
+      outputPath: move outPath,
+      args: move unitArgs,
+      targetId: resolvedTarget.id(),
+      emitFragment: linkExe,
+      noDiskCache: opts.noDiskCache || opts.differential,
+      cacheDir: run Bytes.copy(Bytes.asSlice(&cacheDirBytes)),
+      exeDir: run Bytes.copy(exeDir),
+    })
+    i = i + usize.ONE
+  }
+
+  let workerCount: usize = if opts.jobs > 0 { u32.toUsize(opts.jobs) } else { 4 }
+  let jobCount = List<ProjectUnitJob>.length(&jobs)
+  let mut results = List<ProjectUnitResult>.make()
+
+  if workerCount <= usize.ONE || jobCount <= usize.ONE {
+    // Single-process shared-memory session: one PpSession + DeclSession + BodyCacheStore + PersistCache!
+    let hosted = Option<bool>.unwrapOr(opts.hosted, true)
+    let ppMode = PpMode.fromTarget(opts.mode, resolvedTarget, hosted)
+    let mut session = run PpSession.makeWithMode(ppMode, opts.differential)
+    session.sources.persist = run openPersistFor(opts.noDiskCache || opts.differential, Bytes.asSlice(&cacheDirBytes))
+    let mut declSession = run DeclSession.make(opts.differential)
+    let mut bodyCache = run BodyCacheStore.make(opts.differential)
+    let jobSlice = List<ProjectUnitJob>.asSlice(&jobs)
+    let mut ji = usize.ZERO
+    while ji < jobSlice.length {
+      let r = run compileOneUnitCore(&jobSlice[ji], &mut session, &mut declSession, &mut bodyCache, true)
+      run List<ProjectUnitResult>.append(&mut results, move r)
+      ji = ji + usize.ONE
+    }
+    run PersistCache.flush(&mut session.sources.persist)
+  } else {
+    let effective = if workerCount > jobCount { jobCount } else { workerCount }
+    let mut batches = run List<WorkerBatchSpec>.makeWithCapacity(effective)
+    let mut bi = usize.ZERO
+    while bi < effective {
+      run List<WorkerBatchSpec>.append(&mut batches, WorkerBatchSpec {
+        targetId: resolvedTarget.id(),
+        noDiskCache: opts.noDiskCache || opts.differential,
+        cacheDir: run Bytes.copy(Bytes.asSlice(&cacheDirBytes)),
+        items: List<ProjectUnitJob>.make(),
+      })
+      bi = bi + usize.ONE
+    }
+    let mut ji = usize.ZERO
+    while List<ProjectUnitJob>.length(&jobs) > usize.ZERO {
+      let job = List<ProjectUnitJob>.remove(&mut jobs, usize.ZERO)
+      let shard = ji % effective
+      let bMut = List<WorkerBatchSpec>.asMutSlice(&mut batches)
+      run List<ProjectUnitJob>.append(&mut bMut[shard].items, move job)
+      ji = ji + usize.ONE
+    }
+    let threadsRes = run Effect.result(ThreadPool.make(effective))
+    match move threadsRes {
+      Result<ThreadPool, OutOfMemoryError | SpawnError>.Success { value: threads } => {
+        let pool = threads.pool()
+        let poolIn = WorkerPoolInput { batches: move batches, totalJobs: jobCount }
+        let doneRes = run Effect.result(pool.block(forkAndJoinProject(pool.clone(), move poolIn)))
+        drop threads
+        match move doneRes {
+          Result<ResultBatch, OutOfMemoryError | Cancelled>.Success { value } => {
+            results = move value.items
+          }
+          Result<ResultBatch, OutOfMemoryError | Cancelled>.Failure { error } => match move error {
+            OutOfMemoryError oom => { fail move oom }
+            Cancelled _ => {
+              return ProjectOutcome {
+                status: 1,
+                errors: run Bytes.copy(b"silk cc --project: worker pool cancelled\n"),
+                unitsCompiled: 0,
+                unitsNoOp: 0,
+              }
+            }
+          }
+        }
+      }
+      Result<ThreadPool, OutOfMemoryError | SpawnError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        SpawnError _ => {
+          return ProjectOutcome {
+            status: 1,
+            errors: run Bytes.copy(b"silk cc --project: failed to spawn worker threads\n"),
+            unitsCompiled: 0,
+            unitsNoOp: 0,
+          }
+        }
+      }
+    }
+  }
+
+  let mut errOut = Bytes.make()
+  let mut anyFail = false
+  let mut compiledCount = usize.ZERO
+  let mut noOpCount = usize.ZERO
+  let resSlice = List<ProjectUnitResult>.asSlice(&results)
+  let mut ri = usize.ZERO
+  while ri < resSlice.length {
+    if !resSlice[ri].ok {
+      anyFail = true
+    } else if resSlice[ri].wasNoOp {
+      noOpCount = noOpCount + usize.ONE
+    } else {
+      compiledCount = compiledCount + usize.ONE
+    }
+    if Bytes.length(&resSlice[ri].errors) > usize.ZERO {
+      run Bytes.append(&mut errOut, Bytes.asSlice(&resSlice[ri].errors))
+    }
+    ri = ri + usize.ONE
+  }
+  if anyFail {
+    return ProjectOutcome { status: 1, errors: move errOut, unitsCompiled: compiledCount, unitsNoOp: noOpCount }
+  }
+
+  // In multi-worker mode (`workerCount > 1`), publish all freshly compiled units to `DiskCache`
+  // once on the parent thread (atomic rename publish, zero cross-thread write races!).
+  if workerCount > usize.ONE && jobCount > usize.ONE && compiledCount > usize.ZERO && !opts.noDiskCache && !opts.differential {
+    let mut parentPersist = run openPersistFor(false, Bytes.asSlice(&cacheDirBytes))
+    if PersistCache.isEnabled(&parentPersist) {
+      ri = usize.ZERO
+      while ri < resSlice.length {
+        if !resSlice[ri].wasNoOp && !resSlice[ri].isTimeDependent {
+          if linkExe {
+            run PersistCache.recordUnitFragment(
+              &mut parentPersist,
+              resSlice[ri].cacheKey,
+              false,
+              List<Bytes>.asSlice(&resSlice[ri].watchedPaths),
+              Bytes.asSlice(&resSlice[ri].encodedA64),
+              Bytes.asSlice(&resSlice[ri].encodedX86),
+              List<Bytes>.asSlice(&resSlice[ri].localSymbols),
+              Bytes.asSlice(&resSlice[ri].errors),
+            )
+          } else {
+            let outArr: [Bytes; 1] = [run Bytes.copy(Bytes.asSlice(&resSlice[ri].outputPath))]
+            let artArr: [Bytes; 1] = [run Bytes.copy(Bytes.asSlice(&resSlice[ri].objBytes))]
+            run PersistCache.recordNoOpBuild(
+              &mut parentPersist,
+              resSlice[ri].cacheKey,
+              false,
+              List<Bytes>.asSlice(&resSlice[ri].watchedPaths),
+              &outArr,
+              &artArr,
+              Bytes.asSlice(&resSlice[ri].errors),
+            )
+          }
+        }
+        ri = ri + usize.ONE
+      }
+      run PersistCache.flush(&mut parentPersist)
+    }
+  }
+
+  // Linked project session (`--project db.json -o <exe>`): link all units incrementally!
+  if linkExe {
+    let mut linkUnits = List<CompiledUnit>.make()
+    ri = usize.ZERO
+    while ri < resSlice.length {
+      let mut a64 = A64Fragment.make()
+      let mut x86 = X86Fragment.make()
+      if Bytes.length(&resSlice[ri].encodedA64) > usize.ZERO {
+        a64 = run decodeA64(Bytes.asSlice(&resSlice[ri].encodedA64))
+      }
+      if Bytes.length(&resSlice[ri].encodedX86) > usize.ZERO {
+        x86 = run decodeX86(Bytes.asSlice(&resSlice[ri].encodedX86))
+      }
+      let mut locals = List<Bytes>.make()
+      let ls = List<Bytes>.asSlice(&resSlice[ri].localSymbols)
+      let mut li = usize.ZERO
+      while li < ls.length {
+        run List<Bytes>.append(&mut locals, run Bytes.copy(Bytes.asSlice(&ls[li])))
+        li = li + usize.ONE
+      }
+      run List<CompiledUnit>.append(&mut linkUnits, CompiledUnit {
+        hasErrors: false,
+        errorDetail: Bytes.make(),
+        diagnostics: List<ResolvedDiagnostic>.make(),
+        a64Fragment: move a64,
+        x86Fragment: move x86,
+        localSymbols: move locals,
+        declChunksReplayed: 0,
+        declChunksRun: 0,
+        opt: OptOutputs.empty(),
+      })
+      ri = ri + usize.ONE
+    }
+
+    let outExeBytes = match &opts.output {
+      Option<Bytes>.Some { value } => run joinPath(workingDir, Bytes.asSlice(&value))
+      Option<Bytes>.None => run joinPath(workingDir, b"a.out")
+    }
+    let outExePath = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&outExeBytes))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {
+          return ProjectOutcome {
+            status: 1,
+            errors: run Bytes.copy(b"silk cc --project: invalid output executable path\n"),
+            unitsCompiled: compiledCount,
+            unitsNoOp: noOpCount,
+          }
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+
+    let tid = resolvedTarget.id()
+    if tid == TargetId.Aarch64AppleDarwin {
+      let hosted = Option<bool>.unwrapOr(opts.hosted, true)
+      let sdkRoot = if hosted {
+        match move run CU.detectMacOsSdkRoot() {
+          Option<Bytes>.Some { value } => move value
+          Option<Bytes>.None => Bytes.make()
+        }
+      } else {
+        Bytes.make()
+      }
+      let mut nativeInputs = List<NativeLinkInput>.make()
+      let libs = List<Bytes>.asSlice(&opts.linkLibs)
+      let mut li = usize.ZERO
+      while li < libs.length {
+        let libName = Bytes.asSlice(&libs[li])
+        if !sameBytes(libName, b"m") && !sameBytes(libName, b"c") && !sameBytes(libName, b"pthread") && !sameBytes(libName, b"dl") {
+          run List<NativeLinkInput>.append(&mut nativeInputs, NativeLinkInput.Library {
+            name: run Bytes.copy(libName),
+            linkage: NativeLinkage.Dynamic,
+            weak: false,
+            needed: true,
+            entry: run Bytes.copy(b"silk cc --project"),
+          })
+        }
+        li = li + usize.ONE
+      }
+      match move run CU.linkA64HostedExecutableIncremental(
+        &outExePath,
+        List<CompiledUnit>.asMutSlice(&mut linkUnits),
+        List<NativeLinkInput>.asSlice(&nativeInputs),
+        Bytes.asSlice(&sdkRoot),
+      ) {
+        Result<MachOIncrementalResult, Bytes>.Success { .. } => {}
+        Result<MachOIncrementalResult, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc --project: incremental Mach-O link failed: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return ProjectOutcome { status: 1, errors: move errOut, unitsCompiled: compiledCount, unitsNoOp: noOpCount }
+        }
+      }
+    } else if tid == TargetId.X8664UnknownLinuxGnu {
+      match move run CU.linkX86ElfExecutableIncremental(
+        &outExePath,
+        List<CompiledUnit>.asMutSlice(&mut linkUnits),
+      ) {
+        Result<ElfIncrementalResult, Bytes>.Success { .. } => {}
+        Result<ElfIncrementalResult, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc --project: incremental ELF64 link failed: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return ProjectOutcome { status: 1, errors: move errOut, unitsCompiled: compiledCount, unitsNoOp: noOpCount }
+        }
+      }
+    } else {
+      return ProjectOutcome {
+        status: 1,
+        errors: run Bytes.copy(b"silk cc --project -o linking supports aarch64-apple-darwin and x86_64-unknown-linux-gnu direct targets\n"),
+        unitsCompiled: compiledCount,
+        unitsNoOp: noOpCount,
+      }
+    }
+  }
+
+  return ProjectOutcome {
+    status: 0,
+    errors: move errOut,
+    unitsCompiled: compiledCount,
+    unitsNoOp: noOpCount,
+  }
+}

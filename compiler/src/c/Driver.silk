@@ -23,14 +23,19 @@ import c.Diag as Diag {
   WarnGroup,
   WarningPolicy,
 }
+import c.DiskCache { RetentionPolicy }
 import c.IncludeMemo as Memo
 import c.LlvmCodegen as LLVM { CcTools }
 import c.Loc as Loc { PpDiag }
-import c.Options { CcAction, CcBackend, CcLto, CcOptions, IncludeDir, IncludeDirKind, InvalidCcOption, MacroArg }
+import c.Options { CcAction, CcBackend, CcLto, CcOptLevel, CcOptions, IncludeDir, IncludeDirKind, InvalidCcOption, MacroArg }
 import c.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
+import c.PersistCache { PersistCache, makeNoOpBuildKey }
 import c.Predefs as Predefs { FeatureOverrideTable, PpMode }
-import c.Preprocessor as PP { PpSession, PreprocessedUnit, SearchPaths, SourceStore }
+import c.Preprocessor as PP { LoadedFile, PpSession, PreprocessedUnit, SearchPaths, SourceStore }
+import c.ProjectSession as ProjectSession
 import c.TargetLink as TL { LinkOutcome, TargetTools, WasiSysroot }
+import driver.ElfIncremental { IncrementalResult as ElfIncrementalResult }
+import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
 import c.ReplayScript as Replay {
   EditKind,
   LinkMode,
@@ -2558,9 +2563,115 @@ effect fn runCompileCommand(
     splitIdx = splitIdx + usize.ONE
   }
   let inputsSlice = List<Bytes>.asSlice(&sourceInputs)
+
+  // Open §4.5 persistent mapped `DiskCache` (unless `--no-cache` or `--differential`).
+  let usePersist = !opts.noDiskCache && !opts.differential
+  let mut persist = if !usePersist {
+    PersistCache.disabled()
+  } else if let Option<Bytes>.Some { value: customCache } = &opts.cacheDir {
+    let absCache = run resolveAgainst(workingDir, Bytes.asSlice(&customCache))
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&absCache))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: cp } =>
+        run PersistCache.openAt(&cp, RetentionPolicy.default())
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => PersistCache.disabled()
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  } else {
+    run PersistCache.openDefault()
+  }
+
+  // Compute deterministic output paths & no-op build key for §4.5 batch-`stat` fast path.
+  let mut plannedOutputs = List<Bytes>.make()
+  if opts.action == CcAction.CompileObject {
+    let mut poi = usize.ZERO
+    while poi < inputsSlice.length {
+      let outP = match &opts.outDir {
+        Option<Bytes>.Some { value: dirBytes } => {
+          let absOutDir = run resolveAgainst(workingDir, Bytes.asSlice(&dirBytes))
+          let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&inputsSlice[poi])))
+          run Bytes.append(&mut fName, b".o")
+          run joinPath(Bytes.asSlice(&absOutDir), Bytes.asSlice(&fName))
+        }
+        Option<Bytes>.None => match &opts.output {
+          Option<Bytes>.Some { value: oPath } if inputsSlice.length == usize.ONE => {
+            run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+          }
+          _ => {
+            let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&inputsSlice[poi])))
+            run Bytes.append(&mut fName, b".o")
+            run joinPath(workingDir, Bytes.asSlice(&fName))
+          }
+        }
+      }
+      if !sameBytes(Bytes.asSlice(&outP), b"/dev/null") {
+        run List<Bytes>.append(&mut plannedOutputs, move outP)
+      }
+      poi = poi + usize.ONE
+    }
+  } else {
+    let outP = match &opts.output {
+      Option<Bytes>.Some { value: oPath } => run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+      Option<Bytes>.None => run joinPath(workingDir, b"a.out")
+    }
+    if !sameBytes(Bytes.asSlice(&outP), b"/dev/null") {
+      run List<Bytes>.append(&mut plannedOutputs, move outP)
+    }
+  }
+
+  let optTag: u32 = match opts.optLevel {
+    CcOptLevel.O0 => 0
+    CcOptLevel.O1 => 1
+    CcOptLevel.O2 => 2
+    CcOptLevel.O3 => 3
+    CcOptLevel.Os => 4
+    CcOptLevel.Oz => 5
+    CcOptLevel.Og => 6
+  }
+  let mut flagsStream = ContentHash.stream()
+  ContentHash.appendWord(&mut flagsStream, paths.digest.high, 8)
+  ContentHash.appendWord(&mut flagsStream, paths.digest.low, 8)
+  ContentHash.appendByte(&mut flagsStream, if opts.lto == CcLto.Thin { 1 } else if opts.lto == CcLto.Full { 2 } else { 0 })
+  let libSliceForKey = List<Bytes>.asSlice(&opts.linkLibs)
+  let mut lki = usize.ZERO
+  while lki < libSliceForKey.length {
+    ContentHash.append(&mut flagsStream, Bytes.asSlice(&libSliceForKey[lki]))
+    ContentHash.appendByte(&mut flagsStream, 0)
+    lki = lki + usize.ONE
+  }
+  let natSliceForKey = List<Bytes>.asSlice(&nativeObjInputs)
+  lki = usize.ZERO
+  while lki < natSliceForKey.length {
+    ContentHash.append(&mut flagsStream, Bytes.asSlice(&natSliceForKey[lki]))
+    ContentHash.appendByte(&mut flagsStream, 0)
+    lki = lki + usize.ONE
+  }
+  let flagsHash = ContentHash.finish(move flagsStream)
+  let noOpKey = run makeNoOpBuildKey(
+    if opts.action == CcAction.CompileObject { 1 } else { 2 },
+    tripleBytes,
+    optTag,
+    if useLlvm { 1 } else { 0 },
+    modeHash,
+    ContentHash.of(Bytes.asSlice(&predefs)),
+    flagsHash,
+    inputsSlice,
+    List<Bytes>.asSlice(&plannedOutputs),
+  )
+
+  if usePersist && PersistCache.isEnabled(&persist) && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
+    if let Option<Bytes>.Some { value: cachedErr } = move run PersistCache.tryNoOpHit(&mut persist, noOpKey) {
+      return CcOutcome { status: 0, output: Bytes.make(), errors: move cachedErr }
+    }
+  }
+
+  session.sources.persist = move persist
+
   let mut compiledUnits = List<CompiledUnit>.make()
   let mut errOut = Bytes.make()
   let mut hasErrors = false
+  let mut anyTimeDependent = false
 
   let mut uIdx = usize.ZERO
   while uIdx < inputsSlice.length {
@@ -2572,13 +2683,16 @@ effect fn runCompileCommand(
       forcedSlice,
       inputPath,
     )
+    if unit.isTimeDependent {
+      anyTimeDependent = true
+    }
     let ppDiags = run replayUnitDiagnostics(&unit, &policy)
     if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&ppDiags)) {
       hasErrors = true
     }
 
     let mut dummyP = List<ResolvedDiagnostic>.make()
-    let compiled = run CU.compileUnitWith(
+    let compiled = run CU.compileUnitWithPersist(
       &unit,
       opts.mode,
       resolvedTarget,
@@ -2587,6 +2701,7 @@ effect fn runCompileCommand(
       modeHash,
       &mut declSession,
       &mut bodyCache,
+      &mut session.sources.persist,
       &session.chunkPool,
       &session.embedPool,
       &session.idents,
@@ -2623,7 +2738,7 @@ effect fn runCompileCommand(
   let nativeLinkInputs = run buildNativeLinkInputs(opts, List<Bytes>.asSlice(&nativeObjInputs), workingDir, isDarwin)
 
   if useLlvm {
-    return run runLlvmBackend(
+    let llvmOutcome = run runLlvmBackend(
       LlvmBuild {
         opts: opts,
         target: resolvedTarget,
@@ -2648,9 +2763,45 @@ effect fn runCompileCommand(
       &mut bodyCache,
       move errOut,
     )
+    if llvmOutcome.status == 0 && usePersist && PersistCache.isEnabled(&session.sources.persist) {
+      if !anyTimeDependent && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
+        let mut watched = List<Bytes>.make()
+        let fsLoaded = List<LoadedFile>.asSlice(&session.sources.files)
+        let mut wi = usize.ZERO
+        while wi < fsLoaded.length {
+          run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&fsLoaded[wi].path)))
+          wi = wi + usize.ONE
+        }
+        let dsLoaded = List<Bytes>.asSlice(&paths.dirs)
+        wi = usize.ZERO
+        while wi < dsLoaded.length {
+          run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&dsLoaded[wi])))
+          wi = wi + usize.ONE
+        }
+        let natLoaded = List<Bytes>.asSlice(&nativeObjInputs)
+        wi = usize.ZERO
+        while wi < natLoaded.length {
+          run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&natLoaded[wi])))
+          wi = wi + usize.ONE
+        }
+        let noArts: [Bytes; 0] = []
+        run PersistCache.recordNoOpBuild(
+          &mut session.sources.persist,
+          noOpKey,
+          anyTimeDependent,
+          List<Bytes>.asSlice(&watched),
+          List<Bytes>.asSlice(&plannedOutputs),
+          &noArts,
+          Bytes.asSlice(&llvmOutcome.errors),
+        )
+      }
+      run PersistCache.flush(&mut session.sources.persist)
+    }
+    return move llvmOutcome
   }
 
   let mut cachedAllBytes = Bytes.make()
+  let mut recordedObjArts = List<Bytes>.make()
   if opts.action == CcAction.CompileObject {
     let cuMut = List<CompiledUnit>.asMutSlice(&mut compiledUnits)
     let mut ci = usize.ZERO
@@ -2692,6 +2843,9 @@ effect fn runCompileCommand(
           run Bytes.append(&mut errOut, b"`\n")
           return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
         }
+        if usePersist {
+          run List<Bytes>.append(&mut recordedObjArts, move objBytes)
+        }
       }
       ci = ci + usize.ONE
     }
@@ -2720,7 +2874,7 @@ effect fn runCompileCommand(
             Bytes.asSlice(&rtPath),
           )
           let mut rtDummyP = List<ResolvedDiagnostic>.make()
-          let rtCu = run CU.compileUnitWith(
+          let rtCu = run CU.compileUnitWithPersist(
             &rtUnit,
             opts.mode,
             resolvedTarget,
@@ -2729,6 +2883,7 @@ effect fn runCompileCommand(
             modeHash,
             &mut declSession,
             &mut bodyCache,
+            &mut session.sources.persist,
             &session.chunkPool,
             &session.embedPool,
             &session.idents,
@@ -2742,37 +2897,114 @@ effect fn runCompileCommand(
       }
       rti = rti + usize.ONE
     }
-    // Link directly into a native executable (with full macOS SDK `libSystem.tbd` + `-L`/`-l`/`.o`/`.a`)!
+    let outPath = match &opts.output {
+      Option<Bytes>.Some { value: oPath } => run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+      Option<Bytes>.None => run joinPath(workingDir, b"a.out")
+    }
     let cuMut = List<CompiledUnit>.asMutSlice(&mut compiledUnits)
-    let exeBytes = match move run CU.linkA64HostedExecutable(
-      move cuMut,
-      List<NativeLinkInput>.asSlice(&nativeLinkInputs),
-      Bytes.asSlice(&sdkRootBytes),
-    ) {
-      Result<Bytes, Bytes>.Success { value } => move value
-      Result<Bytes, Bytes>.Failure { error } => {
+    if !opts.differential && !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") && resolvedTarget.id() == TargetId.Aarch64AppleDarwin {
+      let outP = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&outPath))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => {
+            run Bytes.append(&mut errOut, b"silk cc: invalid output executable path\n")
+            return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+          }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Result<MachOIncrementalResult, Bytes>.Failure { error } = move run CU.linkA64HostedExecutableIncremental(
+        &outP,
+        move cuMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        Bytes.asSlice(&sdkRootBytes),
+      ) {
         run Bytes.append(&mut errOut, b"silk cc: link failed: ")
         run Bytes.append(&mut errOut, Bytes.asSlice(&error))
         run Bytes.append(&mut errOut, b"\n")
         return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
       }
-    }
-    if opts.differential {
-      run Bytes.append(&mut cachedAllBytes, Bytes.asSlice(&exeBytes))
-    }
-    let outPath = match &opts.output {
-      Option<Bytes>.Some { value: oPath } => run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
-      Option<Bytes>.None => run joinPath(workingDir, b"a.out")
-    }
-    if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
-      if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&exeBytes)) {
-        run Bytes.append(&mut errOut, b"silk cc: failed to write executable `")
-        run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
-        run Bytes.append(&mut errOut, b"`\n")
+    } else if !opts.differential && !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu {
+      let outP = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&outPath))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => {
+            run Bytes.append(&mut errOut, b"silk cc: invalid output executable path\n")
+            return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+          }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Result<ElfIncrementalResult, Bytes>.Failure { error } = move run CU.linkX86ElfExecutableIncremental(
+        &outP,
+        move cuMut,
+      ) {
+        run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
         return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
       }
-      drop run CU.makeBinaryExecutable(Bytes.asSlice(&outPath))
+    } else {
+      let exeBytes = match move run CU.linkA64HostedExecutable(
+        move cuMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        Bytes.asSlice(&sdkRootBytes),
+      ) {
+        Result<Bytes, Bytes>.Success { value } => move value
+        Result<Bytes, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+      }
+      if opts.differential {
+        run Bytes.append(&mut cachedAllBytes, Bytes.asSlice(&exeBytes))
+      }
+      if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
+        if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&exeBytes)) {
+          run Bytes.append(&mut errOut, b"silk cc: failed to write executable `")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
+          run Bytes.append(&mut errOut, b"`\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+        drop run CU.makeBinaryExecutable(Bytes.asSlice(&outPath))
+      }
     }
+  }
+
+  if usePersist && PersistCache.isEnabled(&session.sources.persist) {
+    if !anyTimeDependent && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
+      let mut watched = List<Bytes>.make()
+      let fsLoaded = List<LoadedFile>.asSlice(&session.sources.files)
+      let mut wi = usize.ZERO
+      while wi < fsLoaded.length {
+        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&fsLoaded[wi].path)))
+        wi = wi + usize.ONE
+      }
+      let dsLoaded = List<Bytes>.asSlice(&paths.dirs)
+      wi = usize.ZERO
+      while wi < dsLoaded.length {
+        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&dsLoaded[wi])))
+        wi = wi + usize.ONE
+      }
+      let natLoaded = List<Bytes>.asSlice(&nativeObjInputs)
+      wi = usize.ZERO
+      while wi < natLoaded.length {
+        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&natLoaded[wi])))
+        wi = wi + usize.ONE
+      }
+      run PersistCache.recordNoOpBuild(
+        &mut session.sources.persist,
+        noOpKey,
+        anyTimeDependent,
+        List<Bytes>.asSlice(&watched),
+        List<Bytes>.asSlice(&plannedOutputs),
+        List<Bytes>.asSlice(&recordedObjArts),
+        Bytes.asSlice(&errOut),
+      )
+    }
+    run PersistCache.flush(&mut session.sources.persist)
   }
 
   if opts.differential {
@@ -2953,6 +3185,11 @@ pub effect fn runArgsWithTools(
 
   if let Option<Bytes>.Some { value: replayPath } = &opts.replayScript {
     return run runReplayCommand(&opts, Bytes.asSlice(&replayPath), &resolvedTarget, workingDir, exeDir)
+  }
+
+  if let Option<Bytes>.Some { value: dbPath } = &opts.projectDatabase {
+    let po = run ProjectSession.runProject(&opts, Bytes.asSlice(&dbPath), &resolvedTarget, workingDir, exeDir)
+    return CcOutcome { status: po.status, output: Bytes.make(), errors: move po.errors }
   }
 
   if List<Bytes>.length(&opts.inputs) == usize.ZERO
