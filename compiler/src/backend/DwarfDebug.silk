@@ -1,0 +1,971 @@
+//! DWARF v4 debug information emitter with full C type DIEs for the direct ELF64 and Mach-O
+//! object backends (§6.2 item 12).
+//!
+//! # Details
+//!
+//! Builds `.debug_info`, `.debug_abbrev`, `.debug_str`, and `.debug_line` payloads together with
+//! symbolic section-relative relocation descriptors so both [`X86ElfObject.packWithDwarf`] and
+//! [`AArch64MachOObject.packWithDwarf`] emit valid relocatable `.o` files that pass
+//! `llvm-dwarfdump --verify` with zero errors.
+//!
+//! Supports `DW_TAG_compile_unit`, `DW_TAG_base_type`, `DW_TAG_pointer_type`, `DW_TAG_const_type`,
+//! `DW_TAG_volatile_type`, `DW_TAG_restrict_type`, `DW_TAG_typedef`, `DW_TAG_structure_type`,
+//! `DW_TAG_union_type`, `DW_TAG_member` (ordinary byte offsets and DWARF v4 bit-fields via
+//! `DW_AT_data_bit_offset` + `DW_AT_bit_size`), `DW_TAG_enumeration_type` + `DW_TAG_enumerator`,
+//! `DW_TAG_array_type` + `DW_TAG_subrange_type`, `DW_TAG_subprogram`, `DW_TAG_formal_parameter`,
+//! and `DW_TAG_variable`.
+
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+/// DWARF v4 base-type encoding constants (`DW_ATE_*`).
+pub struct BaseEncoding {}
+
+impl BaseEncoding {
+  pub fn boolean() -> u8 { return 0x02 }
+  pub fn complexFloat() -> u8 { return 0x03 }
+  pub fn float() -> u8 { return 0x04 }
+  pub fn signed() -> u8 { return 0x05 }
+  pub fn signedChar() -> u8 { return 0x06 }
+  pub fn unsigned() -> u8 { return 0x07 }
+  pub fn unsignedChar() -> u8 { return 0x08 }
+  pub fn decimalFloat() -> u8 { return 0x0F }
+}
+
+/// Sentinel `typeId` representing `void` (absent `DW_AT_type` attribute).
+pub fn voidTypeId() -> usize { return usize.MAX }
+
+/// Kind of C type DIE inside a [`DwarfUnit`].
+pub enum TypeKind {
+  Base,
+  Pointer,
+  Const,
+  Volatile,
+  Restrict,
+  Typedef,
+  Struct,
+  Union,
+  Enum,
+  Array,
+}
+
+/// One member field of a `DW_TAG_structure_type` or `DW_TAG_union_type`.
+pub struct MemberDesc {
+  /// Member identifier name.
+  pub name: Bytes,
+  /// Type index in [`DwarfUnit.types`].
+  pub typeId: usize,
+  /// Byte offset from the start of the aggregate (used when `isBitField == false`).
+  pub byteOffset: u64,
+  /// True for C bit-fields (`DW_AT_data_bit_offset` + `DW_AT_bit_size`).
+  pub isBitField: bool,
+  /// Bit offset from the start of the aggregate (used when `isBitField == true`).
+  pub bitOffset: u64,
+  /// Bit width of the bit-field (used when `isBitField == true`).
+  pub bitSize: u64,
+}
+
+/// One enumerator constant inside a `DW_TAG_enumeration_type`.
+pub struct EnumeratorDesc {
+  /// Enumerator identifier name.
+  pub name: Bytes,
+  /// Signed constant value.
+  pub value: i64,
+}
+
+/// One C type descriptor registered in a [`DwarfUnit`].
+pub struct TypeDesc {
+  pub kind: TypeKind,
+  pub name: Bytes,
+  pub byteSize: u64,
+  pub encoding: u8,
+  /// Target/element/underlying type index (or [`voidTypeId`] for `void *` / `const void`).
+  pub innerType: usize,
+  /// Index type for `DW_TAG_subrange_type` (for `TypeKind.Array`).
+  pub indexType: usize,
+  /// Element count (for `TypeKind.Array`).
+  pub arrayCount: u64,
+  /// Struct or union members.
+  pub members: List<MemberDesc>,
+  /// Enum constants.
+  pub enumerators: List<EnumeratorDesc>,
+}
+
+/// Formal parameter or local variable inside a [`SubprogramDesc`].
+pub struct VarDesc {
+  pub name: Bytes,
+  pub typeId: usize,
+  pub declLine: u64,
+  /// Frame-base signed offset (`DW_OP_fbreg`) for stack variables/parameters.
+  pub fbOffset: i64,
+  /// True when this descriptor is a formal parameter (`DW_TAG_formal_parameter`), false for `DW_TAG_variable`.
+  pub isParam: bool,
+}
+
+/// Function debug descriptor (`DW_TAG_subprogram`).
+pub struct SubprogramDesc {
+  pub name: Bytes,
+  /// Return type index, or [`voidTypeId`] for `void`.
+  pub returnType: usize,
+  pub declLine: u64,
+  /// Offset from `.text` section start to function entry.
+  pub textOffset: u64,
+  /// Byte length of function machine code.
+  pub codeSize: u64,
+  /// True if externally visible (`DW_AT_external`).
+  pub external: bool,
+  /// Parameters and local variables belonging to this subprogram.
+  pub vars: List<VarDesc>,
+}
+
+/// File-scope variable descriptor (`DW_TAG_variable`).
+pub struct GlobalVarDesc {
+  pub name: Bytes,
+  pub typeId: usize,
+  pub declLine: u64,
+  pub external: bool,
+}
+
+/// High-level DWARF v4 compilation unit builder for C types and functions.
+pub struct DwarfUnit {
+  pub producer: Bytes,
+  pub sourceName: Bytes,
+  pub compDir: Bytes,
+  /// Byte length of `.text` covered by this compilation unit.
+  pub textSize: u64,
+  /// Register number used as `DW_AT_frame_base` (`DW_OP_reg6` = RBP on x86-64, `DW_OP_reg29` = FP on AArch64).
+  pub frameReg: u8,
+  pub types: List<TypeDesc>,
+  pub subprograms: List<SubprogramDesc>,
+  pub globals: List<GlobalVarDesc>,
+}
+
+/// Relocation kind emitted inside `.debug_info` or `.debug_line`.
+pub enum DwarfRelocKind {
+  /// 64-bit address relative to `.text` (`DW_AT_low_pc`, `DW_LNE_set_address`).
+  TextAddr64,
+  /// 32-bit offset into `.debug_str` (`DW_FORM_strp`).
+  DebugStr32,
+  /// 32-bit offset into `.debug_line` (`DW_AT_stmt_list`).
+  DebugLine32,
+  /// 32-bit offset into `.debug_abbrev` (CU header `debug_abbrev_offset`).
+  DebugAbbrev32,
+}
+
+/// One relocation targeting a DWARF section byte offset.
+pub struct DwarfReloc {
+  pub offset: u64,
+  pub kind: DwarfRelocKind,
+  pub addend: i64,
+}
+
+impl Copy for DwarfReloc {}
+
+/// Encoded DWARF v4 sections ready to embed in an ELF64 or Mach-O `.o` file.
+pub struct EncodedDwarf {
+  pub debugInfo: Bytes,
+  pub debugAbbrev: Bytes,
+  pub debugStr: Bytes,
+  pub debugLine: Bytes,
+  pub infoRelocs: List<DwarfReloc>,
+  pub lineRelocs: List<DwarfReloc>,
+}
+
+struct RefPatch {
+  offset: usize,
+  typeId: usize,
+}
+
+impl Copy for RefPatch {}
+
+// ---- Encoding Helpers ----
+
+effect fn pushU8(out: &mut Bytes, v: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 1] = [v]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU16Le(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 2] = [
+    u64.wrappingToU8(v),
+    u64.wrappingToU8(u64.shiftRight(v, 8)),
+  ]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU32Le(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 4] = [
+    u64.wrappingToU8(v),
+    u64.wrappingToU8(u64.shiftRight(v, 8)),
+    u64.wrappingToU8(u64.shiftRight(v, 16)),
+    u64.wrappingToU8(u64.shiftRight(v, 24)),
+  ]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU64Le(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU32Le(&mut out.*, v)
+  return run pushU32Le(&mut out.*, u64.shiftRight(v, 32))
+}
+
+fn patchU32Le(out: &mut Bytes, at: usize, v: u64) -> () {
+  let s = Bytes.asMutSlice(&mut out.*)
+  s[at] = u64.wrappingToU8(v)
+  s[at + 1] = u64.wrappingToU8(u64.shiftRight(v, 8))
+  s[at + 2] = u64.wrappingToU8(u64.shiftRight(v, 16))
+  s[at + 3] = u64.wrappingToU8(u64.shiftRight(v, 24))
+}
+
+effect fn pushUleb128(out: &mut Bytes, mut value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  while true {
+    let mut b = u64.wrappingToU8(value & 0x7F)
+    value = u64.shiftRight(value, 7)
+    if value != 0 {
+      b = b | 0x80
+      run pushU8(&mut out.*, b)
+    } else {
+      run pushU8(&mut out.*, b)
+      return ()
+    }
+  }
+}
+
+effect fn pushSleb128(out: &mut Bytes, mut value: i64) -> () ! OutOfMemoryError ? &mut Allocator {
+  while true {
+    let raw = i64.wrappingToU64(value)
+    let mut b = u64.wrappingToU8(raw & 0x7F)
+    value = i64.shiftRight(value, 7)
+    let signBit = (b & 0x40) != 0
+    if (value == 0 && !signBit) || (value == -1 && signBit) {
+      run pushU8(&mut out.*, b)
+      return ()
+    }
+    b = b | 0x80
+    run pushU8(&mut out.*, b)
+  }
+}
+
+effect fn addDebugString(debugStr: &mut Bytes, text: &[u8]) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let off = usize.toU64(Bytes.length(&debugStr.*))
+  run Bytes.append(&mut debugStr.*, text)
+  run pushU8(&mut debugStr.*, 0)
+  return off
+}
+
+effect fn pushStrp(
+  info: &mut Bytes,
+  debugStr: &mut Bytes,
+  relocs: &mut List<DwarfReloc>,
+  text: &[u8],
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let strOff = run addDebugString(&mut debugStr.*, text)
+  let fieldOff = usize.toU64(Bytes.length(&info.*))
+  run pushU32Le(&mut info.*, strOff)
+  run List<DwarfReloc>.append(&mut relocs.*, DwarfReloc {
+    offset: fieldOff,
+    kind: DwarfRelocKind.DebugStr32,
+    addend: u64.wrappingToI64(strOff),
+  })
+}
+
+effect fn pushRef4(info: &mut Bytes, patches: &mut List<RefPatch>, typeId: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let off = Bytes.length(&info.*)
+  run pushU32Le(&mut info.*, 0)
+  run List<RefPatch>.append(&mut patches.*, RefPatch { offset: off, typeId: typeId })
+}
+
+effect fn pushTextAddr(info: &mut Bytes, relocs: &mut List<DwarfReloc>, textOffset: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let off = usize.toU64(Bytes.length(&info.*))
+  run pushU64Le(&mut info.*, textOffset)
+  run List<DwarfReloc>.append(&mut relocs.*, DwarfReloc {
+    offset: off,
+    kind: DwarfRelocKind.TextAddr64,
+    addend: u64.wrappingToI64(textOffset),
+  })
+}
+
+effect fn pushAbbrevAttr(out: &mut Bytes, attr: u64, form: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushUleb128(&mut out.*, attr)
+  return run pushUleb128(&mut out.*, form)
+}
+
+effect fn pushAbbrevHeader(out: &mut Bytes, code: u64, tag: u64, hasChildren: bool) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run pushUleb128(&mut out.*, code)
+  run pushUleb128(&mut out.*, tag)
+  return run pushU8(&mut out.*, if hasChildren { 1 } else { 0 })
+}
+
+effect fn pushAbbrevEnd(out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU8(&mut out.*, 0)
+  return run pushU8(&mut out.*, 0)
+}
+
+effect fn buildAbbrevTable() -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut ab = Bytes.make()
+  // DWARF attribute & form constants.
+  let atLocation: u64 = 0x02
+  let atName: u64 = 0x03
+  let atByteSize: u64 = 0x0B
+  let atBitSize: u64 = 0x0D
+  let atStmtList: u64 = 0x10
+  let atLowPc: u64 = 0x11
+  let atHighPc: u64 = 0x12
+  let atLanguage: u64 = 0x13
+  let atCompDir: u64 = 0x1B
+  let atConstValue: u64 = 0x1C
+  let atProducer: u64 = 0x25
+  let atCount: u64 = 0x37
+  let atDataMemberLocation: u64 = 0x38
+  let atDeclFile: u64 = 0x3A
+  let atDeclLine: u64 = 0x3B
+  let atEncoding: u64 = 0x3E
+  let atExternal: u64 = 0x3F
+  let atFrameBase: u64 = 0x40
+  let atType: u64 = 0x49
+  let atDataBitOffset: u64 = 0x6B
+
+  let formAddr: u64 = 0x01
+  let formData2: u64 = 0x05
+  let formData4: u64 = 0x06
+  let formData1: u64 = 0x0B
+  let formSdata: u64 = 0x0D
+  let formStrp: u64 = 0x0E
+  let formUdata: u64 = 0x0F
+  let formRef4: u64 = 0x13
+  let formSecOffset: u64 = 0x17
+  let formExprloc: u64 = 0x18
+
+  // 1: DW_TAG_compile_unit (0x11)
+  run pushAbbrevHeader(&mut ab, 1, 0x11, true)
+  run pushAbbrevAttr(&mut ab, atProducer, formStrp)
+  run pushAbbrevAttr(&mut ab, atLanguage, formData2)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atCompDir, formStrp)
+  run pushAbbrevAttr(&mut ab, atLowPc, formAddr)
+  run pushAbbrevAttr(&mut ab, atHighPc, formData4)
+  run pushAbbrevAttr(&mut ab, atStmtList, formSecOffset)
+  run pushAbbrevEnd(&mut ab)
+
+  // 2: DW_TAG_base_type (0x24)
+  run pushAbbrevHeader(&mut ab, 2, 0x24, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atEncoding, formData1)
+  run pushAbbrevAttr(&mut ab, atByteSize, formData1)
+  run pushAbbrevEnd(&mut ab)
+
+  // 3: DW_TAG_pointer_type (0x0F) with DW_AT_type
+  run pushAbbrevHeader(&mut ab, 3, 0x0F, false)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atByteSize, formData1)
+  run pushAbbrevEnd(&mut ab)
+
+  // 4: DW_TAG_pointer_type (0x0F) void *
+  run pushAbbrevHeader(&mut ab, 4, 0x0F, false)
+  run pushAbbrevAttr(&mut ab, atByteSize, formData1)
+  run pushAbbrevEnd(&mut ab)
+
+  // 5: DW_TAG_const_type (0x26) typed
+  run pushAbbrevHeader(&mut ab, 5, 0x26, false)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevEnd(&mut ab)
+
+  // 6: DW_TAG_volatile_type (0x35) typed
+  run pushAbbrevHeader(&mut ab, 6, 0x35, false)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevEnd(&mut ab)
+
+  // 7: DW_TAG_restrict_type (0x37) typed
+  run pushAbbrevHeader(&mut ab, 7, 0x37, false)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevEnd(&mut ab)
+
+  // 8: DW_TAG_typedef (0x16) typed
+  run pushAbbrevHeader(&mut ab, 8, 0x16, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevEnd(&mut ab)
+
+  // 9: DW_TAG_structure_type (0x13)
+  run pushAbbrevHeader(&mut ab, 9, 0x13, true)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atByteSize, formUdata)
+  run pushAbbrevEnd(&mut ab)
+
+  // 10: DW_TAG_union_type (0x17)
+  run pushAbbrevHeader(&mut ab, 10, 0x17, true)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atByteSize, formUdata)
+  run pushAbbrevEnd(&mut ab)
+
+  // 11: DW_TAG_member (0x0D) byte-offset member
+  run pushAbbrevHeader(&mut ab, 11, 0x0D, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atDataMemberLocation, formUdata)
+  run pushAbbrevEnd(&mut ab)
+
+  // 12: DW_TAG_member (0x0D) DWARF v4 bit-field member
+  run pushAbbrevHeader(&mut ab, 12, 0x0D, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atBitSize, formUdata)
+  run pushAbbrevAttr(&mut ab, atDataBitOffset, formUdata)
+  run pushAbbrevEnd(&mut ab)
+
+  // 13: DW_TAG_enumeration_type (0x04)
+  run pushAbbrevHeader(&mut ab, 13, 0x04, true)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atEncoding, formData1)
+  run pushAbbrevAttr(&mut ab, atByteSize, formData1)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevEnd(&mut ab)
+
+  // 14: DW_TAG_enumerator (0x28)
+  run pushAbbrevHeader(&mut ab, 14, 0x28, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atConstValue, formSdata)
+  run pushAbbrevEnd(&mut ab)
+
+  // 15: DW_TAG_array_type (0x01)
+  run pushAbbrevHeader(&mut ab, 15, 0x01, true)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevEnd(&mut ab)
+
+  // 16: DW_TAG_subrange_type (0x21)
+  run pushAbbrevHeader(&mut ab, 16, 0x21, false)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atCount, formUdata)
+  run pushAbbrevEnd(&mut ab)
+
+  // 17: DW_TAG_subprogram (0x2E) typed return
+  run pushAbbrevHeader(&mut ab, 17, 0x2E, true)
+  run pushAbbrevAttr(&mut ab, atLowPc, formAddr)
+  run pushAbbrevAttr(&mut ab, atHighPc, formData4)
+  run pushAbbrevAttr(&mut ab, atFrameBase, formExprloc)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atDeclFile, formData1)
+  run pushAbbrevAttr(&mut ab, atDeclLine, formUdata)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atExternal, formData1)
+  run pushAbbrevEnd(&mut ab)
+
+  // 18: DW_TAG_subprogram (0x2E) void return
+  run pushAbbrevHeader(&mut ab, 18, 0x2E, true)
+  run pushAbbrevAttr(&mut ab, atLowPc, formAddr)
+  run pushAbbrevAttr(&mut ab, atHighPc, formData4)
+  run pushAbbrevAttr(&mut ab, atFrameBase, formExprloc)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atDeclFile, formData1)
+  run pushAbbrevAttr(&mut ab, atDeclLine, formUdata)
+  run pushAbbrevAttr(&mut ab, atExternal, formData1)
+  run pushAbbrevEnd(&mut ab)
+
+  // 19: DW_TAG_formal_parameter (0x05)
+  run pushAbbrevHeader(&mut ab, 19, 0x05, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atDeclFile, formData1)
+  run pushAbbrevAttr(&mut ab, atDeclLine, formUdata)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atLocation, formExprloc)
+  run pushAbbrevEnd(&mut ab)
+
+  // 20: DW_TAG_variable (0x34) local variable
+  run pushAbbrevHeader(&mut ab, 20, 0x34, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atDeclFile, formData1)
+  run pushAbbrevAttr(&mut ab, atDeclLine, formUdata)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atLocation, formExprloc)
+  run pushAbbrevEnd(&mut ab)
+
+  // 21: DW_TAG_variable (0x34) file-scope variable
+  run pushAbbrevHeader(&mut ab, 21, 0x34, false)
+  run pushAbbrevAttr(&mut ab, atName, formStrp)
+  run pushAbbrevAttr(&mut ab, atDeclFile, formData1)
+  run pushAbbrevAttr(&mut ab, atDeclLine, formUdata)
+  run pushAbbrevAttr(&mut ab, atType, formRef4)
+  run pushAbbrevAttr(&mut ab, atExternal, formData1)
+  run pushAbbrevEnd(&mut ab)
+
+  // 22..24: untyped const / volatile / restrict (e.g. `const void`)
+  run pushAbbrevHeader(&mut ab, 22, 0x26, false)
+  run pushAbbrevEnd(&mut ab)
+  run pushAbbrevHeader(&mut ab, 23, 0x35, false)
+  run pushAbbrevEnd(&mut ab)
+  run pushAbbrevHeader(&mut ab, 24, 0x37, false)
+  run pushAbbrevEnd(&mut ab)
+
+  // End of abbreviation table.
+  run pushU8(&mut ab, 0)
+  return move ab
+}
+
+effect fn buildMinimalDebugLine(
+  sourceName: &[u8],
+  textSize: u64,
+  lineRelocs: &mut List<DwarfReloc>,
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run pushU32Le(&mut out, 0) // unit_length placeholder
+  run pushU16Le(&mut out, 4) // DWARF v4
+  let headerLenPos = Bytes.length(&out)
+  run pushU32Le(&mut out, 0) // header_length placeholder
+  let headerStart = Bytes.length(&out)
+
+  run pushU8(&mut out, 1) // minimum_instruction_length
+  run pushU8(&mut out, 1) // maximum_operations_per_instruction
+  run pushU8(&mut out, 1) // default_is_stmt
+  run pushU8(&mut out, 251) // line_base = -5 (signed i8)
+  run pushU8(&mut out, 14) // line_range
+  run pushU8(&mut out, 13) // opcode_base
+  let stdLens: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+  run Bytes.append(&mut out, &stdLens)
+
+  // include_directories (empty)
+  run pushU8(&mut out, 0)
+
+  // file_names: entry 1 = sourceName, dir=0, mtime=0, size=0
+  run Bytes.append(&mut out, sourceName)
+  run pushU8(&mut out, 0)
+  run pushU8(&mut out, 0)
+  run pushU8(&mut out, 0)
+  run pushU8(&mut out, 0)
+  run pushU8(&mut out, 0) // end of file_names
+
+  let headerLen = usize.toU64(Bytes.length(&out) - headerStart)
+  patchU32Le(&mut out, headerLenPos, headerLen)
+
+  if textSize > 0 {
+    // DW_LNE_set_address (0, len=9, op=2, addr64=0)
+    run pushU8(&mut out, 0)
+    run pushU8(&mut out, 9)
+    run pushU8(&mut out, 2)
+    let addrOff = usize.toU64(Bytes.length(&out))
+    run pushU64Le(&mut out, 0)
+    run List<DwarfReloc>.append(&mut lineRelocs.*, DwarfReloc {
+      offset: addrOff,
+      kind: DwarfRelocKind.TextAddr64,
+      addend: 0,
+    })
+    // DW_LNS_copy (1) at line 1
+    run pushU8(&mut out, 1)
+    // DW_LNS_advance_pc (2, textSize)
+    run pushU8(&mut out, 2)
+    run pushUleb128(&mut out, textSize)
+    // DW_LNE_end_sequence (0, len=1, op=1)
+    run pushU8(&mut out, 0)
+    run pushU8(&mut out, 1)
+    run pushU8(&mut out, 1)
+  }
+
+  let unitLen = usize.toU64(Bytes.length(&out) - 4)
+  patchU32Le(&mut out, usize.ZERO, unitLen)
+  return move out
+}
+
+impl DwarfUnit {
+  /// Creates an empty compilation unit for `sourceName` in `compDir`.
+  pub effect fn make(
+    producer: &[u8],
+    sourceName: &[u8],
+    compDir: &[u8],
+    textSize: u64,
+    frameReg: u8,
+  ) -> DwarfUnit ! OutOfMemoryError ? &mut Allocator {
+    return DwarfUnit {
+      producer: run Bytes.copy(producer),
+      sourceName: run Bytes.copy(sourceName),
+      compDir: run Bytes.copy(compDir),
+      textSize: textSize,
+      frameReg: frameReg,
+      types: List<TypeDesc>.make(),
+      subprograms: List<SubprogramDesc>.make(),
+      globals: List<GlobalVarDesc>.make(),
+    }
+  }
+
+  /// Registers a `DW_TAG_base_type` and returns its `typeId`.
+  pub effect fn addBaseType(self: &mut Self, name: &[u8], encoding: u8, byteSize: u64) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: TypeKind.Base,
+      name: run Bytes.copy(name),
+      byteSize: byteSize,
+      encoding: encoding,
+      innerType: voidTypeId(),
+      indexType: voidTypeId(),
+      arrayCount: 0,
+      members: List<MemberDesc>.make(),
+      enumerators: List<EnumeratorDesc>.make(),
+    })
+    return id
+  }
+
+  /// Registers a `DW_TAG_pointer_type` (`innerType == voidTypeId()` for `void *`).
+  pub effect fn addPointerType(self: &mut Self, innerType: usize, pointerSize: u64) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: TypeKind.Pointer,
+      name: Bytes.make(),
+      byteSize: pointerSize,
+      encoding: 0,
+      innerType: innerType,
+      indexType: voidTypeId(),
+      arrayCount: 0,
+      members: List<MemberDesc>.make(),
+      enumerators: List<EnumeratorDesc>.make(),
+    })
+    return id
+  }
+
+  /// Registers a qualifier (`TypeKind.Const`, `TypeKind.Volatile`, or `TypeKind.Restrict`).
+  pub effect fn addQualifiedType(self: &mut Self, kind: TypeKind, innerType: usize) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: kind,
+      name: Bytes.make(),
+      byteSize: 0,
+      encoding: 0,
+      innerType: innerType,
+      indexType: voidTypeId(),
+      arrayCount: 0,
+      members: List<MemberDesc>.make(),
+      enumerators: List<EnumeratorDesc>.make(),
+    })
+    return id
+  }
+
+  /// Registers a `DW_TAG_typedef`.
+  pub effect fn addTypedef(self: &mut Self, name: &[u8], innerType: usize) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: TypeKind.Typedef,
+      name: run Bytes.copy(name),
+      byteSize: 0,
+      encoding: 0,
+      innerType: innerType,
+      indexType: voidTypeId(),
+      arrayCount: 0,
+      members: List<MemberDesc>.make(),
+      enumerators: List<EnumeratorDesc>.make(),
+    })
+    return id
+  }
+
+  /// Registers a `DW_TAG_structure_type` or `DW_TAG_union_type`.
+  pub effect fn addAggregate(
+    self: &mut Self,
+    isUnion: bool,
+    name: &[u8],
+    byteSize: u64,
+    members: List<MemberDesc>,
+  ) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: if isUnion { TypeKind.Union } else { TypeKind.Struct },
+      name: run Bytes.copy(name),
+      byteSize: byteSize,
+      encoding: 0,
+      innerType: voidTypeId(),
+      indexType: voidTypeId(),
+      arrayCount: 0,
+      members: move members,
+      enumerators: List<EnumeratorDesc>.make(),
+    })
+    return id
+  }
+
+  /// Registers a `DW_TAG_enumeration_type`.
+  pub effect fn addEnum(
+    self: &mut Self,
+    name: &[u8],
+    encoding: u8,
+    byteSize: u64,
+    underlyingType: usize,
+    enumerators: List<EnumeratorDesc>,
+  ) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: TypeKind.Enum,
+      name: run Bytes.copy(name),
+      byteSize: byteSize,
+      encoding: encoding,
+      innerType: underlyingType,
+      indexType: voidTypeId(),
+      arrayCount: 0,
+      members: List<MemberDesc>.make(),
+      enumerators: move enumerators,
+    })
+    return id
+  }
+
+  /// Registers a `DW_TAG_array_type` with a `DW_TAG_subrange_type` child of `count` elements.
+  pub effect fn addArray(
+    self: &mut Self,
+    elementType: usize,
+    indexType: usize,
+    count: u64,
+  ) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let id = List<TypeDesc>.length(&self.types)
+    run List<TypeDesc>.append(&mut self.types, TypeDesc {
+      kind: TypeKind.Array,
+      name: Bytes.make(),
+      byteSize: 0,
+      encoding: 0,
+      innerType: elementType,
+      indexType: indexType,
+      arrayCount: count,
+      members: List<MemberDesc>.make(),
+      enumerators: List<EnumeratorDesc>.make(),
+    })
+    return id
+  }
+
+  /// Encodes this compilation unit into DWARF v4 `.debug_info`, `.debug_abbrev`, `.debug_str`,
+  /// and `.debug_line` sections plus relocation lists.
+  pub effect fn encode(self: &Self) -> EncodedDwarf ! OutOfMemoryError ? &mut Allocator {
+    let debugAbbrev = run buildAbbrevTable()
+    let mut debugStr = Bytes.make()
+    run pushU8(&mut debugStr, 0) // offset 0 = empty string
+    let mut info = Bytes.make()
+    let mut infoRelocs = List<DwarfReloc>.make()
+    let mut lineRelocs = List<DwarfReloc>.make()
+    let mut refPatches = List<RefPatch>.make()
+
+    // CU Header (11 bytes).
+    run pushU32Le(&mut info, 0) // unit_length placeholder
+    run pushU16Le(&mut info, 4) // DWARF v4
+    let abbrevOffPos = usize.toU64(Bytes.length(&info))
+    run pushU32Le(&mut info, 0) // debug_abbrev_offset = 0
+    run List<DwarfReloc>.append(&mut infoRelocs, DwarfReloc {
+      offset: abbrevOffPos,
+      kind: DwarfRelocKind.DebugAbbrev32,
+      addend: 0,
+    })
+    run pushU8(&mut info, 8) // address_size = 8
+
+    // Root DIE: abbrev 1 (`DW_TAG_compile_unit`).
+    run pushUleb128(&mut info, 1)
+    run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&self.producer))
+    run pushU16Le(&mut info, 0x001D) // DW_LANG_C11
+    run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&self.sourceName))
+    run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&self.compDir))
+    run pushTextAddr(&mut info, &mut infoRelocs, 0)
+    run pushU32Le(&mut info, self.textSize)
+    let stmtPos = usize.toU64(Bytes.length(&info))
+    run pushU32Le(&mut info, 0) // DW_AT_stmt_list = 0
+    run List<DwarfReloc>.append(&mut infoRelocs, DwarfReloc {
+      offset: stmtPos,
+      kind: DwarfRelocKind.DebugLine32,
+      addend: 0,
+    })
+
+    // Emit every C type DIE, capturing its CU-relative offset for `DW_FORM_ref4` patching.
+    let typeSlice = List<TypeDesc>.asSlice(&self.types)
+    let mut typeOffsets = run List<u64>.makeWithCapacity(typeSlice.length)
+    let mut ti = usize.ZERO
+    while ti < typeSlice.length {
+      run List<u64>.append(&mut typeOffsets, usize.toU64(Bytes.length(&info)))
+      let t = &typeSlice[ti]
+      match t.kind {
+        TypeKind.Base => {
+          run pushUleb128(&mut info, 2)
+          run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&t.name))
+          run pushU8(&mut info, t.encoding)
+          run pushU8(&mut info, u64.wrappingToU8(t.byteSize))
+        }
+        TypeKind.Pointer => {
+          if t.innerType != voidTypeId() {
+            run pushUleb128(&mut info, 3)
+            run pushRef4(&mut info, &mut refPatches, t.innerType)
+            run pushU8(&mut info, u64.wrappingToU8(t.byteSize))
+          } else {
+            run pushUleb128(&mut info, 4)
+            run pushU8(&mut info, u64.wrappingToU8(t.byteSize))
+          }
+        }
+        TypeKind.Const => {
+          if t.innerType != voidTypeId() {
+            run pushUleb128(&mut info, 5)
+            run pushRef4(&mut info, &mut refPatches, t.innerType)
+          } else {
+            run pushUleb128(&mut info, 22)
+          }
+        }
+        TypeKind.Volatile => {
+          if t.innerType != voidTypeId() {
+            run pushUleb128(&mut info, 6)
+            run pushRef4(&mut info, &mut refPatches, t.innerType)
+          } else {
+            run pushUleb128(&mut info, 23)
+          }
+        }
+        TypeKind.Restrict => {
+          if t.innerType != voidTypeId() {
+            run pushUleb128(&mut info, 7)
+            run pushRef4(&mut info, &mut refPatches, t.innerType)
+          } else {
+            run pushUleb128(&mut info, 24)
+          }
+        }
+        TypeKind.Typedef => {
+          run pushUleb128(&mut info, 8)
+          run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&t.name))
+          run pushRef4(&mut info, &mut refPatches, t.innerType)
+        }
+        TypeKind.Struct | TypeKind.Union => {
+          let code: u64 = if t.kind == TypeKind.Union { 10 } else { 9 }
+          run pushUleb128(&mut info, code)
+          run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&t.name))
+          run pushUleb128(&mut info, t.byteSize)
+          let mems = List<MemberDesc>.asSlice(&t.members)
+          let mut mi = usize.ZERO
+          while mi < mems.length {
+            let m = &mems[mi]
+            if m.isBitField {
+              run pushUleb128(&mut info, 12)
+              run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&m.name))
+              run pushRef4(&mut info, &mut refPatches, m.typeId)
+              run pushUleb128(&mut info, m.bitSize)
+              run pushUleb128(&mut info, m.bitOffset)
+            } else {
+              run pushUleb128(&mut info, 11)
+              run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&m.name))
+              run pushRef4(&mut info, &mut refPatches, m.typeId)
+              run pushUleb128(&mut info, m.byteOffset)
+            }
+            mi = mi + usize.ONE
+          }
+          run pushU8(&mut info, 0) // end children
+        }
+        TypeKind.Enum => {
+          run pushUleb128(&mut info, 13)
+          run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&t.name))
+          run pushU8(&mut info, t.encoding)
+          run pushU8(&mut info, u64.wrappingToU8(t.byteSize))
+          run pushRef4(&mut info, &mut refPatches, t.innerType)
+          let enums = List<EnumeratorDesc>.asSlice(&t.enumerators)
+          let mut ei = usize.ZERO
+          while ei < enums.length {
+            run pushUleb128(&mut info, 14)
+            run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&enums[ei].name))
+            run pushSleb128(&mut info, enums[ei].value)
+            ei = ei + usize.ONE
+          }
+          run pushU8(&mut info, 0) // end children
+        }
+        TypeKind.Array => {
+          run pushUleb128(&mut info, 15)
+          run pushRef4(&mut info, &mut refPatches, t.innerType)
+          run pushUleb128(&mut info, 16)
+          run pushRef4(&mut info, &mut refPatches, t.indexType)
+          run pushUleb128(&mut info, t.arrayCount)
+          run pushU8(&mut info, 0) // end children
+        }
+      }
+      ti = ti + usize.ONE
+    }
+
+    // Emit `DW_TAG_subprogram` DIEs with `DW_TAG_formal_parameter` and `DW_TAG_variable` children.
+    let subSlice = List<SubprogramDesc>.asSlice(&self.subprograms)
+    let mut si = usize.ZERO
+    while si < subSlice.length {
+      let sp = &subSlice[si]
+      let hasRet = sp.returnType != voidTypeId()
+      run pushUleb128(&mut info, if hasRet { 17 } else { 18 })
+      run pushTextAddr(&mut info, &mut infoRelocs, sp.textOffset)
+      run pushU32Le(&mut info, sp.codeSize)
+      // DW_AT_frame_base = DW_OP_reg0 + frameReg (for reg <= 31: 0x50 + reg)
+      run pushUleb128(&mut info, 1)
+      run pushU8(&mut info, u8.wrappingAdd(0x50, self.frameReg & 31))
+      run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&sp.name))
+      run pushU8(&mut info, 1) // decl_file = 1
+      run pushUleb128(&mut info, sp.declLine)
+      if hasRet {
+        run pushRef4(&mut info, &mut refPatches, sp.returnType)
+      }
+      run pushU8(&mut info, if sp.external { 1 } else { 0 })
+
+      let vars = List<VarDesc>.asSlice(&sp.vars)
+      let mut vi = usize.ZERO
+      while vi < vars.length {
+        let v = &vars[vi]
+        run pushUleb128(&mut info, if v.isParam { 19 } else { 20 })
+        run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&v.name))
+        run pushU8(&mut info, 1)
+        run pushUleb128(&mut info, v.declLine)
+        run pushRef4(&mut info, &mut refPatches, v.typeId)
+        // DW_AT_location = DW_OP_fbreg (0x91) <sleb128 fbOffset>
+        let mut locExpr = Bytes.make()
+        run pushU8(&mut locExpr, 0x91)
+        run pushSleb128(&mut locExpr, v.fbOffset)
+        run pushUleb128(&mut info, usize.toU64(Bytes.length(&locExpr)))
+        run Bytes.append(&mut info, Bytes.asSlice(&locExpr))
+        vi = vi + usize.ONE
+      }
+      run pushU8(&mut info, 0) // end subprogram children
+      si = si + usize.ONE
+    }
+
+    // Emit file-scope `DW_TAG_variable` DIEs.
+    let globSlice = List<GlobalVarDesc>.asSlice(&self.globals)
+    let mut gi = usize.ZERO
+    while gi < globSlice.length {
+      let g = &globSlice[gi]
+      run pushUleb128(&mut info, 21)
+      run pushStrp(&mut info, &mut debugStr, &mut infoRelocs, Bytes.asSlice(&g.name))
+      run pushU8(&mut info, 1)
+      run pushUleb128(&mut info, g.declLine)
+      run pushRef4(&mut info, &mut refPatches, g.typeId)
+      run pushU8(&mut info, if g.external { 1 } else { 0 })
+      gi = gi + usize.ONE
+    }
+
+    // End children of `DW_TAG_compile_unit`.
+    run pushU8(&mut info, 0)
+
+    // Patch CU `unit_length` and all `DW_FORM_ref4` type references.
+    let cuLen = usize.toU64(Bytes.length(&info) - 4)
+    patchU32Le(&mut info, usize.ZERO, cuLen)
+    let offs = List<u64>.asSlice(&typeOffsets)
+    let patches = List<RefPatch>.asSlice(&refPatches)
+    let mut pi = usize.ZERO
+    while pi < patches.length {
+      let p = patches[pi]
+      if p.typeId < offs.length {
+        patchU32Le(&mut info, p.offset, offs[p.typeId])
+      }
+      pi = pi + usize.ONE
+    }
+
+    let debugLine = run buildMinimalDebugLine(Bytes.asSlice(&self.sourceName), self.textSize, &mut lineRelocs)
+    return EncodedDwarf {
+      debugInfo: move info,
+      debugAbbrev: move debugAbbrev,
+      debugStr: move debugStr,
+      debugLine: move debugLine,
+      infoRelocs: move infoRelocs,
+      lineRelocs: move lineRelocs,
+    }
+  }
+}
