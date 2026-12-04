@@ -1,0 +1,327 @@
+//! End-to-end tests for real `blockaddress` + `indirectbr` computed `goto` (`c.IndirectBrCases`):
+//! 1. Verifies `SsaLlvm` + `Bitcode` emits real LLVM `blockaddress(@fn, %bb)` (both in static
+//!    dispatch table initializers and inline `&&label`) and real `indirectbr ptr` with ZERO
+//!    `switch` double dispatch, inspected via `llvm-dis`.
+//! 2. Executes inline `&&L`, static `const void * const dispatch_table[]`, and QuickJS-style
+//!    `__extension__ ({ goto *dispatch_table[opcode = *pc++]; });` bytecode loops at BOTH
+//!    `-O0` (direct backend via `desugarIndirectBranch`) AND `-O2` (LLVM `blockaddress`/`indirectbr`).
+
+import backend.Bitcode { Module }
+import backend.SsaData { DataObject, Lowered, LoweredFunction }
+import backend.SsaFunction { Exit }
+import backend.SsaLlvm as SsaLlvm { EmitOptions, Unsupported }
+import backend.SsaVerification as SsaVerification { Violation }
+import c.CompileUnit as CompileUnit
+import c.DeclCache as DC
+import c.Driver as CcDriver
+import c.LowerData { CDataObject }
+import c.LowerSsa as LS
+import c.Parser as Parser { DeclSession }
+import c.Predefs { PpMode }
+import c.Preprocessor as PP { PpSession, SearchPaths, SourceStore }
+import c.Standard { CStandard, LanguageMode }
+import c.Stmt as Stmt
+import c.TypedTree { FunctionBodyRecord, TypedDecl }
+import semantic.ContentHash { ContentHash }
+import semantic.CTarget { CTarget }
+import semantic.Target { Id, Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import silk.platform.native.host_input { NativeHostInput }
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInputError }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == usize.ZERO { return true }
+  if needle.length > haystack.length { return false }
+  let limit = haystack.length - needle.length
+  let mut i = usize.ZERO
+  while i <= limit {
+    let mut j = usize.ZERO
+    let mut ok = true
+    while j < needle.length {
+      if haystack[i + j] != needle[j] {
+        ok = false
+        break
+      }
+      j = j + usize.ONE
+    }
+    if ok { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn joinLines(lines: &[&[u8]]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  let mut i = usize.ZERO
+  while i < lines.length {
+    run Bytes.append(&mut out, lines[i])
+    run Bytes.append(&mut out, b"\n")
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn runBinaryExitCode(binPath: &Path) -> i32
+  ! ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let req = run ChildProcess.request(binPath)
+  let res = run ChildProcess.submit(&req)
+  return Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+}
+
+effect fn compileAndRun(
+  cwd: &[u8],
+  tag: &[u8],
+  src: &[u8],
+  extraFlags: &[&[u8]],
+  wantExit: i32,
+  label: string<'static>,
+) -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  let mut srcBuf = run Bytes.copy(b"/tmp/silk_ibr_")
+  run Bytes.append(&mut srcBuf, tag)
+  run Bytes.append(&mut srcBuf, b".c")
+  let mut binBuf = run Bytes.copy(b"/tmp/silk_ibr_")
+  run Bytes.append(&mut binBuf, tag)
+  run Bytes.append(&mut binBuf, b".out")
+  let srcPath = run Path.fromBytes(Bytes.asSlice(&srcBuf))
+  let binPath = run Path.fromBytes(Bytes.asSlice(&binBuf))
+  run FileSystem.writeFile(&srcPath, src)
+
+  let mut args = List<Bytes>.make()
+  let mut ei = usize.ZERO
+  while ei < extraFlags.length {
+    run List<Bytes>.append(&mut args, run Bytes.copy(extraFlags[ei]))
+    ei = ei + usize.ONE
+  }
+  run List<Bytes>.append(&mut args, run Bytes.copy(b"-o"))
+  run List<Bytes>.append(&mut args, run Bytes.copy(Bytes.asSlice(&binBuf)))
+  run List<Bytes>.append(&mut args, run Bytes.copy(Bytes.asSlice(&srcBuf)))
+
+  let out = run CcDriver.runArgs(
+    List<Bytes>.asSlice(&args),
+    Target.forId(Id.Aarch64AppleDarwin),
+    cwd,
+  )
+  run Testing.expect(out.status == 0, label)
+  let code = run runBinaryExitCode(&binPath)
+  drop run Effect.result(FileSystem.removeFile(&srcPath))
+  drop run Effect.result(FileSystem.removeFile(&binPath))
+  run Testing.expect(code == wantExit, label)
+  return ()
+}
+
+/// Lowers a QuickJS-style static dispatch table + `goto *dispatch_table[op]` to LLVM bitcode
+/// via `SsaLlvm` and verifies with `llvm-dis` that the IR contains real `blockaddress(@..., %...)`
+/// and `indirectbr ptr` with ZERO `switch` instructions!
+effect fn checkLlvmDisBlockAddressAndIndirectBr() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  let src = run joinLines(&[
+    b"int dispatch_vm(const unsigned char *pc) {",
+    b"  int acc = 1;",
+    b"  __extension__ static const void * const tbl[4] = {",
+    b"    &&op_add, &&op_mul, &&op_done, &&op_def",
+    b"  };",
+    b"  __extension__ ({ goto *tbl[*pc++]; });",
+    b"  {",
+    b"  op_add: acc += (int)*pc++; __extension__ ({ goto *tbl[*pc++]; });",
+    b"  op_mul: acc *= (int)*pc++; __extension__ ({ goto *tbl[*pc++]; });",
+    b"  op_done: return acc;",
+    b"  op_def: return -1;",
+    b"  }",
+    b"}",
+  ])
+  let target = CTarget.forId(Id.Aarch64AppleDarwin)
+  let mode = LanguageMode { standard: CStandard.C17, gnuExtensions: true }
+  let ppMode = PpMode.fromTarget(mode, &target, false)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut declSess = run DeclSession.make(false)
+  let paths = SearchPaths.make()
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/test/ibr_ir.c",
+    Bytes.asSlice(&src),
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+  let ppUnit = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/ibr_ir.c")
+  let tObj = target.target()
+  let modeHash = DC.computeDeclModeHash(mode, tObj.name(), ContentHash { high: 1, low: 0 })
+  let parsed = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&ppUnit.chunks),
+    mode,
+    &target,
+    false,
+    modeHash,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(parsed.errorCount == 0, "ibr_ir.c parses cleanly")
+  let decls = List<TypedDecl>.asSlice(&parsed.typed.decls)
+  let bodyRecs = List<FunctionBodyRecord>.asSlice(&parsed.typed.bodies)
+  run Testing.expect(bodyRecs.length == usize.ONE, "one function body parsed")
+  let fDecl = decls[u32.toUsize(bodyRecs[0].declId)]
+  let body = run Stmt.parseFunctionBody(
+    List<u32>.asSlice(&ppUnit.chunks),
+    &bodyRecs[0],
+    fDecl,
+    &parsed.scope,
+    mode,
+    &target,
+    false,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(body.errorCount == 0, "dispatch_vm checks with 0 body errors")
+  let lowered = run LS.lowerFunctionBody(
+    b"dispatch_vm",
+    &body,
+    decls,
+    mode,
+    &target,
+    &declSess,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  let viol = run SsaVerification.check(&lowered.function)
+  run Testing.expect(!Option<Violation>.isSome(&viol), "lowered dispatch_vm passes SsaVerification")
+  // Verify SSA IR uses Exit.IndirectBranch (ZERO Exit.Switch!).
+  let mut hasIbr = false
+  let mut hasSw = false
+  let bc = lowered.function.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    if lowered.function.block(b).exit == Exit.IndirectBranch { hasIbr = true }
+    if lowered.function.block(b).exit == Exit.Switch { hasSw = true }
+    b = b + usize.ONE
+  }
+  run Testing.expect(hasIbr && !hasSw, "SSA uses Exit.IndirectBranch with zero Exit.Switch")
+
+  // Emit LLVM bitcode via SsaLlvm.emitUnit.
+  let mut unit = Lowered.make()
+  let lObjs = List<CDataObject>.asSlice(&lowered.localObjects)
+  let mut oi = usize.ZERO
+  while oi < lObjs.length {
+    run List<DataObject>.append(&mut unit.objects, run CompileUnit.copyDataObject(&lObjs[oi].data))
+    oi = oi + usize.ONE
+  }
+  run List<LoweredFunction>.append(
+    &mut unit.functions,
+    LoweredFunction { function: move lowered.function, exported: run Bytes.copy(b"dispatch_vm") },
+  )
+  let mut mod = Module.make()
+  let emitOpts = EmitOptions.plain()
+  let emitOk = match run Effect.result(SsaLlvm.emitUnit(&mut mod, &unit, 64, &emitOpts)) {
+    Result<(), Unsupported | OutOfMemoryError>.Success { .. } => true
+    Result<(), Unsupported | OutOfMemoryError>.Failure { .. } => false
+  }
+  run Testing.expect(emitOk, "SsaLlvm.emitUnit succeeds")
+  let bcBytes = run mod.encode()
+  let bcPath = run Path.make("/tmp/silk_ibr_inspect.bc")
+  run FileSystem.writeFile(&bcPath, Bytes.asSlice(&bcBytes))
+
+  // Disassemble with Homebrew llvm-dis if available and verify real blockaddress + indirectbr.
+  let llvmDis = run Path.make("/opt/homebrew/opt/llvm/bin/llvm-dis")
+  if run FileSystem.exists(&llvmDis) {
+    let mut req = run ChildProcess.request(&llvmDis)
+    run ChildProcess.addArgument(&mut req, "-o")
+    run ChildProcess.addArgument(&mut req, "-")
+    run ChildProcess.addArgument(&mut req, "/tmp/silk_ibr_inspect.bc")
+    let out = run ChildProcess.submit(&req)
+    let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+    let irText = ChildProcess.outputBytes(&out)
+    run Testing.expect(rc == 0, "llvm-dis decodes emitted bitcode cleanly")
+    run Testing.expect(containsBytes(irText, b"blockaddress(@dispatch_vm"), "LLVM IR global dispatch table holds real blockaddress(@dispatch_vm, ...)")
+    run Testing.expect(containsBytes(irText, b"indirectbr ptr "), "LLVM IR uses real indirectbr ptr")
+    run Testing.expect(!containsBytes(irText, b"switch "), "LLVM IR has ZERO switch double dispatch")
+  }
+  drop run Effect.result(FileSystem.removeFile(&bcPath))
+  return ()
+}
+
+effect fn runAllIndirectBrChecks(cwd: &[u8]) -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  run checkLlvmDisBlockAddressAndIndirectBr()
+
+  let src = run joinLines(&[
+    b"enum { OP_ADD = 0, OP_MUL = 1, OP_SUB = 2, OP_DONE = 3, OP_COUNT = 4 };",
+    b"static int run_vm(const unsigned char *pc) {",
+    b"  int acc = 2;",
+    b"  unsigned char opcode;",
+    b"  __extension__ static const void * const dispatch_table[256] = {",
+    b"    &&case_OP_ADD,",
+    b"    &&case_OP_MUL,",
+    b"    &&case_OP_SUB,",
+    b"    &&case_OP_DONE,",
+    b"    [OP_COUNT ... 255] = &&case_default",
+    b"  };",
+    b"  __extension__ ({ goto *dispatch_table[opcode = *pc++]; });",
+    b"  {",
+    b"  case_OP_ADD: acc += (int)*pc++; __extension__ ({ goto *dispatch_table[opcode = *pc++]; });",
+    b"  case_OP_MUL: acc *= (int)*pc++; __extension__ ({ goto *dispatch_table[opcode = *pc++]; });",
+    b"  case_OP_SUB: acc -= (int)*pc++; __extension__ ({ goto *dispatch_table[opcode = *pc++]; });",
+    b"  case_OP_DONE: return acc;",
+    b"  case_default: return -1;",
+    b"  }",
+    b"}",
+    b"static int inline_jump(int sel) {",
+    b"  const void *target = sel ? &&yes : &&no;",
+    b"  goto *target;",
+    b"yes: return 11;",
+    b"no: return 5;",
+    b"}",
+    b"int main(void) {",
+    b"  const unsigned char prog[] = { OP_ADD, 5, OP_MUL, 4, OP_SUB, 3, OP_DONE };",
+    b"  /* ((2 + 5) * 4) - 3 = 25; 25 + 11 + 5 = 41 */",
+    b"  return run_vm(prog) + inline_jump(1) + inline_jump(0);",
+    b"}",
+  ])
+  let directFlags: [&[u8]; 2] = [b"-O0", b"--backend=direct"]
+  let llvmFlags: [&[u8]; 2] = [b"-O2", b"--backend=llvm"]
+  run compileAndRun(cwd, b"direct_o0", Bytes.asSlice(&src), &directFlags, 41, "inline &&L + static dispatch_table + goto *p passes at -O0 direct")
+  run compileAndRun(cwd, b"llvm_o2", Bytes.asSlice(&src), &llvmFlags, 41, "inline &&L + static dispatch_table + goto *p passes at -O2 LLVM (real blockaddress + indirectbr)")
+  return ()
+}
+
+effect fn runSuiteWithProviders(cwd: &[u8]) -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  let mut clock = OsMonotonicClock.make()
+  let mut child = OsChildProcess.make()
+  return run runAllIndirectBrChecks(cwd)
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<ChildProcess>(&mut child)
+}
+
+test effect fn indirectBranchBlockAddressSuite() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | HostInputError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let cwd = run NativeHostInput.workingDirectory() |> Effect.provideMut<Allocator>(&mut allocator)
+  return run runSuiteWithProviders(Bytes.asSlice(&cwd)) |> Effect.provideMut<Allocator>(&mut allocator)
+}

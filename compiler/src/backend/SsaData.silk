@@ -24,6 +24,8 @@ import silk.collections.bytes {Bytes}
 import silk.collections.list {List}
 import silk.core.option {Option}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u8
+import silk.num.u32
 import silk.num.u64
 import silk.num.usize
 
@@ -31,12 +33,15 @@ import silk.num.usize
 pub struct DataPointer {
   /// Byte offset within the owning [`DataObject`]'s `image` where the address is patched.
   pub offset: usize,
-  /// Target symbol name referenced by this pointer.
+  /// Target symbol name referenced by this pointer (for `blockTag != 0`, the owning function's symbol).
   pub symbol: Bytes,
   /// Unsigned byte addend added to `symbol`'s address.
   pub addend: u64,
   /// Pointer width in bytes (4 on 32-bit targets, 8 on 64-bit targets).
   pub size: usize,
+  /// When non-zero, references the address of the basic block with `Block.addressTag == blockTag`
+  /// inside function `symbol` (`blockaddress(@symbol, %bb)`); `0` for a normal symbol relocation.
+  pub blockTag: u32,
 }
 
 /// One static data object emitted alongside lowered SSA functions.
@@ -690,4 +695,152 @@ pub effect fn lowerConstantSwitches(function: &mut SsaFunction, objects: &mut Li
     block = block + usize.ONE
   }
   return changed
+}
+
+fn writeLittleEndianU64(image: &mut Bytes, offset: usize, width: usize, value: u64) -> () {
+  let slice = Bytes.asMutSlice(&mut image.*)
+  let mut i = usize.ZERO
+  while i < width && offset + i < slice.length {
+    slice[offset + i] = u64.toU8(u64.bitAnd(u64.shiftRight(value, usize.toU64(i) * 8), 255))
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Lowers any `blockTag != 0` block-address relocations in `object` to their integer tag values
+/// directly in `object.image` so direct backends (`AArch64Emit`, `X86Emit`, `WasmEmission`) can
+/// dispatch them via a desugared `Exit.Switch` without machine-level `blockaddress` relocations.
+pub effect fn desugarDataObjectBlockPointers(object: &mut DataObject) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ps = List<DataPointer>.asSlice(&object.pointers)
+  let mut anyBlockPtr = false
+  let mut i = usize.ZERO
+  while i < ps.length {
+    if ps[i].blockTag != 0 {
+      anyBlockPtr = true
+      break
+    }
+    i = i + usize.ONE
+  }
+  if !anyBlockPtr { return false }
+  let mut kept = List<DataPointer>.make()
+  i = usize.ZERO
+  while i < ps.length {
+    if ps[i].blockTag != 0 {
+      writeLittleEndianU64(&mut object.image, ps[i].offset, ps[i].size, u32.toU64(ps[i].blockTag))
+    } else {
+      run List<DataPointer>.append(
+        &mut kept,
+        DataPointer {
+          offset: ps[i].offset,
+          symbol: run Bytes.copy(Bytes.asSlice(&ps[i].symbol)),
+          addend: ps[i].addend,
+          size: ps[i].size,
+          blockTag: 0,
+        },
+      )
+    }
+    i = i + usize.ONE
+  }
+  object.pointers = move kept
+  return true
+}
+
+/// Desugars `Operation.BlockAddress` and `Exit.IndirectBranch` in `function` into integer block-tag
+/// constants and `Exit.Switch` terminators for direct backends (`AArch64Emit`, `X86Emit`,
+/// `WasmEmission`) while keeping LLVM (`SsaLlvm`) on native `blockaddress` + `indirectbr`.
+/// Must run before `SsaPromotion` so `Exit.Switch` targets carry no block parameters.
+pub effect fn desugarIndirectBranch(function: &mut SsaFunction) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !function.hasIndirectBranch() { return false }
+  let ptrBits = function.addressBits
+  let addrKind = Kind.address(ptrBits)
+  let intKind = Kind.integer(ptrBits)
+
+  // 1. Replace every `Operation.BlockAddress { block }` with `constant(addrKind, block.addressTag)`.
+  let instCount = function.instructionCount()
+  let mut subs = List<u64>.make()
+  let mut anySub = false
+  let mut ii = usize.ZERO
+  while ii < instCount {
+    let inst = function.instruction(ii)
+    if !inst.removed {
+      if let Operation.BlockAddress {block: targetBlk} = inst.operation {
+        if !anySub {
+          run List<u64>.appendRepeated(&mut subs, none(), function.valueCount())
+          anySub = true
+        }
+        let tag = function.blockAddressTag(targetBlk)
+        let tagVal = if tag != 0 { u32.toU64(tag) } else { usize.toU64(targetBlk) + 1 }
+        let c = run function.constant(addrKind, tagVal)
+        let resIdx = u64.toUsize(inst.result)
+        while List<u64>.length(&subs) <= resIdx {
+          run List<u64>.append(&mut subs, none())
+        }
+        List<u64>.set(&mut subs, resIdx, c)
+        function.remove(ii)
+      }
+    }
+    ii = ii + usize.ONE
+  }
+  if anySub {
+    function.substitute(&mut subs)
+  }
+
+  // 2. Replace every `Exit.IndirectBranch` with `PtrToInt(target)` + `Exit.Switch` over `addressTag`.
+  let origBlocks = function.blockCount()
+  let mut trapBlk = usize.MAX
+  let mut bi = usize.ZERO
+  while bi < origBlocks {
+    if function.block(bi).exit == Exit.IndirectBranch {
+      if trapBlk == usize.MAX {
+        trapBlk = run function.newBlock()
+        function.startBlock(trapBlk)
+        run function.trap()
+      }
+      let targetVal = function.block(bi).value
+      let place = function.block(bi).place
+      let pos = List<usize>.length(&function.block(bi).instructions)
+      let tagInt = run function.insertInstruction(bi, pos, Operation.Cast {operation: Cast.PtrToInt}, intKind, &[targetVal], place)
+      let mut cases = List<u64>.make()
+      let mut newEdges = List<Edge>.make()
+      run List<Edge>.append(&mut newEdges, Edge {block: trapBlk, arguments: List<u64>.make()})
+      let origEdgeCount = List<Edge>.length(&function.block(bi).edges)
+      let mut ei = usize.ZERO
+      while ei < origEdgeCount {
+        let dst = List<Edge>.asSlice(&function.block(bi).edges)[ei].block
+        let tag = function.blockAddressTag(dst)
+        let tagU64 = if tag != 0 { u32.toU64(tag) } else { usize.toU64(dst) + 1 }
+        // Deduplicate case values so `SsaVerification` sees unique switch cases.
+        let existingCases = List<u64>.asSlice(&cases)
+        let mut dup = false
+        let mut ci = usize.ZERO
+        while ci < existingCases.length {
+          if existingCases[ci] == tagU64 {
+            dup = true
+            break
+          }
+          ci = ci + usize.ONE
+        }
+        if !dup {
+          run List<u64>.append(&mut cases, tagU64)
+          run List<Edge>.append(&mut newEdges, Edge {block: dst, arguments: List<u64>.make()})
+        }
+        ei = ei + usize.ONE
+      }
+      function.setSwitch(bi, tagInt, move cases, move newEdges)
+    }
+    bi = bi + usize.ONE
+  }
+  // Clear addressTag after desugaring so CFG passes can freely optimize the switch.
+  bi = usize.ZERO
+  while bi < origBlocks {
+    if function.blockAddressTag(bi) != 0 {
+      function.setBlockAddressTag(bi, 0)
+    }
+    bi = bi + usize.ONE
+  }
+  return true
 }
