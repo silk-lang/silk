@@ -124,6 +124,7 @@ import c.Stmt as Stmt {
   TypedBody,
   TypedStmt,
 }
+import c.PersistCache { PersistCache }
 import c.Token as Tok
 import c.Type { TypeArena, TypeId, TypeKind }
 import c.TypedTree {
@@ -134,8 +135,15 @@ import c.TypedTree {
   TypedExpr,
   TypedUnit,
 }
+import driver.ElfDebug { DebugLineMap as ElfDebugLineMap }
+import driver.ElfIncremental
+import driver.ElfIncremental { IncrementalResult as ElfIncrementalResult }
+import driver.ElfInput { LinkError as ElfLinkError }
+import driver.ElfLink { LinkOptions as ElfLinkOptions }
 import driver.HostRename
 import driver.MachODebug { DebugLineMap }
+import driver.MachOIncremental
+import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
 import driver.MachOInput
 import driver.MachOInput { LinkError }
 import driver.MachOLink
@@ -1378,6 +1386,32 @@ pub effect fn compileUnitWith(
 ) -> CompiledUnit
   ! OutOfMemoryError
   ? &mut Allocator {
+  let mut noPersist = PersistCache.disabled()
+  return run compileUnitWithPersist(
+    unit, mode, target, hosted, cfg, modeHash, &mut declSess.*, &mut bodyCache.*, &mut noPersist,
+    chunkPool, embedPool, idents, policy, &mut parserDiagsOut.*,
+  )
+}
+
+/// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
+pub effect fn compileUnitWithPersist(
+  unit: &PreprocessedUnit,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  cfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  persist: &mut PersistCache,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  policy: &WarningPolicy,
+  parserDiagsOut: &mut List<ResolvedDiagnostic>,
+) -> CompiledUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
   let optLevel = cfg.optLevel
   // Whole-unit SSA mode: every needed body is lowered before any is emitted (inlining needs the
   // callees; the LLVM backend needs the SSA).
@@ -1385,6 +1419,12 @@ pub effect fn compileUnitWith(
   let targetId = target.id()
   let isAarch64 = targetId == Id.Aarch64AppleDarwin
   let isX86Linux = targetId == Id.X8664UnknownLinuxGnu
+  let persistTargetTag: u32 = if isAarch64 { 1 } else if isX86Linux { 2 } else { 0 }
+  let persistOptTag: u32 = match optLevel {
+    Level.None => 0
+    Level.Speed => 1
+    Level.Size => 2
+  }
 
   let parsed = run Parser.parseTranslationUnit(
     List<u32>.asSlice(&unit.chunks),
@@ -1528,7 +1568,22 @@ pub effect fn compileUnitWith(
     run List<BodyCacheKey>.append(&mut bodyKeys, key)
     // Whole-unit mode parses every body: inlining reads callee SSA, so the per-body front-end
     // shortcut cannot skip lowering (its `BodyCache` lookup happens after inlining instead).
-    let frontLookup = if wholeUnit { BodyLookupResult.Miss } else { bodyCache.lookup(key, &readEnv) }
+    let mut frontLookup = if wholeUnit { BodyLookupResult.Miss } else { bodyCache.lookup(key, &readEnv) }
+    if !wholeUnit && !bodyCache.disableCache && PersistCache.isEnabled(&persist.*) {
+      if let BodyLookupResult.Miss = frontLookup {
+        if let Option<u32>.Some { value: diskIdx } = move run PersistCache.loadBodyTemplate(
+          &mut persist.*,
+          key,
+          persistTargetTag,
+          persistOptTag,
+          &readEnv,
+          idents,
+          &mut bodyCache.*,
+        ) {
+          frontLookup = BodyLookupResult.Hit { entryIdx: diskIdx }
+        }
+      }
+    }
     match frontLookup {
       BodyLookupResult.Hit { entryIdx } => {
         run List<u32>.append(&mut cacheHitIdx, entryIdx)
@@ -1922,7 +1977,18 @@ pub effect fn compileUnitWith(
             reconcileFacts: move facts,
             templateDigest: ContentHash { high: 0, low: 0 },
           }
-          drop run bodyCache.recordCompiled(keySlice[bIdx], move reads, move tmpl)
+          let recIdx = run bodyCache.recordCompiled(keySlice[bIdx], move reads, move tmpl)
+          if !bodyCache.disableCache && PersistCache.isEnabled(&persist.*) {
+            run PersistCache.storeBodyTemplate(
+              &mut persist.*,
+              keySlice[bIdx],
+              persistTargetTag,
+              persistOptTag,
+              bodyCache.readsAt(recIdx),
+              bodyCache.templateAt(recIdx),
+              idents,
+            )
+          }
 
           if isAarch64 {
             run appendA64Fragment(&mut a64Frag, move singleA64)
@@ -2797,6 +2863,90 @@ pub effect fn linkA64HostedExecutable(
     Result<MachOLink.LinkOutput, LinkError | OutOfMemoryError>.Success { value } => Result<Bytes, Bytes>.succeed(move value.binary)
     Result<MachOLink.LinkOutput, LinkError | OutOfMemoryError>.Failure { error } => match move error {
       LinkError le => Result<Bytes, Bytes>.failResult(move le.detail)
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+/// Incrementally links or patches compiled AArch64 translation units plus optional native/SDK
+/// inputs into `outPath` via `driver.MachOIncremental.linkOrPatchNative` (§4.5).
+pub effect fn linkA64HostedExecutableIncremental(
+  outPath: &Path,
+  units: &mut [CompiledUnit],
+  nativeInputs: &[NativeLinkInput],
+  sdkRoot: &[u8],
+) -> Result<MachOIncrementalResult, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut merged = A64Fragment.make()
+  let multiTu = units.length > usize.ONE || nativeInputs.length > usize.ZERO
+  let mut i = usize.ZERO
+  while i < units.length {
+    if multiTu {
+      run qualifyA64LocalSymbols(
+        &mut units[i].a64Fragment,
+        List<Bytes>.asSlice(&units[i].localSymbols),
+        i,
+      )
+    }
+    let enc = run units[i].a64Fragment.encode()
+    let dec = run decodeA64(Bytes.asSlice(&enc))
+    run appendA64Fragment(&mut merged, move dec)
+    i = i + usize.ONE
+  }
+  if a64FragNeedsInt128Helpers(&merged) {
+    run AArch64Helpers.appendAll(&mut merged.functions)
+  }
+  run appendA64ComplexDivHelpersIfNeeded(&mut merged)
+  let encoded = run merged.encode()
+  let mut options = LinkOptions.executable()
+  options.deploymentVersion = DARWIN_DEPLOY_VER
+  options.incremental = true
+  let debugMap = DebugLineMap.make()
+  let res = run Effect.result(
+    MachOIncremental.linkOrPatchNative(outPath, Bytes.asSlice(&encoded), nativeInputs, sdkRoot, &mut options, &debugMap),
+  )
+  return match move res {
+    Result<MachOIncrementalResult, LinkError | FileError | WriterError | OutOfMemoryError>.Success { value } =>
+      Result<MachOIncrementalResult, Bytes>.succeed(value)
+    Result<MachOIncrementalResult, LinkError | FileError | WriterError | OutOfMemoryError>.Failure { error } => match move error {
+      LinkError le => Result<MachOIncrementalResult, Bytes>.failResult(move le.detail)
+      FileError _ => Result<MachOIncrementalResult, Bytes>.failResult(run Bytes.copy(b"filesystem error during incremental Mach-O link"))
+      WriterError _ => Result<MachOIncrementalResult, Bytes>.failResult(run Bytes.copy(b"writer error during incremental Mach-O link"))
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+/// Incrementally links or patches compiled x86-64 Linux translation units into `outPath` via
+/// `driver.ElfIncremental.linkOrPatchPlain` (§4.5, §6.5).
+pub effect fn linkX86ElfExecutableIncremental(
+  outPath: &Path,
+  units: &mut [CompiledUnit],
+) -> Result<ElfIncrementalResult, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut merged = X86Fragment.make()
+  let mut i = usize.ZERO
+  while i < units.length {
+    let enc = run units[i].x86Fragment.encode()
+    let dec = run decodeX86(Bytes.asSlice(&enc))
+    run appendX86Fragment(&mut merged, move dec)
+    i = i + usize.ONE
+  }
+  let encoded = run merged.encode()
+  let mut options = ElfLinkOptions.executable()
+  options.incremental = true
+  let debugMap = ElfDebugLineMap.make()
+  let res = run Effect.result(
+    ElfIncremental.linkOrPatchPlain(outPath, Bytes.asSlice(&encoded), &options, &debugMap),
+  )
+  return match move res {
+    Result<ElfIncrementalResult, ElfLinkError | FileError | OutOfMemoryError>.Success { value } =>
+      Result<ElfIncrementalResult, Bytes>.succeed(value)
+    Result<ElfIncrementalResult, ElfLinkError | FileError | OutOfMemoryError>.Failure { error } => match move error {
+      ElfLinkError le => Result<ElfIncrementalResult, Bytes>.failResult(move le.detail)
+      FileError _ => Result<ElfIncrementalResult, Bytes>.failResult(run Bytes.copy(b"filesystem error during incremental ELF64 link"))
       OutOfMemoryError oom => { fail move oom }
     }
   }

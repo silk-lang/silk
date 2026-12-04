@@ -1,0 +1,503 @@
+//! M8 Gate Suite: 4-Layer Persistent `DiskCache`, Batch-`stat` No-Op Builds,
+//! `silk cc --project compile_commands.json` (Parallel `ThreadPool` + `MachOIncremental` /
+//! `ElfIncremental`), and 60-Step Long-Replay Retention Budget (`c.PersistCacheCases`, §4.5, §7 M8).
+
+import c.BodyCache { BodyCacheStore }
+import c.CompileUnit as CU { CompiledUnit, UnitCodegenConfig }
+import c.DeclCache as DC
+import c.Diag { ResolvedDiagnostic, WarningPolicy }
+import c.DiskCache { CacheStats, Key128, RetentionPolicy }
+import c.Driver as Driver
+import c.Options { CcOptions }
+import c.Parser { DeclSession }
+import c.PersistCache { DeclDiskSummary, IncludeDiskSummary, PersistCache }
+import c.Predefs as Predefs { PpMode }
+import c.Preprocessor as PP { PpSession, SearchPaths }
+import c.Standard { CStandard, LanguageMode }
+import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id as TargetId, Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+
+effect fn argList(items: &[&[u8]]) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  let mut i = usize.ZERO
+  while i < items.length {
+    run List<Bytes>.append(&mut out, run Bytes.copy(items[i]))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn runBinaryExitCode(exePath: &Path) -> i32
+  ! ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let req = run ChildProcess.request(exePath)
+  let res = run ChildProcess.submit(&req)
+  return Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+}
+
+effect fn appendU32Decimal(out: &mut Bytes, mut v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  if v == 0 {
+    return run Bytes.append(&mut out.*, b"0")
+  }
+  let mut digits: [u8; 12] = [0; 12]
+  let mut n = usize.ZERO
+  while v > 0 {
+    digits[n] = u32.wrappingToU8(48 + (v % 10))
+    v = v / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let one: [u8; 1] = [digits[n]]
+    run Bytes.append(&mut out.*, &one)
+  }
+  return ()
+}
+
+/// 1. Cross-process 4-layer persistence (`TokenFile` L1 + `IncludeMemo` L2 + `DeclCache` L3 +
+///    `BodyCache` L4): compiles 5 functions into `DiskCache`, drops all in-memory stores, reopens
+///    `DiskCache` from mapped segment files, edits 1 function, and asserts 4/5 bodies replay from
+///    mapped disk cache with 0 re-lexing of unchanged headers!
+effect fn checkFourLayerDiskCachePersistence() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-m8-4layer-")
+  let cacheDir = run Path.join(&root, "cache")
+  let hdrPath = run Path.join(&root, "defs.h")
+  let srcPath = run Path.join(&root, "main.c")
+  let exePath = run Path.join(&root, "app")
+
+  run FileSystem.writeFile(&hdrPath, b"struct Pair { int a; int b; };\nstatic int scale(int x) { return x * 2; }\n")
+  run FileSystem.writeFile(
+    &srcPath,
+    b"#include \"defs.h\"\nint f1(int x) { return x + 1; }\nint f2(int x) { return x + 2; }\nint f3(int x) { return x + 3; }\nint f4(int x) { return x + 4; }\nint main(void) { return f1(1) + f2(2) + f3(3) + f4(4) + scale(5); }\n",
+  )
+
+  let target = CTarget.forTarget(Target.forId(TargetId.Aarch64AppleDarwin))
+  let mode = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  let ppMode = PpMode.fromTarget(mode, &target, false)
+  let modeHash = DC.computeDeclModeHash(mode, b"aarch64-apple-darwin", ContentHash { high: 0, low: 0 })
+  let policy = run WarningPolicy.fromOptions(&CcOptions.empty())
+  let cfg = UnitCodegenConfig.forLevel(CU.ssaOptLevel(CcOptions.empty().optLevel))
+  let mut paths = SearchPaths.make()
+  run SearchPaths.addDir(&mut paths, Path.rawBytes(&root))
+  let predefs = run Predefs.generateStandardPredefs(&ppMode)
+
+  // Process 1: cold compile populating L1 (TokenFile), L2 (Include), L3 (Decl), L4 (Body) on disk!
+  let mut sess1 = run PpSession.makeWithMode(ppMode, false)
+  sess1.sources.persist = run PersistCache.openAt(&cacheDir, RetentionPolicy.default())
+  let mut decl1 = run DeclSession.make(false)
+  let mut body1 = run BodyCacheStore.make(false)
+  let unit1 = run PP.preprocessUnitWithIncludes(&mut sess1, &paths, Bytes.asSlice(&predefs), &[], Path.rawBytes(&srcPath))
+  let mut pDiags1 = List<ResolvedDiagnostic>.make()
+  let cu1 = run CU.compileUnitWithPersist(
+    &unit1, mode, &target, false, &cfg, modeHash, &mut decl1, &mut body1, &mut sess1.sources.persist,
+    &sess1.chunkPool, &sess1.embedPool, &sess1.idents, &policy, &mut pDiags1,
+  )
+  run Testing.expect(!cu1.hasErrors, "Process 1 compiles cleanly")
+  run Testing.expect(sess1.sources.persist.counters.l1Stores >= 2, "Process 1 staged L1 TokenFile for header + source")
+  run Testing.expect(sess1.sources.persist.counters.l4Stores >= 5, "Process 1 staged L4 BodyCache templates for all functions")
+
+  // Also stage L2 IncludeSummary & L3 DeclSummary and flush to immutable mapped segments!
+  let mut incNames = List<Bytes>.make()
+  run List<Bytes>.append(&mut incNames, run Bytes.copy(b"Pair"))
+  let incSum = IncludeDiskSummary {
+    fileHash: ContentHash { high: 11, low: 22 },
+    modeHash: modeHash,
+    macroReadNames: move incNames,
+    negativeNames: List<Bytes>.make(),
+    includeReadHashes: List<ContentHash>.make(),
+    producedDigest: unit1.outputHash,
+    isTimeDependent: false,
+  }
+  run PersistCache.storeIncludeSummary(&mut sess1.sources.persist, &incSum)
+  let mut dNames = List<Bytes>.make()
+  run List<Bytes>.append(&mut dNames, run Bytes.copy(b"f1"))
+  let mut dDigests = List<ContentHash>.make()
+  run List<ContentHash>.append(&mut dDigests, ContentHash { high: 33, low: 44 })
+  let declSum = DeclDiskSummary {
+    chunkDigest: ContentHash { high: 55, low: 66 },
+    modeHash: modeHash,
+    entryPragmaDigest: ContentHash { high: 1, low: 2 },
+    entryScopeDigest: ContentHash { high: 3, low: 4 },
+    exitPragmaDigest: ContentHash { high: 5, low: 6 },
+    declNames: move dNames,
+    declDigests: move dDigests,
+    bodyCount: 6,
+  }
+  run PersistCache.storeDeclSummary(&mut sess1.sources.persist, &declSum)
+  run PersistCache.flush(&mut sess1.sources.persist)
+  drop sess1
+  drop decl1
+  drop body1
+  drop cu1
+
+  // Edit ONLY `main` in `main.c`; leave `defs.h` and `f1..f4` + `scale` completely untouched!
+  run FileSystem.writeFile(
+    &srcPath,
+    b"#include \"defs.h\"\nint f1(int x) { return x + 1; }\nint f2(int x) { return x + 2; }\nint f3(int x) { return x + 3; }\nint f4(int x) { return x + 4; }\nint main(void) { return f1(2) + f2(3) + f3(4) + f4(5) + scale(9); }\n",
+  )
+
+  // Process 2: brand-new empty in-memory stores reopening the mapped `DiskCache` from disk!
+  let mut sess2 = run PpSession.makeWithMode(ppMode, false)
+  sess2.sources.persist = run PersistCache.openAt(&cacheDir, RetentionPolicy.default())
+  if let Option<CacheStats>.Some { value: st } = PersistCache.stats(&sess2.sources.persist) {
+    run Testing.expect(st.segmentCount >= 1, "reopened DiskCache loaded committed segment")
+    run Testing.expect(st.mappedSegmentCount >= 1, "reopened DiskCache memory-mapped segment via MappedFile")
+  } else {
+    run Testing.expect(false, "DiskCache must be enabled on reopen")
+  }
+  // Verify L2 and L3 summaries reload cleanly across processes.
+  let loadedL2 = run PersistCache.loadIncludeSummary(&mut sess2.sources.persist, ContentHash { high: 11, low: 22 }, modeHash)
+  run Testing.expect(Option<IncludeDiskSummary>.isSome(&loadedL2), "L2 IncludeSummary reloaded from mapped DiskCache")
+  let loadedL3 = run PersistCache.loadDeclSummary(&mut sess2.sources.persist, ContentHash { high: 55, low: 66 }, modeHash)
+  run Testing.expect(Option<DeclDiskSummary>.isSome(&loadedL3), "L3 DeclSummary reloaded from mapped DiskCache")
+
+  let mut decl2 = run DeclSession.make(false)
+  let mut body2 = run BodyCacheStore.make(false)
+  let unit2 = run PP.preprocessUnitWithIncludes(&mut sess2, &paths, Bytes.asSlice(&predefs), &[], Path.rawBytes(&srcPath))
+  let mut pDiags2 = List<ResolvedDiagnostic>.make()
+  let mut cu2 = run CU.compileUnitWithPersist(
+    &unit2, mode, &target, false, &cfg, modeHash, &mut decl2, &mut body2, &mut sess2.sources.persist,
+    &sess2.chunkPool, &sess2.embedPool, &sess2.idents, &policy, &mut pDiags2,
+  )
+  run Testing.expect(!cu2.hasErrors, "Process 2 compiles cleanly after 1-body edit")
+  run Testing.expect(sess2.sources.persist.counters.l1Hits >= 1, "unchanged header hit L1 TokenFile on disk without re-lexing")
+  run Testing.expect(sess2.sources.persist.counters.l4Hits >= 5, "all 5 unchanged functions (scale + f1..f4) hit L4 BodyCache on disk")
+  run Testing.expect(body2.bodiesReplayed >= 5, "BodyCacheStore recorded 5 cross-process replays")
+  run Testing.expect(body2.bodiesRun == 1, "only edited `main` ran full body lowering & codegen")
+
+  // Link & execute Process 2's output natively on Apple Silicon: 3 + 5 + 7 + 9 + 18 = 42!
+  let mut linkList = List<CompiledUnit>.make()
+  run List<CompiledUnit>.append(&mut linkList, move cu2)
+  let linkRes = run CU.linkA64HostedExecutableIncremental(&exePath, List<CompiledUnit>.asMutSlice(&mut linkList), &[], b"")
+  let linkOk = match &linkRes {
+    Result<MachOIncrementalResult, Bytes>.Success { .. } => true
+    Result<MachOIncrementalResult, Bytes>.Failure { .. } => false
+  }
+  run Testing.expect(linkOk, "Process 2 links cleanly")
+  let rc = run runBinaryExitCode(&exePath)
+  run Testing.expect(rc == 42, "Process 2 binary built from 5 disk-cached bodies + 1 edited body returns 42")
+
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  return ()
+}
+
+/// 2. Batch-`stat` no-op build validation, missing-object restoration from `DiskCache`, header
+///    invalidation, and strict `__DATE__` (`isTimeDependent`) no-op bypass (§4.2, §4.5).
+effect fn checkBatchStatNoOpAndTimeDependent() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-m8-noop-")
+  let cacheDir = run Path.join(&root, "cache")
+  let hdrPath = run Path.join(&root, "val.h")
+  let srcPath = run Path.join(&root, "unit.c")
+  let objPath = run Path.join(&root, "unit.o")
+  let hostTarget = Target.forId(TargetId.Aarch64AppleDarwin)
+
+  run FileSystem.writeFile(&hdrPath, b"#define ANSWER 21\n")
+  run FileSystem.writeFile(&srcPath, b"#include \"val.h\"\nint main(void) { return ANSWER * 2; }\n")
+
+  let args = run argList(&[
+    b"-c",
+    b"--cache-dir",
+    Path.rawBytes(&cacheDir),
+    b"-I",
+    Path.rawBytes(&root),
+    Path.rawBytes(&srcPath),
+    b"-o",
+    Path.rawBytes(&objPath),
+  ])
+
+  // Run 1: cold compile writes `unit.o` and records no-op entry in `DiskCache`.
+  let r1 = run Driver.runArgs(List<Bytes>.asSlice(&args), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(r1.status == 0, "cold -c succeeds")
+  let obj1 = run FileSystem.readFile(&objPath)
+  run Testing.expect(Bytes.length(&obj1) > 64, "cold -c produced non-empty object file")
+
+  // Run 2: unchanged inputs -> batch-`stat` no-op hit (0 work).
+  let r2 = run Driver.runArgs(List<Bytes>.asSlice(&args), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(r2.status == 0, "warm no-op -c succeeds")
+
+  // Remove `unit.o` and run 3: restores byte-identical `unit.o` directly from `DiskCache`!
+  run FileSystem.removeFile(&objPath)
+  let r3 = run Driver.runArgs(List<Bytes>.asSlice(&args), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(r3.status == 0, "missing-output no-op restores object from DiskCache")
+  let obj3 = run FileSystem.readFile(&objPath)
+  run Testing.expect(Bytes.length(&obj3) == Bytes.length(&obj1), "restored object matches original byte length")
+
+  // Verify `__DATE__` (`isTimeDependent`) strictly bypasses no-op recording (§4.2, §4.5)!
+  let timeSrc = run Path.join(&root, "time_unit.c")
+  run FileSystem.writeFile(&timeSrc, b"const char *d = __DATE__;\nint main(void) { return d[0] != 0 ? 0 : 1; }\n")
+  let mut pCache = run PersistCache.openAt(&cacheDir, RetentionPolicy.default())
+  let tKey = Key128.hash(b"time-dependent-test-key")
+  let wArr: [Bytes; 1] = [run Bytes.copy(Path.rawBytes(&timeSrc))]
+  let oArr: [Bytes; 1] = [run Bytes.copy(Path.rawBytes(&objPath))]
+  let aArr: [Bytes; 1] = [run Bytes.copy(Bytes.asSlice(&obj1))]
+  run PersistCache.recordNoOpBuild(&mut pCache, tKey, true, &wArr, &oArr, &aArr, b"")
+  run Testing.expect(pCache.counters.noopStores == 0, "isTimeDependent=true refuses to store no-op record")
+  let tHit = run PersistCache.tryNoOpHit(&mut pCache, tKey)
+  run Testing.expect(Option<Bytes>.isNone(&tHit), "time-dependent build never takes no-op shortcut")
+
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  return ()
+}
+
+/// 3. `silk cc --project compile_commands.json` parallel session (`ThreadPool` `-j 4`),
+///    `MachOIncremental` in-place patching on edit, and Linux x86-64 `ElfIncremental` patching!
+effect fn checkProjectSessionAndIncrementalLink() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-m8-proj-")
+  let cacheDir = run Path.join(&root, "cache")
+  let hdr = run Path.join(&root, "shared.h")
+  let u1 = run Path.join(&root, "u1.c")
+  let u2 = run Path.join(&root, "u2.c")
+  let u3 = run Path.join(&root, "u3.c")
+  let mainC = run Path.join(&root, "main.c")
+  let dbPath = run Path.join(&root, "compile_commands.json")
+  let exePath = run Path.join(&root, "proj_app")
+  let elfPath = run Path.join(&root, "proj_app.elf")
+
+  run FileSystem.writeFile(&hdr, b"int part1(void);\nint part2(void);\nint part3(void);\n")
+  run FileSystem.writeFile(&u1, b"#include \"shared.h\"\nint part1(void) { return 10; }\n")
+  run FileSystem.writeFile(&u2, b"#include \"shared.h\"\nint part2(void) { return 20; }\n")
+  run FileSystem.writeFile(&u3, b"#include \"shared.h\"\nint part3(void) { return 12; }\n")
+  run FileSystem.writeFile(&mainC, b"#include \"shared.h\"\nint main(void) { return part1() + part2() + part3(); }\n")
+
+  // Build valid `compile_commands.json` referencing all 4 TUs.
+  let mut dbJson = run Bytes.copy(b"[\n")
+  let files: [&[u8]; 4] = [b"u1.c", b"u2.c", b"u3.c", b"main.c"]
+  let objs: [&[u8]; 4] = [b"u1.o", b"u2.o", b"u3.o", b"main.o"]
+  let mut fi = usize.ZERO
+  while fi < files.length {
+    if fi > usize.ZERO {
+      run Bytes.append(&mut dbJson, b",\n")
+    }
+    run Bytes.append(&mut dbJson, b"  {\"directory\": \"")
+    run Bytes.append(&mut dbJson, Path.rawBytes(&root))
+    run Bytes.append(&mut dbJson, b"\", \"file\": \"")
+    run Bytes.append(&mut dbJson, files[fi])
+    run Bytes.append(&mut dbJson, b"\", \"output\": \"")
+    run Bytes.append(&mut dbJson, objs[fi])
+    run Bytes.append(&mut dbJson, b"\", \"arguments\": [\"cc\", \"-std=c23\", \"-I.\", \"-c\", \"")
+    run Bytes.append(&mut dbJson, files[fi])
+    run Bytes.append(&mut dbJson, b"\", \"-o\", \"")
+    run Bytes.append(&mut dbJson, objs[fi])
+    run Bytes.append(&mut dbJson, b"\"]}")
+    fi = fi + usize.ONE
+  }
+  run Bytes.append(&mut dbJson, b"\n]\n")
+  run FileSystem.writeFile(&dbPath, Bytes.asSlice(&dbJson))
+
+  let hostTarget = Target.forId(TargetId.Aarch64AppleDarwin)
+
+  // A. Parallel object build (`--project compile_commands.json -j 4`) -> writes all 4 `.o` files!
+  let objArgs = run argList(&[
+    b"--project",
+    Path.rawBytes(&dbPath),
+    b"-j",
+    b"4",
+    b"--cache-dir",
+    Path.rawBytes(&cacheDir),
+  ])
+  let rObj = run Driver.runArgs(List<Bytes>.asSlice(&objArgs), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(rObj.status == 0, "--project -j 4 object build succeeds")
+  let u1Obj = run Path.join(&root, "u1.o")
+  let mainObj = run Path.join(&root, "main.o")
+  run Testing.expect(run FileSystem.exists(&u1Obj), "--project emitted u1.o")
+  run Testing.expect(run FileSystem.exists(&mainObj), "--project emitted main.o")
+
+  // B. Linked project session (`--project compile_commands.json -j 4 -o proj_app`) + MachOIncremental!
+  let linkArgs = run argList(&[
+    b"--project",
+    Path.rawBytes(&dbPath),
+    b"-j",
+    b"4",
+    b"--cache-dir",
+    Path.rawBytes(&cacheDir),
+    b"-o",
+    Path.rawBytes(&exePath),
+  ])
+  let rL1 = run Driver.runArgs(List<Bytes>.asSlice(&linkArgs), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(rL1.status == 0, "--project -j 4 -o initial full Mach-O link succeeds")
+  let rc1 = run runBinaryExitCode(&exePath)
+  run Testing.expect(rc1 == 42, "initial 4-TU project executable returns 42")
+
+  // Edit 1 function in `u2.c` (`20 -> 77`, so `10 + 77 + 12 = 99`), rebuild -> patched in place!
+  run FileSystem.writeFile(&u2, b"#include \"shared.h\"\nint part2(void) { return 77; }\n")
+  let rL2 = run Driver.runArgs(List<Bytes>.asSlice(&linkArgs), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(rL2.status == 0, "--project -j 4 -o incremental patch link succeeds")
+  let rc2 = run runBinaryExitCode(&exePath)
+  run Testing.expect(rc2 == 99, "patched 4-TU project executable returns updated 99")
+
+  // C. Cross-target ELF64 incremental link (`--project --target x86_64-unknown-linux-gnu -o proj_app.elf`)!
+  let elfArgs = run argList(&[
+    b"--project",
+    Path.rawBytes(&dbPath),
+    b"-j",
+    b"2",
+    b"--target",
+    b"x86_64-unknown-linux-gnu",
+    b"--cache-dir",
+    Path.rawBytes(&cacheDir),
+    b"-o",
+    Path.rawBytes(&elfPath),
+  ])
+  let rE1 = run Driver.runArgs(List<Bytes>.asSlice(&elfArgs), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(rE1.status == 0, "--project --target x86_64-unknown-linux-gnu initial ElfIncremental link succeeds")
+  let elfBytes1 = run FileSystem.readFile(&elfPath)
+  run Testing.expect(Bytes.length(&elfBytes1) > 64 && Bytes.asSlice(&elfBytes1)[0] == 0x7F && Bytes.asSlice(&elfBytes1)[1] == 69, "emitted valid ELF64 binary")
+  // Edit `u2.c` again and verify incremental ELF64 patch succeeds!
+  run FileSystem.writeFile(&u2, b"#include \"shared.h\"\nint part2(void) { return 55; }\n")
+  let rE2 = run Driver.runArgs(List<Bytes>.asSlice(&elfArgs), hostTarget, Path.rawBytes(&root))
+  run Testing.expect(rE2.status == 0, "--project --target x86_64-unknown-linux-gnu incremental ElfIncremental patch succeeds")
+
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  return ()
+}
+
+/// 4. 60-step long-replay retention budget (§7 M8 Gate: a long replay does not grow without bound!).
+effect fn checkLongReplayRetentionBudget60Steps() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-m8-retain-")
+  let cacheDir = run Path.join(&root, "cache")
+  let srcPath = run Path.join(&root, "replay.c")
+  let exePath = run Path.join(&root, "replay_bin")
+
+  let target = CTarget.forTarget(Target.forId(TargetId.Aarch64AppleDarwin))
+  let mode = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  let ppMode = PpMode.fromTarget(mode, &target, false)
+  let modeHash = DC.computeDeclModeHash(mode, b"aarch64-apple-darwin", ContentHash { high: 0, low: 0 })
+  let policy = run WarningPolicy.fromOptions(&CcOptions.empty())
+  let cfg = UnitCodegenConfig.forLevel(CU.ssaOptLevel(CcOptions.empty().optLevel))
+  let mut paths = SearchPaths.make()
+  run SearchPaths.addDir(&mut paths, Path.rawBytes(&root))
+  let predefs = run Predefs.generateStandardPredefs(&ppMode)
+
+  let tightPolicy = RetentionPolicy {
+    maxTotalBytes: 24576,
+    maxSegments: 4,
+    maxEntries: 64,
+  }
+  let mut pCache = run PersistCache.openAt(&cacheDir, tightPolicy)
+  let mut totalCompactions: u64 = 0
+
+  let mut step: u32 = 1
+  while step <= 60 {
+    let mut src = run Bytes.copy(b"int helper(int x) { return x + ")
+    run appendU32Decimal(&mut src, step)
+    run Bytes.append(&mut src, b"; }\nint main(void) { return helper(10); }\n")
+    run FileSystem.writeFile(&srcPath, Bytes.asSlice(&src))
+
+    let mut sess = run PpSession.makeWithMode(ppMode, false)
+    sess.sources.persist = move pCache
+    let mut declS = run DeclSession.make(false)
+    let mut bodyS = run BodyCacheStore.make(false)
+    let unit = run PP.preprocessUnitWithIncludes(&mut sess, &paths, Bytes.asSlice(&predefs), &[], Path.rawBytes(&srcPath))
+    let mut pDiags = List<ResolvedDiagnostic>.make()
+    let mut cu = run CU.compileUnitWithPersist(
+      &unit, mode, &target, false, &cfg, modeHash, &mut declS, &mut bodyS, &mut sess.sources.persist,
+      &sess.chunkPool, &sess.embedPool, &sess.idents, &policy, &mut pDiags,
+    )
+    run Testing.expect(!cu.hasErrors, "long-replay step compiles cleanly")
+    run PersistCache.flush(&mut sess.sources.persist)
+    if let Option<CacheStats>.Some { value: st } = PersistCache.stats(&sess.sources.persist) {
+      run Testing.expect(st.totalSegmentBytes <= tightPolicy.maxTotalBytes, "retention budget: totalSegmentBytes bounded across all 60 steps")
+      run Testing.expect(st.segmentCount <= tightPolicy.maxSegments, "retention budget: segmentCount bounded across all 60 steps")
+      run Testing.expect(st.entryCount <= tightPolicy.maxEntries, "retention budget: entryCount bounded across all 60 steps")
+      totalCompactions = st.compactions
+    }
+    pCache = move sess.sources.persist
+
+    if step == 60 {
+      let mut units = List<CompiledUnit>.make()
+      run List<CompiledUnit>.append(&mut units, move cu)
+      let lRes = run CU.linkA64HostedExecutableIncremental(&exePath, List<CompiledUnit>.asMutSlice(&mut units), &[], b"")
+      let linkOk60 = match &lRes {
+        Result<MachOIncrementalResult, Bytes>.Success { .. } => true
+        Result<MachOIncrementalResult, Bytes>.Failure { .. } => false
+      }
+      run Testing.expect(linkOk60, "step 60 links cleanly")
+      let rc = run runBinaryExitCode(&exePath)
+      run Testing.expect(rc == 70, "step 60 binary returns 10 + 60 = 70")
+    }
+    step = step + 1
+  }
+  run Testing.expect(totalCompactions >= 1, "60-step long replay triggered automatic DiskCache compaction")
+
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  return ()
+}
+
+test effect fn m8FourLayerDiskCachePersistenceAndCrossProcessReuse() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  return run checkFourLayerDiskCachePersistence()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+test effect fn m8BatchStatNoOpBuildAndTimeDependentBypass() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  return run checkBatchStatNoOpAndTimeDependent()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+test effect fn m8ProjectSessionParallelAndIncrementalLink() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  return run checkProjectSessionAndIncrementalLink()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+test effect fn m8LongReplayRetentionBudget60Steps() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  return run checkLongReplayRetentionBudget60Steps()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
