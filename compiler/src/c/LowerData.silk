@@ -17,6 +17,8 @@ import c.Parser { DeclSession }
 import c.Stmt { StaticLocalRecord }
 import c.Type { FieldSpec, QUAL_CONST, TypeArena, TypeId, TypeKind }
 import c.TypedTree {
+  BinaryOpKind,
+  BuiltinKind,
   ExprKind,
   InitItem,
   InitKind,
@@ -26,6 +28,7 @@ import c.TypedTree {
   SC_THREAD_LOCAL,
   TypedDecl,
   TypedUnit,
+  UnaryOpKind,
 }
 import semantic.CTarget { CTarget }
 import silk.collections.bytes { Bytes }
@@ -173,7 +176,18 @@ effect fn writeConstVal(
       return ()
     }
     ConstVal.Float { bits, .. } => {
-      if sizeBytes == 4 {
+      if session.types.isComplex(uq) {
+        let elemTy = session.types.complexElementType(uq)
+        let elemSz = match run Layout.typeLayout(&session.types, elemTy, target) {
+          Option.Some { value } => u64.toUsize(value.size)
+          Option.None => 8
+        }
+        if elemSz == 4 {
+          writeWord(&mut image.*, byteOffset, 4, f64BitsToF32Bits(bits))
+        } else {
+          writeWord(&mut image.*, byteOffset, 8, bits)
+        }
+      } else if sizeBytes == 4 {
         let f32b = f64BitsToF32Bits(bits)
         writeWord(&mut image.*, byteOffset, 4, f32b)
       } else if sizeBytes >= 8 {
@@ -255,6 +269,67 @@ effect fn writeConstVal(
   }
 }
 
+struct StringLitRef {
+  exprId: u32,
+  byteAddend: i64,
+}
+
+/// Unwraps casts and constant byte offsets around a string literal expression (`(char *)"hi"`,
+/// `"abc" + 1`, `&"abc"[2]`) so static pointer initializers emit a real `__c_str_*` data object
+/// instead of a placeholder `<string>` relocation.
+fn findStringLitRef(typed: &TypedUnit, exprId: u32, session: &DeclSession, depth: u32) -> Option<StringLitRef> {
+  if exprId == NO_EXPR || depth > 16 {
+    return Option<StringLitRef>.none()
+  }
+  let ex = typed.getExpr(exprId)
+  if ex.kind == ExprKind.StringLit {
+    return Option<StringLitRef>.some(StringLitRef { exprId: exprId, byteAddend: 0 })
+  }
+  if ex.kind == ExprKind.Cast {
+    return findStringLitRef(typed, ex.lhs, session, depth + 1)
+  }
+  if ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.AddrOf {
+    let sub = typed.getExpr(ex.lhs)
+    if sub.kind == ExprKind.Subscript {
+      if let Option<StringLitRef>.Some { value: inner } = findStringLitRef(typed, sub.lhs, session, depth + 1) {
+        let idxEx = typed.getExpr(sub.rhs)
+        let mut idxOff: i64 = 0
+        if idxEx.constValIdx != NO_CONST {
+          idxOff = u64.wrappingToI64(constValToU64(session.getConstVal(idxEx.constValIdx)))
+        }
+        let strEx = typed.getExpr(inner.exprId)
+        let unitW = u32.toI64(if strEx.stringUnitWidth > 0 { strEx.stringUnitWidth } else { 1 })
+        return Option<StringLitRef>.some(StringLitRef { exprId: inner.exprId, byteAddend: inner.byteAddend + idxOff * unitW })
+      }
+    }
+    return findStringLitRef(typed, ex.lhs, session, depth + 1)
+  }
+  if ex.kind == ExprKind.BinaryOp && (ex.binaryOp == BinaryOpKind.Add || ex.binaryOp == BinaryOpKind.Sub) {
+    if let Option<StringLitRef>.Some { value: inner } = findStringLitRef(typed, ex.lhs, session, depth + 1) {
+      let rhsEx = typed.getExpr(ex.rhs)
+      if rhsEx.constValIdx != NO_CONST {
+        let off = u64.wrappingToI64(constValToU64(session.getConstVal(rhsEx.constValIdx)))
+        let strEx = typed.getExpr(inner.exprId)
+        let unitW = u32.toI64(if strEx.stringUnitWidth > 0 { strEx.stringUnitWidth } else { 1 })
+        let delta = if ex.binaryOp == BinaryOpKind.Sub { -off * unitW } else { off * unitW }
+        return Option<StringLitRef>.some(StringLitRef { exprId: inner.exprId, byteAddend: inner.byteAddend + delta })
+      }
+    }
+    if ex.binaryOp == BinaryOpKind.Add {
+      if let Option<StringLitRef>.Some { value: inner } = findStringLitRef(typed, ex.rhs, session, depth + 1) {
+        let lhsEx = typed.getExpr(ex.lhs)
+        if lhsEx.constValIdx != NO_CONST {
+          let off = u64.wrappingToI64(constValToU64(session.getConstVal(lhsEx.constValIdx)))
+          let strEx = typed.getExpr(inner.exprId)
+          let unitW = u32.toI64(if strEx.stringUnitWidth > 0 { strEx.stringUnitWidth } else { 1 })
+          return Option<StringLitRef>.some(StringLitRef { exprId: inner.exprId, byteAddend: inner.byteAddend + off * unitW })
+        }
+      }
+    }
+  }
+  return Option<StringLitRef>.none()
+}
+
 /// Lowers one `TypedInit` tree into `image` at `byteOffset`, creating any auxiliary string-literal
 /// data objects in `auxObjects` when a pointer field is initialized with a string literal.
 effect fn writeTypedInit(
@@ -319,24 +394,54 @@ effect fn writeTypedInit(
     InitKind.Expr => {
       if init.exprId != NO_EXPR {
         let ex = typed.getExpr(init.exprId)
-        // Pointer initialized by a string literal (`const char *s = "hi";`) -> emit rodata string + reloc!
-        if ex.kind == ExprKind.StringLit && session.types.isPointer(uq) {
-          let raw = Slice.view<u8>(
-            Bytes.asSlice(&typed.stringData),
-            u32.toUsize(ex.stringDataStart),
-            u32.toUsize(ex.stringDataLen),
-          )
-          let sym = run internStringLiteral(&mut auxObjects.*, raw, ex.stringUnitWidth)
-          run List<DataPointer>.append(
-            &mut pointers.*,
-            DataPointer {
-              offset: byteOffset,
-              symbol: move sym,
-              addend: 0,
-              size: ptrBytes,
-            },
-          )
+        // Static `__builtin_complex(re, im)` (`CMPLX`) initializer!
+        if ex.kind == ExprKind.BuiltinCall && ex.builtinKind == BuiltinKind.Complex
+          && ex.extra >= 2 && session.types.isComplex(uq) {
+          let elemTy = session.types.complexElementType(uq)
+          let elemSz = match run Layout.typeLayout(&session.types, elemTy, target) {
+            Option.Some { value } => u64.toUsize(value.size)
+            Option.None => 8
+          }
+          let aSlice = List<u32>.asSlice(&typed.callArgs)
+          let st = u32.toUsize(ex.rhs)
+          if st + 1 < aSlice.length {
+            let reEx = typed.getExpr(aSlice[st])
+            let imEx = typed.getExpr(aSlice[st + usize.ONE])
+            if reEx.constValIdx != NO_CONST {
+              run writeConstVal(&mut image.*, &mut pointers.*, byteOffset, elemTy, session.getConstVal(reEx.constValIdx), session, target)
+            }
+            if imEx.constValIdx != NO_CONST {
+              run writeConstVal(&mut image.*, &mut pointers.*, byteOffset + elemSz, elemTy, session.getConstVal(imEx.constValIdx), session, target)
+            }
+          }
           return ()
+        }
+        // GNU labels-as-values `&&label` (`EXT-1`, e.g. Lua VM jump table): store 1-based label tag!
+        if ex.kind == ExprKind.LabelAddr && session.types.isPointer(uq) {
+          writeIntBytes(&mut image.*, byteOffset, ptrBytes, u32.toU64(ex.symIdent) + 1, 0)
+          return ()
+        }
+        // Pointer initialized by a string literal (including casts / constant offsets)!
+        if session.types.isPointer(uq) {
+          if let Option<StringLitRef>.Some { value: sref } = findStringLitRef(typed, init.exprId, session, 0) {
+            let sex = typed.getExpr(sref.exprId)
+            let raw = Slice.view<u8>(
+              Bytes.asSlice(&typed.stringData),
+              u32.toUsize(sex.stringDataStart),
+              u32.toUsize(sex.stringDataLen),
+            )
+            let sym = run internStringLiteral(&mut auxObjects.*, raw, sex.stringUnitWidth)
+            run List<DataPointer>.append(
+              &mut pointers.*,
+              DataPointer {
+                offset: byteOffset,
+                symbol: move sym,
+                addend: i64.wrappingToU64(sref.byteAddend),
+                size: ptrBytes,
+              },
+            )
+            return ()
+          }
         }
       }
       if init.constValIdx != NO_CONST {
