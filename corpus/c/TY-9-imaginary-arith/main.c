@@ -1,8 +1,8 @@
 int main(void) {
-  _Imaginary float f = (_Imaginary float)3.0f;
-  _Imaginary double a = (_Imaginary double)2.0;
-  _Imaginary double b = (_Imaginary double)5.0;
-  /* Product of two imaginary values is a real floating value with sign flip. */
+  _Imaginary float f = 3.0fi;
+  _Imaginary double a = 2.0i;
+  _Imaginary double b = 5.0i;
+  /* Product of two imaginary values is a real floating value with sign flip (Annex G.5.1). */
   double real_prod = a * b;
   double _Complex c = 1.0 + a;
   (void)f;

@@ -17,7 +17,8 @@
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 
 /* Feature gates for C23 decimal floating point (AN-D) and Annex H interchange/extended types (AN-H). */
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L && defined(__STDC_IEC_60559_DFP__)
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L \
+    && defined(__STDC_WANT_IEC_60559_DFP_EXT__) && defined(__STDC_IEC_60559_DFP__)
 #define __SILK_TG_HAS_DFP 1
 #endif
 
