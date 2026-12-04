@@ -24,15 +24,18 @@ import backend.MirWalk
 import backend.MirWalk {Access, Slot}
 import backend.Mir {
   Block,
+  Callee,
   Local,
   LocalKind,
   MirFunction,
+  Operand,
   Place,
   Projection,
+  Rvalue,
   Statement,
   Terminator,
 }
-import semantic.Type {Type}
+import semantic.Type {Argument, Type}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.core.option {Option}
 import silk.core.ownership {Copy}
@@ -408,8 +411,272 @@ fn liveOut(live: &[u64], targets: &[usize], words: usize, result: &mut List<u64>
   }
 }
 
+// Whether a value of type `ty` cannot hold any borrowed local lifetime or raw pointer.
+fn isBorrowFreeValue(ty: &Interned<Type>, depth: usize) -> bool {
+  if depth >= 8 { return false }
+  return Interned<Type>.with<bool>(ty, |value: &Type| -> bool {
+    return match &value.* {
+      Type.Unit => true
+      Type.Primitive {..} => true
+      Type.Vector {..} => true
+      Type.Array {element, ..} => isBorrowFreeValue(&element, depth + usize.ONE)
+      Type.Anonymous {members, ..} => {
+        let listed = List<Interned<Type>>.asSlice(&members)
+        let mut i = usize.ZERO
+        while i < listed.length {
+          if !isBorrowFreeValue(&listed[i], depth + usize.ONE) { return false }
+          i = i + usize.ONE
+        }
+        return true
+      }
+      Type.Union {members} => {
+        let listed = List<Interned<Type>>.asSlice(&members)
+        let mut i = usize.ZERO
+        while i < listed.length {
+          if !isBorrowFreeValue(&listed[i], depth + usize.ONE) { return false }
+          i = i + usize.ONE
+        }
+        return true
+      }
+      Type.Nominal {arguments, ..} => {
+        let args = List<Argument>.asSlice(&arguments)
+        let mut i = usize.ZERO
+        while i < args.length {
+          match &args[i] {
+            Argument.Type {value: inner} => {
+              if !isBorrowFreeValue(&inner, depth + usize.ONE) { return false }
+            }
+            _ => { return false }
+          }
+          i = i + usize.ONE
+        }
+        return true
+      }
+      _ => false
+    }
+  })
+}
+
+// Whether a call argument/provider of type `ty` cannot receive a stored local borrow that outlives the call.
+fn cannotStoreBorrow(ty: &Interned<Type>) -> bool {
+  return Interned<Type>.with<bool>(ty, |value: &Type| -> bool {
+    return match &value.* {
+      Type.String {..} => true
+      Type.Reference {referent, ..} => isBorrowFreeValue(&referent, usize.ZERO)
+      Type.Slice {element, ..} => isBorrowFreeValue(&element, usize.ZERO)
+      _ => isBorrowFreeValue(ty, usize.ZERO)
+    }
+  })
+}
+
+fn bareOperandLocal(op: &Operand) -> usize {
+  return match &op.* {
+    Operand.Copy {place} => if List<Projection>.length(&place.projections) == usize.ZERO { place.local } else { usize.MAX }
+    Operand.Move {place} => if List<Projection>.length(&place.projections) == usize.ZERO { place.local } else { usize.MAX }
+    _ => usize.MAX
+  }
+}
+
+fn placeHasDeref(place: &Place) -> bool {
+  let steps = List<Projection>.asSlice(&place.projections)
+  let mut i = usize.ZERO
+  while i < steps.length {
+    if let Projection.Deref = &steps[i] { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn operandType<'a>(locals: &'a [Local], op: &Operand) -> Option<&'a Interned<Type>> {
+  let idx = bareOperandLocal(op)
+  if idx < locals.length { return Option<&'a Interned<Type>>.some(&locals[idx].ty) }
+  return Option<&'a Interned<Type>>.none()
+}
+
+fn incCount(list: &mut List<usize>, idx: usize) -> () {
+  let s = List<usize>.asMutSlice(&mut list.*)
+  if idx < s.length { s[idx] = s[idx] + usize.ONE }
+}
+
+// Identifies safe `Rvalue.Ref` temporaries (`refMap[r] = L`) that are defined once in block `b`,
+// consumed solely as direct arguments/providers of `b`'s direct `Terminator.Call`, and whose
+// call signature cannot return or store a borrow outliving the call.
+effect fn callScopedRefMap(function: &MirFunction) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let locals = List<Local>.asSlice(&function.locals)
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let n = locals.length
+  let mut refMap = run List<usize>.makeWithCapacity(n)
+  run List<usize>.appendRepeated(&mut refMap, usize.MAX, n)
+  if n == usize.ZERO { return move refMap }
+
+  let mut refTarget = run List<usize>.makeWithCapacity(n)
+  let mut refBlock = run List<usize>.makeWithCapacity(n)
+  let mut refDefCount = run List<usize>.makeWithCapacity(n)
+  let mut otherUses = run List<usize>.makeWithCapacity(n)
+  let mut callUses = run List<usize>.makeWithCapacity(n)
+  let mut callUseBlock = run List<usize>.makeWithCapacity(n)
+  run List<usize>.appendRepeated(&mut refTarget, usize.MAX, n)
+  run List<usize>.appendRepeated(&mut refBlock, usize.MAX, n)
+  run List<usize>.appendRepeated(&mut refDefCount, usize.ZERO, n)
+  run List<usize>.appendRepeated(&mut otherUses, usize.ZERO, n)
+  run List<usize>.appendRepeated(&mut callUses, usize.ZERO, n)
+  run List<usize>.appendRepeated(&mut callUseBlock, usize.MAX, n)
+
+  let mut gathered = emptyGather()
+  let mut b = usize.ZERO
+  while b < blocks.length {
+    let stmts = List<Statement>.asSlice(&blocks[b].statements)
+    let mut s = usize.ZERO
+    while s < stmts.length {
+      let mut isDirectRefDef = false
+      if let Statement.Assign {destination, value, ..} = &stmts[s] {
+        if List<Projection>.length(&destination.projections) == usize.ZERO && destination.local < n {
+          if let LocalKind.Temp = &locals[destination.local].kind {
+            if let Rvalue.Ref {place, ..} = &value {
+              if place.local < n && !placeHasDeref(&place) {
+                isDirectRefDef = true
+                let r = destination.local
+                incCount(&mut refDefCount, r)
+                List<usize>.set(&mut refTarget, r, place.local)
+                List<usize>.set(&mut refBlock, r, b)
+                clearGather(&mut gathered)
+                run usePlace(&mut gathered, &place)
+                let uList = List<usize>.asSlice(&gathered.uses)
+                let mut ui = usize.ZERO
+                while ui < uList.length {
+                  incCount(&mut otherUses, uList[ui])
+                  ui = ui + usize.ONE
+                }
+              }
+            }
+          }
+        }
+      }
+      if !isDirectRefDef {
+        clearGather(&mut gathered)
+        run statementEffect(&mut gathered, &stmts[s])
+        let uList = List<usize>.asSlice(&gathered.uses)
+        let mut ui = usize.ZERO
+        while ui < uList.length {
+          incCount(&mut otherUses, uList[ui])
+          ui = ui + usize.ONE
+        }
+        let wList = List<usize>.asSlice(&gathered.whole)
+        ui = usize.ZERO
+        while ui < wList.length {
+          incCount(&mut otherUses, wList[ui])
+          ui = ui + usize.ONE
+        }
+      }
+      s = s + usize.ONE
+    }
+
+    let mut handledCall = false
+    if let Terminator.Call {call} = &blocks[b].terminator {
+      let inner = call.get()
+      if let Callee.Instance {..} = &inner.callee {
+        let mut sigOk = List<Projection>.length(&inner.destination.projections) == usize.ZERO
+          && inner.destination.local < n
+          && isBorrowFreeValue(&locals[inner.destination.local].ty, usize.ZERO)
+        if sigOk {
+          if let Option.Some {value: failEdge} = &inner.failure {
+            if failEdge.destination.local >= n || !isBorrowFreeValue(&locals[failEdge.destination.local].ty, usize.ZERO) {
+              sigOk = false
+            }
+          }
+        }
+        if sigOk {
+          let args = List<Operand>.asSlice(&inner.arguments)
+          let mut ai = usize.ZERO
+          while ai < args.length && sigOk {
+            match operandType(locals, &args[ai]) {
+              Option<&Interned<Type>>.Some {value: ty} => { if !cannotStoreBorrow(ty) { sigOk = false } }
+              Option<&Interned<Type>>.None => {
+                match &args[ai] {
+                  Operand.Copy {..} => { sigOk = false }
+                  Operand.Move {..} => { sigOk = false }
+                  _ => {}
+                }
+              }
+            }
+            ai = ai + usize.ONE
+          }
+          let provs = List<Operand>.asSlice(&inner.providers)
+          let mut pi = usize.ZERO
+          while pi < provs.length && sigOk {
+            match operandType(locals, &provs[pi]) {
+              Option<&Interned<Type>>.Some {value: ty} => { if !cannotStoreBorrow(ty) { sigOk = false } }
+              Option<&Interned<Type>>.None => { sigOk = false }
+            }
+            pi = pi + usize.ONE
+          }
+        }
+        if sigOk {
+          handledCall = true
+          incCount(&mut otherUses, inner.destination.local)
+          if let Option.Some {value: failEdge} = &inner.failure {
+            incCount(&mut otherUses, failEdge.destination.local)
+          }
+          let args = List<Operand>.asSlice(&inner.arguments)
+          let mut ai = usize.ZERO
+          while ai < args.length {
+            let l = bareOperandLocal(&args[ai])
+            if l < n {
+              incCount(&mut callUses, l)
+              List<usize>.set(&mut callUseBlock, l, b)
+            }
+            ai = ai + usize.ONE
+          }
+          let provs = List<Operand>.asSlice(&inner.providers)
+          let mut pi = usize.ZERO
+          while pi < provs.length {
+            let l = bareOperandLocal(&provs[pi])
+            if l < n {
+              incCount(&mut callUses, l)
+              List<usize>.set(&mut callUseBlock, l, b)
+            }
+            pi = pi + usize.ONE
+          }
+        }
+      }
+    }
+    if !handledCall {
+      clearGather(&mut gathered)
+      run terminatorEffect(&mut gathered, &blocks[b].terminator)
+      let uList = List<usize>.asSlice(&gathered.uses)
+      let mut ui = usize.ZERO
+      while ui < uList.length {
+        incCount(&mut otherUses, uList[ui])
+        ui = ui + usize.ONE
+      }
+      let wList = List<usize>.asSlice(&gathered.whole)
+      ui = usize.ZERO
+      while ui < wList.length {
+        incCount(&mut otherUses, wList[ui])
+        ui = ui + usize.ONE
+      }
+    }
+    b = b + usize.ONE
+  }
+
+  let mut r = usize.ZERO
+  while r < n {
+    if List<usize>.get(&refDefCount, r) == usize.ONE
+      && List<usize>.get(&otherUses, r) == usize.ZERO
+      && List<usize>.get(&callUses, r) == usize.ONE
+      && List<usize>.get(&refBlock, r) == List<usize>.get(&callUseBlock, r) {
+      let target = List<usize>.get(&refTarget, r)
+      if target < n && !MirFunction.reportsThrough(function, r) {
+        List<usize>.set(&mut refMap, r, target)
+      }
+    }
+    r = r + usize.ONE
+  }
+  return move refMap
+}
+
 // The mentions of each block: its statements in order, then its terminator.
-effect fn blockEffects(function: &MirFunction) -> Effects ! OutOfMemoryError ? &mut Allocator {
+effect fn blockEffects(function: &MirFunction, refMap: &[usize]) -> Effects ! OutOfMemoryError ? &mut Allocator {
   let blocks = List<Block>.asSlice(&function.blocks)
   let mut effects = Effects {locals: List<usize>.make(), mentions: List<Mention>.make(), starts: List<usize>.make()}
   let mut gathered = emptyGather()
@@ -420,12 +687,51 @@ effect fn blockEffects(function: &MirFunction) -> Effects ! OutOfMemoryError ? &
     let mut step = usize.ZERO
     while step < statements.length {
       clearGather(&mut gathered)
-      run statementEffect(&mut gathered, &statements[step])
+      let mut handledRef = false
+      if refMap.length != usize.ZERO {
+        if let Statement.Assign {destination, value, ..} = &statements[step] {
+          if List<Projection>.length(&destination.projections) == usize.ZERO
+            && destination.local < refMap.length
+            && refMap[destination.local] != usize.MAX {
+            if let Rvalue.Ref {place, ..} = &value {
+              handledRef = true
+              run writePlace(&mut gathered, &destination)
+              run usePlace(&mut gathered, &place)
+            }
+          }
+        }
+      }
+      if !handledRef {
+        run statementEffect(&mut gathered, &statements[step])
+      }
       run record(&mut effects, &gathered)
       step = step + usize.ONE
     }
     clearGather(&mut gathered)
     run terminatorEffect(&mut gathered, &blocks[at].terminator)
+    if refMap.length != usize.ZERO {
+      if let Terminator.Call {call} = &blocks[at].terminator {
+        let inner = call.get()
+        let args = List<Operand>.asSlice(&inner.arguments)
+        let mut ai = usize.ZERO
+        while ai < args.length {
+          let l = bareOperandLocal(&args[ai])
+          if l < refMap.length && refMap[l] != usize.MAX {
+            run List<usize>.append(&mut gathered.uses, refMap[l])
+          }
+          ai = ai + usize.ONE
+        }
+        let provs = List<Operand>.asSlice(&inner.providers)
+        let mut pi = usize.ZERO
+        while pi < provs.length {
+          let l = bareOperandLocal(&provs[pi])
+          if l < refMap.length && refMap[l] != usize.MAX {
+            run List<usize>.append(&mut gathered.uses, refMap[l])
+          }
+          pi = pi + usize.ONE
+        }
+      }
+    }
     run record(&mut effects, &gathered)
     at = at + usize.ONE
   }
@@ -433,8 +739,8 @@ effect fn blockEffects(function: &MirFunction) -> Effects ! OutOfMemoryError ? &
   return move effects
 }
 
-// Temporaries with one whole write, no partial write and no escaping address.
-effect fn candidates(function: &MirFunction, effects: &Effects, skip: &[bool]) -> List<u64> ! OutOfMemoryError ? &mut Allocator {
+// Temporaries with one whole write, no escaping address, and (unless `allowPartial[local]`) no partial write.
+effect fn candidates(function: &MirFunction, effects: &Effects, skip: &[bool], allowPartial: &[bool]) -> List<u64> ! OutOfMemoryError ? &mut Allocator {
   let locals = List<Local>.asSlice(&function.locals)
   let words = (locals.length + 63) / 64
   let mut writes = List<usize>.make()
@@ -453,7 +759,10 @@ effect fn candidates(function: &MirFunction, effects: &Effects, skip: &[bool]) -
     let partial = partialOf(effects, listed[step])
     index = usize.ZERO
     while index < partial.length {
-      setBit(List<u64>.asMutSlice(&mut excluded), partial[index])
+      let p = partial[index]
+      if !(p < allowPartial.length && allowPartial[p]) {
+        setBit(List<u64>.asMutSlice(&mut excluded), p)
+      }
       index = index + usize.ONE
     }
     let escapes = escapesOf(effects, listed[step])
@@ -575,16 +884,39 @@ effect fn reversed(markers: &List<Marker>) -> List<Marker> ! OutOfMemoryError ? 
 /// Plans the lifetime markers of an ordinary instance's simple temporaries and named locals,
 /// leaving out each local whose `skip` entry is set. A plan with no marked local has no blocks.
 pub effect fn plan(function: &MirFunction, skip: &[bool]) -> Markers ! OutOfMemoryError ? &mut Allocator {
+  return run planWith(function, skip, &[], false)
+}
+
+/// Direct-backend lifetime planner: additionally tracks single-write locals with subsequent
+/// partial field writes (for locals selected in `allowPartial`, i.e. large non-SROA slots > 112 B)
+/// and safe call-scoped `Rvalue.Ref` borrows whose call signature cannot return or store a borrow.
+pub effect fn planDirect(function: &MirFunction, skip: &[bool], allowPartial: &[bool]) -> Markers ! OutOfMemoryError ? &mut Allocator {
+  return run planWith(function, skip, allowPartial, true)
+}
+
+effect fn planWith(function: &MirFunction, skip: &[bool], allowPartial: &[bool], direct: bool) -> Markers ! OutOfMemoryError ? &mut Allocator {
   let blocks = List<Block>.asSlice(&function.blocks)
   if !anyMarkable(List<Local>.asSlice(&function.locals), skip) { return Markers {blocks: List<BlockMarkers>.make()} }
   let words = (List<Local>.length(&function.locals) + 63) / 64
-  let effects = run blockEffects(function)
-  let mut eligible = run candidates(function, &effects, skip)
+  let refMap = if direct { run callScopedRefMap(function) } else { List<usize>.make() }
+  let effects = run blockEffects(function, List<usize>.asSlice(&refMap))
+  let mut eligible = run candidates(function, &effects, skip, allowPartial)
   if empty(List<u64>.asSlice(&eligible)) { return Markers {blocks: List<BlockMarkers>.make()} }
   let edges = run successorLists(function)
   let following = List<List<usize>>.asSlice(&edges)
   let live = run liveness(&effects, following, words)
   let liveSets = List<u64>.asSlice(&live)
+  if direct {
+    // Reject any local live on entry to block 0 (e.g., partial write reachable before its whole write).
+    let localCount = List<Local>.length(&function.locals)
+    let mut li = usize.ZERO
+    while li < localCount {
+      if isSet(List<u64>.asSlice(&eligible), li) && liveIn(liveSets, usize.ZERO, words, li) {
+        clearBit(List<u64>.asMutSlice(&mut eligible), li)
+      }
+      li = li + usize.ONE
+    }
+  }
   run dropLiveAtWrite(&effects, following, liveSets, words, &mut eligible)
   let chosen = List<u64>.asSlice(&eligible)
   if empty(chosen) { return Markers {blocks: List<BlockMarkers>.make()} }
