@@ -1,0 +1,2341 @@
+//! Target-neutral `SsaFunction` and `SsaData` emitter over `backend.Bitcode`.
+//!
+//! # When to use
+//! Call [`emitFunction`], [`emitDataObject`], [`emitUnit`], [`emitFragment`], or
+//! [`emitUnitFragment`] to translate finished SSA functions and static data objects directly into
+//! LLVM bitcode (`Bitcode.Module` / `SLKF` fragments) for Clang optimization (`-O0`..`-O3`,
+//! ThinLTO) without going through MIR or any semantic module.
+//!
+//! # Details
+//! - Block parameters lower to LLVM `phi` instructions with forward-reference reservation.
+//! - Stack slots lower to entry-block `alloca`s; `DynamicSlot` lowers to dynamic `alloca`, and
+//!   `StackSave` / `StackRestore` lower to `@llvm.stacksave.p0` / `@llvm.stackrestore.p0`.
+//! - Volatile loads, stores, copies, fills, and `returns_twice` calls preserve their LLVM
+//!   attributes and volatile flags.
+//! - Functions with `strictFloat` enabled carry the `strictfp` function attribute, attach
+//!   `strictfp` to every call site, and lower floating-point arithmetic, comparisons, conversions,
+//!   FMA, and square root to `@llvm.experimental.constrained.*` intrinsics with
+//!   `metadata !"round.dynamic"` and `metadata !"fpexcept.strict"`.
+//! - Wide integers (`> 64` bits) use `CST_CODE_WIDE_INTEGER`; `half` (16), `float` (32),
+//!   `double` (64), `x86_fp80` (80), and `fp128` (128) constants and ABI coercions (`VectorRegister`
+//!   -> `fp128`, `X87` -> `x86_fp80`) are encoded directly.
+//! - `SsaData.DataObject` globals emit zero-initialized `.bss` arrays, byte string initializers,
+//!   or packed structs mixing byte runs with symbol-plus-addend constant GEPs, honoring alignment,
+//!   mutability, thread-local storage, and internal vs external linkage.
+
+import backend.Bitcode
+import backend.Bitcode {Module}
+import backend.SsaData {DataObject, DataPointer, Lowered, LoweredFunction}
+import backend.SsaFunction {
+  AbiExtension,
+  AbiValueClass,
+  Binary,
+  Block,
+  Cast,
+  ConstantForm,
+  Count,
+  Edge,
+  Exit,
+  Extreme,
+  Form,
+  Instruction,
+  Kind,
+  MemoryEffect,
+  Modify,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.collections.slice {Slice}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+/// An SSA construct this LLVM emitter does not support.
+pub struct Unsupported {
+  /// Short static description of the unsupported construct.
+  pub reason: string<'static>,
+}
+
+/// Options controlling unit-level LLVM bitcode emission.
+pub struct EmitOptions {
+  /// Optional prefix prepended to internal (non-exported) function and data symbols and their
+  /// intra-unit references so multiple `SLKF` units merge cleanly without internal name collisions.
+  pub unitPrefix: Bytes,
+  /// Optional `source_filename` recorded in the LLVM bitcode module.
+  pub sourceFilename: Bytes,
+  /// Whether `SsaFunction.strictFloat` emits LLVM `strictfp` constrained FP intrinsics. Set to
+  /// `false` for targets whose LLVM SelectionDAG backend lacks constrained FP lowering (such as
+  /// WebAssembly).
+  pub allowStrictFloat: bool,
+  /// Whether to mark internal definitions `dso_local`.
+  pub dsoLocalInternal: bool,
+}
+
+impl EmitOptions {
+  /// Default emission options: no unit prefix, no source filename, `strictfp` enabled, and
+  /// `dso_local` on internal definitions.
+  pub fn plain() -> EmitOptions {
+    return EmitOptions {
+      unitPrefix: Bytes.make(),
+      sourceFilename: Bytes.make(),
+      allowStrictFloat: true,
+      dsoLocalInternal: true,
+    }
+  }
+}
+
+/// Emits one finished `SsaFunction` into `module` with the given `Bitcode` linkage (for example
+/// `Bitcode.linkExternal()` or `Bitcode.linkInternal()`), returning the function's global value
+/// reference in `module`.
+pub effect fn emitInto(module: &mut Module, function: &SsaFunction, linkage: u64) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  let opts = EmitOptions.plain()
+  let renames = SymbolMap.empty()
+  return run emitFunctionWith(&mut module.*, function, function.name(), linkage, &opts, &renames)
+}
+
+/// Emits one finished `SsaFunction` into `module` with explicit linkage and options.
+pub effect fn emitFunction(
+  module: &mut Module,
+  function: &SsaFunction,
+  linkage: u64,
+  options: &EmitOptions,
+) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  let renames = SymbolMap.empty()
+  return run emitFunctionWith(&mut module.*, function, function.name(), linkage, options, &renames)
+}
+
+/// Emits one `SsaData.DataObject` into `module` with `linkage` and pointer width `addressBits`,
+/// returning its global value reference.
+pub effect fn emitDataObject(
+  module: &mut Module,
+  object: &DataObject,
+  linkage: u64,
+  addressBits: usize,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let renames = SymbolMap.empty()
+  return run emitDataObjectWith(
+    &mut module.*,
+    object,
+    Bytes.asSlice(&object.symbol),
+    linkage,
+    addressBits,
+    false,
+    &renames,
+  )
+}
+
+/// Emits an entire `SsaData.Lowered` unit (weak object declarations, static data objects, and
+/// functions) into `module`.
+pub effect fn emitUnit(
+  module: &mut Module,
+  unit: &Lowered,
+  addressBits: usize,
+  options: &EmitOptions,
+) -> ()
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  module.setPointerBits(usize.toU64(addressBits))
+  let srcName = Bytes.asSlice(&options.sourceFilename)
+  if srcName.length > usize.ZERO {
+    run module.setSourceFilename(srcName)
+  }
+
+  let mut renames = SymbolMap.empty()
+  let prefix = Bytes.asSlice(&options.unitPrefix)
+
+  // Register internal-symbol rewrites and export aliases before emitting definitions or bodies.
+  let objects = List<DataObject>.asSlice(&unit.objects)
+  let mut at = usize.ZERO
+  while at < objects.length {
+    if !objects[at].exported && prefix.length > usize.ZERO {
+      let orig = Bytes.asSlice(&objects[at].symbol)
+      let mut qualified = run Bytes.copy(prefix)
+      run Bytes.append(&mut qualified, orig)
+      run renames.add(orig, move qualified)
+    }
+    at = at + usize.ONE
+  }
+
+  let functions = List<LoweredFunction>.asSlice(&unit.functions)
+  at = usize.ZERO
+  while at < functions.length {
+    let orig = functions[at].function.name()
+    let exp = Bytes.asSlice(&functions[at].exported)
+    if exp.length > usize.ZERO {
+      if !equalBytes(orig, exp) {
+        run renames.add(orig, run Bytes.copy(exp))
+      }
+    } else if prefix.length > usize.ZERO {
+      let mut qualified = run Bytes.copy(prefix)
+      run Bytes.append(&mut qualified, orig)
+      run renames.add(orig, move qualified)
+    }
+    at = at + usize.ONE
+  }
+
+  // Declare weak external objects.
+  let i8Ty = run module.integer(8)
+  let weaks = List<Bytes>.asSlice(&unit.weakObjects)
+  at = usize.ZERO
+  while at < weaks.length {
+    drop run module.declareWeakObject(Bytes.asSlice(&weaks[at]), i8Ty)
+    at = at + usize.ONE
+  }
+
+  // Emit static data objects.
+  at = usize.ZERO
+  while at < objects.length {
+    let obj = &objects[at]
+    let linkage = if obj.exported { Bitcode.linkExternal() } else { Bitcode.linkInternal() }
+    let emittedName = renames.resolve(Bytes.asSlice(&obj.symbol))
+    drop run emitDataObjectWith(
+      &mut module.*,
+      obj,
+      emittedName,
+      linkage,
+      addressBits,
+      !obj.exported && options.dsoLocalInternal,
+      &renames,
+    )
+    at = at + usize.ONE
+  }
+
+  // Emit functions.
+  at = usize.ZERO
+  while at < functions.length {
+    let lf = &functions[at]
+    let exp = Bytes.asSlice(&lf.exported)
+    let isExternal = exp.length > usize.ZERO
+    let linkage = if isExternal { Bitcode.linkExternal() } else { Bitcode.linkInternal() }
+    let emittedName = if isExternal { exp } else { renames.resolve(lf.function.name()) }
+    let fnRef = run emitFunctionWith(
+      &mut module.*,
+      &lf.function,
+      emittedName,
+      linkage,
+      options,
+      &renames,
+    )
+    if !isExternal && options.dsoLocalInternal {
+      module.setDsoLocal(fnRef)
+    }
+    at = at + usize.ONE
+  }
+}
+
+/// Emits one finished `SsaFunction` into a fresh `Bitcode.Module` with `linkage` and serializes it
+/// as an `SLKF` fragment suitable for `Bitcode.compile` or `CodegenCache`.
+pub effect fn emitFragment(function: &SsaFunction, linkage: u64) -> Bytes
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  let mut module = Module.make()
+  drop run emitInto(&mut module, function, linkage)
+  return run module.serialize()
+}
+
+/// Emits an entire `SsaData.Lowered` unit into a fresh `Bitcode.Module` and serializes it as an
+/// `SLKF` fragment compatible with `Bitcode.compile`, `Bitcode.compileDebug`, `CodegenCache`, and
+/// `ReleaseUnits`.
+pub effect fn emitUnitFragment(
+  unit: &Lowered,
+  addressBits: usize,
+  options: &EmitOptions,
+) -> Bytes
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  let mut module = Module.make()
+  run emitUnit(&mut module, unit, addressBits, options)
+  return run module.serialize()
+}
+
+struct SymbolMap {
+  from: List<Bytes>,
+  to: List<Bytes>,
+}
+
+impl SymbolMap {
+  fn empty() -> SymbolMap {
+    return SymbolMap {from: List<Bytes>.make(), to: List<Bytes>.make()}
+  }
+
+  effect fn add(self: &mut Self, orig: &[u8], replacement: Bytes) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let froms = List<Bytes>.asSlice(&self.from)
+    let mut at = usize.ZERO
+    while at < froms.length {
+      if equalBytes(Bytes.asSlice(&froms[at]), orig) {
+        return ()
+      }
+      at = at + usize.ONE
+    }
+    run List<Bytes>.append(&mut self.from, run Bytes.copy(orig))
+    run List<Bytes>.append(&mut self.to, move replacement)
+  }
+
+  fn resolve<'a>(self: &'a Self, name: &'a [u8]) -> &'a [u8] {
+    let froms = List<Bytes>.asSlice(&self.from)
+    let tos = List<Bytes>.asSlice(&self.to)
+    let mut at = usize.ZERO
+    while at < froms.length {
+      if equalBytes(Bytes.asSlice(&froms[at]), name) {
+        return Bytes.asSlice(&tos[at])
+      }
+      at = at + usize.ONE
+    }
+    return name
+  }
+}
+
+effect fn emitFunctionWith(
+  module: &mut Module,
+  function: &SsaFunction,
+  emittedName: &[u8],
+  linkage: u64,
+  options: &EmitOptions,
+  renames: &SymbolMap,
+) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  module.setPointerBits(usize.toU64(function.addressBits))
+  let mut state = Emitter {
+    valueMap: List<u64>.make(),
+    reserved: List<bool>.make(),
+    slotPointers: List<u64>.make(),
+    blockHandles: List<u64>.make(),
+    resultType: 0,
+    resultCount: usize.ZERO,
+    strictFloat: function.strictFloat && options.allowStrictFloat,
+  }
+  return run state.emitFunction(&mut module.*, function, emittedName, linkage, renames)
+}
+
+effect fn emitDataObjectWith(
+  module: &mut Module,
+  object: &DataObject,
+  emittedName: &[u8],
+  linkage: u64,
+  addressBits: usize,
+  dsoLocal: bool,
+  renames: &SymbolMap,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let image = Bytes.asSlice(&object.image)
+  let pointers = List<DataPointer>.asSlice(&object.pointers)
+  let i8Ty = run module.integer(8)
+
+  let mut objType: u64 = 0
+  let mut initVal: u64 = 0
+
+  if pointers.length == usize.ZERO {
+    objType = run module.array(image.length, i8Ty)
+    if allZero(image) {
+      initVal = run module.zero(objType)
+    } else {
+      initVal = run module.string(image)
+    }
+  } else {
+    // Build an index permutation sorted by ascending pointer offset so byte runs stay ordered.
+    let mut order = run List<usize>.makeWithCapacity(pointers.length)
+    let mut i = usize.ZERO
+    while i < pointers.length {
+      run List<usize>.append(&mut order, i)
+      i = i + usize.ONE
+    }
+    let ordMut = List<usize>.asMutSlice(&mut order)
+    i = usize.ONE
+    while i < ordMut.length {
+      let key = ordMut[i]
+      let keyOff = pointers[key].offset
+      let mut j = i
+      while j > usize.ZERO && pointers[ordMut[j - usize.ONE]].offset > keyOff {
+        ordMut[j] = ordMut[j - usize.ONE]
+        j = j - usize.ONE
+      }
+      ordMut[j] = key
+      i = i + usize.ONE
+    }
+
+    let ord = List<usize>.asSlice(&order)
+    let ptrTy = run module.pointer()
+    let wordTy = run module.integer(addressBits)
+    let mut fieldTypes = List<u64>.make()
+    let mut fieldVals = List<u64>.make()
+    let mut cursor = usize.ZERO
+    i = usize.ZERO
+    while i < ord.length {
+      let p = &pointers[ord[i]]
+      if p.offset > cursor && p.offset <= image.length {
+        let sliceLen = p.offset - cursor
+        let seg = sliceView(image, cursor, sliceLen)
+        let segTy = run module.array(sliceLen, i8Ty)
+        let segVal = if allZero(seg) { run module.zero(segTy) } else { run module.string(seg) }
+        run List<u64>.append(&mut fieldTypes, segTy)
+        run List<u64>.append(&mut fieldVals, segVal)
+        cursor = p.offset
+      }
+      let targetName = renames.resolve(Bytes.asSlice(&p.symbol))
+      let symRef = run module.objectRef(targetName, i8Ty)
+      let ptrVal = if p.addend == 0 {
+        symRef
+      } else {
+        let offVal = run module.int(wordTy, p.addend)
+        let gepWords: [u64; 8] = [ptrTy, Bitcode.constantGep(), 5, i8Ty, ptrTy, symRef, wordTy, offVal]
+        run module.constantOf(&gepWords)
+      }
+      let slotBytes = if p.size > usize.ZERO { p.size } else { addressBits / 8 }
+      let ptrBytes = addressBits / 8
+      if slotBytes == ptrBytes {
+        run List<u64>.append(&mut fieldTypes, ptrTy)
+        run List<u64>.append(&mut fieldVals, ptrVal)
+      } else {
+        let intTy = run module.integer(slotBytes * 8)
+        let castVal = run module.constantCastOf(Bitcode.castPtrToInt(), ptrVal, intTy)
+        run List<u64>.append(&mut fieldTypes, intTy)
+        run List<u64>.append(&mut fieldVals, castVal)
+      }
+      cursor = cursor + slotBytes
+      i = i + usize.ONE
+    }
+    if cursor < image.length {
+      let tailLen = image.length - cursor
+      let tail = sliceView(image, cursor, tailLen)
+      let tailTy = run module.array(tailLen, i8Ty)
+      let tailVal = if allZero(tail) { run module.zero(tailTy) } else { run module.string(tail) }
+      run List<u64>.append(&mut fieldTypes, tailTy)
+      run List<u64>.append(&mut fieldVals, tailVal)
+    }
+    objType = run module.packed(List<u64>.asSlice(&fieldTypes))
+    initVal = run module.aggregate(objType, List<u64>.asSlice(&fieldVals))
+  }
+
+  let ref = run module.defineObject(emittedName, objType, linkage, object.readonly, initVal)
+  if object.alignment > 0 {
+    module.setAlignment(ref, object.alignment)
+  }
+  if object.local {
+    module.setThreadLocal(ref, 1)
+  }
+  if dsoLocal {
+    module.setDsoLocal(ref)
+  }
+  return ref
+}
+
+struct Emitter {
+  /// `SsaFunction` value id -> `Bitcode` value reference (or `u64.MAX` before defined/reserved).
+  valueMap: List<u64>,
+  /// Whether `valueMap[v]` currently holds an unbound `Bitcode.Module.reserve()` token.
+  reserved: List<bool>,
+  /// Entry-block `alloca` pointer for each `SsaFunction` stack slot.
+  slotPointers: List<u64>,
+  /// `Bitcode` block handle for each `SsaFunction` block.
+  blockHandles: List<u64>,
+  /// LLVM return type of the function being emitted.
+  resultType: u64,
+  /// Number of return values (0 for `void`, 1 for scalar/vector, 2..4 for aggregate struct).
+  resultCount: usize,
+  /// Whether LLVM `strictfp` constrained FP lowering is active for this function.
+  strictFloat: bool,
+}
+
+impl Emitter {
+  effect fn emitFunction(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    emittedName: &[u8],
+    linkage: u64,
+    renames: &SymbolMap,
+  ) -> u64
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let retKinds = [f.result, f.secondResultKind, f.thirdResultKind, f.fourthResultKind]
+    let mut retCount = usize.ZERO
+    while retCount < 4 && !retKinds[retCount].isUnit() {
+      retCount = retCount + usize.ONE
+    }
+    self.resultCount = retCount
+    self.resultType = run emitResultType(&mut module.*, &retKinds, retCount, f.resultClass)
+
+    let args = List<u64>.asSlice(&f.arguments)
+    let mut paramTypes = List<u64>.make()
+    let mut paramNames = List<u64>.make()
+    run List<u64>.reserve(&mut paramTypes, args.length)
+    run List<u64>.reserve(&mut paramNames, args.length)
+    let mut at = usize.ZERO
+    while at < args.length {
+      let argKind = f.kindOf(args[at])
+      let argClass = f.argumentValueClass(at)
+      run List<u64>.append(&mut paramTypes, run emitAbiKind(&mut module.*, argKind, argClass))
+      run List<u64>.append(&mut paramNames, Bitcode.named(Bitcode.prefixParameter, at))
+      at = at + usize.ONE
+    }
+
+    let fnType = run module.function(self.resultType, List<u64>.asSlice(&paramTypes), f.variadic)
+    let attrs = run emitFunctionAttributes(&mut module.*, f, args.length, self.strictFloat)
+    let fnRef = run module.defineFunction(emittedName, fnType, linkage, attrs)
+
+    let valueCount = f.valueCount()
+    run List<u64>.appendRepeated(&mut self.valueMap, u64.MAX, valueCount)
+    run List<bool>.appendRepeated(&mut self.reserved, false, valueCount)
+
+    run module.beginBody(fnRef, List<u64>.asSlice(&paramTypes), List<u64>.asSlice(&paramNames))
+
+    let blockCount = f.blockCount()
+    run List<u64>.reserve(&mut self.blockHandles, blockCount)
+    at = usize.ZERO
+    while at < blockCount {
+      let name = if at == usize.ZERO {
+        Bitcode.plain(Bitcode.prefixEntry)
+      } else {
+        Bitcode.named(Bitcode.prefixBlock, at)
+      }
+      run List<u64>.append(&mut self.blockHandles, run module.newBlock(name))
+      at = at + usize.ONE
+    }
+
+    at = usize.ZERO
+    while at < blockCount {
+      let handle = List<u64>.get(&self.blockHandles, at)
+      module.startBlock(handle)
+      if at == usize.ZERO {
+        run self.bindEntryArguments(&mut module.*, f)
+        run self.emitEntryAllocas(&mut module.*, f)
+      } else {
+        run self.emitBlockPhis(&mut module.*, f, at, renames)
+      }
+      run self.emitBlockBody(&mut module.*, f, at, renames)
+      at = at + usize.ONE
+    }
+
+    run module.endBody()
+    return fnRef
+  }
+
+  // Binds SSA argument values to LLVM parameter locals, unboxing any `AbiValueClass` coercion
+  // (`fp128` -> `i128`, `x86_fp80` -> `i128`) at entry.
+  effect fn bindEntryArguments(self: &mut Self, module: &mut Module, f: &SsaFunction) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let args = List<u64>.asSlice(&f.arguments)
+    let mut at = usize.ZERO
+    while at < args.length {
+      let raw = Bitcode.local(at)
+      let argKind = f.kindOf(args[at])
+      let cls = f.argumentValueClass(at)
+      let bound = run unboxAbiValue(&mut module.*, raw, argKind, cls)
+      List<u64>.set(&mut self.valueMap, u64.toUsize(args[at]), bound)
+      at = at + usize.ONE
+    }
+  }
+
+  // Allocates every function stack slot at the start of the entry block and pre-binds every
+  // `SlotAddress` instruction result to its `alloca` pointer so backward-referenced phis see a
+  // concrete entry-block local value.
+  effect fn emitEntryAllocas(self: &mut Self, module: &mut Module, f: &SsaFunction) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let slotCount = f.slotCount()
+    run List<u64>.reserve(&mut self.slotPointers, slotCount)
+    let i8Ty = run module.integer(8)
+    let mut slot = usize.ZERO
+    while slot < slotCount {
+      let info = f.slot(slot)
+      let size = if info.size == 0 { usize.ONE } else { u64.toUsize(info.size) }
+      let arrTy = run module.array(size, i8Ty)
+      let ptr = run module.alloca(arrTy, info.alignment)
+      module.setName(ptr, Bitcode.named(Bitcode.prefixLocal, slot))
+      run List<u64>.append(&mut self.slotPointers, ptr)
+      slot = slot + usize.ONE
+    }
+    let instCount = f.instructionCount()
+    let mut instIndex = usize.ZERO
+    while instIndex < instCount {
+      let inst = f.instruction(instIndex)
+      if !inst.removed {
+        if let Operation.SlotAddress {slot: s} = inst.operation {
+          let ptr = List<u64>.get(&self.slotPointers, s)
+          self.defineValue(&mut module.*, inst.result, ptr)
+        }
+      }
+      instIndex = instIndex + usize.ONE
+    }
+  }
+
+  // Lowers block parameters of `targetBlock` to LLVM `phi` instructions by scanning every
+  // predecessor edge that targets `targetBlock`.
+  effect fn emitBlockPhis(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    targetBlock: usize,
+    renames: &SymbolMap,
+  ) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let block = f.block(targetBlock)
+    let params = List<u64>.asSlice(&block.parameters)
+    if params.length == usize.ZERO {
+      return ()
+    }
+    let blockCount = f.blockCount()
+    let mut paramIndex = usize.ZERO
+    while paramIndex < params.length {
+      let paramVal = params[paramIndex]
+      let ty = run emitKind(&mut module.*, f.kindOf(paramVal))
+      let mut incoming = List<u64>.make()
+      let mut pred = usize.ZERO
+      while pred < blockCount {
+        let predBlock = f.block(pred)
+        let edges = List<Edge>.asSlice(&predBlock.edges)
+        let mut edgeIndex = usize.ZERO
+        while edgeIndex < edges.length {
+          if edges[edgeIndex].block == targetBlock {
+            let argVal = List<u64>.get(&edges[edgeIndex].arguments, paramIndex)
+            let bcVal = run self.getValue(&mut module.*, f, argVal, renames)
+            let predHandle = List<u64>.get(&self.blockHandles, pred)
+            run List<u64>.append(&mut incoming, bcVal)
+            run List<u64>.append(&mut incoming, predHandle)
+          }
+          edgeIndex = edgeIndex + usize.ONE
+        }
+        pred = pred + usize.ONE
+      }
+      let phiRef = run module.phi(ty, List<u64>.asSlice(&incoming))
+      self.defineValue(&mut module.*, paramVal, phiRef)
+      paramIndex = paramIndex + usize.ONE
+    }
+  }
+
+  effect fn emitBlockBody(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    blockIndex: usize,
+    renames: &SymbolMap,
+  ) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let block = f.block(blockIndex)
+    let insts = List<usize>.asSlice(&block.instructions)
+    let mut at = usize.ZERO
+    while at < insts.length {
+      let instIndex = insts[at]
+      let inst = f.instruction(instIndex)
+      if !inst.removed {
+        run self.emitInstruction(&mut module.*, f, instIndex, inst, renames)
+      }
+      at = at + usize.ONE
+    }
+    run self.emitExit(&mut module.*, f, block, renames)
+  }
+
+  effect fn getValue(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    value: u64,
+    renames: &SymbolMap,
+  ) -> u64
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let index = u64.toUsize(value)
+    let existing = List<u64>.get(&self.valueMap, index)
+    if existing != u64.MAX {
+      return existing
+    }
+    if f.isConstant(value) {
+      let emitted = run emitConstant(&mut module.*, f, value, renames, self.strictFloat)
+      List<u64>.set(&mut self.valueMap, index, emitted)
+      return emitted
+    }
+    let forward = run module.reserve()
+    List<u64>.set(&mut self.valueMap, index, forward)
+    List<bool>.set(&mut self.reserved, index, true)
+    return forward
+  }
+
+  fn defineValue(self: &mut Self, module: &mut Module, value: u64, actual: u64) -> () {
+    if value == none() {
+      return ()
+    }
+    let index = u64.toUsize(value)
+    if List<bool>.get(&self.reserved, index) {
+      let token = List<u64>.get(&self.valueMap, index)
+      module.bind(token, actual)
+      List<bool>.set(&mut self.reserved, index, false)
+    }
+    List<u64>.set(&mut self.valueMap, index, actual)
+  }
+
+  // Calls an LLVM intrinsic, automatically attaching `strictfp` on the call site when inside a
+  // `strictfp` function so LLVM's verifier accepts every call.
+  effect fn callIntrinsic(
+    self: &Self,
+    module: &mut Module,
+    name: &[u8],
+    fnType: u64,
+    args: &[u64],
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let callee = run module.functionRef(name, fnType)
+    let attrs = if self.strictFloat { run strictFpCallAttributes(&mut module.*) } else { 0 }
+    return run module.call(fnType, callee, args, attrs, false)
+  }
+
+  effect fn emitInstruction(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    instIndex: usize,
+    inst: Instruction,
+    renames: &SymbolMap,
+  ) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let ops = f.operandsOf(instIndex)
+    match inst.operation {
+      Operation.Binary {operation} => {
+        let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
+        let rhs = run self.getValue(&mut module.*, f, ops[1], renames)
+        if inst.kind.isFloat() && self.strictFloat {
+          let res = run self.emitConstrainedBinary(&mut module.*, operation, inst.kind, lhs, rhs)
+          self.defineValue(&mut module.*, inst.result, res)
+        } else if !inst.kind.isFloat() && (operation == Binary.UMulHi || operation == Binary.SMulHi) {
+          let res = run emitMulHi(&mut module.*, inst.kind, operation == Binary.SMulHi, lhs, rhs)
+          self.defineValue(&mut module.*, inst.result, res)
+        } else {
+          let effRhs = if !inst.kind.isFloat()
+            && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr) {
+            run maskShiftAmount(&mut module.*, inst.kind, rhs)
+          } else {
+            rhs
+          }
+          let code = run binaryOpcode(operation, inst.kind.isFloat())
+          let res = run module.binary(code, lhs, effRhs, 0)
+          self.defineValue(&mut module.*, inst.result, res)
+        }
+      }
+      Operation.Negate => {
+        let operand = run self.getValue(&mut module.*, f, ops[0], renames)
+        let res = run module.fneg(operand, 0)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Compare {predicate} => {
+        let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
+        let rhs = run self.getValue(&mut module.*, f, ops[1], renames)
+        let opKind = f.kindOf(ops[0])
+        if opKind.isFloat() && self.strictFloat {
+          let res = run self.emitConstrainedCompare(&mut module.*, predicate, opKind, lhs, rhs)
+          self.defineValue(&mut module.*, inst.result, res)
+        } else {
+          let pred = predicateCode(predicate)
+          let res = run module.compare(pred, lhs, rhs, 0)
+          self.defineValue(&mut module.*, inst.result, res)
+        }
+      }
+      Operation.Select => {
+        let cond = run self.getValue(&mut module.*, f, ops[0], renames)
+        let chosen = run self.getValue(&mut module.*, f, ops[1], renames)
+        let otherwise = run self.getValue(&mut module.*, f, ops[2], renames)
+        let res = run module.select(cond, chosen, otherwise)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Cast {operation} => {
+        let operand = run self.getValue(&mut module.*, f, ops[0], renames)
+        let srcKind = f.kindOf(ops[0])
+        let dstTy = run emitKind(&mut module.*, inst.kind)
+        if self.strictFloat && isStrictFloatCast(operation) {
+          let res = run self.emitConstrainedCast(&mut module.*, operation, srcKind, inst.kind, operand)
+          self.defineValue(&mut module.*, inst.result, res)
+        } else {
+          let res = run module.cast(castOpcode(operation), operand, dstTy)
+          self.defineValue(&mut module.*, inst.result, res)
+        }
+      }
+      Operation.Load {offset, alignment, isVolatile} => {
+        let base = run self.getValue(&mut module.*, f, ops[0], renames)
+        let addr = run byteOffset(&mut module.*, f.addressBits, base, offset)
+        let resTy = run emitKind(&mut module.*, inst.kind)
+        let res = run module.load(resTy, addr, usize.toU64(alignment), isVolatile)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Store {offset, alignment, isVolatile} => {
+        let val = run self.getValue(&mut module.*, f, ops[0], renames)
+        let base = run self.getValue(&mut module.*, f, ops[1], renames)
+        let addr = run byteOffset(&mut module.*, f.addressBits, base, offset)
+        run module.store(val, addr, usize.toU64(alignment), isVolatile)
+      }
+      Operation.Offset {offset} => {
+        let base = run self.getValue(&mut module.*, f, ops[0], renames)
+        let res = if offset == 0 && !List<bool>.get(&self.reserved, u64.toUsize(ops[0])) {
+          base
+        } else {
+          let i8Ty = run module.integer(8)
+          let wordTy = run module.integer(f.addressBits)
+          let idx = run module.int(wordTy, offset)
+          let indices: [u64; 1] = [idx]
+          run module.gep(0, i8Ty, base, &indices)
+        }
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Index => {
+        let base = run self.getValue(&mut module.*, f, ops[0], renames)
+        let index = run self.getValue(&mut module.*, f, ops[1], renames)
+        let i8Ty = run module.integer(8)
+        let indices: [u64; 1] = [index]
+        let res = run module.gep(0, i8Ty, base, &indices)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.CopyBytes {size, isVolatile} => {
+        let dst = run self.getValue(&mut module.*, f, ops[0], renames)
+        let src = run self.getValue(&mut module.*, f, ops[1], renames)
+        let wordTy = run module.integer(f.addressBits)
+        let lenVal = run module.int(wordTy, size)
+        run self.emitMemMove(&mut module.*, f.addressBits, dst, src, lenVal, isVolatile)
+      }
+      Operation.Fill {byte, size, isVolatile} => {
+        let dst = run self.getValue(&mut module.*, f, ops[0], renames)
+        let i8Ty = run module.integer(8)
+        let wordTy = run module.integer(f.addressBits)
+        let byteVal = run module.int(i8Ty, u8.toU64(byte))
+        let lenVal = run module.int(wordTy, size)
+        run self.emitMemSet(&mut module.*, f.addressBits, dst, byteVal, lenVal, isVolatile)
+      }
+      Operation.CopyCounted => {
+        let dst = run self.getValue(&mut module.*, f, ops[0], renames)
+        let src = run self.getValue(&mut module.*, f, ops[1], renames)
+        let count = run self.getValue(&mut module.*, f, ops[2], renames)
+        run self.emitMemMove(&mut module.*, f.addressBits, dst, src, count, false)
+      }
+      Operation.FillCounted => {
+        let dst = run self.getValue(&mut module.*, f, ops[0], renames)
+        let byteVal = run self.getValue(&mut module.*, f, ops[1], renames)
+        let count = run self.getValue(&mut module.*, f, ops[2], renames)
+        run self.emitMemSet(&mut module.*, f.addressBits, dst, byteVal, count, false)
+      }
+      Operation.SlotAddress {..} => {}
+      Operation.SlotStart {..} => {}
+      Operation.SlotEnd {..} => {}
+      Operation.FrameAddress => {
+        let ptrTy = run module.pointer()
+        let i32Ty = run module.integer(32)
+        let params: [u64; 1] = [i32Ty]
+        let fnType = run module.function(ptrTy, &params, false)
+        let zero = run module.int(i32Ty, 0)
+        let args: [u64; 1] = [zero]
+        let res = run self.callIntrinsic(&mut module.*, b"llvm.frameaddress.p0", fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.DynamicSlot {alignment} => {
+        let count = run self.getValue(&mut module.*, f, ops[0], renames)
+        let i8Ty = run module.integer(8)
+        let effAlign = if alignment < 16 { 16 } else { alignment }
+        let res = run module.allocaCount(i8Ty, count, effAlign)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.StackSave => {
+        let ptrTy = run module.pointer()
+        let fnType = run module.function(ptrTy, &[], false)
+        let res = run self.callIntrinsic(&mut module.*, b"llvm.stacksave.p0", fnType, &[])
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.StackRestore => {
+        let saved = run self.getValue(&mut module.*, f, ops[0], renames)
+        let ptrTy = run module.pointer()
+        let voidTy = run module.void()
+        let params: [u64; 1] = [ptrTy]
+        let fnType = run module.function(voidTy, &params, false)
+        let args: [u64; 1] = [saved]
+        drop run self.callIntrinsic(&mut module.*, b"llvm.stackrestore.p0", fnType, &args)
+      }
+      Operation.Call {symbol, fixed, abi, returnsTwice} => {
+        run self.emitCall(&mut module.*, f, inst, ops, true, symbol, fixed, abi, returnsTwice, renames)
+      }
+      Operation.CallIndirect {fixed, abi, returnsTwice} => {
+        run self.emitCall(&mut module.*, f, inst, ops, false, usize.ZERO, fixed, abi, returnsTwice, renames)
+      }
+      Operation.Overflow {operation, signed} => {
+        let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
+        let rhs = run self.getValue(&mut module.*, f, ops[1], renames)
+        let stem = run overflowStem(operation, signed)
+        let name = run intrinsicName(stem, inst.kind)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let flagTy = run emitKind(&mut module.*, inst.kind.flags())
+        let pairTy = run module.pair(valTy, flagTy)
+        let params: [u64; 2] = [valTy, valTy]
+        let fnType = run module.function(pairTy, &params, false)
+        let args: [u64; 2] = [lhs, rhs]
+        let pair = run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        let wrapped = run module.extractValue(pair, 0)
+        let ovf = run module.extractValue(pair, 1)
+        self.defineValue(&mut module.*, inst.result, wrapped)
+        self.defineValue(&mut module.*, inst.result + 1, ovf)
+      }
+      Operation.Saturate {operation, signed} => {
+        let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
+        let rhs = run self.getValue(&mut module.*, f, ops[1], renames)
+        let stem = run saturateStem(operation, signed)
+        let name = run intrinsicName(stem, inst.kind)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let params: [u64; 2] = [valTy, valTy]
+        let fnType = run module.function(valTy, &params, false)
+        let args: [u64; 2] = [lhs, rhs]
+        let res = run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Rotate {left} => {
+        let val = run self.getValue(&mut module.*, f, ops[0], renames)
+        let amt = run self.getValue(&mut module.*, f, ops[1], renames)
+        let stem = if left { b"fshl" } else { b"fshr" }
+        let name = run intrinsicName(stem, inst.kind)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let params: [u64; 3] = [valTy, valTy, valTy]
+        let fnType = run module.function(valTy, &params, false)
+        let args: [u64; 3] = [val, val, amt]
+        let res = run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Count {which} => {
+        let val = run self.getValue(&mut module.*, f, ops[0], renames)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let res = match which {
+          Count.Ones => {
+            let name = run intrinsicName(b"ctpop", inst.kind)
+            let params: [u64; 1] = [valTy]
+            let fnType = run module.function(valTy, &params, false)
+            let args: [u64; 1] = [val]
+            run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+          }
+          Count.LeadingZeros => {
+            let name = run intrinsicName(b"ctlz", inst.kind)
+            let i1Ty = run module.integer(1)
+            let params: [u64; 2] = [valTy, i1Ty]
+            let fnType = run module.function(valTy, &params, false)
+            let notPoison = run module.int(i1Ty, 0)
+            let args: [u64; 2] = [val, notPoison]
+            run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+          }
+          Count.TrailingZeros => {
+            let name = run intrinsicName(b"cttz", inst.kind)
+            let i1Ty = run module.integer(1)
+            let params: [u64; 2] = [valTy, i1Ty]
+            let fnType = run module.function(valTy, &params, false)
+            let notPoison = run module.int(i1Ty, 0)
+            let args: [u64; 2] = [val, notPoison]
+            run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+          }
+        }
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Extreme {which} => {
+        let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
+        let rhs = run self.getValue(&mut module.*, f, ops[1], renames)
+        let stem = match which {
+          Extreme.SignedMinimum => b"smin"
+          Extreme.SignedMaximum => b"smax"
+          Extreme.UnsignedMinimum => b"umin"
+          Extreme.UnsignedMaximum => b"umax"
+          Extreme.FloatMinimum => b"minimum"
+          Extreme.FloatMaximum => b"maximum"
+        }
+        let name = run intrinsicName(stem, inst.kind)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let params: [u64; 2] = [valTy, valTy]
+        let fnType = run module.function(valTy, &params, false)
+        let args: [u64; 2] = [lhs, rhs]
+        let res = run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.FusedMultiplyAdd => {
+        let a = run self.getValue(&mut module.*, f, ops[0], renames)
+        let b = run self.getValue(&mut module.*, f, ops[1], renames)
+        let c = run self.getValue(&mut module.*, f, ops[2], renames)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let res = if self.strictFloat {
+          let name = run intrinsicName(b"experimental.constrained.fma", inst.kind)
+          let mdTy = run module.metadata()
+          let params: [u64; 5] = [valTy, valTy, valTy, mdTy, mdTy]
+          let fnType = run module.function(valTy, &params, false)
+          let roundMd = run module.metadataString(b"round.dynamic")
+          let exceptMd = run module.metadataString(b"fpexcept.strict")
+          let args: [u64; 5] = [a, b, c, roundMd, exceptMd]
+          run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        } else {
+          let name = run intrinsicName(b"fma", inst.kind)
+          let params: [u64; 3] = [valTy, valTy, valTy]
+          let fnType = run module.function(valTy, &params, false)
+          let args: [u64; 3] = [a, b, c]
+          run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        }
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.SquareRoot => {
+        let x = run self.getValue(&mut module.*, f, ops[0], renames)
+        let valTy = run emitKind(&mut module.*, inst.kind)
+        let res = if self.strictFloat {
+          let name = run intrinsicName(b"experimental.constrained.sqrt", inst.kind)
+          let mdTy = run module.metadata()
+          let params: [u64; 3] = [valTy, mdTy, mdTy]
+          let fnType = run module.function(valTy, &params, false)
+          let roundMd = run module.metadataString(b"round.dynamic")
+          let exceptMd = run module.metadataString(b"fpexcept.strict")
+          let args: [u64; 3] = [x, roundMd, exceptMd]
+          run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        } else {
+          let name = run intrinsicName(b"sqrt", inst.kind)
+          let params: [u64; 1] = [valTy]
+          let fnType = run module.function(valTy, &params, false)
+          let args: [u64; 1] = [x]
+          run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        }
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Reduce {which} => {
+        let vec = run self.getValue(&mut module.*, f, ops[0], renames)
+        let vecKind = f.kindOf(ops[0])
+        let vecTy = run emitKind(&mut module.*, vecKind)
+        let resTy = run emitKind(&mut module.*, inst.kind)
+        let stem = reductionStem(which)
+        let name = run intrinsicName(stem, vecKind)
+        let res = if which == Reduction.FloatAdd || which == Reduction.FloatMul {
+          let init = if ops.length > usize.ONE {
+            run self.getValue(&mut module.*, f, ops[1], renames)
+          } else if which == Reduction.FloatAdd {
+            run module.zero(resTy)
+          } else {
+            run floatOne(&mut module.*, inst.kind)
+          }
+          let params: [u64; 2] = [resTy, vecTy]
+          let fnType = run module.function(resTy, &params, false)
+          let args: [u64; 2] = [init, vec]
+          run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        } else {
+          let params: [u64; 1] = [vecTy]
+          let fnType = run module.function(resTy, &params, false)
+          let args: [u64; 1] = [vec]
+          run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+        }
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Shuffle {start, count} => {
+        let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
+        let rhs = run self.getValue(&mut module.*, f, ops[1], renames)
+        let maskImms = f.immediatesAt(start, count)
+        let i32Ty = run module.integer(32)
+        let maskVecTy = run module.vector(count, i32Ty)
+        let mut maskElems = run List<u64>.makeWithCapacity(count)
+        let mut hasZeroLane = false
+        let mut at = usize.ZERO
+        while at < count {
+          if maskImms[at] == u64.MAX {
+            hasZeroLane = true
+            run List<u64>.append(&mut maskElems, run module.int(i32Ty, 0))
+          } else {
+            run List<u64>.append(&mut maskElems, run module.int(i32Ty, maskImms[at]))
+          }
+          at = at + usize.ONE
+        }
+        let maskConst = run module.aggregate(maskVecTy, List<u64>.asSlice(&maskElems))
+        let shuffled = run module.shuffle(lhs, rhs, maskConst)
+        let res = if hasZeroLane {
+          let i1Ty = run module.integer(1)
+          let flagVecTy = run module.vector(count, i1Ty)
+          let mut keepElems = run List<u64>.makeWithCapacity(count)
+          at = usize.ZERO
+          while at < count {
+            let bit: u64 = if maskImms[at] == u64.MAX { 0 } else { 1 }
+            run List<u64>.append(&mut keepElems, run module.int(i1Ty, bit))
+            at = at + usize.ONE
+          }
+          let keepMask = run module.aggregate(flagVecTy, List<u64>.asSlice(&keepElems))
+          let resTy = run emitKind(&mut module.*, inst.kind)
+          let zeroVec = run module.zero(resTy)
+          run module.select(keepMask, shuffled, zeroVec)
+        } else {
+          shuffled
+        }
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Extract => {
+        let vec = run self.getValue(&mut module.*, f, ops[0], renames)
+        let idx = run self.getValue(&mut module.*, f, ops[1], renames)
+        let vecKind = f.kindOf(ops[0])
+        let idxKind = f.kindOf(ops[1])
+        let idxTy = run emitKind(&mut module.*, idxKind)
+        let bound = run module.int(idxTy, usize.toU64(vecKind.count()))
+        let inRange = run module.compare(Bitcode.intUlt(), idx, bound, 0)
+        let zeroIdx = run module.int(idxTy, 0)
+        let safeIdx = run module.select(inRange, idx, zeroIdx)
+        let extracted = run module.extractElement(vec, safeIdx)
+        let resTy = run emitKind(&mut module.*, inst.kind)
+        let zeroElem = run module.zero(resTy)
+        let res = run module.select(inRange, extracted, zeroElem)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Insert => {
+        let vec = run self.getValue(&mut module.*, f, ops[0], renames)
+        let elem = run self.getValue(&mut module.*, f, ops[1], renames)
+        let idx = run self.getValue(&mut module.*, f, ops[2], renames)
+        let res = run module.insertElement(vec, elem, idx)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.Splat {count} => {
+        let scalar = run self.getValue(&mut module.*, f, ops[0], renames)
+        let vecTy = run emitKind(&mut module.*, inst.kind)
+        let i32Ty = run module.integer(32)
+        let poisonVec = run module.poison(vecTy)
+        let zeroIdx = run module.int(i32Ty, 0)
+        let inserted = run module.insertElement(poisonVec, scalar, zeroIdx)
+        let maskTy = run module.vector(count, i32Ty)
+        let zeroMask = run module.zero(maskTy)
+        let res = run module.shuffle(inserted, poisonVec, zeroMask)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.ArchIntrinsic {..} => {
+        fail Unsupported {reason: "direct-backend ArchIntrinsic is not lowered by SsaLlvm"}
+      }
+      Operation.InlineAsm {index, readsMemory, writesMemory, sideEffects, noReturn} => {
+        run self.emitInlineAsm(&mut module.*, f, inst, ops, index, readsMemory, writesMemory, sideEffects, noReturn, renames)
+      }
+      Operation.VaStart => {
+        let ap = run self.getValue(&mut module.*, f, ops[0], renames)
+        let ptrTy = run module.pointer()
+        let voidTy = run module.void()
+        let params: [u64; 1] = [ptrTy]
+        let fnType = run module.function(voidTy, &params, false)
+        let args: [u64; 1] = [ap]
+        drop run self.callIntrinsic(&mut module.*, b"llvm.va_start.p0", fnType, &args)
+      }
+      Operation.VaEnd => {
+        let ap = run self.getValue(&mut module.*, f, ops[0], renames)
+        let ptrTy = run module.pointer()
+        let voidTy = run module.void()
+        let params: [u64; 1] = [ptrTy]
+        let fnType = run module.function(voidTy, &params, false)
+        let args: [u64; 1] = [ap]
+        drop run self.callIntrinsic(&mut module.*, b"llvm.va_end.p0", fnType, &args)
+      }
+      Operation.AtomicLoad => {
+        let addr = run self.getValue(&mut module.*, f, ops[0], renames)
+        let resTy = run emitKind(&mut module.*, inst.kind)
+        let align = usize.toU64(inst.kind.storeSize())
+        let res = run module.loadAtomic(resTy, addr, align, Bitcode.orderSequential())
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.AtomicStore => {
+        let val = run self.getValue(&mut module.*, f, ops[0], renames)
+        let addr = run self.getValue(&mut module.*, f, ops[1], renames)
+        let align = usize.toU64(f.kindOf(ops[0]).storeSize())
+        run module.storeAtomic(val, addr, align, Bitcode.orderSequential())
+      }
+      Operation.AtomicModify {which} => {
+        let addr = run self.getValue(&mut module.*, f, ops[0], renames)
+        let val = run self.getValue(&mut module.*, f, ops[1], renames)
+        let align = usize.toU64(inst.kind.storeSize())
+        let res = run module.atomicRmw(
+          rmwOpcode(which),
+          addr,
+          val,
+          Bitcode.orderSequential(),
+          align,
+        )
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.CompareExchange => {
+        let addr = run self.getValue(&mut module.*, f, ops[0], renames)
+        let expected = run self.getValue(&mut module.*, f, ops[1], renames)
+        let replacement = run self.getValue(&mut module.*, f, ops[2], renames)
+        let align = usize.toU64(inst.kind.storeSize())
+        let pair = run module.compareExchange(
+          addr,
+          expected,
+          replacement,
+          Bitcode.orderSequential(),
+          Bitcode.orderSequential(),
+          false,
+          align,
+        )
+        let oldVal = run module.extractValue(pair, 0)
+        let okVal = run module.extractValue(pair, 1)
+        self.defineValue(&mut module.*, inst.result, oldVal)
+        self.defineValue(&mut module.*, inst.result + 1, okVal)
+      }
+      Operation.Fence => {
+        run module.fence(Bitcode.orderSequential())
+      }
+      Operation.WasmGlobalGet {..} => {
+        fail Unsupported {reason: "WasmGlobalGet is only supported by the direct Wasm backend"}
+      }
+      Operation.WasmGlobalSet {..} => {
+        fail Unsupported {reason: "WasmGlobalSet is only supported by the direct Wasm backend"}
+      }
+      Operation.WasmMemorySize => {
+        let wordTy = run module.integer(f.addressBits)
+        let i32Ty = run module.integer(32)
+        let params: [u64; 1] = [i32Ty]
+        let fnType = run module.function(wordTy, &params, false)
+        let zero = run module.int(i32Ty, 0)
+        let args: [u64; 1] = [zero]
+        let name = if f.addressBits == 32 { b"llvm.wasm.memory.size.i32" } else { b"llvm.wasm.memory.size.i64" }
+        let res = run self.callIntrinsic(&mut module.*, name, fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.WasmMemoryGrow => {
+        let delta = run self.getValue(&mut module.*, f, ops[0], renames)
+        let wordTy = run module.integer(f.addressBits)
+        let i32Ty = run module.integer(32)
+        let params: [u64; 2] = [i32Ty, wordTy]
+        let fnType = run module.function(wordTy, &params, false)
+        let zero = run module.int(i32Ty, 0)
+        let args: [u64; 2] = [zero, delta]
+        let name = if f.addressBits == 32 { b"llvm.wasm.memory.grow.i32" } else { b"llvm.wasm.memory.grow.i64" }
+        let res = run self.callIntrinsic(&mut module.*, name, fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.WasmWait => {
+        let addr = run self.getValue(&mut module.*, f, ops[0], renames)
+        let exp = run self.getValue(&mut module.*, f, ops[1], renames)
+        let timeout = run self.getValue(&mut module.*, f, ops[2], renames)
+        let ptrTy = run module.pointer()
+        let i32Ty = run module.integer(32)
+        let i64Ty = run module.integer(64)
+        let params: [u64; 3] = [ptrTy, i32Ty, i64Ty]
+        let fnType = run module.function(i32Ty, &params, false)
+        let args: [u64; 3] = [addr, exp, timeout]
+        let res = run self.callIntrinsic(&mut module.*, b"llvm.wasm.memory.atomic.wait32", fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+      Operation.WasmNotify => {
+        let addr = run self.getValue(&mut module.*, f, ops[0], renames)
+        let count = run self.getValue(&mut module.*, f, ops[1], renames)
+        let ptrTy = run module.pointer()
+        let i32Ty = run module.integer(32)
+        let params: [u64; 2] = [ptrTy, i32Ty]
+        let fnType = run module.function(i32Ty, &params, false)
+        let args: [u64; 2] = [addr, count]
+        let res = run self.callIntrinsic(&mut module.*, b"llvm.wasm.memory.atomic.notify", fnType, &args)
+        self.defineValue(&mut module.*, inst.result, res)
+      }
+    }
+  }
+
+  effect fn emitConstrainedBinary(
+    self: &Self,
+    module: &mut Module,
+    op: Binary,
+    kind: Kind,
+    lhs: u64,
+    rhs: u64,
+  ) -> u64
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let stem = match op {
+      Binary.Add => b"experimental.constrained.fadd"
+      Binary.Sub => b"experimental.constrained.fsub"
+      Binary.Mul => b"experimental.constrained.fmul"
+      Binary.UDiv => b"experimental.constrained.fdiv"
+      Binary.SDiv => b"experimental.constrained.fdiv"
+      Binary.URem => b"experimental.constrained.frem"
+      Binary.SRem => b"experimental.constrained.frem"
+      _ => { fail Unsupported {reason: "unsupported constrained floating binary op"} }
+    }
+    let name = run intrinsicName(stem, kind)
+    let valTy = run emitKind(&mut module.*, kind)
+    let mdTy = run module.metadata()
+    let params: [u64; 4] = [valTy, valTy, mdTy, mdTy]
+    let fnType = run module.function(valTy, &params, false)
+    let roundMd = run module.metadataString(b"round.dynamic")
+    let exceptMd = run module.metadataString(b"fpexcept.strict")
+    let args: [u64; 4] = [lhs, rhs, roundMd, exceptMd]
+    return run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+  }
+
+  effect fn emitConstrainedCompare(
+    self: &Self,
+    module: &mut Module,
+    predicate: Predicate,
+    opKind: Kind,
+    lhs: u64,
+    rhs: u64,
+  ) -> u64
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let signaling = isSignalingFloatPredicate(predicate)
+    let stem = if signaling { b"experimental.constrained.fcmps" } else { b"experimental.constrained.fcmp" }
+    let name = run intrinsicName(stem, opKind)
+    let valTy = run emitKind(&mut module.*, opKind)
+    let resTy = run emitKind(&mut module.*, opKind.flags())
+    let mdTy = run module.metadata()
+    let params: [u64; 4] = [valTy, valTy, mdTy, mdTy]
+    let fnType = run module.function(resTy, &params, false)
+    let predMd = run module.metadataString(run floatPredicateName(predicate))
+    let exceptMd = run module.metadataString(b"fpexcept.strict")
+    let args: [u64; 4] = [lhs, rhs, predMd, exceptMd]
+    return run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+  }
+
+  effect fn emitConstrainedCast(
+    self: &Self,
+    module: &mut Module,
+    op: Cast,
+    srcKind: Kind,
+    dstKind: Kind,
+    operand: u64,
+  ) -> u64
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let srcTy = run emitKind(&mut module.*, srcKind)
+    let dstTy = run emitKind(&mut module.*, dstKind)
+    let mdTy = run module.metadata()
+    let exceptMd = run module.metadataString(b"fpexcept.strict")
+    return match op {
+      Cast.FPToSI => {
+        let name = run intrinsicName2(b"experimental.constrained.fptosi", dstKind, srcKind)
+        let params: [u64; 2] = [srcTy, mdTy]
+        let fnType = run module.function(dstTy, &params, false)
+        let args: [u64; 2] = [operand, exceptMd]
+        run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+      }
+      Cast.FPToUI => {
+        let name = run intrinsicName2(b"experimental.constrained.fptoui", dstKind, srcKind)
+        let params: [u64; 2] = [srcTy, mdTy]
+        let fnType = run module.function(dstTy, &params, false)
+        let args: [u64; 2] = [operand, exceptMd]
+        run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+      }
+      Cast.SIToFP => {
+        let name = run intrinsicName2(b"experimental.constrained.sitofp", dstKind, srcKind)
+        let roundMd = run module.metadataString(b"round.dynamic")
+        let params: [u64; 3] = [srcTy, mdTy, mdTy]
+        let fnType = run module.function(dstTy, &params, false)
+        let args: [u64; 3] = [operand, roundMd, exceptMd]
+        run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+      }
+      Cast.UIToFP => {
+        let name = run intrinsicName2(b"experimental.constrained.uitofp", dstKind, srcKind)
+        let roundMd = run module.metadataString(b"round.dynamic")
+        let params: [u64; 3] = [srcTy, mdTy, mdTy]
+        let fnType = run module.function(dstTy, &params, false)
+        let args: [u64; 3] = [operand, roundMd, exceptMd]
+        run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+      }
+      Cast.FPTrunc => {
+        let name = run intrinsicName2(b"experimental.constrained.fptrunc", dstKind, srcKind)
+        let roundMd = run module.metadataString(b"round.dynamic")
+        let params: [u64; 3] = [srcTy, mdTy, mdTy]
+        let fnType = run module.function(dstTy, &params, false)
+        let args: [u64; 3] = [operand, roundMd, exceptMd]
+        run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+      }
+      Cast.FPExt => {
+        let name = run intrinsicName2(b"experimental.constrained.fpext", dstKind, srcKind)
+        let params: [u64; 2] = [srcTy, mdTy]
+        let fnType = run module.function(dstTy, &params, false)
+        let args: [u64; 2] = [operand, exceptMd]
+        run self.callIntrinsic(&mut module.*, Bytes.asSlice(&name), fnType, &args)
+      }
+      _ => { run module.cast(castOpcode(op), operand, dstTy) }
+    }
+  }
+
+  effect fn emitMemMove(
+    self: &Self,
+    module: &mut Module,
+    addressBits: usize,
+    dst: u64,
+    src: u64,
+    lenVal: u64,
+    isVolatile: bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrTy = run module.pointer()
+    let wordTy = run module.integer(addressBits)
+    let i1Ty = run module.integer(1)
+    let voidTy = run module.void()
+    let params: [u64; 4] = [ptrTy, ptrTy, wordTy, i1Ty]
+    let fnType = run module.function(voidTy, &params, false)
+    let volVal = run module.int(i1Ty, if isVolatile { 1 } else { 0 })
+    let args: [u64; 4] = [dst, src, lenVal, volVal]
+    let name = if addressBits == 32 {
+      b"llvm.memmove.p0.p0.i32"
+    } else {
+      b"llvm.memmove.p0.p0.i64"
+    }
+    drop run self.callIntrinsic(&mut module.*, name, fnType, &args)
+  }
+
+  effect fn emitMemSet(
+    self: &Self,
+    module: &mut Module,
+    addressBits: usize,
+    dst: u64,
+    byteVal: u64,
+    lenVal: u64,
+    isVolatile: bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrTy = run module.pointer()
+    let i8Ty = run module.integer(8)
+    let wordTy = run module.integer(addressBits)
+    let i1Ty = run module.integer(1)
+    let voidTy = run module.void()
+    let params: [u64; 4] = [ptrTy, i8Ty, wordTy, i1Ty]
+    let fnType = run module.function(voidTy, &params, false)
+    let volVal = run module.int(i1Ty, if isVolatile { 1 } else { 0 })
+    let args: [u64; 4] = [dst, byteVal, lenVal, volVal]
+    let name = if addressBits == 32 {
+      b"llvm.memset.p0.i32"
+    } else {
+      b"llvm.memset.p0.i64"
+    }
+    drop run self.callIntrinsic(&mut module.*, name, fnType, &args)
+  }
+
+  effect fn emitInlineAsm(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    inst: Instruction,
+    ops: &[u64],
+    index: usize,
+    readsMemory: bool,
+    writesMemory: bool,
+    sideEffects: bool,
+    noReturn: bool,
+    renames: &SymbolMap,
+  ) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let desc = f.asm(index)
+    let mut paramTypes = List<u64>.make()
+    let mut callArgs = List<u64>.make()
+    run List<u64>.reserve(&mut paramTypes, ops.length)
+    run List<u64>.reserve(&mut callArgs, ops.length)
+    let mut at = usize.ZERO
+    while at < ops.length {
+      run List<u64>.append(&mut paramTypes, run emitKind(&mut module.*, f.kindOf(ops[at])))
+      run List<u64>.append(&mut callArgs, run self.getValue(&mut module.*, f, ops[at], renames))
+      at = at + usize.ONE
+    }
+    let retKinds = [inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind]
+    let resCount = inst.resultCount()
+    let retTy = run emitResultType(&mut module.*, &retKinds, resCount, AbiValueClass.Default)
+    let fnType = run module.function(retTy, List<u64>.asSlice(&paramTypes), false)
+
+    // Combine operand constraints with clobbers (`~{reg}`) and memory clobber (`~{memory}`).
+    let mut combined = run Bytes.copy(Bytes.asSlice(&desc.constraints))
+    let clobbers = Bytes.asSlice(&desc.clobbers)
+    if clobbers.length > usize.ZERO {
+      let mut start = usize.ZERO
+      while start < clobbers.length {
+        let mut end = start
+        while end < clobbers.length && clobbers[end] != 44 {
+          end = end + usize.ONE
+        }
+        if end > start {
+          if Bytes.length(&combined) > usize.ZERO {
+            run Bytes.append(&mut combined, b",")
+          }
+          let tok = sliceView(clobbers, start, end - start)
+          if tok[0] == 126 {
+            run Bytes.append(&mut combined, tok)
+          } else {
+            run Bytes.append(&mut combined, b"~{")
+            run Bytes.append(&mut combined, tok)
+            run Bytes.append(&mut combined, b"}")
+          }
+        }
+        start = end + usize.ONE
+      }
+    }
+    let touchesMem = readsMemory || writesMemory || desc.memory != MemoryEffect.None
+    if touchesMem {
+      if Bytes.length(&combined) > usize.ZERO {
+        run Bytes.append(&mut combined, b",")
+      }
+      run Bytes.append(&mut combined, b"~{memory}")
+    }
+
+    let flags: u64 = if sideEffects || desc.sideEffects || writesMemory || noReturn || desc.noReturn { 1 } else { 0 }
+    let callee = run module.inlineAssembly(fnType, Bytes.asSlice(&desc.template), Bytes.asSlice(&combined), flags)
+    let mut callAttrs: u64 = 0
+    if self.strictFloat || noReturn || desc.noReturn {
+      module.beginAttributes()
+      let mut fnEnc = List<u64>.make()
+      if self.strictFloat {
+        run List<u64>.append(&mut fnEnc, 0)
+        run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
+      }
+      if noReturn || desc.noReturn {
+        run List<u64>.append(&mut fnEnc, 0)
+        run List<u64>.append(&mut fnEnc, Bitcode.attrNoReturn())
+      }
+      run module.attributeGroup(Bitcode.positionFunction(), List<u64>.asSlice(&fnEnc))
+      callAttrs = run module.endAttributes()
+    }
+    let res = run module.call(fnType, callee, List<u64>.asSlice(&callArgs), callAttrs, false)
+    if resCount == usize.ONE {
+      self.defineValue(&mut module.*, inst.result, res)
+    } else if resCount > usize.ONE {
+      let mut idx = usize.ZERO
+      while idx < resCount {
+        let extracted = run module.extractValue(res, idx)
+        self.defineValue(&mut module.*, inst.result + usize.toU64(idx), extracted)
+        idx = idx + usize.ONE
+      }
+    }
+  }
+
+  effect fn emitCall(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    inst: Instruction,
+    ops: &[u64],
+    direct: bool,
+    symbol: usize,
+    fixed: usize,
+    abi: usize,
+    returnsTwice: bool,
+    renames: &SymbolMap,
+  ) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let argStart = if direct { usize.ZERO } else { usize.ONE }
+    let totalArgs = ops.length - argStart
+    let variadic = fixed != usize.MAX
+    let fixedCount = if variadic { fixed } else { totalArgs }
+
+    let mut fixedParamTypes = List<u64>.make()
+    let mut callArgs = List<u64>.make()
+    run List<u64>.reserve(&mut fixedParamTypes, fixedCount)
+    run List<u64>.reserve(&mut callArgs, totalArgs)
+
+    let mut at = usize.ZERO
+    while at < totalArgs {
+      let ssaArg = ops[argStart + at]
+      let argKind = f.kindOf(ssaArg)
+      let cls = f.callParameterValueClass(abi, at)
+      if at < fixedCount {
+        run List<u64>.append(&mut fixedParamTypes, run emitAbiKind(&mut module.*, argKind, cls))
+      }
+      let rawVal = run self.getValue(&mut module.*, f, ssaArg, renames)
+      let boxedVal = run boxAbiValue(&mut module.*, rawVal, argKind, cls)
+      run List<u64>.append(&mut callArgs, boxedVal)
+      at = at + usize.ONE
+    }
+
+    let resultClass = if abi != usize.MAX { f.callAbi(abi).resultClass } else { AbiValueClass.Default }
+    let retKinds = [inst.kind, inst.secondKind, inst.thirdKind, inst.fourthKind]
+    let resCount = inst.resultCount()
+    let retTy = run emitResultType(&mut module.*, &retKinds, resCount, resultClass)
+    let fnType = run module.function(retTy, List<u64>.asSlice(&fixedParamTypes), variadic)
+    let callee = if direct {
+      let targetName = renames.resolve(f.symbolName(symbol))
+      run module.functionRef(targetName, fnType)
+    } else {
+      run self.getValue(&mut module.*, f, ops[0], renames)
+    }
+    let callAttrs = run emitCallAttributes(&mut module.*, f, abi, returnsTwice, self.strictFloat)
+    let res = run module.call(fnType, callee, List<u64>.asSlice(&callArgs), callAttrs, false)
+    if resCount == usize.ONE {
+      let unboxed = run unboxAbiValue(&mut module.*, res, inst.kind, resultClass)
+      self.defineValue(&mut module.*, inst.result, unboxed)
+    } else if resCount > usize.ONE {
+      let mut idx = usize.ZERO
+      while idx < resCount {
+        let extracted = run module.extractValue(res, idx)
+        let unboxed = if idx == usize.ZERO {
+          run unboxAbiValue(&mut module.*, extracted, inst.kind, resultClass)
+        } else {
+          extracted
+        }
+        self.defineValue(&mut module.*, inst.result + usize.toU64(idx), unboxed)
+        idx = idx + usize.ONE
+      }
+    }
+  }
+
+  effect fn emitExit(
+    self: &mut Self,
+    module: &mut Module,
+    f: &SsaFunction,
+    block: &Block,
+    renames: &SymbolMap,
+  ) -> ()
+    ! Unsupported | OutOfMemoryError
+    ? &mut Allocator {
+    let edges = List<Edge>.asSlice(&block.edges)
+    match block.exit {
+      Exit.Open => {
+        fail Unsupported {reason: "open block in unfinished SsaFunction"}
+      }
+      Exit.Jump => {
+        let target = List<u64>.get(&self.blockHandles, edges[0].block)
+        run module.br(target)
+      }
+      Exit.Branch => {
+        let cond = run self.getValue(&mut module.*, f, block.value, renames)
+        let onTrue = List<u64>.get(&self.blockHandles, edges[0].block)
+        let onFalse = List<u64>.get(&self.blockHandles, edges[1].block)
+        run module.condBr(cond, onTrue, onFalse)
+      }
+      Exit.Switch => {
+        let cond = run self.getValue(&mut module.*, f, block.value, renames)
+        let condKind = f.kindOf(block.value)
+        let condTy = run emitKind(&mut module.*, condKind)
+        let otherwise = List<u64>.get(&self.blockHandles, edges[0].block)
+        let caseBits = List<u64>.asSlice(&block.cases)
+        let mut pairs = List<u64>.make()
+        run List<u64>.reserve(&mut pairs, caseBits.length * 2)
+        let mut at = usize.ZERO
+        while at < caseBits.length {
+          let caseConst = if condKind.bits > 64 {
+            run module.wideInt(condTy, caseBits[at], 0)
+          } else {
+            run module.int(condTy, caseBits[at])
+          }
+          let target = List<u64>.get(&self.blockHandles, edges[at + usize.ONE].block)
+          run List<u64>.append(&mut pairs, caseConst)
+          run List<u64>.append(&mut pairs, target)
+          at = at + usize.ONE
+        }
+        run module.switch(cond, otherwise, List<u64>.asSlice(&pairs))
+      }
+      Exit.Return => {
+        if self.resultCount == usize.ZERO {
+          run module.retVoid()
+        } else if self.resultCount == usize.ONE {
+          let val = run self.getValue(&mut module.*, f, block.value, renames)
+          let boxed = run boxAbiValue(&mut module.*, val, f.result, f.resultClass)
+          run module.ret(boxed)
+        } else {
+          let retVals = [block.value, block.secondValue, block.thirdValue, block.fourthValue]
+          let mut agg = run module.undef(self.resultType)
+          let mut at = usize.ZERO
+          while at < self.resultCount {
+            let elem = run self.getValue(&mut module.*, f, retVals[at], renames)
+            let boxed = if at == usize.ZERO {
+              run boxAbiValue(&mut module.*, elem, f.result, f.resultClass)
+            } else {
+              elem
+            }
+            agg = run module.insertValue(agg, boxed, at)
+            at = at + usize.ONE
+          }
+          run module.ret(agg)
+        }
+      }
+      Exit.Trap => {
+        let voidTy = run module.void()
+        let fnType = run module.function(voidTy, &[], false)
+        drop run self.callIntrinsic(&mut module.*, b"llvm.trap", fnType, &[])
+        run module.unreachable()
+      }
+      Exit.Unreachable => {
+        run module.unreachable()
+      }
+    }
+  }
+}
+
+effect fn emitResultType(
+  module: &mut Module,
+  kinds: &[Kind],
+  count: usize,
+  primaryClass: AbiValueClass,
+) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  if count == usize.ZERO {
+    return run module.void()
+  }
+  if count == usize.ONE {
+    return run emitAbiKind(&mut module.*, kinds[0], primaryClass)
+  }
+  let mut fields = List<u64>.make()
+  let mut at = usize.ZERO
+  while at < count {
+    let cls = if at == usize.ZERO { primaryClass } else { AbiValueClass.Default }
+    run List<u64>.append(&mut fields, run emitAbiKind(&mut module.*, kinds[at], cls))
+    at = at + usize.ONE
+  }
+  return run module.structure(List<u64>.asSlice(&fields))
+}
+
+effect fn emitAbiKind(module: &mut Module, kind: Kind, cls: AbiValueClass) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  if kind.isInteger() && !kind.isVector() && kind.bits == 128 {
+    if cls == AbiValueClass.VectorRegister {
+      return run module.fp128()
+    }
+    if cls == AbiValueClass.X87 {
+      return run module.x86Fp80()
+    }
+  }
+  return run emitKind(&mut module.*, kind)
+}
+
+effect fn boxAbiValue(module: &mut Module, value: u64, kind: Kind, cls: AbiValueClass) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if kind.isInteger() && !kind.isVector() && kind.bits == 128 {
+    if cls == AbiValueClass.VectorRegister {
+      let fp128Ty = run module.fp128()
+      return run module.cast(Bitcode.castBitcast(), value, fp128Ty)
+    }
+    if cls == AbiValueClass.X87 {
+      let i80Ty = run module.integer(80)
+      let x87Ty = run module.x86Fp80()
+      let low80 = run module.cast(Bitcode.castTrunc(), value, i80Ty)
+      return run module.cast(Bitcode.castBitcast(), low80, x87Ty)
+    }
+  }
+  return value
+}
+
+effect fn unboxAbiValue(module: &mut Module, value: u64, kind: Kind, cls: AbiValueClass) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if kind.isInteger() && !kind.isVector() && kind.bits == 128 {
+    if cls == AbiValueClass.VectorRegister {
+      let i128Ty = run module.integer(128)
+      return run module.cast(Bitcode.castBitcast(), value, i128Ty)
+    }
+    if cls == AbiValueClass.X87 {
+      let i80Ty = run module.integer(80)
+      let i128Ty = run module.integer(128)
+      let raw80 = run module.cast(Bitcode.castBitcast(), value, i80Ty)
+      return run module.cast(Bitcode.castZExt(), raw80, i128Ty)
+    }
+  }
+  return value
+}
+
+effect fn emitKind(module: &mut Module, kind: Kind) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  let base = match kind.form {
+    Form.Unit => run module.void()
+    Form.Integer => run module.integer(kind.bits)
+    Form.Float => {
+      if kind.bits != 16 && kind.bits != 32 && kind.bits != 64 && kind.bits != 80 && kind.bits != 128 {
+        fail Unsupported {reason: "unsupported float bit width"}
+      }
+      run module.floating(kind.bits)
+    }
+    Form.Address => run module.pointer()
+  }
+  if kind.isVector() {
+    return run module.vector(kind.elements, base)
+  }
+  return base
+}
+
+effect fn strictFpCallAttributes(module: &mut Module) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  module.beginAttributes()
+  let enc: [u64; 2] = [0, Bitcode.attrStrictFP()]
+  run module.attributeGroup(Bitcode.positionFunction(), &enc)
+  return run module.endAttributes()
+}
+
+effect fn emitFunctionAttributes(
+  module: &mut Module,
+  f: &SsaFunction,
+  paramCount: usize,
+  strictFloat: bool,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  module.beginAttributes()
+  run addExtensionAttr(&mut module.*, Bitcode.positionResult(), f.resultExtension)
+  let mut at = usize.ZERO
+  while at < paramCount {
+    let abi = f.argumentAbi(at)
+    run addParameterAbi(&mut module.*, usize.toU64(at) + 1, abi)
+    at = at + usize.ONE
+  }
+  let mut fnEnc = List<u64>.make()
+  if strictFloat {
+    run List<u64>.append(&mut fnEnc, 0)
+    run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
+  }
+  let features = f.targetFeatures()
+  if features.length > usize.ZERO {
+    run appendStringAttribute(&mut fnEnc, b"target-features", features)
+  }
+  if List<u64>.length(&fnEnc) > usize.ZERO {
+    run module.attributeGroup(Bitcode.positionFunction(), List<u64>.asSlice(&fnEnc))
+  }
+  return run module.endAttributes()
+}
+
+effect fn emitCallAttributes(
+  module: &mut Module,
+  f: &SsaFunction,
+  abiIndex: usize,
+  returnsTwice: bool,
+  strictFloat: bool,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if abiIndex == usize.MAX && !returnsTwice && !strictFloat {
+    return 0
+  }
+  module.beginAttributes()
+  if abiIndex != usize.MAX {
+    let abi = f.callAbi(abiIndex)
+    let params = f.callParameterAbisOf(abiIndex)
+    run addExtensionAttr(&mut module.*, Bitcode.positionResult(), abi.resultExtension)
+    let mut at = usize.ZERO
+    while at < params.length {
+      run addParameterAbi(&mut module.*, usize.toU64(at) + 1, params[at])
+      at = at + usize.ONE
+    }
+  }
+  let mut fnEnc = List<u64>.make()
+  if returnsTwice {
+    run List<u64>.append(&mut fnEnc, 0)
+    run List<u64>.append(&mut fnEnc, Bitcode.attrReturnsTwice())
+  }
+  if strictFloat {
+    run List<u64>.append(&mut fnEnc, 0)
+    run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
+  }
+  if List<u64>.length(&fnEnc) > usize.ZERO {
+    run module.attributeGroup(Bitcode.positionFunction(), List<u64>.asSlice(&fnEnc))
+  }
+  return run module.endAttributes()
+}
+
+effect fn appendStringAttribute(enc: &mut List<u64>, key: &[u8], val: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run List<u64>.append(&mut enc.*, 4)
+  let mut i = usize.ZERO
+  while i < key.length {
+    run List<u64>.append(&mut enc.*, u8.toU64(key[i]))
+    i = i + usize.ONE
+  }
+  run List<u64>.append(&mut enc.*, 0)
+  i = usize.ZERO
+  while i < val.length {
+    run List<u64>.append(&mut enc.*, u8.toU64(val[i]))
+    i = i + usize.ONE
+  }
+  run List<u64>.append(&mut enc.*, 0)
+}
+
+effect fn addExtensionAttr(module: &mut Module, position: u64, extension: AbiExtension) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match extension {
+    AbiExtension.None => {}
+    AbiExtension.Signed => {
+      let enc: [u64; 2] = [0, Bitcode.attrSignExt()]
+      run module.attributeGroup(position, &enc)
+    }
+    AbiExtension.Unsigned => {
+      let enc: [u64; 2] = [0, Bitcode.attrZeroExt()]
+      run module.attributeGroup(position, &enc)
+    }
+  }
+}
+
+effect fn addParameterAbi(module: &mut Module, position: u64, abi: ParameterAbi) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut enc = List<u64>.make()
+  match abi.extension {
+    AbiExtension.None => {}
+    AbiExtension.Signed => {
+      run List<u64>.append(&mut enc, 0)
+      run List<u64>.append(&mut enc, Bitcode.attrSignExt())
+    }
+    AbiExtension.Unsigned => {
+      run List<u64>.append(&mut enc, 0)
+      run List<u64>.append(&mut enc, Bitcode.attrZeroExt())
+    }
+  }
+  if abi.byvalSize > 0 {
+    let i8Ty = run module.integer(8)
+    let arrTy = run module.array(u64.toUsize(abi.byvalSize), i8Ty)
+    run List<u64>.append(&mut enc, 6)
+    run List<u64>.append(&mut enc, Bitcode.attrByVal())
+    run List<u64>.append(&mut enc, arrTy)
+    if abi.byvalAlignment > usize.ZERO {
+      run List<u64>.append(&mut enc, 1)
+      run List<u64>.append(&mut enc, Bitcode.attrAlign())
+      run List<u64>.append(&mut enc, usize.toU64(abi.byvalAlignment))
+    }
+  }
+  if abi.sret {
+    let i8Ty = run module.integer(8)
+    run List<u64>.append(&mut enc, 6)
+    run List<u64>.append(&mut enc, Bitcode.attrStructRet())
+    run List<u64>.append(&mut enc, i8Ty)
+  }
+  if abi.stackAlignment > usize.ZERO {
+    run List<u64>.append(&mut enc, 1)
+    run List<u64>.append(&mut enc, Bitcode.attrAlignStack())
+    run List<u64>.append(&mut enc, usize.toU64(abi.stackAlignment))
+  }
+  if List<u64>.length(&enc) > usize.ZERO {
+    run module.attributeGroup(position, List<u64>.asSlice(&enc))
+  }
+}
+
+effect fn emitConstant(
+  module: &mut Module,
+  f: &SsaFunction,
+  value: u64,
+  renames: &SymbolMap,
+  strictFloat: bool,
+) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  let kind = f.kindOf(value)
+  let c = f.constantOf(value)
+  let ty = run emitKind(&mut module.*, kind)
+  return match c.form {
+    ConstantForm.Bits => match kind.form {
+      Form.Unit => Bitcode.none()
+      Form.Integer => {
+        let elemTy = if kind.isVector() { run module.integer(kind.bits) } else { ty }
+        let lane = if kind.bits > 64 {
+          run module.wideInt(elemTy, c.low, c.high)
+        } else {
+          run module.int(elemTy, c.low)
+        }
+        if kind.isVector() { run module.splat(ty, lane) } else { lane }
+      }
+      Form.Float => {
+        let elemTy = if kind.isVector() { run module.floating(kind.bits) } else { ty }
+        let lane = if kind.bits == 16 {
+          run module.halfBits(c.low)
+        } else if kind.bits == 32 {
+          run module.float32Bits(c.low)
+        } else if kind.bits == 64 {
+          run module.float(elemTy, c.low)
+        } else if kind.bits == 80 {
+          run module.x86Fp80Bits(c.high, c.low)
+        } else if kind.bits == 128 {
+          run module.fp128Bits(c.low, c.high)
+        } else {
+          fail Unsupported {reason: "unsupported float constant bit width"}
+        }
+        if kind.isVector() { run module.splat(ty, lane) } else { lane }
+      }
+      Form.Address => {
+        let elemTy = if kind.isVector() { run module.pointer() } else { ty }
+        let lane = if c.low == 0 {
+          run module.zero(elemTy)
+        } else {
+          let wordTy = run module.integer(f.addressBits)
+          let wordConst = run module.int(wordTy, c.low)
+          run module.constantCastOf(Bitcode.castIntToPtr(), wordConst, elemTy)
+        }
+        if kind.isVector() { run module.splat(ty, lane) } else { lane }
+      }
+    }
+    ConstantForm.Symbol => {
+      let i8Ty = run module.integer(8)
+      let symName = renames.resolve(f.symbolName(c.symbol))
+      let sym = run module.objectRef(symName, i8Ty)
+      if c.low == 0 {
+        sym
+      } else {
+        let wordTy = run module.integer(f.addressBits)
+        let ptrTy = run module.pointer()
+        let off = run module.int(wordTy, c.low)
+        let gepWords: [u64; 8] = [ty, Bitcode.constantGep(), 5, i8Ty, ptrTy, sym, wordTy, off]
+        run module.constantOf(&gepWords)
+      }
+    }
+    ConstantForm.ThreadLocal => {
+      let i8Ty = run module.integer(8)
+      let symName = renames.resolve(f.symbolName(c.symbol))
+      let sym = run module.objectRef(symName, i8Ty)
+      module.setThreadLocal(sym, 1)
+      if c.low == 0 {
+        sym
+      } else {
+        let wordTy = run module.integer(f.addressBits)
+        let ptrTy = run module.pointer()
+        let off = run module.int(wordTy, c.low)
+        let gepWords: [u64; 8] = [ty, Bitcode.constantGep(), 5, i8Ty, ptrTy, sym, wordTy, off]
+        run module.constantOf(&gepWords)
+      }
+    }
+    ConstantForm.Link => {
+      let linkSym = f.symbolName(c.symbol)
+      let i32Ty = run module.integer(32)
+      let fnType = run module.function(i32Ty, &[], false)
+      let attrs = if strictFloat { run strictFpCallAttributes(&mut module.*) } else { 0 }
+      if equalBytes(linkSym, b"__tls_size") {
+        let callee = run module.functionRef(b"llvm.wasm.tls.size.i32", fnType)
+        run module.call(fnType, callee, &[], attrs, false)
+      } else if equalBytes(linkSym, b"__tls_align") {
+        let callee = run module.functionRef(b"llvm.wasm.tls.align.i32", fnType)
+        run module.call(fnType, callee, &[], attrs, false)
+      } else {
+        fail Unsupported {reason: "unsupported link-time constant symbol"}
+      }
+    }
+  }
+}
+
+effect fn emitMulHi(
+  module: &mut Module,
+  kind: Kind,
+  signed: bool,
+  lhs: u64,
+  rhs: u64,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let wideScalar = run module.integer(kind.bits * 2)
+  let wideTy = if kind.isVector() { run module.vector(kind.elements, wideScalar) } else { wideScalar }
+  let extOp = if signed { Bitcode.castSExt() } else { Bitcode.castZExt() }
+  let extL = run module.cast(extOp, lhs, wideTy)
+  let extR = run module.cast(extOp, rhs, wideTy)
+  let prod = run module.binary(Bitcode.opMul(), extL, extR, 0)
+  let shiftLane = run module.int(wideScalar, usize.toU64(kind.bits))
+  let shiftVal = if kind.isVector() { run module.splat(wideTy, shiftLane) } else { shiftLane }
+  let hi = run module.binary(Bitcode.opLShr(), prod, shiftVal, 0)
+  let narrowScalar = run module.integer(kind.bits)
+  let narrowTy = if kind.isVector() { run module.vector(kind.elements, narrowScalar) } else { narrowScalar }
+  return run module.cast(Bitcode.castTrunc(), hi, narrowTy)
+}
+
+effect fn maskShiftAmount(module: &mut Module, kind: Kind, rhs: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let width = usize.toU64(kind.bits)
+  let elemTy = run module.integer(kind.bits)
+  let vecTy = if kind.isVector() { run module.vector(kind.elements, elemTy) } else { elemTy }
+  if width > 0 && u64.bitAnd(width, width - 1) == 0 {
+    let maskLane = run module.int(elemTy, width - 1)
+    let maskVal = if kind.isVector() { run module.splat(vecTy, maskLane) } else { maskLane }
+    return run module.binary(Bitcode.opAnd(), rhs, maskVal, 0)
+  }
+  let widthLane = run module.int(elemTy, width)
+  let widthVal = if kind.isVector() { run module.splat(vecTy, widthLane) } else { widthLane }
+  return run module.binary(Bitcode.opURem(), rhs, widthVal, 0)
+}
+
+effect fn floatOne(module: &mut Module, kind: Kind) -> u64
+  ! Unsupported | OutOfMemoryError
+  ? &mut Allocator {
+  if kind.bits == 16 {
+    return run module.halfBits(15360)
+  }
+  if kind.bits == 32 {
+    return run module.float32Bits(1065353216)
+  }
+  if kind.bits == 64 {
+    let f64Ty = run module.floating(64)
+    return run module.float(f64Ty, 4607182418800017408)
+  }
+  if kind.bits == 80 {
+    return run module.x86Fp80Bits(16383, 9223372036854775808)
+  }
+  if kind.bits == 128 {
+    return run module.fp128Bits(0, 4611404543450677248)
+  }
+  fail Unsupported {reason: "unsupported float width for identity 1.0"}
+}
+
+effect fn byteOffset(module: &mut Module, addressBits: usize, base: u64, offset: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if offset == 0 {
+    return base
+  }
+  let i8Ty = run module.integer(8)
+  let wordTy = run module.integer(addressBits)
+  let idx = run module.int(wordTy, offset)
+  let indices: [u64; 1] = [idx]
+  return run module.gep(0, i8Ty, base, &indices)
+}
+
+effect fn intrinsicName(stem: &[u8], kind: Kind) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut name = run Bytes.copy(b"llvm.")
+  run Bytes.append(&mut name, stem)
+  run Bytes.append(&mut name, b".")
+  run appendMangledKind(&mut name, kind)
+  return move name
+}
+
+effect fn intrinsicName2(stem: &[u8], first: Kind, second: Kind) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut name = run Bytes.copy(b"llvm.")
+  run Bytes.append(&mut name, stem)
+  run Bytes.append(&mut name, b".")
+  run appendMangledKind(&mut name, first)
+  run Bytes.append(&mut name, b".")
+  run appendMangledKind(&mut name, second)
+  return move name
+}
+
+effect fn appendMangledKind(out: &mut Bytes, kind: Kind) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if kind.isVector() {
+    run Bytes.append(&mut out.*, b"v")
+    run appendDecimal(&mut out.*, usize.toU64(kind.elements))
+  }
+  match kind.form {
+    Form.Integer => {
+      run Bytes.append(&mut out.*, b"i")
+      run appendDecimal(&mut out.*, usize.toU64(kind.bits))
+    }
+    Form.Float => {
+      run Bytes.append(&mut out.*, b"f")
+      run appendDecimal(&mut out.*, usize.toU64(kind.bits))
+    }
+    Form.Address => {
+      run Bytes.append(&mut out.*, b"p0")
+    }
+    Form.Unit => {}
+  }
+}
+
+effect fn appendDecimal(out: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value == 0 {
+    return run Bytes.append(&mut out.*, b"0")
+  }
+  let mut digits: [u8; 20] = [0; 20]
+  let mut at: usize = 20
+  let mut rest = value
+  while rest > 0 {
+    at = at - usize.ONE
+    digits[at] = u64.toU8(48 + rest % 10)
+    rest = rest / 10
+  }
+  return run Bytes.append(&mut out.*, sliceView(&digits, at, 20 - at))
+}
+
+fn sliceView<'a>(data: &'a [u8], start: usize, length: usize) -> &'a [u8] {
+  return Slice.view<u8>(data, start, length)
+}
+
+fn equalBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn allZero(bytes: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < bytes.length {
+    if bytes[i] != 0 { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn isStrictFloatCast(op: Cast) -> bool {
+  return match op {
+    Cast.FPToSI => true
+    Cast.FPToUI => true
+    Cast.SIToFP => true
+    Cast.UIToFP => true
+    Cast.FPTrunc => true
+    Cast.FPExt => true
+    _ => false
+  }
+}
+
+fn isSignalingFloatPredicate(pred: Predicate) -> bool {
+  return match pred {
+    Predicate.Ogt => true
+    Predicate.Oge => true
+    Predicate.Olt => true
+    Predicate.Ole => true
+    Predicate.Ugtf => true
+    Predicate.Ugef => true
+    Predicate.Ultf => true
+    Predicate.Ulef => true
+    _ => false
+  }
+}
+
+effect fn floatPredicateName(pred: Predicate) -> &'static [u8] ! Unsupported {
+  return match pred {
+    Predicate.Oeq => b"oeq"
+    Predicate.One => b"one"
+    Predicate.Ogt => b"ogt"
+    Predicate.Oge => b"oge"
+    Predicate.Olt => b"olt"
+    Predicate.Ole => b"ole"
+    Predicate.Ord => b"ord"
+    Predicate.Ueq => b"ueq"
+    Predicate.Une => b"une"
+    Predicate.Ugtf => b"ugt"
+    Predicate.Ugef => b"uge"
+    Predicate.Ultf => b"ult"
+    Predicate.Ulef => b"ule"
+    Predicate.Uno => b"uno"
+    _ => { fail Unsupported {reason: "non-float predicate in constrained float compare"} }
+  }
+}
+
+effect fn overflowStem(op: Binary, signed: bool) -> &'static [u8] ! Unsupported {
+  return match op {
+    Binary.Add => if signed { b"sadd.with.overflow" } else { b"uadd.with.overflow" }
+    Binary.Sub => if signed { b"ssub.with.overflow" } else { b"usub.with.overflow" }
+    Binary.Mul => if signed { b"smul.with.overflow" } else { b"umul.with.overflow" }
+    _ => { fail Unsupported {reason: "unsupported overflow binary op"} }
+  }
+}
+
+effect fn saturateStem(op: Binary, signed: bool) -> &'static [u8] ! Unsupported {
+  return match op {
+    Binary.Add => if signed { b"sadd.sat" } else { b"uadd.sat" }
+    Binary.Sub => if signed { b"ssub.sat" } else { b"usub.sat" }
+    _ => { fail Unsupported {reason: "unsupported saturating binary op"} }
+  }
+}
+
+fn reductionStem(which: Reduction) -> &'static [u8] {
+  return match which {
+    Reduction.Add => b"vector.reduce.add"
+    Reduction.Mul => b"vector.reduce.mul"
+    Reduction.And => b"vector.reduce.and"
+    Reduction.Or => b"vector.reduce.or"
+    Reduction.Xor => b"vector.reduce.xor"
+    Reduction.SignedMinimum => b"vector.reduce.smin"
+    Reduction.SignedMaximum => b"vector.reduce.smax"
+    Reduction.UnsignedMinimum => b"vector.reduce.umin"
+    Reduction.UnsignedMaximum => b"vector.reduce.umax"
+    Reduction.FloatAdd => b"vector.reduce.fadd"
+    Reduction.FloatMul => b"vector.reduce.fmul"
+    Reduction.FloatMinimum => b"vector.reduce.fmin"
+    Reduction.FloatMaximum => b"vector.reduce.fmax"
+  }
+}
+
+effect fn binaryOpcode(op: Binary, floating: bool) -> u64 ! Unsupported {
+  if floating {
+    return match op {
+      Binary.Add => Bitcode.opAdd()
+      Binary.Sub => Bitcode.opSub()
+      Binary.Mul => Bitcode.opMul()
+      Binary.UDiv => Bitcode.opSDiv()
+      Binary.SDiv => Bitcode.opSDiv()
+      Binary.URem => Bitcode.opSRem()
+      Binary.SRem => Bitcode.opSRem()
+      _ => { fail Unsupported {reason: "unsupported floating binary op"} }
+    }
+  }
+  return match op {
+    Binary.Add => Bitcode.opAdd()
+    Binary.Sub => Bitcode.opSub()
+    Binary.Mul => Bitcode.opMul()
+    Binary.UDiv => Bitcode.opUDiv()
+    Binary.SDiv => Bitcode.opSDiv()
+    Binary.URem => Bitcode.opURem()
+    Binary.SRem => Bitcode.opSRem()
+    Binary.Shl => Bitcode.opShl()
+    Binary.LShr => Bitcode.opLShr()
+    Binary.AShr => Bitcode.opAShr()
+    Binary.And => Bitcode.opAnd()
+    Binary.Or => Bitcode.opOr()
+    Binary.Xor => Bitcode.opXor()
+    Binary.UMulHi => { fail Unsupported {reason: "UMulHi handled separately"} }
+    Binary.SMulHi => { fail Unsupported {reason: "SMulHi handled separately"} }
+  }
+}
+
+fn predicateCode(pred: Predicate) -> u64 {
+  return match pred {
+    Predicate.Eq => Bitcode.intEq()
+    Predicate.Ne => Bitcode.intNe()
+    Predicate.Ugt => Bitcode.intUgt()
+    Predicate.Uge => Bitcode.intUge()
+    Predicate.Ult => Bitcode.intUlt()
+    Predicate.Ule => Bitcode.intUle()
+    Predicate.Sgt => Bitcode.intSgt()
+    Predicate.Sge => Bitcode.intSge()
+    Predicate.Slt => Bitcode.intSlt()
+    Predicate.Sle => Bitcode.intSle()
+    Predicate.Oeq => Bitcode.floatOeq()
+    Predicate.One => Bitcode.floatOne()
+    Predicate.Ogt => Bitcode.floatOgt()
+    Predicate.Oge => Bitcode.floatOge()
+    Predicate.Olt => Bitcode.floatOlt()
+    Predicate.Ole => Bitcode.floatOle()
+    Predicate.Ord => Bitcode.floatOrd()
+    Predicate.Ueq => Bitcode.floatUeq()
+    Predicate.Une => Bitcode.floatUne()
+    Predicate.Ugtf => Bitcode.floatUgt()
+    Predicate.Ugef => Bitcode.floatUge()
+    Predicate.Ultf => Bitcode.floatUlt()
+    Predicate.Ulef => Bitcode.floatUle()
+    Predicate.Uno => Bitcode.floatUno()
+  }
+}
+
+fn castOpcode(op: Cast) -> u64 {
+  return match op {
+    Cast.Trunc => Bitcode.castTrunc()
+    Cast.ZExt => Bitcode.castZExt()
+    Cast.SExt => Bitcode.castSExt()
+    Cast.FPToSI => Bitcode.castFPToSI()
+    Cast.FPToUI => Bitcode.castFPToUI()
+    Cast.SIToFP => Bitcode.castSIToFP()
+    Cast.UIToFP => Bitcode.castUIToFP()
+    Cast.FPTrunc => Bitcode.castFPTrunc()
+    Cast.FPExt => Bitcode.castFPExt()
+    Cast.Bitcast => Bitcode.castBitcast()
+    Cast.IntToPtr => Bitcode.castIntToPtr()
+    Cast.PtrToInt => Bitcode.castPtrToInt()
+  }
+}
+
+fn rmwOpcode(op: Modify) -> u64 {
+  return match op {
+    Modify.Exchange => Bitcode.rmwXchg()
+    Modify.Add => Bitcode.rmwAdd()
+    Modify.Sub => Bitcode.rmwSub()
+    Modify.And => Bitcode.rmwAnd()
+    Modify.Or => Bitcode.rmwOr()
+    Modify.Xor => Bitcode.rmwXor()
+    Modify.SignedMinimum => Bitcode.rmwMin()
+    Modify.SignedMaximum => Bitcode.rmwMax()
+    Modify.UnsignedMinimum => Bitcode.rmwUMin()
+    Modify.UnsignedMaximum => Bitcode.rmwUMax()
+  }
+}
