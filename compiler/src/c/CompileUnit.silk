@@ -1,10 +1,18 @@
-//! M4 end-to-end C compilation, §4.4 `BodyCache` integration, object emission (`-c`), multi-TU
+//! M4–M6 end-to-end C compilation, §4.4 `BodyCache` integration, object emission (`-c`), multi-TU
 //! native linking, built-in header discovery, and M4 `--replay` execution (`c.CompileUnit`).
 //!
 //! Connects:
 //!   `Preprocessor` -> `Parser` (`DeclCache`) -> `Stmt` + `LowerSsa` + `SsaVerification` +
 //!   `SsaPipeline` + `AArch64Emit`/`X86Emit` (cached in `BodyCacheStore`) -> `Reconcile` ->
 //!   `LowerData` -> `AArch64MachOObject`/`X86ElfObject` (`-c`) or `MachOLink.link` (executable).
+//!
+//! At `-O1`..`-Oz` (§6.2 items 10–11, §4.4, §7 M6) every needed body is lowered to SSA, the unit's
+//! functions run through `SsaInline.inlineModule` (Tarjan SCC bottom-up), and each function's
+//! `BodyCache` entry records the front end's reads plus one read per callee the inliner consulted
+//! (its post-inlining SSA digest, or its pre-inlining digest inside a recursive SCC, or "no
+//! definition in this unit"). The direct backend then folds identical address-insignificant
+//! internal functions with `FragmentIcf`; the LLVM backend (`UnitBackend.Llvm`) returns the
+//! inlined SSA functions and data objects for `c.LlvmCodegen`.
 
 import backend.AArch64Emit
 import backend.AArch64Helpers
@@ -17,6 +25,9 @@ import backend.AArch64Object {
   Unsupported as A64Unsupported,
   decode as decodeA64,
 }
+import backend.FragmentIcf
+import backend.FragmentIcf { AddressSignificance }
+import backend.SsaData { DataObject, DataPointer, LoweredFunction }
 import backend.SsaFunction {
   AbiExtension,
   Binary,
@@ -24,6 +35,15 @@ import backend.SsaFunction {
   Kind,
   Predicate,
   SsaFunction,
+}
+import backend.SsaInline
+import backend.SsaInline {
+  CalleeDecision,
+  InlineBudget,
+  InlineCandidate,
+  InlineHint,
+  InlinerDecisions,
+  TrapOriginTable,
 }
 import backend.SsaLegalize
 import backend.SsaLegalize { LegalizeOptions }
@@ -37,6 +57,7 @@ import backend.X86Object {
   Fragment as X86Fragment,
   Function as X86Function,
   Object as X86DataObject,
+  Pointer as X86Pointer,
   Unsupported as X86Unsupported,
   decode as decodeX86,
 }
@@ -129,9 +150,11 @@ import silk.collections.list { List }
 import silk.collections.slice { Slice }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
+import silk.core.ownership { Copy }
 import silk.core.result { Result }
 import silk.io.writer { WriterError }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
 import silk.num.u8
 import silk.num.u32
 import silk.num.u64
@@ -818,7 +841,11 @@ effect fn collectBodyReads(
   while ei < exprs.length {
     let ex = exprs[ei]
     run recordTagReadsFromType(&mut reads, ex.ty, types, scope, idents, 0)
-    if ex.kind == ExprKind.DeclRef && ex.declScopeDepth == 0 && ex.symIdent != u32.MAX {
+    // File-scope objects/functions AND enumeration constants: an enumerator's value is folded into
+    // the body's code, so its declaration digest (which hashes the value) must be a read (§4.4).
+    let isFileRef = ex.kind == ExprKind.DeclRef && ex.declScopeDepth == 0
+    let isEnumRef = ex.kind == ExprKind.EnumConstRef
+    if (isFileRef || isEnumRef) && ex.symIdent != u32.MAX {
       match ScopeTable.peekFileOrdinary(scope, ex.symIdent) {
         Option.Some { value: dr } => {
           run reads.recordIdent(ex.symIdent, true, dr.kind == DeclKind.Typedef, dr.declDigest)
@@ -959,10 +986,12 @@ fn a64FragDefinesSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
   return false
 }
 
-/// Emits a Smith-scaled complex division helper (`__divdc3` or `__divsc3`) for Apple Silicon
-/// hosted links (Apple `libSystem.B.tbd` omits `___divdc3`/`___divsc3` on arm64) when no linked
-/// runtime/user unit already provides it.
-effect fn emitA64ComplexDivHelper(sym: &[u8], bits: usize) -> Option<A64Function>
+/// Builds the SSA body of a Smith-scaled complex division helper (`__divdc3` or `__divsc3`).
+///
+/// Apple `libSystem.B.tbd` omits `___divdc3`/`___divsc3` on arm64 (Clang normally links them from
+/// `libclang_rt`), so both the direct and the LLVM backend define the helper themselves when a
+/// unit calls it and no linked unit provides it.
+pub effect fn buildComplexDivHelperSsa(sym: &[u8], bits: usize) -> SsaFunction
   ! OutOfMemoryError
   ? &mut Allocator {
   let fk = Kind.float(bits)
@@ -1012,7 +1041,15 @@ effect fn emitA64ComplexDivHelper(sym: &[u8], bits: usize) -> Option<A64Function
   let re2 = run f.binary(Binary.SDiv, numRe2, den2)
   let im2 = run f.binary(Binary.SDiv, numIm2, den2)
   run f.retPair(re2, im2)
+  return move f
+}
 
+/// Emits a Smith-scaled complex division helper (`__divdc3` or `__divsc3`) for Apple Silicon
+/// hosted links when no linked runtime/user unit already provides it.
+effect fn emitA64ComplexDivHelper(sym: &[u8], bits: usize) -> Option<A64Function>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut f = run buildComplexDivHelperSsa(sym, bits)
   let skipped = Skipped.none()
   run SsaPipeline.prepare(&mut f, Level.None, &skipped, true, false)
   let emitRes = run Effect.result(AArch64Emit.emit(&f, sym, b""))
@@ -1196,6 +1233,84 @@ effect fn appendX86Fragment(dst: &mut X86Fragment, src: X86Fragment) -> ()
 // Per-unit M4 compilation with persistent §4.4 BodyCacheStore
 // ---------------------------------------------------------------------------
 
+/// Code generator a translation unit is compiled for (§6.3).
+pub enum UnitBackend {
+  /// Direct SSA backend (`AArch64Emit` / `X86Emit`) producing `A64Fragment` / `X86Fragment`.
+  Direct,
+  /// SSA functions and data objects handed to `c.LlvmCodegen` (`SsaLlvm` -> bundled Clang).
+  Llvm,
+}
+
+/// Per-unit code generation configuration (§6.2 items 10–11, §6.3, §7 M6).
+pub struct UnitCodegenConfig {
+  /// `SsaPipeline` level run on each function after inlining (direct backend).
+  pub optLevel: Level,
+  pub backend: UnitBackend,
+  /// Runs `SsaInline.inlineModule` over the unit's functions.
+  pub inline: bool,
+  pub inlineBudget: InlineBudget,
+  /// Folds identical address-insignificant internal functions with `FragmentIcf` (direct backend).
+  pub icf: bool,
+}
+
+impl Copy for UnitCodegenConfig {}
+
+impl UnitCodegenConfig {
+  /// The direct-backend configuration for `level`: `Level.None` keeps the M4 per-body path;
+  /// `Speed`/`Size` inline with the matching budget and fold identical functions.
+  pub fn forLevel(level: Level) -> UnitCodegenConfig {
+    let optimizing = level != Level.None
+    return UnitCodegenConfig {
+      optLevel: level,
+      backend: UnitBackend.Direct,
+      inline: optimizing,
+      inlineBudget: if level == Level.Size { InlineBudget.size() } else { InlineBudget.speed() },
+      icf: optimizing,
+    }
+  }
+
+  /// The LLVM-backend configuration for `level` (inlining at `Speed`/`Size`; LLVM optimizes after).
+  pub fn llvm(level: Level) -> UnitCodegenConfig {
+    let optimizing = level != Level.None
+    return UnitCodegenConfig {
+      optLevel: level,
+      backend: UnitBackend.Llvm,
+      inline: optimizing,
+      inlineBudget: if level == Level.Size { InlineBudget.size() } else { InlineBudget.speed() },
+      icf: false,
+    }
+  }
+}
+
+/// Results of the optimized (`-O1`..`-Oz`) and LLVM unit paths.
+pub struct OptOutputs {
+  /// Inlined SSA functions for `c.LlvmCodegen` (`UnitBackend.Llvm` only).
+  pub llvmFunctions: List<LoweredFunction>,
+  /// Static data objects for `c.LlvmCodegen` (`UnitBackend.Llvm` only).
+  pub llvmObjects: List<DataObject>,
+  /// Per-function `SsaInline` decisions (empty when inlining is off).
+  pub inlineDecisions: List<InlinerDecisions>,
+  /// Call sites spliced by `SsaInline` across the unit.
+  pub inlinedCalls: u64,
+  /// Internal functions folded away by `FragmentIcf`.
+  pub icfFolded: u64,
+  /// C names of internal functions whose address is significant (ISO C 6.5.10).
+  pub addressSignificant: List<Bytes>,
+}
+
+impl OptOutputs {
+  pub fn empty() -> OptOutputs {
+    return OptOutputs {
+      llvmFunctions: List<LoweredFunction>.make(),
+      llvmObjects: List<DataObject>.make(),
+      inlineDecisions: List<InlinerDecisions>.make(),
+      inlinedCalls: 0,
+      icfFolded: 0,
+      addressSignificant: List<Bytes>.make(),
+    }
+  }
+}
+
 /// Result of compiling one translation unit through M4 body checking, caching, and target emission.
 pub struct CompiledUnit {
   pub hasErrors: bool,
@@ -1206,6 +1321,7 @@ pub struct CompiledUnit {
   pub localSymbols: List<Bytes>,
   pub declChunksReplayed: u64,
   pub declChunksRun: u64,
+  pub opt: OptOutputs,
 }
 
 effect fn addUniqueLocal(locals: &mut List<Bytes>, sym: &[u8]) -> ()
@@ -1218,7 +1334,8 @@ effect fn addUniqueLocal(locals: &mut List<Bytes>, sym: &[u8]) -> ()
 }
 
 /// Compiles one preprocessed translation unit through `Parser`, §4.4 `BodyCacheStore`, `Stmt`,
-/// `Reconcile`, `LowerData`, `LowerSsa`, `SsaPipeline`, and `AArch64Emit` or `X86Emit`.
+/// `Reconcile`, `LowerData`, `LowerSsa`, `SsaPipeline`, and `AArch64Emit` or `X86Emit`, with the
+/// direct-backend configuration for `optLevel` ([`UnitCodegenConfig.forLevel`]).
 pub effect fn compileUnit(
   unit: &PreprocessedUnit,
   mode: LanguageMode,
@@ -1236,6 +1353,35 @@ pub effect fn compileUnit(
 ) -> CompiledUnit
   ! OutOfMemoryError
   ? &mut Allocator {
+  let cfg = UnitCodegenConfig.forLevel(optLevel)
+  return run compileUnitWith(
+    unit, mode, target, hosted, &cfg, modeHash, &mut declSess.*, &mut bodyCache.*, chunkPool,
+    embedPool, idents, policy, &mut parserDiagsOut.*,
+  )
+}
+
+/// Compiles one preprocessed translation unit with an explicit [`UnitCodegenConfig`].
+pub effect fn compileUnitWith(
+  unit: &PreprocessedUnit,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  cfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  policy: &WarningPolicy,
+  parserDiagsOut: &mut List<ResolvedDiagnostic>,
+) -> CompiledUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let optLevel = cfg.optLevel
+  // Whole-unit SSA mode: every needed body is lowered before any is emitted (inlining needs the
+  // callees; the LLVM backend needs the SSA).
+  let wholeUnit = cfg.inline || cfg.backend == UnitBackend.Llvm
   let targetId = target.id()
   let isAarch64 = targetId == Id.Aarch64AppleDarwin
   let isX86Linux = targetId == Id.X8664UnknownLinuxGnu
@@ -1346,6 +1492,7 @@ pub effect fn compileUnit(
       localSymbols: move localSymbols,
       declChunksReplayed: parsed.declChunksReplayed,
       declChunksRun: parsed.declChunksRun,
+      opt: OptOutputs.empty(),
     }
   }
 
@@ -1379,7 +1526,10 @@ pub effect fn compileUnit(
       idents,
     )
     run List<BodyCacheKey>.append(&mut bodyKeys, key)
-    match bodyCache.lookup(key, &readEnv) {
+    // Whole-unit mode parses every body: inlining reads callee SSA, so the per-body front-end
+    // shortcut cannot skip lowering (its `BodyCache` lookup happens after inlining instead).
+    let frontLookup = if wholeUnit { BodyLookupResult.Miss } else { bodyCache.lookup(key, &readEnv) }
+    match frontLookup {
       BodyLookupResult.Hit { entryIdx } => {
         run List<u32>.append(&mut cacheHitIdx, entryIdx)
         // Lightweight placeholder body carrying cached reconciliation facts (0 re-parsing!).
@@ -1491,10 +1641,13 @@ pub effect fn compileUnit(
       localSymbols: move localSymbols,
       declChunksReplayed: parsed.declChunksReplayed,
       declChunksRun: parsed.declChunksRun,
+      opt: OptOutputs.empty(),
     }
   }
 
   // Lower file-scope data objects (explicit definitions + resolved tentative definitions).
+  let isLlvm = cfg.backend == UnitBackend.Llvm
+  let mut opt = OptOutputs.empty()
   let mut auxObjects = List<CDataObject>.make()
   let objSpecs = List<EmitObjectSpec>.asSlice(&plan.objects)
   let mut oi = usize.ZERO
@@ -1516,7 +1669,9 @@ pub effect fn compileUnit(
     if os.isInternal {
       run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&os.linkSymbol))
     }
-    if isAarch64 {
+    if isLlvm {
+      run List<DataObject>.append(&mut opt.llvmObjects, run copyDataObject(&cObj.data))
+    } else if isAarch64 {
       run List<A64Object>.append(&mut a64Frag.objects, run LD.toAArch64Object(&cObj))
     } else if isX86Linux {
       run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&cObj))
@@ -1574,8 +1729,34 @@ pub effect fn compileUnit(
   let skipped = Skipped.none()
   let mut emitFailed = false
 
+  if wholeUnit {
+    // §6.2 items 10–11 / §4.4: lower every needed body, inline across the unit, then emit (direct,
+    // with optimized `BodyCache` replay and `FragmentIcf`) or hand the SSA to the LLVM backend.
+    emitFailed = run emitUnitWhole(
+      cfg,
+      unit,
+      &parsed,
+      bodySlice,
+      fnSpecs,
+      List<bool>.asSlice(&fnNeeded),
+      List<bool>.asSlice(&fnEmitAsLocal),
+      keySlice,
+      mode,
+      target,
+      &declSess.*,
+      &mut bodyCache.*,
+      embedPool,
+      idents,
+      &mut a64Frag,
+      &mut x86Frag,
+      &mut localSymbols,
+      &mut opt,
+      &mut errorDetail,
+    )
+  }
+
   let mut fi = usize.ZERO
-  while fi < fnSpecs.length {
+  while fi < fnSpecs.length && !wholeUnit {
     let fs = &fnSpecs[fi]
     let bIdx = fs.bodyIndex
     let asLocalInline = List<bool>.get(&fnEmitAsLocal, fi)
@@ -1759,7 +1940,9 @@ pub effect fn compileUnit(
   let mut ai = usize.ZERO
   while ai < auxSlice.length {
     run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&auxSlice[ai].data.symbol))
-    if isAarch64 {
+    if isLlvm {
+      run List<DataObject>.append(&mut opt.llvmObjects, run copyDataObject(&auxSlice[ai].data))
+    } else if isAarch64 {
       run List<A64Object>.append(&mut a64Frag.objects, run LD.toAArch64Object(&auxSlice[ai]))
     } else if isX86Linux {
       run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&auxSlice[ai]))
@@ -1776,7 +1959,682 @@ pub effect fn compileUnit(
     localSymbols: move localSymbols,
     declChunksReplayed: parsed.declChunksReplayed,
     declChunksRun: parsed.declChunksRun,
+    opt: move opt,
   }
+}
+
+// ---------------------------------------------------------------------------
+// M6 whole-unit SSA path: SsaInline + optimized BodyCache + FragmentIcf (§4.4, §6.2 items 10–11)
+// ---------------------------------------------------------------------------
+
+/// Marks a callee-read name as reading the callee's PRE-inlining digest (same recursive SCC).
+const PRE_DIGEST_FLAG: u32 = 0x8000_0000
+/// Marks a callee-read name derived from a symbol with no identifier in this unit (`__asm` label).
+const UNRESOLVED_FLAG: u32 = 0x4000_0000
+
+/// Deep-copies an `SsaData.DataObject` (for handing static data to the LLVM backend).
+pub effect fn copyDataObject(src: &DataObject) -> DataObject
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut ptrs = List<DataPointer>.make()
+  let ps = List<DataPointer>.asSlice(&src.pointers)
+  let mut i = usize.ZERO
+  while i < ps.length {
+    run List<DataPointer>.append(
+      &mut ptrs,
+      DataPointer {
+        offset: ps[i].offset,
+        symbol: run Bytes.copy(Bytes.asSlice(&ps[i].symbol)),
+        addend: ps[i].addend,
+        size: ps[i].size,
+      },
+    )
+    i = i + usize.ONE
+  }
+  return DataObject {
+    symbol: run Bytes.copy(Bytes.asSlice(&src.symbol)),
+    alignment: src.alignment,
+    image: run Bytes.copy(Bytes.asSlice(&src.image)),
+    pointers: move ptrs,
+    framed: src.framed,
+    local: src.local,
+    readonly: src.readonly,
+    exported: src.exported,
+  }
+}
+
+fn hexDigit(v: u64) -> u8 {
+  let d = u64.toU8(v & 15)
+  return if d < 10 { 48 + d } else { 87 + d }
+}
+
+/// The content symbol (`silk_` + 32 lowercase hex digits, `Bitcode.isContentSymbol`) naming
+/// internal function `linkSymbol` of the unit read from `unitFile`, so `FragmentIcf` may fold it.
+pub effect fn contentSymbolFor(unitFile: &[u8], linkSymbol: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"c-internal-fn-v1")
+  ContentHash.appendWord(&mut s, usize.toU64(unitFile.length), 8)
+  ContentHash.append(&mut s, unitFile)
+  ContentHash.appendWord(&mut s, usize.toU64(linkSymbol.length), 8)
+  ContentHash.append(&mut s, linkSymbol)
+  let h = ContentHash.finish(move s)
+  let mut out = run Bytes.makeWithCapacity(37)
+  run Bytes.append(&mut out, b"silk_")
+  let words: [u64; 2] = [h.high, h.low]
+  let mut wi = usize.ZERO
+  while wi < 2 {
+    let mut shift: u64 = 60
+    while true {
+      let digit: [u8; 1] = [hexDigit(u64.shiftRight(words[wi], shift))]
+      run Bytes.append(&mut out, &digit)
+      if shift == 0 { break }
+      shift = shift - 4
+    }
+    wi = wi + usize.ONE
+  }
+  return move out
+}
+
+fn renameLookup(name: &[u8], from: &[Bytes]) -> usize {
+  let mut i = usize.ZERO
+  while i < from.length {
+    if sameBytes(Bytes.asSlice(&from[i]), name) { return i }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+/// Renames every definition and reference of `from[k]` to `to[k]` inside an AArch64 fragment.
+pub effect fn renameA64Symbols(frag: &mut A64Fragment, from: &[Bytes], to: &[Bytes]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if from.length == usize.ZERO { return () }
+  let fns = List<A64Function>.asMutSlice(&mut frag.functions)
+  let mut fi = usize.ZERO
+  while fi < fns.length {
+    let k = renameLookup(Bytes.asSlice(&fns[fi].symbol), from)
+    if k != usize.MAX { fns[fi].symbol = run Bytes.copy(Bytes.asSlice(&to[k])) }
+    let syms = List<Bytes>.asMutSlice(&mut fns[fi].symbols)
+    let mut si = usize.ZERO
+    while si < syms.length {
+      let ks = renameLookup(Bytes.asSlice(&syms[si]), from)
+      if ks != usize.MAX { syms[si] = run Bytes.copy(Bytes.asSlice(&to[ks])) }
+      si = si + usize.ONE
+    }
+    fi = fi + usize.ONE
+  }
+  let objs = List<A64Object>.asMutSlice(&mut frag.objects)
+  let mut oi = usize.ZERO
+  while oi < objs.length {
+    let ptrs = List<A64Pointer>.asMutSlice(&mut objs[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < ptrs.length {
+      let kp = renameLookup(Bytes.asSlice(&ptrs[pi].symbol), from)
+      if kp != usize.MAX { ptrs[pi].symbol = run Bytes.copy(Bytes.asSlice(&to[kp])) }
+      pi = pi + usize.ONE
+    }
+    oi = oi + usize.ONE
+  }
+  return ()
+}
+
+/// Renames every definition and reference of `from[k]` to `to[k]` inside an x86-64 fragment.
+pub effect fn renameX86Symbols(frag: &mut X86Fragment, from: &[Bytes], to: &[Bytes]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if from.length == usize.ZERO { return () }
+  let fns = List<X86Function>.asMutSlice(&mut frag.functions)
+  let mut fi = usize.ZERO
+  while fi < fns.length {
+    let k = renameLookup(Bytes.asSlice(&fns[fi].symbol), from)
+    if k != usize.MAX { fns[fi].symbol = run Bytes.copy(Bytes.asSlice(&to[k])) }
+    let syms = List<Bytes>.asMutSlice(&mut fns[fi].symbols)
+    let mut si = usize.ZERO
+    while si < syms.length {
+      let ks = renameLookup(Bytes.asSlice(&syms[si]), from)
+      if ks != usize.MAX { syms[si] = run Bytes.copy(Bytes.asSlice(&to[ks])) }
+      si = si + usize.ONE
+    }
+    fi = fi + usize.ONE
+  }
+  let objs = List<X86DataObject>.asMutSlice(&mut frag.objects)
+  let mut oi = usize.ZERO
+  while oi < objs.length {
+    let ptrs = List<X86Pointer>.asMutSlice(&mut objs[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < ptrs.length {
+      let kp = renameLookup(Bytes.asSlice(&ptrs[pi].symbol), from)
+      if kp != usize.MAX { ptrs[pi].symbol = run Bytes.copy(Bytes.asSlice(&to[kp])) }
+      pi = pi + usize.ONE
+    }
+    oi = oi + usize.ONE
+  }
+  return ()
+}
+
+effect fn appendUniqueU32(list: &mut List<u32>, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let s = List<u32>.asSlice(&list.*)
+  let mut i = usize.ZERO
+  while i < s.length {
+    if s[i] == v { return () }
+    i = i + usize.ONE
+  }
+  return run List<u32>.append(&mut list.*, v)
+}
+
+effect fn collectAddressTakenIn(typed: &TypedUnit, out: &mut List<u32>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let exprs = List<TypedExpr>.asSlice(&typed.exprs)
+  // Direct call targets (`f(...)`) do not take `f`'s address; every other reference does.
+  let mut direct = List<bool>.make()
+  run List<bool>.appendRepeated(&mut direct, false, exprs.length)
+  let mut i = usize.ZERO
+  while i < exprs.length {
+    if exprs[i].kind == ExprKind.Call {
+      let callee = u32.toUsize(exprs[i].lhs)
+      if callee < exprs.length && exprs[callee].kind == ExprKind.DeclRef
+        && exprs[callee].declKind == DeclKind.Function {
+        List<bool>.set(&mut direct, callee, true)
+      }
+    }
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < exprs.length {
+    let ex = exprs[i]
+    if ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function && !List<bool>.get(&direct, i)
+      && ex.symIdent != u32.MAX {
+      run appendUniqueU32(&mut out.*, ex.symIdent)
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Identifiers of functions whose address is taken anywhere in the unit — in any body or in a
+/// file-scope initializer — excluding direct call targets (ISO C 6.5.10, §4.4).
+pub effect fn collectAddressTakenFunctions(bodies: &[TypedBody], fileTyped: &TypedUnit) -> List<u32>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<u32>.make()
+  run collectAddressTakenIn(fileTyped, &mut out)
+  let mut bi = usize.ZERO
+  while bi < bodies.length {
+    run collectAddressTakenIn(&bodies[bi].typed, &mut out)
+    bi = bi + usize.ONE
+  }
+  return move out
+}
+
+fn containsU32(list: &[u32], v: u32) -> bool {
+  let mut i = usize.ZERO
+  while i < list.length {
+    if list[i] == v { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// The `BodyCacheKey` of an optimized body: the front-end key with the mode hash mixed with the
+/// optimization configuration, so `-O0` and `-O2` entries never satisfy each other.
+fn optBodyKey(key: BodyCacheKey, cfg: &UnitCodegenConfig) -> BodyCacheKey {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"c-opt-body-v1")
+  ContentHash.appendWord(&mut s, key.modeHash.high, 8)
+  ContentHash.appendWord(&mut s, key.modeHash.low, 8)
+  ContentHash.appendByte(&mut s, if cfg.optLevel == Level.Size { 2 } else if cfg.optLevel == Level.Speed { 1 } else { 0 })
+  ContentHash.appendByte(&mut s, if cfg.inline { 1 } else { 0 })
+  ContentHash.appendWord(&mut s, i64.wrappingToU64(cfg.inlineBudget.threshold), 8)
+  return BodyCacheKey {
+    declDigest: key.declDigest,
+    tokensDigest: key.tokensDigest,
+    modeHash: ContentHash.finish(move s),
+    pragmaDigest: key.pragmaDigest,
+  }
+}
+
+fn symbolHashId(symbol: &[u8]) -> u32 {
+  let h = ContentHash.of(symbol)
+  return u32.bitOr(UNRESOLVED_FLAG, u64.toU32(h.low & 0x3FFF_FFFF))
+}
+
+/// The callee-read name of `symbol`: the unit's identifier of the function defining it, else the
+/// identifier spelled `symbol`, else a flagged hash of the symbol.
+fn calleeReadName(symbol: &[u8], candSyms: &[Bytes], candNames: &[u32], idents: &IdentTable) -> u32 {
+  let k = renameLookup(symbol, candSyms)
+  if k != usize.MAX { return candNames[k] }
+  if let Option<u32>.Some { value } = findIdentId(idents, symbol) {
+    if u32.bitAnd(value, 0xC000_0000) == 0 { return value }
+  }
+  return symbolHashId(symbol)
+}
+
+/// One function lowered for the whole-unit path.
+struct WholeUnitFn {
+  specIndex: usize,
+  localObjects: List<CDataObject>,
+}
+
+/// Direct-emits one finished `SsaFunction` (plus its function-local data objects) as a one-function
+/// fragment, returning its encoding, or `none` (with `errorDetail` filled) when emission fails.
+effect fn emitDirectFunction(
+  function: &SsaFunction,
+  linkSymbol: &[u8],
+  exportedSymbol: &[u8],
+  localObjects: &[CDataObject],
+  isAarch64: bool,
+  isX86Linux: bool,
+  optLevel: Level,
+  localData: &mut List<LocalDataTemplate>,
+  localSymbols: &mut List<Bytes>,
+  errorDetail: &mut Bytes,
+) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut singleA64 = A64Fragment.make()
+  let mut singleX86 = X86Fragment.make()
+  if isAarch64 {
+    match move run Effect.result(AArch64Emit.emit(function, linkSymbol, exportedSymbol)) {
+      Result<A64Function, A64Unsupported | OutOfMemoryError>.Success { value: emitted } => {
+        run List<A64Function>.append(&mut singleA64.functions, move emitted)
+      }
+      Result<A64Function, A64Unsupported | OutOfMemoryError>.Failure { error } => match move error {
+        A64Unsupported u => {
+          run Bytes.append(&mut errorDetail.*, b"silk cc: aarch64 direct emit unsupported: ")
+          run Bytes.append(&mut errorDetail.*, Bytes.asSlice(&u.detail))
+          run Bytes.append(&mut errorDetail.*, b"\n")
+          return Option<Bytes>.none()
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  } else if isX86Linux {
+    match move run Effect.result(X86Emit.emit(function, linkSymbol, exportedSymbol, optLevel)) {
+      Result<X86Function, X86Unsupported | OutOfMemoryError>.Success { value: emitted } => {
+        run List<X86Function>.append(&mut singleX86.functions, move emitted)
+      }
+      Result<X86Function, X86Unsupported | OutOfMemoryError>.Failure { error } => match move error {
+        X86Unsupported u => {
+          run Bytes.append(&mut errorDetail.*, b"silk cc: x86_64 direct emit unsupported: ")
+          run Bytes.append(&mut errorDetail.*, Bytes.asSlice(&u.detail))
+          run Bytes.append(&mut errorDetail.*, b"\n")
+          return Option<Bytes>.none()
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  } else {
+    run Bytes.append(&mut errorDetail.*, b"silk cc: the direct backend supports aarch64-apple-darwin and x86_64-unknown-linux-gnu (use --backend=llvm)\n")
+    return Option<Bytes>.none()
+  }
+  let mut li = usize.ZERO
+  while li < localObjects.length {
+    let symBytes = Bytes.asSlice(&localObjects[li].data.symbol)
+    run addUniqueLocal(&mut localSymbols.*, symBytes)
+    run List<LocalDataTemplate>.append(
+      &mut localData.*,
+      LocalDataTemplate {
+        slotId: usize.toU32(li),
+        kind: LocalDataKind.StaticLocal,
+        stem: run Bytes.copy(symBytes),
+        bytes: Bytes.make(),
+        align: u64.toU32(localObjects[li].data.alignment),
+        isReadOnly: localObjects[li].data.readonly,
+        isZeroFill: localObjects[li].isZeroFill,
+        isThreadLocal: localObjects[li].data.local,
+        pointers: List<LocalDataPointerTemplate>.make(),
+      },
+    )
+    if isAarch64 {
+      run List<A64Object>.append(&mut singleA64.objects, run LD.toAArch64Object(&localObjects[li]))
+    } else {
+      run List<X86DataObject>.append(&mut singleX86.objects, run LD.toX86Object(&localObjects[li]))
+    }
+    li = li + usize.ONE
+  }
+  if isAarch64 {
+    return Option<Bytes>.some(run singleA64.encode())
+  }
+  return Option<Bytes>.some(run singleX86.encode())
+}
+
+fn ssaReferencesSymbol(f: &SsaFunction, sym: &[u8]) -> bool {
+  let n = f.symbolCount()
+  let mut i = usize.ZERO
+  while i < n {
+    if sameBytes(f.symbolName(i), sym) { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// The whole-unit emission path (§4.4, §6.2 items 10–11): lowers every needed body, runs
+/// `SsaInline.inlineModule`, then per function either replays its optimized `BodyCache` entry
+/// (front-end reads + callee digests unchanged) or prepares and emits it; finally folds identical
+/// address-insignificant internal functions with `FragmentIcf`. With `UnitBackend.Llvm`, returns
+/// the inlined SSA in `opt.llvmFunctions` instead. Returns `true` when emission failed.
+effect fn emitUnitWhole(
+  cfg: &UnitCodegenConfig,
+  unit: &PreprocessedUnit,
+  parsed: &ParseUnitResult,
+  bodies: &[TypedBody],
+  fnSpecs: &[EmitFunctionSpec],
+  fnNeeded: &[bool],
+  fnAsLocal: &[bool],
+  bodyKeys: &[BodyCacheKey],
+  mode: LanguageMode,
+  target: &CTarget,
+  declSess: &DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  a64Frag: &mut A64Fragment,
+  x86Frag: &mut X86Fragment,
+  localSymbols: &mut List<Bytes>,
+  opt: &mut OptOutputs,
+  errorDetail: &mut Bytes,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let targetId = target.id()
+  let isAarch64 = targetId == Id.Aarch64AppleDarwin
+  let isX86Linux = targetId == Id.X8664UnknownLinuxGnu
+  let isLlvm = cfg.backend == UnitBackend.Llvm
+  let decls = List<TypedDecl>.asSlice(&parsed.typed.decls)
+  let bodyRecs = List<FunctionBodyRecord>.asSlice(&parsed.typed.bodies)
+  let skipped = Skipped.none()
+
+  // 1. Lower every needed body to verified, legalized, promoted SSA.
+  let mut cands = List<InlineCandidate>.make()
+  let mut infos = List<WholeUnitFn>.make()
+  let mut candSyms = List<Bytes>.make()
+  let mut candNames = List<u32>.make()
+  let mut fi = usize.ZERO
+  while fi < fnSpecs.length {
+    let fs = &fnSpecs[fi]
+    if fnNeeded[fi] {
+      let asLocalInline = fnAsLocal[fi]
+      if fs.binding == SymbolBinding.Local || asLocalInline {
+        run addUniqueLocal(&mut localSymbols.*, Bytes.asSlice(&fs.linkSymbol))
+      }
+      let mut lowered = run LS.lowerFunctionBody(
+        Bytes.asSlice(&fs.linkSymbol),
+        &bodies[fs.bodyIndex],
+        decls,
+        mode,
+        target,
+        declSess,
+        embedPool,
+        idents,
+      )
+      run SsaVerification.verify(&lowered.function, b"c-lower")
+      drop run SsaLegalize.legalize(
+        &mut lowered.function,
+        LegalizeOptions { widenNarrowWide: true, lowerWideDivRem: false, lowerWideFloatCasts: false },
+      )
+      run SsaPipeline.prepare(&mut lowered.function, Level.None, &skipped, false, false)
+      let fDecl = decls[u32.toUsize(bodyRecs[fs.bodyIndex].declId)]
+      let hint = if fDecl.isAlwaysInline { InlineHint.Always } else { InlineHint.Default }
+      run List<Bytes>.append(&mut candSyms, run Bytes.copy(Bytes.asSlice(&fs.linkSymbol)))
+      run List<u32>.append(&mut candNames, fs.name)
+      run List<InlineCandidate>.append(
+        &mut cands,
+        InlineCandidate { function: move lowered.function, hint: hint, trapOrigins: TrapOriginTable.empty() },
+      )
+      run List<WholeUnitFn>.append(&mut infos, WholeUnitFn { specIndex: fi, localObjects: move lowered.localObjects })
+    }
+    fi = fi + usize.ONE
+  }
+
+  // 2. Inline across the unit (Tarjan SCC bottom-up) and publish every function's digests.
+  let n = List<InlineCandidate>.length(&cands)
+  let mut calleeBindings = List<CalleeSsaBinding>.make()
+  if cfg.inline && n > usize.ZERO {
+    let res = run SsaInline.inlineModule(&mut cands, cfg.inlineBudget)
+    opt.inlinedCalls = usize.toU64(res.totalInlined)
+    opt.inlineDecisions = move res.decisions
+    let ds = List<InlinerDecisions>.asSlice(&opt.inlineDecisions)
+    let names = List<u32>.asSlice(&candNames)
+    let mut di = usize.ZERO
+    while di < ds.length {
+      run List<CalleeSsaBinding>.append(
+        &mut calleeBindings,
+        CalleeSsaBinding { calleeName: names[di], ssaDigest: ContentHash { high: 0, low: ds[di].postDigest } },
+      )
+      run List<CalleeSsaBinding>.append(
+        &mut calleeBindings,
+        CalleeSsaBinding {
+          calleeName: u32.bitOr(names[di], PRE_DIGEST_FLAG),
+          ssaDigest: ContentHash { high: 0, low: ds[di].preDigest },
+        },
+      )
+      di = di + usize.ONE
+    }
+  }
+
+  // 3. Take the functions back out in unit order.
+  let mut revFns = List<InlineCandidate>.make()
+  while List<InlineCandidate>.length(&cands) > usize.ZERO {
+    if let Option<InlineCandidate>.Some { value } = move List<InlineCandidate>.pop(&mut cands) {
+      run List<InlineCandidate>.append(&mut revFns, move value)
+    }
+  }
+  let mut revInfos = List<WholeUnitFn>.make()
+  while List<WholeUnitFn>.length(&infos) > usize.ZERO {
+    if let Option<WholeUnitFn>.Some { value } = move List<WholeUnitFn>.pop(&mut infos) {
+      run List<WholeUnitFn>.append(&mut revInfos, move value)
+    }
+  }
+
+  let noConsts: [ConstInitBinding; 0] = []
+  let env = BodyReadEnv {
+    scope: &parsed.scope,
+    constInits: &noConsts,
+    calleeSsas: List<CalleeSsaBinding>.asSlice(&calleeBindings),
+  }
+  let mut emitFailed = false
+  let mut ci = usize.ZERO
+  while ci < n {
+    let mut cand = match move List<InlineCandidate>.pop(&mut revFns) {
+      Option<InlineCandidate>.Some { value } => move value
+      Option<InlineCandidate>.None => { break }
+    }
+    let info = match move List<WholeUnitFn>.pop(&mut revInfos) {
+      Option<WholeUnitFn>.Some { value } => move value
+      Option<WholeUnitFn>.None => { break }
+    }
+    let fs = &fnSpecs[info.specIndex]
+    let bIdx = fs.bodyIndex
+
+    if isLlvm {
+      if cfg.inline {
+        run SsaPipeline.prepare(&mut cand.function, Level.None, &skipped, false, false)
+      }
+      let mut li = usize.ZERO
+      let lobjs = List<CDataObject>.asSlice(&info.localObjects)
+      while li < lobjs.length {
+        run addUniqueLocal(&mut localSymbols.*, Bytes.asSlice(&lobjs[li].data.symbol))
+        run List<DataObject>.append(&mut opt.llvmObjects, run copyDataObject(&lobjs[li].data))
+        li = li + usize.ONE
+      }
+      run List<LoweredFunction>.append(
+        &mut opt.llvmFunctions,
+        LoweredFunction {
+          function: move cand.function,
+          exported: run Bytes.copy(Bytes.asSlice(&fs.exportedSymbol)),
+        },
+      )
+      ci = ci + usize.ONE
+      continue
+    }
+
+    // Reads: everything the front end consulted plus every callee the inliner considered.
+    let mut reads = run collectBodyReads(&bodies[bIdx], &bodyRecs[bIdx], &parsed.scope, &declSess.types, idents)
+    if cfg.inline && ci < List<InlinerDecisions>.length(&opt.inlineDecisions) {
+      let calleeReads = List<CalleeDecision>.asSlice(&List<InlinerDecisions>.asSlice(&opt.inlineDecisions)[ci].reads)
+      let mut ri = usize.ZERO
+      while ri < calleeReads.length {
+        let cd = &calleeReads[ri]
+        let baseName = calleeReadName(
+          Bytes.asSlice(&cd.symbol),
+          List<Bytes>.asSlice(&candSyms),
+          List<u32>.asSlice(&candNames),
+          idents,
+        )
+        let readName = if cd.sameScc { u32.bitOr(baseName, PRE_DIGEST_FLAG) } else { baseName }
+        run reads.recordCallee(readName, cd.defined, ContentHash { high: 0, low: cd.digest })
+        ri = ri + usize.ONE
+      }
+    }
+
+    let key = optBodyKey(bodyKeys[bIdx], cfg)
+    match bodyCache.lookup(key, &env) {
+      BodyLookupResult.Hit { entryIdx } => {
+        let tmpl = bodyCache.templateAt(entryIdx)
+        let locDatas = List<LocalDataTemplate>.asSlice(&tmpl.localData)
+        let mut ldi = usize.ZERO
+        while ldi < locDatas.length {
+          run addUniqueLocal(&mut localSymbols.*, Bytes.asSlice(&locDatas[ldi].stem))
+          ldi = ldi + usize.ONE
+        }
+        if isAarch64 {
+          run appendA64Fragment(&mut a64Frag.*, run decodeA64(Bytes.asSlice(&tmpl.codeBytes)))
+        } else if isX86Linux {
+          run appendX86Fragment(&mut x86Frag.*, run decodeX86(Bytes.asSlice(&tmpl.codeBytes)))
+        }
+      }
+      BodyLookupResult.Miss => {
+        run SsaPipeline.prepare(&mut cand.function, cfg.optLevel, &skipped, false, false)
+        let mut localDataTemplates = List<LocalDataTemplate>.make()
+        let encodedOpt = run emitDirectFunction(
+          &cand.function,
+          Bytes.asSlice(&fs.linkSymbol),
+          Bytes.asSlice(&fs.exportedSymbol),
+          List<CDataObject>.asSlice(&info.localObjects),
+          isAarch64,
+          isX86Linux,
+          cfg.optLevel,
+          &mut localDataTemplates,
+          &mut localSymbols.*,
+          &mut errorDetail.*,
+        )
+        match move encodedOpt {
+          Option<Bytes>.Some { value: encodedBody } => {
+            if isAarch64 {
+              run appendA64Fragment(&mut a64Frag.*, run decodeA64(Bytes.asSlice(&encodedBody)))
+            } else {
+              run appendX86Fragment(&mut x86Frag.*, run decodeX86(Bytes.asSlice(&encodedBody)))
+            }
+            let irSlice = List<InternalRefRecord>.asSlice(&bodies[bIdx].internalRefs)
+            let mut intRefNames = List<Bytes>.make()
+            let mut iri = usize.ZERO
+            while iri < irSlice.length {
+              run List<Bytes>.append(&mut intRefNames, run Bytes.copy(idents.spelling(irSlice[iri].name)))
+              iri = iri + usize.ONE
+            }
+            let facts = BodyReconcileFacts {
+              funcName: run Bytes.copy(Bytes.asSlice(&fs.linkSymbol)),
+              isInline: decls[u32.toUsize(bodyRecs[bIdx].declId)].isInline,
+              hasStaticStorage: fs.binding == SymbolBinding.Local,
+              hasExternDecl: fs.binding == SymbolBinding.External,
+              addressTaken: false,
+              usesModifiableStaticLocal: bodies[bIdx].reconcileFacts.definesModifiableStaticLocal,
+              usesInternalLinkageRef: irSlice.length > usize.ZERO,
+              blockExternDecls: List<BlockExternFact>.make(),
+            }
+            let tmpl = FragmentTemplate {
+              codeBytes: move encodedBody,
+              relocs: List<TemplateReloc>.make(),
+              localData: move localDataTemplates,
+              undefinedRefs: List<Bytes>.make(),
+              internalRefs: move intRefNames,
+              diagnostics: List<StoredDiagnostic>.make(),
+              debugRows: List<TemplateDebugRow>.make(),
+              reconcileFacts: move facts,
+              templateDigest: ContentHash { high: 0, low: 0 },
+            }
+            drop run bodyCache.recordCompiled(key, move reads, move tmpl)
+          }
+          Option<Bytes>.None => {
+            emitFailed = true
+          }
+        }
+      }
+    }
+    ci = ci + usize.ONE
+  }
+
+  // 4. LLVM: define the arm64 Annex G division helpers the unit calls but nothing defines.
+  if isLlvm && isAarch64 {
+    let helperSyms: [&[u8]; 2] = [b"__divdc3", b"__divsc3"]
+    let helperBits: [usize; 2] = [64, 32]
+    let mut hi = usize.ZERO
+    while hi < 2 {
+      let lfs = List<LoweredFunction>.asSlice(&opt.llvmFunctions)
+      let mut needed = false
+      let mut defined = false
+      let mut k = usize.ZERO
+      while k < lfs.length {
+        if sameBytes(lfs[k].function.name(), helperSyms[hi]) { defined = true }
+        if ssaReferencesSymbol(&lfs[k].function, helperSyms[hi]) { needed = true }
+        k = k + usize.ONE
+      }
+      if needed && !defined {
+        let helper = run buildComplexDivHelperSsa(helperSyms[hi], helperBits[hi])
+        run List<LoweredFunction>.append(
+          &mut opt.llvmFunctions,
+          LoweredFunction { function: move helper, exported: Bytes.make() },
+        )
+      }
+      hi = hi + usize.ONE
+    }
+  }
+
+  // 5. FragmentIcf (§6.2 item 11): content-name the unit's internal functions, mark the ones whose
+  // address is taken as address-significant, and fold identical address-insignificant ones.
+  if cfg.icf && !isLlvm && !emitFailed {
+    let addrTaken = run collectAddressTakenFunctions(bodies, &parsed.typed)
+    let unitFile = defaultUnitFile(unit)
+    let mut from = List<Bytes>.make()
+    let mut to = List<Bytes>.make()
+    let mut addrSig = AddressSignificance.none()
+    let mut si = usize.ZERO
+    while si < fnSpecs.length {
+      let fs = &fnSpecs[si]
+      if fnNeeded[si] && (fs.binding == SymbolBinding.Local || fnAsLocal[si]) {
+        let content = run contentSymbolFor(unitFile, Bytes.asSlice(&fs.linkSymbol))
+        if containsU32(List<u32>.asSlice(&addrTaken), fs.name) {
+          run addrSig.add(Bytes.asSlice(&content))
+          run List<Bytes>.append(&mut opt.addressSignificant, run Bytes.copy(idents.spelling(fs.name)))
+        }
+        run List<Bytes>.append(&mut from, run Bytes.copy(Bytes.asSlice(&fs.linkSymbol)))
+        run List<Bytes>.append(&mut to, move content)
+      }
+      si = si + usize.ONE
+    }
+    let fromS = List<Bytes>.asSlice(&from)
+    let toS = List<Bytes>.asSlice(&to)
+    let locals = List<Bytes>.asMutSlice(&mut localSymbols.*)
+    let mut li = usize.ZERO
+    while li < locals.length {
+      let k = renameLookup(Bytes.asSlice(&locals[li]), fromS)
+      if k != usize.MAX { locals[li] = run Bytes.copy(Bytes.asSlice(&toS[k])) }
+      li = li + usize.ONE
+    }
+    if isAarch64 {
+      run renameA64Symbols(&mut a64Frag.*, fromS, toS)
+      opt.icfFolded = usize.toU64(run FragmentIcf.foldAArch64Fragment(&mut a64Frag.*, &addrSig))
+    } else if isX86Linux {
+      run renameX86Symbols(&mut x86Frag.*, fromS, toS)
+      opt.icfFolded = usize.toU64(run FragmentIcf.foldX86Fragment(&mut x86Frag.*, &addrSig))
+    }
+  }
+  return emitFailed
 }
 
 /// Packs one compiled unit's fragment into a target relocatable object file (`.o`), embedding

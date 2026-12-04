@@ -1,0 +1,462 @@
+//! End-to-end M6 tests for `-O2` `SsaInline`, `FragmentIcf` address-significance (ISO C 6.5.10),
+//! optimized §4.4 `BodyCache` replay (trivia, enum constants, recursive SCC, forward callees),
+//! `SsaLlvm` + `CodegenCache` + ThinLTO/FullLTO + 9-triple emission + freestanding Wasm `setjmp`
+//! rejection, and M5 hardening fixes (`c.OptPipelineCases`).
+
+import backend.SsaPipeline { Level }
+import c.BodyCache { BodyCacheStore }
+import c.CompileUnit as CU { CompiledUnit, UnitCodegenConfig }
+import c.DeclCache as DC
+import c.Diag { ResolvedDiagnostic, WarningPolicy }
+import c.Driver as CcDriver
+import c.Options { CcBackend, CcLto, CcOptions, InvalidCcOption }
+import c.Parser { DeclSession }
+import c.Predefs { PpMode }
+import c.Preprocessor as PP { PpSession, SearchPaths, SourceStore }
+import c.Standard { LanguageMode }
+import driver.NativeLinkInput { NativeLinkInput }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id, Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == usize.ZERO { return true }
+  if needle.length > haystack.length { return false }
+  let limit = haystack.length - needle.length
+  let mut i = usize.ZERO
+  while i <= limit {
+    let mut j = usize.ZERO
+    let mut ok = true
+    while j < needle.length {
+      if haystack[i + j] != needle[j] {
+        ok = false
+        break
+      }
+      j = j + usize.ONE
+    }
+    if ok { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn listHasBytes(items: &[Bytes], needle: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < items.length {
+    if same(Bytes.asSlice(&items[i]), needle) { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn argList(items: &[&[u8]]) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  let mut i = usize.ZERO
+  while i < items.length {
+    run List<Bytes>.append(&mut out, run Bytes.copy(items[i]))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn runBinaryExitCode(binPath: &Path) -> i32
+  ! ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let req = run ChildProcess.request(binPath)
+  let res = run ChildProcess.submit(&req)
+  return Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+}
+
+effect fn joinDir(base: &Path, name: &[u8]) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut buf = run Bytes.copy(Path.rawBytes(base))
+  run Bytes.append(&mut buf, b"/")
+  run Bytes.append(&mut buf, name)
+  return run Path.fromBytes(Bytes.asSlice(&buf))
+}
+
+/// 1. M6 CLI flags: `--backend=direct|llvm`, `-flto[=thin|full]`, `-fno-lto`, `--clang=<path>`.
+effect fn checkM6Options() -> ()
+  ! AssertionError<'static> | InvalidCcOption | OutOfMemoryError
+  ? &mut Allocator {
+  let args1 = run argList(&[b"-O2", b"--backend=direct", b"-flto=thin", b"--clang=/tmp/fake-clang", b"a.c"])
+  let opts1 = run CcOptions.parse(List<Bytes>.asSlice(&args1))
+  run Testing.expect(opts1.backend == CcBackend.Direct, "--backend=direct sets Direct")
+  run Testing.expect(opts1.lto == CcLto.Thin, "-flto=thin sets Thin")
+  let clangOk = match &opts1.clangPath {
+    Option<Bytes>.Some { value } => same(Bytes.asSlice(&value), b"/tmp/fake-clang")
+    Option<Bytes>.None => false
+  }
+  run Testing.expect(clangOk, "--clang captures explicit path")
+
+  let args2 = run argList(&[b"--backend=llvm", b"-flto", b"a.c"])
+  let opts2 = run CcOptions.parse(List<Bytes>.asSlice(&args2))
+  run Testing.expect(opts2.backend == CcBackend.Llvm, "--backend=llvm sets Llvm")
+  run Testing.expect(opts2.lto == CcLto.Full, "-flto sets Full")
+
+  let args3 = run argList(&[b"-flto=full", b"-fno-lto", b"a.c"])
+  let opts3 = run CcOptions.parse(List<Bytes>.asSlice(&args3))
+  run Testing.expect(opts3.lto == CcLto.None, "-fno-lto clears LTO")
+  return ()
+}
+
+/// 2. Direct `-O2` pipeline: `SsaInline` inlines callees, `FragmentIcf` folds identical
+///    address-insignificant internal functions while keeping address-taken identical functions
+///    distinct (ISO C 6.5.10), and the linked ARM64 binary executes with exact semantics.
+effect fn checkSsaInlineAndFragmentIcf() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let target = CTarget.forTarget(Target.forId(Id.Aarch64AppleDarwin))
+  let mode = LanguageMode.default()
+  let ppMode = PpMode.fromTarget(mode, &target, false)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut decls = run DeclSession.make(false)
+  let mut cache = run BodyCacheStore.make(false)
+  let policy = WarningPolicy.default()
+  let paths = SearchPaths.make()
+  let modeHash = DC.computeDeclModeHash(mode, target.target().name(), ContentHash { high: 0, low: 0 })
+
+  // Two large identical static functions without address taken (`fold_a`/`fold_b`, big enough to
+  // stay out-of-line so `FragmentIcf` folds them), two identical address-taken static functions
+  // (`sig_a`/`sig_b`, must keep distinct addresses per 6.5.10), plus a small inlined helper.
+  let src = b"static int tiny_add(int x) { return x * 3 + 1; }\nstatic int fold_a(int x) {\n  volatile int acc = x;\n  for (int i = 0; i < 16; i++) { acc = acc + (i ^ x); if (acc & 1) acc += 3; else acc -= 1; }\n  return acc;\n}\nstatic int fold_b(int x) {\n  volatile int acc = x;\n  for (int i = 0; i < 16; i++) { acc = acc + (i ^ x); if (acc & 1) acc += 3; else acc -= 1; }\n  return acc;\n}\nstatic int sig_a(int x) {\n  volatile int acc = x + 7;\n  for (int i = 0; i < 16; i++) { acc = acc + (i * 3); if (acc & 1) acc += 5; else acc -= 2; }\n  return acc;\n}\nstatic int sig_b(int x) {\n  volatile int acc = x + 7;\n  for (int i = 0; i < 16; i++) { acc = acc + (i * 3); if (acc & 1) acc += 5; else acc -= 2; }\n  return acc;\n}\ntypedef int (*fn_t)(int);\nint main(void) {\n  volatile fn_t pa = &sig_a;\n  volatile fn_t pb = &sig_b;\n  int distinct = (pa != pb) ? 1 : 0;\n  int v1 = fold_a(2) == fold_b(2) ? 1 : 0;\n  int v2 = pa(1) == pb(1) ? 1 : 0;\n  int t = tiny_add(13);\n  return t + distinct + v1 + v2;\n}\n"
+  drop run SourceStore.addVirtualMode(&mut pp.sources, b"/virt/icf.c", src, pp.dialect, &mut pp.tokenFiles, &mut pp.idents, false)
+  let unit = run PP.preprocessUnitWithIncludes(&mut pp, &paths, b"", &[], b"/virt/icf.c")
+  let cfg = UnitCodegenConfig.forLevel(Level.Speed)
+  let mut pDiags = List<ResolvedDiagnostic>.make()
+  let compiled = run CU.compileUnitWith(
+    &unit, mode, &target, false, &cfg, modeHash, &mut decls, &mut cache,
+    &pp.chunkPool, &pp.embedPool, &pp.idents, &policy, &mut pDiags,
+  )
+  run Testing.expect(!compiled.hasErrors, "icf unit compiles cleanly at -O2 direct")
+  run Testing.expect(compiled.opt.inlinedCalls > 0, "SsaInline splices tiny_add at -O2")
+  run Testing.expect(compiled.opt.icfFolded > 0, "FragmentIcf folds identical non-address-taken fold_a/fold_b")
+  let sigs = List<Bytes>.asSlice(&compiled.opt.addressSignificant)
+  run Testing.expect(listHasBytes(sigs, b"sig_a"), "sig_a marked address-significant")
+  run Testing.expect(listHasBytes(sigs, b"sig_b"), "sig_b marked address-significant")
+  run Testing.expect(!listHasBytes(sigs, b"fold_a"), "fold_a is not address-significant")
+  run Testing.expect(!listHasBytes(sigs, b"fold_b"), "fold_b is not address-significant")
+
+  let mut units = List<CompiledUnit>.make()
+  run List<CompiledUnit>.append(&mut units, move compiled)
+  let noInputs: [NativeLinkInput; 0] = []
+  let sdk = match move run CU.detectMacOsSdkRoot() {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  let exeRes = run CU.linkA64HostedExecutable(List<CompiledUnit>.asMutSlice(&mut units), &noInputs, Bytes.asSlice(&sdk))
+  let exeBytes = match move exeRes {
+    Result<Bytes, Bytes>.Success { value } => move value
+    Result<Bytes, Bytes>.Failure { .. } => {
+      run Testing.expect(false, "icf executable link failed")
+      Bytes.make()
+    }
+  }
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-cc-m6-icf-")
+  let binPath = run joinDir(&root, b"icf_bin")
+  run FileSystem.writeFile(&binPath, Bytes.asSlice(&exeBytes))
+  drop run CU.makeBinaryExecutable(Path.rawBytes(&binPath))
+  let rc = run runBinaryExitCode(&binPath)
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  // tiny_add(13)=40, distinct=1, v1=1, v2=1 => 43.
+  run Testing.expect(rc == 43, "icf binary runs with distinct sig_a != sig_b and exact result 43")
+  return ()
+}
+
+/// 3. Optimized §4.4 `BodyCache` replay under `-O2`: trivia edit hits 8/8 bodies; enum-constant
+///    edit, recursive SCC edit, and callee-defined-after-caller edit each invalidate <= 3 bodies
+///    while matching an uncached fresh compile byte-for-byte.
+effect fn checkOptBodyCacheReplay() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut FileSystem | &mut MonotonicClock | &mut Allocator {
+  let target = CTarget.forTarget(Target.forId(Id.Aarch64AppleDarwin))
+  let mode = LanguageMode.default()
+  let ppMode = PpMode.fromTarget(mode, &target, false)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut decls = run DeclSession.make(false)
+  let mut cache = run BodyCacheStore.make(false)
+  let policy = WarningPolicy.default()
+  let mut paths = SearchPaths.make()
+  run SearchPaths.addDir(&mut paths, b"/virt/opt")
+  let modeHash = DC.computeDeclModeHash(mode, target.target().name(), ContentHash { high: 0, low: 0 })
+  let cfg = UnitCodegenConfig.forLevel(Level.Speed)
+
+  let hdr1 = b"enum { OPT_SCALE = 3 };\n"
+  let hdr2 = b"enum { OPT_SCALE = 5 };\n"
+  let main0 = b"#include \"defs.h\"\nstatic int inlined_callee(int x) { return x * OPT_SCALE + 1; }\nint enum_caller(int x) { return inlined_callee(x) + 2; }\nstatic int scc_odd(int n);\nstatic int scc_even(int n) { return n <= 0 ? 1 : scc_odd(n - 1); }\nstatic int scc_odd(int n) { return n <= 0 ? 0 : scc_even(n - 1); }\nstatic int after_callee(int x);\nint after_caller(int x) { return after_callee(x) + 10; }\nstatic int after_callee(int x) { return x * 2 + 1; }\nint untouched_leaf(int x) { return x + 7; }\nint main(void) { return enum_caller(2) + scc_even(4) + after_caller(3) + untouched_leaf(1); }\n"
+  let main1 = b"#include \"defs.h\"\nstatic int inlined_callee(int x) { return x * OPT_SCALE + 1; }\nint enum_caller(int x) { return inlined_callee(x) + 2; }\nstatic int scc_odd(int n);\nstatic int scc_even(int n) { return n <= 0 ? 1 : scc_odd(n - 1); }\nstatic int scc_odd(int n) { return n <= 0 ? 0 : scc_even(n - 1); }\nstatic int after_callee(int x);\nint after_caller(int x) { return after_callee(x) + 10; }\nstatic int after_callee(int x) { return x * 2 + 1; }\nint untouched_leaf(int x) { /* trivia */ return x + 7; }\nint main(void) { return enum_caller(2) + scc_even(4) + after_caller(3) + untouched_leaf(1); }\n"
+  let main3 = b"#include \"defs.h\"\nstatic int inlined_callee(int x) { return x * OPT_SCALE + 1; }\nint enum_caller(int x) { return inlined_callee(x) + 2; }\nstatic int scc_odd(int n);\nstatic int scc_even(int n) { return n <= 0 ? 1 : scc_odd(n - 1); }\nstatic int scc_odd(int n) { return n <= 0 ? 2 : scc_even(n - 1); }\nstatic int after_callee(int x);\nint after_caller(int x) { return after_callee(x) + 10; }\nstatic int after_callee(int x) { return x * 2 + 1; }\nint untouched_leaf(int x) { /* trivia */ return x + 7; }\nint main(void) { return enum_caller(2) + scc_even(4) + after_caller(3) + untouched_leaf(1); }\n"
+  let main4 = b"#include \"defs.h\"\nstatic int inlined_callee(int x) { return x * OPT_SCALE + 1; }\nint enum_caller(int x) { return inlined_callee(x) + 2; }\nstatic int scc_odd(int n);\nstatic int scc_even(int n) { return n <= 0 ? 1 : scc_odd(n - 1); }\nstatic int scc_odd(int n) { return n <= 0 ? 2 : scc_even(n - 1); }\nstatic int after_callee(int x);\nint after_caller(int x) { return after_callee(x) + 10; }\nstatic int after_callee(int x) { return x * 4 + 3; }\nint untouched_leaf(int x) { /* trivia */ return x + 7; }\nint main(void) { return enum_caller(2) + scc_even(4) + after_caller(3) + untouched_leaf(1); }\n"
+
+  let stepHdrs: [&[u8]; 5] = [hdr1, hdr1, hdr2, hdr2, hdr2]
+  let stepMains: [&[u8]; 5] = [main0, main1, main1, main3, main4]
+  let mut step = usize.ZERO
+  while step < 5 {
+    drop run SourceStore.addVirtualMode(&mut pp.sources, b"/virt/opt/defs.h", stepHdrs[step], pp.dialect, &mut pp.tokenFiles, &mut pp.idents, false)
+    drop run SourceStore.addVirtualMode(&mut pp.sources, b"/virt/opt/main.c", stepMains[step], pp.dialect, &mut pp.tokenFiles, &mut pp.idents, false)
+    cache.resetStepCounters()
+    let unit = run PP.preprocessUnitWithIncludes(&mut pp, &paths, b"", &[], b"/virt/opt/main.c")
+    let mut pDiags = List<ResolvedDiagnostic>.make()
+    let mut cachedCu = run CU.compileUnitWith(
+      &unit, mode, &target, false, &cfg, modeHash, &mut decls, &mut cache,
+      &pp.chunkPool, &pp.embedPool, &pp.idents, &policy, &mut pDiags,
+    )
+    run Testing.expect(!cachedCu.hasErrors, "opt replay step compiles cleanly")
+    let ctrs = cache.counters()
+    if step == usize.ZERO {
+      run Testing.expect(ctrs.bodiesRun == 8, "step 0 runs 8 bodies")
+    } else if step == usize.ONE {
+      run Testing.expect(ctrs.bodiesReplayed == 8 && ctrs.bodiesRun == 0, "step 1 trivia replays all 8 bodies")
+    } else {
+      run Testing.expect(ctrs.bodiesReplayed >= 5 && ctrs.bodiesRun <= 3, "steps 2..4 replay >=5 bodies and run <=3")
+    }
+
+    // Differential: compare cached `.o` against completely uncached build.
+    let mut fpp = run PpSession.makeWithMode(ppMode, true)
+    let mut fdecls = run DeclSession.make(true)
+    let mut fcache = run BodyCacheStore.make(true)
+    drop run SourceStore.addVirtualMode(&mut fpp.sources, b"/virt/opt/defs.h", stepHdrs[step], fpp.dialect, &mut fpp.tokenFiles, &mut fpp.idents, true)
+    drop run SourceStore.addVirtualMode(&mut fpp.sources, b"/virt/opt/main.c", stepMains[step], fpp.dialect, &mut fpp.tokenFiles, &mut fpp.idents, true)
+    let funit = run PP.preprocessUnitWithIncludes(&mut fpp, &paths, b"", &[], b"/virt/opt/main.c")
+    let mut fpDiags = List<ResolvedDiagnostic>.make()
+    let mut freshCu = run CU.compileUnitWith(
+      &funit, mode, &target, false, &cfg, modeHash, &mut fdecls, &mut fcache,
+      &fpp.chunkPool, &fpp.embedPool, &fpp.idents, &policy, &mut fpDiags,
+    )
+    let cObj = match move run CU.packRelocatableObject(&mut cachedCu, &target) {
+      Result<Bytes, Bytes>.Success { value } => move value
+      Result<Bytes, Bytes>.Failure { .. } => Bytes.make()
+    }
+    let fObj = match move run CU.packRelocatableObject(&mut freshCu, &target) {
+      Result<Bytes, Bytes>.Success { value } => move value
+      Result<Bytes, Bytes>.Failure { .. } => Bytes.make()
+    }
+    run Testing.expect(Bytes.length(&cObj) > usize.ZERO && same(Bytes.asSlice(&cObj), Bytes.asSlice(&fObj)), "cached vs uncached -O2 .o bytes match identically")
+    step = step + usize.ONE
+  }
+  return ()
+}
+
+/// 4. LLVM backend (`SsaLlvm` + `CodegenCache` + `-flto=thin` + `-flto=full` + `--differential` +
+///    non-RPO `goto` + freestanding Wasm `setjmp` rejection + 9-triple `-O2 -c` objects).
+effect fn checkLlvmLtoAndNineTriples() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-cc-m6-llvm-")
+  let rootBytes = Path.rawBytes(&root)
+
+  // Multi-TU with colliding static `helper` names AND a backward-dominator `goto` block order.
+  let aPath = run joinDir(&root, b"a.c")
+  let bPath = run joinDir(&root, b"b.c")
+  run FileSystem.writeFile(
+    &aPath,
+    b"static int helper(int x) { return x * 2; }\nint mul_a(int x) {\n  int v;\n  goto L2;\nL1:\n  return v + 1;\nL2:\n  v = helper(x);\n  goto L1;\n}\n",
+  )
+  run FileSystem.writeFile(
+    &bPath,
+    b"static int helper(int x) { return x * 3; }\nextern int mul_a(int x);\nint main(void) { return mul_a(5) + helper(10); }\n",
+  )
+
+  // (a) Standard -O2 LLVM + --differential
+  let binO2 = run joinDir(&root, b"app_o2")
+  let o2Args = run argList(&[b"-O2", b"--differential", Path.rawBytes(&aPath), Path.rawBytes(&bPath), b"-o", Path.rawBytes(&binO2)])
+  let o2Res = run CcDriver.runArgs(List<Bytes>.asSlice(&o2Args), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+  run Testing.expect(o2Res.status == 0, "-O2 --differential multi-TU LLVM build succeeds")
+  let o2Rc = run runBinaryExitCode(&binO2)
+  run Testing.expect(o2Rc == 41, "-O2 LLVM executable returns 41")
+
+  // (b) -O2 -flto=full
+  let binFull = run joinDir(&root, b"app_full")
+  let fullArgs = run argList(&[b"-O2", b"-flto=full", Path.rawBytes(&aPath), Path.rawBytes(&bPath), b"-o", Path.rawBytes(&binFull)])
+  let fullRes = run CcDriver.runArgs(List<Bytes>.asSlice(&fullArgs), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+  run Testing.expect(fullRes.status == 0, "-O2 -flto=full multi-TU build succeeds")
+  let fullRc = run runBinaryExitCode(&binFull)
+  run Testing.expect(fullRc == 41, "-flto=full executable returns 41")
+
+  // (c) -O2 -flto=thin
+  let binThin = run joinDir(&root, b"app_thin")
+  let thinArgs = run argList(&[b"-O2", b"-flto=thin", Path.rawBytes(&aPath), Path.rawBytes(&bPath), b"-o", Path.rawBytes(&binThin)])
+  let thinRes = run CcDriver.runArgs(List<Bytes>.asSlice(&thinArgs), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+  run Testing.expect(thinRes.status == 0, "-O2 -flto=thin multi-TU build succeeds")
+  let thinRc = run runBinaryExitCode(&binThin)
+  run Testing.expect(thinRc == 41, "-flto=thin executable returns 41")
+
+  // (d) Freestanding Wasm rejects setjmp with clear diagnostic (§3.4).
+  let sjPath = run joinDir(&root, b"sj.c")
+  let sjObj = run joinDir(&root, b"sj.o")
+  run FileSystem.writeFile(&sjPath, b"extern int setjmp(void *env);\nint f(void *e) { return setjmp(e); }\n")
+  let sjArgs = run argList(&[b"--target", b"wasm32-unknown-unknown", b"-c", Path.rawBytes(&sjPath), b"-o", Path.rawBytes(&sjObj)])
+  let sjRes = run CcDriver.runArgs(List<Bytes>.asSlice(&sjArgs), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+  run Testing.expect(sjRes.status != 0, "freestanding wasm rejects setjmp")
+  run Testing.expect(containsBytes(Bytes.asSlice(&sjRes.errors), b"setjmp/longjmp is not supported on freestanding wasm"), "freestanding wasm setjmp diagnostic names SJLJ")
+
+  // (e) All 9 target triples emit valid -O2 -c objects.
+  let t9Src = run joinDir(&root, b"t9.c")
+  run FileSystem.writeFile(&t9Src, b"static int h(int x) { return x * 3 + 1; }\nint entry(int a, int b) { return h(a) + h(b); }\n")
+  let triples: [&[u8]; 9] = [
+    b"aarch64-apple-darwin",
+    b"x86_64-apple-darwin",
+    b"x86_64-unknown-linux-gnu",
+    b"aarch64-unknown-linux-gnu",
+    b"x86_64-pc-windows-msvc",
+    b"wasm32-unknown-unknown",
+    b"wasm32-wasip1",
+    b"wasm32-wasip2",
+    b"wasm64-unknown-unknown",
+  ]
+  let mut ti = usize.ZERO
+  while ti < triples.length {
+    let mut oName = run Bytes.copy(b"t9_")
+    run Bytes.append(&mut oName, triples[ti])
+    run Bytes.append(&mut oName, b".o")
+    let objPath = run joinDir(&root, Bytes.asSlice(&oName))
+    let tArgs = run argList(&[b"-O2", b"--target", triples[ti], b"-c", Path.rawBytes(&t9Src), b"-o", Path.rawBytes(&objPath)])
+    let tRes = run CcDriver.runArgs(List<Bytes>.asSlice(&tArgs), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+    run Testing.expect(tRes.status == 0, "all 9 triples emit -O2 -c object cleanly")
+    let raw = run FileSystem.readFile(&objPath)
+    let bytes = Bytes.asSlice(&raw)
+    run Testing.expect(bytes.length > 32, "emitted object is non-empty")
+    if ti <= 1 {
+      // Mach-O 64-bit little-endian magic 0xFEEDFACF
+      run Testing.expect(bytes[0] == 0xCF && bytes[1] == 0xFA && bytes[2] == 0xED && bytes[3] == 0xFE, "Mach-O magic")
+    } else if ti <= 3 {
+      // ELF magic
+      run Testing.expect(bytes[0] == 0x7F && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70, "ELF magic")
+    } else if ti == 4 {
+      // Windows x86-64 COFF machine 0x8664
+      run Testing.expect(bytes[0] == 0x64 && bytes[1] == 0x86, "COFF x86-64 machine header")
+    } else {
+      // Wasm magic \0asm
+      run Testing.expect(bytes[0] == 0 && bytes[1] == 97 && bytes[2] == 115 && bytes[3] == 109, "Wasm magic")
+    }
+    ti = ti + usize.ONE
+  }
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  return ()
+}
+
+/// 5. M5 hardening fixes:
+///    (a) Multi-TU direct Mach-O link with shared string-literal header + empty-code TU (`ltests.c`).
+///    (b) Broken header with undeclared type name terminates cleanly in K&R parser recovery.
+effect fn checkM5HardeningFixes() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut MonotonicClock | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-cc-m6-hard-")
+  let rootBytes = Path.rawBytes(&root)
+
+  // (a) Shared header defining a static string-pointer array replayed into an empty-code TU.
+  let hdr = run joinDir(&root, b"opnames.h")
+  let u1 = run joinDir(&root, b"code.c")
+  let u2 = run joinDir(&root, b"empty_tu.c")
+  let bin = run joinDir(&root, b"multi_str_bin")
+  run FileSystem.writeFile(&hdr, b"static const char *const opnames[] = { \"MOVE\", \"ADD\", \"RET\" };\n")
+  run FileSystem.writeFile(&u1, b"#include \"opnames.h\"\nint main(void) { return (int)opnames[1][0]; }\n")
+  run FileSystem.writeFile(&u2, b"#include \"opnames.h\"\n")
+  let mArgs = run argList(&[b"-O0", Path.rawBytes(&u1), Path.rawBytes(&u2), b"-o", Path.rawBytes(&bin)])
+  let mRes = run CcDriver.runArgs(List<Bytes>.asSlice(&mArgs), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+  run Testing.expect(mRes.status == 0, "multi-TU shared string-header + empty-code TU links cleanly")
+  let mRc = run runBinaryExitCode(&bin)
+  run Testing.expect(mRc == 65, "multi-TU binary reads 'A' (65) cleanly")
+
+  // (b) Broken header with undeclared type (`time_t`) in parameter list terminates without spinning.
+  let bad = run joinDir(&root, b"broken_kr.c")
+  run FileSystem.writeFile(
+    &bad,
+    b"extern missing_time_t broken_time(missing_time_t *__timer);\nextern int broken_thrd(missing_thrd_t *__thr, void *__arg);\n",
+  )
+  let bArgs = run argList(&[b"-fsyntax-only", Path.rawBytes(&bad)])
+  let bRes = run CcDriver.runArgs(List<Bytes>.asSlice(&bArgs), Target.forId(Id.Aarch64AppleDarwin), rootBytes)
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(&root))
+  run Testing.expect(bRes.status == 1, "broken missing-type declaration terminates cleanly with error status")
+  return ()
+}
+
+test effect fn m6OptFlags() -> ()
+  ! AssertionError<'static> | InvalidCcOption | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run checkM6Options()
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m6SsaInlineAndFragmentIcf() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkSsaInlineAndFragmentIcf()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m6OptBodyCacheReplay() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut clock = OsMonotonicClock.make()
+  run checkOptBodyCacheReplay()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m6LlvmLtoAndNineTriples() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkLlvmLtoAndNineTriples()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn m6HardeningFixes() -> ()
+  ! AssertionError<'static> | FileError | ProcessError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut proc = OsChildProcess.make()
+  let mut clock = OsMonotonicClock.make()
+  run checkM5HardeningFixes()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
