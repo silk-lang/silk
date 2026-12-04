@@ -1,20 +1,43 @@
-//! Transitive identical code folding (ICF) for Silk Bitcode `SLKF` fragments and x86-64
-//! [`X86Object.Fragment`] streams.
+//! Transitive identical code folding (ICF) with address-significance preservation (`§6.2` item 11,
+//! `§4.4`) across Silk Bitcode `SLKF` fragments, x86-64 [`X86Object.Fragment`], AArch64
+//! [`AArch64Object.Fragment`], and WebAssembly [`WasmObject.Fragment`] streams.
 //!
 //! # When to use
-//! Call [`foldBitcode`] across content-named LLVM Bitcode fragments before writing a monolithic
-//! module or assembling codegen units, then rewrite surviving fragments via
-//! [`appendRewrittenBitcode`] or emit per-unit `SLKA` alias tables via [`unitAliasFragment`].
-//! Call [`foldX86Fragment`] on a decoded [`X86Object.Fragment`] before linking or incremental
-//! patching in the direct x86-64 backend.
+//! - Call [`foldBitcode`] across content-named LLVM Bitcode fragments before writing a monolithic
+//!   module or assembling codegen units, then rewrite surviving fragments via
+//!   [`appendRewrittenBitcode`] or emit per-unit `SLKA` alias tables via [`unitAliasFragment`].
+//! - Call [`foldX86Fragment`], [`foldAArch64Fragment`], or [`foldWasmFragment`] on a decoded
+//!   direct-backend fragment before linking or incremental patching.
 //!
 //! # Details
-//! Both passes iterate to a fixed point (up to 8 rounds), canonicalizing self-references and
+//! Every pass iterates to a fixed point (up to 8 rounds), canonicalizing self-references and
 //! cross-references through the current equivalence map so callers whose callees folded in an
-//! earlier round fold transitively in subsequent rounds. Retained Bitcode roots are never folded
-//! away, but identical non-retained fragments fold into them.
+//! earlier round fold transitively in subsequent rounds.
+//!
+//! **Address-significance (`§4.4`, ISO C 6.5.10):** any symbol marked address-significant (via
+//! `FragmentRef.addressSignificant` or [`AddressSignificance`]) is excluded completely from ICF:
+//! it is never folded away and no other function is folded into it, preserving distinct function
+//! pointer addresses. Retained non-address-significant Bitcode roots are never folded away, while
+//! identical non-retained duplicates fold into them.
 
+import backend.AArch64Object {
+  Fragment as AArch64Fragment,
+  Function as AArch64Function,
+  Object as AArch64ObjectEntry,
+  Pointer as AArch64Pointer,
+  Relocation as AArch64Relocation,
+  RelocationKind as AArch64RelocationKind,
+  RodataJumpEntry as AArch64RodataJump,
+}
 import backend.Bitcode
+import backend.WasmObject {
+  Fragment as WasmFragment,
+  Function as WasmFunction,
+  Object as WasmObjectEntry,
+  Pointer as WasmPointer,
+  Relocation as WasmRelocation,
+  RelocationKind as WasmRelocationKind,
+}
 import backend.X86Object {
   Fragment as X86Fragment,
   Function as X86Function,
@@ -37,6 +60,57 @@ import silk.num.u8
 import silk.num.u64
 import silk.num.usize
 
+/// Indexed set of symbols whose runtime address is significant (for example C functions whose
+/// address is taken for function-pointer comparison per ISO C 6.5.10 / `§4.4`).
+///
+/// Any function named in an [`AddressSignificance`] set is excluded from ICF: it is never folded
+/// away and no other function is folded into it.
+pub struct AddressSignificance {
+  symbols: List<Bytes>,
+  lookup: InternIndex,
+}
+
+impl AddressSignificance {
+  /// An empty set: no function is marked address-significant.
+  pub fn none() -> AddressSignificance {
+    return AddressSignificance {
+      symbols: List<Bytes>.make(),
+      lookup: InternIndex.make(),
+    }
+  }
+
+  /// Whether no symbols are marked address-significant.
+  pub fn isEmpty(self: &Self) -> bool {
+    return List<Bytes>.length(&self.symbols) == usize.ZERO
+  }
+
+  /// Marks `symbol` as address-significant.
+  pub effect fn add(self: &mut Self, symbol: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+    if self.contains(symbol) {
+      return ()
+    }
+    let h = InternIndex.hashBytes(0, symbol)
+    run InternIndex.record(&mut self.lookup, h)
+    return run List<Bytes>.append(&mut self.symbols, run Bytes.copy(symbol))
+  }
+
+  /// Whether `symbol` is marked address-significant.
+  pub fn contains(self: &Self, symbol: &[u8]) -> bool {
+    if self.isEmpty() {
+      return false
+    }
+    let items = List<Bytes>.asSlice(&self.symbols)
+    let mut probe = InternIndex.first(&self.lookup, InternIndex.hashBytes(0, symbol))
+    while probe != usize.MAX {
+      if sameBytes(Bytes.asSlice(&items[probe]), symbol) {
+        return true
+      }
+      probe = InternIndex.after(&self.lookup, probe)
+    }
+    return false
+  }
+}
+
 /// One candidate Bitcode fragment for [`foldBitcode`].
 pub struct FragmentRef<'a> {
   /// Link symbol name of the definition represented by `bytes`.
@@ -44,8 +118,11 @@ pub struct FragmentRef<'a> {
   /// Serialized `SLKF` fragment bytes.
   pub bytes: &'a [u8],
   /// When true, this fragment must be kept (it may still act as a canonical target for non-retained
-  /// duplicates).
+  /// duplicates unless `addressSignificant` is also true).
   pub retained: bool,
+  /// When true, this function's address is significant (e.g. taken by a C function pointer) and
+  /// it must never be folded with any other function (ISO C 6.5.10, `§4.4`).
+  pub addressSignificant: bool,
 }
 
 impl<'a> Copy for FragmentRef<'a> {}
@@ -141,7 +218,10 @@ fn hasFlag(flags: u64, bit: u64) -> bool {
   return u64.bitAnd(flags, bit) != 0
 }
 
-// Parsed global-table slice inside a single SLKF fragment.
+// ============================================================================
+// 1. LLVM Bitcode `SLKF` / `SLKA` Transitive ICF
+// ============================================================================
+
 struct ParsedGlobal {
   nameStart: usize,
   nameLen: usize,
@@ -151,7 +231,6 @@ struct ParsedGlobal {
 
 impl Copy for ParsedGlobal {}
 
-// Parsed metadata for one candidate SLKF fragment.
 struct ParsedFragment {
   eligible: bool,
   globalStart: usize,
@@ -178,7 +257,8 @@ effect fn parseBitcodeFragment<'a>(
   globals: &mut List<ParsedGlobal>,
 ) -> ParsedFragment ! OutOfMemoryError ? &mut Allocator {
   let bytes = item.bytes
-  if !Bitcode.isContentSymbol(item.symbol)
+  if item.addressSignificant
+    || !Bitcode.isContentSymbol(item.symbol)
     || !isSlkf(bytes, usize.ZERO)
     || Bitcode.fragmentEnd(bytes, usize.ZERO) != bytes.length {
     return ParsedFragment {
@@ -323,8 +403,9 @@ fn bitcodeExactMatch<'a>(
 
 /// Transitively folds identical content-named `SLKF` Bitcode fragments.
 ///
-/// Retained fragments are never folded away, while identical non-retained fragments fold into
-/// retained representatives first and otherwise into the earliest equivalent fragment.
+/// Address-significant fragments (`FragmentRef.addressSignificant == true`) are never folded away
+/// and never receive folded duplicates. Retained non-address-significant fragments are never
+/// folded away, while identical non-retained duplicates fold into them first.
 pub effect fn foldBitcode<'a>(items: &[FragmentRef<'a>]) -> FoldResult
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -356,10 +437,10 @@ pub effect fn foldBitcode<'a>(items: &[FragmentRef<'a>]) -> FoldResult
     let mut merged = usize.ZERO
     let mut bucket = InternIndex.make()
     let mut bucketItems = List<usize>.make()
-    // Seed retained roots first so identical non-retained duplicates fold into them.
+    // Seed retained (non-address-significant) roots first so duplicates fold into them.
     at = usize.ZERO
     while at < count {
-      if items[at].retained && List<bool>.get(&kept, at) && parsedSlice[at].eligible {
+      if items[at].retained && !items[at].addressSignificant && List<bool>.get(&kept, at) && parsedSlice[at].eligible {
         let h = bitcodeRoundHash(items, parsedSlice, globalsSlice, &symLookup, List<usize>.asSlice(&canonical), at)
         run InternIndex.record(&mut bucket, h)
         run List<usize>.append(&mut bucketItems, at)
@@ -368,7 +449,7 @@ pub effect fn foldBitcode<'a>(items: &[FragmentRef<'a>]) -> FoldResult
     }
     at = usize.ZERO
     while at < count {
-      if !items[at].retained && List<bool>.get(&kept, at) && parsedSlice[at].eligible {
+      if !items[at].retained && !items[at].addressSignificant && List<bool>.get(&kept, at) && parsedSlice[at].eligible {
         let h = bitcodeRoundHash(items, parsedSlice, globalsSlice, &symLookup, List<usize>.asSlice(&canonical), at)
         let mut matched = usize.MAX
         let mut probe = InternIndex.first(&bucket, h)
@@ -584,6 +665,10 @@ pub effect fn unitAliasFragment(unitBytes: &[u8], fold: &FoldResult) -> Bytes
   return run Bitcode.aliasFragment(List<Bytes>.asSlice(&froms), List<Bytes>.asSlice(&tos))
 }
 
+// ============================================================================
+// 2. x86-64 ELF Fragment Transitive ICF
+// ============================================================================
+
 fn relocKindTag(kind: X86RelocationKind) -> u64 {
   return match kind {
     X86RelocationKind.Pc32 => 0
@@ -733,11 +818,13 @@ fn x86ExactMatch(
   return true
 }
 
-/// Folds identical content-named x86-64 functions in `fragment` and rewrites all symbol references
-/// in remaining functions and static data objects to point to canonical representatives.
-pub effect fn foldX86Fragment(fragment: &mut X86Fragment) -> usize
-  ! OutOfMemoryError
-  ? &mut Allocator {
+/// Folds identical content-named, address-insignificant x86-64 functions in `fragment` and
+/// rewrites all symbol references in remaining functions and static data objects to canonical
+/// representatives. Functions listed in `addressSignificant` are never folded.
+pub effect fn foldX86Fragment(
+  fragment: &mut X86Fragment,
+  addressSignificant: &AddressSignificance,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
   let count = List<X86Function>.length(&fragment.functions)
   if count < 2 { return usize.ZERO }
   let mut symLookup = InternIndex.make()
@@ -751,10 +838,12 @@ pub effect fn foldX86Fragment(fragment: &mut X86Fragment) -> usize
   let mut at = usize.ZERO
   while at < count {
     let f = &funcs[at]
-    run InternIndex.record(&mut symLookup, InternIndex.hashBytes(0, Bytes.asSlice(&f.symbol)))
+    let sym = Bytes.asSlice(&f.symbol)
+    run InternIndex.record(&mut symLookup, InternIndex.hashBytes(0, sym))
     run List<usize>.append(&mut canonical, at)
-    let ok = Bitcode.isContentSymbol(Bytes.asSlice(&f.symbol))
+    let ok = Bitcode.isContentSymbol(sym)
       && Bytes.length(&f.exported) == usize.ZERO
+      && !addressSignificant.contains(sym)
     run List<bool>.append(&mut eligible, ok)
     at = at + usize.ONE
   }
@@ -827,7 +916,6 @@ pub effect fn foldX86Fragment(fragment: &mut X86Fragment) -> usize
     aliasLookup: move aliasLookup,
     foldedCount: totalFolded,
   }
-  // Filter kept functions and rewrite all symbol references in place.
   let oldFunctions = Intrinsic.replace(fragment.functions, List<X86Function>.make())
   let mut keptFunctions = List<X86Function>.make()
   run List<X86Function>.reserveExact(&mut keptFunctions, count - totalFolded)
@@ -860,11 +948,613 @@ pub effect fn foldX86Fragment(fragment: &mut X86Fragment) -> usize
     at = at + usize.ONE
   }
   fragment.functions = move keptFunctions
-  // Rewrite function pointers inside static data objects (vtables, jump tables, etc.).
   let mut objs = List<X86ObjectEntry>.asMutSlice(&mut fragment.objects)
   let mut oi = usize.ZERO
   while oi < objs.length {
     let mut ptrs = List<X86Pointer>.asMutSlice(&mut objs[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < ptrs.length {
+      let mut replacement = Option<Bytes>.none()
+      let raw = Bytes.asSlice(&ptrs[pi].symbol)
+      let resolved = fold.resolve(raw)
+      if !sameBytes(raw, resolved) {
+        replacement = Option<Bytes>.some(run Bytes.copy(resolved))
+      }
+      if let Option<Bytes>.Some {value: next} = move replacement {
+        ptrs[pi].symbol = move next
+      }
+      pi = pi + usize.ONE
+    }
+    oi = oi + usize.ONE
+  }
+  return totalFolded
+}
+
+// ============================================================================
+// 3. AArch64 Mach-O Fragment Transitive ICF (§6.2 item 11)
+// ============================================================================
+
+fn aarch64RelocKindTag(kind: AArch64RelocationKind) -> u64 {
+  return match kind {
+    AArch64RelocationKind.Branch26 => 0
+    AArch64RelocationKind.Page21 => 1
+    AArch64RelocationKind.PageOff12 => 2
+    AArch64RelocationKind.GotLoadPage21 => 3
+    AArch64RelocationKind.GotLoadPageOff12 => 4
+    AArch64RelocationKind.Abs64 => 5
+    AArch64RelocationKind.LocalRodataPage21 => 6
+    AArch64RelocationKind.LocalRodataPageOff12 => 7
+    AArch64RelocationKind.TlvpLoadPage21 => 8
+    AArch64RelocationKind.TlvpLoadPageOff12 => 9
+  }
+}
+
+fn isAarch64LocalRodata(kind: AArch64RelocationKind) -> bool {
+  return match kind {
+    AArch64RelocationKind.LocalRodataPage21 => true
+    AArch64RelocationKind.LocalRodataPageOff12 => true
+    _ => false
+  }
+}
+
+fn findAarch64Symbol(functions: &[AArch64Function], symLookup: &InternIndex, name: &[u8]) -> usize {
+  let mut probe = InternIndex.first(symLookup, InternIndex.hashBytes(0, name))
+  while probe != usize.MAX {
+    if sameBytes(Bytes.asSlice(&functions[probe].symbol), name) {
+      return probe
+    }
+    probe = InternIndex.after(symLookup, probe)
+  }
+  return usize.MAX
+}
+
+fn aarch64RoundHash(
+  functions: &[AArch64Function],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  index: usize,
+) -> u64 {
+  let f = &functions[index]
+  let selfSym = Bytes.asSlice(&f.symbol)
+  let mut h = InternIndex.hashBytes(0, Bytes.asSlice(&f.code))
+  h = InternIndex.hashBytes(h, Bytes.asSlice(&f.rodata))
+  h = Hash.combine(h, if f.unwind.hasFramePointer { 1 } else { 0 })
+  h = Hash.combine(h, u8.toU64(f.unwind.prologueEnd))
+  h = Hash.combine(h, u8.toU64(f.unwind.savesEnd))
+  h = Hash.combine(h, f.unwind.savedGpMask)
+  h = Hash.combine(h, f.unwind.savedFpMask)
+  h = Hash.combine(h, f.unwind.frameBytes)
+  let jumps = List<AArch64RodataJump>.asSlice(&f.rodataJumps)
+  h = Hash.combine(h, usize.toU64(jumps.length))
+  let mut at = usize.ZERO
+  while at < jumps.length {
+    h = Hash.combine(h, usize.toU64(jumps[at].rodataOffset))
+    h = Hash.combine(h, usize.toU64(jumps[at].tableOffset))
+    h = Hash.combine(h, usize.toU64(jumps[at].targetCodeOffset))
+    at = at + usize.ONE
+  }
+  let relocs = List<AArch64Relocation>.asSlice(&f.relocations)
+  let syms = List<Bytes>.asSlice(&f.symbols)
+  h = Hash.combine(h, usize.toU64(relocs.length))
+  at = usize.ZERO
+  while at < relocs.length {
+    let r = relocs[at]
+    h = Hash.combine(h, usize.toU64(r.offset))
+    h = Hash.combine(h, aarch64RelocKindTag(r.kind))
+    h = Hash.combine(h, i64.wrappingToU64(r.addend))
+    if !isAarch64LocalRodata(r.kind) && r.target < syms.length {
+      let raw = Bytes.asSlice(&syms[r.target])
+      if sameBytes(raw, selfSym) {
+        h = Hash.combine(h, 0x5E1F5E1F)
+      } else {
+        let targetIdx = findAarch64Symbol(functions, symLookup, raw)
+        let resolved = if targetIdx != usize.MAX { Bytes.asSlice(&functions[canonical[targetIdx]].symbol) } else { raw }
+        h = Hash.combine(h, InternIndex.hashBytes(3, resolved))
+      }
+    }
+    at = at + usize.ONE
+  }
+  let locs = List<u64>.asSlice(&f.locations)
+  h = Hash.combine(h, usize.toU64(locs.length))
+  at = usize.ZERO
+  while at < locs.length {
+    h = Hash.combine(h, locs[at])
+    at = at + usize.ONE
+  }
+  return h
+}
+
+fn aarch64ExactMatch(
+  functions: &[AArch64Function],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  left: usize,
+  right: usize,
+) -> bool {
+  let a = &functions[left]
+  let b = &functions[right]
+  if !sameBytes(Bytes.asSlice(&a.code), Bytes.asSlice(&b.code)) { return false }
+  if !sameBytes(Bytes.asSlice(&a.rodata), Bytes.asSlice(&b.rodata)) { return false }
+  if a.unwind.hasFramePointer != b.unwind.hasFramePointer
+    || a.unwind.prologueEnd != b.unwind.prologueEnd
+    || a.unwind.savesEnd != b.unwind.savesEnd
+    || a.unwind.savedGpMask != b.unwind.savedGpMask
+    || a.unwind.savedFpMask != b.unwind.savedFpMask
+    || a.unwind.frameBytes != b.unwind.frameBytes {
+    return false
+  }
+  let jumpsA = List<AArch64RodataJump>.asSlice(&a.rodataJumps)
+  let jumpsB = List<AArch64RodataJump>.asSlice(&b.rodataJumps)
+  if jumpsA.length != jumpsB.length { return false }
+  let mut at = usize.ZERO
+  while at < jumpsA.length {
+    if jumpsA[at].rodataOffset != jumpsB[at].rodataOffset
+      || jumpsA[at].tableOffset != jumpsB[at].tableOffset
+      || jumpsA[at].targetCodeOffset != jumpsB[at].targetCodeOffset {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  let relsA = List<AArch64Relocation>.asSlice(&a.relocations)
+  let relsB = List<AArch64Relocation>.asSlice(&b.relocations)
+  if relsA.length != relsB.length { return false }
+  let symsA = List<Bytes>.asSlice(&a.symbols)
+  let symsB = List<Bytes>.asSlice(&b.symbols)
+  let selfA = Bytes.asSlice(&a.symbol)
+  let selfB = Bytes.asSlice(&b.symbol)
+  at = usize.ZERO
+  while at < relsA.length {
+    let ra = relsA[at]
+    let rb = relsB[at]
+    if ra.offset != rb.offset || aarch64RelocKindTag(ra.kind) != aarch64RelocKindTag(rb.kind) || ra.addend != rb.addend {
+      return false
+    }
+    if !isAarch64LocalRodata(ra.kind) {
+      if ra.target >= symsA.length || rb.target >= symsB.length { return false }
+      let rawA = Bytes.asSlice(&symsA[ra.target])
+      let rawB = Bytes.asSlice(&symsB[rb.target])
+      let isSelfA = sameBytes(rawA, selfA)
+      let isSelfB = sameBytes(rawB, selfB)
+      if isSelfA != isSelfB { return false }
+      if !isSelfA {
+        let idxA = findAarch64Symbol(functions, symLookup, rawA)
+        let idxB = findAarch64Symbol(functions, symLookup, rawB)
+        let nameA = if idxA != usize.MAX { Bytes.asSlice(&functions[canonical[idxA]].symbol) } else { rawA }
+        let nameB = if idxB != usize.MAX { Bytes.asSlice(&functions[canonical[idxB]].symbol) } else { rawB }
+        if !sameBytes(nameA, nameB) { return false }
+      }
+    }
+    at = at + usize.ONE
+  }
+  let locsA = List<u64>.asSlice(&a.locations)
+  let locsB = List<u64>.asSlice(&b.locations)
+  if locsA.length != locsB.length { return false }
+  at = usize.ZERO
+  while at < locsA.length {
+    if locsA[at] != locsB[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// Folds identical content-named, address-insignificant AArch64 Mach-O functions in `fragment`
+/// and rewrites all symbol references in surviving functions and static data objects to canonical
+/// representatives. Functions listed in `addressSignificant` are never folded.
+pub effect fn foldAArch64Fragment(
+  fragment: &mut AArch64Fragment,
+  addressSignificant: &AddressSignificance,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let count = List<AArch64Function>.length(&fragment.functions)
+  if count < 2 { return usize.ZERO }
+  let mut symLookup = InternIndex.make()
+  let mut canonical = List<usize>.make()
+  let mut kept = List<bool>.make()
+  let mut eligible = List<bool>.make()
+  run List<usize>.reserveExact(&mut canonical, count)
+  run List<bool>.appendRepeated(&mut kept, true, count)
+  run List<bool>.reserveExact(&mut eligible, count)
+  let funcs = List<AArch64Function>.asSlice(&fragment.functions)
+  let mut at = usize.ZERO
+  while at < count {
+    let f = &funcs[at]
+    let sym = Bytes.asSlice(&f.symbol)
+    run InternIndex.record(&mut symLookup, InternIndex.hashBytes(0, sym))
+    run List<usize>.append(&mut canonical, at)
+    let ok = Bitcode.isContentSymbol(sym)
+      && Bytes.length(&f.exported) == usize.ZERO
+      && !addressSignificant.contains(sym)
+    run List<bool>.append(&mut eligible, ok)
+    at = at + usize.ONE
+  }
+  let mut totalFolded = usize.ZERO
+  let mut round = usize.ZERO
+  while round < 8 {
+    let mut merged = usize.ZERO
+    let mut bucket = InternIndex.make()
+    let mut bucketItems = List<usize>.make()
+    at = usize.ZERO
+    while at < count {
+      if List<bool>.get(&kept, at) && List<bool>.get(&eligible, at) {
+        let h = aarch64RoundHash(funcs, &symLookup, List<usize>.asSlice(&canonical), at)
+        let mut matched = usize.MAX
+        let mut probe = InternIndex.first(&bucket, h)
+        let cands = List<usize>.asSlice(&bucketItems)
+        while probe != usize.MAX {
+          let cand = cands[probe]
+          if aarch64ExactMatch(funcs, &symLookup, List<usize>.asSlice(&canonical), cand, at) {
+            matched = cand
+            break
+          }
+          probe = InternIndex.after(&bucket, probe)
+        }
+        if matched != usize.MAX {
+          let target = List<usize>.get(&canonical, matched)
+          List<usize>.set(&mut canonical, at, target)
+          List<bool>.set(&mut kept, at, false)
+          merged = merged + usize.ONE
+          totalFolded = totalFolded + usize.ONE
+        } else {
+          run InternIndex.record(&mut bucket, h)
+          run List<usize>.append(&mut bucketItems, at)
+        }
+      }
+      at = at + usize.ONE
+    }
+    if merged == usize.ZERO { break }
+    at = usize.ZERO
+    while at < count {
+      let mut root = List<usize>.get(&canonical, at)
+      while root != List<usize>.get(&canonical, root) {
+        root = List<usize>.get(&canonical, root)
+      }
+      List<usize>.set(&mut canonical, at, root)
+      at = at + usize.ONE
+    }
+    round = round + usize.ONE
+  }
+  if totalFolded == usize.ZERO { return usize.ZERO }
+  let mut aliasFrom = List<Bytes>.make()
+  let mut aliasTo = List<Bytes>.make()
+  let mut aliasLookup = InternIndex.make()
+  at = usize.ZERO
+  while at < count {
+    if !List<bool>.get(&kept, at) {
+      let from = Bytes.asSlice(&funcs[at].symbol)
+      let to = Bytes.asSlice(&funcs[List<usize>.get(&canonical, at)].symbol)
+      run InternIndex.record(&mut aliasLookup, InternIndex.hashBytes(0, from))
+      run List<Bytes>.append(&mut aliasFrom, run Bytes.copy(from))
+      run List<Bytes>.append(&mut aliasTo, run Bytes.copy(to))
+    }
+    at = at + usize.ONE
+  }
+  drop funcs
+  let fold = FoldResult {
+    kept: List<bool>.make(),
+    aliasFrom: move aliasFrom,
+    aliasTo: move aliasTo,
+    aliasLookup: move aliasLookup,
+    foldedCount: totalFolded,
+  }
+  let oldFunctions = Intrinsic.replace(fragment.functions, List<AArch64Function>.make())
+  let mut keptFunctions = List<AArch64Function>.make()
+  run List<AArch64Function>.reserveExact(&mut keptFunctions, count - totalFolded)
+  let mut oldList = move oldFunctions
+  let mut reversed = List<AArch64Function>.make()
+  while let Option<AArch64Function>.Some {value} = List<AArch64Function>.pop(&mut oldList) {
+    run List<AArch64Function>.append(&mut reversed, move value)
+  }
+  at = usize.ZERO
+  while let Option<AArch64Function>.Some {value} = List<AArch64Function>.pop(&mut reversed) {
+    if List<bool>.get(&kept, at) {
+      let mut func = move value
+      let mut syms = List<Bytes>.asMutSlice(&mut func.symbols)
+      let mut si = usize.ZERO
+      while si < syms.length {
+        let mut replacement = Option<Bytes>.none()
+        let raw = Bytes.asSlice(&syms[si])
+        let resolved = fold.resolve(raw)
+        if !sameBytes(raw, resolved) {
+          replacement = Option<Bytes>.some(run Bytes.copy(resolved))
+        }
+        if let Option<Bytes>.Some {value: next} = move replacement {
+          syms[si] = move next
+        }
+        si = si + usize.ONE
+      }
+      drop syms
+      run List<AArch64Function>.append(&mut keptFunctions, move func)
+    }
+    at = at + usize.ONE
+  }
+  fragment.functions = move keptFunctions
+  let mut objs = List<AArch64ObjectEntry>.asMutSlice(&mut fragment.objects)
+  let mut oi = usize.ZERO
+  while oi < objs.length {
+    let mut ptrs = List<AArch64Pointer>.asMutSlice(&mut objs[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < ptrs.length {
+      let mut replacement = Option<Bytes>.none()
+      let raw = Bytes.asSlice(&ptrs[pi].symbol)
+      let resolved = fold.resolve(raw)
+      if !sameBytes(raw, resolved) {
+        replacement = Option<Bytes>.some(run Bytes.copy(resolved))
+      }
+      if let Option<Bytes>.Some {value: next} = move replacement {
+        ptrs[pi].symbol = move next
+      }
+      pi = pi + usize.ONE
+    }
+    oi = oi + usize.ONE
+  }
+  return totalFolded
+}
+
+// ============================================================================
+// 4. WebAssembly Fragment Transitive ICF (§6.2 item 11)
+// ============================================================================
+
+fn wasmRelocKindTag(kind: WasmRelocationKind) -> u64 {
+  return match kind {
+    WasmRelocationKind.Call => 0
+    WasmRelocationKind.Signature => 1
+    WasmRelocationKind.Address => 2
+    WasmRelocationKind.WideAddress => 3
+    WasmRelocationKind.MemoryOffset => 4
+  }
+}
+
+fn findWasmSymbol(functions: &[WasmFunction], symLookup: &InternIndex, name: &[u8]) -> usize {
+  let mut probe = InternIndex.first(symLookup, InternIndex.hashBytes(0, name))
+  while probe != usize.MAX {
+    if sameBytes(Bytes.asSlice(&functions[probe].body.symbol), name) {
+      return probe
+    }
+    probe = InternIndex.after(symLookup, probe)
+  }
+  return usize.MAX
+}
+
+fn wasmRoundHash(
+  functions: &[WasmFunction],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  index: usize,
+) -> u64 {
+  let b = &functions[index].body
+  let selfSym = Bytes.asSlice(&b.symbol)
+  let sigs = List<Bytes>.asSlice(&b.signatures)
+  let mut h = InternIndex.hashBytes(0, Bytes.asSlice(&b.entry))
+  if b.signature < sigs.length {
+    h = InternIndex.hashBytes(h, Bytes.asSlice(&sigs[b.signature]))
+  }
+  let relocs = List<WasmRelocation>.asSlice(&b.relocations)
+  let syms = List<Bytes>.asSlice(&b.symbols)
+  h = Hash.combine(h, usize.toU64(relocs.length))
+  let mut at = usize.ZERO
+  while at < relocs.length {
+    let r = relocs[at]
+    h = Hash.combine(h, usize.toU64(r.offset))
+    h = Hash.combine(h, wasmRelocKindTag(r.kind))
+    h = Hash.combine(h, r.addend)
+    if r.kind == WasmRelocationKind.Signature {
+      if r.target < sigs.length {
+        h = InternIndex.hashBytes(h, Bytes.asSlice(&sigs[r.target]))
+      }
+    } else if r.target < syms.length {
+      let raw = Bytes.asSlice(&syms[r.target])
+      if sameBytes(raw, selfSym) {
+        h = Hash.combine(h, 0x5E1F5E1F)
+      } else {
+        let targetIdx = findWasmSymbol(functions, symLookup, raw)
+        let resolved = if targetIdx != usize.MAX { Bytes.asSlice(&functions[canonical[targetIdx]].body.symbol) } else { raw }
+        h = Hash.combine(h, InternIndex.hashBytes(3, resolved))
+      }
+    }
+    at = at + usize.ONE
+  }
+  let locs = List<u64>.asSlice(&b.locations)
+  h = Hash.combine(h, usize.toU64(locs.length))
+  at = usize.ZERO
+  while at < locs.length {
+    h = Hash.combine(h, locs[at])
+    at = at + usize.ONE
+  }
+  return h
+}
+
+fn wasmExactMatch(
+  functions: &[WasmFunction],
+  symLookup: &InternIndex,
+  canonical: &[usize],
+  left: usize,
+  right: usize,
+) -> bool {
+  let a = &functions[left].body
+  let b = &functions[right].body
+  if !sameBytes(Bytes.asSlice(&a.entry), Bytes.asSlice(&b.entry)) { return false }
+  let sigsA = List<Bytes>.asSlice(&a.signatures)
+  let sigsB = List<Bytes>.asSlice(&b.signatures)
+  if a.signature >= sigsA.length || b.signature >= sigsB.length { return false }
+  if !sameBytes(Bytes.asSlice(&sigsA[a.signature]), Bytes.asSlice(&sigsB[b.signature])) { return false }
+  let relsA = List<WasmRelocation>.asSlice(&a.relocations)
+  let relsB = List<WasmRelocation>.asSlice(&b.relocations)
+  if relsA.length != relsB.length { return false }
+  let symsA = List<Bytes>.asSlice(&a.symbols)
+  let symsB = List<Bytes>.asSlice(&b.symbols)
+  let selfA = Bytes.asSlice(&a.symbol)
+  let selfB = Bytes.asSlice(&b.symbol)
+  let mut at = usize.ZERO
+  while at < relsA.length {
+    let ra = relsA[at]
+    let rb = relsB[at]
+    if ra.offset != rb.offset || wasmRelocKindTag(ra.kind) != wasmRelocKindTag(rb.kind) || ra.addend != rb.addend {
+      return false
+    }
+    if ra.kind == WasmRelocationKind.Signature {
+      if ra.target >= sigsA.length || rb.target >= sigsB.length { return false }
+      if !sameBytes(Bytes.asSlice(&sigsA[ra.target]), Bytes.asSlice(&sigsB[rb.target])) { return false }
+    } else {
+      if ra.target >= symsA.length || rb.target >= symsB.length { return false }
+      let rawA = Bytes.asSlice(&symsA[ra.target])
+      let rawB = Bytes.asSlice(&symsB[rb.target])
+      let isSelfA = sameBytes(rawA, selfA)
+      let isSelfB = sameBytes(rawB, selfB)
+      if isSelfA != isSelfB { return false }
+      if !isSelfA {
+        let idxA = findWasmSymbol(functions, symLookup, rawA)
+        let idxB = findWasmSymbol(functions, symLookup, rawB)
+        let nameA = if idxA != usize.MAX { Bytes.asSlice(&functions[canonical[idxA]].body.symbol) } else { rawA }
+        let nameB = if idxB != usize.MAX { Bytes.asSlice(&functions[canonical[idxB]].body.symbol) } else { rawB }
+        if !sameBytes(nameA, nameB) { return false }
+      }
+    }
+    at = at + usize.ONE
+  }
+  let locsA = List<u64>.asSlice(&a.locations)
+  let locsB = List<u64>.asSlice(&b.locations)
+  if locsA.length != locsB.length { return false }
+  at = usize.ZERO
+  while at < locsA.length {
+    if locsA[at] != locsB[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// Folds identical content-named, address-insignificant WebAssembly functions in `fragment` and
+/// rewrites all symbol references in surviving bodies and static data objects to canonical
+/// representatives. Functions listed in `addressSignificant` are never folded.
+pub effect fn foldWasmFragment(
+  fragment: &mut WasmFragment,
+  addressSignificant: &AddressSignificance,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let count = List<WasmFunction>.length(&fragment.functions)
+  if count < 2 { return usize.ZERO }
+  let mut symLookup = InternIndex.make()
+  let mut canonical = List<usize>.make()
+  let mut kept = List<bool>.make()
+  let mut eligible = List<bool>.make()
+  run List<usize>.reserveExact(&mut canonical, count)
+  run List<bool>.appendRepeated(&mut kept, true, count)
+  run List<bool>.reserveExact(&mut eligible, count)
+  let funcs = List<WasmFunction>.asSlice(&fragment.functions)
+  let mut at = usize.ZERO
+  while at < count {
+    let f = &funcs[at]
+    let sym = Bytes.asSlice(&f.body.symbol)
+    run InternIndex.record(&mut symLookup, InternIndex.hashBytes(0, sym))
+    run List<usize>.append(&mut canonical, at)
+    let ok = Bitcode.isContentSymbol(sym)
+      && Bytes.length(&f.exported) == usize.ZERO
+      && !addressSignificant.contains(sym)
+    run List<bool>.append(&mut eligible, ok)
+    at = at + usize.ONE
+  }
+  let mut totalFolded = usize.ZERO
+  let mut round = usize.ZERO
+  while round < 8 {
+    let mut merged = usize.ZERO
+    let mut bucket = InternIndex.make()
+    let mut bucketItems = List<usize>.make()
+    at = usize.ZERO
+    while at < count {
+      if List<bool>.get(&kept, at) && List<bool>.get(&eligible, at) {
+        let h = wasmRoundHash(funcs, &symLookup, List<usize>.asSlice(&canonical), at)
+        let mut matched = usize.MAX
+        let mut probe = InternIndex.first(&bucket, h)
+        let cands = List<usize>.asSlice(&bucketItems)
+        while probe != usize.MAX {
+          let cand = cands[probe]
+          if wasmExactMatch(funcs, &symLookup, List<usize>.asSlice(&canonical), cand, at) {
+            matched = cand
+            break
+          }
+          probe = InternIndex.after(&bucket, probe)
+        }
+        if matched != usize.MAX {
+          let target = List<usize>.get(&canonical, matched)
+          List<usize>.set(&mut canonical, at, target)
+          List<bool>.set(&mut kept, at, false)
+          merged = merged + usize.ONE
+          totalFolded = totalFolded + usize.ONE
+        } else {
+          run InternIndex.record(&mut bucket, h)
+          run List<usize>.append(&mut bucketItems, at)
+        }
+      }
+      at = at + usize.ONE
+    }
+    if merged == usize.ZERO { break }
+    at = usize.ZERO
+    while at < count {
+      let mut root = List<usize>.get(&canonical, at)
+      while root != List<usize>.get(&canonical, root) {
+        root = List<usize>.get(&canonical, root)
+      }
+      List<usize>.set(&mut canonical, at, root)
+      at = at + usize.ONE
+    }
+    round = round + usize.ONE
+  }
+  if totalFolded == usize.ZERO { return usize.ZERO }
+  let mut aliasFrom = List<Bytes>.make()
+  let mut aliasTo = List<Bytes>.make()
+  let mut aliasLookup = InternIndex.make()
+  at = usize.ZERO
+  while at < count {
+    if !List<bool>.get(&kept, at) {
+      let from = Bytes.asSlice(&funcs[at].body.symbol)
+      let to = Bytes.asSlice(&funcs[List<usize>.get(&canonical, at)].body.symbol)
+      run InternIndex.record(&mut aliasLookup, InternIndex.hashBytes(0, from))
+      run List<Bytes>.append(&mut aliasFrom, run Bytes.copy(from))
+      run List<Bytes>.append(&mut aliasTo, run Bytes.copy(to))
+    }
+    at = at + usize.ONE
+  }
+  drop funcs
+  let fold = FoldResult {
+    kept: List<bool>.make(),
+    aliasFrom: move aliasFrom,
+    aliasTo: move aliasTo,
+    aliasLookup: move aliasLookup,
+    foldedCount: totalFolded,
+  }
+  let oldFunctions = Intrinsic.replace(fragment.functions, List<WasmFunction>.make())
+  let mut keptFunctions = List<WasmFunction>.make()
+  run List<WasmFunction>.reserveExact(&mut keptFunctions, count - totalFolded)
+  let mut oldList = move oldFunctions
+  let mut reversed = List<WasmFunction>.make()
+  while let Option<WasmFunction>.Some {value} = List<WasmFunction>.pop(&mut oldList) {
+    run List<WasmFunction>.append(&mut reversed, move value)
+  }
+  at = usize.ZERO
+  while let Option<WasmFunction>.Some {value} = List<WasmFunction>.pop(&mut reversed) {
+    if List<bool>.get(&kept, at) {
+      let mut func = move value
+      let mut syms = List<Bytes>.asMutSlice(&mut func.body.symbols)
+      let mut si = usize.ZERO
+      while si < syms.length {
+        let mut replacement = Option<Bytes>.none()
+        let raw = Bytes.asSlice(&syms[si])
+        let resolved = fold.resolve(raw)
+        if !sameBytes(raw, resolved) {
+          replacement = Option<Bytes>.some(run Bytes.copy(resolved))
+        }
+        if let Option<Bytes>.Some {value: next} = move replacement {
+          syms[si] = move next
+        }
+        si = si + usize.ONE
+      }
+      drop syms
+      run List<WasmFunction>.append(&mut keptFunctions, move func)
+    }
+    at = at + usize.ONE
+  }
+  fragment.functions = move keptFunctions
+  let mut objs = List<WasmObjectEntry>.asMutSlice(&mut fragment.objects)
+  let mut oi = usize.ZERO
+  while oi < objs.length {
+    let mut ptrs = List<WasmPointer>.asMutSlice(&mut objs[oi].pointers)
     let mut pi = usize.ZERO
     while pi < ptrs.length {
       let mut replacement = Option<Bytes>.none()

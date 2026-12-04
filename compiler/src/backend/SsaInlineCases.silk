@@ -1,0 +1,607 @@
+//! Unit and live-execution tests for `backend.SsaInline` (§6.2 item 10, §4.4 SCC/BodyCache digests,
+//! §6.4 trap-origin side-table remapping).
+
+import backend.AArch64Emit
+import backend.AArch64Object {
+  Fragment as AArch64Fragment,
+  Function as AArch64Function,
+  Unsupported as AArch64Unsupported,
+}
+import backend.SsaFunction {
+  AbiExtension,
+  Binary,
+  CallingConvention,
+  Exit,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import backend.SsaInline {
+  CalleeDecision,
+  DeclineReason,
+  InlineBudget,
+  InlineCandidate,
+  InlineHint,
+  InlinerDecisions,
+  TrapOrigin,
+  TrapOriginTable,
+  computeSsaDigest,
+  inlineModule,
+}
+import backend.SsaPipeline
+import backend.SsaPipeline {Level, Skipped}
+import backend.SsaVerification
+import backend.SsaVerification {Violation}
+import driver.DirectLink
+import driver.DirectLink {DirectLinkError, DirectLinkOptions}
+import semantic.Target {Id as TargetId}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.core.effect {Effect}
+import silk.core.option {Option}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process {ChildProcess, ProcessError}
+import silk.system.child_process_native {OsChildProcess}
+import silk.system.filesystem {FileError, FileSystem, Path}
+import silk.system.filesystem_native {OsFileSystem}
+import silk.testing.testing {AssertionError, Testing}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn countCalls(f: &SsaFunction) -> usize {
+  let mut n = usize.ZERO
+  let bc = f.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let insts = List<usize>.asSlice(&f.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      if let Operation.Call {..} = f.instruction(insts[i]).operation {
+        n = n + usize.ONE
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return n
+}
+
+fn countVolatileOps(f: &SsaFunction) -> usize {
+  let mut n = usize.ZERO
+  let bc = f.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let insts = List<usize>.asSlice(&f.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      if f.instruction(insts[i]).operation.isVolatile() {
+        n = n + usize.ONE
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return n
+}
+
+fn hasOpStackSaveRestore(f: &SsaFunction) -> bool {
+  let mut hasSave = false
+  let mut hasRestore = false
+  let bc = f.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let insts = List<usize>.asSlice(&f.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      match f.instruction(insts[i]).operation {
+        Operation.StackSave => { hasSave = true }
+        Operation.StackRestore => { hasRestore = true }
+        _ => {}
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return hasSave && hasRestore
+}
+
+fn findRead<'a>(dec: &'a InlinerDecisions, sym: &[u8]) -> Option<&'a CalleeDecision> {
+  let slice = List<CalleeDecision>.asSlice(&dec.reads)
+  let mut i = usize.ZERO
+  while i < slice.length {
+    if sameBytes(Bytes.asSlice(&slice[i].symbol), sym) {
+      return Option<&'a CalleeDecision>.some(&slice[i])
+    }
+    i = i + usize.ONE
+  }
+  return Option<&'a CalleeDecision>.none()
+}
+
+effect fn expectValid(f: &SsaFunction, msg: string<'static>) -> ()
+  ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let v = run SsaVerification.check(f)
+  run Testing.expect(!Option<Violation>.isSome(&v), msg)
+  return ()
+}
+
+// Helper: multi-return `abs_plus(x: i32) -> i32`: if x < 0 return -x; else return x + 10.
+effect fn buildAbsPlus(name: &[u8]) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(name, 64)
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  let i32k = Kind.integer(32)
+  let x = run f.argument(i32k)
+  f.setResult(i32k)
+  let bEntry = run f.newBlock()
+  let bNeg = run f.newBlock()
+  let bPos = run f.newBlock()
+  f.startBlock(bEntry)
+  let zero = run f.integer(32, 0)
+  let isNeg = run f.compare(Predicate.Slt, x, zero)
+  run f.branchIf(isNeg, bNeg, bPos)
+  f.startBlock(bNeg)
+  let neg = run f.binary(Binary.Sub, zero, x)
+  run f.ret(neg)
+  f.startBlock(bPos)
+  let ten = run f.integer(32, 10)
+  let added = run f.binary(Binary.Add, x, ten)
+  run f.ret(added)
+  run f.finish()
+  return move f
+}
+
+// Helper: simple leaf `add_const(x: i32) -> i32`: return x + k.
+effect fn buildAddConst(name: &[u8], k: u64, strict: bool) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(name, 64)
+  f.setStrictFloat(strict)
+  let i32k = Kind.integer(32)
+  let x = run f.argument(i32k)
+  f.setResult(i32k)
+  let b0 = run f.newBlock()
+  f.startBlock(b0)
+  let c = run f.integer(32, k)
+  let sum = run f.binary(Binary.Add, x, c)
+  run f.ret(sum)
+  run f.finish()
+  return move f
+}
+
+// ============================================================================
+// Test 1: Multi-return, stack-slot + volatile preservation, DynamicSlot bracket
+// ============================================================================
+
+effect fn runSplicingSlotsVolatileAndVlaChecks() -> ()
+  ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  // Callee with stack slot + volatile store/load.
+  let mut volCallee = run SsaFunction.make(b"vol_bounce", 64)
+  let i32k = Kind.integer(32)
+  let vx = run volCallee.argument(i32k)
+  volCallee.setResult(i32k)
+  let vb0 = run volCallee.newBlock()
+  volCallee.startBlock(vb0)
+  let slot = run volCallee.declareSlot(4, 4)
+  let addr = run volCallee.slotAddress(slot)
+  run volCallee.storeVolatile(vx, addr, 0, 4)
+  let reloaded = run volCallee.loadVolatile(i32k, addr, 0, 4)
+  let one = run volCallee.integer(32, 1)
+  let inc = run volCallee.binary(Binary.Add, reloaded, one)
+  run volCallee.ret(inc)
+  run volCallee.finish()
+
+  // Callee with DynamicSlot (VLA).
+  let mut vlaCallee = run SsaFunction.make(b"vla_use", 64)
+  let vn = run vlaCallee.argument(i32k)
+  vlaCallee.setResult(i32k)
+  let lb0 = run vlaCallee.newBlock()
+  vlaCallee.startBlock(lb0)
+  let bytes64 = run vlaCallee.word(32)
+  let dynPtr = run vlaCallee.dynamicSlot(bytes64, 16)
+  run vlaCallee.store(vn, dynPtr, 0, 4)
+  let outVal = run vlaCallee.load(i32k, dynPtr, 0, 4)
+  run vlaCallee.ret(outVal)
+  run vlaCallee.finish()
+
+  // Caller calling vol_bounce, abs_plus, and vla_use in sequence.
+  let mut caller = run SsaFunction.make(b"caller_mix", 64)
+  let cx = run caller.argument(i32k)
+  caller.setResult(i32k)
+  let cb0 = run caller.newBlock()
+  caller.startBlock(cb0)
+  let a1 = run caller.call(b"vol_bounce", &[cx], i32k)
+  let a2 = run caller.call(b"abs_plus", &[a1], i32k)
+  let a3 = run caller.call(b"vla_use", &[a2], i32k)
+  run caller.ret(a3)
+  run caller.finish()
+
+  let mut cands = List<InlineCandidate>.make()
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move volCallee, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: run buildAbsPlus(b"abs_plus"), hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move vlaCallee, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move caller, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+
+  let res = run inlineModule(&mut cands, InlineBudget.speed())
+  run Testing.expect(res.totalInlined == 3, "all three callees (volatile slot, multi-return, VLA) inline cleanly")
+
+  let slice = List<InlineCandidate>.asMutSlice(&mut cands)
+  run expectValid(&slice[3].function, "spliced caller passes SsaVerification")
+  run Testing.expect(countCalls(&slice[3].function) == usize.ZERO, "zero calls left in caller_mix")
+  run Testing.expect(slice[3].function.slotCount() == usize.ONE, "callee stack slot remapped into caller")
+  run Testing.expect(countVolatileOps(&slice[3].function) == 2, "volatile store and load preserved after splicing")
+  run Testing.expect(hasOpStackSaveRestore(&slice[3].function), "DynamicSlot callee bracketed by StackSave and StackRestore")
+
+  // Run full SsaPipeline at Level.Speed and confirm volatile accesses survive optimization!
+  run SsaPipeline.prepare(&mut slice[3].function, Level.Speed, &Skipped.none(), true, false)
+  run expectValid(&slice[3].function, "optimized inlined caller passes SsaVerification")
+  run Testing.expect(countVolatileOps(&slice[3].function) == 2, "volatile ops survive SsaPipeline.Speed after inlining")
+  return ()
+}
+
+// ============================================================================
+// Test 2: Cold-block skip, strictFloat mismatch, returns_twice guard, hints
+// ============================================================================
+
+effect fn runGuardsAndColdBlockChecks() -> ()
+  ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let i32k = Kind.integer(32)
+  let hot = run buildAddConst(b"hot_fn", 1, false)
+  let cold = run buildAddConst(b"cold_fn", 2, false)
+  let strictFn = run buildAddConst(b"strict_fn", 3, true)
+  let neverFn = run buildAddConst(b"never_fn", 4, false)
+
+  // Caller with a warm returning path and a cold trapping path.
+  let mut caller = run SsaFunction.make(b"cold_caller", 64)
+  let x = run caller.argument(i32k)
+  caller.setResult(i32k)
+  let b0 = run caller.newBlock()
+  let bWarm = run caller.newBlock()
+  let bCold = run caller.newBlock()
+  caller.startBlock(b0)
+  let zero = run caller.integer(32, 0)
+  let ok = run caller.compare(Predicate.Sgt, x, zero)
+  run caller.branchIf(ok, bWarm, bCold)
+  caller.startBlock(bWarm)
+  let r1 = run caller.call(b"hot_fn", &[x], i32k)
+  let r2 = run caller.call(b"strict_fn", &[r1], i32k)
+  let r3 = run caller.call(b"never_fn", &[r2], i32k)
+  run caller.ret(r3)
+  caller.startBlock(bCold)
+  drop run caller.call(b"cold_fn", &[x], i32k)
+  run caller.trap()
+  run caller.finish()
+
+  // Returns-twice caller calling hot_fn (must decline with ReturnsTwice).
+  let mut rtCaller = run SsaFunction.make(b"setjmp_caller", 64)
+  let rx = run rtCaller.argument(i32k)
+  rtCaller.setResult(i32k)
+  let rb0 = run rtCaller.newBlock()
+  rtCaller.startBlock(rb0)
+  let env = run rtCaller.null()
+  drop run rtCaller.callReturnsTwice(b"setjmp", &[env], i32k)
+  let rr = run rtCaller.call(b"hot_fn", &[rx], i32k)
+  run rtCaller.ret(rr)
+  run rtCaller.finish()
+
+  // Strict-float caller calling strict_fn (matching strictFloat -> MUST inline!).
+  let mut strictCaller = run SsaFunction.make(b"strict_caller", 64)
+  strictCaller.setStrictFloat(true)
+  let sx = run strictCaller.argument(i32k)
+  strictCaller.setResult(i32k)
+  let sb0 = run strictCaller.newBlock()
+  strictCaller.startBlock(sb0)
+  let sr = run strictCaller.call(b"strict_fn", &[sx], i32k)
+  run strictCaller.ret(sr)
+  run strictCaller.finish()
+
+  let mut cands = List<InlineCandidate>.make()
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move hot, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move cold, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move strictFn, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move neverFn, hint: InlineHint.Never, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move caller, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move rtCaller, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move strictCaller, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+
+  let res = run inlineModule(&mut cands, InlineBudget.speed())
+  let decs = List<InlinerDecisions>.asSlice(&res.decisions)
+  let slice = List<InlineCandidate>.asSlice(&cands)
+  run expectValid(&slice[4].function, "cold_caller valid")
+  run expectValid(&slice[5].function, "setjmp_caller valid")
+  run expectValid(&slice[6].function, "strict_caller valid")
+
+  // Verify cold_caller decisions: hot_fn inlined; cold_fn ColdBlock; strict_fn StrictFloatMismatch; never_fn HintNever.
+  let dCold = &decs[4]
+  run Testing.expect(dCold.inlinedCallCount == usize.ONE, "only hot_fn inlined in cold_caller")
+  let mut okHot = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(dCold, b"hot_fn") {
+    okHot = r.inlined && r.reason == DeclineReason.Inlined
+  }
+  run Testing.expect(okHot, "hot_fn recorded as Inlined")
+  let mut okCold = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(dCold, b"cold_fn") {
+    okCold = !r.inlined && r.reason == DeclineReason.ColdBlock
+  }
+  run Testing.expect(okCold, "cold_fn declined as ColdBlock")
+  let mut okStrict = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(dCold, b"strict_fn") {
+    okStrict = !r.inlined && r.reason == DeclineReason.StrictFloatMismatch
+  }
+  run Testing.expect(okStrict, "strict_fn declined as StrictFloatMismatch in non-strict caller")
+  let mut okNever = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(dCold, b"never_fn") {
+    okNever = !r.inlined && r.reason == DeclineReason.HintNever
+  }
+  run Testing.expect(okNever, "never_fn declined as HintNever")
+
+  // Verify setjmp_caller declined hot_fn with ReturnsTwice and recorded setjmp as NoDefinition.
+  let dRt = &decs[5]
+  run Testing.expect(dRt.inlinedCallCount == usize.ZERO, "setjmp_caller inlines nothing")
+  let mut okRt = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(dRt, b"hot_fn") {
+    okRt = !r.inlined && r.reason == DeclineReason.ReturnsTwice
+  }
+  run Testing.expect(okRt, "returns_twice caller declines inlining with ReturnsTwice")
+  let mut okUndef = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(dRt, b"setjmp") {
+    okUndef = !r.defined && r.reason == DeclineReason.NoDefinition && r.digest == 0
+  }
+  run Testing.expect(okUndef, "undefined external callee recorded with defined=false, digest=0")
+
+  // Verify computeSsaDigest changes whenever an internal callee constant changes (§4.4).
+  let dConstA = computeSsaDigest(&run buildAddConst(b"c_dig", 10, false))
+  let dConstB = computeSsaDigest(&run buildAddConst(b"c_dig", 11, false))
+  run Testing.expect(dConstA != dConstB, "computeSsaDigest distinguishes different internal constants (§4.4)")
+
+  // Verify strict_caller DID inline strict_fn when both have strictFloat == true.
+  run Testing.expect(decs[6].inlinedCallCount == usize.ONE && countCalls(&slice[6].function) == usize.ZERO, "matching strictFloat inlines cleanly")
+  return ()
+}
+
+// ============================================================================
+// Test 3: Tarjan SCC bottom-up digests (acyclic post-digest & cyclic pre-digest) + §6.4 traps
+// ============================================================================
+
+effect fn runSccDigestsAndTrapOriginsChecks() -> ()
+  ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let i32k = Kind.integer(32)
+
+  // Acyclic chain: leaf -> mid -> top (with a trap site inside leaf for §6.4 remapping!).
+  let mut leaf = run SsaFunction.make(b"checked_leaf", 64)
+  let lx = run leaf.argument(i32k)
+  leaf.setResult(i32k)
+  let lb0 = run leaf.newBlock()
+  let lbTrap = run leaf.newBlock()
+  let lbOk = run leaf.newBlock()
+  leaf.startBlock(lb0)
+  let lzero = run leaf.integer(32, 0)
+  let isZero = run leaf.compare(Predicate.Eq, lx, lzero)
+  run leaf.branchIf(isZero, lbTrap, lbOk)
+  leaf.locate(u64.shiftLeft(42, 24) | 7)
+  leaf.startBlock(lbTrap)
+  run leaf.trap()
+  leaf.startBlock(lbOk)
+  let lten = run leaf.integer(32, 10)
+  let lres = run leaf.binary(Binary.Add, lx, lten)
+  run leaf.ret(lres)
+  run leaf.finish()
+
+  let mut mid = run SsaFunction.make(b"mid_wrap", 64)
+  let mx = run mid.argument(i32k)
+  mid.setResult(i32k)
+  let mb0 = run mid.newBlock()
+  mid.startBlock(mb0)
+  mid.locate(u64.shiftLeft(70, 24) | 3)
+  let mr = run mid.call(b"checked_leaf", &[mx], i32k)
+  run mid.ret(mr)
+  run mid.finish()
+
+  let mut top = run SsaFunction.make(b"top_entry", 64)
+  let tx = run top.argument(i32k)
+  top.setResult(i32k)
+  let tb0 = run top.newBlock()
+  top.startBlock(tb0)
+  top.locate(u64.shiftLeft(100, 24) | 5)
+  let tr = run top.call(b"mid_wrap", &[tx], i32k)
+  run top.ret(tr)
+  run top.finish()
+
+  // Mutually recursive cycle: ping <-> pong.
+  let mut ping = run SsaFunction.make(b"ping", 64)
+  let px = run ping.argument(i32k)
+  ping.setResult(i32k)
+  let pb0 = run ping.newBlock()
+  let pbBase = run ping.newBlock()
+  let pbRec = run ping.newBlock()
+  ping.startBlock(pb0)
+  let pzero = run ping.integer(32, 0)
+  let pDone = run ping.compare(Predicate.Sle, px, pzero)
+  run ping.branchIf(pDone, pbBase, pbRec)
+  ping.startBlock(pbBase)
+  run ping.ret(pzero)
+  ping.startBlock(pbRec)
+  let pone = run ping.integer(32, 1)
+  let pnext = run ping.binary(Binary.Sub, px, pone)
+  let pret = run ping.call(b"pong", &[pnext], i32k)
+  run ping.ret(pret)
+  run ping.finish()
+
+  let mut pong = run SsaFunction.make(b"pong", 64)
+  let qx = run pong.argument(i32k)
+  pong.setResult(i32k)
+  let qb0 = run pong.newBlock()
+  let qbBase = run pong.newBlock()
+  let qbRec = run pong.newBlock()
+  pong.startBlock(qb0)
+  let qzero = run pong.integer(32, 0)
+  let qDone = run pong.compare(Predicate.Sle, qx, qzero)
+  run pong.branchIf(qDone, qbBase, qbRec)
+  pong.startBlock(qbBase)
+  run pong.ret(qzero)
+  pong.startBlock(qbRec)
+  let qone = run pong.integer(32, 1)
+  let qnext = run pong.binary(Binary.Sub, qx, qone)
+  let qret = run pong.call(b"ping", &[qnext], i32k)
+  run pong.ret(qret)
+  run pong.finish()
+
+  let mut cands = List<InlineCandidate>.make()
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move top, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move mid, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move leaf, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move ping, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move pong, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+
+  let res = run inlineModule(&mut cands, InlineBudget.speed())
+  let decs = List<InlinerDecisions>.asSlice(&res.decisions)
+  let slice = List<InlineCandidate>.asSlice(&cands)
+  run expectValid(&slice[0].function, "top_entry valid after transitive inlining")
+  run expectValid(&slice[1].function, "mid_wrap valid")
+  run expectValid(&slice[3].function, "ping valid after cyclic SCC inlining")
+  run expectValid(&slice[4].function, "pong valid after cyclic SCC inlining")
+
+  // Bottom-up SCC order: leaf < mid < top, and ping/pong share one cyclic SCC!
+  run Testing.expect(decs[2].sccId < decs[1].sccId && decs[1].sccId < decs[0].sccId, "Tarjan processes leaf -> mid -> top bottom-up")
+  run Testing.expect(!decs[0].inCycle && !decs[1].inCycle && !decs[2].inCycle, "acyclic functions marked inCycle=false")
+  run Testing.expect(decs[3].sccId == decs[4].sccId && decs[3].inCycle && decs[4].inCycle, "mutually recursive ping/pong share one cyclic SCC")
+
+  // §4.4 acyclic post-inlining digest check: top read mid's POST-inlining digest (which differs from mid's pre-digest!).
+  run Testing.expect(decs[1].postDigest != decs[1].preDigest, "mid's digest changed after inlining checked_leaf")
+  let mut topSawMidPost = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(&decs[0], b"mid_wrap") {
+    topSawMidPost = r.inlined && !r.sameScc && r.digest == decs[1].postDigest
+  }
+  run Testing.expect(topSawMidPost, "top_entry records mid_wrap's post-inlining SSA digest (§4.4)")
+
+  // §4.4 cyclic pre-inlining digest check: ping read pong's PRE-inlining digest!
+  let mut pingSawPongPre = false
+  if let Option<&CalleeDecision>.Some {value: r} = findRead(&decs[3], b"pong") {
+    pingSawPongPre = r.sameScc && r.digest == decs[4].preDigest
+  }
+  run Testing.expect(pingSawPongPre, "ping records pong's pre-inlining SSA digest inside shared SCC (§4.4)")
+
+  // §6.4 trap-origin side-table check: top_entry's inlined trap still names `checked_leaf` at line 42 col 7 with depth == 2!
+  let traps = List<TrapOrigin>.asSlice(&slice[0].trapOrigins.entries)
+  run Testing.expect(traps.length == usize.ONE, "top_entry preserves one remapped TrapOrigin entry")
+  let expectedPlace = u64.shiftLeft(42, 24) | 7
+  run Testing.expect(
+    sameBytes(Bytes.asSlice(&traps[0].originSymbol), b"checked_leaf")
+      && traps[0].originPlace == expectedPlace
+      && traps[0].depth == 2
+      && slice[0].function.block(traps[0].block).exit == Exit.Trap,
+    "remapped TrapOrigin names checked_leaf:42:7 at depth 2 and points to the live Exit.Trap block in top_entry (§6.4)",
+  )
+  return ()
+}
+
+// ============================================================================
+// Test 4: Live ARM64 execution after SsaInline + SsaPipeline(Level.Speed)
+// ============================================================================
+
+effect fn cleanupDir(path: &Path) -> () ? &mut FileSystem | &mut Allocator {
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(path))
+  return ()
+}
+
+effect fn linkAndRunExe(exePath: &Path, encoded: &[u8]) -> i32
+  ! DirectLinkError | FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let opts = DirectLinkOptions.forTarget(TargetId.Aarch64AppleDarwin)
+  let linked = run DirectLink.linkExecutable(TargetId.Aarch64AppleDarwin, encoded, opts)
+  run FileSystem.writeFile(exePath, Bytes.asSlice(&linked))
+  let chmodBin = run Path.make("/bin/chmod")
+  let mut chmodReq = run ChildProcess.request(&chmodBin)
+  run ChildProcess.addArgument(&mut chmodReq, "+x")
+  run ChildProcess.addArgumentBytes(&mut chmodReq, Path.rawBytes(exePath))
+  drop run ChildProcess.submit(&chmodReq)
+  let req = run ChildProcess.request(exePath)
+  let out = run ChildProcess.submit(&req)
+  return Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+}
+
+effect fn runLiveArm64InlinedExecution() -> ()
+  ! AArch64Unsupported | DirectLinkError | FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let i32k = Kind.integer(32)
+  let absPlus = run buildAbsPlus(b"abs_plus")
+
+  // sum_abs(a, b) = abs_plus(a) + abs_plus(b)
+  let mut sumAbs = run SsaFunction.make(b"sum_abs", 64)
+  sumAbs.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  let sa = run sumAbs.argument(i32k)
+  let sb = run sumAbs.argument(i32k)
+  sumAbs.setResult(i32k)
+  let sb0 = run sumAbs.newBlock()
+  sumAbs.startBlock(sb0)
+  let r1 = run sumAbs.call(b"abs_plus", &[sa], i32k)
+  let r2 = run sumAbs.call(b"abs_plus", &[sb], i32k)
+  let tot = run sumAbs.binary(Binary.Add, r1, r2)
+  run sumAbs.ret(tot)
+  run sumAbs.finish()
+
+  // main() = sum_abs(-7, 5) => 7 + (5 + 10) = 22
+  let mut mainFn = run SsaFunction.make(b"main", 64)
+  mainFn.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  mainFn.setResult(i32k)
+  let mb0 = run mainFn.newBlock()
+  mainFn.startBlock(mb0)
+  let neg7 = run mainFn.integer(32, u64.wrappingSubtract(0, 7))
+  let five = run mainFn.integer(32, 5)
+  let ans = run mainFn.call(b"sum_abs", &[neg7, five], i32k)
+  run mainFn.ret(ans)
+  run mainFn.finish()
+
+  let mut cands = List<InlineCandidate>.make()
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move absPlus, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move sumAbs, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+  run List<InlineCandidate>.append(&mut cands, InlineCandidate {function: move mainFn, hint: InlineHint.Default, trapOrigins: TrapOriginTable.empty()})
+
+  let res = run inlineModule(&mut cands, InlineBudget.speed())
+  run Testing.expect(res.totalInlined >= 3, "abs_plus and sum_abs transitively inlined into main")
+
+  let slice = List<InlineCandidate>.asMutSlice(&mut cands)
+  run Testing.expect(countCalls(&slice[2].function) == usize.ZERO, "main has zero remaining calls after transitive inlining")
+  run SsaPipeline.prepare(&mut slice[2].function, Level.Speed, &Skipped.none(), true, false)
+  run expectValid(&slice[2].function, "optimized main passes SsaVerification")
+
+  // Emit ONLY `main` (since every callee was inlined!) to AArch64 Mach-O, link, and execute live!
+  let emitted = run AArch64Emit.emit(&slice[2].function, b"main", b"main")
+  let mut frag = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut frag.functions, move emitted)
+  let encoded = run frag.encode()
+
+  let tmpParent = run Path.make("/private/tmp")
+  let tmpDir = run FileSystem.createTemporaryDirectory(&tmpParent, b"silk-ssa-inline-")
+  let exePath = run Path.join(&tmpDir, "inlined_main")
+  let exitCode = run Effect.ensuring(linkAndRunExe(&exePath, Bytes.asSlice(&encoded)), cleanupDir(&tmpDir))
+  run Testing.expect(exitCode == 22, "inlined + Level.Speed optimized main executes live on ARM64 with exit code 22")
+  return ()
+}
+
+effect fn runAll() -> ()
+  ! AArch64Unsupported | DirectLinkError | FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  run runSplicingSlotsVolatileAndVlaChecks()
+  run runGuardsAndColdBlockChecks()
+  run runSccDigestsAndTrapOriginsChecks()
+  let mut fs = run OsFileSystem.make("/")
+  let mut proc = OsChildProcess.make()
+  return run runLiveArm64InlinedExecution()
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+test effect fn ssaInlineCostModelGuardsSccTrapsAndLiveArm64() -> ()
+  ! AArch64Unsupported | DirectLinkError | FileError | ProcessError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runAll() |> Effect.provideMut<Allocator>(&mut allocator)
+}
