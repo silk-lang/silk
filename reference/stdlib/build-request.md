@@ -1502,6 +1502,16 @@ pub language: String
 
 The source language: c, cpp, objc, or objcpp.
 
+<a id="NativeSource.compiler"></a>
+
+### Field `compiler`
+
+```silk
+pub compiler: Option<String>
+```
+
+Optional explicit C compiler override (`silk` or `clang`). Omitted uses `silk` for C and `clang` for C++/Objective-C/Objective-C++.
+
 <a id="NativeSource.flags"></a>
 
 ### Field `flags`

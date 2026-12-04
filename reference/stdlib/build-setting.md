@@ -574,6 +574,14 @@ Native
 pub language: String
 ```
 
+<a id="Setting.Native.compiler"></a>
+
+#### Field `compiler`
+
+```silk
+pub compiler: Option<String>
+```
+
 <a id="Setting.Native.path"></a>
 
 #### Field `path`

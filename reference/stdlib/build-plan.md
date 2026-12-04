@@ -66,6 +66,14 @@ A native source file in the indicated language.
 pub language: string<'static>
 ```
 
+<a id="Operation.Compile.compiler"></a>
+
+#### Field `compiler`
+
+```silk
+pub compiler: Option<string<'static>>
+```
+
 <a id="Operation.Compile.source"></a>
 
 #### Field `source`
@@ -507,7 +515,37 @@ Adds the file produced by a standard step as a generated Silk module.
 pub static fn compileC(self: Self, source: Deferred<Path>) -> Self
 ```
 
-Compiles a deferred C file into the package's native inputs.
+Compiles a deferred C file into the package's native inputs using Silk's in-process C compiler.
+
+<a id="Plan.impl.compileCWithClang"></a>
+
+### Method `compileCWithClang`
+
+```silk
+pub static fn compileCWithClang(self: Self, source: Deferred<Path>) -> Self
+```
+
+Compiles a deferred C file explicitly with Clang instead of Silk's in-process C compiler.
+
+Use this per file for C sources that rely on non-standard extensions excluded from `silk cc`
+(such as GNU vector extensions or platform SEH/`<unwind.h>` helpers).
+
+<a id="Plan.impl.compileCWith"></a>
+
+### Method `compileCWith`
+
+```silk
+pub static fn compileCWith(
+    self: Self,
+    compiler: string<'static>,
+    source: Deferred<Path>,
+    flags: &'static [string<'static>],
+    include: &'static [Deferred<Path>],
+  ) -> Self
+```
+
+Compiles one C translation unit with an explicit compiler (`"silk"` or `"clang"`),
+per-file flags, and per-file include directories.
 
 <a id="Plan.impl.compileCpp"></a>
 
