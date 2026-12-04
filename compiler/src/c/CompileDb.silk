@@ -1,0 +1,620 @@
+//! `compile_commands.json` compilation database parser for `silk cc --project` (§4.5).
+//!
+//! # Details
+//!
+//! Parses standard LLVM/Clang JSON Compilation Database files (`compile_commands.json`) into a
+//! list of [`CompileEntry`] records. Each entry supports either an `"arguments"` JSON string array
+//! or a POSIX shell-quoted `"command"` string (with `"arguments"` taking precedence if both are
+//! present), together with `"directory"`, `"file"`, and optional `"output"`. Relative `"file"`
+//! and `"output"` paths can be resolved against `"directory"` via [`CompileDb.resolveFile`] and
+//! [`CompileDb.resolveOutput`].
+
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+
+const MAX_JSON_DEPTH: usize = 64
+
+/// One translation-unit compilation entry parsed from `compile_commands.json`.
+pub struct CompileEntry {
+  /// Working directory for the compiler invocation (`"directory"`).
+  pub directory: Bytes,
+  /// Main translation unit file path (`"file"`, absolute or relative to `directory`).
+  pub file: Bytes,
+  /// Optional output object file path (`"output"`).
+  pub output: Option<Bytes>,
+  /// Parsed compiler argv list (from `"arguments"` or tokenized `"command"`).
+  pub arguments: List<Bytes>,
+}
+
+/// Parse error produced while reading a `compile_commands.json` payload or `"command"` string.
+pub struct CompileDbError {
+  /// Zero-based byte offset in the input where parsing failed.
+  pub offset: usize,
+  /// Human-readable error message.
+  pub message: Bytes,
+}
+
+/// Namespace for loading and parsing `compile_commands.json` databases.
+pub struct CompileDb {}
+
+struct Cursor {
+  pos: usize,
+}
+
+effect fn dbError(offset: usize, message: &[u8]) -> never ! CompileDbError | OutOfMemoryError ? &mut Allocator {
+  fail CompileDbError {
+    offset: offset,
+    message: run Bytes.copy(message),
+  }
+}
+
+fn isJsonSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn skipWs(src: &[u8], cur: &mut Cursor) -> () {
+  while cur.pos < src.length && isJsonSpace(src[cur.pos]) {
+    cur.pos = cur.pos + usize.ONE
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn hexVal(b: u8) -> Option<u32> {
+  if b >= 48 && b <= 57 { return Option<u32>.some(u8.toU32(b - 48)) }
+  if b >= 65 && b <= 70 { return Option<u32>.some(u8.toU32(b - 55)) }
+  if b >= 97 && b <= 102 { return Option<u32>.some(u8.toU32(b - 87)) }
+  return Option<u32>.none()
+}
+
+effect fn parseHex4(src: &[u8], cur: &mut Cursor) -> u32 ! CompileDbError | OutOfMemoryError ? &mut Allocator {
+  if cur.pos + 4 > src.length {
+    return run dbError(cur.pos, b"truncated \\uXXXX escape in JSON string")
+  }
+  let mut val: u32 = 0
+  let mut i = usize.ZERO
+  while i < 4 {
+    let digit = match hexVal(src[cur.pos + i]) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => {
+        return run dbError(cur.pos + i, b"invalid hex digit in \\uXXXX escape")
+      }
+    }
+    val = u32.shiftLeft(val, 4) | digit
+    i = i + usize.ONE
+  }
+  cur.pos = cur.pos + 4
+  return val
+}
+
+effect fn appendUtf8(out: &mut Bytes, cp: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  if cp <= 0x7F {
+    let buf: [u8; 1] = [u32.wrappingToU8(cp)]
+    return run Bytes.append(&mut out.*, &buf)
+  }
+  if cp <= 0x7FF {
+    let buf: [u8; 2] = [
+      u32.wrappingToU8(0xC0 | u32.shiftRight(cp, 6)),
+      u32.wrappingToU8(0x80 | (cp & 0x3F)),
+    ]
+    return run Bytes.append(&mut out.*, &buf)
+  }
+  if cp <= 0xFFFF {
+    let buf: [u8; 3] = [
+      u32.wrappingToU8(0xE0 | u32.shiftRight(cp, 12)),
+      u32.wrappingToU8(0x80 | (u32.shiftRight(cp, 6) & 0x3F)),
+      u32.wrappingToU8(0x80 | (cp & 0x3F)),
+    ]
+    return run Bytes.append(&mut out.*, &buf)
+  }
+  let buf: [u8; 4] = [
+    u32.wrappingToU8(0xF0 | u32.shiftRight(cp, 18)),
+    u32.wrappingToU8(0x80 | (u32.shiftRight(cp, 12) & 0x3F)),
+    u32.wrappingToU8(0x80 | (u32.shiftRight(cp, 6) & 0x3F)),
+    u32.wrappingToU8(0x80 | (cp & 0x3F)),
+  ]
+  return run Bytes.append(&mut out.*, &buf)
+}
+
+effect fn parseString(src: &[u8], cur: &mut Cursor) -> Bytes ! CompileDbError | OutOfMemoryError ? &mut Allocator {
+  skipWs(src, &mut cur.*)
+  if cur.pos >= src.length || src[cur.pos] != 34 {
+    return run dbError(cur.pos, b"expected JSON string")
+  }
+  let startOff = cur.pos
+  cur.pos = cur.pos + usize.ONE
+  let mut out = Bytes.make()
+  let mut segStart = cur.pos
+  while cur.pos < src.length {
+    let b = src[cur.pos]
+    if b == 34 {
+      if cur.pos > segStart {
+        run Bytes.append(&mut out, Slice.view<u8>(src, segStart, cur.pos - segStart))
+      }
+      cur.pos = cur.pos + usize.ONE
+      return move out
+    }
+    if b < 0x20 {
+      return run dbError(cur.pos, b"unescaped control character in JSON string")
+    }
+    if b == 92 {
+      if cur.pos > segStart {
+        run Bytes.append(&mut out, Slice.view<u8>(src, segStart, cur.pos - segStart))
+      }
+      cur.pos = cur.pos + usize.ONE
+      if cur.pos >= src.length {
+        return run dbError(cur.pos, b"unterminated escape sequence in JSON string")
+      }
+      let esc = src[cur.pos]
+      cur.pos = cur.pos + usize.ONE
+      if esc == 34 { run Bytes.append(&mut out, b"\"") }
+      else if esc == 92 { run Bytes.append(&mut out, b"\\") }
+      else if esc == 47 { run Bytes.append(&mut out, b"/") }
+      else if esc == 98 { run Bytes.append(&mut out, &[8]) }
+      else if esc == 102 { run Bytes.append(&mut out, &[12]) }
+      else if esc == 110 { run Bytes.append(&mut out, &[10]) }
+      else if esc == 114 { run Bytes.append(&mut out, &[13]) }
+      else if esc == 116 { run Bytes.append(&mut out, &[9]) }
+      else if esc == 117 {
+        let mut cp = run parseHex4(src, &mut cur.*)
+        if cp >= 0xD800 && cp <= 0xDBFF {
+          if cur.pos + 2 <= src.length && src[cur.pos] == 92 && src[cur.pos + usize.ONE] == 117 {
+            cur.pos = cur.pos + 2
+            let lo = run parseHex4(src, &mut cur.*)
+            if lo < 0xDC00 || lo > 0xDFFF {
+              return run dbError(cur.pos, b"invalid low surrogate in JSON string")
+            }
+            cp = 0x10000 + u32.shiftLeft(cp - 0xD800, 10) + (lo - 0xDC00)
+          } else {
+            return run dbError(cur.pos, b"unpaired high surrogate in JSON string")
+          }
+        } else if cp >= 0xDC00 && cp <= 0xDFFF {
+          return run dbError(cur.pos, b"unpaired low surrogate in JSON string")
+        }
+        run appendUtf8(&mut out, cp)
+      } else {
+        return run dbError(cur.pos - usize.ONE, b"invalid escape character in JSON string")
+      }
+      segStart = cur.pos
+    } else {
+      cur.pos = cur.pos + usize.ONE
+    }
+  }
+  return run dbError(startOff, b"unterminated JSON string")
+}
+
+effect fn skipNumber(src: &[u8], cur: &mut Cursor) -> () ! CompileDbError | OutOfMemoryError ? &mut Allocator {
+  let start = cur.pos
+  if cur.pos < src.length && src[cur.pos] == 45 {
+    cur.pos = cur.pos + usize.ONE
+  }
+  if cur.pos >= src.length {
+    return run dbError(start, b"expected JSON number")
+  }
+  if src[cur.pos] == 48 {
+    cur.pos = cur.pos + usize.ONE
+  } else if src[cur.pos] >= 49 && src[cur.pos] <= 57 {
+    while cur.pos < src.length && src[cur.pos] >= 48 && src[cur.pos] <= 57 {
+      cur.pos = cur.pos + usize.ONE
+    }
+  } else {
+    return run dbError(cur.pos, b"invalid JSON number")
+  }
+  if cur.pos < src.length && src[cur.pos] == 46 {
+    cur.pos = cur.pos + usize.ONE
+    if cur.pos >= src.length || src[cur.pos] < 48 || src[cur.pos] > 57 {
+      return run dbError(cur.pos, b"invalid fractional JSON number")
+    }
+    while cur.pos < src.length && src[cur.pos] >= 48 && src[cur.pos] <= 57 {
+      cur.pos = cur.pos + usize.ONE
+    }
+  }
+  if cur.pos < src.length && (src[cur.pos] == 101 || src[cur.pos] == 69) {
+    cur.pos = cur.pos + usize.ONE
+    if cur.pos < src.length && (src[cur.pos] == 43 || src[cur.pos] == 45) {
+      cur.pos = cur.pos + usize.ONE
+    }
+    if cur.pos >= src.length || src[cur.pos] < 48 || src[cur.pos] > 57 {
+      return run dbError(cur.pos, b"invalid exponent in JSON number")
+    }
+    while cur.pos < src.length && src[cur.pos] >= 48 && src[cur.pos] <= 57 {
+      cur.pos = cur.pos + usize.ONE
+    }
+  }
+}
+
+effect fn expectKeyword(src: &[u8], cur: &mut Cursor, word: &[u8]) -> ()
+  ! CompileDbError | OutOfMemoryError
+  ? &mut Allocator {
+  if cur.pos + word.length > src.length
+    || !sameBytes(Slice.view<u8>(src, cur.pos, word.length), word) {
+    return run dbError(cur.pos, b"invalid JSON literal")
+  }
+  cur.pos = cur.pos + word.length
+}
+
+effect fn skipValue(src: &[u8], cur: &mut Cursor, depth: usize) -> ()
+  ! CompileDbError | OutOfMemoryError
+  ? &mut Allocator {
+  if depth > MAX_JSON_DEPTH {
+    return run dbError(cur.pos, b"JSON nesting depth limit exceeded")
+  }
+  skipWs(src, &mut cur.*)
+  if cur.pos >= src.length {
+    return run dbError(cur.pos, b"unexpected end of JSON value")
+  }
+  let b = src[cur.pos]
+  if b == 34 {
+    drop run parseString(src, &mut cur.*)
+    return ()
+  }
+  if b == 123 {
+    cur.pos = cur.pos + usize.ONE
+    skipWs(src, &mut cur.*)
+    if cur.pos < src.length && src[cur.pos] == 125 {
+      cur.pos = cur.pos + usize.ONE
+      return ()
+    }
+    while true {
+      drop run parseString(src, &mut cur.*)
+      skipWs(src, &mut cur.*)
+      if cur.pos >= src.length || src[cur.pos] != 58 {
+        return run dbError(cur.pos, b"expected ':' after JSON object key")
+      }
+      cur.pos = cur.pos + usize.ONE
+      run skipValue(src, &mut cur.*, depth + usize.ONE)
+      skipWs(src, &mut cur.*)
+      if cur.pos >= src.length {
+        return run dbError(cur.pos, b"unterminated JSON object")
+      }
+      if src[cur.pos] == 44 {
+        cur.pos = cur.pos + usize.ONE
+      } else if src[cur.pos] == 125 {
+        cur.pos = cur.pos + usize.ONE
+        return ()
+      } else {
+        return run dbError(cur.pos, b"expected ',' or '}' in JSON object")
+      }
+    }
+  }
+  if b == 91 {
+    cur.pos = cur.pos + usize.ONE
+    skipWs(src, &mut cur.*)
+    if cur.pos < src.length && src[cur.pos] == 93 {
+      cur.pos = cur.pos + usize.ONE
+      return ()
+    }
+    while true {
+      run skipValue(src, &mut cur.*, depth + usize.ONE)
+      skipWs(src, &mut cur.*)
+      if cur.pos >= src.length {
+        return run dbError(cur.pos, b"unterminated JSON array")
+      }
+      if src[cur.pos] == 44 {
+        cur.pos = cur.pos + usize.ONE
+      } else if src[cur.pos] == 93 {
+        cur.pos = cur.pos + usize.ONE
+        return ()
+      } else {
+        return run dbError(cur.pos, b"expected ',' or ']' in JSON array")
+      }
+    }
+  }
+  if b == 116 { return run expectKeyword(src, &mut cur.*, b"true") }
+  if b == 102 { return run expectKeyword(src, &mut cur.*, b"false") }
+  if b == 110 { return run expectKeyword(src, &mut cur.*, b"null") }
+  if b == 45 || (b >= 48 && b <= 57) {
+    return run skipNumber(src, &mut cur.*)
+  }
+  return run dbError(cur.pos, b"unexpected token in JSON")
+}
+
+effect fn parseStringArray(src: &[u8], cur: &mut Cursor) -> List<Bytes>
+  ! CompileDbError | OutOfMemoryError
+  ? &mut Allocator {
+  skipWs(src, &mut cur.*)
+  if cur.pos >= src.length || src[cur.pos] != 91 {
+    return run dbError(cur.pos, b"expected JSON array for \"arguments\"")
+  }
+  cur.pos = cur.pos + usize.ONE
+  let mut items = List<Bytes>.make()
+  skipWs(src, &mut cur.*)
+  if cur.pos < src.length && src[cur.pos] == 93 {
+    cur.pos = cur.pos + usize.ONE
+    return move items
+  }
+  while true {
+    let item = run parseString(src, &mut cur.*)
+    run List<Bytes>.append(&mut items, move item)
+    skipWs(src, &mut cur.*)
+    if cur.pos >= src.length {
+      return run dbError(cur.pos, b"unterminated \"arguments\" array")
+    }
+    if src[cur.pos] == 44 {
+      cur.pos = cur.pos + usize.ONE
+    } else if src[cur.pos] == 93 {
+      cur.pos = cur.pos + usize.ONE
+      return move items
+    } else {
+      return run dbError(cur.pos, b"expected ',' or ']' in \"arguments\" array")
+    }
+  }
+}
+
+effect fn parseEntryObject(src: &[u8], cur: &mut Cursor) -> CompileEntry
+  ! CompileDbError | OutOfMemoryError
+  ? &mut Allocator {
+  skipWs(src, &mut cur.*)
+  let objStart = cur.pos
+  if cur.pos >= src.length || src[cur.pos] != 123 {
+    return run dbError(cur.pos, b"expected JSON object for compile_commands entry")
+  }
+  cur.pos = cur.pos + usize.ONE
+
+  let mut hasDirectory = false
+  let mut directory = Bytes.make()
+  let mut hasFile = false
+  let mut file = Bytes.make()
+  let mut output = Option<Bytes>.none()
+  let mut hasArgs = false
+  let mut arguments = List<Bytes>.make()
+  let mut hasCommand = false
+  let mut command = Bytes.make()
+
+  skipWs(src, &mut cur.*)
+  if cur.pos < src.length && src[cur.pos] == 125 {
+    cur.pos = cur.pos + usize.ONE
+  } else {
+    while true {
+      let key = run parseString(src, &mut cur.*)
+      let keySlice = Bytes.asSlice(&key)
+      skipWs(src, &mut cur.*)
+      if cur.pos >= src.length || src[cur.pos] != 58 {
+        return run dbError(cur.pos, b"expected ':' after field name in compile_commands entry")
+      }
+      cur.pos = cur.pos + usize.ONE
+      if sameBytes(keySlice, b"directory") {
+        directory = run parseString(src, &mut cur.*)
+        hasDirectory = true
+      } else if sameBytes(keySlice, b"file") {
+        file = run parseString(src, &mut cur.*)
+        hasFile = true
+      } else if sameBytes(keySlice, b"output") {
+        output = Option<Bytes>.some(run parseString(src, &mut cur.*))
+      } else if sameBytes(keySlice, b"arguments") {
+        arguments = run parseStringArray(src, &mut cur.*)
+        hasArgs = true
+      } else if sameBytes(keySlice, b"command") {
+        command = run parseString(src, &mut cur.*)
+        hasCommand = true
+      } else {
+        run skipValue(src, &mut cur.*, usize.ONE)
+      }
+      skipWs(src, &mut cur.*)
+      if cur.pos >= src.length {
+        return run dbError(cur.pos, b"unterminated compile_commands entry object")
+      }
+      if src[cur.pos] == 44 {
+        cur.pos = cur.pos + usize.ONE
+      } else if src[cur.pos] == 125 {
+        cur.pos = cur.pos + usize.ONE
+        break
+      } else {
+        return run dbError(cur.pos, b"expected ',' or '}' in compile_commands entry")
+      }
+    }
+  }
+
+  if !hasDirectory {
+    return run dbError(objStart, b"compile_commands entry missing required \"directory\" field")
+  }
+  if !hasFile {
+    return run dbError(objStart, b"compile_commands entry missing required \"file\" field")
+  }
+  if !hasArgs {
+    if !hasCommand {
+      return run dbError(objStart, b"compile_commands entry missing \"arguments\" or \"command\"")
+    }
+    arguments = run CompileDb.splitCommand(Bytes.asSlice(&command))
+  }
+
+  return CompileEntry {
+    directory: move directory,
+    file: move file,
+    output: move output,
+    arguments: move arguments,
+  }
+}
+
+effect fn resolveAgainst(dirBytes: &[u8], target: &[u8]) -> Path ! FileError | OutOfMemoryError ? &mut Allocator {
+  if target.length > usize.ZERO && target[0] == 47 {
+    let root = run Path.root()
+    if target.length == usize.ONE {
+      return move root
+    }
+    return run Path.resolveBytes(&root, Slice.view<u8>(target, usize.ONE, target.length - usize.ONE))
+  }
+  let dir = if dirBytes.length > usize.ZERO && dirBytes[0] == 47 {
+    let root = run Path.root()
+    if dirBytes.length == usize.ONE {
+      move root
+    } else {
+      run Path.resolveBytes(&root, Slice.view<u8>(dirBytes, usize.ONE, dirBytes.length - usize.ONE))
+    }
+  } else {
+    run Path.fromBytes(dirBytes)
+  }
+  return run Path.resolveBytes(&dir, target)
+}
+
+impl CompileDb {
+  /// Splits a POSIX shell-quoted `"command"` string into an argv list.
+  ///
+  /// # Details
+  ///
+  /// Supports single quotes (`'...'`, literal), double quotes (`"..."`, unescaping `\"`, `\\`,
+  /// `\$`, `` \` ``, and `\<newline>`), unquoted backslash escapes, and concatenated quoted/unquoted
+  /// spans within a single argument (such as `-DFOO="bar baz"`).
+  pub effect fn splitCommand(command: &[u8]) -> List<Bytes>
+    ! CompileDbError | OutOfMemoryError
+    ? &mut Allocator {
+    let mut out = List<Bytes>.make()
+    let mut i = usize.ZERO
+    while i < command.length {
+      while i < command.length && isJsonSpace(command[i]) {
+        i = i + usize.ONE
+      }
+      if i >= command.length { break }
+      let mut tok = Bytes.make()
+      while i < command.length && !isJsonSpace(command[i]) {
+        let b = command[i]
+        if b == 39 {
+          // Single-quoted literal span.
+          let qStart = i
+          i = i + usize.ONE
+          let segStart = i
+          while i < command.length && command[i] != 39 {
+            i = i + usize.ONE
+          }
+          if i >= command.length {
+            return run dbError(qStart, b"unterminated single-quoted string in \"command\"")
+          }
+          if i > segStart {
+            run Bytes.append(&mut tok, Slice.view<u8>(command, segStart, i - segStart))
+          }
+          i = i + usize.ONE
+        } else if b == 34 {
+          // Double-quoted span with POSIX escapes.
+          let qStart = i
+          i = i + usize.ONE
+          let mut closed = false
+          while i < command.length {
+            let c = command[i]
+            if c == 34 {
+              i = i + usize.ONE
+              closed = true
+              break
+            }
+            if c == 92 {
+              i = i + usize.ONE
+              if i >= command.length {
+                return run dbError(qStart, b"unterminated escape in double-quoted \"command\"")
+              }
+              let next = command[i]
+              if next == 34 || next == 92 || next == 36 || next == 96 {
+                run Bytes.append(&mut tok, &[next])
+              } else if next == 10 {
+                // Line continuation: elide backslash-newline pair.
+              } else {
+                let pair: [u8; 2] = [92, next]
+                run Bytes.append(&mut tok, &pair)
+              }
+              i = i + usize.ONE
+            } else {
+              run Bytes.append(&mut tok, &[c])
+              i = i + usize.ONE
+            }
+          }
+          if !closed {
+            return run dbError(qStart, b"unterminated double-quoted string in \"command\"")
+          }
+        } else if b == 92 {
+          i = i + usize.ONE
+          if i < command.length {
+            if command[i] != 10 {
+              run Bytes.append(&mut tok, &[command[i]])
+            }
+            i = i + usize.ONE
+          } else {
+            run Bytes.append(&mut tok, &[92])
+          }
+        } else {
+          run Bytes.append(&mut tok, &[b])
+          i = i + usize.ONE
+        }
+      }
+      run List<Bytes>.append(&mut out, move tok)
+    }
+    return move out
+  }
+
+  /// Parses raw `compile_commands.json` bytes into a list of [`CompileEntry`] records.
+  pub effect fn parse(json: &[u8]) -> List<CompileEntry>
+    ! CompileDbError | OutOfMemoryError
+    ? &mut Allocator {
+    let mut cur = Cursor { pos: usize.ZERO }
+    // Skip optional UTF-8 BOM.
+    if json.length >= 3 && json[0] == 0xEF && json[1] == 0xBB && json[2] == 0xBF {
+      cur.pos = 3
+    }
+    skipWs(json, &mut cur)
+    if cur.pos >= json.length || json[cur.pos] != 91 {
+      return run dbError(cur.pos, b"compile_commands.json must start with '['")
+    }
+    cur.pos = cur.pos + usize.ONE
+    let mut entries = List<CompileEntry>.make()
+    skipWs(json, &mut cur)
+    if cur.pos < json.length && json[cur.pos] == 93 {
+      cur.pos = cur.pos + usize.ONE
+    } else {
+      while true {
+        let entry = run parseEntryObject(json, &mut cur)
+        run List<CompileEntry>.append(&mut entries, move entry)
+        skipWs(json, &mut cur)
+        if cur.pos >= json.length {
+          return run dbError(cur.pos, b"unterminated top-level array in compile_commands.json")
+        }
+        if json[cur.pos] == 44 {
+          cur.pos = cur.pos + usize.ONE
+        } else if json[cur.pos] == 93 {
+          cur.pos = cur.pos + usize.ONE
+          break
+        } else {
+          return run dbError(cur.pos, b"expected ',' or ']' in compile_commands.json")
+        }
+      }
+    }
+    skipWs(json, &mut cur)
+    if cur.pos != json.length {
+      return run dbError(cur.pos, b"unexpected trailing tokens after compile_commands.json array")
+    }
+    return move entries
+  }
+
+  /// Reads and parses a `compile_commands.json` file from `path`.
+  pub effect fn load(path: &Path) -> List<CompileEntry>
+    ! CompileDbError | FileError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let raw = run FileSystem.readFile(path)
+    return run CompileDb.parse(Bytes.asSlice(&raw))
+  }
+
+  /// Resolves `entry.file` against `entry.directory` (handling both absolute and relative paths).
+  pub effect fn resolveFile(entry: &CompileEntry) -> Path ! FileError | OutOfMemoryError ? &mut Allocator {
+    return run resolveAgainst(Bytes.asSlice(&entry.directory), Bytes.asSlice(&entry.file))
+  }
+
+  /// Resolves `entry.output` against `entry.directory` when present.
+  pub effect fn resolveOutput(entry: &CompileEntry) -> Option<Path> ! FileError | OutOfMemoryError ? &mut Allocator {
+    return match &entry.output {
+      Option<Bytes>.Some { value } =>
+        Option<Path>.some(run resolveAgainst(Bytes.asSlice(&entry.directory), Bytes.asSlice(&value)))
+      Option<Bytes>.None => Option<Path>.none()
+    }
+  }
+}
