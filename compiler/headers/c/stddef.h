@@ -64,4 +64,11 @@ typedef typeof(nullptr) nullptr_t;
 #endif
 #endif
 
+#if defined(__STDC_WANT_LIB_EXT1__) && __STDC_WANT_LIB_EXT1__ >= 1
+#ifndef _RSIZE_T_DEFINED
+#define _RSIZE_T_DEFINED
+typedef size_t rsize_t;
+#endif
+#endif
+
 #endif /* _SILK_STDDEF_H */

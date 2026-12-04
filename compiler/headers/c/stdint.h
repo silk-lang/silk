@@ -174,4 +174,10 @@ __extension__ typedef __UINTMAX_TYPE__ uintmax_t;
 #define WINT_WIDTH __WINT_WIDTH__
 #endif
 
+#if defined(__STDC_WANT_LIB_EXT1__) && __STDC_WANT_LIB_EXT1__ >= 1
+#ifndef RSIZE_MAX
+#define RSIZE_MAX (SIZE_MAX >> 1)
+#endif
+#endif
+
 #endif /* _SILK_STDINT_H */
