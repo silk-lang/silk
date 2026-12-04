@@ -30,6 +30,7 @@ import c.Options { CcAction, CcBackend, CcLto, CcOptions, IncludeDir, IncludeDir
 import c.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
 import c.Predefs as Predefs { FeatureOverrideTable, PpMode }
 import c.Preprocessor as PP { PpSession, PreprocessedUnit, SearchPaths, SourceStore }
+import c.TargetLink as TL { LinkOutcome, TargetTools, WasiSysroot }
 import c.ReplayScript as Replay {
   EditKind,
   LinkMode,
@@ -61,9 +62,12 @@ import silk.num.u16
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
-import silk.system.child_process { ChildProcess }
+import silk.platform.native.host_input { NativeHostInput }
+import silk.system.child_process { ChildProcess, ProcessError }
 import silk.system.child_process_native { OsChildProcess }
 import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.host_input_native { OsHostInput }
 import silk.system.monotonic_clock { MonotonicClock }
 import silk.text.string { InvalidUtf8, String }
 
@@ -1218,6 +1222,9 @@ effect fn runPreprocessCommand(
   if opts.usePthread {
     run appendMacroDirective(&mut predefs, true, b"_REENTRANT=1")
   }
+  if LLVM.isWasi(resolvedTarget) {
+    run appendMacroDirective(&mut predefs, true, b"__wasm_exception_handling__=1")
+  }
   let macroSlice = List<MacroArg>.asSlice(&opts.macroArgs)
   let mut mi = usize.ZERO
   while mi < macroSlice.length {
@@ -1734,6 +1741,233 @@ fn llvmUnitsNeedAny(units: &[CompiledUnit], syms: &[&[u8]]) -> bool {
   return false
 }
 
+/// Whether any unit defines an exported `main` function (for cross-target entry/export selection).
+fn llvmUnitsDefineMain(units: &[CompiledUnit]) -> bool {
+  let mut ui = usize.ZERO
+  while ui < units.length {
+    let fns = List<LoweredFunction>.asSlice(&units[ui].opt.llvmFunctions)
+    let mut fi = usize.ZERO
+    while fi < fns.length {
+      if sameBytes(fns[fi].function.name(), b"main") && Bytes.length(&fns[fi].exported) > usize.ZERO {
+        return true
+      }
+      fi = fi + usize.ONE
+    }
+    ui = ui + usize.ONE
+  }
+  return false
+}
+
+effect fn makeOsHostInput() -> Result<OsHostInput, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let snapRes = run Effect.result(unsafe NativeHostInput.environmentSnapshot())
+  let snap = match move snapRes {
+    Result<NativeHostInput, HostInputError | OutOfMemoryError>.Success { value } => move value
+    Result<NativeHostInput, HostInputError | OutOfMemoryError>.Failure { error } => match move error {
+      HostInputError _ => { return Result<OsHostInput, Bytes>.failResult(run Bytes.copy(b"failed to capture host environment")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  return Result<OsHostInput, Bytes>.succeed(OsHostInput.make(move snap))
+}
+
+/// Discovers cross-target linker tools (`TargetLink`) while honoring `clangPath` when configured.
+effect fn discoverCrossTargetTools(clangPath: &[u8]) -> Result<TargetTools, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut hostInput = match move run makeOsHostInput() {
+    Result<OsHostInput, Bytes>.Success { value } => move value
+    Result<OsHostInput, Bytes>.Failure { error } => { return Result<TargetTools, Bytes>.failResult(move error) }
+  }
+  let discovered = run Effect.result(TL.discoverTools())
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let mut tools = match move discovered {
+    Result<TargetTools, FileError | HostInputError | OutOfMemoryError>.Success { value } => move value
+    Result<TargetTools, FileError | HostInputError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<TargetTools, Bytes>.failResult(run Bytes.copy(b"failed to discover target linker tools")) }
+      HostInputError _ => { return Result<TargetTools, Bytes>.failResult(run Bytes.copy(b"failed to read host environment for target linker tools")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if clangPath.length > usize.ZERO {
+    if let Result<Path, FileError | OutOfMemoryError>.Success { value: p } = move run Effect.result(Path.fromBytes(clangPath)) {
+      tools.clang = Option<Path>.some(move p)
+    }
+  }
+  return Result<TargetTools, Bytes>.succeed(move tools)
+}
+
+/// Adds discovered WASI sysroot include directories (`wasi-libc`) when compiling hosted WASI units
+/// without an explicit `--sysroot`.
+effect fn addWasiDefaultIncludes(
+  paths: &mut SearchPaths,
+  clangPath: &[u8],
+  workingDir: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let tools = match move run discoverCrossTargetTools(clangPath) {
+    Result<TargetTools, Bytes>.Success { value } => move value
+    Result<TargetTools, Bytes>.Failure { .. } => { return () }
+  }
+  let workDirBytes = run joinPath(workingDir, b".silk-wasi-sysroot")
+  let workDir = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&workDirBytes))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return () }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let mut hostInput = match move run makeOsHostInput() {
+    Result<OsHostInput, Bytes>.Success { value } => move value
+    Result<OsHostInput, Bytes>.Failure { .. } => { return () }
+  }
+  let sysRes = run Effect.result(TL.discoverWasiSysroot(&tools, &workDir))
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let optSys = match move sysRes {
+    Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Success { value } => move value
+    Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      FileError _ => { return () }
+      HostInputError _ => { return () }
+      ProcessError _ => { return () }
+    }
+  }
+  if let Option<WasiSysroot>.Some { value: sysroot } = move optSys {
+    let dirs = List<Bytes>.asSlice(&sysroot.includeDirs)
+    let mut i = usize.ZERO
+    while i < dirs.length {
+      run SearchPaths.addSystemDir(&mut paths.*, Bytes.asSlice(&dirs[i]))
+      i = i + usize.ONE
+    }
+  }
+  return ()
+}
+
+/// Links compiled LLVM objects for non-host targets through `c.TargetLink` (`lld-link`, `wasm-ld`,
+/// WASI `wasm-ld` + `wasi-libc` + SjLj, and `ld.lld`).
+effect fn linkCrossTargetExecutable(
+  target: &CTarget,
+  clangPath: &[u8],
+  objSlice: &[Path],
+  userInputs: &[NativeLinkInput],
+  anySjlj: bool,
+  hasMain: bool,
+  cacheDir: &Path,
+  outPath: &[u8],
+) -> Result<(), Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let tTools = match move run discoverCrossTargetTools(clangPath) {
+    Result<TargetTools, Bytes>.Success { value } => move value
+    Result<TargetTools, Bytes>.Failure { error } => { return Result<(), Bytes>.failResult(move error) }
+  }
+
+  let mut allObjs = List<Path>.make()
+  let mut oi = usize.ZERO
+  while oi < objSlice.length {
+    match move run Effect.result(Path.fromBytes(Path.rawBytes(&objSlice[oi]))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => { run List<Path>.append(&mut allObjs, move p) }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    oi = oi + usize.ONE
+  }
+  let mut ui = usize.ZERO
+  while ui < userInputs.length {
+    match &userInputs[ui] {
+      NativeLinkInput.Object { path, .. } => {
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value: p } = move run Effect.result(Path.fromBytes(Path.rawBytes(&path))) {
+          run List<Path>.append(&mut allObjs, move p)
+        }
+      }
+      NativeLinkInput.StaticArchive { path } => {
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value: p } = move run Effect.result(Path.fromBytes(Path.rawBytes(&path))) {
+          run List<Path>.append(&mut allObjs, move p)
+        }
+      }
+      _ => {}
+    }
+    ui = ui + usize.ONE
+  }
+
+  let outP = match move run Effect.result(Path.fromBytes(outPath)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid output path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let linkWorkDir = match move run Effect.result(Path.join(cacheDir, "target-link")) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid target-link work directory")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let allSlice = List<Path>.asSlice(&allObjs)
+  let tid = target.id()
+
+  let outcomeRes = if tid == TargetId.X8664PcWindowsMsvc {
+    run Effect.result(TL.linkWindowsPe(&tTools, allSlice, b"main", &linkWorkDir, &outP))
+  } else if tid == TargetId.Wasm32UnknownUnknown || tid == TargetId.Wasm64UnknownUnknown {
+    let isWasm64 = tid == TargetId.Wasm64UnknownUnknown
+    let mainExports: [&[u8]; 1] = [b"main"]
+    if hasMain {
+      run Effect.result(TL.linkWasmFreestanding(&tTools, allSlice, &mainExports, isWasm64, &outP))
+    } else {
+      run Effect.result(TL.linkWasmFreestanding(&tTools, allSlice, &[], isWasm64, &outP))
+    }
+  } else if tid == TargetId.Wasm32Wasip1 || tid == TargetId.Wasm32Wasip2 {
+    let mut hostInput = match move run makeOsHostInput() {
+      Result<OsHostInput, Bytes>.Success { value } => move value
+      Result<OsHostInput, Bytes>.Failure { error } => { return Result<(), Bytes>.failResult(move error) }
+    }
+    let sysRes = run Effect.result(TL.discoverWasiSysroot(&tTools, &linkWorkDir))
+      |> Effect.provideMut<HostInput>(&mut hostInput)
+    let optSys = match move sysRes {
+      Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Success { value } => move value
+      Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"failed to inspect WASI sysroot")) }
+        HostInputError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"failed to read host environment for WASI sysroot")) }
+        ProcessError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"failed to warm WASI sysroot")) }
+      }
+    }
+    let sysroot = match move optSys {
+      Option<WasiSysroot>.Some { value } => move value
+      Option<WasiSysroot>.None => {
+        return Result<(), Bytes>.failResult(run Bytes.copy(b"WASI sysroot (crt1-command.o / libc.a) not found"))
+      }
+    }
+    run Effect.result(TL.linkWasmWasi(&tTools, &sysroot, allSlice, anySjlj, &linkWorkDir, &outP))
+  } else if tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.Aarch64UnknownLinuxGnu {
+    let entry: &[u8] = if hasMain { b"main" } else { b"" }
+    run Effect.result(TL.linkElfObjects(&tTools, allSlice, tid, entry, &outP))
+  } else {
+    let mut msg = run Bytes.copy(b"linking executables for `")
+    run Bytes.append(&mut msg, LLVM.clangTriple(target))
+    run Bytes.append(&mut msg, b"` is not supported on this host; use -c to emit objects")
+    return Result<(), Bytes>.failResult(move msg)
+  }
+
+  let outcome = match move outcomeRes {
+    Result<LinkOutcome, FileError | ProcessError | OutOfMemoryError>.Success { value } => move value
+    Result<LinkOutcome, FileError | ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"filesystem error during cross-target link")) }
+      ProcessError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"linker process error during cross-target link")) }
+    }
+  }
+  if !outcome.ok {
+    return Result<(), Bytes>.failResult(move outcome.detail)
+  }
+  return Result<(), Bytes>.succeed(())
+}
+
 /// The per-unit `SLKF` fragments of `units` (consuming each unit's SSA). With `prefixed`, each
 /// unit's internal symbols are qualified (`__cc<index>_`) so the fragments merge into one module.
 effect fn emitLlvmFragments(
@@ -1748,7 +1982,7 @@ effect fn emitLlvmFragments(
   let mut out = List<Bytes>.make()
   let mut ui = usize.ZERO
   while ui < units.length {
-    let fns = run takeFunctions(&mut units[ui].opt.llvmFunctions)
+    let mut fns = run takeFunctions(&mut units[ui].opt.llvmFunctions)
     let objs = run takeObjects(&mut units[ui].opt.llvmObjects)
     let usesSjlj = LLVM.usesSetjmp(List<LoweredFunction>.asSlice(&fns))
     if LLVM.isWasm(target) && !LLVM.isWasi(target) && usesSjlj {
@@ -1756,7 +1990,42 @@ effect fn emitLlvmFragments(
         run Bytes.copy(b"setjmp/longjmp is not supported on freestanding wasm targets; target wasm32-wasip1 or wasm32-wasip2 for WASI SJLJ"),
       )
     }
-    run List<bool>.append(&mut sjlj.*, LLVM.isWasi(target) && usesSjlj)
+    let enableWasiSjlj = LLVM.isWasi(target) && usesSjlj
+    run List<bool>.append(&mut sjlj.*, enableWasiSjlj)
+    if LLVM.isWasi(target) {
+      let mut hasMain = false
+      let mut mainParamCount = usize.ZERO
+      let mut hasMainVoid = false
+      let fnsMut = List<LoweredFunction>.asMutSlice(&mut fns)
+      let mut fi = usize.ZERO
+      while fi < fnsMut.length {
+        if enableWasiSjlj {
+          fnsMut[fi].function.features = run Bytes.copy(b"+exception-handling")
+        }
+        let exp = Bytes.asSlice(&fnsMut[fi].exported)
+        if sameBytes(exp, b"main") {
+          hasMain = true
+          mainParamCount = List<u64>.length(&fnsMut[fi].function.arguments)
+        } else if sameBytes(exp, b"__main_void") {
+          hasMainVoid = true
+        }
+        fi = fi + usize.ONE
+      }
+      if hasMain && !hasMainVoid {
+        let addrBits = u32.toUsize(target.pointerLayout().size) * 8
+        let mut shim = run TL.buildWasiMainVoidShim(addrBits, mainParamCount)
+        if enableWasiSjlj {
+          shim.features = run Bytes.copy(b"+exception-handling")
+        }
+        run List<LoweredFunction>.append(
+          &mut fns,
+          LoweredFunction {
+            function: move shim,
+            exported: run Bytes.copy(b"__main_void"),
+          },
+        )
+      }
+    }
     let mut prefix = Bytes.make()
     if prefixed {
       run Bytes.append(&mut prefix, b"__cc")
@@ -1842,6 +2111,7 @@ effect fn runLlvmBackend(
     }
   }
 
+  let hasMain = llvmUnitsDefineMain(List<CompiledUnit>.asSlice(&units.*))
   let fullLto = isLink && opts.lto == CcLto.Full
   let thinLto = opts.lto == CcLto.Thin
   let mut sjlj = List<bool>.make()
@@ -2044,10 +2314,32 @@ effect fn runLlvmBackend(
   }
 
   if target.id() != TargetId.Aarch64AppleDarwin {
-    run Bytes.append(&mut errOut, b"silk cc: linking executables for `")
-    run Bytes.append(&mut errOut, LLVM.clangTriple(target))
-    run Bytes.append(&mut errOut, b"` goes through the target linker driver (TargetLink); use -c to emit objects\n")
-    return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    let mut anySjlj = false
+    let mut si = usize.ZERO
+    while si < sjljSlice.length {
+      if sjljSlice[si] { anySjlj = true }
+      si = si + usize.ONE
+    }
+    match move run linkCrossTargetExecutable(
+      target,
+      Bytes.asSlice(&build.tools.clang),
+      objSlice,
+      build.nativeLinkInputs,
+      anySjlj,
+      hasMain,
+      &cacheDir,
+      Bytes.asSlice(&outPath),
+    ) {
+      Result<(), Bytes>.Success { .. } => {
+        return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+      }
+      Result<(), Bytes>.Failure { error } => {
+        run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+    }
   }
 
   // Direct Mach-O link: the LLVM objects first, then the user's native inputs and libraries.
@@ -2175,6 +2467,9 @@ effect fn runCompileCommand(
       run SearchPaths.addSystemDir(&mut paths, Bytes.asSlice(&sysInc))
     } else {
       run CU.addDefaultSdkIncludeDirs(&mut paths, resolvedTarget, hosted)
+      if hosted && (resolvedTarget.id() == TargetId.Wasm32Wasip1 || resolvedTarget.id() == TargetId.Wasm32Wasip2) {
+        run addWasiDefaultIncludes(&mut paths, Bytes.asSlice(&tools.clang), workingDir)
+      }
     }
   }
 
@@ -2195,6 +2490,9 @@ effect fn runCompileCommand(
   }
   if opts.usePthread {
     run appendMacroDirective(&mut predefs, true, b"_REENTRANT=1")
+  }
+  if LLVM.isWasi(resolvedTarget) {
+    run appendMacroDirective(&mut predefs, true, b"__wasm_exception_handling__=1")
   }
   let macroSlice = List<MacroArg>.asSlice(&opts.macroArgs)
   let mut mi = usize.ZERO
