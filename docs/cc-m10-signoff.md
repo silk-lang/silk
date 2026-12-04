@@ -64,7 +64,7 @@ All checks run on the final integrated `experiment/cc` release compiler (`build/
 
 ## 5. §8.4 Real Hosted C Programs (Compiled & Tested at BOTH `-O0` Direct and `-O2` LLVM)
 
-All four real-world hosted C codebases compile cleanly with the final integrated `silk cc` binary and pass their full native test suites at both `-O0` (direct backend + `MachOIncremental`) and `-O2` (LLVM backend):
+All five real-world hosted C codebases compile cleanly with the final integrated `silk cc` binary and pass their full native test suites at both `-O0` (direct backend + `MachOIncremental`) and `-O2` (LLVM backend):
 
 | Project | `-O0` Direct Build | `-O0` Test Suite | `-O2` LLVM Build | `-O2` Test Suite |
 | --- | ---: | --- | ---: | --- |
@@ -72,6 +72,7 @@ All four real-world hosted C codebases compile cleanly with the final integrated
 | **Lua 5.5.1** (`lua`, 33 TUs) | `1.15 s` | **PASS** (official `all.lua` `_U=true` suite) | `5.73 s` | **PASS** (official `all.lua` `_U=true` suite) |
 | **SQLite 3.54.1** (`sqlite3` shell + C API, FTS5/JSON1/RTree/Math) | `6.08–8.55 s` | **PASS** (`SQLITE_FULL_SUITE_PASS`: `:memory:` + on-disk + CLI SQL/CTE/Window/Triggers/JSON1/FTS5/RTree/Math/Dump-Restore) | `14.11–17.16 s` | **PASS** (`SQLITE_FULL_SUITE_PASS`) |
 | **QuickJS-NG 0.14.0** (`qjs` + `run-test262` + `api-test` + `lre-test`) | `2.44–2.47 s` | **PASS** (`QUICKJS_FULL_SUITE_PASS`: `0/57` `run-test262` errors + `api-test` + `lre-test` + CLI Atomics/BigInt/RegExp) | `8.43–8.62 s` | **PASS** (`QUICKJS_FULL_SUITE_PASS`) |
+| **raylib 5.5** (`rcore`/`rshapes`/`rtextures`/`rtext`/`rmodels`/`raudio`/`utils` + `test_raylib.c`, 8 pure-C TUs, 254,596 lines, ObjC `rglfw.o` + 4 Apple frameworks) | `1.61 s` (`--project -j 8 -o`, **`1.16×` faster than Clang**) / `5.28 s` (single-cmd) | **PASS** (`RAYLIB_FULL_SUITE_PASS`: **4,201 checks** across DEFLATE/Base64/CRC32/MD5/SHA1, PNG/QOI/resize/Perlin/cellular, 2D/3D collisions & mesh raycasts, UTF-8/`stb_truetype` atlas, WAV/`miniaudio` resample, `raymath`; plus **6/6** ELF64 x86-64 direct `.o` cross-compile) | `3.69 s` (**`3.02×` faster than Clang**) | **PASS** (`RAYLIB_FULL_SUITE_PASS`: **4,201 checks**) |
 
 ---
 

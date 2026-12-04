@@ -31,7 +31,7 @@ This report records the M8 implementation verification and §8.5 performance mea
 
 ## 3. Cold Build & Front-End Throughput Across Pinned Real C Projects
 
-All four real hosted C programs compile and pass live execution checks via `silk cc` (and `--project -o` incremental Mach-O linking on macOS ARM64):
+All five real hosted C programs compile and pass live execution checks via `silk cc` (and `--project -o` incremental Mach-O linking on macOS ARM64):
 
 | Project | TUs | Unique Opened Files / Physical Lines | Mode | `silk cc` Median | `silk cc` Opened L/s | `clang 23.1.5` Median | `clang` Opened L/s | Speedup vs Clang |
 | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -42,6 +42,9 @@ All four real hosted C programs compile and pass live execution checks via `silk
 | **Lua 5.5.1** (`lua`) | 33 | 210 files / **56,062** lines | `-fsyntax-only` | **387.7 ms** | **144,583 L/s** | 1,981.9 ms | 28,287 L/s | **5.11×** |
 | **QuickJS-NG 0.14.0** (`qjs`) | 8 | 314 files / **133,590** lines | `-O0` + link (`--project -j 8 -o`) | **2,035.8 ms** | **65,620 L/s** | 1,534.9 ms | 87,033 L/s | **0.75×** |
 | **QuickJS-NG 0.14.0** (`qjs`) | 8 | 314 files / **133,590** lines | `-fsyntax-only` | **1,718.1 ms** | **77,754 L/s** | 791.9 ms | 168,698 L/s | **0.46×** |
+| **raylib 5.5** (`test_raylib`, 7 lib TUs + suite) | 8 | 269 files / **254,596** lines | `-O0` + link (`--project -j 8 -o`) | **1,609.4 ms** | **158,191 L/s** | 1,869.1 ms | 136,211 L/s | **1.16×** |
+| **raylib 5.5** (`test_raylib`, 7 lib TUs + suite) | 8 | 269 files / **254,596** lines | `-O2` (LLVM) + link | **3,692.2 ms** | **68,955 L/s** | 11,147.2 ms | 22,839 L/s | **3.02×** |
+| **raylib 5.5** (`test_raylib`, 7 lib TUs + suite) | 8 | 269 files / **254,596** lines | `-fsyntax-only` | **2,276.3 ms** | **111,848 L/s** | 866.9 ms | 293,693 L/s | **0.38×** |
 | **SQLite 3.54.1** (`sqlite3.c`) | 1 | 281 files / **316,861** lines | `-O0 -c` | **4,214.1 ms** | **75,191 L/s** | 838.2 ms | 378,043 L/s | **0.20×** |
 | **SQLite 3.54.1** (`sqlite3.c`) | 1 | 281 files / **316,861** lines | `-fsyntax-only` | **1,596.9 ms** | **198,420 L/s** | 299.6 ms | 1,057,574 L/s | **0.19×** |
 
@@ -49,6 +52,7 @@ Live binary checks on `--project -o` outputs:
 - `zlib 1.3.1` (`--project -j 4 -o`): `ZLIB_FULL_SUITE_PASS (test/example + minigzip 176KB compress/decompress bit-exact)`
 - `Lua 5.5.1` (`--project -j 8 -o`): `LUA_PROJ_OK`
 - `QuickJS-NG 0.14.0` (`--project -j 4 -o`): `42 QJS_PROJ_OK`
+- `raylib 5.5` (`--project -j 8 -o` & `-O2` LLVM, with Clang ObjC `rglfw.o` + `-framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo`): `RAYLIB_FULL_SUITE_PASS (4201 checks across rcore/utils/rtextures/rshapes/rtext/rmodels/raudio/raymath)`
 
 ### Analysis: Multi-TU vs Monolithic Amalgamations
 - On multi-TU projects (`zlib` 16 TUs, `Lua` 33 TUs), `silk cc` is **2.31×–6.28× faster than Clang 23.1.5** because shared in-process `PpSession` / `DeclSession` / `BodyCacheStore` + in-process `MachOIncremental` eliminate Clang's `N×` driver spawns, repeated SDK header parsing, and external `ld64` link latency.
@@ -80,6 +84,17 @@ Measured with persistent per-worker batched fibers (each worker reuses one `PpSe
 | `2` | 2,235.0 ms | 1.07× |
 | `4` | 2,179.0 ms | 1.10× |
 | `8` | **2,035.8 ms** | **1.18×** |
+
+### raylib 5.5 (8 pure-C TUs, 254,596 opened lines)
+
+| Workers (`-j`) | `-o test_raylib` (`MachOIncremental` + 4 Apple Frameworks) | Speedup vs `-j 1` | Opened L/s | vs Clang `-O0` + Link |
+| ---: | ---: | ---: | ---: | ---: |
+| `1` | 5,872.3 ms | 1.00× | 43,355 L/s | 0.32× |
+| `2` | 2,627.6 ms | 2.23× | 96,893 L/s | 0.71× |
+| `4` | 1,991.5 ms | 2.95× | 127,841 L/s | 0.94× |
+| `8` | **1,642.4 ms** | **3.58×** | **155,015 L/s** | **1.14× faster** |
+
+*(Warm incremental `--project -j 8 -o`: no-op **`158.8 ms`**, 1-body edit in `src/utils.c` **`212.1 ms`**.)*
 
 ---
 
