@@ -1,3 +1,15 @@
+#if defined(__need_wint_t)
+#ifndef _WINT_T
+#define _WINT_T
+#ifdef __WINT_TYPE__
+typedef __WINT_TYPE__ wint_t;
+#else
+typedef unsigned int wint_t;
+#endif
+#endif
+#undef __need_wint_t
+#endif
+
 /* Silk C compiler-owned <stddef.h> (ISO C89-C23, HDR-1). */
 #ifndef _SILK_STDDEF_H
 #define _SILK_STDDEF_H

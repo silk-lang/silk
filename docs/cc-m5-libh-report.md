@@ -1,18 +1,19 @@
 # M5 `LIB-H` 5-C-Library Hosted Header & C23 Symbol Compliance Report
 
-Empirically measured against the five pinned platform C library header trees (`docs/cc-m2-oracle-manifest.md`) using bundled Clang `23.1.5` (`-nostdinc -fsyntax-only` with the Clang 23 resource headers + each library's pinned `-isystem` roots) across all 7 ISO modes (`c89`, `c90`, `c94` [`iso9899:199409`], `c99`, `c11`, `c17`, `c23`). Decimal floating-point (`_Decimal*`) and Annex H (`_FloatN*`) are excluded until M9; WASI `<setjmp.h>` is excluded until M6 (LLVM path).
+Empirically measured against the five pinned platform C library header trees (`docs/cc-m2-oracle-manifest.md`) using BOTH bundled Clang `23.1.5` (oracle) AND **`silk cc`** (`-nostdinc -fsyntax-only` with `compiler/headers/c` + each library's pinned `-isystem` roots) across all 7 ISO modes (`c89`, `c90`, `c94` [`iso9899:199409`], `c99`, `c11`, `c17`, `c23`). Decimal floating-point (`_Decimal*`) and Annex H (`_FloatN*`) are excluded until M9; WASI `<setjmp.h>` is excluded until M6 (LLVM path).
 
 This report records **exact ground truth** per platform C library: missing C23 headers and missing C23 symbols are reported transparently rather than papered over (§9.15 `LIB-H`).
 
 ## 1. 5-C-Library Hosted Header Matrix (18 ISO C23 Hosted Headers × 7 `-std` Modes)
 
-| Library | Target Triple | Shipped (M5 Scope) | Missing Headers | M5 Exclusions / Notes | Oracle Pass (`c89..c23`) |
-| --- | --- | ---: | --- | --- | ---: |
-| `macos-sdk-27.2` | Apple libSystem (`aarch64-apple-darwin`) | 16/18 | `<threads.h>`, `<uchar.h>` | — | **112/112** |
-| `zig-glibc-aarch64` | glibc (`aarch64-unknown-linux-gnu`) | 18/18 | None | — | **126/126** |
-| `zig-musl-x86_64` | musl (`x86_64-unknown-linux-musl`) | 18/18 | None | — | **126/126** |
-| `zig-windows-mingw` | Windows / MinGW (`x86_64-pc-windows-gnu`) | 17/18 | `<threads.h>` | — | **119/119** |
-| `zig-wasi-libc` | wasi-libc (`wasm32-wasip1`) | 17/18 | None | `<setjmp.h>` deferred to M6 (LLVM path); `<signal.h>` requires `-D_WASI_EMULATED_SIGNAL` (7/7 PASS with macro; bare `#error`s by design) | **112/119** bare (**119/119** with `-D_WASI_EMULATED_SIGNAL`) |
+| Library | Target Triple | Shipped (M5 Scope) | Missing Headers | M5 Exclusions / Notes | Clang 23.1.5 Oracle (`c89..c23`) | `silk cc` M5 Gate (`c89..c23`) |
+| --- | --- | ---: | --- | --- | ---: | ---: |
+| `macos-sdk-27.2` | Apple libSystem (`aarch64-apple-darwin`) | 16/18 | `<threads.h>`, `<uchar.h>` | — | **112/112** | **112/112** |
+| `zig-glibc-aarch64` | glibc (`aarch64-unknown-linux-gnu`) | 18/18 | None | — | **126/126** | **126/126** |
+| `zig-musl-x86_64` | musl (`x86_64-unknown-linux-musl`) | 18/18 | None | — | **126/126** | **126/126** |
+| `zig-windows-mingw` | Windows / MinGW (`x86_64-pc-windows-gnu`) | 17/18 | `<threads.h>` | — | **119/119** | **119/119** |
+| `zig-wasi-libc` | wasi-libc (`wasm32-wasip1`) | 17/18 | None | `<setjmp.h>` deferred to M6 (LLVM path); `<signal.h>` requires `-D_WASI_EMULATED_SIGNAL` (7/7 PASS with macro; bare `#error`s by design) | **119/119** (`-D_WASI_EMULATED_SIGNAL`) | **119/119** (`-D_WASI_EMULATED_SIGNAL`) |
+| **Total (M5 Scope)** | **5 platform C libraries** | **86/90** | **4 unshipped** | **1 M6-deferred** | **602/602 (100%)** | **602/602 (100%)** |
 
 ### Per-Header Compilation Matrix (`7/7` = passes `c89`, `c90`, `c94`, `c99`, `c11`, `c17`, `c23`)
 

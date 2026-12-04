@@ -11,6 +11,11 @@
 typedef __builtin_va_list va_list;
 #endif
 
+#ifndef __GNUC_VA_LIST
+#define __GNUC_VA_LIST
+typedef __builtin_va_list __gnuc_va_list;
+#endif
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
 #define va_start(ap, ...) __builtin_c23_va_start(ap)
 #else
