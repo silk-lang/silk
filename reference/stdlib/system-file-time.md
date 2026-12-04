@@ -18,7 +18,7 @@ WASI, bare WebAssembly, or libc-free builds), queries return `None` and updates 
 
 Import as `FileTime` with `import silk.system.file_time as FileTime`.
 
-Public declarations: 8.
+Public declarations: 10.
 
 <a id="FileTimestamp"></a>
 
@@ -143,6 +143,87 @@ True when the entry is a directory.
 ```silk
 impl Copy for FileMeta
 ```
+
+<a id="StatBatchEntry"></a>
+
+## `StatBatchEntry`
+
+```silk
+pub struct StatBatchEntry
+```
+
+Full metadata snapshot for one path returned by [`statBatch`](#statBatch).
+
+<a id="StatBatchEntry.exists"></a>
+
+### Field `exists`
+
+```silk
+pub exists: bool
+```
+
+True when the entry exists and could be queried on the host.
+
+<a id="StatBatchEntry.isDirectory"></a>
+
+### Field `isDirectory`
+
+```silk
+pub isDirectory: bool
+```
+
+True when the entry is a directory.
+
+<a id="StatBatchEntry.bytes"></a>
+
+### Field `bytes`
+
+```silk
+pub bytes: u64
+```
+
+Logical byte length for regular files, or zero for directories or missing entries.
+
+<a id="StatBatchEntry.modified"></a>
+
+### Field `modified`
+
+```silk
+pub modified: FileTimestamp
+```
+
+Last modification timestamp (`mtime`), or zero when missing.
+
+<a id="StatBatchEntry.changed"></a>
+
+### Field `changed`
+
+```silk
+pub changed: FileTimestamp
+```
+
+Last metadata/status-change timestamp (`ctime`), or zero when missing.
+
+<a id="StatBatchEntry.impl.Copy"></a>
+
+## Implementation `Copy for StatBatchEntry`
+
+```silk
+impl Copy for StatBatchEntry
+```
+
+<a id="statBatch"></a>
+
+## `statBatch`
+
+```silk
+pub effect fn statBatch(paths: &[Path]) -> List<StatBatchEntry>
+  ! OutOfMemoryError
+  ? &mut Allocator
+```
+
+Queries metadata (`exists`, `isDirectory`, `bytes`, `modified`, `changed`) for every path in
+`paths` in one pass without failing on missing entries, for fast build-input no-op validation.
 
 <a id="meta"></a>
 
