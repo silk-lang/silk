@@ -42,6 +42,8 @@ import c.Scope { DeclKind }
 import c.Standard { LanguageMode }
 import c.Stmt as Stmt { TypedBody }
 import c.TypedTree { ExprKind, FunctionBodyRecord, TypedDecl, TypedExpr }
+import driver.LinuxLink
+import driver.NativeLinkInput { NativeLinkInput }
 import semantic.CTarget { CTarget }
 import semantic.ContentHash { ContentHash }
 import semantic.Target { Id }
@@ -52,6 +54,7 @@ import silk.collections.slice { Slice }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
 import silk.core.result { Result }
+import silk.io.writer { WriterError }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.i32
 import silk.num.u8
@@ -63,6 +66,7 @@ import silk.platform.native.host_input { NativeHostInput }
 import silk.system.child_process { ChildProcess, ProcessError, ProcessRequest }
 import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
 import silk.system.host_input { HostInput, HostInputError }
+import silk.system.host_input_native { OsHostInput }
 import silk.system.monotonic_clock { MonotonicClock }
 import silk.text.string { String }
 
@@ -1578,6 +1582,220 @@ pub effect fn linkElfObjects(
     }
   }
   return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+fn isGlibcStubLibName(name: &[u8]) -> bool {
+  return sameBytes(name, b"c")
+    || sameBytes(name, b"m")
+    || sameBytes(name, b"pthread")
+    || sameBytes(name, b"dl")
+    || sameBytes(name, b"rt")
+    || sameBytes(name, b"gcc_s")
+}
+
+/// Links hosted Linux ELF64 objects (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`)
+/// with Silk's built-in glibc 2.28 stub DSOs (`libc.so.6`, `libm.so.6`, `libpthread.so.0`,
+/// `libdl.so.2`, `libgcc_s.so.1`) and CRT `_start` startup object (`driver.LinuxLink`), honoring
+/// user `-L<dir>` and `-l<name>` inputs.
+pub effect fn linkLinuxHostedExecutable(
+  tools: &TargetTools,
+  objects: &[Path],
+  userInputs: &[NativeLinkInput],
+  targetId: Id,
+  cacheDir: &Path,
+  outPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found for Linux glibc stub generation") }
+    }
+  }
+  let ldLld = match &tools.ldLld {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"ld.lld not found") }
+    }
+  }
+
+  let targetObj = CTarget.forId(targetId).target()
+  let mut linkerFlags = List<Bytes>.make()
+  let mut ldFlag = run Bytes.copy(b"--ld-path=")
+  run Bytes.append(&mut ldFlag, Path.rawBytes(&ldLld))
+  run List<Bytes>.append(&mut linkerFlags, move ldFlag)
+
+  let stubDir = run LinuxLink.stubDirectory(cacheDir, Path.rawBytes(&clang), List<Bytes>.asSlice(&linkerFlags), &targetObj)
+  run FileSystem.createDirectoriesRecursively(cacheDir)
+  let stemPath = run Path.join(cacheDir, "glibc-stub-scratch")
+
+  let snapRes = run Effect.result(unsafe NativeHostInput.environmentSnapshot())
+  let mut hostInput = match move snapRes {
+    Result<NativeHostInput, HostInputError | OutOfMemoryError>.Success { value } => OsHostInput.make(move value)
+    Result<NativeHostInput, HostInputError | OutOfMemoryError>.Failure { error } => match move error {
+      HostInputError _ => {
+        return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"failed to capture host environment for glibc stubs") }
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let buildRes = run Effect.result(
+    LinuxLink.build(&clang, List<Bytes>.asSlice(&linkerFlags), &stubDir, Path.rawBytes(&stemPath), &targetObj, true),
+  ) |> Effect.provideMut<HostInput>(&mut hostInput)
+  match move buildRes {
+    Result<i32, FileError | HostInputError | ProcessError | OutOfMemoryError | WriterError>.Success { value: rc } => {
+      if rc != 0 {
+        return LinkOutcome { ok: false, exitCode: rc, detail: run Bytes.copy(b"failed to build glibc link stubs") }
+      }
+    }
+    Result<i32, FileError | HostInputError | ProcessError | OutOfMemoryError | WriterError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      FileError fe => { fail move fe }
+      ProcessError pe => { fail move pe }
+      HostInputError _ => {
+        return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"host input error building glibc link stubs") }
+      }
+      WriterError _ => {
+        return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"writer error building glibc link stubs") }
+      }
+    }
+  }
+
+  let mut req = run toolRequest(&ldLld)
+  run ChildProcess.addArgument(&mut req, "--eh-frame-hdr")
+  let mut dynLink = run Bytes.copy(b"--dynamic-linker=")
+  run Bytes.append(&mut dynLink, LinuxLink.interpreter(&targetObj))
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&dynLink))
+
+  let startObj = run Path.join(&stubDir, "start.o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&startObj))
+
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+
+  // Forward user `-L<dir>` search paths and non-glibc `-l<name>` libraries.
+  i = usize.ZERO
+  while i < userInputs.length {
+    match &userInputs[i] {
+      NativeLinkInput.SearchPath { path } => {
+        let mut arg = run Bytes.copy(b"-L")
+        run Bytes.append(&mut arg, Path.rawBytes(&path))
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+      }
+      NativeLinkInput.Library { name, .. } => {
+        let ln = Bytes.asSlice(&name)
+        if !isGlibcStubLibName(ln) {
+          let mut arg = run Bytes.copy(b"-l")
+          run Bytes.append(&mut arg, ln)
+          run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+        }
+      }
+      _ => {}
+    }
+    i = i + usize.ONE
+  }
+
+  // Append glibc 2.28 + libgcc_s stub DSOs under `--as-needed` so only referenced DSOs become `DT_NEEDED`.
+  run ChildProcess.addArgument(&mut req, "--as-needed")
+  let stubLibs = LinuxLink.libraries()
+  i = usize.ZERO
+  while i < stubLibs.length {
+    let libPath = run Path.joinBytes(&stubDir, stubLibs[i])
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&libPath))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "--no-as-needed")
+
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outPath))
+
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let elfBytes = run FileSystem.readFile(outPath)
+  if !verifyElf64Binary(Bytes.asSlice(&elfBytes), targetId) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -5,
+      detail: run Bytes.copy(b"ld.lld output failed ELF64 header/machine verification"),
+    }
+  }
+  drop run CU.makeBinaryExecutable(Path.rawBytes(outPath))
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+/// Links Darwin Mach-O objects (`aarch64-apple-darwin` or `x86_64-apple-darwin`) into a runnable
+/// macOS executable via Clang (supports Rosetta 2 execution for `x86_64-apple-darwin` on arm64 Macs).
+pub effect fn linkDarwinExecutable(
+  tools: &TargetTools,
+  objects: &[Path],
+  userInputs: &[NativeLinkInput],
+  targetId: Id,
+  outExePath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found") }
+    }
+  }
+  let mut req = run toolRequest(&clang)
+  let mut targArg = run Bytes.copy(b"--target=")
+  run Bytes.append(&mut targArg, targetTriple(targetId))
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&targArg))
+  run ChildProcess.addArgument(&mut req, "-B/usr/bin")
+  if let Option<Bytes>.Some { value: sdk } = move run CU.detectMacOsSdkRoot() {
+    run ChildProcess.addArgument(&mut req, "-isysroot")
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&sdk))
+  }
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < userInputs.length {
+    match &userInputs[i] {
+      NativeLinkInput.SearchPath { path } => {
+        let mut arg = run Bytes.copy(b"-L")
+        run Bytes.append(&mut arg, Path.rawBytes(&path))
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+      }
+      NativeLinkInput.Library { name, .. } => {
+        let mut arg = run Bytes.copy(b"-l")
+        run Bytes.append(&mut arg, Bytes.asSlice(&name))
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+      }
+      NativeLinkInput.Framework { name, .. } => {
+        run ChildProcess.addArgument(&mut req, "-framework")
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&name))
+      }
+      _ => {}
+    }
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outExePath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return LinkOutcome {
+    ok: rc == 0,
+    exitCode: rc,
+    detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+  }
 }
 
 /// Links host `aarch64-apple-darwin` Mach-O objects into a runnable executable via Clang.
