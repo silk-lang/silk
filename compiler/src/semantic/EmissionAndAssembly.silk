@@ -35,7 +35,13 @@ import backend.AArch64Lower {Declaration as AArch64Declaration, ObjectConstant a
 import backend.AArch64Object
 import backend.LlvmCode
 import backend.LlvmCode {ObjectConstant}
-import backend.SsaPipeline {Level as SsaLevel}
+import backend.SsaData {Lowered, LoweredFunction}
+import backend.SsaInline
+import backend.SsaInline {InlineBudget, InlineHint, PoolCallee, SsaInlinePool, TrapOriginTable}
+import backend.SsaLower
+import backend.SsaLower {Unsupported as SsaLowerUnsupported}
+import backend.SsaPipeline
+import backend.SsaPipeline {Level as SsaLevel, Pass as SsaPass}
 import backend.WasmLower
 import backend.WasmLower {Declaration as WasmDeclaration, ObjectConstant as WasmConstant}
 import backend.WasmObject
@@ -53,6 +59,7 @@ import semantic.Specialization {
 import backend.Mir {
   NonParkingRun as MirNonParkingRun,
   AccessEscape as MirAccessEscape,
+  Inlining as MirInlining,
   Reference as MirReference,
   Block as MirBlock,
   Callee as MirCallee,
@@ -707,6 +714,172 @@ pub fn instanceLines(resolver: &Resolver, key: &InstanceKey) -> bool {
 }
 
 // One instance's text: LLVM text, or for the direct backend an x86-64, AArch64, or wasm fragment.
+fn mirPoolWeight(function: &MirFunction) -> usize {
+  let blocks = List<MirBlock>.asSlice(&function.blocks)
+  let mut total = blocks.length
+  let mut i = usize.ZERO
+  while i < blocks.length {
+    total = total + List<MirStatement>.length(&blocks[i].statements)
+    i = i + usize.ONE
+  }
+  return total
+}
+
+fn mirInlineHint(inlining: MirInlining) -> InlineHint {
+  return match inlining {
+    MirInlining.Always => InlineHint.Always
+    MirInlining.Hint => InlineHint.Hint
+    MirInlining.Never => InlineHint.Never
+    MirInlining.Cold => InlineHint.Never
+    _ => InlineHint.Default
+  }
+}
+
+effect fn instancePackageBytes(resolver: &Resolver, key: &InstanceKey) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let packages = resolver.packageCodegen.asSlice()
+  if packages.length == usize.ZERO {
+    return Bytes.make()
+  }
+  let id = DeclarationId.copyShared(&InstanceKey.identity(key))
+  let module = DeclarationId.moduleId(&id)
+  let mut at = usize.ZERO
+  while at < packages.length {
+    if ModuleId.withPackage<bool>(module, |name: &[u8]| -> bool { return name == packages[at].identity.asSlice() }) {
+      return run Bytes.copy(packages[at].identity.asSlice())
+    }
+    at = at + usize.ONE
+  }
+  return Bytes.make()
+}
+
+fn isPoolCalleeEligible(resolver: &Resolver, function: &MirFunction, input: &EmissionInputs) -> bool {
+  if !instanceInlining(resolver, &function.key) || instanceLines(resolver, &function.key) { return false }
+  if function.inlining == MirInlining.Never || function.inlining == MirInlining.Cold { return false }
+  if InstanceKey.cEntry(&function.key) || function.variadic { return false }
+  if Option<CoroutineFacts>.isSome(&input.suspension) { return false }
+  let level = directLevel(resolver, &function.key, function.optimizeSize)
+  if level == SsaLevel.None { return false }
+  if function.inlining == MirInlining.Always || function.inlining == MirInlining.Hint { return true }
+  let limit: usize = if level == SsaLevel.Size { 100 } else { 260 }
+  return mirPoolWeight(function) <= limit
+}
+
+fn directInlineBudget(resolver: &Resolver, level: SsaLevel) -> InlineBudget {
+  let mut b = if level == SsaLevel.Size { InlineBudget.silkSize() } else { InlineBudget.silkSpeed() }
+  if resolver.ssaSkipped.has(SsaPass.LoopInlining) {
+    b.loopBonus = 0
+  }
+  if level != SsaLevel.Size && resolver.ssaSkipped.has(SsaPass.WideInlining) {
+    b.threshold = InlineBudget.silkSize().threshold
+  }
+  return b
+}
+
+effect fn emitInstanceWithPool(
+  resolver: &Resolver,
+  function: &MirFunction,
+  input: &EmissionInputs,
+  hostExport: bool,
+  pool: &SsaInlinePool,
+) -> Bytes
+! BackendGap | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let level = directLevel(resolver, &function.key, function.optimizeSize)
+  if !resolver.direct || level == SsaLevel.None || instanceLines(resolver, &function.key) || pool.count() == usize.ZERO {
+    return run emitInstance(resolver, function, input, hostExport)
+  }
+
+  let mut seen = Option<ContentHash>.none()
+  if resolver.coverage {
+    seen = Option<ContentHash>.some(ContentHash {high: 0, low: 0})
+    if input.llvm != usize.MAX {
+      if let Option<ContentHash>.Some {value} = &List<LlvmInput>.asSlice(&resolver.llvmInputs)[input.llvm].digest {
+        seen = Option<ContentHash>.some(value)
+      }
+    }
+  }
+
+  let tid = MachineTarget.id(&resolver.target)
+  let isNative = tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.Aarch64AppleDarwin
+  let shared = if isNative { true } else { resolver.threads }
+  let simd128 = if isNative { false } else { hasCpuFeature(resolver, b"simd128") }
+
+  let rawRes = run Effect.result(SsaLower.lowerRaw(
+    function,
+    &resolver.target,
+    List<TypeLayout>.asSlice(&input.layouts),
+    List<CAbi.Signature>.asSlice(&input.foreign),
+    List<InstanceIdentity>.asSlice(&input.identities),
+    &input.suspension,
+    shared,
+    hostExport,
+    level,
+    &resolver.ssaSkipped,
+    resolver.verifyMir,
+    simd128,
+  ))
+  let mut lowered = match move rawRes {
+    Result<Lowered, BackendGap | SsaLowerUnsupported | OutOfMemoryError>.Success {value} => move value
+    Result<Lowered, BackendGap | SsaLowerUnsupported | OutOfMemoryError>.Failure {error} => match move error {
+      SsaLowerUnsupported _ => {
+        return run emitInstance(resolver, function, input, hostExport)
+      }
+      BackendGap gap => { fail move gap }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+
+  // Stage 2: run lock-free SSA inlining from the shared pool on every lowered function in the unit,
+  // remapping trap-origin side tables and copying callee non-framed `DataObject`s (including trap
+  // site labels) into `lowered.objects` (§6.4).
+  let budget = directInlineBudget(resolver, level)
+  let enforcePkg = resolver.packageCodegen.length() != usize.ZERO
+  let callerPkg = run instancePackageBytes(resolver, &function.key)
+  let fnCount = List<LoweredFunction>.length(&lowered.functions)
+  let mut fi = usize.ZERO
+  while fi < fnCount {
+    let fns = List<LoweredFunction>.asMutSlice(&mut lowered.functions)
+    let mut traps = TrapOriginTable.empty()
+    drop run SsaInline.inlineFromPool(
+      &mut fns[fi].function,
+      &mut lowered.objects,
+      &mut traps,
+      pool,
+      Bytes.asSlice(&callerPkg),
+      enforcePkg,
+      &budget,
+    )
+    fi = fi + usize.ONE
+  }
+
+  let finRes = run Effect.result(SsaLower.finishLowered(
+    &mut lowered,
+    &resolver.target,
+    level,
+    &resolver.ssaSkipped,
+    resolver.verifyMir,
+    simd128,
+  ))
+  match move finRes {
+    Result<(), SsaLowerUnsupported | OutOfMemoryError>.Success {..} => {}
+    Result<(), SsaLowerUnsupported | OutOfMemoryError>.Failure {error} => match move error {
+      SsaLowerUnsupported _ => {
+        return run emitInstance(resolver, function, input, hostExport)
+      }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+
+  if tid == TargetId.X8664UnknownLinuxGnu {
+    return run X86Lower.encodePrepared(&lowered, level, &seen)
+  }
+  if tid == TargetId.Aarch64AppleDarwin {
+    return run AArch64Lower.encodePrepared(&mut lowered, level, resolver.verifyMir, &seen)
+  }
+  return run WasmLower.encodePrepared(&lowered, resolver.threads, level, &resolver.ssaSkipped, simd128)
+}
+
 effect fn emitInstance(resolver: &Resolver, function: &MirFunction, input: &EmissionInputs, hostExport: bool) -> Bytes
 ! BackendGap | OutOfMemoryError ? &mut Allocator | &mut Types {
   // Every function of a test runner has a record in its table of executed functions; one whose
@@ -3000,12 +3173,422 @@ fn sortEmitJobsDescending(jobs: &mut [EmitJob]) -> () {
   return ()
 }
 
+// Stage-1 parallel raw SSA lowering batch for building the immutable `SsaInlinePool` (§6.4).
+struct PoolBuildJob {
+  emissionSlot: usize,
+  mirIndex: usize,
+  hostExport: bool,
+}
+
+impl Copy for PoolBuildJob {}
+
+union PoolBuildSlot {
+  Empty,
+  Ready {
+    callee: PoolCallee,
+  },
+}
+
+struct ParallelPoolBatch {
+  resolver: *const Resolver,
+  jobs: [*]const PoolBuildJob,
+  slots: [*]mut PoolBuildSlot,
+  cursor: *mut usize,
+  count: usize,
+}
+
+impl Transferable for ParallelPoolBatch {}
+impl Copy for ParallelPoolBatch {}
+
+effect fn lowerOnePoolCallee(
+  resolver: &Resolver,
+  function: &MirFunction,
+  input: &EmissionInputs,
+  hostExport: bool,
+) -> Option<PoolCallee>
+  ! OutOfMemoryError
+  ? &mut Allocator | &mut Types {
+  let tid = MachineTarget.id(&resolver.target)
+  let isNative = tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.Aarch64AppleDarwin
+  let shared = if isNative { true } else { resolver.threads }
+  let simd128 = if isNative { false } else { hasCpuFeature(resolver, b"simd128") }
+  let level = directLevel(resolver, &function.key, function.optimizeSize)
+  let rawRes = run Effect.result(SsaLower.lowerRaw(
+    function,
+    &resolver.target,
+    List<TypeLayout>.asSlice(&input.layouts),
+    List<CAbi.Signature>.asSlice(&input.foreign),
+    List<InstanceIdentity>.asSlice(&input.identities),
+    &input.suspension,
+    shared,
+    hostExport,
+    level,
+    &resolver.ssaSkipped,
+    resolver.verifyMir,
+    simd128,
+  ))
+  let mut lowered = match move rawRes {
+    Result<Lowered, BackendGap | SsaLowerUnsupported | OutOfMemoryError>.Success {value} => move value
+    Result<Lowered, BackendGap | SsaLowerUnsupported | OutOfMemoryError>.Failure {error} => match move error {
+      BackendGap _ => { return Option<PoolCallee>.none() }
+      SsaLowerUnsupported _ => { return Option<PoolCallee>.none() }
+      OutOfMemoryError exhausted => { fail move exhausted }
+    }
+  }
+  if List<LoweredFunction>.length(&lowered.functions) != usize.ONE {
+    return Option<PoolCallee>.none()
+  }
+  let mut lf = match move List<LoweredFunction>.pop(&mut lowered.functions) {
+    Option<LoweredFunction>.Some {value} => move value
+    Option<LoweredFunction>.None => { return Option<PoolCallee>.none() }
+  }
+  run SsaPipeline.preInlineClean(&mut lf.function, level, &resolver.ssaSkipped)
+  let hint = mirInlineHint(function.inlining)
+  if hint != InlineHint.Always {
+    let maxCost: i64 = if level == SsaLevel.Size { 400 } else { 960 }
+    if SsaInline.estimateCalleeCost(&lf.function) > maxCost {
+      return Option<PoolCallee>.none()
+    }
+  }
+  let pkgBytes = run instancePackageBytes(resolver, &function.key)
+  let callee = run SsaInline.buildPoolCallee(
+    move lf.function,
+    move lowered.objects,
+    hint,
+    TrapOriginTable.empty(),
+    Bytes.asSlice(&pkgBytes),
+  )
+  return Option<PoolCallee>.some(move callee)
+}
+
+fn runPoolBuildWorker(batch: ParallelPoolBatch) -> () {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut types = TypeTable.make()
+  let mut anchor = ()
+  let mut outAnchor = ()
+  let resolver = unsafe Pointer.borrow<(), Resolver>(&anchor, batch.resolver)
+  let jobs = unsafe Pointer.borrowMany<(), PoolBuildJob>(&anchor, batch.jobs, batch.count)
+  let slots = unsafe Pointer.borrowManyMut<(), PoolBuildSlot>(&mut outAnchor, batch.slots, batch.count)
+  let functions = List<MirFunction>.asSlice(&resolver.mirValues)
+  let inputs = List<EmissionInputs>.asSlice(&resolver.emissionInputs)
+  while true {
+    let idx = unsafe Atomic.fetchAdd<usize>(batch.cursor, usize.ONE, MemoryOrder.Relaxed)
+    if idx >= batch.count { break }
+    let job = jobs[idx]
+    let built = run Effect.result(lowerOnePoolCallee(resolver, &functions[job.mirIndex], &inputs[job.emissionSlot], job.hostExport))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+      |> Effect.provideMut<Types>(&mut types)
+    if let Result<Option<PoolCallee>, OutOfMemoryError>.Success {value: Option<PoolCallee>.Some {value: callee}} = move built {
+      slots[idx] = PoolBuildSlot.Ready {callee: move callee}
+    }
+  }
+  return ()
+}
+
+fn hasAnyOptimizedDirectPending(resolver: &Resolver, pending: &[PendingEmit]) -> bool {
+  if !resolver.direct { return false }
+  let inputs = List<EmissionInputs>.asSlice(&resolver.emissionInputs)
+  let functions = List<MirFunction>.asSlice(&resolver.mirValues)
+  let mut at = usize.ZERO
+  while at < pending.length {
+    if let PendingEmit.First {prepared, ..} = &pending[at] {
+      let emIndex = Shared<Result<Answer, NoRejection>>.with<Option<usize>>(&prepared, answerEmissionInputsIndex)
+      if let Option<usize>.Some {value: emissionSlot} = move emIndex {
+        let mirIndex = inputs[emissionSlot].mir
+        if mirIndex < functions.length {
+          let f = &functions[mirIndex]
+          if directLevel(resolver, &f.key, f.optimizeSize) != SsaLevel.None && !instanceLines(resolver, &f.key) {
+            return true
+          }
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Stage-1 parallel builder: lowers all callee-eligible `PendingEmit.First` entries into an
+// immutable `SsaInlinePool` shared read-only across Stage-2 emission workers (§6.4).
+@trace(name: "codegen.ssa_inline_pool")
+effect fn buildDirectSsaInlinePool(
+  thisStore: &Semantic,
+  pending: &[PendingEmit],
+  frames: &Option<FrameSelection>,
+) -> SsaInlinePool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let resolver = &thisStore.resolver
+  if !resolver.direct { return SsaInlinePool.empty() }
+  let llvmCount = List<LlvmInput>.length(&resolver.llvmInputs)
+  if llvmCount == usize.ZERO { return SsaInlinePool.empty() }
+  let inputs = List<EmissionInputs>.asSlice(&resolver.emissionInputs)
+  let functions = List<MirFunction>.asSlice(&resolver.mirValues)
+
+  let mut seen = List<bool>.make()
+  run List<bool>.appendRepeated(&mut seen, false, llvmCount)
+  let mut jobs = List<PoolBuildJob>.make()
+  let mut at = usize.ZERO
+  while at < pending.length {
+    if let PendingEmit.First {prepared, ..} = &pending[at] {
+      let emIndex = Shared<Result<Answer, NoRejection>>.with<Option<usize>>(&prepared, answerEmissionInputsIndex)
+      if let Option<usize>.Some {value: emissionSlot} = move emIndex {
+        let llvmSlot = inputs[emissionSlot].llvm
+        let mirIndex = inputs[emissionSlot].mir
+        if llvmSlot < llvmCount && !List<bool>.get(&seen, llvmSlot) && mirIndex < functions.length {
+          List<bool>.set(&mut seen, llvmSlot, true)
+          let mut suspendingCallee = false
+          if let Option<FrameSelection>.Some {value: selection} = &frames.* {
+            let pos = run FrameSelection.position(&selection, &functions[mirIndex].key)
+            if pos != usize.MAX {
+              suspendingCallee = true
+            }
+          }
+          if !suspendingCallee && isPoolCalleeEligible(resolver, &functions[mirIndex], &inputs[emissionSlot]) {
+            run List<PoolBuildJob>.append(&mut jobs, PoolBuildJob {
+              emissionSlot: emissionSlot,
+              mirIndex: mirIndex,
+              hostExport: isHostExport(resolver, &functions[mirIndex]),
+            })
+          }
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+
+  let jobCount = List<PoolBuildJob>.length(&jobs)
+  if jobCount == usize.ZERO { return SsaInlinePool.empty() }
+
+  let mut slots = List<PoolBuildSlot>.make()
+  run List<PoolBuildSlot>.reserveExact(&mut slots, jobCount)
+  at = usize.ZERO
+  while at < jobCount {
+    run List<PoolBuildSlot>.append(&mut slots, PoolBuildSlot.Empty)
+    at = at + usize.ONE
+  }
+
+  let mut cursor = usize.ZERO
+  let jobPtr = match move Pointer.nonNullMany<PoolBuildJob>(Pointer.fromSlice<PoolBuildJob>(List<PoolBuildJob>.asSlice(&jobs))) {
+    Option<[*]const PoolBuildJob>.Some {value} => value
+    Option<[*]const PoolBuildJob>.None => { return SsaInlinePool.empty() }
+  }
+  let slotPtr = match move Pointer.nonNullManyMut<PoolBuildSlot>(Pointer.fromMutSlice<PoolBuildSlot>(List<PoolBuildSlot>.asMutSlice(&mut slots))) {
+    Option<[*]mut PoolBuildSlot>.Some {value} => value
+    Option<[*]mut PoolBuildSlot>.None => { return SsaInlinePool.empty() }
+  }
+  let batch = ParallelPoolBatch {
+    resolver: Pointer.fromRef<Resolver>(resolver),
+    jobs: jobPtr,
+    slots: slotPtr,
+    cursor: Pointer.fromMutRef<usize>(&mut cursor),
+    count: jobCount,
+  }
+
+  let mut workers = thisStore.walkWorkers
+  if workers > jobCount { workers = jobCount }
+  if workers < usize.ONE { workers = usize.ONE }
+  if jobCount < 4 { workers = usize.ONE }
+
+  let mut handles = List<JoinHandle<()>>.make()
+  if workers > usize.ONE {
+    run List<JoinHandle<()>>.reserveExact(&mut handles, workers - usize.ONE)
+    let mut w = usize.ONE
+    while w < workers {
+      let workerBatch = batch
+      let spawned = run Effect.result(NativeThread.spawn(|| -> () {
+        runPoolBuildWorker(workerBatch)
+        return ()
+      }))
+      match move spawned {
+        Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Success {value} => {
+          run List<JoinHandle<()>>.append(&mut handles, move value)
+        }
+        Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Failure {error} => match move error {
+          SpawnError ignored => {
+            drop ignored
+            break
+          }
+          OutOfMemoryError exhausted => {
+            while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
+              let last = List<JoinHandle<()>>.length(&handles) - usize.ONE
+              let h = List<JoinHandle<()>>.remove(&mut handles, last)
+              h.join()
+            }
+            fail move exhausted
+          }
+        }
+      }
+      w = w + usize.ONE
+    }
+  }
+  runPoolBuildWorker(batch)
+  while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
+    let last = List<JoinHandle<()>>.length(&handles) - usize.ONE
+    let h = List<JoinHandle<()>>.remove(&mut handles, last)
+    h.join()
+  }
+
+  let mut callees = List<PoolCallee>.make()
+  let slotMut = List<PoolBuildSlot>.asMutSlice(&mut slots)
+  at = usize.ZERO
+  while at < slotMut.length {
+    let taken = Intrinsic.replace(slotMut[at], PoolBuildSlot.Empty)
+    if let PoolBuildSlot.Ready {callee} = move taken {
+      run List<PoolCallee>.append(&mut callees, move callee)
+    }
+    at = at + usize.ONE
+  }
+  let rawPool = run SsaInlinePool.fromCallees(move callees)
+  return run refinePoolLeavesParallel(thisStore, move rawPool)
+}
+
+struct ParallelRefineBatch {
+  resolver: *const Resolver,
+  pool: *const SsaInlinePool,
+  slots: [*]mut PoolBuildSlot,
+  cursor: *mut usize,
+  count: usize,
+  enforcePkg: bool,
+  level: SsaLevel,
+}
+
+impl Transferable for ParallelRefineBatch {}
+impl Copy for ParallelRefineBatch {}
+
+fn runPoolRefineWorker(batch: ParallelRefineBatch) -> () {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut anchor = ()
+  let mut outAnchor = ()
+  let resolver = unsafe Pointer.borrow<(), Resolver>(&anchor, batch.resolver)
+  let pool = unsafe Pointer.borrow<(), SsaInlinePool>(&anchor, batch.pool)
+  let slots = unsafe Pointer.borrowManyMut<(), PoolBuildSlot>(&mut outAnchor, batch.slots, batch.count)
+  let poolSlice = List<PoolCallee>.asSlice(&pool.callees)
+  while true {
+    let idx = unsafe Atomic.fetchAdd<usize>(batch.cursor, usize.ONE, MemoryOrder.Relaxed)
+    if idx >= batch.count { break }
+    let res = run Effect.result(SsaInline.inlinePoolLeavesCopy(pool, idx, batch.enforcePkg))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    if let Result<Option<SsaInline.RefinedCallee>, OutOfMemoryError>.Success {value: Option<SsaInline.RefinedCallee>.Some {value: refinedIn}} = move res {
+      let mut refined = move refinedIn
+      let cleanRes = run Effect.result(SsaPipeline.preInlineClean(&mut refined.function, batch.level, &resolver.ssaSkipped))
+        |> Effect.provideMut<Allocator>(&mut allocator)
+      if let Result<(), OutOfMemoryError>.Success {..} = move cleanRes {
+        let entry = &poolSlice[idx]
+        let builtRes = run Effect.result(SsaInline.buildPoolCallee(
+          move refined.function,
+          move refined.objects,
+          entry.hint,
+          TrapOriginTable.empty(),
+          Bytes.asSlice(&entry.packageName),
+        )) |> Effect.provideMut<Allocator>(&mut allocator)
+        if let Result<PoolCallee, OutOfMemoryError>.Success {value: rebuilt} = move builtRes {
+          slots[idx] = PoolBuildSlot.Ready {callee: move rebuilt}
+        }
+      }
+    }
+  }
+  return ()
+}
+
+// Stage-1b parallel pass: folds tiny leaf helpers into non-leaf `PoolCallee`s so Stage-2 callers
+// see accurate bottom-up costs and splice already-collapsed wrappers in fewer rounds (§6.4).
+effect fn refinePoolLeavesParallel(thisStore: &Semantic, mut pool: SsaInlinePool) -> SsaInlinePool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = pool.count()
+  if count < 2 { return move pool }
+  let resolver = &thisStore.resolver
+  let level = if resolver.directSize { SsaLevel.Size } else { SsaLevel.Speed }
+  let enforcePkg = resolver.packageCodegen.length() != usize.ZERO
+
+  let mut slots = List<PoolBuildSlot>.make()
+  run List<PoolBuildSlot>.reserveExact(&mut slots, count)
+  let mut at = usize.ZERO
+  while at < count {
+    run List<PoolBuildSlot>.append(&mut slots, PoolBuildSlot.Empty)
+    at = at + usize.ONE
+  }
+
+  let mut cursor = usize.ZERO
+  let slotPtr = match move Pointer.nonNullManyMut<PoolBuildSlot>(Pointer.fromMutSlice<PoolBuildSlot>(List<PoolBuildSlot>.asMutSlice(&mut slots))) {
+    Option<[*]mut PoolBuildSlot>.Some {value} => value
+    Option<[*]mut PoolBuildSlot>.None => { return move pool }
+  }
+  let batch = ParallelRefineBatch {
+    resolver: Pointer.fromRef<Resolver>(resolver),
+    pool: Pointer.fromRef<SsaInlinePool>(&pool),
+    slots: slotPtr,
+    cursor: Pointer.fromMutRef<usize>(&mut cursor),
+    count: count,
+    enforcePkg: enforcePkg,
+    level: level,
+  }
+  let mut workers = thisStore.walkWorkers
+  if workers > count { workers = count }
+  if workers < usize.ONE { workers = usize.ONE }
+  if count < 8 { workers = usize.ONE }
+
+  let mut handles = List<JoinHandle<()>>.make()
+  if workers > usize.ONE {
+    run List<JoinHandle<()>>.reserveExact(&mut handles, workers - usize.ONE)
+    let mut w = usize.ONE
+    while w < workers {
+      let workerBatch = batch
+      let spawned = run Effect.result(NativeThread.spawn(|| -> () {
+        runPoolRefineWorker(workerBatch)
+        return ()
+      }))
+      match move spawned {
+        Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Success {value} => {
+          run List<JoinHandle<()>>.append(&mut handles, move value)
+        }
+        Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Failure {error} => match move error {
+          SpawnError ignored => {
+            drop ignored
+            break
+          }
+          OutOfMemoryError exhausted => {
+            while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
+              let last = List<JoinHandle<()>>.length(&handles) - usize.ONE
+              let h = List<JoinHandle<()>>.remove(&mut handles, last)
+              h.join()
+            }
+            fail move exhausted
+          }
+        }
+      }
+      w = w + usize.ONE
+    }
+  }
+  runPoolRefineWorker(batch)
+  while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
+    let last = List<JoinHandle<()>>.length(&handles) - usize.ONE
+    let h = List<JoinHandle<()>>.remove(&mut handles, last)
+    h.join()
+  }
+
+  // Replace refined entries in place; symbol names are unchanged, so bucket indices stay identical!
+  let slotMut = List<PoolBuildSlot>.asMutSlice(&mut slots)
+  let poolMut = List<PoolCallee>.asMutSlice(&mut pool.callees)
+  at = usize.ZERO
+  while at < count {
+    let taken = Intrinsic.replace(slotMut[at], PoolBuildSlot.Empty)
+    if let PoolBuildSlot.Ready {callee} = move taken {
+      poolMut[at] = move callee
+    }
+    at = at + usize.ONE
+  }
+  return move pool
+}
+
 // Read-only pointers and disjoint output array shared across NativeThread workers during `preEmitBatch`.
 // Safety: `preEmitBatch` joins every spawned thread before mutating or freeing any referenced storage,
 // every worker writes only to the unique index it atomically claimed via `cursor`, and `emitJobPure`
-// reads only immutable `Resolver` config, `MirFunction`, `Interned<Layout>`, `Interned<Type>`, and `Arc`-backed ids.
+// reads only immutable `Resolver` config, `MirFunction`, `Interned<Layout>`, `Interned<Type>`, `SsaInlinePool`, and `Arc`-backed ids.
 struct ParallelEmitBatch {
   resolver: *const Resolver,
+  pool: *const SsaInlinePool,
   jobs: [*]const EmitJob,
   outcomes: [*]mut PreEmitOutcome,
   cursor: *mut usize,
@@ -3039,9 +3622,9 @@ union PendingEmit {
   },
 }
 
-effect fn emitJobPure(resolver: &Resolver, function: &MirFunction, input: &EmissionInputs, hostExport: bool) -> PreEmitOutcome
+effect fn emitJobPure(resolver: &Resolver, function: &MirFunction, input: &EmissionInputs, hostExport: bool, pool: &SsaInlinePool) -> PreEmitOutcome
   ? &mut Allocator | &mut Types {
-  let emitted = run Effect.result(emitInstance(resolver, function, input, hostExport))
+  let emitted = run Effect.result(emitInstanceWithPool(resolver, function, input, hostExport, pool))
   let text = match move emitted {
     Result<Bytes, BackendGap | OutOfMemoryError>.Success {value} => move value
     Result<Bytes, BackendGap | OutOfMemoryError>.Failure {error} => match move error {
@@ -3075,6 +3658,7 @@ fn runEmitWorker(batch: ParallelEmitBatch) -> () {
   let mut anchor = ()
   let mut outAnchor = ()
   let resolver = unsafe Pointer.borrow<(), Resolver>(&anchor, batch.resolver)
+  let pool = unsafe Pointer.borrow<(), SsaInlinePool>(&anchor, batch.pool)
   let jobs = unsafe Pointer.borrowMany<(), EmitJob>(&anchor, batch.jobs, batch.count)
   let outcomes = unsafe Pointer.borrowManyMut<(), PreEmitOutcome>(&mut outAnchor, batch.outcomes, batch.count)
   let functions = List<MirFunction>.asSlice(&resolver.mirValues)
@@ -3083,7 +3667,7 @@ fn runEmitWorker(batch: ParallelEmitBatch) -> () {
     let idx = unsafe Atomic.fetchAdd<usize>(batch.cursor, usize.ONE, MemoryOrder.Relaxed)
     if idx >= batch.count { break }
     let job = jobs[idx]
-    let outcome = run emitJobPure(resolver, &functions[job.mirIndex], &inputs[job.emissionSlot], job.hostExport)
+    let outcome = run emitJobPure(resolver, &functions[job.mirIndex], &inputs[job.emissionSlot], job.hostExport, pool)
       |> Effect.provideMut<Allocator>(&mut allocator)
       |> Effect.provideMut<Types>(&mut types)
     outcomes[idx] = move outcome
@@ -3095,12 +3679,13 @@ fn runEmitWorker(batch: ParallelEmitBatch) -> () {
 // Results are stored in `thisStore.resolver.preEmitted` and indexed by `preEmitSlots[llvmSlot]` so
 // `resolveLlvmText` publishes them in exact deterministic walk order.
 @trace(name: "codegen.parallel_emit")
-effect fn preEmitBatch(thisStore: &mut Semantic, pending: &[PendingEmit], minJobs: usize) -> ()
+effect fn preEmitBatch(thisStore: &mut Semantic, pending: &[PendingEmit], minJobs: usize, pool: &SsaInlinePool) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   List<PreEmitOutcome>.clearAndFree(&mut thisStore.resolver.preEmitted)
   List<usize>.clearAndFree(&mut thisStore.resolver.preEmitSlots)
-  if thisStore.walkWorkers < 2 { return () }
+  let usePool = pool.count() > usize.ZERO
+  if !usePool && thisStore.walkWorkers < 2 { return () }
   let llvmCount = List<LlvmInput>.length(&thisStore.resolver.llvmInputs)
   if llvmCount == usize.ZERO { return () }
   let mut seen = List<bool>.make()
@@ -3145,11 +3730,14 @@ effect fn preEmitBatch(thisStore: &mut Semantic, pending: &[PendingEmit], minJob
     at = at + usize.ONE
   }
   let jobCount = List<EmitJob>.length(&jobs)
-  if jobCount < 2 || (minJobs > usize.ZERO && jobCount < minJobs && totalWeight < 512) { return () }
+  if jobCount == usize.ZERO { return () }
+  if !usePool && (jobCount < 2 || (minJobs > usize.ZERO && jobCount < minJobs && totalWeight < 512)) { return () }
   sortEmitJobsDescending(List<EmitJob>.asMutSlice(&mut jobs))
   let mut workers = thisStore.walkWorkers
   if thisStore.walkFrontier > usize.ZERO && totalWeight < 256 && workers > 2 { workers = 2 }
   if workers > jobCount { workers = jobCount }
+  if workers < usize.ONE { workers = usize.ONE }
+  if jobCount < 2 { workers = usize.ONE }
   let mut outcomes = List<PreEmitOutcome>.make()
   run List<PreEmitOutcome>.reserveExact(&mut outcomes, jobCount)
   at = usize.ZERO
@@ -3168,41 +3756,44 @@ effect fn preEmitBatch(thisStore: &mut Semantic, pending: &[PendingEmit], minJob
   }
   let batch = ParallelEmitBatch {
     resolver: Pointer.fromRef<Resolver>(&thisStore.resolver),
+    pool: Pointer.fromRef<SsaInlinePool>(pool),
     jobs: jobPtr,
     outcomes: outPtr,
     cursor: Pointer.fromMutRef<usize>(&mut cursor),
     count: jobCount,
   }
   let mut handles = List<JoinHandle<()>>.make()
-  run List<JoinHandle<()>>.reserveExact(&mut handles, workers - usize.ONE)
-  let mut w = usize.ONE
-  while w < workers {
-    let workerBatch = batch
-    let spawned = run Effect.result(NativeThread.spawn(|| -> () {
-      runEmitWorker(workerBatch)
-      return ()
-    }))
-    match move spawned {
-      Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Success {value} => {
-        run List<JoinHandle<()>>.append(&mut handles, move value)
-      }
-      Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Failure {error} => match move error {
-        SpawnError ignored => {
-          drop ignored
-          break
+  if workers > usize.ONE {
+    run List<JoinHandle<()>>.reserveExact(&mut handles, workers - usize.ONE)
+    let mut w = usize.ONE
+    while w < workers {
+      let workerBatch = batch
+      let spawned = run Effect.result(NativeThread.spawn(|| -> () {
+        runEmitWorker(workerBatch)
+        return ()
+      }))
+      match move spawned {
+        Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Success {value} => {
+          run List<JoinHandle<()>>.append(&mut handles, move value)
         }
-        OutOfMemoryError exhausted => {
-          // Join any already-started workers before propagating OOM so stack pointers stay valid.
-          while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
-            let last = List<JoinHandle<()>>.length(&handles) - usize.ONE
-            let h = List<JoinHandle<()>>.remove(&mut handles, last)
-            h.join()
+        Result<JoinHandle<()>, OutOfMemoryError | SpawnError>.Failure {error} => match move error {
+          SpawnError ignored => {
+            drop ignored
+            break
           }
-          fail move exhausted
+          OutOfMemoryError exhausted => {
+            // Join any already-started workers before propagating OOM so stack pointers stay valid.
+            while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
+              let last = List<JoinHandle<()>>.length(&handles) - usize.ONE
+              let h = List<JoinHandle<()>>.remove(&mut handles, last)
+              h.join()
+            }
+            fail move exhausted
+          }
         }
       }
+      w = w + usize.ONE
     }
-    w = w + usize.ONE
   }
   runEmitWorker(batch)
   while List<JoinHandle<()>>.length(&handles) > usize.ZERO {
@@ -7619,6 +8210,17 @@ pub effect fn buildFromTimed(thisStore: &mut Semantic, module: &ModuleId, runtim
         closureNodes, observing, &chosen)
     }
   }
+  // When a library loaded during this walk introduced an erasure, `buildArtifact` immediately
+  // drops this initial pass, runs `closeErasures`, and re-walks. Skip direct SSA emission here so
+  // pre-erasure inlined bodies are never memoized into `Family.LlvmText` ahead of the closed pass.
+  if thisStore.resolver.direct && !thisStore.resolver.closedErasures && mayWriteErasure(&thisStore.resolver) {
+    return BackendBuild.Module {
+      text: Bytes.make(),
+      unchecked: List<usize>.make(),
+      plan: EmissionPlan.empty(),
+      units: List<CodegenUnit>.make(),
+    }
+  }
   // All walk restarts and whole-program checks have settled: emit uncached definitions in bounded
   // parallel chunks across NativeThread workers, publishing into `Family.LlvmText` in exact walk
   // order while progressively releasing consumed MIR and `preEmitted` buffers.
@@ -7656,9 +8258,14 @@ pub effect fn buildFromTimed(thisStore: &mut Semantic, module: &ModuleId, runtim
     HeapRelease.release()
   }
   let emitTotal = List<PendingEmit>.length(&pendingEmits)
+  let ssaPool = if hasAnyOptimizedDirectPending(&thisStore.resolver, List<PendingEmit>.asSlice(&pendingEmits)) {
+    run buildDirectSsaInlinePool(&thisStore.*, List<PendingEmit>.asSlice(&pendingEmits), frames)
+  } else {
+    SsaInlinePool.empty()
+  }
   let chunkLimit: usize = 2048
   let parallelChunkMin = if emitTotal <= chunkLimit { thisStore.walkFrontier } else { 32 }
-  let allowParallel = emitTotal >= thisStore.walkFrontier
+  let allowParallel = emitTotal >= thisStore.walkFrontier || ssaPool.count() > usize.ZERO
   let mut chunkStart = usize.ZERO
   let mut chunkIndex = usize.ZERO
   while chunkStart < emitTotal {
@@ -7666,7 +8273,7 @@ pub effect fn buildFromTimed(thisStore: &mut Semantic, module: &ModuleId, runtim
     if chunkEnd > emitTotal { chunkEnd = emitTotal }
     if allowParallel {
       let chunk = Slice.view<PendingEmit>(List<PendingEmit>.asSlice(&pendingEmits), chunkStart, chunkEnd - chunkStart)
-      run preEmitBatch(&mut thisStore.*, chunk, parallelChunkMin)
+      run preEmitBatch(&mut thisStore.*, chunk, parallelChunkMin, &ssaPool)
     }
     let emitList = List<PendingEmit>.asSlice(&pendingEmits)
     let mut pi = chunkStart

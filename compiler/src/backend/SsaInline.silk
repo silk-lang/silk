@@ -19,6 +19,7 @@
 //! - Trap-origin side tables (`§6.4`): remaps callee [`TrapOriginTable`] entries and synthesized
 //!   `Exit.Trap` sites into the caller's table so traps in inlined bodies preserve callee origin.
 
+import backend.SsaData {DataObject, DataPointer}
 import backend.SsaFunction {
   AbiValueClass,
   Binary,
@@ -55,6 +56,8 @@ import silk.num.usize
 pub enum InlineHint {
   /// Heuristic inlining governed by [`InlineBudget`].
   Default,
+  /// Explicit `@inline` hint: boosted heuristic threshold.
+  Hint,
   /// Strong preference to inline (still honors safety guards and recursion/size caps).
   Always,
   /// Never inline this function into any caller.
@@ -134,6 +137,40 @@ impl InlineBudget {
       maxStackGrowthBytes: 4096,
       maxDepth: 4,
       skipColdBlocks: false,
+      recordTrapOrigins: true,
+    }
+  }
+
+  /// Speed-oriented optimization budget for Silk direct backend two-stage SSA inlining (`§6.4`),
+  /// calibrated for pre-promoted SSA (where each SSA instruction costs 4 abstract units).
+  pub fn silkSpeed() -> InlineBudget {
+    return InlineBudget {
+      threshold: 176,
+      loopBonus: 300,
+      constantArgBonus: 28,
+      singleBlockBonus: 48,
+      alwaysThreshold: 16000,
+      maxCallerInstructions: 6000,
+      maxStackGrowthBytes: 16384,
+      maxDepth: 8,
+      skipColdBlocks: true,
+      recordTrapOrigins: true,
+    }
+  }
+
+  /// Size-oriented optimization budget for Silk direct backend two-stage SSA inlining (`§6.4`),
+  /// calibrated for pre-promoted SSA.
+  pub fn silkSize() -> InlineBudget {
+    return InlineBudget {
+      threshold: 112,
+      loopBonus: 72,
+      constantArgBonus: 20,
+      singleBlockBonus: 32,
+      alwaysThreshold: 4000,
+      maxCallerInstructions: 3200,
+      maxStackGrowthBytes: 4096,
+      maxDepth: 6,
+      skipColdBlocks: true,
       recordTrapOrigins: true,
     }
   }
@@ -1007,6 +1044,13 @@ pub fn estimateCalleeCost(callee: &SsaFunction) -> i64 {
   let mut b = usize.ZERO
   while b < bc {
     let blk = callee.block(b)
+    // Cold trap blocks (bounds/overflow checks + diagnostic report calls) never run on the hot
+    // path; charge a small flat code-size weight instead of full call + constant overhead.
+    if blk.exit == Exit.Trap {
+      cost = cost + 2
+      b = b + usize.ONE
+      continue
+    }
     // Branch/switch control flow adds dispatch weight.
     match blk.exit {
       Exit.Branch => { cost = cost + 3 }
@@ -1063,6 +1107,10 @@ effect fn computeColdBlocks(f: &SsaFunction, graph: &SsaGraph) -> List<bool> ! O
   run List<bool>.appendRepeated(&mut warm, false, bc)
   let mut b = usize.ZERO
   while b < bc {
+    if !graph.reaches(b) {
+      b = b + usize.ONE
+      continue
+    }
     let blk = f.block(b)
     if blk.exit == Exit.Return {
       List<bool>.set(&mut warm, b, true)
@@ -1071,7 +1119,7 @@ effect fn computeColdBlocks(f: &SsaFunction, graph: &SsaGraph) -> List<bool> ! O
       let edges = List<Edge>.asSlice(&blk.edges)
       let mut ei = usize.ZERO
       while ei < edges.length {
-        if graph.dominates(edges[ei].block, b) {
+        if graph.reaches(edges[ei].block) && graph.dominates(edges[ei].block, b) {
           List<bool>.set(&mut warm, b, true)
         }
         ei = ei + usize.ONE
@@ -2053,4 +2101,1265 @@ pub effect fn inlineModule(
     totalInlined: totalInlined,
     sccCount: scc.sccCount,
   }
+}
+
+// ============================================================================
+// Immutable Read-Only SSA Callee Pool for Parallel Two-Stage Direct Emission (§6.4)
+// ============================================================================
+
+/// One pre-analyzed, immutable callee stored in [`SsaInlinePool`] for lock-free concurrent
+/// inlining across parallel `NativeThread` direct-emission workers.
+pub struct PoolCallee {
+  pub function: SsaFunction,
+  /// Non-framed `DataObject`s (e.g. content-addressed `silk.string.*` trap site labels and
+  /// constants) owned by this callee's lowered unit.
+  pub objects: List<DataObject>,
+  pub hint: InlineHint,
+  pub trapOrigins: TrapOriginTable,
+  pub packageName: Bytes,
+  pub cost: i64,
+  pub stackBytes: u64,
+  pub instCount: usize,
+  pub blockCount: usize,
+  pub hasDynamicSlot: bool,
+  pub hasFrameAddr: bool,
+  pub hasReturnsTwice: bool,
+  pub hasByvalParam: bool,
+  pub isLeaf: bool,
+  pub isSelfRecursive: bool,
+  pub hasReturn: bool,
+  pub rpo: List<usize>,
+  pub liveSlots: List<bool>,
+  pub markedSlots: List<bool>,
+}
+
+/// Immutable, symbol-indexed pool of raw lowered SSA callees shared read-only across Stage-2
+/// parallel emission workers (§6.4).
+pub struct SsaInlinePool {
+  pub callees: List<PoolCallee>,
+  buckets: List<usize>,
+  next: List<usize>,
+}
+
+fn calleeHasFrameAddress(callee: &SsaFunction) -> bool {
+  let bc = callee.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let insts = List<usize>.asSlice(&callee.block(b).instructions)
+    let mut ii = usize.ZERO
+    while ii < insts.length {
+      if let Operation.FrameAddress = callee.instruction(insts[ii]).operation {
+        return true
+      }
+      ii = ii + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return false
+}
+
+fn calleeHasByval(callee: &SsaFunction) -> bool {
+  let ac = List<u64>.length(&callee.arguments)
+  let mut i = usize.ZERO
+  while i < ac {
+    if callee.argumentAbi(i).byvalSize != 0 {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn calleeHasReturn(callee: &SsaFunction, rpo: &[usize]) -> bool {
+  let mut i = usize.ZERO
+  while i < rpo.length {
+    if callee.block(rpo[i]).exit == Exit.Return {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn calleeIsSelfRecursive(callee: &SsaFunction) -> bool {
+  let selfName = callee.name()
+  let bc = callee.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let blk = callee.block(b)
+    if blk.exit == Exit.Trap {
+      b = b + usize.ONE
+      continue
+    }
+    let insts = List<usize>.asSlice(&blk.instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      if let Operation.Call {symbol, ..} = callee.instruction(insts[i]).operation {
+        if sameBytes(callee.symbolName(symbol), selfName) {
+          return true
+        }
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return false
+}
+
+fn calleeIsLeaf(callee: &SsaFunction) -> bool {
+  let bc = callee.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let blk = callee.block(b)
+    // Ignore diagnostic trap-report calls inside cold Exit.Trap blocks.
+    if blk.exit == Exit.Trap {
+      b = b + usize.ONE
+      continue
+    }
+    let insts = List<usize>.asSlice(&blk.instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      match callee.instruction(insts[i]).operation {
+        Operation.Call {..} => { return false }
+        Operation.CallIndirect {..} => { return false }
+        _ => {}
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return true
+}
+
+effect fn computeLiveSlots(callee: &SsaFunction) -> List<bool> ! OutOfMemoryError ? &mut Allocator {
+  let sc = callee.slotCount()
+  let mut live = run List<bool>.makeWithCapacity(sc)
+  run List<bool>.appendRepeated(&mut live, false, sc)
+  if sc == usize.ZERO { return move live }
+  let bc = callee.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let insts = List<usize>.asSlice(&callee.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      match callee.instruction(insts[i]).operation {
+        Operation.SlotAddress {slot} => { if slot < sc { List<bool>.set(&mut live, slot, true) } }
+        Operation.SlotStart {slot} => { if slot < sc { List<bool>.set(&mut live, slot, true) } }
+        Operation.SlotEnd {slot} => { if slot < sc { List<bool>.set(&mut live, slot, true) } }
+        _ => {}
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return move live
+}
+
+fn liveSlotBytes(callee: &SsaFunction, live: &[bool]) -> u64 {
+  let sc = callee.slotCount()
+  let mut total: u64 = 0
+  let mut i = usize.ZERO
+  while i < sc && i < live.length {
+    if live[i] {
+      total = total + callee.slot(i).size
+    }
+    i = i + usize.ONE
+  }
+  return total
+}
+
+effect fn computeMarkedSlots(callee: &SsaFunction) -> List<bool> ! OutOfMemoryError ? &mut Allocator {
+  let sc = callee.slotCount()
+  let mut marked = run List<bool>.makeWithCapacity(sc)
+  run List<bool>.appendRepeated(&mut marked, false, sc)
+  if sc == usize.ZERO { return move marked }
+  let bc = callee.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let insts = List<usize>.asSlice(&callee.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      match callee.instruction(insts[i]).operation {
+        Operation.SlotStart {slot} => { if slot < sc { List<bool>.set(&mut marked, slot, true) } }
+        Operation.SlotEnd {slot} => { if slot < sc { List<bool>.set(&mut marked, slot, true) } }
+        _ => {}
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return move marked
+}
+
+effect fn cloneDataObject(obj: &DataObject) -> DataObject ! OutOfMemoryError ? &mut Allocator {
+  let mut ptrs = List<DataPointer>.make()
+  let ps = List<DataPointer>.asSlice(&obj.pointers)
+  let mut i = usize.ZERO
+  while i < ps.length {
+    run List<DataPointer>.append(
+      &mut ptrs,
+      DataPointer {
+        offset: ps[i].offset,
+        symbol: run Bytes.copy(Bytes.asSlice(&ps[i].symbol)),
+        addend: ps[i].addend,
+        size: ps[i].size,
+      },
+    )
+    i = i + usize.ONE
+  }
+  return DataObject {
+    symbol: run Bytes.copy(Bytes.asSlice(&obj.symbol)),
+    alignment: obj.alignment,
+    image: run Bytes.copy(Bytes.asSlice(&obj.image)),
+    pointers: move ptrs,
+    framed: obj.framed,
+    local: obj.local,
+    readonly: obj.readonly,
+    exported: obj.exported,
+  }
+}
+
+/// Builds one pre-analyzed [`PoolCallee`] from a finished raw `SsaFunction` and its non-framed
+/// `DataObject`s. Safe to call in parallel across Stage-1 worker threads!
+pub effect fn buildPoolCallee(
+  function: SsaFunction,
+  objects: List<DataObject>,
+  hint: InlineHint,
+  trapOrigins: TrapOriginTable,
+  packageName: &[u8],
+) -> PoolCallee ! OutOfMemoryError ? &mut Allocator {
+  let cost = estimateCalleeCost(&function)
+  let liveSlots = run computeLiveSlots(&function)
+  let stackBytes = liveSlotBytes(&function, List<bool>.asSlice(&liveSlots))
+  let instCount = function.heldCount()
+  let blockCount = function.blockCount()
+  let hasDynamicSlot = calleeUsesDynamicSlot(&function)
+  let hasFrameAddr = calleeHasFrameAddress(&function)
+  let hasReturnsTwice = function.hasReturnsTwice()
+  let hasByvalParam = calleeHasByval(&function)
+  let isLeaf = calleeIsLeaf(&function)
+  let isSelfRecursive = !isLeaf && calleeIsSelfRecursive(&function)
+  let graph = run SsaGraph.of(&function)
+  let mut rpo = List<usize>.make()
+  run List<usize>.appendSlice(&mut rpo, graph.reversePostorder())
+  let hasReturn = calleeHasReturn(&function, List<usize>.asSlice(&rpo))
+  let markedSlots = run computeMarkedSlots(&function)
+  // Keep only non-framed DataObjects (framed objects describe the callee's own stack frame).
+  let mut keptObjects = List<DataObject>.make()
+  let rawObjs = List<DataObject>.asSlice(&objects)
+  let mut oi = usize.ZERO
+  while oi < rawObjs.length {
+    if !rawObjs[oi].framed {
+      run List<DataObject>.append(&mut keptObjects, run cloneDataObject(&rawObjs[oi]))
+    }
+    oi = oi + usize.ONE
+  }
+  return PoolCallee {
+    function: move function,
+    objects: move keptObjects,
+    hint: hint,
+    trapOrigins: move trapOrigins,
+    packageName: run Bytes.copy(packageName),
+    cost: cost,
+    stackBytes: stackBytes,
+    instCount: instCount,
+    blockCount: blockCount,
+    hasDynamicSlot: hasDynamicSlot,
+    hasFrameAddr: hasFrameAddr,
+    hasReturnsTwice: hasReturnsTwice,
+    hasByvalParam: hasByvalParam,
+    isLeaf: isLeaf,
+    isSelfRecursive: isSelfRecursive,
+    hasReturn: hasReturn,
+    rpo: move rpo,
+    liveSlots: move liveSlots,
+    markedSlots: move markedSlots,
+  }
+}
+
+impl SsaInlinePool {
+  /// Creates an empty pool.
+  pub fn empty() -> SsaInlinePool {
+    return SsaInlinePool {
+      callees: List<PoolCallee>.make(),
+      buckets: List<usize>.make(),
+      next: List<usize>.make(),
+    }
+  }
+
+  /// Creates an immutable indexed pool from a list of Stage-1 [`PoolCallee`]s.
+  pub effect fn fromCallees(callees: List<PoolCallee>) -> SsaInlinePool ! OutOfMemoryError ? &mut Allocator {
+    let count = List<PoolCallee>.length(&callees)
+    if count == usize.ZERO {
+      return SsaInlinePool.empty()
+    }
+    let mut cap: usize = 64
+    while cap < count * 2 {
+      cap = cap * 2
+    }
+    let mut buckets = run List<usize>.makeWithCapacity(cap)
+    run List<usize>.appendRepeated(&mut buckets, usize.MAX, cap)
+    let mut next = run List<usize>.makeWithCapacity(count)
+    run List<usize>.appendRepeated(&mut next, usize.MAX, count)
+    let mask = cap - usize.ONE
+    let slice = List<PoolCallee>.asSlice(&callees)
+    let mut i = usize.ZERO
+    while i < count {
+      let h = u64.toUsize(hashBytes(0x9E3779B97F4A7C15, slice[i].function.name()))
+      let b = usize.bitAnd(h, mask)
+      let prev = List<usize>.get(&buckets, b)
+      List<usize>.set(&mut next, i, prev)
+      List<usize>.set(&mut buckets, b, i)
+      i = i + usize.ONE
+    }
+    return SsaInlinePool {
+      callees: move callees,
+      buckets: move buckets,
+      next: move next,
+    }
+  }
+
+  /// Returns the number of callees in the pool.
+  pub fn count(self: &Self) -> usize {
+    return List<PoolCallee>.length(&self.callees)
+  }
+
+  /// O(1) read-only lookup of a callee by symbol name; returns `usize.MAX` if absent.
+  pub fn find(self: &Self, symbol: &[u8]) -> usize {
+    let cap = List<usize>.length(&self.buckets)
+    if cap == usize.ZERO { return usize.MAX }
+    let mask = cap - usize.ONE
+    let h = u64.toUsize(hashBytes(0x9E3779B97F4A7C15, symbol))
+    let b = usize.bitAnd(h, mask)
+    let slice = List<PoolCallee>.asSlice(&self.callees)
+    let mut cur = List<usize>.get(&self.buckets, b)
+    while cur != usize.MAX {
+      if sameBytes(slice[cur].function.name(), symbol) {
+        return cur
+      }
+      cur = List<usize>.get(&self.next, cur)
+    }
+    return usize.MAX
+  }
+}
+
+fn checkPoolSafety(
+  caller: &SsaFunction,
+  callerHasReturnsTwice: bool,
+  callInst: usize,
+  callee: &PoolCallee,
+) -> bool {
+  if callee.hint == InlineHint.Never { return false }
+  if callee.isSelfRecursive { return false }
+  if !callee.hasReturn { return false }
+  if callee.hasFrameAddr || callee.hasByvalParam || callee.hasReturnsTwice || callerHasReturnsTwice {
+    return false
+  }
+  let inst = caller.instruction(callInst)
+  let fixed = match inst.operation {
+    Operation.Call {fixed, returnsTwice, ..} => {
+      if returnsTwice { return false }
+      fixed
+    }
+    _ => { return false }
+  }
+  if callee.function.variadic || fixed != usize.MAX { return false }
+  if caller.strictFloat != callee.function.strictFloat { return false }
+  let calleeFeat = callee.function.targetFeatures()
+  if calleeFeat.length != usize.ZERO && !sameBytes(caller.targetFeatures(), calleeFeat) {
+    return false
+  }
+  let ops = caller.operandsOf(callInst)
+  let cArgs = List<u64>.asSlice(&callee.function.arguments)
+  if ops.length != cArgs.length { return false }
+  let mut i = usize.ZERO
+  while i < ops.length {
+    if !caller.kindOf(ops[i]).equals(callee.function.kindOf(cArgs[i])) {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return inst.kind.equals(callee.function.result)
+    && inst.secondKind.equals(callee.function.secondResultKind)
+    && inst.thirdKind.equals(callee.function.thirdResultKind)
+    && inst.fourthKind.equals(callee.function.fourthResultKind)
+}
+
+fn hasSlotAddressOperand(caller: &SsaFunction, callInst: usize) -> bool {
+  let ops = caller.operandsOf(callInst)
+  let mut i = usize.ZERO
+  while i < ops.length {
+    let v = caller.value(ops[i])
+    if v.definition == Definition.Result {
+      if let Operation.SlotAddress {..} = caller.instruction(v.owner).operation {
+        return true
+      }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn hasObjectSymbol(objects: &[DataObject], symbol: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < objects.length {
+    if sameBytes(Bytes.asSlice(&objects[i].symbol), symbol) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn mergeCalleeObjects(
+  callerObjects: &mut List<DataObject>,
+  calleeObjects: &[DataObject],
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i = usize.ZERO
+  while i < calleeObjects.length {
+    if !calleeObjects[i].framed {
+      let sym = Bytes.asSlice(&calleeObjects[i].symbol)
+      if !hasObjectSymbol(List<DataObject>.asSlice(&callerObjects.*), sym) {
+        run List<DataObject>.append(&mut callerObjects.*, run cloneDataObject(&calleeObjects[i]))
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Fast pool-backed splice using precomputed `callee.rpo`, `callee.markedSlots`, and
+/// `callee.hasDynamicSlot` without cloning `callee` or sweeping the entire caller per call.
+effect fn splicePoolCallee(
+  caller: &mut SsaFunction,
+  callerTraps: &mut TrapOriginTable,
+  callInst: usize,
+  callee: &PoolCallee,
+  recordTrapOrigins: bool,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let cf = &callee.function
+  let inst = caller.instruction(callInst)
+  let callBlock = inst.block
+  let callPlace = inst.place
+  let resCount = inst.resultCount()
+  let res0 = inst.result
+  let k0 = inst.kind
+  let k1 = inst.secondKind
+  let k2 = inst.thirdKind
+  let k3 = inst.fourthKind
+
+  let mut callOperands = List<u64>.make()
+  run List<u64>.appendSlice(&mut callOperands, caller.operandsOf(callInst))
+
+  let cbInsts = List<usize>.asSlice(&caller.block(callBlock).instructions)
+  let mut callPos = usize.MAX
+  let mut idx = usize.ZERO
+  while idx < cbInsts.length {
+    if cbInsts[idx] == callInst {
+      callPos = idx
+      break
+    }
+    idx = idx + usize.ONE
+  }
+  if callPos == usize.MAX { return usize.MAX }
+
+  let mut postInsts = List<usize>.make()
+  idx = callPos + usize.ONE
+  while idx < cbInsts.length {
+    run List<usize>.append(&mut postInsts, cbInsts[idx])
+    idx = idx + usize.ONE
+  }
+
+  let contBlock = run caller.addJumpBlock(usize.ZERO, &[], callPlace)
+  run caller.copyExit(callBlock, contBlock)
+  let postSlice = List<usize>.asSlice(&postInsts)
+  idx = usize.ZERO
+  while idx < postSlice.length {
+    run caller.moveInstruction(postSlice[idx], contBlock, idx)
+    idx = idx + usize.ONE
+  }
+
+  // Remap caller trap-origin entries moved to `contBlock`.
+  let existingTraps = List<TrapOrigin>.asMutSlice(&mut callerTraps.entries)
+  idx = usize.ZERO
+  while idx < existingTraps.length {
+    if existingTraps[idx].block == callBlock {
+      if existingTraps[idx].instruction == usize.MAX {
+        existingTraps[idx].block = contBlock
+      } else {
+        let mut moved = false
+        let mut p = usize.ZERO
+        while p < postSlice.length {
+          if postSlice[p] == existingTraps[idx].instruction {
+            moved = true
+            break
+          }
+          p = p + usize.ONE
+        }
+        if moved { existingTraps[idx].block = contBlock }
+      }
+    }
+    idx = idx + usize.ONE
+  }
+  drop existingTraps
+
+  caller.remove(callInst)
+
+  if resCount >= usize.ONE {
+    let p0 = run caller.addParameter(contBlock, k0)
+    run caller.replaceAllUses(res0, p0)
+  }
+  if resCount >= 2 {
+    let p1 = run caller.addParameter(contBlock, k1)
+    run caller.replaceAllUses(res0 + 1, p1)
+  }
+  if resCount >= 3 {
+    let p2 = run caller.addParameter(contBlock, k2)
+    run caller.replaceAllUses(res0 + 2, p2)
+  }
+  if resCount >= 4 {
+    let p3 = run caller.addParameter(contBlock, k3)
+    run caller.replaceAllUses(res0 + 3, p3)
+  }
+
+  let sc = cf.slotCount()
+  let mut slotMap = run List<usize>.makeWithCapacity(sc)
+  let mut wrappedSlots = List<usize>.make()
+  let liveSlice = List<bool>.asSlice(&callee.liveSlots)
+  let markedSlice = List<bool>.asSlice(&callee.markedSlots)
+  idx = usize.ZERO
+  while idx < sc {
+    if idx < liveSlice.length && !liveSlice[idx] {
+      run List<usize>.append(&mut slotMap, usize.MAX)
+      idx = idx + usize.ONE
+      continue
+    }
+    let sl = cf.slot(idx)
+    let newSlot = run caller.declareSlot(sl.size, sl.alignment)
+    run List<usize>.append(&mut slotMap, newSlot)
+    if idx < markedSlice.length && !markedSlice[idx] {
+      let endPos = List<usize>.length(&caller.block(callBlock).instructions)
+      drop run caller.insertInstruction(callBlock, endPos, Operation.SlotStart {slot: newSlot}, Kind.unit(), &[], callPlace)
+      run List<usize>.append(&mut wrappedSlots, newSlot)
+    }
+    idx = idx + usize.ONE
+  }
+  let wrappedSlice = List<usize>.asSlice(&wrappedSlots)
+  idx = usize.ZERO
+  while idx < wrappedSlice.length {
+    drop run caller.insertInstruction(contBlock, idx, Operation.SlotEnd {slot: wrappedSlice[idx]}, Kind.unit(), &[], callPlace)
+    idx = idx + usize.ONE
+  }
+
+  let mut savedSp = none()
+  if callee.hasDynamicSlot {
+    let endPos = List<usize>.length(&caller.block(callBlock).instructions)
+    let addrKind = caller.addressKind()
+    savedSp = run caller.insertInstruction(callBlock, endPos, Operation.StackSave, addrKind, &[], callPlace)
+  }
+
+  let cvCount = cf.valueCount()
+  let mut valMap = run List<u64>.makeWithCapacity(cvCount)
+  run List<u64>.appendRepeated(&mut valMap, none(), cvCount)
+
+  let cArgs = List<u64>.asSlice(&cf.arguments)
+  let opSlice = List<u64>.asSlice(&callOperands)
+  idx = usize.ZERO
+  while idx < cArgs.length {
+    List<u64>.set(&mut valMap, u64.toUsize(cArgs[idx]), opSlice[idx])
+    idx = idx + usize.ONE
+  }
+
+  idx = usize.ZERO
+  while idx < cvCount {
+    let v = usize.toU64(idx)
+    if cf.value(v).definition == Definition.Constant {
+      let cloned = run cloneConstant(&mut caller.*, cf, v)
+      List<u64>.set(&mut valMap, idx, cloned)
+    }
+    idx = idx + usize.ONE
+  }
+
+  let cbc = cf.blockCount()
+  let mut blockMap = run List<usize>.makeWithCapacity(cbc)
+  run List<usize>.appendRepeated(&mut blockMap, usize.MAX, cbc)
+  let rpo = List<usize>.asSlice(&callee.rpo)
+  let mut ri = usize.ZERO
+  while ri < rpo.length {
+    let cb = rpo[ri]
+    let nb = run caller.newBlock()
+    List<usize>.set(&mut blockMap, cb, nb)
+    let params = List<u64>.asSlice(&cf.block(cb).parameters)
+    let mut pi = usize.ZERO
+    while pi < params.length {
+      let np = run caller.addParameter(nb, cf.kindOf(params[pi]))
+      List<u64>.set(&mut valMap, u64.toUsize(params[pi]), np)
+      pi = pi + usize.ONE
+    }
+    ri = ri + usize.ONE
+  }
+
+  let ciCount = cf.instructionCount()
+  let mut instMap = run List<usize>.makeWithCapacity(ciCount)
+  run List<usize>.appendRepeated(&mut instMap, usize.MAX, ciCount)
+
+  let mut returnCount = usize.ZERO
+  ri = usize.ZERO
+  while ri < rpo.length {
+    let cb = rpo[ri]
+    let nb = List<usize>.get(&blockMap, cb)
+    let cBlk = cf.block(cb)
+    caller.locate(cBlk.startPlace)
+    caller.startBlock(nb)
+    let cInsts = List<usize>.asSlice(&cBlk.instructions)
+    let mut ii = usize.ZERO
+    while ii < cInsts.length {
+      let ci = cInsts[ii]
+      let cInst = cf.instruction(ci)
+      if cInst.removed {
+        ii = ii + usize.ONE
+        continue
+      }
+      let cOps = cf.operandsOf(ci)
+      let mut mOps = run List<u64>.makeWithCapacity(cOps.length)
+      let mut oi = usize.ZERO
+      while oi < cOps.length {
+        let ov = cOps[oi]
+        let mv = if ov == none() { none() } else { List<u64>.get(&valMap, u64.toUsize(ov)) }
+        run List<u64>.append(&mut mOps, mv)
+        oi = oi + usize.ONE
+      }
+      caller.locate(cInst.place)
+      let newInstIdx = caller.instructionCount()
+      let res = run emitRemappedInstruction(
+        &mut caller.*,
+        cf,
+        cInst,
+        List<u64>.asSlice(&mOps),
+        List<usize>.asSlice(&slotMap),
+        true,
+      )
+      List<usize>.set(&mut instMap, ci, newInstIdx)
+      if cInst.pure {
+        if let Operation.Call {..} = cInst.operation { caller.markPureCall(newInstIdx) }
+        else if let Operation.Load {..} = cInst.operation { caller.markNonTrappingLoad(newInstIdx) }
+      }
+      let rc = cInst.resultCount()
+      let mut rj = usize.ZERO
+      while rj < rc {
+        List<u64>.set(&mut valMap, u64.toUsize(cInst.result) + rj, res + usize.toU64(rj))
+        rj = rj + usize.ONE
+      }
+      ii = ii + usize.ONE
+    }
+
+    caller.locate(cBlk.place)
+    match cBlk.exit {
+      Exit.Jump => {
+        let e = &List<Edge>.asSlice(&cBlk.edges)[usize.ZERO]
+        let mut eargs = List<u64>.make()
+        let ea = List<u64>.asSlice(&e.arguments)
+        let mut k = usize.ZERO
+        while k < ea.length {
+          run List<u64>.append(&mut eargs, List<u64>.get(&valMap, u64.toUsize(ea[k])))
+          k = k + usize.ONE
+        }
+        run caller.jumpWith(List<usize>.get(&blockMap, e.block), List<u64>.asSlice(&eargs))
+      }
+      Exit.Branch => {
+        let edges = List<Edge>.asSlice(&cBlk.edges)
+        let mut a0 = List<u64>.make()
+        let mut a1 = List<u64>.make()
+        let ea0 = List<u64>.asSlice(&edges[usize.ZERO].arguments)
+        let mut k = usize.ZERO
+        while k < ea0.length {
+          run List<u64>.append(&mut a0, List<u64>.get(&valMap, u64.toUsize(ea0[k])))
+          k = k + usize.ONE
+        }
+        let ea1 = List<u64>.asSlice(&edges[usize.ONE].arguments)
+        k = usize.ZERO
+        while k < ea1.length {
+          run List<u64>.append(&mut a1, List<u64>.get(&valMap, u64.toUsize(ea1[k])))
+          k = k + usize.ONE
+        }
+        let cond = List<u64>.get(&valMap, u64.toUsize(cBlk.value))
+        run caller.branchWith(
+          cond,
+          List<usize>.get(&blockMap, edges[usize.ZERO].block), List<u64>.asSlice(&a0),
+          List<usize>.get(&blockMap, edges[usize.ONE].block), List<u64>.asSlice(&a1),
+        )
+      }
+      Exit.Switch => {
+        let edges = List<Edge>.asSlice(&cBlk.edges)
+        let mut newEdges = List<Edge>.make()
+        let mut ei = usize.ZERO
+        while ei < edges.length {
+          let mut eargs = List<u64>.make()
+          let ea = List<u64>.asSlice(&edges[ei].arguments)
+          let mut k = usize.ZERO
+          while k < ea.length {
+            run List<u64>.append(&mut eargs, List<u64>.get(&valMap, u64.toUsize(ea[k])))
+            k = k + usize.ONE
+          }
+          run List<Edge>.append(&mut newEdges, Edge {block: List<usize>.get(&blockMap, edges[ei].block), arguments: move eargs})
+          ei = ei + usize.ONE
+        }
+        let mut casesCopy = List<u64>.make()
+        run List<u64>.appendSlice(&mut casesCopy, List<u64>.asSlice(&cBlk.cases))
+        let sel = List<u64>.get(&valMap, u64.toUsize(cBlk.value))
+        run caller.unreachable()
+        caller.setSwitch(nb, sel, move casesCopy, move newEdges)
+      }
+      Exit.Return => {
+        returnCount = returnCount + usize.ONE
+        if callee.hasDynamicSlot && savedSp != none() {
+          run caller.stackRestore(savedSp)
+        }
+        let mut retArgs = List<u64>.make()
+        if resCount >= usize.ONE {
+          run List<u64>.append(&mut retArgs, List<u64>.get(&valMap, u64.toUsize(cBlk.value)))
+        }
+        if resCount >= 2 {
+          run List<u64>.append(&mut retArgs, List<u64>.get(&valMap, u64.toUsize(cBlk.secondValue)))
+        }
+        if resCount >= 3 {
+          run List<u64>.append(&mut retArgs, List<u64>.get(&valMap, u64.toUsize(cBlk.thirdValue)))
+        }
+        if resCount >= 4 {
+          run List<u64>.append(&mut retArgs, List<u64>.get(&valMap, u64.toUsize(cBlk.fourthValue)))
+        }
+        run caller.jumpWith(contBlock, List<u64>.asSlice(&retArgs))
+      }
+      Exit.Trap => {
+        run caller.trap()
+        if recordTrapOrigins {
+          let mut covered = false
+          let cTraps = List<TrapOrigin>.asSlice(&callee.trapOrigins.entries)
+          let mut ti = usize.ZERO
+          while ti < cTraps.length {
+            if cTraps[ti].block == cb && cTraps[ti].instruction == usize.MAX {
+              covered = true
+              break
+            }
+            ti = ti + usize.ONE
+          }
+          if !covered {
+            run callerTraps.add(nb, usize.MAX, cBlk.place, cf.name(), callPlace, usize.ONE)
+          }
+        }
+      }
+      _ => {
+        run caller.unreachable()
+      }
+    }
+    ri = ri + usize.ONE
+  }
+
+  // Remap explicit callee `TrapOriginTable` entries into caller's table.
+  let cTraps = List<TrapOrigin>.asSlice(&callee.trapOrigins.entries)
+  let mut ti = usize.ZERO
+  while ti < cTraps.length {
+    let ct = &cTraps[ti]
+    let mappedBlk = if ct.block < cbc { List<usize>.get(&blockMap, ct.block) } else { usize.MAX }
+    let mappedInst = if ct.instruction < ciCount { List<usize>.get(&instMap, ct.instruction) } else { usize.MAX }
+    let mappedCallSite = if ct.depth == usize.ZERO { callPlace } else { ct.callSitePlace }
+    run callerTraps.add(
+      mappedBlk,
+      mappedInst,
+      ct.originPlace,
+      Bytes.asSlice(&ct.originSymbol),
+      mappedCallSite,
+      ct.depth + usize.ONE,
+    )
+    ti = ti + usize.ONE
+  }
+
+  let calleeEntry = List<usize>.get(&blockMap, usize.ZERO)
+  run caller.setJump(callBlock, calleeEntry, &[])
+  if returnCount == usize.ZERO {
+    // All callee paths trapped/diverged: compact away unreachable `contBlock` (and any blocks only
+    // reached through it) immediately so downstream passes like `SsaPromotion.pruneParameters`
+    // never see unreachable blocks with stale outgoing edges or zero-predecessor parameters.
+    let beforeBlocks = caller.blockCount()
+    let graph = run SsaGraph.of(&caller.*)
+    let mut compactMap = run List<usize>.makeWithCapacity(beforeBlocks)
+    let mut nextIdx = usize.ZERO
+    idx = usize.ZERO
+    while idx < beforeBlocks {
+      if graph.reaches(idx) {
+        run List<usize>.append(&mut compactMap, nextIdx)
+        nextIdx = nextIdx + usize.ONE
+      } else {
+        run List<usize>.append(&mut compactMap, usize.MAX)
+      }
+      idx = idx + usize.ONE
+    }
+    drop run caller.compact()
+    let mut filtered = TrapOriginTable.empty()
+    let tSlice = List<TrapOrigin>.asSlice(&callerTraps.entries)
+    idx = usize.ZERO
+    while idx < tSlice.length {
+      let te = &tSlice[idx]
+      if te.block == usize.MAX {
+        run filtered.add(usize.MAX, te.instruction, te.originPlace, Bytes.asSlice(&te.originSymbol), te.callSitePlace, te.depth)
+      } else if te.block < beforeBlocks {
+        let nb = List<usize>.get(&compactMap, te.block)
+        if nb != usize.MAX {
+          run filtered.add(nb, te.instruction, te.originPlace, Bytes.asSlice(&te.originSymbol), te.callSitePlace, te.depth)
+        }
+      }
+      idx = idx + usize.ONE
+    }
+    callerTraps.* = move filtered
+    return usize.MAX - usize.ONE
+  }
+  return contBlock
+}
+
+fn callerHasDirectCall(caller: &SsaFunction) -> bool {
+  let bc = caller.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    let blk = caller.block(b)
+    if blk.exit == Exit.Trap {
+      b = b + usize.ONE
+      continue
+    }
+    let insts = List<usize>.asSlice(&blk.instructions)
+    let mut ii = usize.ZERO
+    while ii < insts.length {
+      if let Operation.Call {fixed, returnsTwice, ..} = caller.instruction(insts[ii]).operation {
+        if fixed == usize.MAX && !returnsTwice { return true }
+      }
+      ii = ii + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return false
+}
+
+/// Stage-1b parallel helper (§6.4): splices tiny leaf helpers (`isLeaf && cost <= 40`) and tiny
+/// `@inlineAlways` wrappers (`cost <= 80`) into a non-leaf `PoolCallee` in one pass so Stage-2
+/// callers see true bottom-up callee cost (e.g., `usize.toU64 -> checkedToU64` collapses to a
+/// 1-instruction leaf in the pool).
+pub effect fn inlinePoolLeaves(
+  caller: &mut SsaFunction,
+  callerObjects: &mut List<DataObject>,
+  pool: &SsaInlinePool,
+  callerPackage: &[u8],
+  enforceSamePackage: bool,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  if pool.count() == usize.ZERO { return usize.ZERO }
+  let callerHasRT = caller.hasReturnsTwice()
+  if callerHasRT || !callerHasDirectCall(&caller.*) { return usize.ZERO }
+
+  let callerSym = run Bytes.copy(caller.name())
+  let poolSlice = List<PoolCallee>.asSlice(&pool.callees)
+  let mut traps = TrapOriginTable.empty()
+  let mut totalInlined = usize.ZERO
+  let mut addedInsts = usize.ZERO
+
+  let graph = run SsaGraph.of(&caller.*)
+  let mut work = List<usize>.make()
+  let bc = caller.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    if !graph.reaches(b) || caller.block(b).exit == Exit.Trap {
+      b = b + usize.ONE
+      continue
+    }
+    let insts = List<usize>.asSlice(&caller.block(b).instructions)
+    let mut ii = usize.ZERO
+    while ii < insts.length {
+      let id = insts[ii]
+      if let Operation.Call {fixed, returnsTwice, ..} = caller.instruction(id).operation {
+        if fixed == usize.MAX && !returnsTwice {
+          run List<usize>.append(&mut work, id)
+        }
+      }
+      ii = ii + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+
+  let workSlice = List<usize>.asSlice(&work)
+  let mut wi = usize.ZERO
+  while wi < workSlice.length {
+    let instId = workSlice[wi]
+    wi = wi + usize.ONE
+    if caller.instruction(instId).removed { continue }
+    let symIdx = match caller.instruction(instId).operation {
+      Operation.Call {symbol, ..} => symbol
+      _ => { continue }
+    }
+    let calleeSym = caller.symbolName(symIdx)
+    if sameBytes(calleeSym, Bytes.asSlice(&callerSym)) { continue }
+    let calleeIdx = pool.find(calleeSym)
+    if calleeIdx == usize.MAX { continue }
+    let callee = &poolSlice[calleeIdx]
+    let ok = (callee.isLeaf && callee.cost <= 40)
+      || (callee.hint == InlineHint.Always && callee.cost <= 80)
+    if !ok { continue }
+    if enforceSamePackage && !sameBytes(Bytes.asSlice(&callee.packageName), callerPackage) {
+      continue
+    }
+    if !checkPoolSafety(&caller.*, callerHasRT, instId, callee) { continue }
+    if addedInsts + callee.instCount > 320 { continue }
+    let contBlock = run splicePoolCallee(
+      &mut caller.*,
+      &mut traps,
+      instId,
+      callee,
+      false,
+    )
+    if contBlock == usize.MAX { continue }
+    run mergeCalleeObjects(&mut callerObjects.*, List<DataObject>.asSlice(&callee.objects))
+    addedInsts = addedInsts + callee.instCount
+    totalInlined = totalInlined + usize.ONE
+    if contBlock == usize.MAX - usize.ONE { break }
+  }
+  if totalInlined > usize.ZERO {
+    caller.sweep()
+  }
+  return totalInlined
+}
+
+/// Result of Stage-1b leaf-folding on one pool callee (`SsaInline.inlinePoolLeavesCopy`).
+pub struct RefinedCallee {
+  pub function: SsaFunction,
+  pub objects: List<DataObject>,
+}
+
+/// Checks if `pool.callees[index]` calls at least one eligible tiny leaf or `@inlineAlways` wrapper
+/// in `pool`, and if so clones and splices those leaf calls into a [`RefinedCallee`] copy.
+/// Safe to call concurrently across Stage-1b worker threads against an immutable `pool`.
+pub effect fn inlinePoolLeavesCopy(
+  pool: &SsaInlinePool,
+  index: usize,
+  enforceSamePackage: bool,
+) -> Option<RefinedCallee> ! OutOfMemoryError ? &mut Allocator {
+  let poolSlice = List<PoolCallee>.asSlice(&pool.callees)
+  if index >= poolSlice.length { return Option<RefinedCallee>.none() }
+  let entry = &poolSlice[index]
+  if entry.isLeaf || entry.cost > 700 { return Option<RefinedCallee>.none() }
+  let cf = &entry.function
+  if cf.hasReturnsTwice() { return Option<RefinedCallee>.none() }
+  let pkg = Bytes.asSlice(&entry.packageName)
+  // Quick scan before cloning: verify at least one call targets a tiny leaf / `@inlineAlways`.
+  let mut found = false
+  let bc = cf.blockCount()
+  let mut b = usize.ZERO
+  while b < bc && !found {
+    let blk = cf.block(b)
+    if blk.exit != Exit.Trap {
+      let insts = List<usize>.asSlice(&blk.instructions)
+      let mut ii = usize.ZERO
+      while ii < insts.length {
+        if let Operation.Call {symbol, fixed, returnsTwice, ..} = cf.instruction(insts[ii]).operation {
+          if fixed == usize.MAX && !returnsTwice {
+            let sym = cf.symbolName(symbol)
+            if !sameBytes(sym, cf.name()) {
+              let ci = pool.find(sym)
+              if ci != usize.MAX {
+                let target = &poolSlice[ci]
+                let ok = (target.isLeaf && target.cost <= 40)
+                  || (target.hint == InlineHint.Always && target.cost <= 80)
+                if ok && (!enforceSamePackage || sameBytes(Bytes.asSlice(&target.packageName), pkg)) {
+                  if checkPoolSafety(cf, false, insts[ii], target) {
+                    found = true
+                    break
+                  }
+                }
+              }
+            }
+          }
+        }
+        ii = ii + usize.ONE
+      }
+    }
+    b = b + usize.ONE
+  }
+  if !found { return Option<RefinedCallee>.none() }
+
+  let mut fnCopy = run cloneSsaFunction(cf)
+  let mut objsCopy = List<DataObject>.make()
+  let rawObjs = List<DataObject>.asSlice(&entry.objects)
+  let mut oi = usize.ZERO
+  while oi < rawObjs.length {
+    run List<DataObject>.append(&mut objsCopy, run cloneDataObject(&rawObjs[oi]))
+    oi = oi + usize.ONE
+  }
+  let spliced = run inlinePoolLeaves(&mut fnCopy, &mut objsCopy, pool, pkg, enforceSamePackage)
+  if spliced == usize.ZERO { return Option<RefinedCallee>.none() }
+  return Option<RefinedCallee>.some(RefinedCallee {function: move fnCopy, objects: move objsCopy})
+}
+
+/// Lock-free parallel Stage-2 inliner (§6.4): inlines eligible `Quiet` callees from the immutable
+/// [`SsaInlinePool`] into `caller` (up to `budget.maxDepth` rounds), merging callee non-framed
+/// `DataObject`s (including trap site labels) into `callerObjects` and remapping `callerTraps`.
+pub effect fn inlineFromPool(
+  caller: &mut SsaFunction,
+  callerObjects: &mut List<DataObject>,
+  callerTraps: &mut TrapOriginTable,
+  pool: &SsaInlinePool,
+  callerPackage: &[u8],
+  enforceSamePackage: bool,
+  budget: &InlineBudget,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  if pool.count() == usize.ZERO { return usize.ZERO }
+  let callerHasRT = caller.hasReturnsTwice()
+  if callerHasRT || !callerHasDirectCall(&caller.*) { return usize.ZERO }
+
+  let callerSym = run Bytes.copy(caller.name())
+  let mut callerInstCount = caller.heldCount()
+  let mut addedInstCount = usize.ZERO
+  let mut addedStackBytes: u64 = 0
+  let mut totalInlined = usize.ZERO
+  let poolSlice = List<PoolCallee>.asSlice(&pool.callees)
+  let isSpeed = budget.threshold >= 150
+  // Stage-2 callers enter unpromoted (~3-4x raw SSA instruction density), while `addedInstCount`
+  // sums pre-promoted callee instructions against `budget.maxCallerInstructions`.
+  let hardInstCap: usize = if isSpeed { 48000 } else { 20000 }
+  let slotBonus: i64 = if isSpeed { 160 } else { 40 }
+  let hintBonus: i64 = if isSpeed { 280 } else { 150 }
+  let leafBypassCost: i64 = if isSpeed { 64 } else { 40 }
+
+  // Track per-callee splice count inside this caller to bound mutual recursion cleanly.
+  let mut calleeCounts = List<usize>.make()
+  let mut calleeIds = List<usize>.make()
+
+  let mut depth = usize.ZERO
+  while depth < budget.maxDepth {
+    let graph = run SsaGraph.of(&caller.*)
+    let mut coldBlocks = run computeColdBlocks(&caller.*, &graph)
+    let mut loopBlocks = run computeLoopBlocks(&caller.*, &graph)
+
+    // Snapshot candidate direct calls in reachable caller blocks.
+    let mut work = List<usize>.make()
+    let bc = caller.blockCount()
+    let mut b = usize.ZERO
+    while b < bc {
+      if !graph.reaches(b) {
+        b = b + usize.ONE
+        continue
+      }
+      let insts = List<usize>.asSlice(&caller.block(b).instructions)
+      let mut ii = usize.ZERO
+      while ii < insts.length {
+        let id = insts[ii]
+        if let Operation.Call {fixed, returnsTwice, ..} = caller.instruction(id).operation {
+          if fixed == usize.MAX && !returnsTwice {
+            run List<usize>.append(&mut work, id)
+          }
+        }
+        ii = ii + usize.ONE
+      }
+      b = b + usize.ONE
+    }
+
+    let mut splicedInRound = false
+    let workSlice = List<usize>.asSlice(&work)
+    let mut wi = usize.ZERO
+    while wi < workSlice.length {
+      let instId = workSlice[wi]
+      wi = wi + usize.ONE
+      if caller.instruction(instId).removed { continue }
+      let symIdx = match caller.instruction(instId).operation {
+        Operation.Call {symbol, ..} => symbol
+        _ => { continue }
+      }
+      let calleeSym = caller.symbolName(symIdx)
+      // Never inline direct self-recursion.
+      if sameBytes(calleeSym, Bytes.asSlice(&callerSym)) { continue }
+      let calleeIdx = pool.find(calleeSym)
+      if calleeIdx == usize.MAX { continue }
+      let callee = &poolSlice[calleeIdx]
+
+      if enforceSamePackage && !sameBytes(Bytes.asSlice(&callee.packageName), callerPackage) {
+        continue
+      }
+      if !checkPoolSafety(&caller.*, callerHasRT, instId, callee) { continue }
+
+      // Guard against mutual recursion blowup in the same caller. Non-recursive leaf callees,
+      // `@inlineAlways` wrappers (e.g. `usize.toU64 -> checkedToU64`), and tiny call-sized helpers
+      // are never artificially capped.
+      let mut prevSplices = usize.ZERO
+      let mut seenSlot = usize.MAX
+      let uncapped = callee.isLeaf || callee.hint == InlineHint.Always || callee.cost <= leafBypassCost
+      if !uncapped {
+        let idSlice = List<usize>.asSlice(&calleeIds)
+        let mut si = usize.ZERO
+        while si < idSlice.length {
+          if idSlice[si] == calleeIdx {
+            seenSlot = si
+            prevSplices = List<usize>.get(&calleeCounts, si)
+            break
+          }
+          si = si + usize.ONE
+        }
+        if prevSplices >= 32 { continue }
+      }
+
+      let callBlock = caller.instruction(instId).block
+      let isCold = callBlock < List<bool>.length(&coldBlocks) && List<bool>.get(&coldBlocks, callBlock)
+      let inLoop = callBlock < List<bool>.length(&loopBlocks) && List<bool>.get(&loopBlocks, callBlock)
+
+      if budget.skipColdBlocks && isCold && callee.hint != InlineHint.Always { continue }
+
+      let mut threshold: i64 = if callee.hint == InlineHint.Always {
+        budget.alwaysThreshold
+      } else {
+        let mut t = budget.threshold
+        if callee.hint == InlineHint.Hint { t = t + hintBonus }
+        if inLoop { t = t + budget.loopBonus }
+        if callee.blockCount == usize.ONE { t = t + budget.singleBlockBonus }
+        let ops = caller.operandsOf(instId)
+        let mut oi = usize.ZERO
+        while oi < ops.length {
+          if caller.isConstant(ops[oi]) {
+            t = t + budget.constantArgBonus
+          }
+          oi = oi + usize.ONE
+        }
+        if hasSlotAddressOperand(&caller.*, instId) { t = t + slotBonus }
+        t
+      }
+      // `@inlineAlways` and tiny call-sized wrappers always inline regardless of caller growth cap
+      // (matching `MirInline.alwaysBody` and `MirInline.callSized`), preventing hot inner-loop
+      // conversions and slice/list accessors from remaining out-of-line.
+      if callee.cost > threshold { continue }
+      let bypassGrowth = (callee.hint == InlineHint.Always && callee.cost <= 240)
+        || (callee.isLeaf && callee.cost <= leafBypassCost)
+        || callee.cost <= leafBypassCost
+      if !bypassGrowth && (addedInstCount + callee.instCount > budget.maxCallerInstructions || callerInstCount + callee.instCount > hardInstCap) { continue }
+      if !bypassGrowth && addedStackBytes + callee.stackBytes > budget.maxStackGrowthBytes { continue }
+
+      let contBlock = run splicePoolCallee(
+        &mut caller.*,
+        &mut callerTraps.*,
+        instId,
+        callee,
+        budget.recordTrapOrigins,
+      )
+      if contBlock == usize.MAX { continue }
+
+      run mergeCalleeObjects(&mut callerObjects.*, List<DataObject>.asSlice(&callee.objects))
+      callerInstCount = callerInstCount + callee.instCount
+      addedInstCount = addedInstCount + callee.instCount
+      addedStackBytes = addedStackBytes + callee.stackBytes
+      totalInlined = totalInlined + usize.ONE
+      splicedInRound = true
+
+      if !uncapped {
+        if seenSlot != usize.MAX {
+          List<usize>.set(&mut calleeCounts, seenSlot, prevSplices + usize.ONE)
+        } else {
+          run List<usize>.append(&mut calleeIds, calleeIdx)
+          run List<usize>.append(&mut calleeCounts, usize.ONE)
+        }
+      }
+
+      if contBlock == usize.MAX - usize.ONE {
+        // `splicePoolCallee` compacted away a diverging continuation; restart the round so
+        // `SsaGraph`, `coldBlocks`, `loopBlocks`, and the call worklist reflect compacted blocks.
+        break
+      }
+
+      // Propagate cold/inLoop flags to `contBlock` and all spliced callee blocks without rebuilding CFG!
+      let blocksAfter = caller.blockCount()
+      while List<bool>.length(&coldBlocks) < blocksAfter {
+        run List<bool>.append(&mut coldBlocks, isCold)
+        run List<bool>.append(&mut loopBlocks, inLoop)
+      }
+    }
+
+    if splicedInRound {
+      caller.sweep()
+    } else {
+      break
+    }
+    depth = depth + usize.ONE
+  }
+
+  // Final bounded cleanup (up to 2 sweeps): splice any remaining non-cold calls to tiny helpers
+  // or `@inlineAlways` wrappers (e.g. `usize.toU64 -> checkedToU64`) exposed on the final round.
+  if depth == budget.maxDepth {
+    let mut sweepRound = usize.ZERO
+    while sweepRound < 2 {
+      let graph = run SsaGraph.of(&caller.*)
+      let mut coldBlocks = run computeColdBlocks(&caller.*, &graph)
+      let mut work = List<usize>.make()
+      let bc = caller.blockCount()
+      let mut b = usize.ZERO
+      while b < bc {
+        if !graph.reaches(b) {
+          b = b + usize.ONE
+          continue
+        }
+        let insts = List<usize>.asSlice(&caller.block(b).instructions)
+        let mut ii = usize.ZERO
+        while ii < insts.length {
+          let id = insts[ii]
+          if let Operation.Call {fixed, returnsTwice, ..} = caller.instruction(id).operation {
+            if fixed == usize.MAX && !returnsTwice {
+              run List<usize>.append(&mut work, id)
+            }
+          }
+          ii = ii + usize.ONE
+        }
+        b = b + usize.ONE
+      }
+      let mut swept = false
+      let workSlice = List<usize>.asSlice(&work)
+      let mut wi = usize.ZERO
+      while wi < workSlice.length {
+        let instId = workSlice[wi]
+        wi = wi + usize.ONE
+        if caller.instruction(instId).removed { continue }
+        let symIdx = match caller.instruction(instId).operation {
+          Operation.Call {symbol, ..} => symbol
+          _ => { continue }
+        }
+        let calleeSym = caller.symbolName(symIdx)
+        if sameBytes(calleeSym, Bytes.asSlice(&callerSym)) { continue }
+        let calleeIdx = pool.find(calleeSym)
+        if calleeIdx == usize.MAX { continue }
+        let callee = &poolSlice[calleeIdx]
+        let eligible = (callee.isLeaf && callee.cost <= leafBypassCost)
+          || (callee.hint == InlineHint.Always && callee.cost <= 120)
+        if !eligible { continue }
+        if enforceSamePackage && !sameBytes(Bytes.asSlice(&callee.packageName), callerPackage) {
+          continue
+        }
+        if !checkPoolSafety(&caller.*, callerHasRT, instId, callee) { continue }
+        let callBlock = caller.instruction(instId).block
+        let isCold = callBlock < List<bool>.length(&coldBlocks) && List<bool>.get(&coldBlocks, callBlock)
+        if budget.skipColdBlocks && isCold && callee.hint != InlineHint.Always { continue }
+        let contBlock = run splicePoolCallee(
+          &mut caller.*,
+          &mut callerTraps.*,
+          instId,
+          callee,
+          budget.recordTrapOrigins,
+        )
+        if contBlock == usize.MAX { continue }
+        run mergeCalleeObjects(&mut callerObjects.*, List<DataObject>.asSlice(&callee.objects))
+        totalInlined = totalInlined + usize.ONE
+        swept = true
+        if contBlock == usize.MAX - usize.ONE { break }
+        let blocksAfter = caller.blockCount()
+        while List<bool>.length(&coldBlocks) < blocksAfter {
+          run List<bool>.append(&mut coldBlocks, isCold)
+        }
+      }
+      if swept {
+        caller.sweep()
+      } else {
+        break
+      }
+      sweepRound = sweepRound + usize.ONE
+    }
+  }
+
+  return totalInlined
 }
