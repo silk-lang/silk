@@ -2,6 +2,12 @@
 #ifndef _SILK_LIMITS_H
 #define _SILK_LIMITS_H
 
+/* Signal to glibc's /usr/include/limits.h that the compiler-owned limits.h has already been
+   entered so it does not bounce back into a failing second #include_next <limits.h>. */
+#ifndef _GCC_LIMITS_H_
+#define _GCC_LIMITS_H_
+#endif
+
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1
 #if defined(__has_include_next)
 #if __has_include_next(<limits.h>)
