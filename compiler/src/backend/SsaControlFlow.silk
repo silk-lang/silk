@@ -65,6 +65,7 @@ pub effect fn simplify(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? 
     if run fuseSwitches(&mut function.*) { now = true }
     if run mergeSwitchArms(&mut function.*) { now = true }
     if run collapseIdentitySwitches(&mut function.*) { now = true }
+    if run fuseCorrelatedBranches(&mut function.*) { now = true }
     if run speculateBranches(&mut function.*) { now = true }
     if run joinBranches(&mut function.*) { now = true }
     if run function.compact() { now = true }
@@ -580,6 +581,547 @@ pub effect fn speculateBranches(function: &mut SsaFunction) -> bool ! OutOfMemor
       }
     }
     block = block + usize.ONE
+  }
+  return changed
+}
+
+// Whether `block` has zero non-removed instructions, or a single non-removed integer `Compare`
+// instruction whose sole use in the function is `block`'s branch condition.
+fn isCorrelatedJoinBlock(function: &SsaFunction, uses: &[usize], block: usize) -> bool {
+  let found = function.block(block)
+  if found.exit != Exit.Branch || found.value == none() || function.isConstant(found.value) { return false }
+  let listed = List<usize>.asSlice(&found.instructions)
+  let mut liveCount = usize.ZERO
+  let mut liveId = usize.MAX
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let id = listed[at]
+    if !function.instruction(id).removed {
+      liveCount = liveCount + usize.ONE
+      if liveCount > usize.ONE { return false }
+      liveId = id
+    }
+    at = at + usize.ONE
+  }
+  if liveCount == usize.ZERO { return true }
+  let inst = function.instruction(liveId)
+  if inst.result != found.value { return false }
+  let vIdx = u64.toUsize(found.value)
+  if vIdx >= uses.length || uses[vIdx] != usize.ONE { return false }
+  if let Operation.Compare {predicate} = inst.operation {
+    return isIntPredicate(predicate)
+  }
+  return false
+}
+
+// Returns `1` when `cond1` and `cond2` are equivalent scalar booleans, `2` when `cond2 == !cond1`,
+// and `0` otherwise.
+fn sameOrInverseCondition(function: &SsaFunction, cond1: u64, cond2: u64) -> usize {
+  if cond1 == none() || cond2 == none() { return usize.ZERO }
+  if cond1 == cond2 { return 1 }
+  let p1 = function.producerOf(cond1)
+  let p2 = function.producerOf(cond2)
+  if p1 == usize.MAX || p2 == usize.MAX { return usize.ZERO }
+  let i1 = function.instruction(p1)
+  let i2 = function.instruction(p2)
+  if i1.removed || i2.removed { return usize.ZERO }
+  let pred1 = match i1.operation {
+    Operation.Compare {predicate} => predicate
+    _ => { return usize.ZERO }
+  }
+  let pred2 = match i2.operation {
+    Operation.Compare {predicate} => predicate
+    _ => { return usize.ZERO }
+  }
+  if !isIntPredicate(pred1) || !isIntPredicate(pred2) { return usize.ZERO }
+  let ops1 = function.operandsOf(p1)
+  let ops2 = function.operandsOf(p2)
+  if ops1.length != 2 || ops2.length != 2 { return usize.ZERO }
+  if function.kindOf(ops1[usize.ZERO]).isVector() || function.kindOf(ops2[usize.ZERO]).isVector() { return usize.ZERO }
+  let mut aligned2 = pred2
+  if ops1[usize.ZERO] == ops2[usize.ZERO] && ops1[usize.ONE] == ops2[usize.ONE] {
+    aligned2 = pred2
+  } else if ops1[usize.ZERO] == ops2[usize.ONE] && ops1[usize.ONE] == ops2[usize.ZERO] {
+    aligned2 = swapIntPredicate(pred2)
+  } else {
+    return usize.ZERO
+  }
+  if aligned2 == pred1 { return 1 }
+  if aligned2 == invertIntPredicate(pred1) { return 2 }
+  return usize.ZERO
+}
+
+// Classifies incoming edge `(pred, edgeIdx) -> join1` against dominating branch `domBr`
+// (`Exit.Branch(cond, domT, domF)` with `domT != domF`): returns `1` if guaranteed `cond == true`,
+// `2` if guaranteed `cond == false`, else `0`.
+fn correlatedEdgeSide(
+  graph: &SsaGraph,
+  rawIn: &[usize],
+  domBr: usize,
+  domT: usize,
+  domF: usize,
+  join1: usize,
+  pred: usize,
+  edgeIdx: usize,
+) -> usize {
+  if pred == domBr && edgeIdx == usize.ZERO { return 1 }
+  if pred == domBr && edgeIdx == usize.ONE { return 2 }
+  if domT != join1 && rawIn[domT] == usize.ONE && graph.dominates(domT, pred) { return 1 }
+  if domF != join1 && rawIn[domF] == usize.ONE && graph.dominates(domF, pred) { return 2 }
+  return usize.ZERO
+}
+
+// Whether `block` is a loop header (has a reachable predecessor dominated by `block`).
+fn isCorrelatedLoopHeader(graph: &SsaGraph, block: usize) -> bool {
+  let preds = graph.predecessorsOf(block)
+  let mut i = usize.ZERO
+  while i < preds.length {
+    let p = preds[i]
+    if graph.reaches(p) && graph.dominates(block, p) { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+// Whether `arm` (an exclusive branch arm of `domBr`, when `arm != join1`) can reach any dominator
+// of `domBr` (i.e. contains a back-edge of a loop enclosing `domBr`) or exceeds 32 blocks, in
+// which case `join1` may be a loop exit and fusing across it could drag post-loop code into a loop.
+effect fn armHasEnclosingBackEdge(
+  function: &SsaFunction,
+  graph: &SsaGraph,
+  domBr: usize,
+  arm: usize,
+  join1: usize,
+  count: usize,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if arm == join1 { return false }
+  let mut visited = run List<bool>.makeWithCapacity(count)
+  run List<bool>.appendRepeated(&mut visited, false, count)
+  let mut queue = List<usize>.make()
+  run List<usize>.append(&mut queue, arm)
+  List<bool>.set(&mut visited, arm, true)
+  let mut head = usize.ZERO
+  while head < List<usize>.length(&queue) {
+    let cur = List<usize>.get(&queue, head)
+    let edges = List<Edge>.asSlice(&function.block(cur).edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let to = edges[ei].block
+      if graph.reaches(to) && graph.dominates(to, domBr) { return true }
+      if to != join1 && graph.reaches(to) && graph.dominates(arm, to) && !List<bool>.get(&visited, to) {
+        if List<usize>.length(&queue) >= 32 { return true }
+        run List<usize>.append(&mut queue, to)
+        List<bool>.set(&mut visited, to, true)
+      }
+      ei = ei + usize.ONE
+    }
+    head = head + usize.ONE
+  }
+  return false
+}
+
+// Collects all blocks reachable from `root` inside `root`'s dominator subtree (up to `maxBlocks`).
+// Returns `false` if the subtree exceeds `maxBlocks`.
+effect fn collectDominatedSubtree(
+  function: &SsaFunction,
+  graph: &SsaGraph,
+  root: usize,
+  maxBlocks: usize,
+  outBlocks: &mut List<usize>,
+  inSet: &mut List<bool>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  run List<usize>.append(&mut outBlocks.*, root)
+  List<bool>.set(&mut inSet.*, root, true)
+  let mut head = usize.ZERO
+  while head < List<usize>.length(&outBlocks.*) {
+    let cur = List<usize>.get(&outBlocks.*, head)
+    let edges = List<Edge>.asSlice(&function.block(cur).edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let to = edges[ei].block
+      if graph.dominates(root, to) && !List<bool>.get(&inSet.*, to) {
+        if List<usize>.length(&outBlocks.*) >= maxBlocks { return false }
+        run List<usize>.append(&mut outBlocks.*, to)
+        List<bool>.set(&mut inSet.*, to, true)
+      }
+      ei = ei + usize.ONE
+    }
+    head = head + usize.ONE
+  }
+  return true
+}
+
+effect fn substituteJoinParams(
+  sourceArgs: &[u64],
+  joinParams: &[u64],
+  replArgs: &[u64],
+  out: &mut List<u64>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut ai = usize.ZERO
+  while ai < sourceArgs.length {
+    let mut v = sourceArgs[ai]
+    let mut pi = usize.ZERO
+    while pi < joinParams.length {
+      if v == joinParams[pi] { v = replArgs[pi] break }
+      pi = pi + usize.ONE
+    }
+    run List<u64>.append(&mut out.*, v)
+    ai = ai + usize.ONE
+  }
+  return run List<u64>.appendSlice(&mut out.*, replArgs)
+}
+
+effect fn rewriteCorrelatedSubtree(
+  function: &mut SsaFunction,
+  subBlocks: &[usize],
+  joinParams: &[u64],
+  replArgs: &[u64],
+  join2: usize,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut bi = usize.ZERO
+  while bi < subBlocks.length {
+    let u = subBlocks[bi]
+    let mut pi = usize.ZERO
+    while pi < joinParams.length {
+      function.replaceInBlock(u, joinParams[pi], replArgs[pi])
+      pi = pi + usize.ONE
+    }
+    let edgeCount = List<Edge>.length(&function.block(u).edges)
+    let mut ei = usize.ZERO
+    while ei < edgeCount {
+      if List<Edge>.asSlice(&function.block(u).edges)[ei].block == join2 {
+        let mut combined = List<u64>.make()
+        run List<u64>.appendSlice(&mut combined, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(u).edges)[ei].arguments))
+        run List<u64>.appendSlice(&mut combined, replArgs)
+        run function.setEdge(u, ei, join2, List<u64>.asSlice(&combined))
+      }
+      ei = ei + usize.ONE
+    }
+    bi = bi + usize.ONE
+  }
+  return ()
+}
+
+/// Fuses consecutive branches testing the same (or inverse) scalar integer condition across an
+/// empty reconvergence block (`join1`), including both zero-parameter joins and parameterized
+/// diamonds/triangles (`let a = if c { ... } else { ... }; let b = if c { ... } else { ... }`).
+/// Redirects each side of the first branch directly to its matching arm of the second branch and
+/// sinks `join1`'s parameters to the second reconvergence block (`join2`), enabling later CSE and
+/// bounds-check elimination without duplicating code or speculating any instruction.
+pub effect fn fuseCorrelatedBranches(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut changed = false
+  let mut round = usize.ZERO
+  while round < 16 {
+    let count = function.blockCount()
+    if count < 4 || count > 1024 { break }
+    let mut hasCandidate = false
+    let mut cScan = usize.ONE
+    while cScan < count {
+      let cb = function.block(cScan)
+      if cb.exit == Exit.Branch && cb.value != none() && !function.isConstant(cb.value) {
+        let listed = List<usize>.asSlice(&cb.instructions)
+        let mut live = usize.ZERO
+        let mut li = usize.ZERO
+        while li < listed.length && live <= usize.ONE {
+          if !function.instruction(listed[li]).removed { live = live + usize.ONE }
+          li = li + usize.ONE
+        }
+        if live <= usize.ONE { hasCandidate = true break }
+      }
+      cScan = cScan + usize.ONE
+    }
+    if !hasCandidate { break }
+    let graph = run SsaGraph.of(&function.*)
+    let mut rawIncoming = run List<usize>.makeWithCapacity(count)
+    run List<usize>.appendRepeated(&mut rawIncoming, usize.ZERO, count)
+    let mut bScan = usize.ZERO
+    while bScan < count {
+      let edges = List<Edge>.asSlice(&function.block(bScan).edges)
+      let mut ei = usize.ZERO
+      while ei < edges.length {
+        let to = edges[ei].block
+        let prev = List<usize>.get(&rawIncoming, to)
+        List<usize>.set(&mut rawIncoming, to, prev + usize.ONE)
+        ei = ei + usize.ONE
+      }
+      bScan = bScan + usize.ONE
+    }
+    let rawIn = List<usize>.asSlice(&rawIncoming)
+    let usesList = run function.useCounts()
+    let uses = List<usize>.asSlice(&usesList)
+
+    let mut fused = false
+    let mut join1 = usize.ONE
+    while join1 < count {
+      if graph.reaches(join1) && !isCorrelatedLoopHeader(&graph, join1) && isCorrelatedJoinBlock(&function.*, uses, join1) {
+        let jEdges = List<Edge>.asSlice(&function.block(join1).edges)
+        let rawT2 = jEdges[usize.ZERO].block
+        let rawF2 = jEdges[usize.ONE].block
+        if rawT2 != rawF2 && rawT2 != join1 && rawF2 != join1
+          && !isCorrelatedLoopHeader(&graph, rawT2) && !isCorrelatedLoopHeader(&graph, rawF2) {
+          let cond2 = function.block(join1).value
+          let mut domBr = usize.MAX
+          let mut polarity = usize.ZERO
+          let mut cur = graph.dominatorOf(join1)
+          let mut hops = usize.ZERO
+          while cur != usize.MAX && cur != join1 && hops < 8 {
+            if function.block(cur).exit == Exit.Branch && !isCorrelatedLoopHeader(&graph, cur) {
+              let pol = sameOrInverseCondition(&function.*, function.block(cur).value, cond2)
+              if pol != usize.ZERO {
+                let dEdges = List<Edge>.asSlice(&function.block(cur).edges)
+                let dT = dEdges[usize.ZERO].block
+                let dF = dEdges[usize.ONE].block
+                if dT != dF
+                  && (dT == join1 || !graph.dominates(dT, join1))
+                  && (dF == join1 || !graph.dominates(dF, join1))
+                  && !(run armHasEnclosingBackEdge(&function.*, &graph, cur, dT, join1, count))
+                  && !(run armHasEnclosingBackEdge(&function.*, &graph, cur, dF, join1, count)) {
+                  domBr = cur
+                  polarity = pol
+                  break
+                }
+              }
+            }
+            let parent = graph.dominatorOf(cur)
+            if parent == cur { break }
+            cur = parent
+            hops = hops + usize.ONE
+          }
+
+          if domBr != usize.MAX {
+            let dEdges = List<Edge>.asSlice(&function.block(domBr).edges)
+            let domT = dEdges[usize.ZERO].block
+            let domF = dEdges[usize.ONE].block
+            let t2Idx = if polarity == 1 { usize.ZERO } else { usize.ONE }
+            let f2Idx = usize.ONE - t2Idx
+            let armT2 = jEdges[t2Idx].block
+            let armF2 = jEdges[f2Idx].block
+            let paramCount = List<u64>.length(&function.block(join1).parameters)
+
+            if paramCount == usize.ZERO {
+              let mut t2Args = List<u64>.make()
+              run List<u64>.appendSlice(&mut t2Args, List<u64>.asSlice(&jEdges[t2Idx].arguments))
+              let mut f2Args = List<u64>.make()
+              run List<u64>.appendSlice(&mut f2Args, List<u64>.asSlice(&jEdges[f2Idx].arguments))
+              let preds = graph.predecessorsOf(join1)
+              let mut pi = usize.ZERO
+              while pi < preds.length {
+                let pred = preds[pi]
+                if graph.reaches(pred) && pred != join1 && !graph.dominates(join1, pred) {
+                  let pEdgeCount = List<Edge>.length(&function.block(pred).edges)
+                  let mut ei = usize.ZERO
+                  while ei < pEdgeCount {
+                    if List<Edge>.asSlice(&function.block(pred).edges)[ei].block == join1 {
+                      let side = correlatedEdgeSide(&graph, rawIn, domBr, domT, domF, join1, pred, ei)
+                      if side == 1 {
+                        run function.setEdge(pred, ei, armT2, List<u64>.asSlice(&t2Args))
+                        fused = true
+                      } else if side == 2 {
+                        run function.setEdge(pred, ei, armF2, List<u64>.asSlice(&f2Args))
+                        fused = true
+                      }
+                    }
+                    ei = ei + usize.ONE
+                  }
+                }
+                pi = pi + usize.ONE
+              }
+              if fused {
+                changed = true
+                break
+              }
+            } else if paramCount <= 8 && rawIn[join1] == 2 {
+              let preds = graph.predecessorsOf(join1)
+              let mut predT = usize.MAX
+              let mut edgeT = usize.ZERO
+              let mut predF = usize.MAX
+              let mut edgeF = usize.ZERO
+              let mut countT = usize.ZERO
+              let mut countF = usize.ZERO
+              let mut seenEdges = usize.ZERO
+              let mut sidesOk = true
+              let mut pi = usize.ZERO
+              while pi < preds.length && sidesOk {
+                let pred = preds[pi]
+                if !graph.reaches(pred) || pred == join1 || graph.dominates(join1, pred) {
+                  sidesOk = false
+                  break
+                }
+                let pEdges = List<Edge>.asSlice(&function.block(pred).edges)
+                let mut ei = usize.ZERO
+                while ei < pEdges.length {
+                  if pEdges[ei].block == join1 {
+                    seenEdges = seenEdges + usize.ONE
+                    let side = correlatedEdgeSide(&graph, rawIn, domBr, domT, domF, join1, pred, ei)
+                    if side == 1 {
+                      predT = pred
+                      edgeT = ei
+                      countT = countT + usize.ONE
+                    } else if side == 2 {
+                      predF = pred
+                      edgeF = ei
+                      countF = countF + usize.ONE
+                    } else {
+                      sidesOk = false
+                      break
+                    }
+                  }
+                  ei = ei + usize.ONE
+                }
+                pi = pi + usize.ONE
+              }
+
+              if sidesOk && seenEdges == 2 && countT == usize.ONE && countF == usize.ONE {
+                let t2IsArm = rawIn[armT2] == usize.ONE
+                  && List<u64>.length(&function.block(armT2).parameters) == usize.ZERO
+                  && List<u64>.length(&jEdges[t2Idx].arguments) == usize.ZERO
+                let f2IsArm = rawIn[armF2] == usize.ONE
+                  && List<u64>.length(&function.block(armF2).parameters) == usize.ZERO
+                  && List<u64>.length(&jEdges[f2Idx].arguments) == usize.ZERO
+                if t2IsArm || f2IsArm {
+                  let mut join2 = usize.MAX
+                  if !t2IsArm { join2 = armT2 }
+                  if !f2IsArm { join2 = armF2 }
+                  let mut subT = List<usize>.make()
+                  let mut inSubT = run List<bool>.makeWithCapacity(count)
+                  run List<bool>.appendRepeated(&mut inSubT, false, count)
+                  let mut subF = List<usize>.make()
+                  let mut inSubF = run List<bool>.makeWithCapacity(count)
+                  run List<bool>.appendRepeated(&mut inSubF, false, count)
+                  let mut shapeOk = true
+                  if armT2 != join2 {
+                    shapeOk = run collectDominatedSubtree(&function.*, &graph, armT2, 16, &mut subT, &mut inSubT)
+                  }
+                  if shapeOk && armF2 != join2 {
+                    shapeOk = run collectDominatedSubtree(&function.*, &graph, armF2, 16, &mut subF, &mut inSubF)
+                  }
+                  // Every edge leaving `subT` or `subF` into `join1`'s dominance region must land at the
+                  // single reconvergence block `join2`.
+                  let mut si = usize.ZERO
+                  while shapeOk && si < List<usize>.length(&subT) {
+                    let u = List<usize>.get(&subT, si)
+                    let uEdges = List<Edge>.asSlice(&function.block(u).edges)
+                    let mut ei = usize.ZERO
+                    while ei < uEdges.length {
+                      let v = uEdges[ei].block
+                      if !List<bool>.get(&inSubT, v) && graph.dominates(join1, v) {
+                        if join2 == usize.MAX { join2 = v } else if join2 != v { shapeOk = false break }
+                      }
+                      ei = ei + usize.ONE
+                    }
+                    si = si + usize.ONE
+                  }
+                  si = usize.ZERO
+                  while shapeOk && si < List<usize>.length(&subF) {
+                    let u = List<usize>.get(&subF, si)
+                    let uEdges = List<Edge>.asSlice(&function.block(u).edges)
+                    let mut ei = usize.ZERO
+                    while ei < uEdges.length {
+                      let v = uEdges[ei].block
+                      if !List<bool>.get(&inSubF, v) && graph.dominates(join1, v) {
+                        if join2 == usize.MAX { join2 = v } else if join2 != v { shapeOk = false break }
+                      }
+                      ei = ei + usize.ONE
+                    }
+                    si = si + usize.ONE
+                  }
+
+                  if shapeOk && join2 != usize.MAX && join2 != usize.ZERO && join2 != join1
+                    && !List<bool>.get(&inSubT, join2) && !List<bool>.get(&inSubF, join2) {
+                    let mut expectedJoin2Edges = usize.ZERO
+                    if armT2 == join2 { expectedJoin2Edges = expectedJoin2Edges + usize.ONE }
+                    if armF2 == join2 { expectedJoin2Edges = expectedJoin2Edges + usize.ONE }
+                    si = usize.ZERO
+                    while si < List<usize>.length(&subT) {
+                      let u = List<usize>.get(&subT, si)
+                      let uEdges = List<Edge>.asSlice(&function.block(u).edges)
+                      let mut ei = usize.ZERO
+                      while ei < uEdges.length {
+                        if uEdges[ei].block == join2 { expectedJoin2Edges = expectedJoin2Edges + usize.ONE }
+                        ei = ei + usize.ONE
+                      }
+                      si = si + usize.ONE
+                    }
+                    si = usize.ZERO
+                    while si < List<usize>.length(&subF) {
+                      let u = List<usize>.get(&subF, si)
+                      let uEdges = List<Edge>.asSlice(&function.block(u).edges)
+                      let mut ei = usize.ZERO
+                      while ei < uEdges.length {
+                        if uEdges[ei].block == join2 { expectedJoin2Edges = expectedJoin2Edges + usize.ONE }
+                        ei = ei + usize.ONE
+                      }
+                      si = si + usize.ONE
+                    }
+
+                    if expectedJoin2Edges >= usize.ONE && expectedJoin2Edges == rawIn[join2] {
+                      let mut joinParams = List<u64>.make()
+                      run List<u64>.appendSlice(&mut joinParams, List<u64>.asSlice(&function.block(join1).parameters))
+                      let mut tArgs = List<u64>.make()
+                      run List<u64>.appendSlice(&mut tArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(predT).edges)[edgeT].arguments))
+                      let mut fArgs = List<u64>.make()
+                      run List<u64>.appendSlice(&mut fArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(predF).edges)[edgeF].arguments))
+                      let mut eT2Args = List<u64>.make()
+                      run List<u64>.appendSlice(&mut eT2Args, List<u64>.asSlice(&jEdges[t2Idx].arguments))
+                      let mut eF2Args = List<u64>.make()
+                      run List<u64>.appendSlice(&mut eF2Args, List<u64>.asSlice(&jEdges[f2Idx].arguments))
+
+                      let mut newParams = run List<u64>.makeWithCapacity(paramCount)
+                      let mut ki = usize.ZERO
+                      while ki < paramCount {
+                        let pk = function.kindOf(List<u64>.get(&joinParams, ki))
+                        let q = run function.addParameter(join2, pk)
+                        run List<u64>.append(&mut newParams, q)
+                        ki = ki + usize.ONE
+                      }
+
+                      run rewriteCorrelatedSubtree(&mut function.*, List<usize>.asSlice(&subT), List<u64>.asSlice(&joinParams), List<u64>.asSlice(&tArgs), join2)
+                      run rewriteCorrelatedSubtree(&mut function.*, List<usize>.asSlice(&subF), List<u64>.asSlice(&joinParams), List<u64>.asSlice(&fArgs), join2)
+
+                      let mut bi = usize.ZERO
+                      while bi < count {
+                        if bi != join1 && !List<bool>.get(&inSubT, bi) && !List<bool>.get(&inSubF, bi) {
+                          ki = usize.ZERO
+                          while ki < paramCount {
+                            function.replaceInBlock(bi, List<u64>.get(&joinParams, ki), List<u64>.get(&newParams, ki))
+                            ki = ki + usize.ONE
+                          }
+                        }
+                        bi = bi + usize.ONE
+                      }
+
+                      if armT2 == join2 {
+                        let mut newTArgs = List<u64>.make()
+                        run substituteJoinParams(List<u64>.asSlice(&eT2Args), List<u64>.asSlice(&joinParams), List<u64>.asSlice(&tArgs), &mut newTArgs)
+                        run function.setEdge(predT, edgeT, join2, List<u64>.asSlice(&newTArgs))
+                      } else {
+                        run function.setEdge(predT, edgeT, armT2, &[])
+                      }
+
+                      if armF2 == join2 {
+                        let mut newFArgs = List<u64>.make()
+                        run substituteJoinParams(List<u64>.asSlice(&eF2Args), List<u64>.asSlice(&joinParams), List<u64>.asSlice(&fArgs), &mut newFArgs)
+                        run function.setEdge(predF, edgeF, join2, List<u64>.asSlice(&newFArgs))
+                      } else {
+                        run function.setEdge(predF, edgeF, armF2, &[])
+                      }
+
+                      fused = true
+                      changed = true
+                      break
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      join1 = join1 + usize.ONE
+    }
+    if !fused { break }
+    drop run function.compact()
+    round = round + usize.ONE
   }
   return changed
 }
