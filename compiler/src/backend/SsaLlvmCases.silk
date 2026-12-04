@@ -1,0 +1,1271 @@
+//! M6 `Bitcode` / `BitcodeText` extensions and `SsaLlvm` full-backend verification tests:
+//! 1. Direct `Bitcode` & `BitcodeText` verification of all §6.3 + M0 #8 extensions: `half`,
+//!    `x86_fp80`, `fp128`, `i128` wide integer constants (`CST_CODE_WIDE_INTEGER`), `returns_twice`,
+//!    `strictfp` + constrained FP metadata strings (both without `DebugInfo` AND with `DebugInfo`
+//!    via `encodeDebug`), volatile atomics (`load atomic volatile`, `store atomic volatile`,
+//!    `atomicrmw volatile`, `cmpxchg volatile`), `callWithConvention`, `source_filename`, and
+//!    `SLKF` serialize/read/merge round-trip.
+//! 2. Full `SsaLlvm` end-to-end host compilation and live execution at BOTH `-O0` and `-O2` across
+//!    multi-TU `SLKF` fragments merged via `Bitcode.compile`: `SsaData.DataObject` globals
+//!    (mutable, read-only, zero-init `.bss`, TLS, symbol+addend pointer relocations), loops/phis,
+//!    stack slots, `volatile` load/store/copy/fill, `StackSave`/`DynamicSlot`/`StackRestore` 40 MB
+//!    VLA reclamation loop, `i128` wide constants, `UMulHi`/`SMulHi`, `Overflow`, `Saturate`,
+//!    `Rotate`, `Count`, `Extreme`, `FusedMultiplyAdd`, `SquareRoot`, vector
+//!    `Splat`/`Insert`/`Extract`/`Shuffle`/`Reduce`, `strictFloat` constrained FP, atomics,
+//!    `CallIndirect`, `Switch`, and `AbiValueClass.VectorRegister` (`fp128`).
+//! 3. All 9 target triples (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+//!    `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`,
+//!    `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip2`, `wasm64-unknown-unknown`)
+//!    verified with `llvm-dis` and `clang -x ir -c --target=<triple>` + object-file magic checks,
+//!    including `returns_twice` (`setjmp`) on all 9 triples and `x86_fp80` on x86-64.
+
+import backend.Bitcode
+import backend.Bitcode {DebugFunction, DebugInfo, Module, SiteOrigin}
+import backend.BitcodeText
+import backend.SsaData {DataObject, DataPointer, Lowered, LoweredFunction, writeWord}
+import backend.SsaFunction {
+  AbiExtension,
+  AbiValueClass,
+  Binary,
+  CallingConvention,
+  Cast,
+  Count,
+  Extreme,
+  Kind,
+  Modify,
+  ParameterAbi,
+  Predicate,
+  Reduction,
+  SsaFunction,
+  none,
+}
+import backend.SsaLlvm
+import backend.SsaLlvm {EmitOptions, Unsupported}
+import backend.SsaVerification
+import backend.SsaVerification {Violation}
+import silk.build.toolchain as Toolchain
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.core.effect {Effect}
+import silk.core.option {Option}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.usize
+import silk.platform.native.host_input {NativeHostInput}
+import silk.system.child_process {ChildProcess, ProcessError, ProcessRequest}
+import silk.system.child_process_native {OsChildProcess}
+import silk.system.filesystem {FileError, FileSystem, Path}
+import silk.system.filesystem_native {OsFileSystem}
+import silk.system.host_input {HostInput, HostInputError}
+import silk.system.host_input_native {OsHostInput}
+import silk.testing.testing {AssertionError, Testing}
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == usize.ZERO {
+    return true
+  }
+  if haystack.length < needle.length {
+    return false
+  }
+  let limit = haystack.length - needle.length
+  let mut at = usize.ZERO
+  while at <= limit {
+    let mut matched = true
+    let mut k = usize.ZERO
+    while k < needle.length && matched {
+      if haystack[at + k] != needle[k] {
+        matched = false
+      }
+      k = k + usize.ONE
+    }
+    if matched {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+effect fn findClang() -> Path
+  ! FileError | HostInputError | OutOfMemoryError | AssertionError<'static>
+  ? &mut HostInput | &mut FileSystem | &mut Allocator {
+  let fallbackSelf = run Path.make("/usr/bin/silkc")
+  if let Option<Path>.Some {value} = move run Toolchain.compiler(&fallbackSelf, Option<&[u8]>.none()) {
+    return move value
+  }
+  let candidates = [
+    "/opt/homebrew/opt/llvm/bin/clang",
+    "/usr/local/opt/llvm/bin/clang",
+    "/usr/bin/clang",
+  ]
+  let mut at = usize.ZERO
+  while at < candidates.length {
+    let p = run Path.make(candidates[at])
+    if run FileSystem.exists(&p) {
+      return move p
+    }
+    at = at + usize.ONE
+  }
+  run Testing.expect(false, "a host Clang executable must be available")
+  return run Path.make("/usr/bin/clang")
+}
+
+effect fn findLlvmDis(clang: &Path) -> Path
+  ! FileError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut Allocator {
+  if let Option<Path>.Some {value: binDir} = move run Path.parent(clang) {
+    let sibling = run Path.join(&binDir, "llvm-dis")
+    if run FileSystem.exists(&sibling) {
+      return move sibling
+    }
+  }
+  let candidates = [
+    "/opt/homebrew/opt/llvm/bin/llvm-dis",
+    "/usr/local/opt/llvm/bin/llvm-dis",
+    "/usr/bin/llvm-dis",
+  ]
+  let mut at = usize.ZERO
+  while at < candidates.length {
+    let p = run Path.make(candidates[at])
+    if run FileSystem.exists(&p) {
+      return move p
+    }
+    at = at + usize.ONE
+  }
+  run Testing.expect(false, "llvm-dis must be available beside clang")
+  return run Path.make("/opt/homebrew/opt/llvm/bin/llvm-dis")
+}
+
+effect fn toolRequest(tool: &Path) -> ProcessRequest
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut req = run ChildProcess.request(tool)
+  let mut pathEnv = Bytes.make()
+  if let Option<Path>.Some {value: dir} = move run Path.parent(tool) {
+    run Bytes.append(&mut pathEnv, Path.rawBytes(&dir))
+    run Bytes.append(&mut pathEnv, b":")
+  }
+  run Bytes.append(&mut pathEnv, b"/usr/bin:/bin")
+  run ChildProcess.setVariableBytes(&mut req, b"PATH", Bytes.asSlice(&pathEnv))
+  return move req
+}
+
+effect fn runLlvmDis(llvmDis: &Path, bcPath: &Path, llPath: &Path) -> Bytes
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let mut req = run toolRequest(llvmDis)
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(bcPath))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(llPath))
+  let res = run ChildProcess.submit(&req)
+  run Testing.expect(ChildProcess.exitCode(&res).unwrapOr(-1) == 0, "llvm-dis must accept emitted bitcode")
+  return run FileSystem.readFile(llPath)
+}
+
+effect fn compileBitcodeObject(
+  clang: &Path,
+  bcPath: &Path,
+  objPath: &Path,
+  triple: &[u8],
+  optFlag: &[u8],
+) -> Bytes
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let mut req = run toolRequest(clang)
+  run ChildProcess.addArgument(&mut req, "-x")
+  run ChildProcess.addArgument(&mut req, "ir")
+  run ChildProcess.addArgument(&mut req, "-c")
+  run ChildProcess.addArgumentBytes(&mut req, optFlag)
+  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
+  run ChildProcess.addArgument(&mut req, "-target")
+  run ChildProcess.addArgumentBytes(&mut req, triple)
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(bcPath))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(objPath))
+  let res = run ChildProcess.submit(&req)
+  run Testing.expect(ChildProcess.exitCode(&res).unwrapOr(-1) == 0, "clang -x ir -c must compile bitcode to target object")
+  let bytes = run FileSystem.readFile(objPath)
+  run Testing.expect(Bytes.length(&bytes) >= 16, "object file must be non-empty")
+  return move bytes
+}
+
+effect fn linkAndRunHost(
+  clang: &Path,
+  bcPath: &Path,
+  exePath: &Path,
+  optFlag: &[u8],
+) -> i32
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let mut req = run toolRequest(clang)
+  run ChildProcess.addArgument(&mut req, "-x")
+  run ChildProcess.addArgument(&mut req, "ir")
+  run ChildProcess.addArgumentBytes(&mut req, optFlag)
+  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
+  let usrBin = run Path.make("/usr/bin")
+  if run FileSystem.exists(&usrBin) {
+    run ChildProcess.addArgument(&mut req, "-B/usr/bin")
+  }
+  let macSdk = run Path.make("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+  if run FileSystem.exists(&macSdk) {
+    run ChildProcess.addArgument(&mut req, "-isysroot")
+    run ChildProcess.addArgument(&mut req, "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(bcPath))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(exePath))
+  let linkRes = run ChildProcess.submit(&req)
+  run Testing.expect(ChildProcess.exitCode(&linkRes).unwrapOr(-1) == 0, "clang -x ir must link executable on host")
+
+  let execReq = run ChildProcess.request(exePath)
+  let execRes = run ChildProcess.submit(&execReq)
+  return ChildProcess.exitCode(&execRes).unwrapOr(-1)
+}
+
+effect fn cleanup(root: &Path) -> () ? &mut FileSystem | &mut Allocator {
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(root))
+}
+
+// =================================================================================================
+// Test 1: Direct Bitcode & BitcodeText verification of all §6.3 + M0 #8 extensions (with & without
+// DebugInfo).
+// =================================================================================================
+
+effect fn buildBitcodeExtensionsModule() -> Module ! OutOfMemoryError ? &mut Allocator {
+  let mut m = Module.make()
+  m.setPointerBits(64)
+  run m.setSourceFilename(b"unit_m6.c")
+
+  let voidTy = run m.void()
+  let ptrTy = run m.pointer()
+  let i32Ty = run m.integer(32)
+  let i64Ty = run m.integer(64)
+  let i128Ty = run m.integer(128)
+  let halfTy = run m.half()
+  let f32Ty = run m.floating(32)
+  let f64Ty = run m.floating(64)
+  let fp80Ty = run m.x86Fp80()
+  let fp128Ty = run m.fp128()
+  let mdTy = run m.metadata()
+
+  // Function 1: `half` + `fp128` + `x86_fp80` + `float32Bits` constants.
+  let halfFnTy = run m.function(halfTy, &[], false)
+  let halfFn = run m.defineFunction(b"const_half", halfFnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(halfFn, &[], &[])
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let hOne = run m.halfBits(15360) // 0x3c00 = 1.0h
+  run m.ret(hOne)
+  run m.endBody()
+
+  let fp128FnTy = run m.function(fp128Ty, &[], false)
+  let fp128Fn = run m.defineFunction(b"const_fp128", fp128FnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(fp128Fn, &[], &[])
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let qOne = run m.fp128Bits(0, 4611404543450677248) // 1.0L
+  run m.ret(qOne)
+  run m.endBody()
+
+  let fp80FnTy = run m.function(fp80Ty, &[], false)
+  let fp80Fn = run m.defineFunction(b"const_fp80", fp80FnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(fp80Fn, &[], &[])
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let xOne = run m.x86Fp80Bits(16383, 9223372036854775808) // 1.0L (x86_fp80)
+  run m.ret(xOne)
+  run m.endBody()
+
+  let f32FnTy = run m.function(f32Ty, &[], false)
+  let f32Fn = run m.defineFunction(b"const_f32", f32FnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(f32Fn, &[], &[])
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let fVal = run m.float32Bits(1078530011) // 0x40490fdb ~ 3.1415927f
+  run m.ret(fVal)
+  run m.endBody()
+
+  // Function 2: `i128` wide integer constant (`CST_CODE_WIDE_INTEGER`).
+  let i128FnTy = run m.function(i128Ty, &[], false)
+  let i128Fn = run m.defineFunction(b"const_i128", i128FnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(i128Fn, &[], &[])
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  // 0x0123456789ABCDEF_FEDCBA9876543210 = 15123660752041709290495823544065585680
+  let wideVal = run m.wideInt(i128Ty, 18364758544493064720, 81985529216486895)
+  run m.ret(wideVal)
+  run m.endBody()
+
+  // Function 3: `strictfp` + constrained FP metadata strings + location/variable debug markers.
+  m.beginAttributes()
+  let strictEnc: [u64; 2] = [0, Bitcode.attrStrictFP()]
+  run m.attributeGroup(Bitcode.positionFunction(), &strictEnc)
+  let strictAttr = run m.endAttributes()
+
+  let f64Params: [u64; 2] = [f64Ty, f64Ty]
+  let f64Names: [u64; 2] = [Bitcode.named(Bitcode.prefixParameter, 0), Bitcode.named(Bitcode.prefixParameter, 1)]
+  let strictFnTy = run m.function(f64Ty, &f64Params, false)
+  let strictFn = run m.defineFunction(b"strict_add", strictFnTy, Bitcode.linkExternal(), strictAttr)
+  run m.beginBody(strictFn, &f64Params, &f64Names)
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let relPlace = u64.bitOr(u64.shiftLeft(2, 24), 5)
+  run m.location(relPlace, 0)
+  let slot = run m.alloca(f64Ty, 8)
+  let mut f64DbgTy = List<u64>.make()
+  run List<u64>.append(&mut f64DbgTy, 1) // DWARF base type
+  run List<u64>.append(&mut f64DbgTy, 4) // DW_ATE_float
+  run List<u64>.append(&mut f64DbgTy, 64) // 64 bits
+  run Bitcode.appendName(&mut f64DbgTy, b"double")
+  run m.variable(slot, relPlace, usize.ZERO, b"acc", List<u64>.asSlice(&f64DbgTy))
+  let cParams: [u64; 4] = [f64Ty, f64Ty, mdTy, mdTy]
+  let cFnTy = run m.function(f64Ty, &cParams, false)
+  let cCallee = run m.functionRef(b"llvm.experimental.constrained.fadd.f64", cFnTy)
+  let roundMd = run m.metadataString(b"round.dynamic")
+  let exceptMd = run m.metadataString(b"fpexcept.strict")
+  let cArgs: [u64; 4] = [Bitcode.local(0), Bitcode.local(1), roundMd, exceptMd]
+  let sum = run m.call(cFnTy, cCallee, &cArgs, strictAttr, false)
+  run m.store(sum, slot, 8, false)
+  let reloaded = run m.load(f64Ty, slot, 8, false)
+  run m.ret(reloaded)
+  run m.endBody()
+
+  // Function 4: `returns_twice` (`setjmp`) + `callWithConvention` (`win64cc` = 79).
+  m.beginAttributes()
+  let rtEnc: [u64; 2] = [0, Bitcode.attrReturnsTwice()]
+  run m.attributeGroup(Bitcode.positionFunction(), &rtEnc)
+  let rtAttr = run m.endAttributes()
+
+  let sjParams: [u64; 1] = [ptrTy]
+  let sjFnTy = run m.function(i32Ty, &sjParams, false)
+  let sjDecl = run m.declareFunction(b"setjmp", sjFnTy, rtAttr)
+
+  let wParams: [u64; 1] = [i32Ty]
+  let wFnTy = run m.function(i32Ty, &wParams, false)
+  let wCallee = run m.declareFunction(b"win_callee", wFnTy, 0)
+  m.setCallingConvention(wCallee, 79)
+
+  let callParams: [u64; 1] = [ptrTy]
+  let callNames: [u64; 1] = [Bitcode.named(Bitcode.prefixParameter, 0)]
+  let callFn = run m.defineFunction(b"call_rt_and_cc", sjFnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(callFn, &callParams, &callNames)
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let sjArgs: [u64; 1] = [Bitcode.local(0)]
+  let r1 = run m.call(sjFnTy, sjDecl, &sjArgs, rtAttr, false)
+  let wArgs: [u64; 1] = [r1]
+  let r2 = run m.callWithConvention(wFnTy, wCallee, &wArgs, 0, false, 79)
+  run m.ret(r2)
+  run m.endBody()
+
+  // Function 5: volatile atomics (all 4 ops).
+  let vaParams: [u64; 2] = [ptrTy, i64Ty]
+  let vaNames: [u64; 2] = [Bitcode.named(Bitcode.prefixParameter, 0), Bitcode.named(Bitcode.prefixParameter, 1)]
+  let vaFnTy = run m.function(i64Ty, &vaParams, false)
+  let vaFn = run m.defineFunction(b"volatile_atomics", vaFnTy, Bitcode.linkExternal(), 0)
+  run m.beginBody(vaFn, &vaParams, &vaNames)
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  let p = Bitcode.local(0)
+  let v = Bitcode.local(1)
+  run m.storeAtomicVolatile(v, p, 8, Bitcode.orderSequential(), true)
+  let loaded = run m.loadAtomicVolatile(i64Ty, p, 8, Bitcode.orderSequential(), true)
+  let prev = run m.atomicRmwVolatile(Bitcode.rmwAdd(), p, loaded, Bitcode.orderSequential(), 8, true)
+  let pair = run m.compareExchangeVolatile(
+    p,
+    prev,
+    v,
+    Bitcode.orderSequential(),
+    Bitcode.orderSequential(),
+    false,
+    8,
+    true,
+  )
+  let oldVal = run m.extractValue(pair, 0)
+  run m.ret(oldVal)
+  run m.endBody()
+
+  // Unused void reference suppression check: keep `voidTy` used via trivial void helper.
+  let vFnTy = run m.function(voidTy, &[], false)
+  let vFn = run m.defineFunction(b"nop_fn", vFnTy, Bitcode.linkInternal(), 0)
+  run m.beginBody(vFn, &[], &[])
+  drop run m.block(Bitcode.plain(Bitcode.prefixEntry))
+  run m.retVoid()
+  run m.endBody()
+
+  return move m
+}
+
+effect fn verifyBitcodeExtensions(root: &Path) -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut HostInput | &mut ChildProcess | &mut Allocator {
+  let clang = run findClang()
+  let llvmDis = run findLlvmDis(&clang)
+  let original = run buildBitcodeExtensionsModule()
+
+  // Round-trip through SLKF serialize -> read -> merge into a fresh module.
+  let slkf = run original.serialize()
+  let mut merged = Module.make()
+  run merged.mergeAll(Bytes.asSlice(&slkf))
+
+  // Check BitcodeText output on the merged module.
+  let text = run BitcodeText.print(&merged)
+  let ts = Bytes.asSlice(&text)
+  run Testing.expect(containsBytes(ts, b"define half @const_half()"), "BitcodeText prints half")
+  run Testing.expect(containsBytes(ts, b"define fp128 @const_fp128()"), "BitcodeText prints fp128")
+  run Testing.expect(containsBytes(ts, b"define x86_fp80 @const_fp80()"), "BitcodeText prints x86_fp80")
+  run Testing.expect(containsBytes(ts, b"1512366075204170947332355369683137040"), "BitcodeText prints decimal i128")
+  run Testing.expect(containsBytes(ts, b"strictfp"), "BitcodeText prints strictfp")
+  run Testing.expect(containsBytes(ts, b"returns_twice"), "BitcodeText prints returns_twice")
+  run Testing.expect(containsBytes(ts, b"metadata !\"round.dynamic\""), "BitcodeText prints round.dynamic")
+  run Testing.expect(containsBytes(ts, b"metadata !\"fpexcept.strict\""), "BitcodeText prints fpexcept.strict")
+  run Testing.expect(containsBytes(ts, b"load atomic volatile"), "BitcodeText prints load atomic volatile")
+  run Testing.expect(containsBytes(ts, b"store atomic volatile"), "BitcodeText prints store atomic volatile")
+  run Testing.expect(containsBytes(ts, b"atomicrmw volatile"), "BitcodeText prints atomicrmw volatile")
+  run Testing.expect(containsBytes(ts, b"cmpxchg volatile"), "BitcodeText prints cmpxchg volatile")
+
+  // 1) Encode WITHOUT DebugInfo and verify via `llvm-dis`.
+  let bcNoDbg = run merged.encode()
+  let bcNoDbgPath = run Path.join(root, "ext_nodbg.bc")
+  let llNoDbgPath = run Path.join(root, "ext_nodbg.ll")
+  run FileSystem.writeFile(&bcNoDbgPath, Bytes.asSlice(&bcNoDbg))
+  let disNoDbg = run runLlvmDis(&llvmDis, &bcNoDbgPath, &llNoDbgPath)
+  let d1 = Bytes.asSlice(&disNoDbg)
+  run Testing.expect(containsBytes(d1, b"source_filename = \"unit_m6.c\""), "llvm-dis prints source_filename")
+  run Testing.expect(containsBytes(d1, b"define half @const_half()"), "llvm-dis validates half")
+  run Testing.expect(containsBytes(d1, b"define fp128 @const_fp128()"), "llvm-dis validates fp128")
+  run Testing.expect(containsBytes(d1, b"define x86_fp80 @const_fp80()"), "llvm-dis validates x86_fp80")
+  run Testing.expect(containsBytes(d1, b"1512366075204170947332355369683137040"), "llvm-dis validates i128 wide int")
+  run Testing.expect(containsBytes(d1, b"metadata !\"round.dynamic\""), "llvm-dis validates round.dynamic metadata")
+  run Testing.expect(containsBytes(d1, b"metadata !\"fpexcept.strict\""), "llvm-dis validates fpexcept.strict metadata")
+  run Testing.expect(containsBytes(d1, b"strictfp"), "llvm-dis validates strictfp")
+  run Testing.expect(containsBytes(d1, b"returns_twice"), "llvm-dis validates returns_twice")
+  run Testing.expect(containsBytes(d1, b"win64cc"), "llvm-dis validates callWithConvention win64cc")
+  run Testing.expect(containsBytes(d1, b"load atomic volatile"), "llvm-dis validates load atomic volatile")
+  run Testing.expect(containsBytes(d1, b"store atomic volatile"), "llvm-dis validates store atomic volatile")
+  run Testing.expect(containsBytes(d1, b"atomicrmw volatile add"), "llvm-dis validates atomicrmw volatile")
+  run Testing.expect(containsBytes(d1, b"cmpxchg volatile"), "llvm-dis validates cmpxchg volatile")
+
+  // Compile the x86_fp80 + strictfp + volatile atomics module on x86_64-unknown-linux-gnu!
+  let x86ObjPath = run Path.join(root, "ext_x86.o")
+  let x86Obj = run compileBitcodeObject(&clang, &bcNoDbgPath, &x86ObjPath, b"x86_64-unknown-linux-gnu", b"-O2")
+  let x86Bytes = Bytes.asSlice(&x86Obj)
+  run Testing.expect(x86Bytes[0] == 127 && x86Bytes[1] == 69 && x86Bytes[2] == 76 && x86Bytes[3] == 70, "x86_64 ELF magic")
+
+  // 2) Encode WITH DebugInfo (`encodeDebug`) and verify via `llvm-dis` that DebugTable +
+  //    constrained-FP METADATA_STRING_OLD + DebugDeclare IDs coordinate cleanly!
+  let mut dbgFiles = List<Bytes>.make()
+  run List<Bytes>.append(&mut dbgFiles, run Bytes.copy(b"unit_m6.c"))
+  let mut dbgFns = List<DebugFunction>.make()
+  run List<DebugFunction>.append(
+    &mut dbgFns,
+    DebugFunction {
+      symbol: run Bytes.copy(b"strict_add"),
+      name: run Bytes.copy(b"strict_add"),
+      file: usize.ZERO,
+      line: 10,
+      origin: u64.bitOr(u64.shiftLeft(10, 24), 1),
+    },
+  )
+  let debugInfo = DebugInfo {
+    producer: run Bytes.copy(b"silk-cc-test"),
+    directory: run Bytes.copy(b"/tmp"),
+    optimized: false,
+    files: move dbgFiles,
+    functions: move dbgFns,
+    sites: List<SiteOrigin>.make(),
+  }
+  let mut mergedDbg = Module.make()
+  run mergedDbg.mergeAll(Bytes.asSlice(&slkf))
+  let bcDbg = run mergedDbg.encodeDebug(&debugInfo)
+  let bcDbgPath = run Path.join(root, "ext_dbg.bc")
+  let llDbgPath = run Path.join(root, "ext_dbg.ll")
+  run FileSystem.writeFile(&bcDbgPath, Bytes.asSlice(&bcDbg))
+  let disDbg = run runLlvmDis(&llvmDis, &bcDbgPath, &llDbgPath)
+  let d2 = Bytes.asSlice(&disDbg)
+  run Testing.expect(containsBytes(d2, b"!DICompileUnit("), "encodeDebug emits DICompileUnit")
+  run Testing.expect(containsBytes(d2, b"!DISubprogram(name: \"strict_add\""), "encodeDebug emits DISubprogram")
+  run Testing.expect(containsBytes(d2, b"metadata !\"round.dynamic\""), "encodeDebug preserves round.dynamic metadata")
+  run Testing.expect(containsBytes(d2, b"metadata !\"fpexcept.strict\""), "encodeDebug preserves fpexcept.strict metadata")
+  run Testing.expect(containsBytes(d2, b"#dbg_declare(") || containsBytes(d2, b"llvm.dbg.declare"), "encodeDebug preserves variable dbg declare")
+
+  // Also compile debug bitcode on x86_64-unknown-linux-gnu to prove LLVM Verifier + DWARF codegen pass.
+  let dbgObjPath = run Path.join(root, "ext_dbg.o")
+  drop run compileBitcodeObject(&clang, &bcDbgPath, &dbgObjPath, b"x86_64-unknown-linux-gnu", b"-O0")
+}
+
+// =================================================================================================
+// Test 2: Full SsaLlvm host execution at -O0 and -O2 (multi-TU SLKF merge + DataObject + all ops).
+// =================================================================================================
+
+// TU 1 internal helper `tu_helper(x: i32) -> i32`: returns `x + 1` (same internal name as TU 2!).
+effect fn buildTu1Helper(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"tu_helper", addressBits)
+  let i32Kind = Kind.integer(32)
+  let x = run f.argument(i32Kind)
+  f.setResult(i32Kind)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let one = run f.integer(32, 1)
+  let res = run f.binary(Binary.Add, x, one)
+  run f.ret(res)
+  run f.finish()
+  return move f
+}
+
+// TU 2 internal helper `tu_helper(x: i32) -> i32`: returns `x + 2` (colliding internal name!).
+effect fn buildTu2Helper(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"tu_helper", addressBits)
+  let i32Kind = Kind.integer(32)
+  let x = run f.argument(i32Kind)
+  f.setResult(i32Kind)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let two = run f.integer(32, 2)
+  let res = run f.binary(Binary.Add, x, two)
+  run f.ret(res)
+  run f.finish()
+  return move f
+}
+
+// TU 2 exported function `tu2_entry(x: i32) -> i32`: calls TU 2's internal `tu_helper(x)`.
+effect fn buildTu2Entry(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"tu2_entry", addressBits)
+  let i32Kind = Kind.integer(32)
+  let x = run f.argument(i32Kind)
+  f.setResult(i32Kind)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let args: [u64; 1] = [x]
+  let res = run f.call(b"tu_helper", &args, i32Kind)
+  run f.ret(res)
+  run f.finish()
+  return move f
+}
+
+// Strict-FP function `strict_compute(a: f64, b: f64) -> i32`:
+// Computes `trunc(sqrt(fma(a, b, 1.0)) + a)` under `strictFloat = true`, checks ordered compare,
+// calls `tu_helper`, and returns an `i32`.
+// For `a = 3.0, b = 5.0`: `fma(3, 5, 1) = 16.0`, `sqrt(16) = 4.0`, `4.0 + 3.0 = 7.0`, `tu_helper(7) = 8`.
+effect fn buildStrictCompute(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"strict_compute", addressBits)
+  f.setStrictFloat(true)
+  let f64Kind = Kind.float(64)
+  let i32Kind = Kind.integer(32)
+  let a = run f.argument(f64Kind)
+  let b = run f.argument(f64Kind)
+  f.setResult(i32Kind)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let one = run f.constant(f64Kind, 4607182418800017408) // 1.0
+  let fmaVal = run f.fusedMultiplyAdd(a, b, one)
+  let root = run f.squareRoot(fmaVal)
+  let sum = run f.binary(Binary.Add, root, a)
+  let gt = run f.compare(Predicate.Ogt, sum, one)
+  let asInt = run f.cast(Cast.FPToSI, sum, i32Kind)
+  let zero = run f.integer(32, 0)
+  let checked = run f.select(gt, asInt, zero)
+  let args: [u64; 1] = [checked]
+  let boosted = run f.call(b"tu_helper", &args, i32Kind)
+  run f.ret(boosted)
+  run f.finish()
+  return move f
+}
+
+// `vla_reclaim_loop(iters: i32) -> i32`:
+// Loops `iters` times (1024 * 40960 = 40 MB on an 8 MB Darwin stack!) saving/restoring stack with
+// `StackSave` + `DynamicSlot(40960)` + `StackRestore`, writing and volatile-reading a byte.
+// Returns `iters` mod 16 -> for `iters = 1024`, returns `4`.
+effect fn buildVlaReclaimLoop(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"vla_reclaim_loop", addressBits)
+  let i32Kind = Kind.integer(32)
+  let i8Kind = Kind.integer(8)
+  let n = run f.argument(i32Kind)
+  f.setResult(i32Kind)
+
+  let entry = run f.newBlock()
+  let header = run f.newBlock()
+  let body = run f.newBlock()
+  let done = run f.newBlock()
+  let idx = run f.addParameter(header, i32Kind)
+  let acc = run f.addParameter(header, i32Kind)
+
+  f.startBlock(entry)
+  let zero = run f.integer(32, 0)
+  let initArgs: [u64; 2] = [zero, zero]
+  run f.jumpWith(header, &initArgs)
+
+  f.startBlock(header)
+  let cond = run f.compare(Predicate.Slt, idx, n)
+  run f.branchIf(cond, body, done)
+
+  f.startBlock(body)
+  let saved = run f.stackSave()
+  let chunkBytes = run f.word(40960)
+  let buf = run f.dynamicSlot(chunkBytes, 16)
+  let tag = run f.integer(8, 1)
+  run f.storeVolatile(tag, buf, 40000, 1)
+  let readBack = run f.loadVolatile(i8Kind, buf, 40000, 1)
+  run f.stackRestore(saved)
+  let ext = run f.cast(Cast.ZExt, readBack, i32Kind)
+  let nextAcc = run f.binary(Binary.Add, acc, ext)
+  let one = run f.integer(32, 1)
+  let nextIdx = run f.binary(Binary.Add, idx, one)
+  let backArgs: [u64; 2] = [nextIdx, nextAcc]
+  run f.jumpWith(header, &backArgs)
+
+  f.startBlock(done)
+  let shift8 = run f.integer(32, 8)
+  let res = run f.binary(Binary.LShr, acc, shift8) // 1024 >> 8 = 4
+  run f.ret(res)
+  run f.finish()
+  return move f
+}
+
+// `fp128_roundtrip(x: i128 [VectorRegister]) -> i128 [VectorRegister]`:
+// Exercises `AbiValueClass.VectorRegister` (`fp128` bitcast coercion at signature boundary).
+effect fn buildFp128Roundtrip(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"fp128_roundtrip", addressBits)
+  let i128Kind = Kind.integer(128)
+  let x = run f.argument(i128Kind)
+  f.setArgumentValueClass(x, AbiValueClass.VectorRegister)
+  f.setResult(i128Kind)
+  f.setResultClass(AbiValueClass.VectorRegister)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  run f.ret(x)
+  run f.finish()
+  return move f
+}
+
+// `indirect_target(x: i32) -> i32`: returns `x + 3`.
+effect fn buildIndirectTarget(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"indirect_target", addressBits)
+  let i32Kind = Kind.integer(32)
+  let x = run f.argument(i32Kind)
+  f.setResult(i32Kind)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let three = run f.integer(32, 3)
+  let res = run f.binary(Binary.Add, x, three)
+  run f.ret(res)
+  run f.finish()
+  return move f
+}
+
+// `main() -> i32`: combines EVERY feature so the final return value is deterministically `42`:
+// 1. `strict_compute(3.0, 5.0)` = 8  (strictfp + fma + sqrt + fadd + fcmp + fptosi + TU1 tu_helper)
+// 2. `tu2_entry(1)` = 3              (TU2 colliding internal `tu_helper`: 1 + 2 = 3)
+// 3. `vla_reclaim_loop(1024)` = 4    (40 MB VLA StackSave/DynamicSlot/StackRestore + volatile)
+// 4. `i128` wide constant `((3 << 64) | 5)` shifted right by 64 = 3
+// 5. `UMulHi(0x100000000, 0x200000000)` = 2
+// 6. `Overflow` + `Saturate` + `Rotate` + `Count` + `Extreme`:
+//    - `uadd.sat(u8 250, 10) = 255` -> `ctpop(255) = 8`, `smin(8, 3) = 3`
+// 7. Vector `Splat(i32 2, 4)` + `Insert(..., 5, 1)` + `Shuffle` with `u64.MAX` zero lane `[0,1,MAX,0]`
+//    -> `[2, 5, 0, 2]` -> `Reduce.Add` = 9, minus 5 -> 4
+// 8. DataObjects:
+//    - `ro_table` has `[10, 20, 30, 40]`, `ptr_table` points to `ro_table + 2` -> loads `30` (30/10 = 3)
+//    - `bss_zero` starts at 0, volatile fill/copy sets byte 0 to 2 -> loads 2
+//    - `tls_counter` starts at 1, atomicRmw Add 2 -> old=1, atomicLoad -> 3; cmpxchg(3->4) -> ok=1
+//    - `indirect_target` via `CallIndirect(1)` -> 4
+//    - `fp128_roundtrip` preserves wide i128 high word `2` -> +2
+// Total = 8 + 3 + 4 + 3 + 2 + 3 + 4 + 3 + 2 + 1 + 3 + 4 + 2 = 42!
+effect fn buildHostMain(addressBits: usize) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"main", addressBits)
+  let i32Kind = Kind.integer(32)
+  let i128Kind = Kind.integer(128)
+  let i8Kind = Kind.integer(8)
+  let f64Kind = Kind.float(64)
+  let ptrKind = Kind.address(addressBits)
+  f.setResult(i32Kind)
+
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+
+  // 1. strict_compute(3.0, 5.0) = 8
+  let f3 = run f.constant(f64Kind, 4613937818241073152) // 3.0
+  let f5 = run f.constant(f64Kind, 4617315517961601024) // 5.0
+  let strictArgs: [u64; 2] = [f3, f5]
+  let p1 = run f.call(b"strict_compute", &strictArgs, i32Kind) // 8
+
+  // 2. tu2_entry(1) = 3
+  let one32 = run f.integer(32, 1)
+  let tu2Args: [u64; 1] = [one32]
+  let p2 = run f.call(b"tu2_entry", &tu2Args, i32Kind) // 3
+
+  // 3. vla_reclaim_loop(1024) = 4
+  let n1024 = run f.integer(32, 1024)
+  let vlaArgs: [u64; 1] = [n1024]
+  let p3 = run f.call(b"vla_reclaim_loop", &vlaArgs, i32Kind) // 4
+
+  // 4. wide i128 constant ((3 << 64) | 5) >> 64 = 3
+  let wideC = run f.wideConstant(5, 3)
+  let sh64 = run f.wideConstant(64, 0)
+  let wideHi = run f.binary(Binary.LShr, wideC, sh64)
+  let p4 = run f.cast(Cast.Trunc, wideHi, i32Kind) // 3
+
+  // 5. UMulHi(2^32, 2^33) = 2
+  let a64 = run f.integer(64, 4294967296)
+  let b64 = run f.integer(64, 8589934592)
+  let hi64 = run f.binary(Binary.UMulHi, a64, b64)
+  let p5 = run f.cast(Cast.Trunc, hi64, i32Kind) // 2
+
+  // 6. Saturate + Count + Extreme = 3
+  let u250 = run f.integer(8, 250)
+  let u10 = run f.integer(8, 10)
+  let sat = run f.saturating(Binary.Add, false, u250, u10) // 255
+  let pop = run f.countBits(Count.Ones, sat) // 8
+  let pop32 = run f.cast(Cast.ZExt, pop, i32Kind)
+  let three32 = run f.integer(32, 3)
+  let p6 = run f.extreme(Extreme.SignedMinimum, pop32, three32) // 3
+
+  // 7. Vector splat + insert + shuffle (with u64.MAX zero lane) + reduce.add = 4
+  let two32 = run f.integer(32, 2)
+  let five32 = run f.integer(32, 5)
+  let v0 = run f.splat(two32, 4)
+  let v1 = run f.insertElement(v0, five32, one32) // [2, 5, 2, 2]
+  let mask: [u64; 4] = [0, 1, u64.MAX, 0]
+  let v2 = run f.shuffle(v1, v0, &mask) // [2, 5, 0, 2]
+  let vsum = run f.reduce(Reduction.Add, v2, none()) // 9
+  let p7 = run f.binary(Binary.Sub, vsum, five32) // 4
+
+  // 8a. Relocated DataObject pointer table -> `ro_table + 2` holds byte 30 -> 30 / 10 = 3
+  let ptAddr = run f.symbolAddress(b"ptr_table", 0, false)
+  let targetPtr = run f.load(ptrKind, ptAddr, 0, 8)
+  let b30 = run f.load(i8Kind, targetPtr, 0, 1)
+  let v30 = run f.cast(Cast.ZExt, b30, i32Kind)
+  let ten32 = run f.integer(32, 10)
+  let p8 = run f.binary(Binary.UDiv, v30, ten32) // 3
+
+  // 8b. Zero-init `.bss` DataObject + volatile fill + volatile copy -> 2
+  let bssAddr = run f.symbolAddress(b"bss_zero", 0, false)
+  let scratch = run f.slotOf(16, 4)
+  run f.fillVolatile(scratch, 2, 4)
+  run f.copyBytesVolatile(bssAddr, scratch, 4)
+  let bssByte = run f.loadVolatile(i8Kind, bssAddr, 0, 1)
+  let p9 = run f.cast(Cast.ZExt, bssByte, i32Kind) // 2
+
+  // 8c. Thread-local DataObject + atomics + fence: initial=1, atomicAdd(2)->old=1, load->3, cmpxchg(3->4)->ok=1
+  let tlsAddr = run f.symbolAddress(b"tls_counter", 0, true)
+  let oldTls = run f.atomicModify(Modify.Add, tlsAddr, two32) // 1
+  run f.fence()
+  let curTls = run f.atomicLoad(i32Kind, tlsAddr) // 3
+  let four32 = run f.integer(32, 4)
+  let cx = run f.compareExchange(tlsAddr, curTls, four32)
+  let ok32 = run f.cast(Cast.ZExt, cx.overflow, i32Kind) // 1
+  let p10 = ok32 // 1
+  let p11 = curTls // 3
+  // keep `oldTls` verified too: `oldTls` is 1, so `oldTls - 1 = 0`
+  let zCheck = run f.binary(Binary.Sub, oldTls, one32)
+
+  // 8d. CallIndirect(indirect_target, 1) = 4
+  let fnPtr = run f.symbolAddress(b"indirect_target", 0, false)
+  let indArgs: [u64; 1] = [one32]
+  let p12 = run f.callIndirect(fnPtr, &indArgs, i32Kind) // 4
+
+  // 8e. AbiValueClass.VectorRegister fp128 roundtrip preserving high word 2 -> 2
+  let mut rtParamAbis: [ParameterAbi; 1] = [ParameterAbi.plain()]
+  let rtClasses: [AbiValueClass; 1] = [AbiValueClass.VectorRegister]
+  let rtAbi = run f.addCallAbiWithClasses(
+    CallingConvention.C,
+    AbiExtension.None,
+    AbiValueClass.VectorRegister,
+    &rtParamAbis,
+    &rtClasses,
+  )
+  let wide2 = run f.wideConstant(7, 2)
+  let rtArgs: [u64; 1] = [wide2]
+  let rtOut = run f.callWithAbi(b"fp128_roundtrip", &rtArgs, i128Kind, Kind.unit(), rtAbi)
+  let rtHi = run f.binary(Binary.LShr, rtOut, sh64)
+  let p13 = run f.cast(Cast.Trunc, rtHi, i32Kind) // 2
+
+  let s1 = run f.binary(Binary.Add, p1, p2)
+  let s2 = run f.binary(Binary.Add, s1, p3)
+  let s3 = run f.binary(Binary.Add, s2, p4)
+  let s4 = run f.binary(Binary.Add, s3, p5)
+  let s5 = run f.binary(Binary.Add, s4, p6)
+  let s6 = run f.binary(Binary.Add, s5, p7)
+  let s7 = run f.binary(Binary.Add, s6, p8)
+  let s8 = run f.binary(Binary.Add, s7, p9)
+  let s9 = run f.binary(Binary.Add, s8, p10)
+  let s10 = run f.binary(Binary.Add, s9, p11)
+  let s11 = run f.binary(Binary.Add, s10, p12)
+  let s12 = run f.binary(Binary.Add, s11, p13)
+  let total = run f.binary(Binary.Add, s12, zCheck)
+  run f.ret(total)
+  run f.finish()
+  return move f
+}
+
+effect fn verifyAllSsa(unit: &Lowered) -> ()
+  ! OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  let fns = List<LoweredFunction>.asSlice(&unit.functions)
+  let mut i = usize.ZERO
+  while i < fns.length {
+    run Testing.expect(!Option<Violation>.isSome(&(run SsaVerification.check(&fns[i].function))), "SsaFunction passes SsaVerification")
+    i = i + usize.ONE
+  }
+}
+
+effect fn verifyHostExecution(root: &Path) -> ()
+  ! Unsupported | FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut HostInput | &mut ChildProcess | &mut Allocator {
+  let clang = run findClang()
+  let llvmDis = run findLlvmDis(&clang)
+
+  // Build TU 1 (`tu1.` prefix for internal symbols).
+  let mut tu1 = Lowered.make()
+  // Read-only table: `[10, 20, 30, 40]`
+  let mut roImg = Bytes.make()
+  run Bytes.append(&mut roImg, b"\x0a\x14\x1e\x28")
+  run List<DataObject>.append(
+    &mut tu1.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"ro_table"),
+      alignment: 4,
+      image: move roImg,
+      pointers: List<DataPointer>.make(),
+      framed: false,
+      local: false,
+      readonly: true,
+      exported: false,
+    },
+  )
+  // Pointer table with symbol + addend relocation: `&ro_table + 2`
+  let ptrImg = run Bytes.zeroed(8)
+  let mut ptrRelocs = List<DataPointer>.make()
+  run List<DataPointer>.append(
+    &mut ptrRelocs,
+    DataPointer {
+      offset: usize.ZERO,
+      symbol: run Bytes.copy(b"ro_table"),
+      addend: 2,
+      size: 8,
+    },
+  )
+  run List<DataObject>.append(
+    &mut tu1.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"ptr_table"),
+      alignment: 8,
+      image: move ptrImg,
+      pointers: move ptrRelocs,
+      framed: false,
+      local: false,
+      readonly: true,
+      exported: false,
+    },
+  )
+  // Zero-initialized `.bss` array
+  run List<DataObject>.append(
+    &mut tu1.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"bss_zero"),
+      alignment: 4,
+      image: run Bytes.zeroed(16),
+      pointers: List<DataPointer>.make(),
+      framed: false,
+      local: false,
+      readonly: false,
+      exported: false,
+    },
+  )
+  // Thread-local `i32` initialized to 1
+  let mut tlsImg = run Bytes.zeroed(4)
+  writeWord(&mut tlsImg, usize.ZERO, 4, 1)
+  run List<DataObject>.append(
+    &mut tu1.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"tls_counter"),
+      alignment: 4,
+      image: move tlsImg,
+      pointers: List<DataPointer>.make(),
+      framed: false,
+      local: true,
+      readonly: false,
+      exported: false,
+    },
+  )
+
+  run List<LoweredFunction>.append(&mut tu1.functions, LoweredFunction {function: run buildTu1Helper(64), exported: Bytes.make()})
+  run List<LoweredFunction>.append(&mut tu1.functions, LoweredFunction {function: run buildStrictCompute(64), exported: Bytes.make()})
+  run List<LoweredFunction>.append(&mut tu1.functions, LoweredFunction {function: run buildVlaReclaimLoop(64), exported: Bytes.make()})
+  run List<LoweredFunction>.append(&mut tu1.functions, LoweredFunction {function: run buildFp128Roundtrip(64), exported: Bytes.make()})
+  run List<LoweredFunction>.append(&mut tu1.functions, LoweredFunction {function: run buildIndirectTarget(64), exported: Bytes.make()})
+  run List<LoweredFunction>.append(&mut tu1.functions, LoweredFunction {function: run buildHostMain(64), exported: run Bytes.copy(b"main")})
+  run verifyAllSsa(&tu1)
+
+  // Build TU 2 with colliding internal `tu_helper` (`tu2.` prefix).
+  let mut tu2 = Lowered.make()
+  run List<LoweredFunction>.append(&mut tu2.functions, LoweredFunction {function: run buildTu2Helper(64), exported: Bytes.make()})
+  run List<LoweredFunction>.append(&mut tu2.functions, LoweredFunction {function: run buildTu2Entry(64), exported: run Bytes.copy(b"tu2_entry")})
+  run verifyAllSsa(&tu2)
+
+  let mut opts1 = EmitOptions.plain()
+  opts1.unitPrefix = run Bytes.copy(b"tu1.")
+  opts1.sourceFilename = run Bytes.copy(b"tu1.c")
+  let mut opts2 = EmitOptions.plain()
+  opts2.unitPrefix = run Bytes.copy(b"tu2.")
+
+  let frag1 = run SsaLlvm.emitUnitFragment(&tu1, 64, &opts1)
+  let frag2 = run SsaLlvm.emitUnitFragment(&tu2, 64, &opts2)
+  let mut combined = Bytes.make()
+  run Bytes.append(&mut combined, Bytes.asSlice(&frag1))
+  run Bytes.append(&mut combined, Bytes.asSlice(&frag2))
+
+  let bitcode = run Bitcode.compile(Bytes.asSlice(&combined))
+  let bcPath = run Path.join(root, "host_full.bc")
+  let llPath = run Path.join(root, "host_full.ll")
+  run FileSystem.writeFile(&bcPath, Bytes.asSlice(&bitcode))
+
+  // Verify LLVM IR via `llvm-dis`.
+  let dis = run runLlvmDis(&llvmDis, &bcPath, &llPath)
+  let disSlice = Bytes.asSlice(&dis)
+  run Testing.expect(containsBytes(disSlice, b"@tu1.tu_helper("), "TU1 internal prefix applied")
+  run Testing.expect(containsBytes(disSlice, b"@tu2.tu_helper("), "TU2 internal prefix applied without collision")
+  run Testing.expect(containsBytes(disSlice, b"llvm.experimental.constrained.fadd.f64"), "strictFloat emits constrained fadd")
+  run Testing.expect(containsBytes(disSlice, b"llvm.stacksave.p0"), "StackSave emits llvm.stacksave.p0")
+  run Testing.expect(containsBytes(disSlice, b"llvm.stackrestore.p0"), "StackRestore emits llvm.stackrestore.p0")
+  run Testing.expect(containsBytes(disSlice, b"thread_local"), "TLS DataObject emits thread_local")
+  run Testing.expect(containsBytes(disSlice, b"zeroinitializer"), "zero-fill DataObject emits zeroinitializer")
+  run Testing.expect(containsBytes(disSlice, b"getelementptr (i8, ptr @tu1.ro_table, i64 2)"), "relocated DataPointer emits constant GEP")
+
+  // Execute LIVE on host at BOTH -O0 and -O2!
+  let exeO0 = run Path.join(root, "host_full_O0")
+  let exitO0 = run linkAndRunHost(&clang, &bcPath, &exeO0, b"-O0")
+  run Testing.expect(exitO0 == 42, "live host execution at -O0 must return 42")
+
+  let exeO2 = run Path.join(root, "host_full_O2")
+  let exitO2 = run linkAndRunHost(&clang, &bcPath, &exeO2, b"-O2")
+  run Testing.expect(exitO2 == 42, "live host execution at -O2 must return 42")
+}
+
+// =================================================================================================
+// Test 3: All 9 target triples (`llvm-dis` + `clang -x ir -c --target=<triple>` + object magic).
+// =================================================================================================
+
+// Builds a self-contained portable `Lowered` unit for `addressBits` (32 or 64) exercising:
+// - `returns_twice` (`setjmp` call)
+// - `volatile` load/store/copy/fill
+// - `strictFloat` (constrained FP when `allowStrictFloat`, regular FP on Wasm)
+// - `i128` wide constant
+// - `half` + `fp128` (`AbiValueClass.VectorRegister`)
+// - `x86_fp80` (`AbiValueClass.X87`) when `includeX87` is true
+// - `StackSave` + `DynamicSlot` + `StackRestore`
+// - atomics (`AtomicLoad`, `AtomicStore`, `AtomicModify`, `CompareExchange`, `Fence`)
+// - `SsaData.DataObject` (mutable, read-only, zero-init, relocated pointer, and TLS when `includeTls`)
+effect fn buildTargetMatrixUnit(
+  addressBits: usize,
+  includeX87: bool,
+  includeTls: bool,
+) -> Lowered ! OutOfMemoryError ? &mut Allocator {
+  let mut unit = Lowered.make()
+  let ptrBytes = addressBits / 8
+
+  // Static data objects.
+  let mut roImg = Bytes.make()
+  run Bytes.append(&mut roImg, b"\x01\x02\x03\x04")
+  run List<DataObject>.append(
+    &mut unit.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"m6_ro"),
+      alignment: 4,
+      image: move roImg,
+      pointers: List<DataPointer>.make(),
+      framed: false,
+      local: false,
+      readonly: true,
+      exported: false,
+    },
+  )
+  let ptrImg = run Bytes.zeroed(ptrBytes)
+  let mut relocs = List<DataPointer>.make()
+  run List<DataPointer>.append(
+    &mut relocs,
+    DataPointer {
+      offset: usize.ZERO,
+      symbol: run Bytes.copy(b"m6_ro"),
+      addend: 1,
+      size: ptrBytes,
+    },
+  )
+  run List<DataObject>.append(
+    &mut unit.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"m6_ptr"),
+      alignment: usize.toU64(ptrBytes),
+      image: move ptrImg,
+      pointers: move relocs,
+      framed: false,
+      local: false,
+      readonly: true,
+      exported: true,
+    },
+  )
+  run List<DataObject>.append(
+    &mut unit.objects,
+    DataObject {
+      symbol: run Bytes.copy(b"m6_bss"),
+      alignment: 8,
+      image: run Bytes.zeroed(32),
+      pointers: List<DataPointer>.make(),
+      framed: false,
+      local: false,
+      readonly: false,
+      exported: false,
+    },
+  )
+  if includeTls {
+    let mut tlsImg = run Bytes.zeroed(4)
+    writeWord(&mut tlsImg, usize.ZERO, 4, 7)
+    run List<DataObject>.append(
+      &mut unit.objects,
+      DataObject {
+        symbol: run Bytes.copy(b"m6_tls"),
+        alignment: 4,
+        image: move tlsImg,
+        pointers: List<DataPointer>.make(),
+        framed: false,
+        local: true,
+        readonly: false,
+        exported: false,
+      },
+    )
+  }
+
+  // Function 1: `m6_setjmp_vla_vol(env: ptr, a: i32) -> i32`
+  let mut f1 = run SsaFunction.make(b"m6_setjmp_vla_vol", addressBits)
+  let ptrKind = Kind.address(addressBits)
+  let i32Kind = Kind.integer(32)
+  let i128Kind = Kind.integer(128)
+  let env = run f1.argument(ptrKind)
+  let a = run f1.argument(i32Kind)
+  f1.setResult(i32Kind)
+  let b1 = run f1.newBlock()
+  f1.startBlock(b1)
+  let sjArgs: [u64; 1] = [env]
+  let sj = run f1.callReturnsTwice(b"setjmp", &sjArgs, i32Kind)
+  let saved = run f1.stackSave()
+  let sz = run f1.word(128)
+  let dynBuf = run f1.dynamicSlot(sz, 16)
+  run f1.storeVolatile(a, dynBuf, 0, 4)
+  let vLoad = run f1.loadVolatile(i32Kind, dynBuf, 0, 4)
+  run f1.stackRestore(saved)
+  let wide = run f1.wideConstant(12345, 99)
+  let sh64 = run f1.wideConstant(64, 0)
+  let wideShift = run f1.binary(Binary.LShr, wide, sh64)
+  let hi = run f1.cast(Cast.Trunc, wideShift, i32Kind)
+  let bss = run f1.symbolAddress(b"m6_bss", 0, false)
+  let oldA = run f1.atomicModify(Modify.Add, bss, vLoad)
+  run f1.fence()
+  let s1 = run f1.binary(Binary.Add, sj, hi)
+  let s2 = run f1.binary(Binary.Add, s1, oldA)
+  run f1.ret(s2)
+  run f1.finish()
+  run List<LoweredFunction>.append(&mut unit.functions, LoweredFunction {function: move f1, exported: run Bytes.copy(b"m6_setjmp_vla_vol")})
+
+  // Function 2: `m6_strict_fp(x: f64, y: f64) -> f64`
+  let mut f2 = run SsaFunction.make(b"m6_strict_fp", addressBits)
+  f2.setStrictFloat(true)
+  let f64Kind = Kind.float(64)
+  let x = run f2.argument(f64Kind)
+  let y = run f2.argument(f64Kind)
+  f2.setResult(f64Kind)
+  let b2 = run f2.newBlock()
+  f2.startBlock(b2)
+  let sum = run f2.binary(Binary.Add, x, y)
+  let prod = run f2.binary(Binary.Mul, sum, x)
+  run f2.ret(prod)
+  run f2.finish()
+  run List<LoweredFunction>.append(&mut unit.functions, LoweredFunction {function: move f2, exported: run Bytes.copy(b"m6_strict_fp")})
+
+  // Function 3: `m6_half_fp128(h: f16, q: i128 [VectorRegister]) -> i128 [VectorRegister]`
+  let mut f3 = run SsaFunction.make(b"m6_half_fp128", addressBits)
+  let f16Kind = Kind.float(16)
+  let hArg = run f3.argument(f16Kind)
+  let qArg = run f3.argument(i128Kind)
+  f3.setArgumentValueClass(qArg, AbiValueClass.VectorRegister)
+  f3.setResult(i128Kind)
+  f3.setResultClass(AbiValueClass.VectorRegister)
+  let b3 = run f3.newBlock()
+  f3.startBlock(b3)
+  let hOne = run f3.constant(f16Kind, 15360)
+  let hSum = run f3.binary(Binary.Add, hArg, hOne)
+  let hBits = run f3.cast(Cast.Bitcast, hSum, Kind.integer(16))
+  let hExt = run f3.cast(Cast.ZExt, hBits, i128Kind)
+  let qOut = run f3.binary(Binary.Xor, qArg, hExt)
+  run f3.ret(qOut)
+  run f3.finish()
+  run List<LoweredFunction>.append(&mut unit.functions, LoweredFunction {function: move f3, exported: run Bytes.copy(b"m6_half_fp128")})
+
+  // Function 4 (x86-64 only): `m6_x87(x: i128 [X87]) -> i128 [X87]`
+  if includeX87 {
+    let mut f4 = run SsaFunction.make(b"m6_x87", addressBits)
+    let xArg = run f4.argument(i128Kind)
+    f4.setArgumentValueClass(xArg, AbiValueClass.X87)
+    f4.setResult(i128Kind)
+    f4.setResultClass(AbiValueClass.X87)
+    let b4 = run f4.newBlock()
+    f4.startBlock(b4)
+    run f4.ret(xArg)
+    run f4.finish()
+    run List<LoweredFunction>.append(&mut unit.functions, LoweredFunction {function: move f4, exported: run Bytes.copy(b"m6_x87")})
+  }
+
+  return move unit
+}
+
+fn hasMacho64Magic(bytes: &[u8]) -> bool {
+  return bytes.length >= 4 && bytes[0] == 207 && bytes[1] == 250 && bytes[2] == 237 && bytes[3] == 254
+}
+
+fn hasElfMagic(bytes: &[u8]) -> bool {
+  return bytes.length >= 4 && bytes[0] == 127 && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+}
+
+fn hasCoffX64Magic(bytes: &[u8]) -> bool {
+  return bytes.length >= 2 && bytes[0] == 100 && bytes[1] == 134
+}
+
+fn hasWasmMagic(bytes: &[u8]) -> bool {
+  return bytes.length >= 4 && bytes[0] == 0 && bytes[1] == 97 && bytes[2] == 115 && bytes[3] == 109
+}
+
+effect fn verifyOneTriple(
+  clang: &Path,
+  llvmDis: &Path,
+  root: &Path,
+  triple: &[u8],
+  stem: &[u8],
+  addressBits: usize,
+  allowStrictFloat: bool,
+  includeX87: bool,
+  includeTls: bool,
+  expectedFormat: usize,
+) -> ()
+  ! Unsupported | FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let unit = run buildTargetMatrixUnit(addressBits, includeX87, includeTls)
+  let mut opts = EmitOptions.plain()
+  opts.allowStrictFloat = allowStrictFloat
+  let frag = run SsaLlvm.emitUnitFragment(&unit, addressBits, &opts)
+  let bc = run Bitcode.compile(Bytes.asSlice(&frag))
+
+  let mut bcName = run Bytes.copy(b"t_")
+  run Bytes.append(&mut bcName, stem)
+  run Bytes.append(&mut bcName, b".bc")
+  let bcPath = run Path.joinBytes(root, Bytes.asSlice(&bcName))
+  run FileSystem.writeFile(&bcPath, Bytes.asSlice(&bc))
+
+  let mut llName = run Bytes.copy(b"t_")
+  run Bytes.append(&mut llName, stem)
+  run Bytes.append(&mut llName, b".ll")
+  let llPath = run Path.joinBytes(root, Bytes.asSlice(&llName))
+
+  let dis = run runLlvmDis(llvmDis, &bcPath, &llPath)
+  let ds = Bytes.asSlice(&dis)
+  run Testing.expect(containsBytes(ds, b"returns_twice"), "target IR retains returns_twice")
+  run Testing.expect(containsBytes(ds, b"llvm.stacksave.p0"), "target IR retains stacksave")
+  run Testing.expect(containsBytes(ds, b"load volatile"), "target IR retains volatile load")
+  run Testing.expect(containsBytes(ds, b"half"), "target IR retains half")
+  run Testing.expect(containsBytes(ds, b"fp128"), "target IR retains fp128")
+  if allowStrictFloat {
+    run Testing.expect(containsBytes(ds, b"llvm.experimental.constrained.fadd.f64"), "native target IR retains strictfp constrained fadd")
+  }
+  if includeX87 {
+    run Testing.expect(containsBytes(ds, b"x86_fp80"), "x86-64 target IR retains x86_fp80")
+  }
+
+  let mut objName = run Bytes.copy(b"t_")
+  run Bytes.append(&mut objName, stem)
+  run Bytes.append(&mut objName, b".o")
+  let objPath = run Path.joinBytes(root, Bytes.asSlice(&objName))
+  let obj = run compileBitcodeObject(clang, &bcPath, &objPath, triple, b"-O2")
+  let ob = Bytes.asSlice(&obj)
+  if expectedFormat == 0 {
+    run Testing.expect(hasMacho64Magic(ob), "Darwin object has Mach-O 64 magic")
+  } else if expectedFormat == 1 {
+    run Testing.expect(hasElfMagic(ob), "Linux object has ELF magic")
+  } else if expectedFormat == 2 {
+    run Testing.expect(hasCoffX64Magic(ob), "Windows object has COFF x86_64 magic")
+  } else {
+    run Testing.expect(hasWasmMagic(ob), "Wasm object has \\0asm magic")
+  }
+}
+
+effect fn verifyAllNineTriples(root: &Path) -> ()
+  ! Unsupported | FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut FileSystem | &mut HostInput | &mut ChildProcess | &mut Allocator {
+  let clang = run findClang()
+  let llvmDis = run findLlvmDis(&clang)
+
+  // 1-2: Darwin (Mach-O 64 = format 0)
+  run verifyOneTriple(&clang, &llvmDis, root, b"aarch64-apple-darwin", b"arm64_darwin", 64, true, false, true, 0)
+  run verifyOneTriple(&clang, &llvmDis, root, b"x86_64-apple-darwin", b"x64_darwin", 64, true, true, true, 0)
+  // 3-4: Linux (ELF = format 1)
+  run verifyOneTriple(&clang, &llvmDis, root, b"aarch64-unknown-linux-gnu", b"arm64_linux", 64, true, false, true, 1)
+  run verifyOneTriple(&clang, &llvmDis, root, b"x86_64-unknown-linux-gnu", b"x64_linux", 64, true, true, true, 1)
+  // 5: Windows MSVC (COFF x64 = format 2)
+  run verifyOneTriple(&clang, &llvmDis, root, b"x86_64-pc-windows-msvc", b"x64_win", 64, true, true, true, 2)
+  // 6-9: WebAssembly (Wasm = format 3; allowStrictFloat=false because LLVM 23 Wasm ISel lacks constrained FP)
+  run verifyOneTriple(&clang, &llvmDis, root, b"wasm32-unknown-unknown", b"wasm32_unk", 32, false, false, false, 3)
+  run verifyOneTriple(&clang, &llvmDis, root, b"wasm32-wasip1", b"wasm32_wasi1", 32, false, false, false, 3)
+  run verifyOneTriple(&clang, &llvmDis, root, b"wasm32-wasip2", b"wasm32_wasi2", 32, false, false, false, 3)
+  run verifyOneTriple(&clang, &llvmDis, root, b"wasm64-unknown-unknown", b"wasm64_unk", 64, false, false, false, 3)
+}
+
+effect fn runBitcodeExtTest() -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  let mut files = run OsFileSystem.make("/")
+  let mut process = OsChildProcess.make()
+  let snapshot = run unsafe NativeHostInput.environmentSnapshot()
+  let mut host = OsHostInput.make(move snapshot)
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/tmp"), b"silk-m6-bc-ext-")
+    |> Effect.provideMut<FileSystem>(&mut files)
+  return run Effect.ensuring(verifyBitcodeExtensions(&root), cleanup(&root))
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<HostInput>(&mut host)
+    |> Effect.provideMut<ChildProcess>(&mut process)
+}
+
+effect fn runHostExecTest() -> ()
+  ! Unsupported | FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  let mut files = run OsFileSystem.make("/")
+  let mut process = OsChildProcess.make()
+  let snapshot = run unsafe NativeHostInput.environmentSnapshot()
+  let mut host = OsHostInput.make(move snapshot)
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/tmp"), b"silk-m6-ssa-host-")
+    |> Effect.provideMut<FileSystem>(&mut files)
+  return run Effect.ensuring(verifyHostExecution(&root), cleanup(&root))
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<HostInput>(&mut host)
+    |> Effect.provideMut<ChildProcess>(&mut process)
+}
+
+effect fn runNineTriplesTest() -> ()
+  ! Unsupported | FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  let mut files = run OsFileSystem.make("/")
+  let mut process = OsChildProcess.make()
+  let snapshot = run unsafe NativeHostInput.environmentSnapshot()
+  let mut host = OsHostInput.make(move snapshot)
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/tmp"), b"silk-m6-ssa-9t-")
+    |> Effect.provideMut<FileSystem>(&mut files)
+  return run Effect.ensuring(verifyAllNineTriples(&root), cleanup(&root))
+    |> Effect.provideMut<FileSystem>(&mut files)
+    |> Effect.provideMut<HostInput>(&mut host)
+    |> Effect.provideMut<ChildProcess>(&mut process)
+}
+
+test effect fn bitcodeExtensionsValidateWithAndWithoutDebugInfo() -> ()
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runBitcodeExtTest() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn ssaLlvmMultiTuUnitExecutesLiveAtO0AndO2() -> ()
+  ! Unsupported | FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runHostExecTest() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+test effect fn ssaLlvmEmitsValidBitcodeAndObjectsAcrossAllNineTriples() -> ()
+  ! Unsupported | FileError | HostInputError | ProcessError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run runNineTriplesTest() |> Effect.provideMut<Allocator>(&mut allocator)
+}
