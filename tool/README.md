@@ -63,15 +63,16 @@ The tool reads two things from a manifest: the root `silk-version`, and the rele
 
 ## Installing a version
 
-`silk use` downloads `silk-<version>-<target>.tar.gz` (`.zip` on Windows) and its `.minisig` from the GitHub release,
-or from `$SILK_TOOLCHAIN_MIRROR/v<version>/` when set. Installation needs a valid signature by the
-release key with the trusted comment `silk v<version> <archive>`, and a compiler, `bin/silkc`. The signature covers every byte of the archive, compiler included. The archive
-is unpacked into a hidden staging directory under `toolchains/` and renamed into place, so an
-interrupted install leaves nothing half written. The toolchain keeps no copy of the tool.
+`silk use` downloads `silk-<version>-<target>.tar.gz` (`.zip` on Windows) and its `.minisig` from
+the GitHub release, or from `$SILK_TOOLCHAIN_MIRROR/v<version>/` when set. Installation needs a
+valid signature by the release key with the trusted comment `silk v<version> <archive>`, and a
+compiler, `bin/silkc`. The signature covers every byte of the archive, compiler included. The
+archive is unpacked into a hidden staging directory under `toolchains/` and renamed into place, so
+an interrupted install leaves nothing half written. The toolchain keeps no copy of the tool.
 Installs hold an `flock` on `$SILK_HOME/.install.lock`, so two concurrent installs of a release
 download it once. The install holding the lock also removes staging directories that interrupted
-installs left behind. A version directory without a compiler does not count as installed:
-`silk use` replaces it, and `silk use uninstall` removes it.
+installs left behind. A version directory without a compiler does not count as installed: `silk use`
+replaces it, and `silk use uninstall` removes it.
 
 `latest` names the newest stable release and `dev` (or `latest --dev`) the newest release of any
 kind. They read the GitHub release listing, retrying up to four times when it fails or comes back
@@ -79,9 +80,9 @@ empty. Pins and the default are always written as the full version.
 
 ## Updating the tool
 
-Every release archive carries the tool as `bin/silk` beside the compiler `bin/silkc`, built from
-the same sources. `silk update self` takes the newest stable release (the newest dev release while
-none is stable, or always with `--dev`), checks the archive's signature, and replaces `bin/silk`
-through a staging directory, so the name always holds a whole program. It installs no Silk version. This and
+Every release archive carries the tool as `bin/silk` beside the compiler `bin/silkc`, built from the
+same sources. `silk update self` takes the newest stable release (the newest dev release while none
+is stable, or always with `--dev`), checks the archive's signature, and replaces `bin/silk` through
+a staging directory, so the name always holds a whole program. It installs no Silk version. This and
 install.sh are the only ways the tool changes. `silk update silk` changes nothing and says how to
 move to a newer Silk instead.

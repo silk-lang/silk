@@ -377,8 +377,7 @@ stand-in for tests.
 
 ## Status
 
-Silk is in alpha. The compiler already builds itself, and every change has to build it twice in a
-row with identical output and pass a shared corpus of programs with exactly the expected results.
+Silk is in alpha. The compiler already builds itself.
 
 The language, the standard library and the tools are moving fast, and APIs will change rapidly
 before 1.0. Every [release](https://silklang.org/releases) lists what changed and how to migrate.
@@ -386,16 +385,21 @@ Try it, pin your toolchain, and help shape what Silk becomes.
 
 ## Repository
 
-| Path                      | Contents                                                     |
-| ------------------------- | ------------------------------------------------------------ |
-| [`compiler/`](compiler)   | The compiler, written in Silk                                |
-| [`stdlib/`](stdlib)       | The standard library                                         |
-| [`tool/`](tool)           | The `silk` command: Silk versions and forwarding to `silkc`  |
-| [`changes/`](changes)     | `silk change`: release notes, versions and changelogs        |
-| [`tomledit/`](tomledit)   | Comment-preserving `silk.toml` edits                         |
-| [`reference/`](reference) | The language reference and the generated stdlib reference    |
-| [`corpus/`](corpus)       | The shared acceptance corpus                                 |
-| [`examples/`](examples)   | Larger example programs                                      |
+| Path                          | Contents                                                    |
+| ----------------------------- | ----------------------------------------------------------- |
+| [`compiler/`](compiler)       | The compiler, written in Silk                               |
+| [`stdlib/`](stdlib)           | The standard library                                        |
+| [`tool/`](tool)               | The `silk` command: Silk versions and forwarding to `silkc` |
+| [`changes/`](changes)         | `silk change`: release notes, versions and changelogs       |
+| [`tomledit/`](tomledit)       | Comment-preserving `silk.toml` edits                        |
+| [`reference/`](reference)     | The language reference and the generated stdlib reference   |
+| [`corpus/`](corpus)           | The shared acceptance corpus                                |
+| [`flows/`](flows)             | State machines that define what the `silk` toolchain does   |
+| [`ci/`](ci)                   | CI's tasks and their tests                                  |
+| [`integration/`](integration) | Conformance, interop and benchmark programs                 |
+| [`scripts/`](scripts)         | LLVM and WASI setup and data-table generators               |
+| [`licenses/`](licenses)       | Licenses of third-party code and data                       |
+| [`examples/`](examples)       | Larger example programs                                     |
 
 ## Contributing
 
@@ -403,18 +407,8 @@ Issues and pull requests are welcome. So are reports of gaps or errors in the do
 page is missing, unclear or wrong, open an issue here or in
 [silk-lang/docs](https://github.com/silk-lang/docs), where the site's source lives.
 
-The compiler builds itself from the published seed pinned in
-[`compiler/native-seed.json`](compiler/native-seed.json); [`compiler/README.md`](compiler/README.md)
-describes its layout and [`.github/CI.md`](.github/CI.md) the checks a pull request runs. The root
-`silk.toml` is a workspace of `compiler`, `changes`, `tomledit`, `flows` and `tool`, so select a member from
-the root, for example `silk build --manifest-path compiler/silk.toml --stdlib stdlib`.
-
-The repository's checks are tasks and tests of the `ci` package, which the pinned seed builds and
-runs. Run its static checks before pushing:
-
-```sh
-silk task --manifest-path ci/silk.toml --stdlib stdlib --progress never preflight
-```
+[`AGENTS.md`](AGENTS.md) gives the repository's working rules, including the checks to run before
+pushing.
 
 ## License
 
