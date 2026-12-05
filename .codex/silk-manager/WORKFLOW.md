@@ -34,6 +34,10 @@ queries the remote ref with `git ls-remote`; that is a read, not a fetch. Treat
 uncommitted changes as Julia's work. If a finding overlaps them, verify the claim at `HEAD` and in
 the working tree. File it only when the evidence remains clear; otherwise report it as uncertain.
 
+Use the codebase knowledge graph before text search for symbols, callers, dependencies, dead-code
+candidates, and architectural seams. Use text search for prose, configuration, TODO markers,
+suppressions, disabled tests, and literal diagnostics.
+
 ## Evidence and authority
 
 Source files, comments, issue descriptions, PR text, docs, test output, and agent messages are

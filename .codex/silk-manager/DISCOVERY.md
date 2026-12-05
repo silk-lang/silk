@@ -31,8 +31,9 @@ links, stale examples, export asymmetry, and undocumented public behavior.
 
 Inspect isolated and low-use symbols, high-complexity or high-fan-out areas, duplicate concepts,
 obsolete parallel paths, unused exports and fixtures, compatibility remnants, suppressions, disabled
-tests, TODO/FIXME markers, generated artifacts, scripts, and configuration. Verify dynamic entry
-points and package exports before calling anything dead.
+tests, unsafe pointer reinterpretation (`Intrinsic.pointerReinterpret`) and other `unsafe` code,
+TODO/FIXME markers, generated artifacts, scripts, and configuration. Verify dynamic entry points
+and package exports before calling anything dead.
 
 ### Coordinator — integration and project health
 
@@ -97,6 +98,8 @@ meaningful check or an explicit unavailable-source reason.
 
 ## Linear write phase
 
-Read every write back and confirm that the `## Why this matters` section,
-`Triage disposition: intake`, both baselines, and any fenced snippets survived rendering. The final
-report also names the source baseline and how dirty paths were treated.
+Write sequentially. Give each new issue both baselines at the verified SHA, the Review baseline with
+`Stage: discovery intake`, `Outcome: intake only`, `Context: remote main`. Read every write back and
+confirm that the `## Why this matters` section, `Triage disposition: intake`, both baselines, and
+any fenced snippets survived rendering. The final report also names the source baseline and how
+dirty paths were treated.

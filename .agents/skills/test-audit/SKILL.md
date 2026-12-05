@@ -7,9 +7,9 @@ description: 'Author, review, and audit Silk tests and CI checks: source-written
 
 **Authoring** checks every new or changed test or CI step in an implementation task. **Audit**
 examines a requested scope for low-value proof, wasted CI time, and brittle gates. **Campaign**
-covers a whole subsystem or the whole CI; read [CAMPAIGN.md](CAMPAIGN.md) only when one is requested.
-Ordinary test work does not start a broader audit. Optimize for confidence per CI minute, not for
-deletion count or coverage optics.
+covers a whole subsystem or the whole CI; read [CAMPAIGN.md](CAMPAIGN.md) only when one is
+requested. Ordinary test work does not start a broader audit. Optimize for confidence per CI minute,
+not for deletion count or coverage optics.
 
 Read `AGENTS.md`, `.github/CI.md`, `compiler/README.md`, `corpus/README.md`, and the current
 `.github/workflows/selfhost.yml` and `release-cross.yml`.
@@ -30,21 +30,23 @@ Before adding or changing a test or CI step, name:
 
 1. Its observable behavior, invariant, or independent contract.
 2. A credible regression that makes it fail.
-3. Why no existing check catches that regression at a cheaper tier (see `.github/CI.md`).
+3. Why no existing check catches that regression at a cheaper tier: find the check that would turn
+   red first (`.github/CI.md` requires one check per regression).
 4. Whether it needs an export, flag, wrapper, environment variable, or injection hook with no
    production purpose. Use the owning actor and existing Silk providers instead.
 5. Its cost: per-test time, or for a CI step its seconds on the measured runner and which job's
    critical path it lengthens.
 
-A missing answer means the change is not ready. For a regression, show it fails on pre-fix code for the
-intended reason and passes after the repair; report missing control evidence explicitly.
+A missing answer means the change is not ready. For a regression, show it fails on pre-fix code
+for the intended reason and passes after the repair; report missing control evidence explicitly.
 
 ## Cheapest adequate proof
 
 AGENTS.md's "Keep tests cheap" assigns claims to tiers. In addition:
 
-- Structured assertions share one analysis snapshot per source program per test root and demand
-  only the facts the claim needs. Diagnostic spans are byte spans; never assert message text.
+- Target-selection claims also use structured assertions. Structured assertions share one analysis
+  snapshot per source program per test root and demand only the facts the claim needs. Diagnostic
+  spans are byte spans; never assert message text.
 - Typing success is not proof of compile-time execution; run it through `StaticExecution`.
 - A rejected program belongs in `corpus/invalid` with its code and span, not in a process test that
   greps stderr.
@@ -108,14 +110,15 @@ A baseline failure may be a product defect: do not delete a valid assertion to h
 
 ## Verification
 
-Time tests as `selfhost.yml`'s "Check the compiler source tests' times" step does: `silk test`
-with a native compiler, then the seed's `test-times` task on the logs. Check the test command's exit
-status before reading the timing result. Local timings are diagnostic; Linux CI is the budget
-authority. For corpus work, run `corpus run --compiler <compiler under test> --cases <names>` with
-the seed; `SILK_COMPILER` cannot name the compiler under test.
+Time tests as `selfhost.yml` does: run `silk test` with a native compiler as its "Run the
+compiler source tests with N1" step does, saving each log with `tee`, then run the seed's
+`test-times` task on those logs as its "Check the compiler source tests' times" step does. Check the
+test command's exit status before reading the timing result. Local timings are diagnostic; Linux CI
+is the budget authority. For corpus work, run
+`corpus run --compiler <compiler under test> --cases <names>` with the seed; `SILK_COMPILER` cannot
+name the compiler under test.
 
 ## Hand off
 
-Report retained proof owners, removed duplication,
-seconds saved per job and on the critical path, controls and checks actually run, structured gaps
-and not-checked scope, and the PR and CI state.
+Report retained proof owners, removed duplication, seconds saved per job and on the critical path,
+controls and checks actually run, structured gaps and not-checked scope, and the PR and CI state.

@@ -1,6 +1,7 @@
 # Silk standard library
 
-The modules under `silk/` are the standard library. Their public API documentation lives in the
+The native compiler loads the modules under `silk/` from the directory given with `--stdlib`; an
+installed `silk` finds them at `lib/silk/stdlib`. Their public API documentation lives in the
 `//!` and `///` comments of the sources; [DOCUMENTATION.md](./DOCUMENTATION.md) gives the workflow
 for those comments, and the [language reference](../reference/index.md) covers the language.
 

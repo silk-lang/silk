@@ -41,9 +41,13 @@ Any version of the tool reads a store another wrote: the layout does not change 
 
 ## Selection and forwarding
 
-The selection order is documented in `src/Toolchains.silk`. A first word one edit away from `use`,
-`set`, `update` or `change`, and from no command the selected compiler lists, is answered with a
-suggestion instead of being forwarded.
+A command selects a version by the first of these that applies: `silk +<version>`,
+`SILK_TOOLCHAIN`, the project's `silk-version` pin (`0.0.0` pins nothing), and `default` in
+`settings.toml`. The tool then replaces itself with that version's `bin/silkc`, passing the
+arguments unchanged (without `+<version>`), setting `SILK_TOOLCHAIN` to the full version and
+passing `SILK_HOME`; it never parses a forwarded command's flags. A first word one edit away from
+`use`, `set`, `update` or `change`, and from no command the selected compiler lists, is answered
+with a suggestion instead of being forwarded.
 
 A workspace's pin covers its members. When a member's own `silk-version` names another version,
 the tool prints a note naming both manifests and runs the workspace's version.

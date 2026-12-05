@@ -66,7 +66,8 @@ each example heading:
 
 Use `//!` for each public module and `///` for each public declaration, field, variant, function,
 method, constant, service or interface operation, constructor, and nameable implementation member,
-however small. A module or type comment does not replace a member comment.
+however small. A module or type comment does not replace a member comment. Put each `///` block
+directly before its documented item.
 
 ## Each item carries its own description
 
@@ -125,8 +126,8 @@ End a module header with one `@category` line, after one blank `//!` line:
 
 The category is a short title-case name, such as `Numbers`, `Collections`, or `HTTP`; reuse an
 existing one when it fits (`grep -rh '@category' stdlib/silk | sort | uniq -c` lists them). The
-tag counts only on the last header line. `silk doc-reference` groups modules by it. Give every
-standard-library module a category.
+tag counts only on the last header line. `silk doc-reference` shows it in the index's Category
+column and on the module page. Give every standard-library module a category.
 
 ## Links and related APIs
 
@@ -348,10 +349,11 @@ optional, including for public APIs.
 
 Prefer a complete, self-contained program that a reader can copy, build, and run. Use a sequence of
 statements that is legal unchanged inside a function only when a program's setup would obscure the
-behavior; mark it `silk,ignore` and check it yourself inside a minimal program, because doctest
-compiles each unmarked fence as a whole program in a separate package and so fails on fragments,
-hidden imports, placeholders, and private APIs. Do not publish bare call lists; put exact signatures
-in prose.
+behavior. Such a sequence uses only names and types that the adjacent text defines, contains no
+pseudocode, `...`, or placeholder APIs, and is marked `silk,ignore` and checked by hand inside a
+minimal program, because doctest compiles each unmarked fence as a whole program in a separate
+package and so fails on fragments, hidden imports, placeholders, and private APIs. The standard
+library uses complete programs only. Do not publish bare call lists; put exact signatures in prose.
 
 Every example:
 

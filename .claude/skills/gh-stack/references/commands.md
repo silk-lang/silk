@@ -31,6 +31,9 @@ This file covers only behavior `--help` does not explain.
   rejection and rerun the same command.
 - **A fully merged stack cannot be extended.** When every PR in the stack is merged, `submit` forks
   the remaining unmerged branches into a **new** stack rooted at the trunk.
+- With `--auto`, a single-commit branch takes the PR title and body from its commit subject and
+  body; with several commits, the title comes from the branch name (hyphens and underscores become
+  spaces).
 - When stacked PRs are not enabled on the repository, `submit` exits **9**.
 
 ## view

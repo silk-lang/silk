@@ -153,10 +153,10 @@ return run provided
 Import a module namespace when the module itself is the subject being taught, or when the operation
 is a root declaration with no owner type, as in the primitive namespaces `silk.num.i32` and
 `silk.num.usize`. A namespace binding exposes only root declarations and never reaches an inherent
-member, so `import silk.core.option` followed by `option.map(...)` is not a
-substitute for the owner import. Select a root declaration directly when an example reads it
-unqualified or when repeated qualification would obscure the example's actual point; an inherent
-member cannot be selected on its own.
+member, so `import silk.core.option` followed by `option.map(...)` is not a substitute for the
+owner import. Select a root declaration directly when an example reads it unqualified or when
+repeated qualification would obscure the example's actual point; an inherent member cannot be
+selected on its own.
 
 ```silk
 import model.User { User }
@@ -167,9 +167,9 @@ fn id(user: &User) -> i32 {
 ```
 
 Use canonical names without aliases in every example, including inline snippets and comments.
-Standard-library operation modules provide a public owner,
-using a zero-data scope struct when there is no principal data type. Import that owner selectively,
-for example `import silk.core.static_sequence { StaticSequence }` or `import silk.mem.pointer { Pointer }`.
+Standard-library operation modules provide a public owner, using a zero-data scope struct when there
+is no principal data type. Import that owner selectively, for example
+`import silk.core.static_sequence { StaticSequence }` or `import silk.mem.pointer { Pointer }`.
 Primitive modules keep their lowercase names: `import silk.num.usize` makes `usize.ZERO` available.
 
 Use an alias only to resolve a real name collision. First consider giving the declarations more

@@ -18,7 +18,8 @@ Read these files completely before acting:
 
 Then read the repository `AGENTS.md` and every specialized skill required by the implementation.
 The demand, triage, and work contracts apply in that order. This skill composes them into one run;
-it does not weaken or skip a stage. Julia's request is an explicit named work item. Other Linear
+it does not weaken or skip a stage. Invocation authorizes the commits, push, and PR that
+`silk-work`'s Handoff names, and nothing unrelated. Julia's request is an explicit named work item. Other Linear
 issues are read-only context during this run: do not change their priority, status, labels,
 estimate, or specification merely to normalize the queue.
 
@@ -30,7 +31,7 @@ At the start, publish and maintain a task plan covering:
 2. independent investigation and skeptical triage;
 3. specification and Linear admission;
 4. implementation, early draft PR, focused checks, and independent reviews;
-5. exact-head CI guard, PR update, ready for review, and Linear handoff.
+5. exact-head CI guard, PR update, ready for review with CI rerun, and Linear handoff.
 
 Only one phase is in progress at a time. Do not begin repository edits while intake or triage is
 unfinished.

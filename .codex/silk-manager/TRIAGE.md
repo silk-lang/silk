@@ -9,6 +9,10 @@ Use up to three parallel investigators in waves, one issue at a time when possib
 batches, give completed agents follow-up assignments rather than letting one agent shallowly
 process many unrelated issues.
 
+Brief each investigator with the issue's full description, links, suspected overlaps, relevant
+paths, and both review SHAs with the changed-path delta; the skeptic tries to refute the verdict
+and looks for an existing owner or simpler framing.
+
 For an unresolved issue that stays in Triage, the coordinator may skip the skeptic pass only when
 the investigator names the exact missing evidence and proposes no verdict.
 
@@ -87,6 +91,6 @@ or Canceled.
 If the condition is real but no concrete consequence can be established, it is not yet worthwhile:
 leave it in Triage for named evidence, or cancel it when further investigation is not justified.
 
-Write only after the batch's verdicts and relative priority are coherent. An issue deliberately
-kept in Triage after a completed technical review also gets `Stage: triage` and its Outcome in
-Review baseline.
+Write sequentially, and only after the batch's verdicts and relative priority are coherent. An
+issue deliberately kept in Triage after a completed technical review also gets `Stage: triage` and
+its Outcome in Review baseline.

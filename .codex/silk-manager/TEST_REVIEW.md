@@ -1,5 +1,8 @@
 # Test relevance and runtime review
 
+The reviewer edits no project files; it inspects the issue, its acceptance criteria, the
+issue-scoped diff, affected production paths, changed and nearby tests, and focused timings.
+
 ## Four required justifications
 
 Every new or materially expanded test must earn its place on all four axes:
@@ -12,8 +15,7 @@ Every new or materially expanded test must earn its place on all four axes:
    Examine loop and input-size scaling. Approval requires concrete evidence that no simpler shared,
    cached, table-driven, narrower, or lower-tier design preserves the same signal.
 4. **Runtime cost** — the measured focused cost and, when an existing file or suite grows, the
-   delta against the PR base, with why the protected risk deserves it. (The `ci` `test-times` task
-   already fails any test at 3 s.)
+   delta against the PR base, with why the protected risk deserves it.
 
 “Fast enough,” “more coverage,” and “important behavior” are not justifications. A test can be
 individually quick and still be wasteful through repetition across hundreds of cases.

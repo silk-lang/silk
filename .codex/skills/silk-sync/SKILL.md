@@ -21,7 +21,7 @@ new maintenance issues.
    technical reconciliation, review the delta since its Review baseline under
    `REVIEW_BASELINE.md`.
 3. Match issues to branches or PRs by explicit Linear link, Linear-generated branch identifier, or
-   an unambiguous issue identifier, never by title alone.
+   an unambiguous issue identifier, never by title alone when more than one issue is plausible.
 4. Apply high-confidence corrections directly:
 
    - legacy Backlog intake with missing, `intake`, or `needs-more-investigation` Triage disposition

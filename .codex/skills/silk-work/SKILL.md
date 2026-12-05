@@ -29,7 +29,9 @@ Re-read the selected issue, resolve the exact verified work-base commit, and rev
 its Review baseline under `REVIEW_BASELINE.md`. If the work is already delivered or invalid, apply
 the truthful Linear state and, for Canceled or Duplicate, `Triage disposition: terminal`; then
 update Review baseline at the work-base commit with the corresponding Outcome, and select the next
-issue only when selection was automatic. Otherwise correct the specification, snippets, and Area
+issue only when selection was automatic. If the delta since the Review baseline cannot be reviewed,
+or a legacy unresolved or unknown baseline has not had `REVIEW_BASELINE.md`'s full current-state
+recovery review, do not claim the issue; report the gap instead. Otherwise correct the specification, snippets, and Area
 label as the delta requires, set Review baseline to `Stage: work admission` and
 `Outcome: implementation ready`, then move the issue to In Progress and read it back before
 editing.
@@ -53,7 +55,7 @@ Open the draft as soon as there is a coherent issue-scoped commit, without waiti
    three-dot branch diff. If the branch holds unrelated work, isolate the issue on a clean `julia/`
    branch or stop; never publish unrelated commits.
 3. Push and create the draft, or reuse an existing PR only when its branch and complete scope
-   belong to this issue. Never repurpose an unrelated PR.
+   belong to this issue. Never repurpose an unrelated PR or turn a ready PR back into a draft.
 4. Mark remaining work, checks, and reviews as pending in the body, and link the PR from Linear.
 
 After a review or CI fix, run the affected focused checks, audit, commit, and push the replacement
@@ -90,12 +92,18 @@ exact final head, and the required reviews are complete:
 4. Update the PR body under `WORKFLOW.md`'s Pull request quality bar, including the Linear link,
    acceptance evidence, focused checks, exact-head CI result, test-review verdict and timing delta,
    and risks or deferred checks.
-5. Mark the PR ready for review (`gh pr ready`).
-6. Read the PR back and confirm its URL, base, ready state, head SHA, and required CI result match
-   the verified committed change.
+5. Mark the PR ready for review (`gh pr ready`). This reruns the required check on the same head
+   with the cross-target archives a draft skips; wait for it to pass again. A failure starts a new
+   fix-and-push cycle.
+6. Read the PR back and confirm its URL, base, head branch, ready state, head SHA, post-ready
+   required CI result, and issue-scoped three-dot diff match the verified committed change.
 7. Add the PR link and the same verification evidence to Linear. Update Review baseline to the
    exact PR-head SHA with `Context: PR <number> head`, `Stage: implementation handoff`, and
    `Outcome: implementation complete`; then move the issue to In Review and read it back.
+
+Invoking `silk-work` or `silk-now` authorizes the issue-scoped commits, branch push, and PR creation
+and updates these steps require, and nothing unrelated. Creating the PR is a required step, not one
+that needs a separate prompt.
 
 If committing, pushing, or creating or confirming the PR fails, do not claim completion and do not
 move the issue to In Review. Preserve the work and report the exact blocker.

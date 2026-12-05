@@ -18,13 +18,14 @@ metadata:
 ## Setup
 
 In cloud sessions the SessionStart hook builds `gh stack` from `.claude/gh-stack/install.sh` with
-`rest-api.patch`, a REST port. That build differs from upstream:
+`rest-api.patch`, a REST port. The first `gh stack` call in a new session can wait about a minute
+for the build to finish; this is not a hang. That build differs from upstream:
 
 - Merge queue entries are not visible, and with no method flag `merge` uses merge, then squash,
   then rebase, whichever the repo allows first (not your last-used method).
-- `submit --auto` creates draft PRs with generated titles. Set the real title and body with
-  `gh api -X PATCH repos/{owner}/{repo}/pulls/N` or the GitHub MCP tools; pass `--open` to create
-  them ready for review.
+- `submit --auto` creates draft PRs with generated titles. When the generated title or body is not
+  right, set it with `gh api -X PATCH repos/{owner}/{repo}/pulls/N` or the GitHub MCP tools; pass
+  `--open` to create them ready for review.
 
 Once per clone (`init` does not enable rerere without a TTY):
 
@@ -79,8 +80,9 @@ the method, and queued PRs may land in separate groups.
 ## Reading state
 
 `gh stack view --json` writes JSON to stdout; status messages go to stderr, so branch on exit codes,
-not on stderr. A branch's `base` is the saved SHA of the parent it last contained, possibly older
-than the parent's tip; `needsRebase` is true when the parent's tip is no longer its ancestor.
+not on stderr. Exception: `sync` exits 0 even when it aborts on divergence; it prints `Sync aborted`
+to stderr, so check for that after every `sync` (see `references/troubleshooting.md`). A branch's
+`base` is the saved SHA of the parent it last contained, possibly older than the parent's tip; `needsRebase` is true when the parent's tip is no longer its ancestor.
 
 ## Exit codes
 

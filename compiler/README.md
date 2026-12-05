@@ -75,8 +75,11 @@ in it.
 ### Replay budgets
 
 The `incremental` CI job judges each replay log against `fixtures/replay/budgets.toml`, whose
-header states the rules. When a change moves a step's numbers for a good reason, replay the
-script and update its entry.
+header states the step and fanout rules; a `retention` entry (`ci/src/replay/Verdict.silk`)
+bounds how much `answers` and `mir-functions` grow over a long session. When a change moves a
+step's numbers for a good reason, replay the script and update its entry, allowing about twice the
+measured units (at least 20 more) and about two and a half times the largest measured demand
+fraction.
 
 ### Edit latency benchmark
 
@@ -114,8 +117,11 @@ silk task --manifest-path ci/silk.toml --stdlib stdlib bench lsp \
 
 Each run prints p50 and p95 wall time in microseconds. `peak-rss-kib` holds the server's
 process high-water mark where supported. `--before` compares parsed JSON, including result
-order, errors, versions and request IDs. `--trace-server` writes each round's server trace to
-`trace.jsonl`; compare latency only between untraced runs.
+order, errors, versions and request IDs. `cold` measures open-to-outline; `warm` runs a CLI
+check in the round's cache first, then measures open-to-hover and diagnostics. `settled` polls the
+server's `silk/statistics` busy view, so it fails against a compiler without that view.
+`--trace-server` writes each round's server trace to `trace.jsonl`; compare latency only between
+untraced runs.
 
 ### Incremental fuzzer
 
@@ -143,9 +149,10 @@ conditions; unknown conditions retain both paths.
 
 `SILK_SSA_SKIP=<pass>[,<pass>...][@<symbol text>]` leaves named passes out of a direct-backend
 build, to find the pass behind a miscompile: rebuild with one pass skipped at a time and see which
-one makes the program behave. Start a bisection with `SILK_SSA_SKIP=speed`, which makes a speed
-build optimize as a size build does. The names are `NAMES` and `SPEED` in
-`src/backend/SsaPipeline.silk`. Verification does not rerun on code a build adopts from its cache,
+one makes the program behave. The names are `NAMES` and `SPEED` in `src/backend/SsaPipeline.silk`.
+Start a bisection with `SILK_SSA_SKIP=speed`, which makes a speed build optimize as a size build
+does. An `@` suffix limits the set to functions whose symbol contains the text, except the
+inliner's speed budgets. Verification does not rerun on code a build adopts from its cache,
 so pair the switch with `SILK_VERIFY_MIR=1` and a fresh `--cache-dir` when the verifier's report
 matters; the report names the pass that broke the function.
 
@@ -173,7 +180,23 @@ compiler with `SILK_TOOLCHAIN` and `SILK_HOME` set.
 
 ## Build cache
 
-`silk cache --help` and `silk build --help` describe the shared cache, its modes and its limits.
+Caches live in a shared system cache at `$SILK_HOME/cache/v1` (`~/.silk/cache/v1` when
+`SILK_HOME` is unset), or inside each workspace's `build/` with `workspace` mode. Precedence is
+command-line flags, then environment variables, then `$SILK_HOME/settings.toml`, then the default:
+
+```toml
+[cache]
+mode = "shared"        # or "workspace"; --cache-mode, SILK_CACHE_MODE
+# dir = "/path/to/cache"  # --cache-dir, SILK_CACHE_DIR
+max-size = "10G"       # SILK_CACHE_MAX_SIZE
+max-age-days = 30      # SILK_CACHE_MAX_AGE_DAYS
+kept-compilers = 5
+```
+
+`silk cache --help` lists the commands that show, prune and clear it.
+
+`SILK_CACHE_VERIFY=1` recomputes everything each cache gate would reuse, compares the two, and
+exits non-zero on a mismatch; `src/driver/CacheVerify.silk` documents it.
 
 ### Immutable package caches and external dependency checking
 
@@ -189,7 +212,8 @@ External dependencies (git checkouts, fetched archives, and transitive paths ins
   foreign claim checking, active `impl` coherence, and root-invariant escape boundaries.
 
 In shared cache mode, immutable external dependencies publish reusable semantic packs under
-`<cache>/packages/<pkgKey>/`, which garbage collection keeps in a dedicated 30-day / 4 GiB tier.
+`<cache>/v1/semantic/<compiler>/packages/<pkgKey>/`. Garbage collection evicts the active
+compiler's package caches last and exempts them from automatic age expiry.
 
 ## Tracing the compiler
 

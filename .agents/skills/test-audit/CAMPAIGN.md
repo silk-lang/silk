@@ -1,8 +1,8 @@
 # Test and CI audit campaign
 
-[SKILL.md](SKILL.md)'s budgets, authoring gate, proof tiers, offense table, and LOUD
-GAPS rules apply throughout. Cover the requested surface; do not expand into unrelated cleanup.
-Each step ends with a completion criterion; do not start the next step early.
+[SKILL.md](SKILL.md)'s budgets, authoring gate, proof tiers, offense table, and LOUD GAPS rules
+apply throughout. Cover the requested surface; do not expand into unrelated cleanup. Each step ends
+with a completion criterion; do not start the next step early.
 
 ## 1. Baseline
 
