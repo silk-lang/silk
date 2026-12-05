@@ -88,7 +88,11 @@ impl Copy for Imm32 {}
 struct JumpEntryRef {
   rodataOffset: usize,
   tableOffset: usize,
+  /// The block the entry jumps to, or `usize.MAX` for the code at `stubOffset`.
   targetBlock: usize,
+  /// A stub's offset in `Emitter.code` (moved along by branch relaxation) when `targetBlock` is
+  /// `usize.MAX`.
+  stubOffset: usize,
 }
 
 impl Copy for JumpEntryRef {}
@@ -229,7 +233,7 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     run List<RodataJumpEntry>.append(&mut em.rodataJumps, RodataJumpEntry {
       rodataOffset: jRefs[p].rodataOffset,
       tableOffset: jRefs[p].tableOffset,
-      targetCodeOffset: bOffs[jRefs[p].targetBlock],
+      targetCodeOffset: if jRefs[p].targetBlock == usize.MAX { jRefs[p].stubOffset } else { bOffs[jRefs[p].targetBlock] },
     })
     p = p + usize.ONE
   }
@@ -652,6 +656,105 @@ fn isXmmMask16(em: &Emitter, val: u64) -> bool {
   return idx < s.length && s[idx] != 0
 }
 
+// A switch whose cases fill at least half of their range (at most 2^16 values) jumps through a
+// `.rodata` table of 32-bit offsets from the table:
+// `r11 = value - min; cmp r11, span; jae default; lea r10, [table]; movsxd r11, [r10 + r11*4];
+// add r10, r11; jmp r10`. An edge that carries copies goes through a stub after the jump. A
+// compare chain costs one compare per case before the taken one, which for an interpreter's
+// dispatch (a desugared computed goto over 200 handlers) was most of its time.
+effect fn emitSwitchTable(
+  em: &mut Emitter,
+  function: &SsaFunction,
+  swReg: u8,
+  bits: usize,
+  cases: &[u64],
+  edges: &[Edge],
+) -> bool ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  if cases.length < 4 { return false }
+  let mut minCase = u64.MAX
+  let mut maxCase: u64 = 0
+  let mut c = usize.ZERO
+  while c < cases.length {
+    let cv = maskBits(cases[c], bits)
+    if cv < minCase { minCase = cv }
+    if cv > maxCase { maxCase = cv }
+    c = c + usize.ONE
+  }
+  if maxCase - minCase >= 65536 { return false }
+  let span = maxCase - minCase + 1
+  if usize.toU64(cases.length) * 2 < span { return false }
+  let spanU = u64.toUsize(span)
+  if swReg != X86Encode.r11() {
+    run X86Encode.movRr64(&mut em.code, X86Encode.r11(), swReg)
+  }
+  if minCase != 0 {
+    if minCase <= 2147483647 {
+      run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.r11(), u64.wrappingToI32(minCase))
+    } else {
+      run X86Encode.movImm64(&mut em.code, X86Encode.r10(), minCase)
+      run X86Encode.aluRr64(&mut em.code, Alu.Sub, X86Encode.r11(), X86Encode.r10())
+    }
+  }
+  run X86Encode.aluRi64(&mut em.code, Alu.Cmp, X86Encode.r11(), u64.wrappingToI32(span))
+  let defaultCopies = List<u64>.length(&edges[0].arguments) > usize.ZERO
+  let defaultJump = if defaultCopies {
+    run emitJcc(&mut em.*, X86Encode.ccAe())
+  } else {
+    run emitJccBlock(&mut em.*, X86Encode.ccAe(), edges[0].block)
+    usize.MAX
+  }
+  // Its own bytes, never shared: `addRodata16` would hand two 4-entry tables (or a table and a
+  // zero vector constant) the same 16 zeroed bytes before the entries are filled in.
+  while Bytes.length(&em.rodata) % 16 != usize.ZERO {
+    run X86Encode.byte(&mut em.rodata, 0)
+  }
+  let tableOff = Bytes.length(&em.rodata)
+  let table = run Bytes.zeroed(spanU * 4)
+  run Bytes.append(&mut em.rodata, Bytes.asSlice(&table))
+  let dispAt = run X86Encode.lea64(&mut em.code, X86Encode.r10(), Mem.ripRel(0))
+  run addRodataReloc(&mut em.*, dispAt, tableOff)
+  drop run X86Encode.movsxdRm(&mut em.code, X86Encode.r11(), Mem.baseIndex(X86Encode.r10(), X86Encode.r11(), 4, 0))
+  run X86Encode.aluRr64(&mut em.code, Alu.Add, X86Encode.r10(), X86Encode.r11())
+  run X86Encode.jmpReg64(&mut em.code, X86Encode.r10())
+  // Each slot holds a block, or usize.MAX and a stub's offset.
+  let mut slots = run List<usize>.makeWithCapacity(spanU)
+  let mut stubs = run List<usize>.makeWithCapacity(spanU)
+  let mut defaultStub = usize.ZERO
+  if defaultCopies {
+    patchHere(&mut em.*, defaultJump)
+    defaultStub = Bytes.length(&em.code)
+    run emitEdgeCopies(&mut em.*, function, &edges[0])
+    run emitJmpBlock(&mut em.*, edges[0].block)
+  }
+  run List<usize>.appendRepeated(&mut slots, if defaultCopies { usize.MAX } else { edges[0].block }, spanU)
+  run List<usize>.appendRepeated(&mut stubs, defaultStub, spanU)
+  // The first of duplicate cases wins, as in the compare chain.
+  c = cases.length
+  while c > usize.ZERO {
+    c = c - usize.ONE
+    let slot = u64.toUsize(maskBits(cases[c], bits) - minCase)
+    let edge = &edges[c + usize.ONE]
+    if List<u64>.length(&edge.arguments) > usize.ZERO {
+      List<usize>.set(&mut slots, slot, usize.MAX)
+      List<usize>.set(&mut stubs, slot, Bytes.length(&em.code))
+      run emitEdgeCopies(&mut em.*, function, edge)
+      run emitJmpBlock(&mut em.*, edge.block)
+    } else {
+      List<usize>.set(&mut slots, slot, edge.block)
+    }
+  }
+  let slotList = List<usize>.asSlice(&slots)
+  let stubList = List<usize>.asSlice(&stubs)
+  let mut at = usize.ZERO
+  while at < spanU {
+    run List<JumpEntryRef>.append(&mut em.jumpRefs, JumpEntryRef {
+      rodataOffset: tableOff + at * 4, tableOffset: tableOff, targetBlock: slotList[at], stubOffset: stubList[at],
+    })
+    at = at + usize.ONE
+  }
+  return true
+}
+
 effect fn addRodataReloc(em: &mut Emitter, codeOffset: usize, rodataOffset: usize) -> ()
 ! OutOfMemoryError ? &mut Allocator {
   return run List<Relocation>.append(&mut em.relocations, Relocation {
@@ -1027,6 +1130,14 @@ effect fn relaxBranches(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Alloca
   i = usize.ZERO
   while i < relsMut.length {
     relsMut[i].offset = mapOldOffsetWithPads(relsMut[i].offset, brs, sbSlice, poSlice, ppSlice)
+    i = i + usize.ONE
+  }
+  let jumpsMut = List<JumpEntryRef>.asMutSlice(&mut em.jumpRefs)
+  i = usize.ZERO
+  while i < jumpsMut.length {
+    if jumpsMut[i].targetBlock == usize.MAX {
+      jumpsMut[i].stubOffset = mapOldOffsetWithPads(jumpsMut[i].stubOffset, brs, sbSlice, poSlice, ppSlice)
+    }
     i = i + usize.ONE
   }
   let locsMut = List<u64>.asMutSlice(&mut em.locations)
@@ -8285,6 +8396,9 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
         X86Encode.r11()
       }
       let cases = List<u64>.asSlice(&blk.cases)
+      if run emitSwitchTable(&mut em.*, function, swReg, valKind.bits, cases, edges) {
+        return ()
+      }
       // Emit case comparisons (preserving `swReg` across comparisons). Cases with no edge copies
       // jump straight to their target block without emitting a trampoline stub.
       let mut caseStubJumps = run List<usize>.makeWithCapacity(cases.length)
