@@ -1,6 +1,6 @@
 ---
 name: silk-work
-description: Claim and implement one triaged Silk issue, verify it, run independent reviews, and finish with a draft PR. Use only when Julia explicitly invokes this skill, names an issue to implement, or asks to work the next queued issue.
+description: Claim and implement one triaged Silk issue, verify it, run independent reviews, and hand it off as a pull request ready for review. Use only when Julia explicitly invokes this skill, names an issue to implement, or asks to work the next queued issue.
 ---
 
 # Claude entrypoint for Silk work

@@ -1,6 +1,6 @@
 ---
 name: silk-now
-description: Capture, independently triage, implement, review, and open a draft PR for one immediate Silk request. Use only when Julia explicitly invokes this skill or asks to track and implement a request immediately.
+description: Capture, independently triage, implement and review one immediate Silk request, and hand it off as a pull request ready for review. Use only when Julia explicitly invokes this skill or asks to track and implement a request immediately.
 ---
 
 # Claude entrypoint for Silk now
