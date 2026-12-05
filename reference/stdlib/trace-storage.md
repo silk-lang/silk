@@ -44,6 +44,18 @@ pub effect fn make(count: usize, initial: T) -> Self ! OutOfMemoryError ? &mut A
 
 Allocates and initializes every cell before publishing the recorder.
 
+<a id="Storage.impl.reserve"></a>
+
+### Associated function `reserve`
+
+```silk
+pub unsafe effect fn reserve(count: usize) -> Self ! OutOfMemoryError ? &mut Allocator
+```
+
+Allocates `count` cells without writing them, so a cell's memory is first touched when a
+writer fills it: a large recorder costs resident memory only for the cells its spans use.
+The caller writes every part of a cell it later reads.
+
 <a id="Storage.impl.at"></a>
 
 ### Method `at`
@@ -155,10 +167,11 @@ impl<T: Copy> Buffers<T>
 ### Associated function `make`
 
 ```silk
-pub effect fn make(count: usize, width: usize, initial: T) -> Self ! OutOfMemoryError ? &mut Allocator
+pub effect fn make(count: usize, width: usize) -> Self ! OutOfMemoryError ? &mut Allocator
 ```
 
-Allocates all page headers and all record slots.
+Allocates all page headers and reserves all record slots. A slot is written by
+[`append`](#Buffers.impl.append) before [`take`](#Buffers.impl.take) reads it, so its memory is first touched when a record fills it.
 
 <a id="Buffers.impl.length"></a>
 

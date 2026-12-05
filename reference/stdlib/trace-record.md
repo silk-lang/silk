@@ -181,6 +181,9 @@ pub struct Span
 
 A complete span with owned attributes, events and links. Times are Unix nanoseconds.
 
+The attributes, events and links are lists sized to what the span captured, so a span that
+captured none holds no allocation and a drain copies only the fields above them.
+
 <a id="Span.context"></a>
 
 ### Field `context`
@@ -286,30 +289,30 @@ Static identity of the failure type on an effect failure exit.
 ### Field `attributes`
 
 ```silk
-pub attributes: Attributes
+pub attributes: List<Attribute>
 ```
 
-Captured span attributes.
+Captured span attributes, at most eight distinct keys, in the order they were first set.
+
+<a id="Span.droppedAttributes"></a>
+
+### Field `droppedAttributes`
+
+```silk
+pub droppedAttributes: u64
+```
+
+Number of attribute keys omitted at the per-span limit of eight.
 
 <a id="Span.events"></a>
 
 ### Field `events`
 
 ```silk
-pub events: [SpanEvent; 4]
+pub events: List<SpanEvent>
 ```
 
-Event storage. The first eventCount elements are initialized events.
-
-<a id="Span.eventCount"></a>
-
-### Field `eventCount`
-
-```silk
-pub eventCount: usize
-```
-
-Number of captured events.
+Captured events, at most four, in the order they happened.
 
 <a id="Span.droppedEvents"></a>
 
@@ -319,27 +322,17 @@ Number of captured events.
 pub droppedEvents: u64
 ```
 
-Number of events omitted at the per-span limit.
+Number of events omitted at the per-span limit of four.
 
 <a id="Span.links"></a>
 
 ### Field `links`
 
 ```silk
-pub links: [SpanContext; 4]
+pub links: List<SpanContext>
 ```
 
-Links to other spans. Only the first linkCount entries are live.
-
-<a id="Span.linkCount"></a>
-
-### Field `linkCount`
-
-```silk
-pub linkCount: usize
-```
-
-Number of captured links.
+Links to other spans, at most four, in the order they were added.
 
 <a id="Span.droppedLinks"></a>
 
@@ -349,7 +342,7 @@ Number of captured links.
 pub droppedLinks: u64
 ```
 
-Number of links omitted at the per-span limit.
+Number of links omitted at the per-span limit of four.
 
 <a id="Span.thread"></a>
 
@@ -362,14 +355,6 @@ pub thread: u64
 The operating system's identifier of the thread that opened this span, written as
 `thread.id`; zero where the target gives none. A span whose fiber moves to another thread
 keeps the thread it opened on.
-
-<a id="Span.impl.Copy"></a>
-
-## Implementation `Copy for Span`
-
-```silk
-impl Copy for Span
-```
 
 <a id="Span.impl"></a>
 
@@ -387,7 +372,49 @@ impl Span
 pub fn empty() -> Self
 ```
 
-Returns an empty record with no parent, events or links.
+Returns an empty record with no parent, attributes, events or links. It holds no allocation.
+
+<a id="Span.impl.attribute"></a>
+
+### Method `attribute`
+
+```silk
+pub effect fn attribute<V>(self: &mut Self, static key: string<'static>, value: &V) -> ()
+  ! OutOfMemoryError ? &mut Allocator
+```
+
+Sets attribute `key` to `value`, captured as a recorder captures it: a key already set takes
+the new value, and a ninth distinct key is counted in `droppedAttributes` instead.
+
+<a id="Span.impl.event"></a>
+
+### Method `event`
+
+```silk
+pub effect fn event(self: &mut Self, event: SpanEvent) -> () ! OutOfMemoryError ? &mut Allocator
+```
+
+Appends `event`, or counts it in `droppedEvents` when the span holds four.
+
+<a id="Span.impl.link"></a>
+
+### Method `link`
+
+```silk
+pub effect fn link(self: &mut Self, context: SpanContext) -> () ! OutOfMemoryError ? &mut Allocator
+```
+
+Appends a link to `context`, or counts it in `droppedLinks` when the span holds four.
+
+<a id="Span.impl.copy"></a>
+
+### Method `copy`
+
+```silk
+pub effect fn copy(self: &Self) -> Span ! OutOfMemoryError ? &mut Allocator
+```
+
+Returns an independent copy, with its own attribute, event and link lists.
 
 <a id="Recorder"></a>
 
@@ -498,23 +525,25 @@ Adds terminal export or recording losses to the resource's drop count.
 ### Method `takeSpan`
 
 ```silk
-pub fn takeSpan(self: &Self) -> Option<Span>
+pub effect fn takeSpan(self: &Self) -> Option<Span> ! OutOfMemoryError ? &mut Allocator
 ```
 
 Takes one finished span. When a producer is writing a slot, draining skips that slot.
+
+The span's attribute, event and link lists are allocated only when it captured some. When
+they cannot be, the span is counted as dropped.
 
 <a id="Recorder.impl.takeSpanInto"></a>
 
 ### Method `takeSpanInto`
 
 ```silk
-pub fn takeSpanInto(self: &Self, span: &mut Span) -> bool
+pub effect fn takeSpanInto(self: &Self, span: &mut Span) -> bool ! OutOfMemoryError ? &mut Allocator
 ```
 
 Takes one finished span into `span`, as [`takeSpan`](#Recorder.impl.takeSpan) does, and returns whether there was
-one. Only what the span holds is written: its attributes, events and links past their counts
-keep what `span` held, so a drain that reuses one record copies no more than the span's
-contents.
+one. The lists of `span` are cleared and keep their capacity, so a drain that reuses one
+record allocates only when a span captures more than an earlier one did.
 
 <a id="Recorder.impl.Meter"></a>
 
@@ -713,7 +742,7 @@ Borrows the delivered metric snapshots.
 pub effect fn appendSpans(self: &mut Self, values: &[Span]) -> () ! OutOfMemoryError ? &mut Allocator
 ```
 
-Appends one span batch.
+Appends a copy of each span of one batch.
 
 <a id="Memory.impl.appendLogs"></a>
 

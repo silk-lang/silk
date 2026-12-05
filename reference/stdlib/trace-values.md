@@ -368,6 +368,17 @@ pub fn make<Args>(args: &Args) -> Self
 
 Captures the named fields of an argument record into a fresh set.
 
+<a id="Attributes.impl.live"></a>
+
+### Method `live`
+
+```silk
+pub fn live(self: &Self) -> &[Attribute]
+```
+
+Borrows the captured attributes, the first `count` items, in the order their keys were
+first set.
+
 <a id="Attributes.impl.equivalent"></a>
 
 ### Method `equivalent`
