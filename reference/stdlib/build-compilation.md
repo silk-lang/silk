@@ -568,7 +568,24 @@ pub effect fn compileC(
     ? &mut Allocator
 ```
 
-Compiles a deferred `c` source with declared flags and include directory trees.
+Compiles a deferred `c` source with declared flags and include directory trees using Silk's in-process C compiler.
+
+<a id="Compilation.impl.compileCWithClang"></a>
+
+### Method `compileCWithClang`
+
+```silk
+pub effect fn compileCWithClang(
+    self: Self,
+    path: Deferred<Path>,
+    flags: Deferred<List<String>>,
+    include: List<Deferred<Path>>,
+  ) -> Self
+    ! StepFailure
+    ? &mut Allocator
+```
+
+Compiles a deferred `c` source explicitly with Clang instead of Silk's in-process C compiler.
 
 <a id="Compilation.impl.compileCpp"></a>
 

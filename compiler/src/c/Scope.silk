@@ -1,0 +1,1353 @@
+//! C23 lexical scopes, namespaces, ordinal snapshots, and §4.0/§4.3 file-scope read recording
+//! (`CON-1`, `CON-2`, `CON-3`, `DE-6`, §3.2, §4.0, §4.3).
+//!
+//! `ScopeTable` tracks:
+//! - Scopes: `File`, `FunctionPrototype`, and `Block` (with nesting stack).
+//! - Namespaces: Ordinary (`Typedef`, `Object`, `Function`, `EnumConst`), Tag (`Struct`, `Union`,
+//!   `Enum`), Label (function-scoped), and Member (per-tag struct/union field table).
+//! - Underspecified declarations (`auto` / `constexpr`, ISO C23 6.2.1p7): tracks pending names
+//!   whose scope begins after their initializer.
+//! - Tag shadowing (`struct T;`, `DE-6`): inner-scope forward tag declarations shadow outer tags.
+//! - Monotonic file-scope ordinals (§3.2): `lookupOrdinaryAtOrdinal` and `lookupTagAtOrdinal` let
+//!   parallel function-body tasks in M4 observe the exact file-scope declarations and tag
+//!   completeness as of the body's ordinal.
+//! - O(1) order-independent 128-bit file-scope digest (§4.0) for fast-path §4.3 `DeclCache`
+//!   validation, plus single-lookup entry-state read recording (`OrdinaryRead`, `TagRead`,
+//!   including indirect tag queries reached through a typedef/type).
+//!
+//! Type, declaration, and tag IDs are represented as opaque `u32` handles so `ScopeTable` has
+//! zero coupling to `Type.silk` and plugs directly into Wave 2's parser and type arena.
+
+import c.Ident as Ident
+import c.Loc { Loc as SourceLoc }
+import semantic.ContentHash { ContentHash }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Sentinel for absent slot / no previous record / uncompleted ordinal.
+pub const NO_INDEX: u32 = u32.MAX
+
+/// Lexical scope kind (`CON-1`).
+pub enum ScopeKind {
+  File,
+  FunctionPrototype,
+  Block,
+}
+
+/// Ordinary-namespace declaration kind (`CON-3`).
+pub enum DeclKind {
+  Typedef,
+  Object,
+  Function,
+  EnumConst,
+}
+
+/// C linkage classification (`CON-2`).
+pub enum Linkage {
+  None,
+  Internal,
+  External,
+}
+
+/// Tag-namespace kind (`CON-3`).
+pub enum TagKind {
+  Struct,
+  Union,
+  Enum,
+}
+
+/// One ordinary-namespace declaration record.
+pub struct DeclRecord {
+  pub name: u32,
+  pub kind: DeclKind,
+  pub linkage: Linkage,
+  /// Opaque `TypeId` from Wave 2's `TypeArena`.
+  pub typeId: u32,
+  /// Opaque declaration ID (or enum-constant payload index).
+  pub declId: u32,
+  /// File-scope ordinal at which this binding became active (`0` for non-file scopes).
+  pub ordinal: u32,
+  /// Canonical 128-bit semantic digest of this declaration (type + kind + linkage + value).
+  pub declDigest: ContentHash,
+  /// Chunk-relative source location of this declaration (used for outer-decl diagnostic notes).
+  pub loc: SourceLoc,
+  /// Whether this is a tentative definition (`int x;`).
+  pub isTentative: bool,
+  /// Whether this declaration has a definition (`int x = 1;` or function body).
+  pub isDefined: bool,
+  /// Depth of the scope in which this record lives (`0` = file scope).
+  pub scopeDepth: u32,
+  /// Previous record index in `declHistory` for the same `name` at file scope (`NO_INDEX` if none).
+  pub prevFileDecl: u32,
+}
+
+impl Copy for DeclRecord {}
+
+/// One tag-namespace (`struct`/`union`/`enum`) record.
+pub struct TagRecord {
+  pub name: u32,
+  pub kind: TagKind,
+  /// Stable opaque tag ID assigned when first declared in its scope.
+  pub tagId: u32,
+  /// Monotonic version counter (`1` on forward declaration, incremented on completion/update).
+  pub version: u32,
+  /// Whether the tag currently has a complete definition.
+  pub isComplete: bool,
+  /// File-scope ordinal when first declared (`0` for non-file scopes).
+  pub declOrdinal: u32,
+  /// File-scope ordinal when completed (`NO_INDEX` while incomplete).
+  pub completeOrdinal: u32,
+  /// Opaque `TypeId` for this tag.
+  pub typeId: u32,
+  /// Canonical 128-bit digest of the tag's definition & layout (zero while incomplete).
+  pub contentDigest: ContentHash,
+  /// Chunk-relative location of the tag's declaration (or definition once completed).
+  pub loc: SourceLoc,
+  /// Scope depth (`0` = file scope).
+  pub scopeDepth: u32,
+}
+
+impl Copy for TagRecord {}
+
+/// One member (`struct`/`union` field) record in the per-tag member namespace (`CON-3`).
+pub struct MemberRecord {
+  pub tagId: u32,
+  pub name: u32,
+  pub typeId: u32,
+  pub fieldIndex: u32,
+  pub bitOffset: u64,
+  pub bitWidth: u32,
+  pub isBitfield: bool,
+}
+
+impl Copy for MemberRecord {}
+
+/// One function-scoped label record (`CON-3`).
+pub struct LabelRecord {
+  pub name: u32,
+  pub loc: SourceLoc,
+  pub isDefined: bool,
+}
+
+impl Copy for LabelRecord {}
+
+/// Recorded outer ordinary-namespace dependency of a file-scope chunk (§4.3).
+pub struct OrdinaryRead {
+  pub name: u32,
+  pub found: bool,
+  pub isTypedef: bool,
+  pub declDigest: ContentHash,
+}
+
+impl Copy for OrdinaryRead {}
+
+/// Recorded outer tag-namespace dependency of a file-scope chunk (§4.3).
+///
+/// Captures both direct tag lookups (`struct S`) and indirect tag queries reached through a type
+/// (`typedef struct S S_t; sizeof(S_t);`).
+pub struct TagRead {
+  pub name: u32,
+  /// `true` if looked up by tag name in the tag namespace; `false` if queried indirectly via `tagId`.
+  pub byName: bool,
+  pub found: bool,
+  pub kind: TagKind,
+  pub tagId: u32,
+  pub version: u32,
+  pub isComplete: bool,
+  pub contentDigest: ContentHash,
+}
+
+impl Copy for TagRead {}
+
+/// Snapshot of recorded outer reads collected while parsing one file-scope chunk (§4.3).
+pub struct ChunkReadSet {
+  pub ordinaryReads: List<OrdinaryRead>,
+  pub tagReads: List<TagRead>,
+}
+
+impl ChunkReadSet {
+  pub fn make() -> ChunkReadSet {
+    return ChunkReadSet {
+      ordinaryReads: List<OrdinaryRead>.make(),
+      tagReads: List<TagRead>.make(),
+    }
+  }
+}
+
+/// Internal scope stack frame storing bindings to unwind on `popScope`.
+struct ScopeFrame {
+  kind: ScopeKind,
+  ordinaryStart: usize,
+  tagStart: usize,
+  underspecStart: usize,
+}
+
+impl Copy for ScopeFrame {}
+
+/// Entry in the undo log for inner-scope ordinary/tag shadowing.
+struct ScopeBindingEntry {
+  name: u32,
+  prevIdx: u32,
+}
+
+impl Copy for ScopeBindingEntry {}
+
+/// Active recording frame tracking which file-scope names/tags have already had their entry-time
+/// state captured during the current chunk.
+struct ChunkRecording {
+  active: bool,
+  ordinaryReads: List<OrdinaryRead>,
+  tagReads: List<TagRead>,
+  seenOrdinary: List<u32>,
+  seenTagNames: List<u32>,
+  seenTagIds: List<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Order-independent 128-bit digest helpers (§4.0)
+// ---------------------------------------------------------------------------
+
+fn declKindTag(k: DeclKind) -> u8 {
+  return match k {
+    DeclKind.Typedef => 1
+    DeclKind.Object => 2
+    DeclKind.Function => 3
+    DeclKind.EnumConst => 4
+  }
+}
+
+fn linkageTag(l: Linkage) -> u8 {
+  return match l {
+    Linkage.None => 0
+    Linkage.Internal => 1
+    Linkage.External => 2
+  }
+}
+
+fn tagKindTag(k: TagKind) -> u8 {
+  return match k {
+    TagKind.Struct => 1
+    TagKind.Union => 2
+    TagKind.Enum => 3
+  }
+}
+
+/// Computes a canonical 128-bit declaration digest from its semantic signature.
+pub fn computeDeclDigest(
+  kind: DeclKind,
+  linkage: Linkage,
+  typeDigest: ContentHash,
+  isTentative: bool,
+  isDefined: bool,
+  constValue: u64,
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"c-decl-v1")
+  ContentHash.appendByte(&mut stream, declKindTag(kind))
+  ContentHash.appendByte(&mut stream, linkageTag(linkage))
+  ContentHash.appendByte(&mut stream, if isTentative { 1 } else { 0 })
+  ContentHash.appendByte(&mut stream, if isDefined { 1 } else { 0 })
+  ContentHash.appendWord(&mut stream, typeDigest.high, 8)
+  ContentHash.appendWord(&mut stream, typeDigest.low, 8)
+  ContentHash.appendWord(&mut stream, constValue, 8)
+  return ContentHash.finish(move stream)
+}
+
+/// Computes the order-independent 128-bit contribution of one file-scope ordinary binding.
+pub fn ordinaryBindingContrib(name: u32, isTypedef: bool, declDigest: ContentHash) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"c-ord-bind-v1")
+  ContentHash.appendWord(&mut stream, u32.toU64(name), 4)
+  ContentHash.appendByte(&mut stream, if isTypedef { 1 } else { 0 })
+  ContentHash.appendWord(&mut stream, declDigest.high, 8)
+  ContentHash.appendWord(&mut stream, declDigest.low, 8)
+  return ContentHash.finish(move stream)
+}
+
+/// Computes the order-independent 128-bit contribution of one file-scope tag binding.
+/// Independent of unit-local `tagId` numbering so identical tag sets declared in different orders
+/// produce the exact same file-scope digest (§4.0, §4.3).
+pub fn tagBindingContrib(
+  name: u32,
+  kind: TagKind,
+  version: u32,
+  isComplete: bool,
+  contentDigest: ContentHash,
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"c-tag-bind-v1")
+  ContentHash.appendWord(&mut stream, u32.toU64(name), 4)
+  ContentHash.appendByte(&mut stream, tagKindTag(kind))
+  ContentHash.appendWord(&mut stream, u32.toU64(version), 4)
+  ContentHash.appendByte(&mut stream, if isComplete { 1 } else { 0 })
+  ContentHash.appendWord(&mut stream, contentDigest.high, 8)
+  ContentHash.appendWord(&mut stream, contentDigest.low, 8)
+  return ContentHash.finish(move stream)
+}
+
+fn containsU32(list: &List<u32>, value: u32) -> bool {
+  let s = List<u32>.asSlice(list)
+  let mut i = usize.ZERO
+  while i < s.length {
+    if s[i] == value {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// Complete C23 scope & namespace table with ordinal snapshots and §4.3 read recording.
+pub struct ScopeTable {
+  /// Append-only history of all `DeclRecord`s (file-scope records are preserved for ordinal lookup).
+  pub decls: List<DeclRecord>,
+  /// Append-only table of all `TagRecord`s indexed by `tagId`.
+  pub tags: List<TagRecord>,
+  /// Per-`IdentId` active ordinary binding index into `decls` (`NO_INDEX` if unbound).
+  activeOrdinary: List<u32>,
+  /// Per-`IdentId` latest file-scope ordinary binding index into `decls` (`NO_INDEX` if unbound).
+  fileOrdinary: List<u32>,
+  /// Per-`IdentId` active tag binding (`tagId` into `tags`, or `NO_INDEX` if unbound).
+  activeTag: List<u32>,
+  /// Per-`IdentId` file-scope tag binding (`tagId` into `tags`, or `NO_INDEX` if unbound).
+  fileTag: List<u32>,
+  /// Stack of active lexical scopes (index 0 is always `ScopeKind.File`).
+  frames: List<ScopeFrame>,
+  /// Undo log for inner-scope ordinary bindings.
+  ordinaryUndo: List<ScopeBindingEntry>,
+  /// Undo log for inner-scope tag bindings.
+  tagUndo: List<ScopeBindingEntry>,
+  /// Pending underspecified (`auto`/`constexpr`) names hidden during their own initializers.
+  underspecNames: List<u32>,
+  /// Per-tag member table (`CON-3` member namespace).
+  pub members: List<MemberRecord>,
+  /// Current function's label table (`CON-3` label namespace).
+  pub labels: List<LabelRecord>,
+  /// Monotonic file-scope ordinal (§3.2).
+  pub ordinal: u32,
+  /// Order-independent 128-bit XOR digest of all active file-scope ordinary & tag bindings (§4.0).
+  pub digestHigh: u64,
+  pub digestLow: u64,
+  /// Active chunk read recorder for §4.3 `DeclCache`.
+  recording: ChunkRecording,
+}
+
+impl ScopeTable {
+  /// Creates a new `ScopeTable` initialized at file scope (`depth == 0`, `ordinal == 0`).
+  pub effect fn make() -> ScopeTable
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut frames = List<ScopeFrame>.make()
+    run List<ScopeFrame>.append(
+      &mut frames,
+      ScopeFrame {
+        kind: ScopeKind.File,
+        ordinaryStart: usize.ZERO,
+        tagStart: usize.ZERO,
+        underspecStart: usize.ZERO,
+      },
+    )
+    return ScopeTable {
+      decls: List<DeclRecord>.make(),
+      tags: List<TagRecord>.make(),
+      activeOrdinary: List<u32>.make(),
+      fileOrdinary: List<u32>.make(),
+      activeTag: List<u32>.make(),
+      fileTag: List<u32>.make(),
+      frames: move frames,
+      ordinaryUndo: List<ScopeBindingEntry>.make(),
+      tagUndo: List<ScopeBindingEntry>.make(),
+      underspecNames: List<u32>.make(),
+      members: List<MemberRecord>.make(),
+      labels: List<LabelRecord>.make(),
+      ordinal: 0,
+      digestHigh: 0,
+      digestLow: 0,
+      recording: ChunkRecording {
+        active: false,
+        ordinaryReads: List<OrdinaryRead>.make(),
+        tagReads: List<TagRead>.make(),
+        seenOrdinary: List<u32>.make(),
+        seenTagNames: List<u32>.make(),
+        seenTagIds: List<u32>.make(),
+      },
+    }
+  }
+
+  /// Current lexical scope depth (`0` = file scope).
+  pub fn depth(self: &Self) -> u32 {
+    let len = List<ScopeFrame>.length(&self.frames)
+    if len == usize.ZERO {
+      return 0
+    }
+    return usize.toU32(len - usize.ONE)
+  }
+
+  /// Returns `true` when currently at file scope (`depth == 0`).
+  pub fn isFileScope(self: &Self) -> bool {
+    return ScopeTable.depth(self) == 0
+  }
+
+  /// Returns the current scope's `ScopeKind`.
+  pub fn currentScopeKind(self: &Self) -> ScopeKind {
+    let len = List<ScopeFrame>.length(&self.frames)
+    if len == usize.ZERO {
+      return ScopeKind.File
+    }
+    return List<ScopeFrame>.get(&self.frames, len - usize.ONE).kind
+  }
+
+  /// Current file-scope ordinal (§3.2).
+  pub fn currentOrdinal(self: &Self) -> u32 {
+    return self.ordinal
+  }
+
+  /// O(1) order-independent 128-bit digest of all active file-scope ordinary and tag bindings
+  /// (§4.0, §4.3).
+  pub fn fileScopeDigest(self: &Self) -> ContentHash {
+    return ContentHash { high: self.digestHigh, low: self.digestLow }
+  }
+
+  fn xorDigest(self: &mut Self, contrib: ContentHash) -> () {
+    self.digestHigh = u64.bitXor(self.digestHigh, contrib.high)
+    self.digestLow = u64.bitXor(self.digestLow, contrib.low)
+    return ()
+  }
+
+  effect fn ensureIdentSlots(self: &mut Self, name: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if name == Ident.NONE {
+      return ()
+    }
+    let need = u32.toUsize(name) + usize.ONE
+    let curOrd = List<u32>.length(&self.activeOrdinary)
+    if curOrd < need {
+      run List<u32>.appendRepeated(&mut self.activeOrdinary, NO_INDEX, need - curOrd)
+    }
+    let curFOrd = List<u32>.length(&self.fileOrdinary)
+    if curFOrd < need {
+      run List<u32>.appendRepeated(&mut self.fileOrdinary, NO_INDEX, need - curFOrd)
+    }
+    let curTag = List<u32>.length(&self.activeTag)
+    if curTag < need {
+      run List<u32>.appendRepeated(&mut self.activeTag, NO_INDEX, need - curTag)
+    }
+    let curFTag = List<u32>.length(&self.fileTag)
+    if curFTag < need {
+      run List<u32>.appendRepeated(&mut self.fileTag, NO_INDEX, need - curFTag)
+    }
+    return ()
+  }
+
+  /// Enters a new nested scope (`FunctionPrototype` or `Block`).
+  pub effect fn pushScope(self: &mut Self, kind: ScopeKind) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<ScopeFrame>.append(
+      &mut self.frames,
+      ScopeFrame {
+        kind: kind,
+        ordinaryStart: List<ScopeBindingEntry>.length(&self.ordinaryUndo),
+        tagStart: List<ScopeBindingEntry>.length(&self.tagUndo),
+        underspecStart: List<u32>.length(&self.underspecNames),
+      },
+    )
+    return ()
+  }
+
+  /// Leaves the innermost non-file scope, unwinding all ordinary, tag, and underspecified bindings
+  /// declared in that scope.
+  pub fn popScope(self: &mut Self) -> () {
+    if List<ScopeFrame>.length(&self.frames) <= usize.ONE {
+      return ()
+    }
+    let frame = match List<ScopeFrame>.pop(&mut self.frames) {
+      Option.Some { value } => value
+      Option.None => { return () }
+    }
+    while List<ScopeBindingEntry>.length(&self.ordinaryUndo) > frame.ordinaryStart {
+      match List<ScopeBindingEntry>.pop(&mut self.ordinaryUndo) {
+        Option.Some { value } => {
+          let mut slots = List<u32>.asMutSlice(&mut self.activeOrdinary)
+          slots[u32.toUsize(value.name)] = value.prevIdx
+        }
+        Option.None => {}
+      }
+    }
+    while List<ScopeBindingEntry>.length(&self.tagUndo) > frame.tagStart {
+      match List<ScopeBindingEntry>.pop(&mut self.tagUndo) {
+        Option.Some { value } => {
+          let mut slots = List<u32>.asMutSlice(&mut self.activeTag)
+          slots[u32.toUsize(value.name)] = value.prevIdx
+        }
+        Option.None => {}
+      }
+    }
+    while List<u32>.length(&self.underspecNames) > frame.underspecStart {
+      drop List<u32>.pop(&mut self.underspecNames)
+    }
+    return ()
+  }
+
+  // -------------------------------------------------------------------------
+  // Underspecified declarations (`auto` / `constexpr`, ISO C23 6.2.1p7)
+  // -------------------------------------------------------------------------
+
+  /// Marks `name` as currently being initialized by an underspecified declaration (`auto` or
+  /// `constexpr`) in the active scope so its scope does not start until `finishUnderspecified`.
+  pub effect fn beginUnderspecified(self: &mut Self, name: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<u32>.append(&mut self.underspecNames, name)
+    return ()
+  }
+
+  /// Clears the pending underspecified marker for `name` once its initializer completes.
+  pub fn finishUnderspecified(self: &mut Self, name: u32) -> () {
+    let frameIdx = List<ScopeFrame>.length(&self.frames) - usize.ONE
+    let start = List<ScopeFrame>.get(&self.frames, frameIdx).underspecStart
+    let len = List<u32>.length(&self.underspecNames)
+    if len <= start {
+      return ()
+    }
+    let mut i = len
+    while i > start {
+      i = i - usize.ONE
+      if List<u32>.get(&self.underspecNames, i) == name {
+        // Swap with top and pop.
+        let last = List<u32>.get(&self.underspecNames, len - usize.ONE)
+        let mut s = List<u32>.asMutSlice(&mut self.underspecNames)
+        s[i] = last
+        drop s
+        drop List<u32>.pop(&mut self.underspecNames)
+        return ()
+      }
+    }
+    return ()
+  }
+
+  /// Returns `true` if `name` is currently initializing as an underspecified declaration in the
+  /// innermost scope (`auto x = x;` / `constexpr int x = x;`).
+  pub fn isUnderspecifiedPending(self: &Self, name: u32) -> bool {
+    let frameIdx = List<ScopeFrame>.length(&self.frames) - usize.ONE
+    let start = List<ScopeFrame>.get(&self.frames, frameIdx).underspecStart
+    let s = List<u32>.asSlice(&self.underspecNames)
+    let mut i = start
+    while i < s.length {
+      if s[i] == name {
+        return true
+      }
+      i = i + usize.ONE
+    }
+    return false
+  }
+
+  // -------------------------------------------------------------------------
+  // §4.3 Chunk read recording
+  // -------------------------------------------------------------------------
+
+  /// Starts recording outer ordinary and tag reads for the current file-scope chunk (§4.3).
+  pub fn beginChunkRecording(self: &mut Self) -> () {
+    self.recording.active = true
+    self.recording.ordinaryReads = List<OrdinaryRead>.make()
+    self.recording.tagReads = List<TagRead>.make()
+    self.recording.seenOrdinary = List<u32>.make()
+    self.recording.seenTagNames = List<u32>.make()
+    self.recording.seenTagIds = List<u32>.make()
+    return ()
+  }
+
+  /// Stops recording and returns the collected `ChunkReadSet`.
+  pub effect fn finishChunkRecording(self: &mut Self) -> ChunkReadSet
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.recording.active = false
+    let ordSlice = List<OrdinaryRead>.asSlice(&self.recording.ordinaryReads)
+    let mut ordCopy = run List<OrdinaryRead>.makeWithCapacity(ordSlice.length)
+    let mut i = usize.ZERO
+    while i < ordSlice.length {
+      run List<OrdinaryRead>.append(&mut ordCopy, ordSlice[i])
+      i = i + usize.ONE
+    }
+    drop ordSlice
+    let tagSlice = List<TagRead>.asSlice(&self.recording.tagReads)
+    let mut tagCopy = run List<TagRead>.makeWithCapacity(tagSlice.length)
+    let mut j = usize.ZERO
+    while j < tagSlice.length {
+      run List<TagRead>.append(&mut tagCopy, tagSlice[j])
+      j = j + usize.ONE
+    }
+    drop tagSlice
+    self.recording.ordinaryReads = List<OrdinaryRead>.make()
+    self.recording.tagReads = List<TagRead>.make()
+    self.recording.seenOrdinary = List<u32>.make()
+    self.recording.seenTagNames = List<u32>.make()
+    self.recording.seenTagIds = List<u32>.make()
+    return ChunkReadSet {
+      ordinaryReads: move ordCopy,
+      tagReads: move tagCopy,
+    }
+  }
+
+  /// Cancels active chunk recording (e.g., when a chunk turns out to be uncacheable).
+  pub fn cancelChunkRecording(self: &mut Self) -> () {
+    self.recording.active = false
+    self.recording.ordinaryReads = List<OrdinaryRead>.make()
+    self.recording.tagReads = List<TagRead>.make()
+    self.recording.seenOrdinary = List<u32>.make()
+    self.recording.seenTagNames = List<u32>.make()
+    self.recording.seenTagIds = List<u32>.make()
+    return ()
+  }
+
+  /// Records the current file-scope state of ordinary identifier `name` if not yet recorded in
+  /// this chunk (capturing its chunk-entry state!).
+  effect fn recordFileOrdinaryRead(self: &mut Self, name: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.recording.active || name == Ident.NONE {
+      return ()
+    }
+    if containsU32(&self.recording.seenOrdinary, name) {
+      return ()
+    }
+    run List<u32>.append(&mut self.recording.seenOrdinary, name)
+    let idx = u32.toUsize(name)
+    let fileIdx = if idx < List<u32>.length(&self.fileOrdinary) {
+      List<u32>.get(&self.fileOrdinary, idx)
+    } else {
+      NO_INDEX
+    }
+    if fileIdx == NO_INDEX {
+      run List<OrdinaryRead>.append(
+        &mut self.recording.ordinaryReads,
+        OrdinaryRead {
+          name: name,
+          found: false,
+          isTypedef: false,
+          declDigest: ContentHash { high: 0, low: 0 },
+        },
+      )
+    } else {
+      let rec = List<DeclRecord>.get(&self.decls, u32.toUsize(fileIdx))
+      run List<OrdinaryRead>.append(
+        &mut self.recording.ordinaryReads,
+        OrdinaryRead {
+          name: name,
+          found: true,
+          isTypedef: rec.kind == DeclKind.Typedef,
+          declDigest: rec.declDigest,
+        },
+      )
+    }
+    return ()
+  }
+
+  /// Records the current file-scope state of tag `name` if not yet recorded in this chunk.
+  effect fn recordFileTagReadByName(self: &mut Self, name: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.recording.active || name == Ident.NONE {
+      return ()
+    }
+    if containsU32(&self.recording.seenTagNames, name) {
+      return ()
+    }
+    run List<u32>.append(&mut self.recording.seenTagNames, name)
+    let idx = u32.toUsize(name)
+    let tagId = if idx < List<u32>.length(&self.fileTag) {
+      List<u32>.get(&self.fileTag, idx)
+    } else {
+      NO_INDEX
+    }
+    if tagId == NO_INDEX {
+      run List<TagRead>.append(
+        &mut self.recording.tagReads,
+        TagRead {
+          name: name,
+          byName: true,
+          found: false,
+          kind: TagKind.Struct,
+          tagId: NO_INDEX,
+          version: 0,
+          isComplete: false,
+          contentDigest: ContentHash { high: 0, low: 0 },
+        },
+      )
+    } else {
+      let rec = List<TagRecord>.get(&self.tags, u32.toUsize(tagId))
+      run List<TagRead>.append(
+        &mut self.recording.tagReads,
+        TagRead {
+          name: name,
+          byName: true,
+          found: true,
+          kind: rec.kind,
+          tagId: rec.tagId,
+          version: rec.version,
+          isComplete: rec.isComplete,
+          contentDigest: rec.contentDigest,
+        },
+      )
+    }
+    return ()
+  }
+
+  /// Explicitly records an indirect query of a file-scope tag reached through a type (e.g.,
+  /// `typedef struct S S_t; sizeof(S_t);`), ensuring incomplete→complete tag transitions
+  /// invalidate the §4.3 `DeclCache` entry!
+  pub effect fn recordIndirectTagQuery(self: &mut Self, tagId: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.recording.active || tagId == NO_INDEX {
+      return ()
+    }
+    let idx = u32.toUsize(tagId)
+    if idx >= List<TagRecord>.length(&self.tags) {
+      return ()
+    }
+    let rec = List<TagRecord>.get(&self.tags, idx)
+    if rec.scopeDepth != 0 {
+      return ()
+    }
+    if rec.name != Ident.NONE {
+      run ScopeTable.recordFileTagReadByName(&mut self.*, rec.name)
+      return ()
+    }
+    if containsU32(&self.recording.seenTagIds, tagId) {
+      return ()
+    }
+    run List<u32>.append(&mut self.recording.seenTagIds, tagId)
+    run List<TagRead>.append(
+      &mut self.recording.tagReads,
+      TagRead {
+        name: rec.name,
+        byName: false,
+        found: true,
+        kind: rec.kind,
+        tagId: rec.tagId,
+        version: rec.version,
+        isComplete: rec.isComplete,
+        contentDigest: rec.contentDigest,
+      },
+    )
+    return ()
+  }
+
+  // -------------------------------------------------------------------------
+  // Ordinary namespace: declare & lookup
+  // -------------------------------------------------------------------------
+
+  /// Inserts or updates an ordinary-namespace declaration in the current scope.
+  ///
+  /// At file scope, increments `ordinal`, records the entry-time read of `name` (if chunk
+  /// recording is active), updates the O(1) file-scope digest, and returns the new `DeclRecord`
+  /// index.
+  pub effect fn declareOrdinary(
+    self: &mut Self,
+    name: u32,
+    kind: DeclKind,
+    linkage: Linkage,
+    typeId: u32,
+    declId: u32,
+    declDigest: ContentHash,
+    loc: SourceLoc,
+    isTentative: bool,
+    isDefined: bool,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run ScopeTable.ensureIdentSlots(&mut self.*, name)
+    let depth = ScopeTable.depth(&self.*)
+    let nameIdx = u32.toUsize(name)
+    let prevActive = List<u32>.get(&self.activeOrdinary, nameIdx)
+
+    if depth == 0 {
+      // Record chunk-entry state of `name` BEFORE modifying file scope (§4.3).
+      run ScopeTable.recordFileOrdinaryRead(&mut self.*, name)
+
+      let prevFile = List<u32>.get(&self.fileOrdinary, nameIdx)
+      if prevFile != NO_INDEX {
+        let oldRec = List<DeclRecord>.get(&self.decls, u32.toUsize(prevFile))
+        ScopeTable.xorDigest(
+          &mut self.*,
+          ordinaryBindingContrib(name, oldRec.kind == DeclKind.Typedef, oldRec.declDigest),
+        )
+      }
+      self.ordinal = self.ordinal + 1
+      let newIdx = usize.toU32(List<DeclRecord>.length(&self.decls))
+      let rec = DeclRecord {
+        name: name,
+        kind: kind,
+        linkage: linkage,
+        typeId: typeId,
+        declId: declId,
+        ordinal: self.ordinal,
+        declDigest: declDigest,
+        loc: loc,
+        isTentative: isTentative,
+        isDefined: isDefined,
+        scopeDepth: 0,
+        prevFileDecl: prevFile,
+      }
+      run List<DeclRecord>.append(&mut self.decls, rec)
+      let mut actSlice = List<u32>.asMutSlice(&mut self.activeOrdinary)
+      actSlice[nameIdx] = newIdx
+      drop actSlice
+      let mut fileSlice = List<u32>.asMutSlice(&mut self.fileOrdinary)
+      fileSlice[nameIdx] = newIdx
+      drop fileSlice
+      ScopeTable.xorDigest(
+        &mut self.*,
+        ordinaryBindingContrib(name, kind == DeclKind.Typedef, declDigest),
+      )
+      return newIdx
+    }
+
+    // Inner scope: push onto undo log so `popScope` restores `prevActive`.
+    let newIdx = usize.toU32(List<DeclRecord>.length(&self.decls))
+    let rec = DeclRecord {
+      name: name,
+      kind: kind,
+      linkage: linkage,
+      typeId: typeId,
+      declId: declId,
+      ordinal: 0,
+      declDigest: declDigest,
+      loc: loc,
+      isTentative: isTentative,
+      isDefined: isDefined,
+      scopeDepth: depth,
+      prevFileDecl: NO_INDEX,
+    }
+    run List<DeclRecord>.append(&mut self.decls, rec)
+    run List<ScopeBindingEntry>.append(
+      &mut self.ordinaryUndo,
+      ScopeBindingEntry { name: name, prevIdx: prevActive },
+    )
+    let mut actSlice = List<u32>.asMutSlice(&mut self.activeOrdinary)
+    actSlice[nameIdx] = newIdx
+    drop actSlice
+    return newIdx
+  }
+
+  /// Looks up `name` in the ordinary namespace (recording a file-scope read when resolving to file
+  /// scope or undeclared during chunk recording).
+  pub effect fn lookupOrdinary(self: &mut Self, name: u32) -> Option<DeclRecord>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if name == Ident.NONE {
+      return Option<DeclRecord>.none()
+    }
+    let idx = u32.toUsize(name)
+    let slot = if idx < List<u32>.length(&self.activeOrdinary) {
+      List<u32>.get(&self.activeOrdinary, idx)
+    } else {
+      NO_INDEX
+    }
+    if slot == NO_INDEX {
+      run ScopeTable.recordFileOrdinaryRead(&mut self.*, name)
+      return Option<DeclRecord>.none()
+    }
+    let rec = List<DeclRecord>.get(&self.decls, u32.toUsize(slot))
+    if rec.scopeDepth == 0 {
+      run ScopeTable.recordFileOrdinaryRead(&mut self.*, name)
+    }
+    return Option<DeclRecord>.some(rec)
+  }
+
+  /// Convenience typedef-steering query (`isTypedefName`): returns `true` iff `name` currently
+  /// resolves to a `DeclKind.Typedef` (and records the read for §4.3 soundness!).
+  pub effect fn isTypedefName(self: &mut Self, name: u32) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return match run ScopeTable.lookupOrdinary(&mut self.*, name) {
+      Option.Some { value } => value.kind == DeclKind.Typedef
+      Option.None => false
+    }
+  }
+
+  /// Pure non-recording file-scope lookup used by `DeclCache` validation and diagnostics.
+  pub fn peekFileOrdinary(self: &Self, name: u32) -> Option<DeclRecord> {
+    if name == Ident.NONE {
+      return Option<DeclRecord>.none()
+    }
+    let idx = u32.toUsize(name)
+    if idx >= List<u32>.length(&self.fileOrdinary) {
+      return Option<DeclRecord>.none()
+    }
+    let slot = List<u32>.get(&self.fileOrdinary, idx)
+    if slot == NO_INDEX {
+      return Option<DeclRecord>.none()
+    }
+    return Option<DeclRecord>.some(List<DeclRecord>.get(&self.decls, u32.toUsize(slot)))
+  }
+
+  /// Looks up `name` in the current innermost scope ONLY (for duplicate-declaration checks).
+  pub fn lookupOrdinaryInCurrentScope(self: &Self, name: u32) -> Option<DeclRecord> {
+    if name == Ident.NONE {
+      return Option<DeclRecord>.none()
+    }
+    let idx = u32.toUsize(name)
+    if idx >= List<u32>.length(&self.activeOrdinary) {
+      return Option<DeclRecord>.none()
+    }
+    let slot = List<u32>.get(&self.activeOrdinary, idx)
+    if slot == NO_INDEX {
+      return Option<DeclRecord>.none()
+    }
+    let rec = List<DeclRecord>.get(&self.decls, u32.toUsize(slot))
+    if rec.scopeDepth == ScopeTable.depth(self) {
+      return Option<DeclRecord>.some(rec)
+    }
+    return Option<DeclRecord>.none()
+  }
+
+  /// Ordinal snapshot lookup (§3.2): returns the latest file-scope declaration of `name` visible
+  /// at `ordinal` (`rec.ordinal <= ordinal`), enabling M4 parallel function-body checking.
+  pub fn lookupOrdinaryAtOrdinal(self: &Self, name: u32, ordinal: u32) -> Option<DeclRecord> {
+    if name == Ident.NONE {
+      return Option<DeclRecord>.none()
+    }
+    let idx = u32.toUsize(name)
+    if idx >= List<u32>.length(&self.fileOrdinary) {
+      return Option<DeclRecord>.none()
+    }
+    let mut cur = List<u32>.get(&self.fileOrdinary, idx)
+    while cur != NO_INDEX {
+      let rec = List<DeclRecord>.get(&self.decls, u32.toUsize(cur))
+      if rec.ordinal <= ordinal {
+        return Option<DeclRecord>.some(rec)
+      }
+      cur = rec.prevFileDecl
+    }
+    return Option<DeclRecord>.none()
+  }
+
+  // -------------------------------------------------------------------------
+  // Tag namespace: declare, shadow (`DE-6`), complete, and lookup
+  // -------------------------------------------------------------------------
+
+  /// Declares a tag (`struct T;`, `union U;`, `enum E;`) in the current scope (`DE-6`).
+  ///
+  /// If a tag with `name` ALREADY exists in the current scope, returns its existing `tagId`
+  /// without creating a duplicate. If `name` exists only in an outer scope, allocates a NEW tag
+  /// in the current scope (shadowing the outer tag per ISO C 6.7.2.3p5!).
+  pub effect fn declareTagInCurrentScope(
+    self: &mut Self,
+    name: u32,
+    kind: TagKind,
+    typeId: u32,
+    loc: SourceLoc,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let depth = ScopeTable.depth(&self.*)
+    if name != Ident.NONE {
+      run ScopeTable.ensureIdentSlots(&mut self.*, name)
+      let nameIdx = u32.toUsize(name)
+      let curSlot = List<u32>.get(&self.activeTag, nameIdx)
+      if curSlot != NO_INDEX {
+        let existing = List<TagRecord>.get(&self.tags, u32.toUsize(curSlot))
+        if existing.scopeDepth == depth {
+          if depth == 0 {
+            run ScopeTable.recordFileTagReadByName(&mut self.*, name)
+          }
+          return existing.tagId
+        }
+      }
+    }
+
+    if depth == 0 && name != Ident.NONE {
+      run ScopeTable.recordFileTagReadByName(&mut self.*, name)
+    }
+
+    let tagId = usize.toU32(List<TagRecord>.length(&self.tags))
+    let declOrd = if depth == 0 {
+      self.ordinal = self.ordinal + 1
+      self.ordinal
+    } else {
+      0
+    }
+    let zeroDigest = ContentHash { high: 0, low: 0 }
+    let rec = TagRecord {
+      name: name,
+      kind: kind,
+      tagId: tagId,
+      version: 1,
+      isComplete: false,
+      declOrdinal: declOrd,
+      completeOrdinal: NO_INDEX,
+      typeId: typeId,
+      contentDigest: zeroDigest,
+      loc: loc,
+      scopeDepth: depth,
+    }
+    run List<TagRecord>.append(&mut self.tags, rec)
+
+    if name != Ident.NONE {
+      let nameIdx = u32.toUsize(name)
+      let prevActive = List<u32>.get(&self.activeTag, nameIdx)
+      if depth == 0 {
+        let mut actSlice = List<u32>.asMutSlice(&mut self.activeTag)
+        actSlice[nameIdx] = tagId
+        drop actSlice
+        let mut fileSlice = List<u32>.asMutSlice(&mut self.fileTag)
+        fileSlice[nameIdx] = tagId
+        drop fileSlice
+        ScopeTable.xorDigest(
+          &mut self.*,
+          tagBindingContrib(name, kind, 1, false, zeroDigest),
+        )
+      } else {
+        run List<ScopeBindingEntry>.append(
+          &mut self.tagUndo,
+          ScopeBindingEntry { name: name, prevIdx: prevActive },
+        )
+        let mut actSlice = List<u32>.asMutSlice(&mut self.activeTag)
+        actSlice[nameIdx] = tagId
+        drop actSlice
+      }
+    }
+    return tagId
+  }
+
+  /// Marks tag `tagId` complete with `contentDigest` and `typeId`, incrementing its `version` and
+  /// (at file scope) updating `completeOrdinal` and the O(1) file-scope digest.
+  pub effect fn completeTag(
+    self: &mut Self,
+    tagId: u32,
+    typeId: u32,
+    contentDigest: ContentHash,
+    loc: SourceLoc,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = u32.toUsize(tagId)
+    if idx >= List<TagRecord>.length(&self.tags) {
+      return false
+    }
+    let old = List<TagRecord>.get(&self.tags, idx)
+    if old.scopeDepth == 0 {
+      if old.name != Ident.NONE {
+        run ScopeTable.recordFileTagReadByName(&mut self.*, old.name)
+      } else {
+        run ScopeTable.recordIndirectTagQuery(&mut self.*, tagId)
+      }
+      if old.name != Ident.NONE {
+        ScopeTable.xorDigest(
+          &mut self.*,
+          tagBindingContrib(
+            old.name,
+            old.kind,
+            old.version,
+            old.isComplete,
+            old.contentDigest,
+          ),
+        )
+      }
+      self.ordinal = self.ordinal + 1
+      let newVer = old.version + 1
+      let updated = TagRecord {
+        name: old.name,
+        kind: old.kind,
+        tagId: old.tagId,
+        version: newVer,
+        isComplete: true,
+        declOrdinal: old.declOrdinal,
+        completeOrdinal: self.ordinal,
+        typeId: typeId,
+        contentDigest: contentDigest,
+        loc: loc,
+        scopeDepth: 0,
+      }
+      let mut s = List<TagRecord>.asMutSlice(&mut self.tags)
+      s[idx] = updated
+      drop s
+      if updated.name != Ident.NONE {
+        ScopeTable.xorDigest(
+          &mut self.*,
+          tagBindingContrib(
+            updated.name,
+            updated.kind,
+            updated.version,
+            updated.isComplete,
+            updated.contentDigest,
+          ),
+        )
+      }
+      return true
+    }
+
+    let updated = TagRecord {
+      name: old.name,
+      kind: old.kind,
+      tagId: old.tagId,
+      version: old.version + 1,
+      isComplete: true,
+      declOrdinal: old.declOrdinal,
+      completeOrdinal: NO_INDEX,
+      typeId: typeId,
+      contentDigest: contentDigest,
+      loc: loc,
+      scopeDepth: old.scopeDepth,
+    }
+    let mut s = List<TagRecord>.asMutSlice(&mut self.tags)
+    s[idx] = updated
+    drop s
+    return true
+  }
+
+  /// Looks up `name` in the tag namespace (recording a file-scope read when resolving to file
+  /// scope or undeclared during chunk recording).
+  pub effect fn lookupTag(self: &mut Self, name: u32) -> Option<TagRecord>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if name == Ident.NONE {
+      return Option<TagRecord>.none()
+    }
+    let idx = u32.toUsize(name)
+    let slot = if idx < List<u32>.length(&self.activeTag) {
+      List<u32>.get(&self.activeTag, idx)
+    } else {
+      NO_INDEX
+    }
+    if slot == NO_INDEX {
+      run ScopeTable.recordFileTagReadByName(&mut self.*, name)
+      return Option<TagRecord>.none()
+    }
+    let rec = List<TagRecord>.get(&self.tags, u32.toUsize(slot))
+    if rec.scopeDepth == 0 {
+      run ScopeTable.recordFileTagReadByName(&mut self.*, name)
+    }
+    return Option<TagRecord>.some(rec)
+  }
+
+  /// Pure non-recording file-scope tag lookup by name (used by `DeclCache` validation).
+  pub fn peekFileTag(self: &Self, name: u32) -> Option<TagRecord> {
+    if name == Ident.NONE {
+      return Option<TagRecord>.none()
+    }
+    let idx = u32.toUsize(name)
+    if idx >= List<u32>.length(&self.fileTag) {
+      return Option<TagRecord>.none()
+    }
+    let slot = List<u32>.get(&self.fileTag, idx)
+    if slot == NO_INDEX {
+      return Option<TagRecord>.none()
+    }
+    return Option<TagRecord>.some(List<TagRecord>.get(&self.tags, u32.toUsize(slot)))
+  }
+
+  /// Pure non-recording tag lookup by `tagId`.
+  pub fn getTagById(self: &Self, tagId: u32) -> Option<TagRecord> {
+    let idx = u32.toUsize(tagId)
+    if idx >= List<TagRecord>.length(&self.tags) {
+      return Option<TagRecord>.none()
+    }
+    return Option<TagRecord>.some(List<TagRecord>.get(&self.tags, idx))
+  }
+
+  /// Ordinal snapshot lookup for file-scope tags (§3.2): returns `None` if `name` was not yet
+  /// declared by `ordinal`, or returns the `TagRecord` with `isComplete` masked to `false` if it
+  /// was completed AFTER `ordinal`!
+  pub fn lookupTagAtOrdinal(self: &Self, name: u32, ordinal: u32) -> Option<TagRecord> {
+    let rec = match ScopeTable.peekFileTag(self, name) {
+      Option.Some { value } => value
+      Option.None => { return Option<TagRecord>.none() }
+    }
+    if rec.declOrdinal > ordinal {
+      return Option<TagRecord>.none()
+    }
+    let visibleComplete = rec.isComplete && rec.completeOrdinal <= ordinal
+    return Option<TagRecord>.some(TagRecord {
+      name: rec.name,
+      kind: rec.kind,
+      tagId: rec.tagId,
+      version: if visibleComplete { rec.version } else { 1 },
+      isComplete: visibleComplete,
+      declOrdinal: rec.declOrdinal,
+      completeOrdinal: if visibleComplete { rec.completeOrdinal } else { NO_INDEX },
+      typeId: rec.typeId,
+      contentDigest: if visibleComplete { rec.contentDigest } else { ContentHash { high: 0, low: 0 } },
+      loc: rec.loc,
+      scopeDepth: rec.scopeDepth,
+    })
+  }
+
+  // -------------------------------------------------------------------------
+  // Member namespace (`CON-3`: per-tag struct/union members)
+  // -------------------------------------------------------------------------
+
+  /// Adds one member to `tagId`'s member namespace.
+  pub effect fn addMember(
+    self: &mut Self,
+    tagId: u32,
+    name: u32,
+    typeId: u32,
+    fieldIndex: u32,
+    bitOffset: u64,
+    bitWidth: u32,
+    isBitfield: bool,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<MemberRecord>.append(
+      &mut self.members,
+      MemberRecord {
+        tagId: tagId,
+        name: name,
+        typeId: typeId,
+        fieldIndex: fieldIndex,
+        bitOffset: bitOffset,
+        bitWidth: bitWidth,
+        isBitfield: isBitfield,
+      },
+    )
+    return ()
+  }
+
+  /// Looks up member `name` inside `tagId`'s member namespace.
+  pub fn lookupMember(self: &Self, tagId: u32, name: u32) -> Option<MemberRecord> {
+    let s = List<MemberRecord>.asSlice(&self.members)
+    let mut i = usize.ZERO
+    while i < s.length {
+      let m = s[i]
+      if m.tagId == tagId && m.name == name {
+        return Option<MemberRecord>.some(m)
+      }
+      i = i + usize.ONE
+    }
+    return Option<MemberRecord>.none()
+  }
+
+  // -------------------------------------------------------------------------
+  // Label namespace (`CON-3`: function-scoped labels)
+  // -------------------------------------------------------------------------
+
+  /// Resets the function-scoped label table when entering a function body.
+  pub fn resetLabels(self: &mut Self) -> () {
+    self.labels = List<LabelRecord>.make()
+    return ()
+  }
+
+  /// Defines or references a label in the current function's label namespace.
+  /// Returns `false` if `isDef` is true and the label was already defined (duplicate label error).
+  pub effect fn recordLabel(self: &mut Self, name: u32, loc: SourceLoc, isDef: bool) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let len = List<LabelRecord>.length(&self.labels)
+    let mut i = usize.ZERO
+    while i < len {
+      let cur = List<LabelRecord>.get(&self.labels, i)
+      if cur.name == name {
+        if isDef {
+          if cur.isDefined {
+            return false
+          }
+          let mut s = List<LabelRecord>.asMutSlice(&mut self.labels)
+          s[i] = LabelRecord { name: name, loc: loc, isDefined: true }
+          drop s
+        }
+        return true
+      }
+      i = i + usize.ONE
+    }
+    run List<LabelRecord>.append(
+      &mut self.labels,
+      LabelRecord { name: name, loc: loc, isDefined: isDef },
+    )
+    return true
+  }
+
+  /// Looks up a label in the current function's label namespace.
+  pub fn lookupLabel(self: &Self, name: u32) -> Option<LabelRecord> {
+    let s = List<LabelRecord>.asSlice(&self.labels)
+    let mut i = usize.ZERO
+    while i < s.length {
+      if s[i].name == name {
+        return Option<LabelRecord>.some(s[i])
+      }
+      i = i + usize.ONE
+    }
+    return Option<LabelRecord>.none()
+  }
+
+  /// Creates an isolated read-write `ScopeTable` snapshotted at file-scope `ordinal` (§3.2) so
+  /// function bodies can push parameter/block scopes without mutating the translation unit's file
+  /// scope.
+  pub effect fn snapshotAtOrdinal(self: &Self, ordinal: u32) -> ScopeTable
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut snap = run ScopeTable.make()
+    snap.ordinal = ordinal
+
+    // Copy all file-scope ordinary bindings visible at `ordinal`.
+    let dSlice = List<DeclRecord>.asSlice(&self.decls)
+    let mut i = usize.ZERO
+    while i < dSlice.length {
+      let rec = dSlice[i]
+      if rec.scopeDepth == 0 && rec.ordinal <= ordinal {
+        let newIdx = usize.toU32(List<DeclRecord>.length(&snap.decls))
+        let mut stored = rec
+        let nameIdx = u32.toUsize(rec.name)
+        while List<u32>.length(&snap.activeOrdinary) <= nameIdx {
+          run List<u32>.append(&mut snap.activeOrdinary, NO_INDEX)
+          run List<u32>.append(&mut snap.fileOrdinary, NO_INDEX)
+        }
+        stored.prevFileDecl = List<u32>.get(&snap.fileOrdinary, nameIdx)
+        run List<DeclRecord>.append(&mut snap.decls, stored)
+        List<u32>.set(&mut snap.activeOrdinary, nameIdx, newIdx)
+        List<u32>.set(&mut snap.fileOrdinary, nameIdx, newIdx)
+      }
+      i = i + usize.ONE
+    }
+
+    // Copy all file-scope tags visible at `ordinal` (preserving tagId indices 1:1).
+    let tSlice = List<TagRecord>.asSlice(&self.tags)
+    i = usize.ZERO
+    while i < tSlice.length {
+      let trec = tSlice[i]
+      let mut stored = trec
+      if trec.scopeDepth == 0 && trec.declOrdinal <= ordinal {
+        let compAtOrd = trec.isComplete && trec.completeOrdinal <= ordinal
+        stored.isComplete = compAtOrd
+        if !compAtOrd {
+          stored.completeOrdinal = NO_INDEX
+        }
+        run List<TagRecord>.append(&mut snap.tags, stored)
+        if trec.name != Ident.NONE {
+          let nameIdx = u32.toUsize(trec.name)
+          while List<u32>.length(&snap.activeTag) <= nameIdx {
+            run List<u32>.append(&mut snap.activeTag, NO_INDEX)
+            run List<u32>.append(&mut snap.fileTag, NO_INDEX)
+          }
+          List<u32>.set(&mut snap.activeTag, nameIdx, usize.toU32(i))
+          List<u32>.set(&mut snap.fileTag, nameIdx, usize.toU32(i))
+        }
+      } else {
+        // Keep index alignment with `TypeArena` `TagId`s.
+        stored.isComplete = false
+        stored.completeOrdinal = NO_INDEX
+        run List<TagRecord>.append(&mut snap.tags, stored)
+      }
+      i = i + usize.ONE
+    }
+
+    // Copy member records.
+    let mSlice = List<MemberRecord>.asSlice(&self.members)
+    i = usize.ZERO
+    while i < mSlice.length {
+      run List<MemberRecord>.append(&mut snap.members, mSlice[i])
+      i = i + usize.ONE
+    }
+    return move snap
+  }
+}

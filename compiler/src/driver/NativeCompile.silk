@@ -23,6 +23,8 @@
 //!   (`ctime` on POSIX, `ChangeTime` on Windows) strictly older than `compileStart - 2s`; otherwise
 //!   the build links its temporary `.partial.o` directly without publishing.
 
+import c.LlvmCodegen { CcTools }
+import c.NativeBridge
 import driver.CacheGc
 import driver.CacheLayout
 import driver.DetachedWriter
@@ -30,10 +32,12 @@ import driver.HostRename
 import driver.NativeLinkInput as NativeLinkInputs {
   InvalidNativeLinkInput,
   NativeLinkInput,
-  SourceLanguage
+  SourceLanguage,
+  usesSilkC,
 }
 import driver.NativeToolchain
 import semantic.ContentHash { ContentHash, Stream }
+import semantic.Target { Id as TargetId, Target }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.collections.bytes { Bytes }
 import silk.system.child_process { ChildProcess, ProcessError }
@@ -42,6 +46,8 @@ import silk.system.file_time as FileTime { FileTimestamps }
 import silk.system.host_input { HostInput, HostInputError }
 import silk.system.host_path as HostPath
 import silk.system.filesystem { AtomicWriteError, DirectoryEntry, FileError, FileSystem, Path }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
 import silk.collections.list { List }
 import silk.core.option { Option }
 import silk.core.result { Result }
@@ -62,14 +68,30 @@ pub struct RootMapping {
   pub token: Bytes,
 }
 
+/// Configuration for Silk's in-process C compiler (`compiler/src/c/`) when compiling C sources in
+/// a Silk build (§7 M7).
+pub struct SilkCConfig {
+  /// Target triple the C units are compiled for.
+  pub target: Target,
+  /// When true on a direct target, emit first-class `AArch64Object.Fragment` / `X86Object.Fragment`
+  /// bytes in `NativeBuild.Linked.fragments` for incremental patching instead of `.o` objects.
+  pub wantFragments: bool,
+  /// Directory containing the running `silk-compiler` binary (for `compiler/headers/c` & runtimes).
+  pub exeDir: Bytes,
+  /// Host Clang + `PATH` used only for LLVM IR -> `.o` lowering on `-O1`..`-Oz` / non-direct targets.
+  pub tools: CcTools,
+}
+
 /// The outcome of compiling a build's sources: the inputs to link, each `Sources` entry replaced
-/// by the objects of its files, or the failed compile's status. `diagnostics` holds what Clang
-/// wrote, warnings included. `headers` is the digest of every object's header record: an object's
-/// name does not change with its headers, so a link stamp names this too. `temporary` lists any
-/// unpublished `.partial.o` files linked directly that the caller should remove once linking ends.
+/// by the objects of its files (or concatenated first-class C fragments in `fragments`), or the
+/// failed compile's diagnostics. `diagnostics` holds warnings and errors. `headers` is the digest
+/// of external `.o` header records; first-class C fragments are diffed directly by the incremental
+/// linker and do not invalidate the external native manifest. `temporary` lists any unpublished
+/// `.partial.o` files linked directly that the caller should remove once linking ends.
 pub union NativeBuild {
   Linked {
     pub inputs: List<NativeLinkInput>,
+    pub fragments: Bytes,
     pub diagnostics: Bytes,
     pub headers: ContentHash,
     pub temporary: List<Path>,
@@ -664,6 +686,49 @@ effect fn headersUnchanged(record: &[u8]) -> bool
       Slice.view<u8>(line, usize.add(0, 33), line.length - usize.add(0, 33)),
     )
     if !same(Bytes.asSlice(&digest), Slice.view<u8>(line, usize.ZERO, usize.add(0, 32))) {
+      return false
+    }
+    start = end + usize.ONE
+  }
+  return true
+}
+
+// Appends `path` to a cache key: its logical path when it lies under one of `mappings`, so a
+// shared key is the same in every checkout, or else the path itself.
+effect fn appendKeyPath(key: &mut Bytes, path: &[u8], mappings: &[CanonicalMapping]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if mappings.length > usize.ZERO {
+    if let Option<Bytes>.Some { value } = move run relativize((run canonicalPathBytes(path)).asSlice(), mappings) {
+      return run Bytes.append(&mut key.*, value.asSlice())
+    }
+  }
+  return run Bytes.append(&mut key.*, path)
+}
+
+// Like `headersUnchanged`, for a record whose paths may be logical (`@...`) tokens that
+// `mappings` resolve in this checkout, as the shared cache stores them.
+effect fn headersUnchangedMapped(record: &[u8], mappings: &[CanonicalMapping]) -> bool
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut start = usize.ZERO
+  while start < record.length {
+    let mut end = start
+    while end < record.length && record[end] != 10 {
+      end = end + usize.ONE
+    }
+    let line = Slice.view<u8>(record, start, end - start)
+    if line.length < 34 || line[32] != 32 {
+      return false
+    }
+    let resolved = match move run resolveLogical(Slice.view<u8>(line, 33, line.length - 33), mappings) {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => {
+        return false
+      }
+    }
+    let digest = run digestOf(resolved.asSlice())
+    if !same(Bytes.asSlice(&digest), Slice.view<u8>(line, usize.ZERO, 32)) {
       return false
     }
     start = end + usize.ONE
@@ -1536,14 +1601,133 @@ effect fn compileOneWorkspace(
   return 0
 }
 
-/// Compiles each `Sources` entry of `inputs` into objects in `cache` and answers the inputs with
-/// those objects in its place, in order.
+// Compiles one C source file in process via `compiler/src/c/` (`NativeBridge.compileUnit`),
+// caching either a first-class direct fragment (`.frag`) or a relocatable object (`.o`) plus its
+// `.headers` digest record. Never falls back to Clang on failure.
+effect fn compileOneSilkC(
+  silkC: &SilkCConfig,
+  cache: &Path,
+  base: &[Bytes],
+  include: &[Path],
+  flags: &[Bytes],
+  source: &Path,
+  artifact: &Path,
+  record: &Path,
+  wantFragment: bool,
+  mappings: &[CanonicalMapping],
+  diagnostics: &mut Bytes,
+  headerDigests: &mut Stream,
+  fragmentsOut: &mut Bytes,
+) -> i32
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  if let Option<Bytes>.Some { value: recorded } = move run readOptional(record) {
+    let exists = run FileSystem.exists(artifact)
+    if exists {
+      let unchanged = if mappings.length == usize.ZERO {
+        run headersUnchanged(Bytes.asSlice(&recorded))
+      } else {
+        run headersUnchangedMapped(Bytes.asSlice(&recorded), mappings)
+      }
+      if unchanged {
+        run CacheGc.touchIfStale(artifact)
+        run CacheGc.touchIfStale(record)
+        if wantFragment {
+          if let Option<Bytes>.Some { value: cachedFrag } = move run readOptional(artifact) {
+            run Bytes.append(&mut fragmentsOut.*, Bytes.asSlice(&cachedFrag))
+            return 0
+          }
+        } else {
+          ContentHash.append(&mut headerDigests.*, Bytes.asSlice(&recorded))
+          return 0
+        }
+      }
+    }
+  }
+
+  let mut clock = OsMonotonicClock.make()
+  let res = run NativeBridge.compileUnit(
+    source,
+    include,
+    base,
+    flags,
+    silkC.target,
+    wantFragment,
+    Bytes.asSlice(&silkC.exeDir),
+    &silkC.tools,
+    cache,
+  ) |> Effect.provideMut<MonotonicClock>(&mut clock)
+  if Bytes.length(&res.diagnostics) > usize.ZERO {
+    run Bytes.append(&mut diagnostics.*, Bytes.asSlice(&res.diagnostics))
+  }
+  if !res.ok {
+    return 1
+  }
+
+  let mut headers = Bytes.make()
+  let depSlice = List<Bytes>.asSlice(&res.dependencies)
+  let mut di = usize.ZERO
+  while di < depSlice.length {
+    let depBytes = Bytes.asSlice(&depSlice[di])
+    let digest = run digestOf(depBytes)
+    run Bytes.append(&mut headers, Bytes.asSlice(&digest))
+    run Bytes.append(&mut headers, b" ")
+    // The shared cache records a header under a project root by its logical path, so another
+    // checkout of the same sources reuses the object.
+    let logical = if mappings.length == usize.ZERO {
+      Option<Bytes>.none()
+    } else {
+      run relativize((run canonicalPathBytes(depBytes)).asSlice(), mappings)
+    }
+    match &logical {
+      Option<Bytes>.Some { value } => run Bytes.append(&mut headers, value.asSlice())
+      Option<Bytes>.None => run Bytes.append(&mut headers, depBytes)
+    }
+    run Bytes.append(&mut headers, b"\n")
+    di = di + usize.ONE
+  }
+
+  let artifactBytes = Path.rawBytes(artifact)
+  if let Option<Path>.Some { value: shard } = move run Path.parent(artifact) {
+    run FileSystem.createDirectoriesRecursively(&shard)
+  }
+  let mut partialBytes = run Bytes.copy(artifactBytes)
+  run Bytes.append(&mut partialBytes, b".partial")
+  let partial = run Path.fromBytes(Bytes.asSlice(&partialBytes))
+  run FileSystem.writeFile(&partial, Bytes.asSlice(&res.payload))
+  if !run HostRename.replaceFile(&partial, artifact) {
+    drop run Effect.result(FileSystem.removeFile(&partial))
+    run Bytes.append(&mut diagnostics.*, b"silk: cannot write ")
+    run Bytes.append(&mut diagnostics.*, artifactBytes)
+    run Bytes.append(&mut diagnostics.*, b"\n")
+    return 1
+  }
+  match move run Effect.result(
+    FileSystem.writeFileAtomic(
+      record,
+      Bytes.asSlice(&headers),
+      FileSystem.replaceExisting(),
+      FileSystem.buffered(),
+    ),
+  ) {
+    Result<(), AtomicWriteError>.Success { .. } => {}
+    Result<(), AtomicWriteError>.Failure { error } => {
+      drop error
+    }
+  }
+  if wantFragment {
+    run Bytes.append(&mut fragmentsOut.*, Bytes.asSlice(&res.payload))
+  } else {
+    ContentHash.append(&mut headerDigests.*, Bytes.asSlice(&headers))
+  }
+  return 0
+}
+
+/// Compiles each `Sources` entry of `inputs` into objects (or first-class C fragments) in `cache`
+/// and answers the inputs with those objects in its place, in order.
 ///
-/// `clang` compiles with `identity` (its version output, and anything else that decides what it
-/// writes but that `base` does not spell, such as a platform supply's file digests) and `base`,
-/// the target and profile flags every native compile of the build shares. When `sharedStore` is
-/// true, uses the two-level immutable `<manifestHash>.manifest` + `<objectHash>.o` layout under
-/// `<cache>/<xx>/`, relativizing paths through `roots` when no `-g`/`-g*` flag is present.
+/// `clang` compiles C++, Objective-C, Objective-C++, and C sources that explicitly selected Clang;
+/// all other C sources compile in process with `compiler/src/c/` (never falling back to Clang).
 pub effect fn compile(
   inputs: &[NativeLinkInput],
   cache: &Path,
@@ -1567,6 +1751,32 @@ pub effect fn compile(
   )
 }
 
+static if Intrinsic.targetOperatingSystem() == "darwin" {
+  static if Intrinsic.targetArchitecture() == "x86_64" {
+    fn hostTarget() -> Target {
+      return Target.forId(TargetId.X8664AppleDarwin)
+    }
+  } else {
+    fn hostTarget() -> Target {
+      return Target.forId(TargetId.Aarch64AppleDarwin)
+    }
+  }
+} else static if Intrinsic.targetOperatingSystem() == "windows" {
+  fn hostTarget() -> Target {
+    return Target.forId(TargetId.X8664PcWindowsMsvc)
+  }
+} else {
+  static if Intrinsic.targetArchitecture() == "aarch64" {
+    fn hostTarget() -> Target {
+      return Target.forId(TargetId.Aarch64UnknownLinuxGnu)
+    }
+  } else {
+    fn hostTarget() -> Target {
+      return Target.forId(TargetId.X8664UnknownLinuxGnu)
+    }
+  }
+}
+
 /// As [`compile`], with an optional override for the `mtime`/`ctime` publish cutoff (seconds since
 /// epoch) used by unit tests to exercise settled publishing without wall-clock sleeps.
 pub effect fn compileWithPublishCutoff(
@@ -1581,6 +1791,44 @@ pub effect fn compileWithPublishCutoff(
 ) -> NativeBuild
   ! FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError
   ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
+  let pathVar = match move run HostInput.variableNamed("PATH") {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => Bytes.make()
+  }
+  let silkC = SilkCConfig {
+    target: hostTarget(),
+    wantFragments: false,
+    exeDir: Bytes.make(),
+    tools: CcTools { clang: run Bytes.copy(Path.rawBytes(clang)), pathEnv: move pathVar },
+  }
+  return run compileForBuild(
+    inputs,
+    cache,
+    Option<&Path>.some(clang),
+    identity,
+    base,
+    sharedStore,
+    roots,
+    &silkC,
+    publishCutoffOverride,
+  )
+}
+
+/// Full native compilation entry point supporting optional `clang` (omitted for pure Silk+C direct
+/// builds) and first-class C fragment output via `silkC.wantFragments`.
+pub effect fn compileForBuild(
+  inputs: &[NativeLinkInput],
+  cache: &Path,
+  clangOpt: Option<&Path>,
+  identity: &[u8],
+  base: &[Bytes],
+  sharedStore: bool,
+  roots: &[RootMapping],
+  silkC: &SilkCConfig,
+  publishCutoffOverride: Option<i64>,
+) -> NativeBuild
+  ! FileError | ProcessError | HostInputError | InvalidNativeLinkInput | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut HostInput | &mut Allocator {
   run FileSystem.createDirectoriesRecursively(cache)
   let mappings = if sharedStore {
     run prepareMappings(roots)
@@ -1589,8 +1837,12 @@ pub effect fn compileWithPublishCutoff(
   }
   let mappingSlice = List<CanonicalMapping>.asSlice(&mappings)
 
+  let clangRawBytes: &[u8] = match clangOpt {
+    Option<&Path>.Some { value } => Path.rawBytes(value)
+    Option<&Path>.None => b""
+  }
   let mut sharedAbs = run Bytes.copy(b"silk-native-2\n")
-  run Bytes.append(&mut sharedAbs, Path.rawBytes(clang))
+  run Bytes.append(&mut sharedAbs, clangRawBytes)
   run Bytes.append(&mut sharedAbs, b"\n")
   run Bytes.append(&mut sharedAbs, identity)
   let mut sharedRel = run Bytes.copy(b"silk-native-2-rel\n")
@@ -1605,6 +1857,7 @@ pub effect fn compileWithPublishCutoff(
   }
 
   let mut linked = List<NativeLinkInput>.make()
+  let mut fragments = Bytes.make()
   let mut kept = List<Bytes>.make()
   let mut diagnostics = Bytes.make()
   let mut headerDigests = ContentHash.stream()
@@ -1612,7 +1865,7 @@ pub effect fn compileWithPublishCutoff(
   at = usize.ZERO
   while at < inputs.length {
     match &inputs[at] {
-      NativeLinkInput.Sources { language, files, flags, include, entry } => {
+      NativeLinkInput.Sources { language, compiler, files, flags, include, entry } => {
         let mut expanded = List<Path>.make()
         let declared = List<Path>.asSlice(&files)
         let mut file = usize.ZERO
@@ -1623,6 +1876,103 @@ pub effect fn compileWithPublishCutoff(
 
         let directories = List<Path>.asSlice(&include)
         let written = List<Bytes>.asSlice(&flags)
+        let sources = List<Path>.asSlice(&expanded)
+
+        if usesSilkC(language, compiler) {
+          let mut silkKeyBase = run Bytes.copy(b"silk-cc-v2\n")
+          run Bytes.append(&mut silkKeyBase, identity)
+          run Bytes.append(&mut silkKeyBase, b"\n")
+          run Bytes.append(&mut silkKeyBase, Target.name(&silkC.target))
+          run Bytes.append(&mut silkKeyBase, if silkC.wantFragments { b"\nfrag" } else { b"\nobj" })
+          let mut bi = usize.ZERO
+          while bi < base.length {
+            run Bytes.append(&mut silkKeyBase, b"\n")
+            run Bytes.append(&mut silkKeyBase, Bytes.asSlice(&base[bi]))
+            bi = bi + usize.ONE
+          }
+          let mut di = usize.ZERO
+          while di < directories.length {
+            run Bytes.append(&mut silkKeyBase, b"\n-I ")
+            run appendKeyPath(&mut silkKeyBase, Path.rawBytes(&directories[di]), mappingSlice)
+            di = di + usize.ONE
+          }
+          let mut fi = usize.ZERO
+          while fi < written.length {
+            run Bytes.append(&mut silkKeyBase, b"\n")
+            run Bytes.append(&mut silkKeyBase, Bytes.asSlice(&written[fi]))
+            fi = fi + usize.ONE
+          }
+
+          let mut source = usize.ZERO
+          while source < sources.length {
+            let contents = match move run readOptional(&sources[source]) {
+              Option<Bytes>.Some { value } => move value
+              Option<Bytes>.None => {
+                let mut rule = run Bytes.copy(b"cannot read the source file ")
+                run Bytes.append(&mut rule, Path.rawBytes(&sources[source]))
+                run refuse(&entry, Bytes.asSlice(&rule))
+              }
+            }
+            let mut stream = ContentHash.stream()
+            ContentHash.append(&mut stream, Bytes.asSlice(&silkKeyBase))
+            ContentHash.append(&mut stream, b"\n")
+            let mut keyPath = Bytes.make()
+            run appendKeyPath(&mut keyPath, Path.rawBytes(&sources[source]), mappingSlice)
+            ContentHash.append(&mut stream, keyPath.asSlice())
+            ContentHash.append(&mut stream, b"\n")
+            ContentHash.append(&mut stream, Bytes.asSlice(&contents))
+            let name = run hexOf(ContentHash.finish(move stream))
+            let mut artName = run Bytes.copy(Bytes.asSlice(&name))
+            run Bytes.append(&mut artName, if silkC.wantFragments { b".frag" } else { b".o" })
+            // The shared store keeps the object and its header record in a shard, as Clang's
+            // objects and manifests are; a project's own cache keeps them flat.
+            let mut recName = run Bytes.copy(Bytes.asSlice(&name))
+            run Bytes.append(&mut recName, if sharedStore { b".manifest" } else { b".headers" })
+            let artifact = if sharedStore {
+              run CacheLayout.shardedPath(cache, Bytes.asSlice(&artName))
+            } else {
+              run Path.joinBytes(cache, Bytes.asSlice(&artName))
+            }
+            let record = if sharedStore {
+              run CacheLayout.shardedPath(cache, Bytes.asSlice(&recName))
+            } else {
+              run Path.joinBytes(cache, Bytes.asSlice(&recName))
+            }
+            let status = run compileOneSilkC(
+              silkC,
+              cache,
+              base,
+              directories,
+              written,
+              &sources[source],
+              &artifact,
+              &record,
+              silkC.wantFragments,
+              mappingSlice,
+              &mut diagnostics,
+              &mut headerDigests,
+              &mut fragments,
+            )
+            if status != 0 {
+              return NativeBuild.Failed { diagnostics: move diagnostics }
+            }
+            run List<Bytes>.append(&mut kept, move name)
+            if !silkC.wantFragments {
+              run List<NativeLinkInput>.append(&mut linked, run NativeLinkInputs.compiledObject(move artifact, &sources[source]))
+            }
+            source = source + usize.ONE
+          }
+          at = at + usize.ONE
+          continue
+        }
+
+        let clang = match clangOpt {
+          Option<&Path>.Some { value } => value
+          Option<&Path>.None => {
+            run Bytes.append(&mut diagnostics, b"silk: compiling C++/ObjC or explicit Clang C sources requires Clang\n")
+            return NativeBuild.Failed { diagnostics: move diagnostics }
+          }
+        }
         let debugRequested = hasDebugFlag(written) || hasDebugFlag(base)
 
         let mut includeCanonical = List<Bytes>.make()
@@ -1666,7 +2016,6 @@ pub effect fn compileWithPublishCutoff(
           flag = flag + usize.ONE
         }
 
-        let sources = List<Path>.asSlice(&expanded)
         let mut source = usize.ZERO
         while source < sources.length {
           let contents = match move run readOptional(&sources[source]) {
@@ -1781,6 +2130,7 @@ pub effect fn compileWithPublishCutoff(
   }
   return NativeBuild.Linked {
     inputs: move linked,
+    fragments: move fragments,
     diagnostics: move diagnostics,
     headers: ContentHash.finish(move headerDigests),
     temporary: move temporary,
@@ -1840,7 +2190,7 @@ pub effect fn readInputs(inputs: &[NativeLinkInput]) -> ()
   let mut at = usize.ZERO
   while at < inputs.length {
     match &inputs[at] {
-      NativeLinkInput.Sources { language: _, files, flags: _, include, entry } => {
+      NativeLinkInput.Sources { language: _, compiler: _, files, flags: _, include, entry } => {
         let written = List<Path>.asSlice(&files)
         let mut file = usize.ZERO
         while file < written.length {

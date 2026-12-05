@@ -1,0 +1,558 @@
+//! The LLVM code generation path of `silk cc` (§6.3, §5, §7 M6).
+//!
+//! # When to use
+//! `c.Driver` routes `-O1`..`-Oz` builds, every target the direct backend does not cover
+//! (`x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and Wasm), and
+//! `--backend=llvm` here: [`emitUnitFragment`] turns one compiled unit's inlined SSA functions and
+//! data objects into an `SLKF` bitcode fragment through `SsaLlvm`, [`compileModule`] merges
+//! fragments into one bitcode module (`Bitcode.compile`) and has the bundled Clang optimize and
+//! code-generate it into an object, and [`thinLink`] links ThinLTO bitcode objects.
+//!
+//! # Details
+//! - Objects are cached by `driver.CodegenCache.wholeObject`: an object is named by a digest of the
+//!   Clang that compiled it, its target and flags, and the module's bitcode digest, so an unchanged
+//!   unit links its cached object without running Clang again.
+//! - Each unit is its own codegen unit by default (`CcLto.None`); `-flto` merges every unit into one
+//!   whole-program module before optimization; `-flto=thin` emits ThinLTO bitcode objects that
+//!   [`thinLink`] links through Clang and LLD.
+//! - WASI units that call `setjmp`/`longjmp` compile with LLVM's Wasm SjLj lowering
+//!   (`-mllvm -wasm-enable-sjlj`), which links against wasi-libc's `libsetjmp`.
+
+import backend.Bitcode
+import backend.Bitcode { DebugFunction, DebugInfo, MarkedFunction, Module as BitcodeModule, SiteOrigin }
+import backend.SsaData { DataObject, Lowered, LoweredFunction }
+import backend.SsaLlvm
+import backend.SsaLlvm { EmitOptions, Unsupported as LlvmUnsupported }
+import c.Options { CcLto, CcOptLevel }
+import driver.CodegenCache
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, Exited, ProcessError, ProcessOutcome, ProcessRequest, Signaled }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.text.string { String }
+import silk.platform.windows.path { WindowsPath }
+
+/// Host tools the LLVM backend invokes.
+pub struct CcTools {
+  /// Absolute path of the Clang executable, or empty when none was found.
+  pub clang: Bytes,
+  /// `PATH` forwarded to Clang so it finds its linkers (`ld64.lld`, `wasm-ld`, `lld-link`).
+  pub pathEnv: Bytes,
+}
+
+impl CcTools {
+  /// No tools: the LLVM backend reports that no Clang is available.
+  pub fn none() -> CcTools {
+    return CcTools { clang: Bytes.make(), pathEnv: Bytes.make() }
+  }
+
+  /// Whether a Clang executable was found.
+  pub fn hasClang(self: &Self) -> bool {
+    return Bytes.length(&self.clang) > usize.ZERO
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+/// The Clang `-target` triple for `target` (Apple triples carry the deployment version the
+/// direct linker records, so Clang never warns that an object is newer than the image).
+pub fn clangTriple(target: &CTarget) -> &'static [u8] {
+  return match target.id() {
+    Id.Aarch64AppleDarwin => b"arm64-apple-macosx14.0.0"
+    Id.X8664AppleDarwin => b"x86_64-apple-macosx14.0.0"
+    Id.X8664UnknownLinuxGnu => b"x86_64-unknown-linux-gnu"
+    Id.Aarch64UnknownLinuxGnu => b"aarch64-unknown-linux-gnu"
+    Id.X8664PcWindowsMsvc => b"x86_64-pc-windows-msvc"
+    Id.Wasm32UnknownUnknown => b"wasm32-unknown-unknown"
+    Id.Wasm32Wasip1 => b"wasm32-wasip1"
+    Id.Wasm32Wasip2 => b"wasm32-wasip2"
+    Id.Wasm64UnknownUnknown => b"wasm64-unknown-unknown"
+  }
+}
+
+/// Whether `target` is a WebAssembly target.
+pub fn isWasm(target: &CTarget) -> bool {
+  let tid = target.id()
+  return tid == Id.Wasm32UnknownUnknown || tid == Id.Wasm32Wasip1 || tid == Id.Wasm32Wasip2
+    || tid == Id.Wasm64UnknownUnknown
+}
+
+/// Whether `target` is a WASI target (hosted Wasm with wasi-libc).
+pub fn isWasi(target: &CTarget) -> bool {
+  let tid = target.id()
+  return tid == Id.Wasm32Wasip1 || tid == Id.Wasm32Wasip2
+}
+
+/// Whether the direct backend can generate code for `target`.
+pub fn isDirectTarget(target: &CTarget) -> bool {
+  let tid = target.id()
+  return tid == Id.Aarch64AppleDarwin || tid == Id.X8664UnknownLinuxGnu
+}
+
+/// The Clang optimization flag for `level`.
+pub fn optFlag(level: CcOptLevel) -> &'static [u8] {
+  return match level {
+    CcOptLevel.O0 => b"-O0"
+    CcOptLevel.O1 => b"-O1"
+    CcOptLevel.O2 => b"-O2"
+    CcOptLevel.O3 => b"-O3"
+    CcOptLevel.Os => b"-Os"
+    CcOptLevel.Oz => b"-Oz"
+    CcOptLevel.Og => b"-Og"
+  }
+}
+
+fn ssaCallsAny(functions: &[LoweredFunction], names: &[&[u8]]) -> bool {
+  let mut fi = usize.ZERO
+  while fi < functions.length {
+    let f = &functions[fi].function
+    let count = f.symbolCount()
+    let mut si = usize.ZERO
+    while si < count {
+      let sym = f.symbolName(si)
+      let mut ni = usize.ZERO
+      while ni < names.length {
+        if sameBytes(sym, names[ni]) { return true }
+        ni = ni + usize.ONE
+      }
+      si = si + usize.ONE
+    }
+    fi = fi + usize.ONE
+  }
+  return false
+}
+
+/// Whether `functions` call `setjmp`/`longjmp` (selecting Wasm SjLj lowering on WASI).
+pub fn usesSetjmp(functions: &[LoweredFunction]) -> bool {
+  let names: [&[u8]; 6] = [b"setjmp", b"_setjmp", b"sigsetjmp", b"longjmp", b"_longjmp", b"siglongjmp"]
+  return ssaCallsAny(functions, &names)
+}
+
+/// Whether `functions` reference any symbol in `names` (runtime helper demand on the LLVM path).
+pub fn referencesAny(functions: &[LoweredFunction], names: &[&[u8]]) -> bool {
+  return ssaCallsAny(functions, names)
+}
+
+/// Emits one unit's inlined SSA `functions` and data `objects` as an `SLKF` bitcode fragment.
+///
+/// `unitPrefix` (for example `__cc0_`) qualifies the unit's internal symbols when several units
+/// merge into one whole-program module (`-flto`); it is empty for a unit compiled on its own.
+/// `lines` (`-g`) gives the functions' places line markers, their files counted from it
+/// (`SsaLlvm.EmitOptions.lines`).
+pub effect fn emitUnitFragment(
+  functions: List<LoweredFunction>,
+  objects: List<DataObject>,
+  target: &CTarget,
+  unitPrefix: &[u8],
+  sourceName: &[u8],
+  lines: Option<u64>,
+) -> Result<Bytes, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let unit = Lowered { functions: move functions, objects: move objects, weakObjects: List<Bytes>.make() }
+  let mut options = EmitOptions.plain()
+  options.unitPrefix = run Bytes.copy(unitPrefix)
+  options.sourceFilename = run Bytes.copy(sourceName)
+  if let Option<u64>.Some { value: fileBase } = lines {
+    options.lines = true
+    options.fileBase = fileBase
+  }
+  // Wasm's SelectionDAG lacks constrained FP lowering (`SsaLlvm.EmitOptions.allowStrictFloat`).
+  options.allowStrictFloat = !isWasm(target)
+  options.noStringBuiltins = target.id() == Id.X8664PcWindowsMsvc
+  let addressBits = u32.toUsize(target.pointerLayout().size) * 8
+  return match move run Effect.result(SsaLlvm.emitUnitFragment(&unit, addressBits, &options)) {
+    Result<Bytes, LlvmUnsupported | OutOfMemoryError>.Success { value } => Result<Bytes, Bytes>.succeed(move value)
+    Result<Bytes, LlvmUnsupported | OutOfMemoryError>.Failure { error } => match move error {
+      LlvmUnsupported u => {
+        let mut msg = run Bytes.copy(b"LLVM emission unsupported: ")
+        run Bytes.append(&mut msg, String.utf8Bytes(u.reason))
+        Result<Bytes, Bytes>.failResult(move msg)
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn appendI32(out: &mut Bytes, v: i32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut n = v
+  if n < 0 {
+    run Bytes.append(&mut out.*, b"-")
+    n = 0 - n
+  }
+  let mut digits: [u8; 12] = [0; 12]
+  let mut count = usize.ZERO
+  while true {
+    digits[count] = i32.toU8(48 + (n % 10))
+    count = count + usize.ONE
+    n = n / 10
+    if n == 0 { break }
+  }
+  while count > usize.ZERO {
+    count = count - usize.ONE
+    let one: [u8; 1] = [digits[count]]
+    run Bytes.append(&mut out.*, &one)
+  }
+  return ()
+}
+
+fn clangDir(path: &[u8]) -> &[u8] {
+  let mut slash = usize.MAX
+  let mut i = usize.ZERO
+  while i < path.length {
+    if path[i] == 47 { slash = i }
+    i = i + usize.ONE
+  }
+  if slash == usize.MAX { return b"" }
+  if slash == usize.ZERO { return b"/" }
+  return Slice.view<u8>(path, usize.ZERO, slash)
+}
+
+fn startsWith(s: &[u8], prefix: &[u8]) -> bool {
+  if s.length < prefix.length { return false }
+  let mut i = usize.ZERO
+  while i < prefix.length {
+    if s[i] != prefix[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+// Appends `path` in the spelling Clang accepts: Windows takes a native name, not `/C:/...`.
+effect fn addPathArgument(req: &mut ProcessRequest, path: &Path) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    let native = run WindowsPath.toNativeBytes(path)
+    return run ChildProcess.addArgumentBytes(&mut req.*, Bytes.asSlice(&native))
+  } else {
+    return run ChildProcess.addArgumentBytes(&mut req.*, Path.rawBytes(path))
+  }
+}
+
+effect fn toolRequest(tools: &CcTools) -> ProcessRequest
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let clangBytes = Bytes.asSlice(&tools.clang)
+  let clang = run Path.fromBytes(clangBytes)
+  let mut req = run ChildProcess.request(&clang)
+  let cDir = clangDir(clangBytes)
+  let mut effectivePath = Bytes.make()
+  if cDir.length > usize.ZERO {
+    run Bytes.append(&mut effectivePath, cDir)
+  }
+  if startsWith(clangBytes, b"/opt/homebrew/") {
+    if Bytes.length(&effectivePath) > usize.ZERO { run Bytes.append(&mut effectivePath, b":") }
+    run Bytes.append(&mut effectivePath, b"/opt/homebrew/opt/lld/bin")
+  }
+  if Bytes.length(&tools.pathEnv) > usize.ZERO {
+    if Bytes.length(&effectivePath) > usize.ZERO { run Bytes.append(&mut effectivePath, b":") }
+    run Bytes.append(&mut effectivePath, Bytes.asSlice(&tools.pathEnv))
+  }
+  if Bytes.length(&effectivePath) > usize.ZERO {
+    run ChildProcess.setVariableBytes(&mut req, b"PATH", Bytes.asSlice(&effectivePath))
+  }
+  return move req
+}
+
+effect fn runTool(req: &ProcessRequest, what: &[u8]) -> Result<(), Bytes>
+  ! OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  return match move run Effect.result(ChildProcess.submit(req)) {
+    Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Success { value: outcome } => {
+      let code = Option<i32>.unwrapOr(ChildProcess.exitCode(&outcome), -1)
+      if code == 0 {
+        Result<(), Bytes>.succeed(())
+      } else {
+        let mut msg = run Bytes.copy(what)
+        run Bytes.append(&mut msg, b" failed (exit ")
+        run appendI32(&mut msg, code)
+        run Bytes.append(&mut msg, b")")
+        let errText = match &outcome.value {
+          Exited exited => Bytes.asSlice(&exited.errors)
+          Signaled signaled => Bytes.asSlice(&signaled.errors)
+        }
+        if errText.length > usize.ZERO {
+          run Bytes.append(&mut msg, b":\n")
+          run Bytes.append(&mut msg, errText)
+        }
+        Result<(), Bytes>.failResult(move msg)
+      }
+    }
+    Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      ProcessError _ => {
+        let mut msg = run Bytes.copy(what)
+        run Bytes.append(&mut msg, b" could not be started")
+        Result<(), Bytes>.failResult(move msg)
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+/// One `compileModule` request: the target, optimization level, and LTO mode a module compiles
+/// with, plus whether it needs Wasm SjLj lowering.
+pub struct ModuleOptions {
+  pub optLevel: CcOptLevel,
+  pub lto: CcLto,
+  pub wasmSjlj: bool,
+}
+
+impl Copy for ModuleOptions {}
+
+fn ltoTag(lto: CcLto) -> &'static [u8] {
+  return match lto {
+    CcLto.None => b"none"
+    CcLto.Thin => b"thin"
+    CcLto.Full => b"full"
+  }
+}
+
+/// The line-table debug information (`Bitcode.DebugInfo`) of the functions in `fragments` that
+/// have line markers (`emitUnitFragment` with `lines`): each one's file is its first marker's
+/// position, into `files`. Empty when no function has a marker.
+pub effect fn debugInfo(fragments: &[u8], files: &[Bytes], directory: &[u8], optimized: bool) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut module = BitcodeModule.make()
+  run module.mergeAll(fragments)
+  let marked = run module.markedFunctions()
+  let listed = List<MarkedFunction>.asSlice(&marked)
+  if listed.length == usize.ZERO { return Bytes.make() }
+  let mut functions = List<DebugFunction>.make()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if listed[at].position < usize.toU64(files.length) {
+      run List<DebugFunction>.append(
+        &mut functions,
+        DebugFunction {
+          symbol: run Bytes.copy(Bytes.asSlice(&listed[at].symbol)),
+          name: run Bytes.copy(Bytes.asSlice(&listed[at].symbol)),
+          file: u64.toUsize(listed[at].position),
+          line: listed[at].line,
+          origin: 0,
+        },
+      )
+    }
+    at = at + usize.ONE
+  }
+  let mut paths = List<Bytes>.make()
+  at = usize.ZERO
+  while at < files.length {
+    run List<Bytes>.append(&mut paths, run Bytes.copy(Bytes.asSlice(&files[at])))
+    at = at + usize.ONE
+  }
+  let info = DebugInfo {
+    producer: run Bytes.copy(b"silk cc"),
+    directory: run Bytes.copy(directory),
+    optimized: optimized,
+    files: move paths,
+    functions: move functions,
+    sites: List<SiteOrigin>.make(),
+  }
+  return run info.encode()
+}
+
+/// Merges `fragments` into one bitcode module (`Bitcode.compile`) and compiles it with Clang into
+/// an object in `cacheDir`, returning the object's path. An object already cached for the same
+/// Clang, target, flags and bitcode is returned without running Clang (`CodegenCache`). A
+/// non-empty `debug` (`debugInfo`) adds its line table to the module.
+pub effect fn compileModule(
+  tools: &CcTools,
+  fragments: &[u8],
+  debug: &[u8],
+  target: &CTarget,
+  options: ModuleOptions,
+  cacheDir: &Path,
+) -> Result<Path, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  if !tools.hasClang() {
+    return Result<Path, Bytes>.failResult(
+      run Bytes.copy(b"no Clang found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"),
+    )
+  }
+  let bitcode = if debug.length > usize.ZERO {
+    run Bitcode.compileDebug(fragments, debug)
+  } else {
+    run Bitcode.compile(fragments)
+  }
+  let triple = clangTriple(target)
+  let mut identity = run Bytes.copy(Bytes.asSlice(&tools.clang))
+  run Bytes.append(&mut identity, b"\x00c-llvm-v1\x00")
+  run Bytes.append(&mut identity, triple)
+  run Bytes.append(&mut identity, b"\x00")
+  run Bytes.append(&mut identity, optFlag(options.optLevel))
+  run Bytes.append(&mut identity, b"\x00lto=")
+  run Bytes.append(&mut identity, ltoTag(options.lto))
+  run Bytes.append(&mut identity, if options.wasmSjlj { b"\x00sjlj" } else { b"\x00" })
+  let digest = ContentHash.of(Bytes.asSlice(&bitcode))
+  let objRes = run Effect.result(CodegenCache.wholeObject(cacheDir, Bytes.asSlice(&identity), digest, false))
+  let object = match move objRes {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"cannot create the LLVM object cache directory")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if let Result<bool, FileError>.Success { value: cached } = move run Effect.result(FileSystem.exists(&object)) {
+    if cached {
+      return Result<Path, Bytes>.succeed(move object)
+    }
+  }
+  let mut bcName = run Bytes.copy(Path.rawBytes(&object))
+  run Bytes.append(&mut bcName, b".bc")
+  let bcPath = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&bcName))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM cache path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if let Result<(), FileError>.Failure { .. } = move run Effect.result(FileSystem.writeFile(&bcPath, Bytes.asSlice(&bitcode))) {
+    return Result<Path, Bytes>.failResult(run Bytes.copy(b"cannot write LLVM bitcode"))
+  }
+  let pending = match move run Effect.result(CodegenCache.pending(&object, b"")) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let mut req = match move run Effect.result(toolRequest(tools)) {
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid Clang path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-x")
+  run ChildProcess.addArgument(&mut req, "ir")
+  run ChildProcess.addArgument(&mut req, "-c")
+  run ChildProcess.addArgumentBytes(&mut req, optFlag(options.optLevel))
+  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
+  run ChildProcess.addArgument(&mut req, "-target")
+  run ChildProcess.addArgumentBytes(&mut req, triple)
+  if options.lto == CcLto.Thin {
+    run ChildProcess.addArgument(&mut req, "-flto=thin")
+  }
+  if options.wasmSjlj {
+    run ChildProcess.addArgument(&mut req, "-mexception-handling")
+    run ChildProcess.addArgument(&mut req, "-mllvm")
+    run ChildProcess.addArgument(&mut req, "-wasm-enable-sjlj")
+  }
+  match move run Effect.result(addPathArgument(&mut req, &bcPath)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM bitcode path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  match move run Effect.result(addPathArgument(&mut req, &pending)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let ran = run runTool(&req, b"clang -x ir -c")
+  drop run Effect.result(FileSystem.removeFile(&bcPath))
+  if let Result<(), Bytes>.Failure { error } = move ran {
+    return Result<Path, Bytes>.failResult(move error)
+  }
+  let published = match move run Effect.result(CodegenCache.publish(&object, b"", false)) {
+    Result<bool, FileError | OutOfMemoryError>.Success { value } => value
+    Result<bool, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => false
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if !published {
+    return Result<Path, Bytes>.failResult(run Bytes.copy(b"cannot publish the compiled LLVM object"))
+  }
+  return Result<Path, Bytes>.succeed(move object)
+}
+
+/// Links ThinLTO bitcode `objects` (plus native `extraArgs` such as `-L`/`-l`) into `output`
+/// through Clang and LLD (`-flto=thin -fuse-ld=lld`); `sdkRoot` is the macOS SDK for Apple targets.
+pub effect fn thinLink(
+  tools: &CcTools,
+  objects: &[Path],
+  extraArgs: &[Bytes],
+  target: &CTarget,
+  optLevel: CcOptLevel,
+  sdkRoot: &[u8],
+  output: &[u8],
+) -> Result<(), Bytes>
+  ! OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  if !tools.hasClang() {
+    return Result<(), Bytes>.failResult(run Bytes.copy(b"no Clang found for the ThinLTO link"))
+  }
+  let mut req = match move run Effect.result(toolRequest(tools)) {
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid Clang path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-target")
+  run ChildProcess.addArgumentBytes(&mut req, clangTriple(target))
+  run ChildProcess.addArgument(&mut req, "-flto=thin")
+  run ChildProcess.addArgument(&mut req, "-fuse-ld=lld")
+  run ChildProcess.addArgumentBytes(&mut req, optFlag(optLevel))
+  if sdkRoot.length > usize.ZERO {
+    run ChildProcess.addArgument(&mut req, "-isysroot")
+    run ChildProcess.addArgumentBytes(&mut req, sdkRoot)
+    let mut syslib = run Bytes.copy(b"-Wl,-syslibroot,")
+    run Bytes.append(&mut syslib, sdkRoot)
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&syslib))
+    let mut libDir = run Bytes.copy(b"-L")
+    run Bytes.append(&mut libDir, sdkRoot)
+    run Bytes.append(&mut libDir, b"/usr/lib")
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&libDir))
+  }
+  let mut i = usize.ZERO
+  while i < objects.length {
+    match move run Effect.result(addPathArgument(&mut req, &objects[i])) {
+      Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid ThinLTO object path")) }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < extraArgs.length {
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&extraArgs[i]))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, output)
+  return run runTool(&req, b"clang -flto=thin link")
+}

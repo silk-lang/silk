@@ -1,0 +1,821 @@
+//! M1 Gate (upgraded from M0 Spike 1): proves Silk's neutralized backend pipeline
+//! (`CAbiClassifier` -> `SsaFunction` + `SsaData` -> `SsaPipeline` -> direct emitters ->
+//! `FragmentAssembly` -> `DirectLink`) is drivable from `compiler/src/c/` with zero MIR, HIR,
+//! parser, lexer, or Silk-type `semantic.*` imports.
+
+import backend.AArch64Emit
+import backend.AArch64Object {
+  Fragment as AArch64Fragment,
+  Function as AArch64Function,
+  Object as AArch64DataObject,
+  Pointer as AArch64Pointer,
+  Unsupported as AArch64Unsupported,
+}
+import backend.CAbiClassifier
+import backend.CAbiClassifier {Classification, Extension, Passing, Shape}
+import backend.FragmentAssembly
+import backend.FragmentAssembly {AssemblyOptions, FragmentInput}
+import backend.SsaData {DataObject, DataPointer}
+import backend.SsaFunction {
+  AbiExtension,
+  Binary,
+  CallingConvention,
+  Kind,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+}
+import backend.SsaPipeline
+import backend.SsaPipeline {Level, Skipped}
+import backend.SsaVerification
+import backend.SsaVerification {Violation}
+import backend.WasmEmission
+import backend.WasmObject {
+  Fragment as WasmFragment,
+  Function as WasmFunction,
+  Object as WasmDataObject,
+  Pointer as WasmPointer,
+  Unsupported as WasmUnsupported,
+}
+import backend.X86Emit
+import backend.X86Object {
+  Fragment as X86Fragment,
+  Function as X86Function,
+  Object as X86DataObject,
+  Pointer as X86Pointer,
+  Unsupported as X86Unsupported,
+}
+import driver.DirectLink
+import driver.DirectLink {DirectLinkError, DirectLinkOptions}
+import driver.ElfInput
+import driver.ElfInput {InputUnit, LinkError as ElfLinkError}
+import driver.HostRename
+import semantic.Target {Id as TargetId, Target}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.core.effect {Effect}
+import silk.core.option {Option}
+import silk.core.result {Result}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.child_process {ChildProcess, ProcessError}
+import silk.system.child_process_native {OsChildProcess}
+import silk.system.filesystem {FileError, FileSystem, Path}
+import silk.system.filesystem_native {OsFileSystem}
+import silk.testing.testing {AssertionError, Testing}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn readU16Le(b: &[u8], at: usize) -> u64 {
+  return u8.toU64(b[at]) | u64.shiftLeft(u8.toU64(b[at + 1]), 8)
+}
+
+fn readU32Le(b: &[u8], at: usize) -> u64 {
+  return u8.toU64(b[at])
+    | u64.shiftLeft(u8.toU64(b[at + 1]), 8)
+    | u64.shiftLeft(u8.toU64(b[at + 2]), 16)
+    | u64.shiftLeft(u8.toU64(b[at + 3]), 24)
+}
+
+fn readU64Le(b: &[u8], at: usize) -> u64 {
+  return readU32Le(b, at) | u64.shiftLeft(readU32Le(b, at + 4), 32)
+}
+
+fn toSsaExtension(ext: Extension) -> AbiExtension {
+  return match ext {
+    Extension.None => AbiExtension.None
+    Extension.Signed => AbiExtension.Signed
+    Extension.Unsigned => AbiExtension.Unsigned
+  }
+}
+
+fn toParameterAbi(classified: &Classification) -> ParameterAbi {
+  return ParameterAbi {
+    extension: toSsaExtension(classified.extension),
+    byvalSize: if classified.byval { usize.toU64(classified.size) } else { 0 },
+    byvalAlignment: if classified.byval { classified.alignment } else { usize.ZERO },
+    sret: false,
+    groupRemaining: 0,
+    stackAlignment: classified.stackAlignment,
+  }
+}
+
+struct ClassifiedComputeAbi {
+  resultExtension: AbiExtension,
+  paramAbis: List<ParameterAbi>,
+}
+
+// Classifies `c_compute(int32_t n, int32_t *seedPtr) -> int32_t` through the neutral CAbiClassifier.
+effect fn classifyCompute(target: &Target) -> ClassifiedComputeAbi
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let ptrBytes = u32.toUsize(target.pointerBits()) / 8
+  let i32Shape = Shape.integer(4, 4, 32, true)
+  let ptrShape = Shape.pointer(ptrBytes)
+
+  let nClass = match move run CAbiClassifier.classify(&i32Shape, target, false) {
+    Option<Classification>.Some {value} => move value
+    Option<Classification>.None => {
+      run Testing.expect(false, "CAbiClassifier classifies i32 parameter")
+      return ClassifiedComputeAbi {resultExtension: AbiExtension.None, paramAbis: List<ParameterAbi>.make()}
+    }
+  }
+  let ptrClass = match move run CAbiClassifier.classify(&ptrShape, target, false) {
+    Option<Classification>.Some {value} => move value
+    Option<Classification>.None => {
+      run Testing.expect(false, "CAbiClassifier classifies pointer parameter")
+      return ClassifiedComputeAbi {resultExtension: AbiExtension.None, paramAbis: List<ParameterAbi>.make()}
+    }
+  }
+  let retClass = match move run CAbiClassifier.classify(&i32Shape, target, true) {
+    Option<Classification>.Some {value} => move value
+    Option<Classification>.None => {
+      run Testing.expect(false, "CAbiClassifier classifies i32 return")
+      return ClassifiedComputeAbi {resultExtension: AbiExtension.None, paramAbis: List<ParameterAbi>.make()}
+    }
+  }
+
+  let mut params = List<Classification>.make()
+  run List<Classification>.append(&mut params, move nClass)
+  run List<Classification>.append(&mut params, move ptrClass)
+  CAbiClassifier.assignArguments(&mut params, &retClass, target)
+
+  let listed = List<Classification>.asSlice(&params)
+  run Testing.expect(
+    listed[0].passing == Passing.Direct && listed[1].passing == Passing.Direct && retClass.passing == Passing.Direct,
+    "CAbiClassifier classifies c_compute(i32, *i32) -> i32 as Direct on target",
+  )
+
+  let mut paramAbis = List<ParameterAbi>.make()
+  run List<ParameterAbi>.append(&mut paramAbis, toParameterAbi(&listed[0]))
+  run List<ParameterAbi>.append(&mut paramAbis, toParameterAbi(&listed[1]))
+  return ClassifiedComputeAbi {
+    resultExtension: toSsaExtension(retClass.extension),
+    paramAbis: move paramAbis,
+  }
+}
+
+// Classifies `main(void) -> int32_t` through the neutral CAbiClassifier.
+effect fn classifyMainResult(target: &Target) -> AbiExtension
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let i32Shape = Shape.integer(4, 4, 32, true)
+  let retClass = match move run CAbiClassifier.classify(&i32Shape, target, true) {
+    Option<Classification>.Some {value} => move value
+    Option<Classification>.None => {
+      run Testing.expect(false, "CAbiClassifier classifies main() -> i32")
+      return AbiExtension.None
+    }
+  }
+  run Testing.expect(retClass.passing == Passing.Direct, "main() -> i32 is Direct")
+  return toSsaExtension(retClass.extension)
+}
+
+// Builds `c_compute(n: i32, seedPtr: *i32) -> i32` purely in SSA using neutral CAbiClassifier output:
+//   - sums 1..=n in a block-parameter loop (for n=8: 36)
+//   - round-trips the loop sum through a stack slot at offset 4
+//   - assigns a builder variable across a branch on `(n & 1) == 0` (-1 if even, +1 if odd)
+//   - loads `*seedPtr` (7) and returns `sum + *seedPtr + adj` (= 36 + 7 - 1 = 42).
+effect fn buildCompute(addressBits: usize, abi: &ClassifiedComputeAbi) -> SsaFunction
+! OutOfMemoryError ? &mut Allocator {
+  let i32K = Kind.integer(32)
+  let ptrK = Kind.address(addressBits)
+
+  let mut f = run SsaFunction.make(b"c_compute", addressBits)
+  f.setCallingConvention(CallingConvention.C, false, abi.resultExtension)
+  let n = run f.argument(i32K)
+  let seedPtr = run f.argument(ptrK)
+  f.setResult(i32K)
+
+  let entry = run f.newBlock()
+  let header = run f.newBlock()
+  let body = run f.newBlock()
+  let afterLoop = run f.newBlock()
+  let evenBlk = run f.newBlock()
+  let oddBlk = run f.newBlock()
+  let joinBlk = run f.newBlock()
+
+  let idx = run f.addParameter(header, i32K)
+  let acc = run f.addParameter(header, i32K)
+
+  f.startBlock(entry)
+  let zero = run f.integer(32, 0)
+  let one = run f.integer(32, 1)
+  let negOne = run f.integer(32, 0xFFFFFFFF)
+  let cell = run f.slotOf(8, 4)
+  let adj = run f.variable(i32K)
+  let initArgs = [zero, zero]
+  run f.jumpWith(header, &initArgs)
+
+  f.startBlock(header)
+  let more = run f.compare(Predicate.Slt, idx, n)
+  run f.branchIf(more, body, afterLoop)
+
+  f.startBlock(body)
+  let nextIdx = run f.binary(Binary.Add, idx, one)
+  let nextAcc = run f.binary(Binary.Add, acc, nextIdx)
+  let loopArgs = [nextIdx, nextAcc]
+  run f.jumpWith(header, &loopArgs)
+
+  f.startBlock(afterLoop)
+  run f.store(acc, cell, 4, 4)
+  let parity = run f.binary(Binary.And, n, one)
+  let isEven = run f.compare(Predicate.Eq, parity, zero)
+  run f.branchIf(isEven, evenBlk, oddBlk)
+
+  f.startBlock(evenBlk)
+  run f.assign(adj, negOne)
+  run f.jump(joinBlk)
+
+  f.startBlock(oddBlk)
+  run f.assign(adj, one)
+  run f.jump(joinBlk)
+
+  f.startBlock(joinBlk)
+  let reloaded = run f.load(i32K, cell, 4, 4)
+  let seed = run f.load(i32K, seedPtr, 0, 4)
+  let partial = run f.binary(Binary.Add, reloaded, seed)
+  let total = run f.binary(Binary.Add, partial, adj)
+  run f.ret(total)
+
+  run f.finish()
+  return move f
+}
+
+// Builds `main() -> i32` purely in SSA with C calling convention classified by CAbiClassifier:
+//   - loads the address of `g_seed` indirectly through relocated static pointer `g_seed_ptr`
+//   - calls `c_compute(8, seedPtr)` using the classified C ABI
+//   - returns the `i32` result (42).
+effect fn buildMain(
+  addressBits: usize,
+  mainRetExt: AbiExtension,
+  computeAbi: &ClassifiedComputeAbi,
+) -> SsaFunction ! OutOfMemoryError ? &mut Allocator {
+  let i32K = Kind.integer(32)
+  let ptrK = Kind.address(addressBits)
+  let ptrAlign = addressBits / 8
+
+  let mut f = run SsaFunction.make(b"main", addressBits)
+  f.setCallingConvention(CallingConvention.C, false, mainRetExt)
+  f.setResult(i32K)
+
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let ptrSlotAddr = run f.symbolAddress(b"g_seed_ptr", 0, false)
+  let seedPtr = run f.load(ptrK, ptrSlotAddr, 0, ptrAlign)
+  let eight = run f.integer(32, 8)
+  let cAbi = run f.addCallAbi(
+    CallingConvention.C,
+    computeAbi.resultExtension,
+    List<ParameterAbi>.asSlice(&computeAbi.paramAbis),
+  )
+  let callArgs = [eight, seedPtr]
+  let answer = run f.callWithAbi(b"c_compute", &callArgs, i32K, Kind.unit(), cAbi)
+  run f.ret(answer)
+
+  run f.finish()
+  return move f
+}
+
+effect fn verifyAndPrepare(
+  f: &mut SsaFunction,
+  level: Level,
+  packBytes: bool,
+) -> () ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let before = run SsaVerification.check(&f.*)
+  run Testing.expect(!Option<Violation>.isSome(&before), "hand-built SSA passes SsaVerification before SsaPipeline")
+  let skipped = Skipped.none()
+  run SsaPipeline.prepare(&mut f.*, level, &skipped, true, packBytes)
+  let after = run SsaVerification.check(&f.*)
+  run Testing.expect(!Option<Violation>.isSome(&after), "prepared SSA passes SsaVerification after SsaPipeline")
+}
+
+// Builds neutral `SsaData.DataObject` records for `g_seed = 7` and `g_seed_ptr = &g_seed`.
+effect fn buildSeedData(pointerBytes: usize) -> List<DataObject> ! OutOfMemoryError ? &mut Allocator {
+  let mut objects = List<DataObject>.make()
+  let mut seedImg = run Bytes.zeroed(4)
+  let seedMut = Bytes.asMutSlice(&mut seedImg)
+  seedMut[0] = 7
+  run List<DataObject>.append(&mut objects, DataObject {
+    symbol: run Bytes.copy(b"g_seed"),
+    alignment: 4,
+    image: move seedImg,
+    pointers: List<DataPointer>.make(),
+    framed: false,
+    local: false,
+    readonly: false,
+    exported: false,
+  })
+  let mut ptrs = List<DataPointer>.make()
+  run List<DataPointer>.append(&mut ptrs, DataPointer {
+    offset: 0,
+    symbol: run Bytes.copy(b"g_seed"),
+    addend: 0,
+    size: pointerBytes,
+    blockTag: 0,
+  })
+  run List<DataObject>.append(&mut objects, DataObject {
+    symbol: run Bytes.copy(b"g_seed_ptr"),
+    alignment: usize.toU64(pointerBytes),
+    image: run Bytes.zeroed(pointerBytes),
+    pointers: move ptrs,
+    framed: false,
+    local: false,
+    readonly: false,
+    exported: false,
+  })
+  return move objects
+}
+
+// Assembles separate per-function and data fragments via the producer-neutral `FragmentAssembly`.
+effect fn assembleDirectFragments(
+  computeBytes: &[u8],
+  mainBytes: &[u8],
+  dataBytes: &[u8],
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let inputs = [
+    FragmentInput {symbol: b"c_compute", bytes: computeBytes, retained: false},
+    FragmentInput {symbol: b"main", bytes: mainBytes, retained: true},
+  ]
+  let assembled = run FragmentAssembly.assemble(&inputs, b"", b"", dataBytes, b"", AssemblyOptions.direct())
+  return move assembled.text
+}
+
+// ============================================================================
+// 1. aarch64-apple-darwin direct pipeline: CAbiClassifier -> SsaPipeline ->
+//    AArch64Emit -> FragmentAssembly -> DirectLink (.o + MH_EXECUTE) -> run.
+// ============================================================================
+
+effect fn emitAarch64Fragments(level: Level) -> Bytes
+! AArch64Unsupported | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let target = Target.forId(TargetId.Aarch64AppleDarwin)
+  let computeAbi = run classifyCompute(&target)
+  let mainRetExt = run classifyMainResult(&target)
+
+  let mut fnCompute = run buildCompute(64, &computeAbi)
+  let mut fnMain = run buildMain(64, mainRetExt, &computeAbi)
+  run verifyAndPrepare(&mut fnCompute, level, false)
+  run verifyAndPrepare(&mut fnMain, level, false)
+
+  let mut computeFrag = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut computeFrag.functions, run AArch64Emit.emit(&fnCompute, b"c_compute", b"c_compute"))
+  let computeEncoded = run computeFrag.encode()
+
+  let mut mainFrag = AArch64Fragment.make()
+  run List<AArch64Function>.append(&mut mainFrag.functions, run AArch64Emit.emit(&fnMain, b"main", b"main"))
+  let mainEncoded = run mainFrag.encode()
+
+  let dataObjects = run buildSeedData(8)
+  let listed = List<DataObject>.asSlice(&dataObjects)
+  let mut dataFrag = AArch64Fragment.make()
+  let mut oi = usize.ZERO
+  while oi < listed.length {
+    let mut ptrs = List<AArch64Pointer>.make()
+    let rawPtrs = List<DataPointer>.asSlice(&listed[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < rawPtrs.length {
+      run List<AArch64Pointer>.append(&mut ptrs, AArch64Pointer {
+        offset: rawPtrs[pi].offset,
+        symbol: run Bytes.copy(Bytes.asSlice(&rawPtrs[pi].symbol)),
+        addend: rawPtrs[pi].addend,
+        size: rawPtrs[pi].size,
+      })
+      pi = pi + usize.ONE
+    }
+    run List<AArch64DataObject>.append(&mut dataFrag.objects, AArch64DataObject {
+      symbol: run Bytes.copy(Bytes.asSlice(&listed[oi].symbol)),
+      alignment: listed[oi].alignment,
+      image: run Bytes.copy(Bytes.asSlice(&listed[oi].image)),
+      pointers: move ptrs,
+      framed: listed[oi].framed,
+      local: listed[oi].local,
+      readonly: listed[oi].readonly,
+      seen: false,
+      exported: listed[oi].exported,
+    })
+    oi = oi + usize.ONE
+  }
+  let dataEncoded = run dataFrag.encode()
+
+  return run assembleDirectFragments(
+    Bytes.asSlice(&computeEncoded),
+    Bytes.asSlice(&mainEncoded),
+    Bytes.asSlice(&dataEncoded),
+  )
+}
+
+test effect fn drivesAarch64DirectPipelineLinksAndRuns() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run aarch64SpikeWithFs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn aarch64SpikeWithFs() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  return run aarch64SpikeClaims() |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+effect fn aarch64SpikeClaims() -> ()
+! AArch64Unsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let devFrag = run emitAarch64Fragments(Level.None)
+  let optFrag = run emitAarch64Fragments(Level.Speed)
+
+  // Relocatable Mach-O `.o` (`MH_OBJECT`) via producer-neutral `DirectLink.packObject`.
+  let devObj = run DirectLink.packObject(TargetId.Aarch64AppleDarwin, Bytes.asSlice(&devFrag), 0x000C0000)
+  let devObjBytes = Bytes.asSlice(&devObj)
+  run Testing.expect(
+    devObjBytes.length >= 32
+      && readU32Le(devObjBytes, 0) == 0xFEEDFACF
+      && readU32Le(devObjBytes, 4) == 0x0100000C
+      && readU32Le(devObjBytes, 12) == 1,
+    "DirectLink.packObject packs valid ARM64 MH_OBJECT from assembled SSA fragments (Level.None)",
+  )
+  let optObj = run DirectLink.packObject(TargetId.Aarch64AppleDarwin, Bytes.asSlice(&optFrag), 0x000C0000)
+  let optObjBytes = Bytes.asSlice(&optObj)
+  run Testing.expect(
+    optObjBytes.length >= 32
+      && readU32Le(optObjBytes, 0) == 0xFEEDFACF
+      && readU32Le(optObjBytes, 4) == 0x0100000C
+      && readU32Le(optObjBytes, 12) == 1,
+    "DirectLink.packObject packs valid ARM64 MH_OBJECT from assembled SSA fragments (Level.Speed)",
+  )
+
+  // Direct-linked Apple Silicon PIE `MH_EXECUTE` binaries via producer-neutral `DirectLink.linkExecutable`.
+  let linkOpts = DirectLinkOptions.forTarget(TargetId.Aarch64AppleDarwin)
+  let devLinked = run DirectLink.linkExecutable(TargetId.Aarch64AppleDarwin, Bytes.asSlice(&devFrag), linkOpts)
+  let optLinked = run DirectLink.linkExecutable(TargetId.Aarch64AppleDarwin, Bytes.asSlice(&optFrag), linkOpts)
+  let devBin = Bytes.asSlice(&devLinked)
+  let optBin = Bytes.asSlice(&optLinked)
+  run Testing.expect(
+    devBin.length >= 16384 && readU32Le(devBin, 0) == 0xFEEDFACF && readU32Le(devBin, 12) == 2,
+    "DirectLink.linkExecutable emits valid ARM64 MH_EXECUTE (Level.None)",
+  )
+  run Testing.expect(
+    optBin.length >= 16384 && readU32Le(optBin, 0) == 0xFEEDFACF && readU32Le(optBin, 12) == 2,
+    "DirectLink.linkExecutable emits valid ARM64 MH_EXECUTE (Level.Speed)",
+  )
+
+  static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+    run runAarch64HostBinaries(devBin, optBin)
+  }
+}
+
+static if Intrinsic.targetOperatingSystem() == "darwin" && Intrinsic.targetArchitecture() == "aarch64" {
+  effect fn runAarch64HostBinaries(devBin: &[u8], optBin: &[u8]) -> ()
+  ! OutOfMemoryError | AssertionError<'static> ? &mut FileSystem | &mut Allocator {
+    let mut proc = OsChildProcess.make()
+    let ok = match move run Effect.result(runAarch64HostWithEnv(devBin, optBin))
+      |> Effect.provideMut<ChildProcess>(&mut proc) {
+      Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Success {..} => true
+      Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Failure {error} => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        AssertionError<'static> a => { fail move a }
+        _ => false
+      }
+    }
+    run Testing.expect(ok, "native Apple Silicon execution of hand-built SSA binaries succeeded")
+  }
+
+  effect fn runAarch64HostWithEnv(devBin: &[u8], optBin: &[u8]) -> ()
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+    let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-ssa-spike1-")
+    return run Effect.ensuring(executePair(&root, devBin, optBin), cleanupTempDir(&root))
+  }
+
+  effect fn executePair(root: &Path, devBin: &[u8], optBin: &[u8]) -> ()
+  ! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+    let devPath = run Path.join(root, "spike1_dev")
+    run FileSystem.writeFile(&devPath, devBin)
+    run Testing.expect(run HostRename.makeExecutable(&devPath), "chmod 0755 on dev binary")
+    let devRes = run ChildProcess.submit(&run ChildProcess.request(&devPath))
+    let devCode = Option<i32>.unwrapOr(ChildProcess.exitCode(&devRes), -1)
+    run Testing.expect(devCode == 42, "Level.None ARM64 binary from hand-built SSA exits with 42")
+
+    let optPath = run Path.join(root, "spike1_opt")
+    run FileSystem.writeFile(&optPath, optBin)
+    run Testing.expect(run HostRename.makeExecutable(&optPath), "chmod 0755 on opt binary")
+    let optRes = run ChildProcess.submit(&run ChildProcess.request(&optPath))
+    let optCode = Option<i32>.unwrapOr(ChildProcess.exitCode(&optRes), -1)
+    run Testing.expect(optCode == 42, "Level.Speed ARM64 binary from hand-built SSA exits with 42")
+
+    let mut csReq = run ChildProcess.request(&run Path.make("/usr/bin/codesign"))
+    run ChildProcess.addArgument(&mut csReq, "--verify")
+    run ChildProcess.addArgument(&mut csReq, "--deep")
+    run ChildProcess.addArgument(&mut csReq, "--strict")
+    run ChildProcess.addArgumentBytes(&mut csReq, Path.rawBytes(&optPath))
+    let csRes = run ChildProcess.submit(&csReq)
+    let csCode = Option<i32>.unwrapOr(ChildProcess.exitCode(&csRes), -1)
+    run Testing.expect(csCode == 0, "strict codesign verification accepts direct-linked ARM64 binary")
+  }
+}
+
+effect fn cleanupTempDir(root: &Path) -> () ? &mut FileSystem | &mut Allocator {
+  drop run Effect.result(FileSystem.removeDirectoryRecursively(root))
+}
+
+// ============================================================================
+// 2. x86_64-unknown-linux-gnu direct pipeline: CAbiClassifier -> SsaPipeline ->
+//    X86Emit -> FragmentAssembly -> DirectLink (ELF64 .o + ELF64 PIE).
+// ============================================================================
+
+effect fn emitX86Fragments(level: Level) -> Bytes
+! X86Unsupported | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let target = Target.forId(TargetId.X8664UnknownLinuxGnu)
+  let computeAbi = run classifyCompute(&target)
+  let mainRetExt = run classifyMainResult(&target)
+
+  let mut fnCompute = run buildCompute(64, &computeAbi)
+  let mut fnMain = run buildMain(64, mainRetExt, &computeAbi)
+  run verifyAndPrepare(&mut fnCompute, level, false)
+  run verifyAndPrepare(&mut fnMain, level, false)
+
+  let mut computeFrag = X86Fragment.make()
+  run List<X86Function>.append(&mut computeFrag.functions, run X86Emit.emit(&fnCompute, b"c_compute", b"c_compute", level))
+  let computeEncoded = run computeFrag.encode()
+
+  let mut mainFrag = X86Fragment.make()
+  run List<X86Function>.append(&mut mainFrag.functions, run X86Emit.emit(&fnMain, b"main", b"main", level))
+  let mainEncoded = run mainFrag.encode()
+
+  let dataObjects = run buildSeedData(8)
+  let listed = List<DataObject>.asSlice(&dataObjects)
+  let mut dataFrag = X86Fragment.make()
+  let mut oi = usize.ZERO
+  while oi < listed.length {
+    let mut ptrs = List<X86Pointer>.make()
+    let rawPtrs = List<DataPointer>.asSlice(&listed[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < rawPtrs.length {
+      run List<X86Pointer>.append(&mut ptrs, X86Pointer {
+        offset: rawPtrs[pi].offset,
+        symbol: run Bytes.copy(Bytes.asSlice(&rawPtrs[pi].symbol)),
+        addend: rawPtrs[pi].addend,
+        size: rawPtrs[pi].size,
+      })
+      pi = pi + usize.ONE
+    }
+    run List<X86DataObject>.append(&mut dataFrag.objects, X86DataObject {
+      symbol: run Bytes.copy(Bytes.asSlice(&listed[oi].symbol)),
+      alignment: listed[oi].alignment,
+      image: run Bytes.copy(Bytes.asSlice(&listed[oi].image)),
+      pointers: move ptrs,
+      framed: listed[oi].framed,
+      local: listed[oi].local,
+      readonly: listed[oi].readonly,
+      seen: false,
+    })
+    oi = oi + usize.ONE
+  }
+  let dataEncoded = run dataFrag.encode()
+
+  return run assembleDirectFragments(
+    Bytes.asSlice(&computeEncoded),
+    Bytes.asSlice(&mainEncoded),
+    Bytes.asSlice(&dataEncoded),
+  )
+}
+
+fn hasElfSymbol(unit: &InputUnit, name: &[u8]) -> bool {
+  let syms = List<ElfInput.InputSymbol>.asSlice(&unit.symbols)
+  let mut at = usize.ZERO
+  while at < syms.length {
+    if syms[at].section != usize.MAX && sameBytes(Bytes.asSlice(&syms[at].name), name) { return true }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+test effect fn drivesX86LinuxDirectPipelineAndEmitsElf64() -> ()
+! X86Unsupported | DirectLinkError | ElfLinkError | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run x86SpikeWithFs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn x86SpikeWithFs() -> ()
+! X86Unsupported | DirectLinkError | ElfLinkError | FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  return run x86SpikeClaims() |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+effect fn x86SpikeClaims() -> ()
+! X86Unsupported | DirectLinkError | ElfLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let levels = [Level.None, Level.Speed]
+  let linkOpts = DirectLinkOptions.forTarget(TargetId.X8664UnknownLinuxGnu)
+  let mut li = usize.ZERO
+  while li < levels.length {
+    let frag = run emitX86Fragments(levels[li])
+
+    // Pack standard ELF64 relocatable object (`.o`) via `DirectLink.packObject` and parse it back.
+    let obj = run DirectLink.packObject(TargetId.X8664UnknownLinuxGnu, Bytes.asSlice(&frag), 0)
+    let objBytes = Bytes.asSlice(&obj)
+    run Testing.expect(
+      objBytes.length >= 64
+        && objBytes[0] == 0x7F && objBytes[1] == 0x45 && objBytes[2] == 0x4C && objBytes[3] == 0x46
+        && readU16Le(objBytes, 16) == 1
+        && readU16Le(objBytes, 18) == 62,
+      "DirectLink.packObject emits valid ELF64 ET_REL / EM_X86_64 relocatable object",
+    )
+    let parsedObj = run ElfInput.parseRelocatable(objBytes, b"spike1.o")
+    run Testing.expect(
+      hasElfSymbol(&parsedObj, b"c_compute")
+        && hasElfSymbol(&parsedObj, b"main")
+        && hasElfSymbol(&parsedObj, b"g_seed")
+        && hasElfSymbol(&parsedObj, b"g_seed_ptr"),
+      "ELF64 relocatable object defines c_compute, main, g_seed, and g_seed_ptr",
+    )
+
+    // Link into a full Linux x86-64 PIE executable via producer-neutral `DirectLink.linkExecutable`.
+    let pie = run DirectLink.linkExecutable(TargetId.X8664UnknownLinuxGnu, Bytes.asSlice(&frag), linkOpts)
+    let pieBytes = Bytes.asSlice(&pie)
+    run Testing.expect(
+      pieBytes.length > 0x2000
+        && pieBytes[0] == 0x7F && pieBytes[1] == 0x45 && pieBytes[2] == 0x4C && pieBytes[3] == 0x46
+        && readU16Le(pieBytes, 16) == 3
+        && readU16Le(pieBytes, 18) == 62
+        && readU64Le(pieBytes, 24) != 0,
+      "DirectLink.linkExecutable links assembled SSA fragments into valid x86-64 PIE executable",
+    )
+    li = li + usize.ONE
+  }
+}
+
+// ============================================================================
+// 3. wasm32-unknown-unknown direct pipeline: CAbiClassifier -> SsaPipeline ->
+//    WasmEmission -> FragmentAssembly -> DirectLink (.wasm) -> Node.js run.
+// ============================================================================
+
+effect fn emitAndLinkWasm(level: Level) -> Bytes
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let target = Target.forId(TargetId.Wasm32UnknownUnknown)
+  let computeAbi = run classifyCompute(&target)
+  let mainRetExt = run classifyMainResult(&target)
+
+  let mut fnCompute = run buildCompute(32, &computeAbi)
+  let mut fnMain = run buildMain(32, mainRetExt, &computeAbi)
+  run verifyAndPrepare(&mut fnCompute, level, true)
+  run verifyAndPrepare(&mut fnMain, level, true)
+
+  let trees = level != Level.None
+  let mut computeFrag = WasmFragment.make()
+  run List<WasmFunction>.append(&mut computeFrag.functions, WasmFunction {
+    body: run WasmEmission.emit(&fnCompute, false, trees, false),
+    exported: Bytes.make(),
+  })
+  let computeEncoded = run computeFrag.encode()
+
+  let mut mainFrag = WasmFragment.make()
+  run List<WasmFunction>.append(&mut mainFrag.functions, WasmFunction {
+    body: run WasmEmission.emit(&fnMain, false, trees, false),
+    exported: run Bytes.copy(b"main"),
+  })
+  let mainEncoded = run mainFrag.encode()
+
+  let dataObjects = run buildSeedData(4)
+  let listed = List<DataObject>.asSlice(&dataObjects)
+  let mut dataFrag = WasmFragment.make()
+  let mut oi = usize.ZERO
+  while oi < listed.length {
+    let mut ptrs = List<WasmPointer>.make()
+    let rawPtrs = List<DataPointer>.asSlice(&listed[oi].pointers)
+    let mut pi = usize.ZERO
+    while pi < rawPtrs.length {
+      run List<WasmPointer>.append(&mut ptrs, WasmPointer {
+        offset: rawPtrs[pi].offset,
+        symbol: run Bytes.copy(Bytes.asSlice(&rawPtrs[pi].symbol)),
+        addend: rawPtrs[pi].addend,
+        size: rawPtrs[pi].size,
+      })
+      pi = pi + usize.ONE
+    }
+    run List<WasmDataObject>.append(&mut dataFrag.objects, WasmDataObject {
+      symbol: run Bytes.copy(Bytes.asSlice(&listed[oi].symbol)),
+      alignment: listed[oi].alignment,
+      image: run Bytes.copy(Bytes.asSlice(&listed[oi].image)),
+      pointers: move ptrs,
+      framed: listed[oi].framed,
+      local: listed[oi].local,
+      readonly: listed[oi].readonly,
+    })
+    oi = oi + usize.ONE
+  }
+  let dataEncoded = run dataFrag.encode()
+
+  let assembled = run assembleDirectFragments(
+    Bytes.asSlice(&computeEncoded),
+    Bytes.asSlice(&mainEncoded),
+    Bytes.asSlice(&dataEncoded),
+  )
+
+  let mut linkOpts = DirectLinkOptions.forTarget(TargetId.Wasm32UnknownUnknown)
+  linkOpts.named = true
+  let linked = run DirectLink.linkExecutable(TargetId.Wasm32UnknownUnknown, Bytes.asSlice(&assembled), linkOpts)
+  let wasmBytes = Bytes.asSlice(&linked)
+  run Testing.expect(
+    wasmBytes.length > 16
+      && wasmBytes[0] == 0 && wasmBytes[1] == 97 && wasmBytes[2] == 115 && wasmBytes[3] == 109
+      && wasmBytes[4] == 1 && wasmBytes[5] == 0 && wasmBytes[6] == 0 && wasmBytes[7] == 0,
+    "DirectLink.linkExecutable emits valid WebAssembly binary header from assembled SSA fragments",
+  )
+  return move linked
+}
+
+test effect fn drivesWasmDirectPipelineLinksAndRunsInNode() -> ()
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  return run wasmSpikeWithFs() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+effect fn wasmSpikeWithFs() -> ()
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fs = run OsFileSystem.make("/")
+  return run wasmSpikeClaims() |> Effect.provideMut<FileSystem>(&mut fs)
+}
+
+effect fn wasmSpikeClaims() -> ()
+! WasmUnsupported | DirectLinkError | FileError | OutOfMemoryError | AssertionError<'static>
+? &mut FileSystem | &mut Allocator {
+  let devWasm = run emitAndLinkWasm(Level.None)
+  let optWasm = run emitAndLinkWasm(Level.Speed)
+  run runWasmInNode(Bytes.asSlice(&devWasm), Bytes.asSlice(&optWasm))
+}
+
+effect fn findNodeBinary() -> Option<Path> ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"]
+  let mut at = usize.ZERO
+  while at < candidates.length {
+    let candidate = run Path.make(candidates[at])
+    if run FileSystem.exists(&candidate) {
+      return Option<Path>.some(move candidate)
+    }
+    at = at + usize.ONE
+  }
+  return Option<Path>.none()
+}
+
+effect fn runWasmInNode(devWasm: &[u8], optWasm: &[u8]) -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut FileSystem | &mut Allocator {
+  let mut proc = OsChildProcess.make()
+  let ok = match move run Effect.result(runWasmWithEnv(devWasm, optWasm))
+    |> Effect.provideMut<ChildProcess>(&mut proc) {
+    Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Success {..} => true
+    Result<(), FileError | ProcessError | OutOfMemoryError | AssertionError<'static>>.Failure {error} => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      AssertionError<'static> a => { fail move a }
+      _ => false
+    }
+  }
+  run Testing.expect(ok, "Node.js WebAssembly execution of hand-built SSA modules succeeded")
+}
+
+effect fn runWasmWithEnv(devWasm: &[u8], optWasm: &[u8]) -> ()
+! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let root = run FileSystem.createTemporaryDirectory(&run Path.make("/private/tmp"), b"silk-ssa-wasm-")
+  return run Effect.ensuring(executeWasmPair(&root, devWasm, optWasm), cleanupTempDir(&root))
+}
+
+effect fn executeWasmPair(root: &Path, devWasm: &[u8], optWasm: &[u8]) -> ()
+! FileError | ProcessError | OutOfMemoryError | AssertionError<'static>
+? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let nodePath = match move run findNodeBinary() {
+    Option<Path>.Some {value} => move value
+    Option<Path>.None => { return () }
+  }
+  let devPath = run Path.join(root, "spike1_dev.wasm")
+  let optPath = run Path.join(root, "spike1_opt.wasm")
+  run FileSystem.writeFile(&devPath, devWasm)
+  run FileSystem.writeFile(&optPath, optWasm)
+
+  let runner = run Path.join(root, "run.mjs")
+  let script = b"import fs from 'node:fs'; const bytes = fs.readFileSync(process.argv[2]); const { instance } = await WebAssembly.instantiate(bytes); process.exit(instance.exports.main());\n"
+  run FileSystem.writeFile(&runner, script)
+
+  let mut devReq = run ChildProcess.request(&nodePath)
+  run ChildProcess.addArgumentBytes(&mut devReq, Path.rawBytes(&runner))
+  run ChildProcess.addArgumentBytes(&mut devReq, Path.rawBytes(&devPath))
+  let devRes = run ChildProcess.submit(&devReq)
+  let devCode = Option<i32>.unwrapOr(ChildProcess.exitCode(&devRes), -1)
+  run Testing.expect(devCode == 42, "Level.None wasm32 module from hand-built SSA returns 42 in Node.js")
+
+  let mut optReq = run ChildProcess.request(&nodePath)
+  run ChildProcess.addArgumentBytes(&mut optReq, Path.rawBytes(&runner))
+  run ChildProcess.addArgumentBytes(&mut optReq, Path.rawBytes(&optPath))
+  let optRes = run ChildProcess.submit(&optReq)
+  let optCode = Option<i32>.unwrapOr(ChildProcess.exitCode(&optRes), -1)
+  run Testing.expect(optCode == 42, "Level.Speed wasm32 module from hand-built SSA returns 42 in Node.js")
+}

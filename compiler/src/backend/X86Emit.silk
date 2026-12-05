@@ -18,7 +18,9 @@
 
 import backend.SsaFunction {
   AbiExtension,
+  AbiValueClass,
   ArchOperation,
+  AtomicOrdering,
   Binary,
   CallAbi,
   CallingConvention,
@@ -86,7 +88,11 @@ impl Copy for Imm32 {}
 struct JumpEntryRef {
   rodataOffset: usize,
   tableOffset: usize,
+  /// The block the entry jumps to, or `usize.MAX` for the code at `stubOffset`.
   targetBlock: usize,
+  /// A stub's offset in `Emitter.code` (moved along by branch relaxation) when `targetBlock` is
+  /// `usize.MAX`.
+  stubOffset: usize,
 }
 
 impl Copy for JumpEntryRef {}
@@ -227,7 +233,7 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     run List<RodataJumpEntry>.append(&mut em.rodataJumps, RodataJumpEntry {
       rodataOffset: jRefs[p].rodataOffset,
       tableOffset: jRefs[p].tableOffset,
-      targetCodeOffset: bOffs[jRefs[p].targetBlock],
+      targetCodeOffset: if jRefs[p].targetBlock == usize.MAX { jRefs[p].stubOffset } else { bOffs[jRefs[p].targetBlock] },
     })
     p = p + usize.ONE
   }
@@ -650,6 +656,111 @@ fn isXmmMask16(em: &Emitter, val: u64) -> bool {
   return idx < s.length && s[idx] != 0
 }
 
+// A switch whose cases fill at least half of their range (at most 2^16 values) jumps through a
+// `.rodata` table of 32-bit offsets from the table:
+// `r11 = value - min; cmp r11, span; jae default; lea r10, [table]; movsxd r11, [r10 + r11*4];
+// add r10, r11; jmp r10`. An edge that carries copies goes through a stub after the jump. A
+// compare chain costs one compare per case before the taken one, which for an interpreter's
+// dispatch (a desugared computed goto over 200 handlers) was most of its time.
+effect fn emitSwitchTable(
+  em: &mut Emitter,
+  function: &SsaFunction,
+  swReg: u8,
+  bits: usize,
+  cases: &[u64],
+  edges: &[Edge],
+) -> bool ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  if cases.length < 4 { return false }
+  let mut minCase = u64.MAX
+  let mut maxCase: u64 = 0
+  let mut c = usize.ZERO
+  while c < cases.length {
+    let cv = maskBits(cases[c], bits)
+    if cv < minCase { minCase = cv }
+    if cv > maxCase { maxCase = cv }
+    c = c + usize.ONE
+  }
+  if maxCase - minCase >= 65536 { return false }
+  let span = maxCase - minCase + 1
+  if usize.toU64(cases.length) * 2 < span { return false }
+  let spanU = u64.toUsize(span)
+  if swReg != X86Encode.r11() {
+    run X86Encode.movRr64(&mut em.code, X86Encode.r11(), swReg)
+  }
+  if minCase != 0 {
+    if minCase <= 2147483647 {
+      run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.r11(), u64.wrappingToI32(minCase))
+    } else {
+      run X86Encode.movImm64(&mut em.code, X86Encode.r10(), minCase)
+      run X86Encode.aluRr64(&mut em.code, Alu.Sub, X86Encode.r11(), X86Encode.r10())
+    }
+  }
+  run X86Encode.aluRi64(&mut em.code, Alu.Cmp, X86Encode.r11(), u64.wrappingToI32(span))
+  let defaultCopies = List<u64>.length(&edges[0].arguments) > usize.ZERO
+  let defaultJump = if defaultCopies {
+    run emitJcc(&mut em.*, X86Encode.ccAe())
+  } else {
+    run emitJccBlock(&mut em.*, X86Encode.ccAe(), edges[0].block)
+    usize.MAX
+  }
+  // Its own bytes, never shared: `addRodata16` would hand two 4-entry tables (or a table and a
+  // zero vector constant) the same 16 zeroed bytes before the entries are filled in.
+  while Bytes.length(&em.rodata) % 16 != usize.ZERO {
+    run X86Encode.byte(&mut em.rodata, 0)
+  }
+  let tableOff = Bytes.length(&em.rodata)
+  let table = run Bytes.zeroed(spanU * 4)
+  run Bytes.append(&mut em.rodata, Bytes.asSlice(&table))
+  let dispAt = run X86Encode.lea64(&mut em.code, X86Encode.r10(), Mem.ripRel(0))
+  run addRodataReloc(&mut em.*, dispAt, tableOff)
+  drop run X86Encode.movsxdRm(&mut em.code, X86Encode.r11(), Mem.baseIndex(X86Encode.r10(), X86Encode.r11(), 4, 0))
+  run X86Encode.aluRr64(&mut em.code, Alu.Add, X86Encode.r10(), X86Encode.r11())
+  run X86Encode.jmpReg64(&mut em.code, X86Encode.r10())
+  // Each slot holds a block, or usize.MAX and a stub's offset.
+  let mut slots = run List<usize>.makeWithCapacity(spanU)
+  let mut stubs = run List<usize>.makeWithCapacity(spanU)
+  let mut defaultStub = usize.ZERO
+  if defaultCopies {
+    patchHere(&mut em.*, defaultJump)
+    defaultStub = Bytes.length(&em.code)
+    run emitEdgeCopies(&mut em.*, function, &edges[0])
+    run emitJmpBlock(&mut em.*, edges[0].block)
+  }
+  run List<usize>.appendRepeated(&mut slots, if defaultCopies { usize.MAX } else { edges[0].block }, spanU)
+  run List<usize>.appendRepeated(&mut stubs, defaultStub, spanU)
+  // The first of duplicate cases wins, as in the compare chain.
+  c = cases.length
+  while c > usize.ZERO {
+    c = c - usize.ONE
+    let slot = u64.toUsize(maskBits(cases[c], bits) - minCase)
+    let edge = &edges[c + usize.ONE]
+    if List<u64>.length(&edge.arguments) > usize.ZERO {
+      let stubAt = Bytes.length(&em.code)
+      run emitEdgeCopies(&mut em.*, function, edge)
+      if Bytes.length(&em.code) == stubAt {
+        // Every argument already sits where the block wants it: jump straight there.
+        List<usize>.set(&mut slots, slot, edge.block)
+      } else {
+        List<usize>.set(&mut slots, slot, usize.MAX)
+        List<usize>.set(&mut stubs, slot, stubAt)
+        run emitJmpBlock(&mut em.*, edge.block)
+      }
+    } else {
+      List<usize>.set(&mut slots, slot, edge.block)
+    }
+  }
+  let slotList = List<usize>.asSlice(&slots)
+  let stubList = List<usize>.asSlice(&stubs)
+  let mut at = usize.ZERO
+  while at < spanU {
+    run List<JumpEntryRef>.append(&mut em.jumpRefs, JumpEntryRef {
+      rodataOffset: tableOff + at * 4, tableOffset: tableOff, targetBlock: slotList[at], stubOffset: stubList[at],
+    })
+    at = at + usize.ONE
+  }
+  return true
+}
+
 effect fn addRodataReloc(em: &mut Emitter, codeOffset: usize, rodataOffset: usize) -> ()
 ! OutOfMemoryError ? &mut Allocator {
   return run List<Relocation>.append(&mut em.relocations, Relocation {
@@ -1027,6 +1138,14 @@ effect fn relaxBranches(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Alloca
     relsMut[i].offset = mapOldOffsetWithPads(relsMut[i].offset, brs, sbSlice, poSlice, ppSlice)
     i = i + usize.ONE
   }
+  let jumpsMut = List<JumpEntryRef>.asMutSlice(&mut em.jumpRefs)
+  i = usize.ZERO
+  while i < jumpsMut.length {
+    if jumpsMut[i].targetBlock == usize.MAX {
+      jumpsMut[i].stubOffset = mapOldOffsetWithPads(jumpsMut[i].stubOffset, brs, sbSlice, poSlice, ppSlice)
+    }
+    i = i + usize.ONE
+  }
   let locsMut = List<u64>.asMutSlice(&mut em.locations)
   i = usize.ZERO
   while i < locsMut.length {
@@ -1212,8 +1331,35 @@ effect fn emitIncomingParams(em: &mut Emitter, function: &SsaFunction) -> () ! U
         stackOff = stackOff + 8
       }
     } else if kind.bits > 64 {
-      // `i128`: two consecutive GP registers if both fit, else 16 bytes on stack.
-      if gpIdx + 2 <= 6 {
+      if function.argumentValueClass(a) == AbiValueClass.X87 {
+        // 80-bit x87 `long double` is always passed in 16-byte-aligned stack memory on SysV AMD64.
+        stackOff = alignI32(stackOff, 16)
+        if home != 0 {
+          drop run X86Encode.movRm64(&mut em.code, X86Encode.r11(), Mem.baseDisp(X86Encode.rbp(), stackOff))
+          drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home), X86Encode.r11())
+          drop run X86Encode.movRm64(&mut em.code, X86Encode.r11(), Mem.baseDisp(X86Encode.rbp(), stackOff + 8))
+          drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home + 8), X86Encode.r11())
+        }
+        stackOff = stackOff + 16
+      } else if function.argumentValueClass(a) == AbiValueClass.VectorRegister {
+        // 128-bit scalar passed in `xmm0..xmm7` (`_Float128` / `_Decimal128` / binary128).
+        if fpIdx < 8 {
+          if home != 0 {
+            drop run X86Encode.movdqaMr(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home), usize.toU8(fpIdx))
+          }
+          fpIdx = fpIdx + usize.ONE
+        } else {
+          stackOff = alignI32(stackOff, 16)
+          if home != 0 {
+            drop run X86Encode.movRm64(&mut em.code, X86Encode.r11(), Mem.baseDisp(X86Encode.rbp(), stackOff))
+            drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home), X86Encode.r11())
+            drop run X86Encode.movRm64(&mut em.code, X86Encode.r11(), Mem.baseDisp(X86Encode.rbp(), stackOff + 8))
+            drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home + 8), X86Encode.r11())
+          }
+          stackOff = stackOff + 16
+        }
+      } else if gpIdx + 2 <= 6 {
+        // `i128`: two consecutive GP registers if both fit, else 16 bytes on stack.
         if home != 0 {
           drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home), sysvGpArg(gpIdx))
           drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), home + 8), sysvGpArg(gpIdx + usize.ONE))
@@ -1923,6 +2069,13 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
     Operation.DynamicSlot {alignment} => {
       return run emitDynamicSlot(&mut em.*, function, ops[0], alignment, inst.result)
     }
+    Operation.StackSave => {
+      return run storeGp(&mut em.*, inst.result, X86Encode.rsp())
+    }
+    Operation.StackRestore => {
+      let src = run regOrLoad(&mut em.*, function, ops[0], X86Encode.rax())
+      return run X86Encode.movRr64(&mut em.code, X86Encode.rsp(), src)
+    }
     Operation.Offset {offset} => {
       if valSlotBase(&em.*, inst.result) != 0 || foldedAddrKind(&em.*, inst.result) != 0 { return () }
       let dst = dstRegOrScratch(&em.*, inst.result, X86Encode.rax())
@@ -1974,10 +2127,10 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
     Operation.Store {offset, ..} => {
       return run emitStore(&mut em.*, function, ops[0], ops[1], offset)
     }
-    Operation.CopyBytes {size} => {
+    Operation.CopyBytes {size, ..} => {
       return run emitCopyBytes(&mut em.*, function, ops[0], ops[1], size)
     }
-    Operation.Fill {byte, size} => {
+    Operation.Fill {byte, size, ..} => {
       return run emitFill(&mut em.*, function, ops[0], byte, size)
     }
     Operation.CopyCounted => {
@@ -2046,17 +2199,17 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
     Operation.InlineAsm {index, ..} => {
       return run emitInlineAsm(&mut em.*, function, index, inst.kind, ops, inst.result)
     }
-    Operation.Call {symbol, fixed, abi} => {
+    Operation.Call {symbol, fixed, abi, ..} => {
       return run emitCall(&mut em.*, function, instIdx, symbol, false, fixed, abi, inst, ops)
     }
-    Operation.CallIndirect {abi} => {
-      return run emitCall(&mut em.*, function, instIdx, usize.MAX, true, usize.MAX, abi, inst, ops)
+    Operation.CallIndirect {fixed, abi, ..} => {
+      return run emitCall(&mut em.*, function, instIdx, usize.MAX, true, fixed, abi, inst, ops)
     }
     Operation.AtomicLoad => {
       return run emitAtomicLoad(&mut em.*, function, inst.kind, ops[0], inst.result)
     }
     Operation.AtomicStore => {
-      return run emitAtomicStore(&mut em.*, function, ops[0], ops[1])
+      return run emitAtomicStore(&mut em.*, function, ops[0], ops[1], inst.atomicOrdering)
     }
     Operation.AtomicModify {which} => {
       return run emitAtomicModify(&mut em.*, function, which, inst.kind, ops[0], ops[1], inst.result)
@@ -2065,7 +2218,11 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
       return run emitCompareExchange(&mut em.*, function, inst.kind, ops[0], ops[1], ops[2], inst.result)
     }
     Operation.Fence => {
-      return run X86Encode.mfence(&mut em.code)
+      if inst.atomicOrdering == AtomicOrdering.SeqCst {
+        return run X86Encode.mfence(&mut em.code)
+      }
+      // On x86-64 TSO, Acquire / Release / AcqRel fences are compiler barriers only.
+      return ()
     }
     _ => {
       return run X86Object.unsupported(b"wasm-only operation on x86-64", Bytes.asSlice(&em.symbol))
@@ -2759,17 +2916,17 @@ effect fn emitFillCounted(em: &mut Emitter, function: &SsaFunction, dstVal: u64,
 
 effect fn emitVaStart(em: &mut Emitter, function: &SsaFunction, vaPtrVal: u64) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
-  run loadGp(&mut em.*, function, vaPtrVal, X86Encode.rdi())
+  run loadGp(&mut em.*, function, vaPtrVal, X86Encode.r11())
   let gpOff: u64 = if em.fixedGpCount < 6 { usize.toU64(em.fixedGpCount * 8) } else { 48 }
   let fpOff: u64 = if em.fixedFpCount < 8 { 48 + usize.toU64(em.fixedFpCount * 16) } else { 176 }
-  drop run X86Encode.movMi32(&mut em.code, Mem.baseDisp(X86Encode.rdi(), 0), gpOff)
-  drop run X86Encode.movMi32(&mut em.code, Mem.baseDisp(X86Encode.rdi(), 4), fpOff)
+  drop run X86Encode.movMi32(&mut em.code, Mem.baseDisp(X86Encode.r11(), 0), gpOff)
+  drop run X86Encode.movMi32(&mut em.code, Mem.baseDisp(X86Encode.r11(), 4), fpOff)
   // overflow_arg_area = rbp + 16 + fixedStackBytes
   drop run X86Encode.lea64(&mut em.code, X86Encode.rax(), Mem.baseDisp(X86Encode.rbp(), 16 + u64.wrappingToI32(em.fixedStackBytes)))
-  drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rdi(), 8), X86Encode.rax())
+  drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.r11(), 8), X86Encode.rax())
   // reg_save_area = rbp + regSaveOffset
   drop run X86Encode.lea64(&mut em.code, X86Encode.rax(), Mem.baseDisp(X86Encode.rbp(), em.frame.regSaveOffset))
-  drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rdi(), 16), X86Encode.rax())
+  drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.r11(), 16), X86Encode.rax())
   return ()
 }
 
@@ -4127,7 +4284,9 @@ effect fn emitFloatToIntSat(
 
 // Converts 128-bit `(rdi=lo, rsi=hi)` to float in `xmm0`.
 effect fn emitI128ToFloat(em: &mut Emitter, signed: bool, double: bool) -> () ! OutOfMemoryError ? &mut Allocator {
-  // Compute: f64(hi) * 2^64 + f64(unsigned lo) in xmm0, handling sign for signed i128.
+  // The magnitude in `(rdi, rsi)` is cut to the 64 bits from its top bit with the bits below
+  // or'ed into the last one, converted once (the only rounding) and scaled back by 2^s, exactly.
+  // Converting the two halves and adding them rounded twice: 2^126 + 2^73 + 1 came out even.
   run X86Encode.aluRr32(&mut em.code, Alu.Xor, X86Encode.r9(), X86Encode.r9())
   if signed {
     run X86Encode.testRr64(&mut em.code, X86Encode.rsi(), X86Encode.rsi())
@@ -4138,26 +4297,66 @@ effect fn emitI128ToFloat(em: &mut Emitter, signed: bool, double: bool) -> () ! 
     run X86Encode.neg64(&mut em.code, X86Encode.rsi())
     patchHere(&mut em.*, nonNeg)
   }
-  // Convert unsigned `rsi` -> `xmm0`, multiply by 2^64 (`0x43F0000000000000`).
-  run emitU64ToF64(&mut em.*, X86Encode.rsi(), 0)
-  run X86Encode.movImm64(&mut em.code, X86Encode.rcx(), 0x43F0000000000000)
+  run X86Encode.testRr64(&mut em.code, X86Encode.rsi(), X86Encode.rsi())
+  let wide = run emitJcc(&mut em.*, X86Encode.ccNe())
+  run emitU64ToFloat(&mut em.*, X86Encode.rdi(), 0, double)
+  let narrowDone = run emitJmp(&mut em.*)
+  patchHere(&mut em.*, wide)
+  // s = bsr(high) + 1 bits drop off; rax = 1 when any of them is set (the low half shifted left
+  // by 64 - s, which the count's low six bits of -s give, and by nothing when s is 64).
+  run X86Encode.bsr64(&mut em.code, X86Encode.rcx(), X86Encode.rsi())
+  run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rcx(), 1)
+  run X86Encode.movRr64(&mut em.code, X86Encode.rax(), X86Encode.rdi())
+  run X86Encode.neg64(&mut em.code, X86Encode.rcx())
+  run X86Encode.shiftCl64(&mut em.code, Shift.Shl, X86Encode.rax())
+  run X86Encode.neg64(&mut em.code, X86Encode.rcx())
+  run X86Encode.testRr64(&mut em.code, X86Encode.rax(), X86Encode.rax())
+  run X86Encode.setcc(&mut em.code, X86Encode.ccNe(), X86Encode.rax())
+  run X86Encode.movzxRr8(&mut em.code, X86Encode.rax(), X86Encode.rax())
+  run X86Encode.aluRi64(&mut em.code, Alu.Cmp, X86Encode.rcx(), 64)
+  let whole = run emitJcc(&mut em.*, X86Encode.ccE())
+  run X86Encode.shrdCl64(&mut em.code, X86Encode.rdi(), X86Encode.rsi())
+  let shifted = run emitJmp(&mut em.*)
+  patchHere(&mut em.*, whole)
+  run X86Encode.movRr64(&mut em.code, X86Encode.rdi(), X86Encode.rsi())
+  patchHere(&mut em.*, shifted)
+  run X86Encode.aluRr64(&mut em.code, Alu.Or, X86Encode.rdi(), X86Encode.rax())
+  run X86Encode.movRr64(&mut em.code, X86Encode.rsi(), X86Encode.rcx())
+  run emitU64ToFloat(&mut em.*, X86Encode.rdi(), 0, double)
+  // Scale by 2^s: exponent bias plus s, in the exponent field.
+  run X86Encode.movRr64(&mut em.code, X86Encode.rcx(), X86Encode.rsi())
+  run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rcx(), if double { 1023 } else { 127 })
+  run X86Encode.shiftImm64(&mut em.code, Shift.Shl, X86Encode.rcx(), if double { 52 } else { 23 })
   run X86Encode.movqToXmm(&mut em.code, 2, X86Encode.rcx())
-  run X86Encode.mulFloat(&mut em.code, true, 0, 2)
-  // Convert unsigned `rdi` -> `xmm1`, add to `xmm0`.
-  run emitU64ToF64(&mut em.*, X86Encode.rdi(), 1)
-  run X86Encode.addFloat(&mut em.code, true, 0, 1)
+  run X86Encode.mulFloat(&mut em.code, double, 0, 2)
+  patchHere(&mut em.*, narrowDone)
   if signed {
     run X86Encode.testRr64(&mut em.code, X86Encode.r9(), X86Encode.r9())
     let keepPos = run emitJcc(&mut em.*, X86Encode.ccE())
     run X86Encode.movqFromXmm(&mut em.code, X86Encode.rax(), 0)
-    run X86Encode.movImm64(&mut em.code, X86Encode.rcx(), 0x8000000000000000)
+    run X86Encode.movImm64(&mut em.code, X86Encode.rcx(), if double { 0x8000000000000000 } else { 0x80000000 })
     run X86Encode.aluRr64(&mut em.code, Alu.Xor, X86Encode.rax(), X86Encode.rcx())
     run X86Encode.movqToXmm(&mut em.code, 0, X86Encode.rax())
     patchHere(&mut em.*, keepPos)
   }
-  if !double {
-    return run X86Encode.cvtsd2ss(&mut em.code, 0, 0)
-  }
+  return ()
+}
+
+// Unsigned `srcReg` -> `dstXmm` as a double or a float, rounded once; clobbers `rax` and `rcx`.
+effect fn emitU64ToFloat(em: &mut Emitter, srcReg: u8, dstXmm: u8, double: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run X86Encode.movRr64(&mut em.code, X86Encode.rax(), srcReg)
+  run X86Encode.testRr64(&mut em.code, X86Encode.rax(), X86Encode.rax())
+  let highSet = run emitJcc(&mut em.*, X86Encode.ccS())
+  run X86Encode.cvtsi2Float(&mut em.code, double, true, dstXmm, X86Encode.rax())
+  let done = run emitJmp(&mut em.*)
+  patchHere(&mut em.*, highSet)
+  run X86Encode.movRr64(&mut em.code, X86Encode.rcx(), X86Encode.rax())
+  run X86Encode.shiftImm64(&mut em.code, Shift.Shr, X86Encode.rax(), 1)
+  run X86Encode.aluRi64(&mut em.code, Alu.And, X86Encode.rcx(), 1)
+  run X86Encode.aluRr64(&mut em.code, Alu.Or, X86Encode.rax(), X86Encode.rcx())
+  run X86Encode.cvtsi2Float(&mut em.code, double, true, dstXmm, X86Encode.rax())
+  run X86Encode.addFloat(&mut em.code, double, dstXmm, dstXmm)
+  patchHere(&mut em.*, done)
   return ()
 }
 
@@ -5087,8 +5286,12 @@ effect fn emitAtomicLoad(em: &mut Emitter, function: &SsaFunction, kind: Kind, a
   return run emitLoad(&mut em.*, function, addrVal, 0, kind, result)
 }
 
-effect fn emitAtomicStore(em: &mut Emitter, function: &SsaFunction, val: u64, addrVal: u64) -> ()
+effect fn emitAtomicStore(em: &mut Emitter, function: &SsaFunction, val: u64, addrVal: u64, ordering: AtomicOrdering) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  // On x86-64 TSO, naturally aligned `mov` stores are Relaxed and Release atomic; SeqCst uses `xchg`.
+  if ordering != AtomicOrdering.SeqCst {
+    return run emitStore(&mut em.*, function, val, addrVal, 0)
+  }
   let kind = function.value(val).kind
   run loadGp(&mut em.*, function, addrVal, X86Encode.rdi())
   run loadGp(&mut em.*, function, val, X86Encode.rax())
@@ -5287,13 +5490,13 @@ effect fn emitCall(
   let argStart = if indirect { usize.ONE } else { usize.ZERO }
   let argCount = ops.length - argStart
   let hasAbi = abiIdx != usize.MAX
-  let callAbi = if hasAbi { function.callAbi(abiIdx) } else { CallAbi {callingConvention: CallingConvention.Silk, resultExtension: AbiExtension.None, parameterStart: usize.ZERO, parameterCount: usize.ZERO} }
+  let callAbi = if hasAbi { function.callAbi(abiIdx) } else { CallAbi {callingConvention: CallingConvention.Silk, resultExtension: AbiExtension.None, resultClass: AbiValueClass.Default, parameterStart: usize.ZERO, parameterCount: usize.ZERO} }
 
   // First pass: plan how each argument is passed (GP reg, XMM reg, or stack offset).
   let mut gpCount = usize.ZERO
   let mut fpCount = usize.ZERO
   let mut stackSize: u64 = 0
-  let mut argClass = run List<u8>.makeWithCapacity(argCount) // 0=GP, 1=FP, 2=I128_GP, 3=STACK, 4=BYVAL, 5=VEC_FP, 6=VEC_STACK
+  let mut argClass = run List<u8>.makeWithCapacity(argCount) // 0=GP, 1=FP, 2=I128_GP, 3=STACK, 4=BYVAL, 5=VEC_FP, 6=VEC_STACK, 7=I128_XMM
   let mut argLoc = run List<u64>.makeWithCapacity(argCount)  // reg index or stack byte offset
   let mut a = usize.ZERO
   while a < argCount {
@@ -5330,7 +5533,24 @@ effect fn emitCall(
         stackSize = stackSize + 8
       }
     } else if k.bits > 64 {
-      if gpCount + 2 <= 6 {
+      if function.callParameterValueClass(abiIdx, a) == AbiValueClass.X87 {
+        // 80-bit x87 `long double` is always passed in 16-byte-aligned stack memory on SysV AMD64.
+        stackSize = alignUpU64(stackSize, 16)
+        run List<u8>.append(&mut argClass, 3)
+        run List<u64>.append(&mut argLoc, stackSize)
+        stackSize = stackSize + 16
+      } else if function.callParameterValueClass(abiIdx, a) == AbiValueClass.VectorRegister {
+        if fpCount < 8 {
+          run List<u8>.append(&mut argClass, 7)
+          run List<u64>.append(&mut argLoc, usize.toU64(fpCount))
+          fpCount = fpCount + usize.ONE
+        } else {
+          stackSize = alignUpU64(stackSize, 16)
+          run List<u8>.append(&mut argClass, 3)
+          run List<u64>.append(&mut argLoc, stackSize)
+          stackSize = stackSize + 16
+        }
+      } else if gpCount + 2 <= 6 {
         run List<u8>.append(&mut argClass, 2)
         run List<u64>.append(&mut argLoc, usize.toU64(gpCount))
         gpCount = gpCount + 2
@@ -5499,6 +5719,14 @@ effect fn emitCall(
   if List<XmmMove>.length(&xmmMoves) > usize.ZERO {
     run resolveXmmMoves(&mut em.*, function, &mut xmmMoves, xmmReserved)
   }
+  // Load 128-bit scalar arguments passed in `xmm0..xmm7` (`AbiValueClass.VectorRegister`).
+  a = usize.ZERO
+  while a < argCount {
+    if cls[a] == 7 {
+      run loadI128ToXmm(&mut em.*, function, ops[argStart + a], u64.wrappingToU8(loc[a]))
+    }
+    a = a + usize.ONE
+  }
 
   // Fourth pass: stage GP register arguments conflict-free via `resolveGpMoves`.
   // For indirect calls, pre-load the callee pointer into `rax` before `resolveGpMoves` overwrites
@@ -5633,15 +5861,21 @@ effect fn emitCall(
     run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rsp(), u64.wrappingToI32(outgoingStack))
   }
 
-  // Store 0, 1, or 2 return values per SysV AMD64 register assignment (`rax`/`rdx`, `xmm0`/`xmm1`).
+  // Store 0, 1, or 2 return values per SysV AMD64 register assignment (`rax`/`rdx`, `xmm0`/`xmm1`,
+  // or x87 `st(0)` for 80-bit `long double`).
   let rc = inst.resultCount()
   if rc != usize.ZERO && !(rc == usize.ONE && isFusedCallStore(&em.*, inst.result)) {
     let mut gpRet = usize.ZERO
     let mut fpRet = usize.ZERO
-    run storeReturnPiece(&mut em.*, inst.kind, inst.result, &mut gpRet, &mut fpRet)
+    run storeReturnPiece(&mut em.*, inst.kind, inst.result, callAbi.resultClass, &mut gpRet, &mut fpRet)
     if rc >= 2 {
-      run storeReturnPiece(&mut em.*, inst.secondKind, inst.result + 1, &mut gpRet, &mut fpRet)
+      run storeReturnPiece(&mut em.*, inst.secondKind, inst.result + 1, AbiValueClass.Default, &mut gpRet, &mut fpRet)
     }
+  } else if rc == usize.ZERO && callAbi.resultClass == AbiValueClass.X87 {
+    // Discard unused x87 `st(0)` return so the x87 stack stays balanced.
+    run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.rsp(), 16)
+    drop run X86Encode.fstptMem(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 0))
+    run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rsp(), 16)
   }
 
   if coldSaveMask != 0 {
@@ -5656,6 +5890,26 @@ effect fn emitCall(
   return ()
 }
 
+effect fn loadI128ToXmm(em: &mut Emitter, function: &SsaFunction, val: u64, dstXmm: u8) -> ()
+! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let info = function.value(val)
+  if info.definition == Definition.Constant {
+    let c = function.constantOf(val)
+    run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.rsp(), 16)
+    run X86Encode.movImm64(&mut em.code, X86Encode.r10(), c.low)
+    drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 0), X86Encode.r10())
+    run X86Encode.movImm64(&mut em.code, X86Encode.r10(), c.high)
+    drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 8), X86Encode.r10())
+    drop run X86Encode.movdquRm(&mut em.code, dstXmm, Mem.baseDisp(X86Encode.rsp(), 0))
+    return run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rsp(), 16)
+  }
+  let off = valOff(&em.*, val)
+  if off != 0 {
+    drop run X86Encode.movdqaRm(&mut em.code, dstXmm, Mem.baseDisp(X86Encode.rbp(), off))
+  }
+  return ()
+}
+
 effect fn applyParamExt(em: &mut Emitter, reg: u8, bits: usize, ext: AbiExtension) -> () ! OutOfMemoryError ? &mut Allocator {
   match ext {
     AbiExtension.Signed => { return run normalizeInt(&mut em.*, reg, bits, true) }
@@ -5664,7 +5918,7 @@ effect fn applyParamExt(em: &mut Emitter, reg: u8, bits: usize, ext: AbiExtensio
   }
 }
 
-effect fn storeReturnPiece(em: &mut Emitter, kind: Kind, dstVal: u64, gpRet: &mut usize, fpRet: &mut usize) -> ()
+effect fn storeReturnPiece(em: &mut Emitter, kind: Kind, dstVal: u64, valueClass: AbiValueClass, gpRet: &mut usize, fpRet: &mut usize) -> ()
 ! OutOfMemoryError ? &mut Allocator {
   if kind.isVector() {
     let xmm = usize.toU8(fpRet.*)
@@ -5684,6 +5938,28 @@ effect fn storeReturnPiece(em: &mut Emitter, kind: Kind, dstVal: u64, gpRet: &mu
     return run storeFloat(&mut em.*, dstVal, xmm, kind.bits == 64)
   }
   if kind.bits > 64 {
+    if valueClass == AbiValueClass.X87 {
+      let off = valOff(&em.*, dstVal)
+      if off != 0 {
+        run X86Encode.aluRr32(&mut em.code, Alu.Xor, X86Encode.r10(), X86Encode.r10())
+        drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rbp(), off + 8), X86Encode.r10())
+        drop run X86Encode.fstptMem(&mut em.code, Mem.baseDisp(X86Encode.rbp(), off))
+      } else {
+        run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.rsp(), 16)
+        drop run X86Encode.fstptMem(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 0))
+        run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rsp(), 16)
+      }
+      return ()
+    }
+    if valueClass == AbiValueClass.VectorRegister {
+      let xmm = usize.toU8(fpRet.*)
+      fpRet.* = fpRet.* + usize.ONE
+      let off = valOff(&em.*, dstVal)
+      if off != 0 {
+        drop run X86Encode.movdqaMr(&mut em.code, Mem.baseDisp(X86Encode.rbp(), off), xmm)
+      }
+      return ()
+    }
     gpRet.* = gpRet.* + 2
     return run storePair(&mut em.*, dstVal, X86Encode.rax(), X86Encode.rdx())
   }
@@ -8126,6 +8402,9 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
         X86Encode.r11()
       }
       let cases = List<u64>.asSlice(&blk.cases)
+      if run emitSwitchTable(&mut em.*, function, swReg, valKind.bits, cases, edges) {
+        return ()
+      }
       // Emit case comparisons (preserving `swReg` across comparisons). Cases with no edge copies
       // jump straight to their target block without emitting a trampoline stub.
       let mut caseStubJumps = run List<usize>.makeWithCapacity(cases.length)
@@ -8195,6 +8474,7 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
       }
       return ()
     }
+    Exit.IndirectBranch => { return run X86Encode.ud2(&mut em.code) }
     Exit.Open => { return () }
   }
 }
@@ -8222,6 +8502,29 @@ effect fn loadReturnPiece(em: &mut Emitter, function: &SsaFunction, val: u64, ki
     return run loadFloat(&mut em.*, function, val, xmm, X86Encode.r10())
   }
   if kind.bits > 64 {
+    if gpRet.* == usize.ZERO && fpRet.* == usize.ZERO && function.resultClass == AbiValueClass.X87 {
+      let info = function.value(val)
+      if info.definition == Definition.Constant {
+        let c = function.constantOf(val)
+        run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.rsp(), 16)
+        run X86Encode.movImm64(&mut em.code, X86Encode.r10(), c.low)
+        drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 0), X86Encode.r10())
+        run X86Encode.movImm64(&mut em.code, X86Encode.r10(), c.high)
+        drop run X86Encode.movMr64(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 8), X86Encode.r10())
+        drop run X86Encode.fldtMem(&mut em.code, Mem.baseDisp(X86Encode.rsp(), 0))
+        return run X86Encode.aluRi64(&mut em.code, Alu.Add, X86Encode.rsp(), 16)
+      }
+      let off = valOff(&em.*, val)
+      if off != 0 {
+        drop run X86Encode.fldtMem(&mut em.code, Mem.baseDisp(X86Encode.rbp(), off))
+      }
+      return ()
+    }
+    if gpRet.* == usize.ZERO && fpRet.* == usize.ZERO && function.resultClass == AbiValueClass.VectorRegister {
+      let xmm = usize.toU8(fpRet.*)
+      fpRet.* = fpRet.* + usize.ONE
+      return run loadI128ToXmm(&mut em.*, function, val, xmm)
+    }
     gpRet.* = gpRet.* + 2
     return run loadPair(&mut em.*, function, val, X86Encode.rax(), X86Encode.rdx())
   }

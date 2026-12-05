@@ -1,0 +1,200 @@
+//! §5 Parallel per-function body execution over `silk.concurrency.thread_pool`.
+//!
+//! Dispatches independent per-function body jobs across a shared work-stealing [`ThreadPool`],
+//! joins every fiber in deterministic ordinal order (`0..N-1`) regardless of completion order,
+//! and merges + sorts all resolved diagnostics by source position (§3.2).
+
+import c.BodyCache { BodyCacheKey, BodyReadSet, FragmentTemplate }
+import c.Diag { ResolvedDiagnostic, sortResolved }
+import silk.collections.list { List }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { SpawnError }
+import silk.concurrency.thread_pool { Pool, PoolFiber, ThreadPool }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+/// One unit-independent per-function body job scheduled on the shared worker pool.
+pub struct BodyJob<P> {
+  /// Deterministic declaration ordinal within the translation unit (`0..N-1`).
+  pub ordinal: u32,
+  pub key: BodyCacheKey,
+  pub payload: P,
+}
+
+impl<P> Transferable for BodyJob<P> {}
+
+/// Output returned by a single parallel body worker fiber.
+pub struct BodyJobResult {
+  pub ordinal: u32,
+  pub key: BodyCacheKey,
+  pub reads: BodyReadSet,
+  pub template: FragmentTemplate,
+}
+
+impl Transferable for BodyJobResult {}
+
+/// Worker capability implemented by callers that compile one [`BodyJob<P>`] per fiber using a
+/// per-function allocator (§5).
+pub interface BodyWorker<P> {
+  effect fn compileBody(self: &Self, job: BodyJob<P>) -> BodyJobResult ! OutOfMemoryError
+}
+
+/// Transferable batch of jobs handed to `Pool.block`.
+struct BodyJobQueue<P> {
+  pub items: List<BodyJob<P>>,
+}
+
+impl<P> Transferable for BodyJobQueue<P> {}
+
+/// Transferable batch of completed results returned from `Pool.block`.
+struct BodyResultQueue {
+  pub items: List<BodyJobResult>,
+}
+
+impl Transferable for BodyResultQueue {}
+
+/// Collected deterministic outputs from one parallel unit body pass.
+pub struct ParallelBodyBatch {
+  /// Strictly sorted by ascending `ordinal`, identical regardless of thread scheduling.
+  pub results: List<BodyJobResult>,
+  /// Number of worker threads used in the pool.
+  pub workerCount: usize,
+}
+
+effect fn runBodyWorker<P: Transferable + 'static, W: BodyWorker<P> + Copy + Transferable + 'static>(
+  job: BodyJob<P>,
+  worker: W,
+) -> BodyJobResult
+  ! OutOfMemoryError {
+  return run worker.compileBody(move job)
+}
+
+effect fn forkAndJoinAll<P: Transferable + 'static, W: BodyWorker<P> + Copy + Transferable + 'static>(
+  pool: Pool,
+  queue: BodyJobQueue<P>,
+  worker: W,
+) -> BodyResultQueue
+  ! OutOfMemoryError | Cancelled {
+  let mut poolAlloc = Allocator.systemAllocatorProvider()
+  let out = run forkAndJoinAllWithAlloc(move pool, move queue.items, worker)
+    |> Effect.provideMut<Allocator>(&mut poolAlloc)
+  return BodyResultQueue { items: move out }
+}
+
+effect fn forkAndJoinAllWithAlloc<P: Transferable + 'static, W: BodyWorker<P> + Copy + Transferable + 'static>(
+  pool: Pool,
+  mut jobs: List<BodyJob<P>>,
+  worker: W,
+) -> List<BodyJobResult>
+  ! OutOfMemoryError | Cancelled
+  ? &mut Allocator {
+  let mut fibers = List<PoolFiber<BodyJobResult, OutOfMemoryError>>.make()
+  while List<BodyJob<P>>.length(&jobs) > usize.ZERO {
+    let job = List<BodyJob<P>>.remove(&mut jobs, usize.ZERO)
+    let fiber = run pool.fork(runBodyWorker(move job, worker))
+    run List<PoolFiber<BodyJobResult, OutOfMemoryError>>.append(&mut fibers, move fiber)
+  }
+
+  let mut results = List<BodyJobResult>.make()
+  while List<PoolFiber<BodyJobResult, OutOfMemoryError>>.length(&fibers) > usize.ZERO {
+    let fiber = List<PoolFiber<BodyJobResult, OutOfMemoryError>>.remove(&mut fibers, usize.ZERO)
+    let res = run fiber.join()
+    run List<BodyJobResult>.append(&mut results, move res)
+  }
+
+  run sortResultsByOrdinal(&mut results)
+  return move results
+}
+
+fn resultPrecedes(slice: &[BodyJobResult], leftIdx: usize, rightIdx: usize) -> bool {
+  return slice[leftIdx].ordinal < slice[rightIdx].ordinal
+}
+
+effect fn sortResultsByOrdinal(items: &mut List<BodyJobResult>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let count = List<BodyJobResult>.length(&items.*)
+  let mut i = usize.ONE
+  while i < count {
+    let mut target = i
+    while target > usize.ZERO {
+      let prev = target - usize.ONE
+      if !resultPrecedes(List<BodyJobResult>.asSlice(&items.*), i, prev) {
+        break
+      }
+      target = prev
+    }
+    if target < i {
+      let item = List<BodyJobResult>.remove(&mut items, i)
+      run List<BodyJobResult>.insert(&mut items, target, move item)
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Runs `jobs` in parallel across `workerCount` threads on `silk.concurrency.thread_pool` (§5),
+/// returning results deterministically ordered by `ordinal`.
+///
+/// When `jobs.length <= 1` or `workerCount <= 1`, executes directly without spawning threads.
+pub effect fn runBodiesInParallel<P: Transferable + 'static, W: BodyWorker<P> + Copy + Transferable + 'static>(
+  mut jobs: List<BodyJob<P>>,
+  workerCount: usize,
+  worker: W,
+) -> ParallelBodyBatch
+  ! OutOfMemoryError | SpawnError | Cancelled
+  ? &mut Allocator {
+  let count = List<BodyJob<P>>.length(&jobs)
+  if count == usize.ZERO {
+    return ParallelBodyBatch {
+      results: List<BodyJobResult>.make(),
+      workerCount: 0,
+    }
+  }
+  if count == usize.ONE || workerCount <= usize.ONE {
+    let mut results = List<BodyJobResult>.make()
+    while List<BodyJob<P>>.length(&jobs) > usize.ZERO {
+      let job = List<BodyJob<P>>.remove(&mut jobs, usize.ZERO)
+      let res = run worker.compileBody(move job)
+      run List<BodyJobResult>.append(&mut results, move res)
+    }
+    run sortResultsByOrdinal(&mut results)
+    return ParallelBodyBatch {
+      results: move results,
+      workerCount: 1,
+    }
+  }
+  let effectiveWorkers = if workerCount > count { count } else { workerCount }
+  let threads = run ThreadPool.make(effectiveWorkers)
+  let pool = threads.pool()
+  let queue = BodyJobQueue<P> { items: move jobs }
+  let done = run pool.block(forkAndJoinAll(pool.clone(), move queue, worker))
+  drop threads
+  return ParallelBodyBatch {
+    results: move done.items,
+    workerCount: effectiveWorkers,
+  }
+}
+
+/// Merges diagnostics emitted by multiple parallel body tasks and sorts them deterministically
+/// by source position (`fileId`, `line`, `col`, `code`) (§3.2).
+pub effect fn mergeAndSortDiagnostics(
+  mut batches: List<List<ResolvedDiagnostic>>,
+) -> List<ResolvedDiagnostic>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut merged = List<ResolvedDiagnostic>.make()
+  while List<List<ResolvedDiagnostic>>.length(&batches) > usize.ZERO {
+    let mut batch = List<List<ResolvedDiagnostic>>.remove(&mut batches, usize.ZERO)
+    while List<ResolvedDiagnostic>.length(&batch) > usize.ZERO {
+      let diag = List<ResolvedDiagnostic>.remove(&mut batch, usize.ZERO)
+      run List<ResolvedDiagnostic>.append(&mut merged, move diag)
+    }
+  }
+  run sortResolved(&mut merged)
+  return move merged
+}

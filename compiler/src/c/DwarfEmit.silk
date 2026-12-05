@@ -1,0 +1,539 @@
+//! C23 typed-unit -> DWARF v4 debug info builder (`c.DwarfEmit`, `-g`, §6.2 item 12).
+//!
+//! Translates `c.Type.TypeArena` C types (base types including `DW_ATE_decimal_float` for
+//! `_Decimal32`/`64`/`128`, `DW_ATE_complex_float`, `_BitInt(N)`, pointers, qualifiers,
+//! typedefs, structs/unions with byte and bit-field members, enums, arrays), file-scope
+//! globals, and defined functions (with parameters and local variables) into a
+//! `backend.DwarfDebug.DwarfUnit` ready for `AArch64MachOObject.packFragmentWithDwarf` and
+//! `X86ElfObject.packFragmentWithDwarf`.
+
+import backend.AArch64Object { Fragment as A64Fragment, Function as A64Function }
+import backend.DwarfDebug {
+  BaseEncoding,
+  DwarfUnit,
+  EnumeratorDesc,
+  GlobalVarDesc,
+  MemberDesc,
+  SubprogramDesc,
+  TypeKind as DwarfTypeKind,
+  VarDesc,
+  voidTypeId,
+}
+import backend.X86Object { Fragment as X86Fragment, Function as X86Function }
+import c.Ident as Ident { IdentTable }
+import c.Layout as Layout { FieldLayout, RecordLayout }
+import c.Parser { DeclSession }
+import c.Scope { DeclKind, Linkage }
+import c.Stmt { LocalDecl, TypedBody }
+import c.Type {
+  ArrayKind,
+  EnumeratorSpec,
+  FieldSpec,
+  QUAL_CONST,
+  QUAL_RESTRICT,
+  QUAL_VOLATILE,
+  ScalarKind,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import c.TypedTree { TypedDecl, TypedUnit }
+import semantic.CTarget { CTarget }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+const CACHE_UNSEEN: usize = usize.MAX - 1
+const CACHE_IN_PROGRESS: usize = usize.MAX - 2
+
+fn sameBytesDwarf(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn alignUpU64(v: u64, align: u64) -> u64 {
+  if align <= 1 { return v }
+  let rem = v % align
+  if rem == 0 { return v }
+  return v + (align - rem)
+}
+
+fn scalarDebugName(kind: ScalarKind) -> &'static [u8] {
+  return match kind {
+    ScalarKind.Void => b"void"
+    ScalarKind.Bool => b"_Bool"
+    ScalarKind.Char => b"char"
+    ScalarKind.SignedChar => b"signed char"
+    ScalarKind.UnsignedChar => b"unsigned char"
+    ScalarKind.Short => b"short"
+    ScalarKind.UnsignedShort => b"unsigned short"
+    ScalarKind.Int => b"int"
+    ScalarKind.UnsignedInt => b"unsigned int"
+    ScalarKind.Long => b"long"
+    ScalarKind.UnsignedLong => b"unsigned long"
+    ScalarKind.LongLong => b"long long"
+    ScalarKind.UnsignedLongLong => b"unsigned long long"
+    ScalarKind.Int128 => b"__int128"
+    ScalarKind.UnsignedInt128 => b"unsigned __int128"
+    ScalarKind.Float => b"float"
+    ScalarKind.Double => b"double"
+    ScalarKind.LongDouble => b"long double"
+    ScalarKind.NullPtrT => b"nullptr_t"
+    ScalarKind.ComplexFloat => b"complex float"
+    ScalarKind.ComplexDouble => b"complex double"
+    ScalarKind.ComplexLongDouble => b"complex long double"
+    ScalarKind.Decimal32 => b"_Decimal32"
+    ScalarKind.Decimal64 => b"_Decimal64"
+    ScalarKind.Decimal128 => b"_Decimal128"
+    ScalarKind.Decimal64x => b"_Decimal64x"
+    ScalarKind.Decimal128x => b"_Decimal128x"
+    ScalarKind.Float16 => b"_Float16"
+    ScalarKind.Float32 => b"_Float32"
+    ScalarKind.Float64 => b"_Float64"
+    ScalarKind.Float128 => b"_Float128"
+    ScalarKind.Float32x => b"_Float32x"
+    ScalarKind.Float64x => b"_Float64x"
+    ScalarKind.Float128x => b"_Float128x"
+    ScalarKind.ImaginaryFloat => b"float _Imaginary"
+    ScalarKind.ImaginaryDouble => b"double _Imaginary"
+    ScalarKind.ImaginaryLongDouble => b"long double _Imaginary"
+    ScalarKind.ImaginaryFloat16 => b"_Float16 _Imaginary"
+    ScalarKind.ImaginaryFloat32 => b"_Float32 _Imaginary"
+    ScalarKind.ImaginaryFloat64 => b"_Float64 _Imaginary"
+    ScalarKind.ImaginaryFloat128 => b"_Float128 _Imaginary"
+    ScalarKind.ImaginaryFloat32x => b"_Float32x _Imaginary"
+    ScalarKind.ImaginaryFloat64x => b"_Float64x _Imaginary"
+    ScalarKind.ImaginaryFloat128x => b"_Float128x _Imaginary"
+    ScalarKind.ComplexFloat16 => b"complex _Float16"
+    ScalarKind.ComplexFloat32 => b"complex _Float32"
+    ScalarKind.ComplexFloat64 => b"complex _Float64"
+    ScalarKind.ComplexFloat128 => b"complex _Float128"
+    ScalarKind.ComplexFloat32x => b"complex _Float32x"
+    ScalarKind.ComplexFloat64x => b"complex _Float64x"
+    ScalarKind.ComplexFloat128x => b"complex _Float128x"
+  }
+}
+
+fn scalarDebugEncoding(kind: ScalarKind, target: &CTarget) -> u8 {
+  return match kind {
+    ScalarKind.Bool => BaseEncoding.boolean()
+    ScalarKind.Char => if target.charSigned() { BaseEncoding.signedChar() } else { BaseEncoding.unsignedChar() }
+    ScalarKind.SignedChar => BaseEncoding.signedChar()
+    ScalarKind.UnsignedChar => BaseEncoding.unsignedChar()
+    ScalarKind.Short | ScalarKind.Int | ScalarKind.Long | ScalarKind.LongLong | ScalarKind.Int128 => BaseEncoding.signed()
+    ScalarKind.UnsignedShort | ScalarKind.UnsignedInt | ScalarKind.UnsignedLong | ScalarKind.UnsignedLongLong
+    | ScalarKind.UnsignedInt128 | ScalarKind.NullPtrT => BaseEncoding.unsigned()
+    ScalarKind.Decimal32 | ScalarKind.Decimal64 | ScalarKind.Decimal128 | ScalarKind.Decimal64x | ScalarKind.Decimal128x =>
+      BaseEncoding.decimalFloat()
+    ScalarKind.ComplexFloat | ScalarKind.ComplexDouble | ScalarKind.ComplexLongDouble
+    | ScalarKind.ComplexFloat16 | ScalarKind.ComplexFloat32 | ScalarKind.ComplexFloat64
+    | ScalarKind.ComplexFloat128 | ScalarKind.ComplexFloat32x | ScalarKind.ComplexFloat64x
+    | ScalarKind.ComplexFloat128x => BaseEncoding.complexFloat()
+    _ => BaseEncoding.float()
+  }
+}
+
+effect fn appendDecimalU32(out: &mut Bytes, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  if v >= 10 {
+    run appendDecimalU32(&mut out.*, v / 10)
+  }
+  let digit: [u8; 1] = [u32.wrappingToU8(48 + (v % 10))]
+  return run Bytes.append(&mut out.*, &digit)
+}
+
+struct DwarfTypeMapper {
+  typeCache: List<usize>,
+  arrayIndexType: usize,
+  ptrBytes: u64,
+}
+
+impl DwarfTypeMapper {
+  effect fn make(arena: &TypeArena, target: &CTarget) -> DwarfTypeMapper
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let n = arena.typeCount()
+    let mut cache = run List<usize>.makeWithCapacity(n)
+    let mut i = usize.ZERO
+    while i < n {
+      run List<usize>.append(&mut cache, CACHE_UNSEEN)
+      i = i + usize.ONE
+    }
+    return DwarfTypeMapper {
+      typeCache: move cache,
+      arrayIndexType: CACHE_UNSEEN,
+      ptrBytes: u32.toU64(target.pointerLayout().size),
+    }
+  }
+
+  effect fn ensureIndexType(self: &mut Self, cu: &mut DwarfUnit) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.arrayIndexType == CACHE_UNSEEN {
+      self.arrayIndexType = run cu.addBaseType(b"__ARRAY_SIZE_TYPE__", BaseEncoding.unsigned(), self.ptrBytes)
+    }
+    return self.arrayIndexType
+  }
+
+  effect fn emitType(
+    self: &mut Self,
+    ty: TypeId,
+    arena: &TypeArena,
+    target: &CTarget,
+    cu: &mut DwarfUnit,
+    depth: u32,
+  ) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !ty.isValid() || depth > 24 {
+      return voidTypeId()
+    }
+    let idx = u32.toUsize(ty.index)
+    if idx >= List<usize>.length(&self.typeCache) {
+      return voidTypeId()
+    }
+    let cached = List<usize>.get(&self.typeCache, idx)
+    if cached == CACHE_IN_PROGRESS {
+      return voidTypeId()
+    }
+    if cached != CACHE_UNSEEN {
+      return cached
+    }
+    List<usize>.set(&mut self.typeCache, idx, CACHE_IN_PROGRESS)
+
+    let node = arena.node(ty)
+    let result: usize = match node.kind {
+      TypeKind.Scalar => {
+        if node.scalar == ScalarKind.Void {
+          voidTypeId()
+        } else {
+          let sz: u64 = match Layout.scalarLayout(node.scalar, target) {
+            Option<Layout.TypeLayout>.Some { value } => value.size
+            Option<Layout.TypeLayout>.None => 1
+          }
+          run cu.addBaseType(scalarDebugName(node.scalar), scalarDebugEncoding(node.scalar, target), sz)
+        }
+      }
+      TypeKind.BitInt => {
+        let mut name = Bytes.make()
+        if !node.bitIntSigned {
+          run Bytes.append(&mut name, b"unsigned ")
+        }
+        run Bytes.append(&mut name, b"_BitInt(")
+        run appendDecimalU32(&mut name, node.bitIntWidth)
+        run Bytes.append(&mut name, b")")
+        let lay = Layout.bitIntLayout(node.bitIntWidth, target)
+        let enc = if node.bitIntSigned { BaseEncoding.signed() } else { BaseEncoding.unsigned() }
+        run cu.addBaseType(Bytes.asSlice(&name), enc, lay.size)
+      }
+      TypeKind.Pointer => {
+        let innerId = run DwarfTypeMapper.emitType(&mut self.*, node.inner, arena, target, &mut cu.*, depth + 1)
+        run cu.addPointerType(innerId, self.ptrBytes)
+      }
+      TypeKind.Qualified => {
+        let mut curId = run DwarfTypeMapper.emitType(&mut self.*, node.inner, arena, target, &mut cu.*, depth + 1)
+        if (node.quals.bits & QUAL_CONST) != 0 {
+          curId = run cu.addQualifiedType(DwarfTypeKind.Const, curId)
+        }
+        if (node.quals.bits & QUAL_VOLATILE) != 0 {
+          curId = run cu.addQualifiedType(DwarfTypeKind.Volatile, curId)
+        }
+        if (node.quals.bits & QUAL_RESTRICT) != 0 {
+          curId = run cu.addQualifiedType(DwarfTypeKind.Restrict, curId)
+        }
+        curId
+      }
+      TypeKind.Atomic => {
+        run DwarfTypeMapper.emitType(&mut self.*, node.inner, arena, target, &mut cu.*, depth + 1)
+      }
+      TypeKind.Typedef => {
+        let innerId = run DwarfTypeMapper.emitType(&mut self.*, node.inner, arena, target, &mut cu.*, depth + 1)
+        let tdName = Bytes.asSlice(&node.typedefName)
+        if tdName.length > usize.ZERO {
+          run cu.addTypedef(tdName, innerId)
+        } else {
+          innerId
+        }
+      }
+      TypeKind.Array => {
+        let elemId = run DwarfTypeMapper.emitType(&mut self.*, node.inner, arena, target, &mut cu.*, depth + 1)
+        let idxTy = run DwarfTypeMapper.ensureIndexType(&mut self.*, &mut cu.*)
+        let count: u64 = if node.arrayKind == ArrayKind.Constant && node.arrayLen > 0 {
+          node.arrayLen
+        } else {
+          1
+        }
+        run cu.addArray(elemId, idxTy, count)
+      }
+      TypeKind.Tag => {
+        let rec = arena.tagRecord(node.tag)
+        if !rec.isComplete {
+          voidTypeId()
+        } else if rec.kind == TagKind.Enum {
+          let underId = run DwarfTypeMapper.emitType(&mut self.*, rec.enumUnderlying, arena, target, &mut cu.*, depth + 1)
+          let lay: u64 = match run Layout.typeLayout(arena, rec.enumUnderlying, target) {
+            Option<Layout.TypeLayout>.Some { value } => value.size
+            Option<Layout.TypeLayout>.None => 4
+          }
+          let enc = if arena.isSignedInteger(rec.enumUnderlying, target) {
+            BaseEncoding.signed()
+          } else {
+            BaseEncoding.unsigned()
+          }
+          let mut enums = List<EnumeratorDesc>.make()
+          let eSlice = List<EnumeratorSpec>.asSlice(&rec.enumerators)
+          let mut ei = usize.ZERO
+          while ei < eSlice.length {
+            run List<EnumeratorDesc>.append(&mut enums, EnumeratorDesc {
+              name: run Bytes.copy(Bytes.asSlice(&eSlice[ei].name)),
+              value: eSlice[ei].value.toI64Trunc(),
+            })
+            ei = ei + usize.ONE
+          }
+          let eName = if Bytes.length(&rec.identity.tagName) > usize.ZERO {
+            Bytes.asSlice(&rec.identity.tagName)
+          } else {
+            b"(anonymous enum)"
+          }
+          run cu.addEnum(eName, enc, lay, underId, move enums)
+        } else {
+          let isUnion = rec.kind == TagKind.Union
+          let optRlay = run Layout.layoutRecord(arena, node.tag, target)
+          match move optRlay {
+            Option<RecordLayout>.Some { value: rlay } => {
+              let fSpecs = List<FieldSpec>.asSlice(&rec.fields)
+              let fLays = List<FieldLayout>.asSlice(&rlay.fields)
+              let mut members = List<MemberDesc>.make()
+              let mut fi = usize.ZERO
+              while fi < fSpecs.length && fi < fLays.length {
+                let fs = &fSpecs[fi]
+                let fl = fLays[fi]
+                if fl.isBitField && fl.bitWidth == 0 {
+                  fi = fi + usize.ONE
+                  continue
+                }
+                let mTyId = run DwarfTypeMapper.emitType(&mut self.*, fs.ty, arena, target, &mut cu.*, depth + 1)
+                let mName = if Bytes.length(&fs.name) > usize.ZERO {
+                  Bytes.asSlice(&fs.name)
+                } else {
+                  b""
+                }
+                if mTyId != voidTypeId() {
+                  run List<MemberDesc>.append(&mut members, MemberDesc {
+                    name: run Bytes.copy(mName),
+                    typeId: mTyId,
+                    byteOffset: fl.byteOffset,
+                    isBitField: fl.isBitField,
+                    bitOffset: fl.bitOffset,
+                    bitSize: u32.toU64(fl.bitWidth),
+                  })
+                }
+                fi = fi + usize.ONE
+              }
+              let rName = if Bytes.length(&rec.identity.tagName) > usize.ZERO {
+                Bytes.asSlice(&rec.identity.tagName)
+              } else if isUnion {
+                b"(anonymous union)"
+              } else {
+                b"(anonymous struct)"
+              }
+              run cu.addAggregate(isUnion, rName, rlay.size, move members)
+            }
+            Option<RecordLayout>.None => voidTypeId()
+          }
+        }
+      }
+      TypeKind.Function => voidTypeId()
+    }
+    List<usize>.set(&mut self.typeCache, idx, result)
+    return result
+  }
+}
+
+struct TextFnSpan {
+  symbol: Bytes,
+  offset: u64,
+  size: u64,
+}
+
+fn containsSymbol(spans: &[TextFnSpan], sym: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < spans.length {
+    if sameBytesDwarf(Bytes.asSlice(&spans[i].symbol), sym) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn findSpan(spans: &[TextFnSpan], sym: &[u8]) -> Option<usize> {
+  let mut i = usize.ZERO
+  while i < spans.length {
+    if sameBytesDwarf(Bytes.asSlice(&spans[i].symbol), sym) {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+/// Builds a `DwarfUnit` with full C type DIEs, functions (with parameters & locals), and
+/// file-scope globals for one compiled direct-backend translation unit (`-g`, §6.2 item 12).
+pub effect fn buildDwarfUnit(
+  sourceName: &[u8],
+  compDir: &[u8],
+  parsedUnit: &TypedUnit,
+  bodies: &[TypedBody],
+  session: &DeclSession,
+  idents: &IdentTable,
+  a64Frag: &A64Fragment,
+  x86Frag: &X86Fragment,
+  target: &CTarget,
+) -> DwarfUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tid = target.id()
+  let isAarch64 = tid == Id.Aarch64AppleDarwin || tid == Id.Aarch64UnknownLinuxGnu
+  let frameReg: u8 = if isAarch64 { 29 } else { 6 }
+
+  // 1. Compute exact `.text` function offsets & total `.text` size matching `AArch64MachOObject` / `X86ElfObject`.
+  let mut spans = List<TextFnSpan>.make()
+  let mut textCursor: u64 = 0
+  if isAarch64 {
+    let fns = List<A64Function>.asSlice(&a64Frag.functions)
+    if fns.length > usize.ZERO {
+      textCursor = 4 // 4-byte `brk #1` personality stub
+    }
+    let mut fi = usize.ZERO
+    while fi < fns.length {
+      let sym = Bytes.asSlice(&fns[fi].symbol)
+      if !containsSymbol(List<TextFnSpan>.asSlice(&spans), sym) {
+        textCursor = alignUpU64(textCursor, 16)
+        let sz = usize.toU64(Bytes.length(&fns[fi].code))
+        run List<TextFnSpan>.append(&mut spans, TextFnSpan {
+          symbol: run Bytes.copy(sym),
+          offset: textCursor,
+          size: sz,
+        })
+        textCursor = textCursor + sz
+      }
+      fi = fi + usize.ONE
+    }
+  } else {
+    let fns = List<X86Function>.asSlice(&x86Frag.functions)
+    let mut fi = usize.ZERO
+    while fi < fns.length {
+      let sym = Bytes.asSlice(&fns[fi].symbol)
+      if !containsSymbol(List<TextFnSpan>.asSlice(&spans), sym) {
+        textCursor = alignUpU64(textCursor, 16)
+        let sz = usize.toU64(Bytes.length(&fns[fi].code))
+        run List<TextFnSpan>.append(&mut spans, TextFnSpan {
+          symbol: run Bytes.copy(sym),
+          offset: textCursor,
+          size: sz,
+        })
+        textCursor = textCursor + sz
+      }
+      fi = fi + usize.ONE
+    }
+  }
+  if textCursor == 0 {
+    textCursor = 4
+  }
+
+  let mut cu = run DwarfUnit.make(b"silk cc (C23)", sourceName, compDir, textCursor, frameReg)
+  let mut mapper = run DwarfTypeMapper.make(&session.types, target)
+  let spanSlice = List<TextFnSpan>.asSlice(&spans)
+
+  // 2. Emit file-scope typedefs, tagged types, and globals so all declared C types have DIEs.
+  let decls = List<TypedDecl>.asSlice(&parsedUnit.decls)
+  let mut di = usize.ZERO
+  while di < decls.length {
+    let d = decls[di]
+    if d.kind == DeclKind.Typedef && d.ty.isValid() {
+      let inner = run mapper.emitType(d.ty, &session.types, target, &mut cu, 0)
+      if d.name != Ident.NONE {
+        drop run cu.addTypedef(IdentTable.spelling(idents, d.name), inner)
+      }
+    } else if d.kind == DeclKind.Object && d.name != Ident.NONE && d.ty.isValid() {
+      let tyId = run mapper.emitType(d.ty, &session.types, target, &mut cu, 0)
+      if tyId != voidTypeId() {
+        run List<GlobalVarDesc>.append(&mut cu.globals, GlobalVarDesc {
+          name: run Bytes.copy(IdentTable.spelling(idents, d.name)),
+          typeId: tyId,
+          declLine: u32.toU64(if d.span.line == 0 { 1 } else { d.span.line }),
+          external: d.linkage == Linkage.External,
+        })
+      }
+    }
+    di = di + usize.ONE
+  }
+
+  // 3. Emit `DW_TAG_subprogram` + parameters & local variables for each defined function body.
+  let mut bi = usize.ZERO
+  while bi < bodies.length {
+    let b = &bodies[bi]
+    let fnName = IdentTable.spelling(idents, b.funcName)
+    let mut textOff: u64 = 0
+    let mut codeSz: u64 = 0
+    if let Option<usize>.Some { value: si } = findSpan(spanSlice, fnName) {
+      textOff = spanSlice[si].offset
+      codeSz = spanSlice[si].size
+    }
+    if codeSz > 0 {
+      let retId = run mapper.emitType(b.returnTy, &session.types, target, &mut cu, 0)
+      let mut vars = List<VarDesc>.make()
+      let locals = List<LocalDecl>.asSlice(&b.localDecls)
+      let mut li = usize.ZERO
+      let mut estFbOff: i64 = -8
+      while li < locals.length {
+        let ld = locals[li]
+        if !ld.isExtern && !ld.isStaticLocal && ld.name != Ident.NONE && ld.ty.isValid() {
+          let vTyId = run mapper.emitType(ld.ty, &session.types, target, &mut cu, 0)
+          if vTyId != voidTypeId() {
+            let sz: u64 = match run Layout.typeLayout(&session.types, ld.ty, target) {
+              Option<Layout.TypeLayout>.Some { value } => if value.size == 0 { 8 } else { alignUpU64(value.size, 8) }
+              Option<Layout.TypeLayout>.None => 8
+            }
+            estFbOff = estFbOff - u64.wrappingToI64(sz)
+            run List<VarDesc>.append(&mut vars, VarDesc {
+              name: run Bytes.copy(IdentTable.spelling(idents, ld.name)),
+              typeId: vTyId,
+              declLine: u32.toU64(if ld.span.line == 0 { 1 } else { ld.span.line }),
+              fbOffset: estFbOff,
+              isParam: ld.isParam,
+            })
+          }
+        }
+        li = li + usize.ONE
+      }
+      let fnDeclIdx = u32.toUsize(b.declId)
+      let rawLine: u32 = if fnDeclIdx < decls.length { decls[fnDeclIdx].span.line } else { 1 }
+      let declLine = u32.toU64(if rawLine == 0 { 1 } else { rawLine })
+      run List<SubprogramDesc>.append(&mut cu.subprograms, SubprogramDesc {
+        name: run Bytes.copy(fnName),
+        returnType: retId,
+        declLine: declLine,
+        textOffset: textOff,
+        codeSize: codeSz,
+        external: true,
+        vars: move vars,
+      })
+    }
+    bi = bi + usize.ONE
+  }
+
+  return move cu
+}

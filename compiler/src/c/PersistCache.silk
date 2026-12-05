@@ -1,0 +1,1870 @@
+//! §4.5 Persistent 4-Layer `DiskCache` Bridge & Batch-`stat` No-Op Build Cache (`PersistCache`).
+//!
+//! Wires `c.DiskCache` (immutable segments under `~/.silk/cache/v1/cc` mapped read-only via
+//! `MappedFile`, atomic index publish, bounded `RetentionPolicy`) into all four `silk cc` cache
+//! layers and into per-invocation/project-session no-op validation:
+//! - **Layer 1 (`TokenFile`, §4.1)**: skips C lexing, splice scanning, and conditional-branch
+//!   linking across separate processes, re-interning identifier tokens into the active `IdentTable`.
+//! - **Layer 2 (`IncludeMemo`, §4.2)**: portable spelling-keyed inclusion summaries and read/delta
+//!   digests persisted across invocations.
+//! - **Layer 3 (`DeclCache`, §4.3)**: portable spelling-keyed file-scope declaration chunk summaries
+//!   persisted across invocations.
+//! - **Layer 4 (`BodyCache`, §4.4)**: full compiled `FragmentTemplate` (encoded machine-code
+//!   fragment + local data metadata + reconciliation facts) and `BodyReadSet` (stored by identifier
+//!   spelling, validated against the live `BodyReadEnv` on load), enabling cross-process per-function
+//!   reuse without re-parsing, SSA lowering, or machine-code emission.
+//! - **No-Op Build Cache (`BuildInputs` + `FileTime.statBatch`, §4.5)**: validates every watched
+//!   source/header/embed file, include directory, and output file in a single `statBatch` pass,
+//!   returning immediately (or restoring missing `.o` artifacts from `DiskCache`) when unchanged —
+//!   strictly bypassed whenever `isTimeDependent` (`__DATE__`/`__TIME__`/`__TIMESTAMP__`) is set.
+
+import c.BodyCache {
+  BlockExternFact,
+  BodyCacheKey,
+  BodyCacheStore,
+  BodyCalleeRead,
+  BodyConstInitRead,
+  BodyIdentRead,
+  BodyReadEnv,
+  BodyReadSet,
+  BodyReconcileFacts,
+  BodyTagRead,
+  FragmentTemplate,
+  LocalDataKind,
+  LocalDataPointerTemplate,
+  LocalDataTemplate,
+  TemplateDebugRow,
+  TemplateReloc,
+}
+import c.Diag { StoredDiagnostic }
+import c.HostEnv { CcHostInput }
+import c.DiskCache { CacheStats, DiskCache, DiskCacheError, Key128, RetentionPolicy }
+import c.Ident as Ident { IdentTable }
+import c.Loc { PpDiag }
+import c.Scope { TagKind }
+import c.Token as Tok { Token, TokenFile }
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.file_time { FileTimestamp, StatBatchEntry, statBatch }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+
+const MAGIC_L1: u32 = 0x314C4343 // "CCL1"
+const MAGIC_L2: u32 = 0x324C4343 // "CCL2"
+const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
+const MAGIC_L4: u32 = 0x344C4343 // "CCL4"
+const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
+const MAGIC_FRAG: u32 = 0x47524643 // "CFRG"
+
+/// Cached per-unit compiled fragment returned by [`PersistCache.tryLoadUnitFragment`] on a
+/// `FileTime.statBatch` hit (§4.5 project session fast path).
+pub struct CachedUnitFragment {
+  pub encodedA64: Bytes,
+  pub encodedX86: Bytes,
+  pub localSymbols: List<Bytes>,
+  pub stderrBytes: Bytes,
+}
+
+/// Portable cross-process Layer 2 (`IncludeMemo`, §4.2) summary stored in `DiskCache`.
+pub struct IncludeDiskSummary {
+  pub fileHash: ContentHash,
+  pub modeHash: ContentHash,
+  pub macroReadNames: List<Bytes>,
+  pub negativeNames: List<Bytes>,
+  pub includeReadHashes: List<ContentHash>,
+  pub producedDigest: ContentHash,
+  pub isTimeDependent: bool,
+}
+
+/// Portable cross-process Layer 3 (`DeclCache`, §4.3) summary stored in `DiskCache`.
+pub struct DeclDiskSummary {
+  pub chunkDigest: ContentHash,
+  pub modeHash: ContentHash,
+  pub entryPragmaDigest: ContentHash,
+  pub entryScopeDigest: ContentHash,
+  pub exitPragmaDigest: ContentHash,
+  pub declNames: List<Bytes>,
+  pub declDigests: List<ContentHash>,
+  pub bodyCount: u32,
+}
+
+/// Per-layer persistent disk cache hit counters for telemetry and tests.
+pub struct PersistCounters {
+  pub l1Hits: u64,
+  pub l1Stores: u64,
+  pub l2Hits: u64,
+  pub l2Stores: u64,
+  pub l3Hits: u64,
+  pub l3Stores: u64,
+  pub l4Hits: u64,
+  pub l4Stores: u64,
+  pub noopHits: u64,
+  pub noopStores: u64,
+}
+
+impl Copy for PersistCounters {}
+
+/// Persistent 4-layer + no-op cache backed by `c.DiskCache` (mapped read-only segments).
+pub struct PersistCache {
+  disk: Option<DiskCache>,
+  pub counters: PersistCounters,
+}
+
+// =================================================================================================
+// Binary Encoding / Decoding Primitives
+// =================================================================================================
+
+struct Reader {
+  pos: usize,
+  ok: bool,
+}
+
+effect fn pushU8(out: &mut Bytes, v: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 1] = [v]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU16(out: &mut Bytes, v: u16) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 2] = [
+    u16.wrappingToU8(v),
+    u16.wrappingToU8(u16.shiftRight(v, 8)),
+  ]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU32(out: &mut Bytes, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 4] = [
+    u32.wrappingToU8(v),
+    u32.wrappingToU8(u32.shiftRight(v, 8)),
+    u32.wrappingToU8(u32.shiftRight(v, 16)),
+    u32.wrappingToU8(u32.shiftRight(v, 24)),
+  ]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU64(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU32(&mut out.*, u64.wrappingToU32(v))
+  return run pushU32(&mut out.*, u64.wrappingToU32(u64.shiftRight(v, 32)))
+}
+
+effect fn pushHash(out: &mut Bytes, h: ContentHash) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU64(&mut out.*, h.high)
+  return run pushU64(&mut out.*, h.low)
+}
+
+effect fn pushKey128(out: &mut Bytes, k: Key128) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU64(&mut out.*, k.high)
+  return run pushU64(&mut out.*, k.low)
+}
+
+effect fn pushBytes(out: &mut Bytes, slice: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU32(&mut out.*, usize.wrappingToU32(slice.length))
+  if slice.length > usize.ZERO {
+    run Bytes.append(&mut out.*, slice)
+  }
+  return ()
+}
+
+fn readU8(src: &[u8], r: &mut Reader) -> u8 {
+  if !r.ok || r.pos + 1 > src.length {
+    r.ok = false
+    return 0
+  }
+  let v = src[r.pos]
+  r.pos = r.pos + 1
+  return v
+}
+
+fn readU16(src: &[u8], r: &mut Reader) -> u16 {
+  if !r.ok || r.pos + 2 > src.length {
+    r.ok = false
+    return 0
+  }
+  let v = u8.toU16(src[r.pos]) | u16.shiftLeft(u8.toU16(src[r.pos + 1]), 8)
+  r.pos = r.pos + 2
+  return v
+}
+
+fn readU32(src: &[u8], r: &mut Reader) -> u32 {
+  if !r.ok || r.pos + 4 > src.length {
+    r.ok = false
+    return 0
+  }
+  let v = u8.toU32(src[r.pos])
+    | u32.shiftLeft(u8.toU32(src[r.pos + 1]), 8)
+    | u32.shiftLeft(u8.toU32(src[r.pos + 2]), 16)
+    | u32.shiftLeft(u8.toU32(src[r.pos + 3]), 24)
+  r.pos = r.pos + 4
+  return v
+}
+
+fn readU64(src: &[u8], r: &mut Reader) -> u64 {
+  let lo = u32.toU64(readU32(src, &mut r.*))
+  let hi = u32.toU64(readU32(src, &mut r.*))
+  return lo | u64.shiftLeft(hi, 32)
+}
+
+fn readHash(src: &[u8], r: &mut Reader) -> ContentHash {
+  let hi = readU64(src, &mut r.*)
+  let lo = readU64(src, &mut r.*)
+  return ContentHash { high: hi, low: lo }
+}
+
+fn readKey128(src: &[u8], r: &mut Reader) -> Key128 {
+  let hi = readU64(src, &mut r.*)
+  let lo = readU64(src, &mut r.*)
+  return Key128 { high: hi, low: lo }
+}
+
+effect fn readBytes(src: &[u8], r: &mut Reader) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let len = u32.toUsize(readU32(src, &mut r.*))
+  if !r.ok || r.pos + len > src.length {
+    r.ok = false
+    return Bytes.make()
+  }
+  let out = if len > usize.ZERO {
+    run Bytes.copy(Slice.view<u8>(src, r.pos, len))
+  } else {
+    Bytes.make()
+  }
+  r.pos = r.pos + len
+  return move out
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn tagKindToU8(k: TagKind) -> u8 {
+  return match k {
+    TagKind.Struct => 0
+    TagKind.Union => 1
+    TagKind.Enum => 2
+  }
+}
+
+fn tagKindFromU8(v: u8) -> TagKind {
+  if v == 1 { return TagKind.Union }
+  if v == 2 { return TagKind.Enum }
+  return TagKind.Struct
+}
+
+fn localDataKindToU8(k: LocalDataKind) -> u8 {
+  return match k {
+    LocalDataKind.StaticLocal => 0
+    LocalDataKind.StringLiteral => 1
+    LocalDataKind.CompoundLiteral => 2
+    LocalDataKind.FuncName => 3
+  }
+}
+
+fn localDataKindFromU8(v: u8) -> LocalDataKind {
+  if v == 1 { return LocalDataKind.StringLiteral }
+  if v == 2 { return LocalDataKind.CompoundLiteral }
+  if v == 3 { return LocalDataKind.FuncName }
+  return LocalDataKind.StaticLocal
+}
+
+// =================================================================================================
+// Key Construction Helpers
+// =================================================================================================
+
+// The running compiler's identity for the persistent cache: the size, modification and change
+// times of its executable (`/proc/self/exe`, else the path it was started by), or none when neither
+// can be read.
+effect fn compilerIdentity(host: &mut CcHostInput) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut candidates = List<Path>.make()
+  if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.make("/proc/self/exe")) {
+    run candidates.append(move value)
+  }
+  let started = run Effect.result(HostInput.argument(usize.ZERO) |> Effect.provideMut<HostInput>(&mut host.*))
+  if let Result<Option<Bytes>, HostInputError | OutOfMemoryError>.Success { value: Option<Bytes>.Some { value: arg } } = move started {
+    if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.fromBytes(arg.asSlice())) {
+      run candidates.append(move value)
+    }
+  }
+  let stats = run statBatch(candidates.asSlice())
+  let listed = stats.asSlice()
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let entry = listed[at]
+    if entry.exists && !entry.isDirectory {
+      let mut identity = run Bytes.copy(b"silk-cc-compiler\x00")
+      run appendHexWord(&mut identity, entry.bytes)
+      run appendHexWord(&mut identity, (i64.checkedToU64(entry.modified.seconds) |> Option<u64>.unwrapOr(0)))
+      run appendHexWord(&mut identity, u32.toU64(entry.modified.nanoseconds))
+      run appendHexWord(&mut identity, (i64.checkedToU64(entry.changed.seconds) |> Option<u64>.unwrapOr(0)))
+      run appendHexWord(&mut identity, u32.toU64(entry.changed.nanoseconds))
+      return Option<Bytes>.some(move identity)
+    }
+    at = at + usize.ONE
+  }
+  return Option<Bytes>.none()
+}
+
+// Appends `value` as 16 lowercase hex digits.
+effect fn appendHexWord(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut shift: u64 = 60
+  while true {
+    let nibble = u64.toU8(u64.bitAnd(u64.shiftRight(value, shift), 15))
+    let digit: u8 = if nibble < 10 { nibble + 48 } else { nibble + 87 }
+    run Bytes.append(&mut out.*, &[digit])
+    if shift == 0 { break }
+    shift = shift - 4
+  }
+  return ()
+}
+
+effect fn makeL1Key(contentHash: ContentHash, dialect: u32) -> Key128 ! OutOfMemoryError ? &mut Allocator {
+  let mut buf = run Bytes.copy(b"CC_L1_TOK_V1\x00")
+  run pushHash(&mut buf, contentHash)
+  run pushU32(&mut buf, dialect)
+  return Key128.hash(Bytes.asSlice(&buf))
+}
+
+effect fn makeL2Key(fileHash: ContentHash, modeHash: ContentHash) -> Key128 ! OutOfMemoryError ? &mut Allocator {
+  let mut buf = run Bytes.copy(b"CC_L2_INC_V1\x00")
+  run pushHash(&mut buf, fileHash)
+  run pushHash(&mut buf, modeHash)
+  return Key128.hash(Bytes.asSlice(&buf))
+}
+
+effect fn makeL3Key(chunkDigest: ContentHash, modeHash: ContentHash) -> Key128 ! OutOfMemoryError ? &mut Allocator {
+  let mut buf = run Bytes.copy(b"CC_L3_DECL_V1\x00")
+  run pushHash(&mut buf, chunkDigest)
+  run pushHash(&mut buf, modeHash)
+  return Key128.hash(Bytes.asSlice(&buf))
+}
+
+effect fn makeL4Key(key: BodyCacheKey, targetTag: u32, optTag: u32) -> Key128 ! OutOfMemoryError ? &mut Allocator {
+  let mut buf = run Bytes.copy(b"CC_L4_BODY_V1\x00")
+  run pushHash(&mut buf, key.declDigest)
+  run pushHash(&mut buf, key.tokensDigest)
+  run pushHash(&mut buf, key.modeHash)
+  run pushHash(&mut buf, key.pragmaDigest)
+  run pushU32(&mut buf, targetTag)
+  run pushU32(&mut buf, optTag)
+  return Key128.hash(Bytes.asSlice(&buf))
+}
+
+/// Computes the deterministic 128-bit no-op build key for one `silk cc` invocation (§4.5).
+pub effect fn makeNoOpBuildKey(
+  actionTag: u32,
+  targetTriple: &[u8],
+  optTag: u32,
+  backendTag: u32,
+  modeHash: ContentHash,
+  predefsHash: ContentHash,
+  flagsHash: ContentHash,
+  inputPaths: &[Bytes],
+  outputPaths: &[Bytes],
+) -> Key128
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut buf = run Bytes.copy(b"CC_NOOP_V1\x00")
+  run pushU32(&mut buf, actionTag)
+  run pushBytes(&mut buf, targetTriple)
+  run pushU32(&mut buf, optTag)
+  run pushU32(&mut buf, backendTag)
+  run pushHash(&mut buf, modeHash)
+  run pushHash(&mut buf, predefsHash)
+  run pushHash(&mut buf, flagsHash)
+  run pushU32(&mut buf, usize.wrappingToU32(inputPaths.length))
+  let mut i = usize.ZERO
+  while i < inputPaths.length {
+    run pushBytes(&mut buf, Bytes.asSlice(&inputPaths[i]))
+    i = i + usize.ONE
+  }
+  run pushU32(&mut buf, usize.wrappingToU32(outputPaths.length))
+  i = usize.ZERO
+  while i < outputPaths.length {
+    run pushBytes(&mut buf, Bytes.asSlice(&outputPaths[i]))
+    i = i + usize.ONE
+  }
+  return Key128.hash(Bytes.asSlice(&buf))
+}
+
+// =================================================================================================
+// Layer 1 (`TokenFile`, §4.1) Serialization
+// =================================================================================================
+
+effect fn encodeTokenFile(tf: &TokenFile, rawBytes: &[u8], idents: &IdentTable) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run pushU32(&mut out, MAGIC_L1)
+  run pushU32(&mut out, tf.dialect)
+  let tfBytes = Bytes.asSlice(&tf.bytes)
+  let sameRaw = sameBytes(tfBytes, rawBytes)
+  run pushU8(&mut out, if sameRaw { 1 } else { 0 })
+  if !sameRaw {
+    run pushBytes(&mut out, tfBytes)
+  }
+  run pushU8(&mut out, if tf.hasPragmaOnce { 1 } else { 0 })
+  if tf.includeGuard != Ident.NONE {
+    run pushBytes(&mut out, IdentTable.spelling(idents, tf.includeGuard))
+  } else {
+    run pushBytes(&mut out, b"")
+  }
+
+  let toks = List<Token>.asSlice(&tf.tokens)
+  let lines = List<u32>.asSlice(&tf.tokenLines)
+  let cols = List<u32>.asSlice(&tf.tokenCols)
+  let bNext = List<u32>.asSlice(&tf.branchNext)
+  let bEnd = List<u32>.asSlice(&tf.branchEndif)
+  run pushU32(&mut out, usize.wrappingToU32(toks.length))
+  let mut i = usize.ZERO
+  while i < toks.length {
+    let t = toks[i]
+    run pushU8(&mut out, t.kind)
+    run pushU8(&mut out, t.flags)
+    run pushU16(&mut out, t.length)
+    run pushU32(&mut out, t.start)
+    run pushU32(&mut out, if i < lines.length { lines[i] } else { 0 })
+    run pushU32(&mut out, if i < cols.length { cols[i] } else { 0 })
+    run pushU32(&mut out, if i < bNext.length { bNext[i] } else { u32.MAX })
+    run pushU32(&mut out, if i < bEnd.length { bEnd[i] } else { u32.MAX })
+    i = i + usize.ONE
+  }
+
+  let longs = List<u32>.asSlice(&tf.longLengths)
+  run pushU32(&mut out, usize.wrappingToU32(longs.length))
+  i = usize.ZERO
+  while i < longs.length {
+    run pushU32(&mut out, longs[i])
+    i = i + usize.ONE
+  }
+
+  let diags = List<PpDiag>.asSlice(&tf.lexDiags)
+  run pushU32(&mut out, usize.wrappingToU32(diags.length))
+  i = usize.ZERO
+  while i < diags.length {
+    let d = diags[i]
+    run pushU16(&mut out, d.code)
+    run pushU16(&mut out, d.warningGroup)
+    run pushU8(&mut out, d.defaultSeverity)
+    run pushU8(&mut out, d.localPragmaOverride)
+    run pushU8(&mut out, if d.fromSystemHeaderMacro { 1 } else { 0 })
+    run pushU8(&mut out, if d.inSystemHeader { 1 } else { 0 })
+    run pushU32(&mut out, d.chunkInstance)
+    run pushU32(&mut out, d.tokenIndex)
+    run pushU32(&mut out, d.line)
+    run pushU32(&mut out, d.col)
+    run pushU32(&mut out, d.messageStart)
+    run pushU32(&mut out, d.messageLen)
+    i = i + usize.ONE
+  }
+  run pushBytes(&mut out, Bytes.asSlice(&tf.diagStrings))
+  return move out
+}
+
+effect fn decodeTokenFile(
+  data: &[u8],
+  rawBytes: &[u8],
+  contentHash: ContentHash,
+  dialect: u32,
+  idents: &mut IdentTable,
+) -> Option<TokenFile>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut r = Reader { pos: usize.ZERO, ok: true }
+  let magic = readU32(data, &mut r)
+  let storedDialect = readU32(data, &mut r)
+  if !r.ok || magic != MAGIC_L1 || storedDialect != dialect {
+    return Option<TokenFile>.none()
+  }
+  let sameRaw = readU8(data, &mut r) != 0
+  let bytes = if sameRaw {
+    run Bytes.copy(rawBytes)
+  } else {
+    run readBytes(data, &mut r)
+  }
+  let hasPragmaOnce = readU8(data, &mut r) != 0
+  let guardBytes = run readBytes(data, &mut r)
+  let includeGuard = if Bytes.length(&guardBytes) > usize.ZERO {
+    run IdentTable.intern(&mut idents.*, Bytes.asSlice(&guardBytes))
+  } else {
+    Ident.NONE
+  }
+
+  let tokCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok {
+    return Option<TokenFile>.none()
+  }
+  let mut tokens = run List<Token>.makeWithCapacity(tokCount)
+  let mut tokenIdents = run List<u32>.makeWithCapacity(tokCount)
+  let mut tokenLines = run List<u32>.makeWithCapacity(tokCount)
+  let mut tokenCols = run List<u32>.makeWithCapacity(tokCount)
+  let mut branchNext = run List<u32>.makeWithCapacity(tokCount)
+  let mut branchEndif = run List<u32>.makeWithCapacity(tokCount)
+
+  let mut i = usize.ZERO
+  while i < tokCount && r.ok {
+    let kind = readU8(data, &mut r)
+    let flags = readU8(data, &mut r)
+    let length = readU16(data, &mut r)
+    let start = readU32(data, &mut r)
+    let line = readU32(data, &mut r)
+    let col = readU32(data, &mut r)
+    let bn = readU32(data, &mut r)
+    let be = readU32(data, &mut r)
+    run List<Token>.append(&mut tokens, Token { kind: kind, flags: flags, length: length, start: start })
+    run List<u32>.append(&mut tokenLines, line)
+    run List<u32>.append(&mut tokenCols, col)
+    run List<u32>.append(&mut branchNext, bn)
+    run List<u32>.append(&mut branchEndif, be)
+    run List<u32>.append(&mut tokenIdents, Ident.NONE)
+    i = i + usize.ONE
+  }
+
+  let longCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok {
+    return Option<TokenFile>.none()
+  }
+  let mut longLengths = run List<u32>.makeWithCapacity(longCount)
+  i = usize.ZERO
+  while i < longCount && r.ok {
+    run List<u32>.append(&mut longLengths, readU32(data, &mut r))
+    i = i + usize.ONE
+  }
+
+  let diagCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok {
+    return Option<TokenFile>.none()
+  }
+  let mut lexDiags = run List<PpDiag>.makeWithCapacity(diagCount)
+  i = usize.ZERO
+  while i < diagCount && r.ok {
+    let code = readU16(data, &mut r)
+    let wGroup = readU16(data, &mut r)
+    let defSev = readU8(data, &mut r)
+    let locOv = readU8(data, &mut r)
+    let fromSys = readU8(data, &mut r) != 0
+    let inSys = readU8(data, &mut r) != 0
+    let cInst = readU32(data, &mut r)
+    let tIdx = readU32(data, &mut r)
+    let dLine = readU32(data, &mut r)
+    let dCol = readU32(data, &mut r)
+    let mStart = readU32(data, &mut r)
+    let mLen = readU32(data, &mut r)
+    run List<PpDiag>.append(
+      &mut lexDiags,
+      PpDiag {
+        code: code,
+        warningGroup: wGroup,
+        defaultSeverity: defSev,
+        localPragmaOverride: locOv,
+        fromSystemHeaderMacro: fromSys,
+        inSystemHeader: inSys,
+        chunkInstance: cInst,
+        tokenIndex: tIdx,
+        line: dLine,
+        col: dCol,
+        messageStart: mStart,
+        messageLen: mLen,
+      },
+    )
+    i = i + usize.ONE
+  }
+  let diagStrings = run readBytes(data, &mut r)
+  if !r.ok {
+    return Option<TokenFile>.none()
+  }
+
+  // Re-intern every identifier token into this process's `IdentTable` directly from `bytes`.
+  let srcBytes = Bytes.asSlice(&bytes)
+  let tokSlice = List<Token>.asSlice(&tokens)
+  let longSlice = List<u32>.asSlice(&longLengths)
+  let mut identMut = List<u32>.asMutSlice(&mut tokenIdents)
+  i = usize.ZERO
+  while i < tokSlice.length {
+    let t = tokSlice[i]
+    if t.kind == Tok.TK_IDENT {
+      let st = u32.toUsize(t.start)
+      let len = if t.length == u16.MAX && i < longSlice.length {
+        u32.toUsize(longSlice[i])
+      } else {
+        u16.toUsize(t.length)
+      }
+      if st + len <= srcBytes.length {
+        identMut[i] = run IdentTable.intern(&mut idents.*, Slice.view<u8>(srcBytes, st, len))
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  return Option<TokenFile>.some(TokenFile {
+    contentHash: contentHash,
+    dialect: dialect,
+    bytes: move bytes,
+    tokens: move tokens,
+    tokenIdents: move tokenIdents,
+    tokenLines: move tokenLines,
+    tokenCols: move tokenCols,
+    longLengths: move longLengths,
+    lexDiags: move lexDiags,
+    diagStrings: move diagStrings,
+    branchNext: move branchNext,
+    branchEndif: move branchEndif,
+    includeGuard: includeGuard,
+    hasPragmaOnce: hasPragmaOnce,
+  })
+}
+
+// =================================================================================================
+// Layer 2 & Layer 3 Summary Serialization
+// =================================================================================================
+
+effect fn encodeIncludeSummary(s: &IncludeDiskSummary) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run pushU32(&mut out, MAGIC_L2)
+  run pushHash(&mut out, s.fileHash)
+  run pushHash(&mut out, s.modeHash)
+  run pushHash(&mut out, s.producedDigest)
+  run pushU8(&mut out, if s.isTimeDependent { 1 } else { 0 })
+  let mrs = List<Bytes>.asSlice(&s.macroReadNames)
+  run pushU32(&mut out, usize.wrappingToU32(mrs.length))
+  let mut i = usize.ZERO
+  while i < mrs.length {
+    run pushBytes(&mut out, Bytes.asSlice(&mrs[i]))
+    i = i + usize.ONE
+  }
+  let negs = List<Bytes>.asSlice(&s.negativeNames)
+  run pushU32(&mut out, usize.wrappingToU32(negs.length))
+  i = usize.ZERO
+  while i < negs.length {
+    run pushBytes(&mut out, Bytes.asSlice(&negs[i]))
+    i = i + usize.ONE
+  }
+  let incs = List<ContentHash>.asSlice(&s.includeReadHashes)
+  run pushU32(&mut out, usize.wrappingToU32(incs.length))
+  i = usize.ZERO
+  while i < incs.length {
+    run pushHash(&mut out, incs[i])
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn decodeIncludeSummary(data: &[u8]) -> Option<IncludeDiskSummary> ! OutOfMemoryError ? &mut Allocator {
+  let mut r = Reader { pos: usize.ZERO, ok: true }
+  if readU32(data, &mut r) != MAGIC_L2 || !r.ok {
+    return Option<IncludeDiskSummary>.none()
+  }
+  let fileHash = readHash(data, &mut r)
+  let modeHash = readHash(data, &mut r)
+  let producedDigest = readHash(data, &mut r)
+  let isTimeDependent = readU8(data, &mut r) != 0
+  let mrCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<IncludeDiskSummary>.none() }
+  let mut macroReadNames = run List<Bytes>.makeWithCapacity(mrCount)
+  let mut i = usize.ZERO
+  while i < mrCount && r.ok {
+    run List<Bytes>.append(&mut macroReadNames, run readBytes(data, &mut r))
+    i = i + usize.ONE
+  }
+  let negCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<IncludeDiskSummary>.none() }
+  let mut negativeNames = run List<Bytes>.makeWithCapacity(negCount)
+  i = usize.ZERO
+  while i < negCount && r.ok {
+    run List<Bytes>.append(&mut negativeNames, run readBytes(data, &mut r))
+    i = i + usize.ONE
+  }
+  let incCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<IncludeDiskSummary>.none() }
+  let mut includeReadHashes = run List<ContentHash>.makeWithCapacity(incCount)
+  i = usize.ZERO
+  while i < incCount && r.ok {
+    run List<ContentHash>.append(&mut includeReadHashes, readHash(data, &mut r))
+    i = i + usize.ONE
+  }
+  if !r.ok { return Option<IncludeDiskSummary>.none() }
+  return Option<IncludeDiskSummary>.some(IncludeDiskSummary {
+    fileHash: fileHash,
+    modeHash: modeHash,
+    macroReadNames: move macroReadNames,
+    negativeNames: move negativeNames,
+    includeReadHashes: move includeReadHashes,
+    producedDigest: producedDigest,
+    isTimeDependent: isTimeDependent,
+  })
+}
+
+effect fn encodeDeclSummary(s: &DeclDiskSummary) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run pushU32(&mut out, MAGIC_L3)
+  run pushHash(&mut out, s.chunkDigest)
+  run pushHash(&mut out, s.modeHash)
+  run pushHash(&mut out, s.entryPragmaDigest)
+  run pushHash(&mut out, s.entryScopeDigest)
+  run pushHash(&mut out, s.exitPragmaDigest)
+  run pushU32(&mut out, s.bodyCount)
+  let names = List<Bytes>.asSlice(&s.declNames)
+  let digests = List<ContentHash>.asSlice(&s.declDigests)
+  let n = if names.length < digests.length { names.length } else { digests.length }
+  run pushU32(&mut out, usize.wrappingToU32(n))
+  let mut i = usize.ZERO
+  while i < n {
+    run pushBytes(&mut out, Bytes.asSlice(&names[i]))
+    run pushHash(&mut out, digests[i])
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn decodeDeclSummary(data: &[u8]) -> Option<DeclDiskSummary> ! OutOfMemoryError ? &mut Allocator {
+  let mut r = Reader { pos: usize.ZERO, ok: true }
+  if readU32(data, &mut r) != MAGIC_L3 || !r.ok {
+    return Option<DeclDiskSummary>.none()
+  }
+  let chunkDigest = readHash(data, &mut r)
+  let modeHash = readHash(data, &mut r)
+  let entryPragmaDigest = readHash(data, &mut r)
+  let entryScopeDigest = readHash(data, &mut r)
+  let exitPragmaDigest = readHash(data, &mut r)
+  let bodyCount = readU32(data, &mut r)
+  let n = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DeclDiskSummary>.none() }
+  let mut declNames = run List<Bytes>.makeWithCapacity(n)
+  let mut declDigests = run List<ContentHash>.makeWithCapacity(n)
+  let mut i = usize.ZERO
+  while i < n && r.ok {
+    run List<Bytes>.append(&mut declNames, run readBytes(data, &mut r))
+    run List<ContentHash>.append(&mut declDigests, readHash(data, &mut r))
+    i = i + usize.ONE
+  }
+  if !r.ok { return Option<DeclDiskSummary>.none() }
+  return Option<DeclDiskSummary>.some(DeclDiskSummary {
+    chunkDigest: chunkDigest,
+    modeHash: modeHash,
+    entryPragmaDigest: entryPragmaDigest,
+    entryScopeDigest: entryScopeDigest,
+    exitPragmaDigest: exitPragmaDigest,
+    declNames: move declNames,
+    declDigests: move declDigests,
+    bodyCount: bodyCount,
+  })
+}
+
+// =================================================================================================
+// Layer 4 (`BodyCache`, §4.4) Serialization (Spelling-Keyed ReadSet + Encoded FragmentTemplate)
+// =================================================================================================
+
+effect fn encodeBodyRecord(
+  reads: &BodyReadSet,
+  tmpl: &FragmentTemplate,
+  idents: &IdentTable,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run pushU32(&mut out, MAGIC_L4)
+
+  // 1. BodyReadSet (identifier spellings so lookups survive across separate processes).
+  let idReads = List<BodyIdentRead>.asSlice(&reads.identReads)
+  run pushU32(&mut out, usize.wrappingToU32(idReads.length))
+  let mut i = usize.ZERO
+  while i < idReads.length {
+    let ir = idReads[i]
+    run pushBytes(&mut out, IdentTable.spelling(idents, ir.name))
+    run pushU8(&mut out, if ir.found { 1 } else { 0 })
+    run pushU8(&mut out, if ir.isTypedef { 1 } else { 0 })
+    run pushHash(&mut out, ir.declDigest)
+    i = i + usize.ONE
+  }
+
+  let tagReads = List<BodyTagRead>.asSlice(&reads.tagReads)
+  run pushU32(&mut out, usize.wrappingToU32(tagReads.length))
+  i = usize.ZERO
+  while i < tagReads.length {
+    let tr = tagReads[i]
+    run pushBytes(&mut out, IdentTable.spelling(idents, tr.name))
+    run pushU8(&mut out, if tr.found { 1 } else { 0 })
+    run pushU8(&mut out, tagKindToU8(tr.kind))
+    run pushU32(&mut out, tr.version)
+    run pushU8(&mut out, if tr.isComplete { 1 } else { 0 })
+    run pushHash(&mut out, tr.contentDigest)
+    i = i + usize.ONE
+  }
+
+  let ciReads = List<BodyConstInitRead>.asSlice(&reads.constInitReads)
+  run pushU32(&mut out, usize.wrappingToU32(ciReads.length))
+  i = usize.ZERO
+  while i < ciReads.length {
+    let cr = ciReads[i]
+    run pushBytes(&mut out, IdentTable.spelling(idents, cr.name))
+    run pushU8(&mut out, if cr.found { 1 } else { 0 })
+    run pushHash(&mut out, cr.initDigest)
+    i = i + usize.ONE
+  }
+
+  let calReads = List<BodyCalleeRead>.asSlice(&reads.calleeReads)
+  run pushU32(&mut out, usize.wrappingToU32(calReads.length))
+  i = usize.ZERO
+  while i < calReads.length {
+    let clr = calReads[i]
+    run pushBytes(&mut out, IdentTable.spelling(idents, clr.calleeName))
+    run pushU8(&mut out, if clr.hasDefinition { 1 } else { 0 })
+    run pushHash(&mut out, clr.ssaDigest)
+    i = i + usize.ONE
+  }
+
+  // 2. FragmentTemplate (`codeBytes` holds the encoded AArch64/x86-64 fragment + local objects).
+  run pushBytes(&mut out, Bytes.asSlice(&tmpl.codeBytes))
+  run pushHash(&mut out, tmpl.templateDigest)
+
+  let locs = List<LocalDataTemplate>.asSlice(&tmpl.localData)
+  run pushU32(&mut out, usize.wrappingToU32(locs.length))
+  i = usize.ZERO
+  while i < locs.length {
+    let ld = &locs[i]
+    run pushU32(&mut out, ld.slotId)
+    run pushU8(&mut out, localDataKindToU8(ld.kind))
+    run pushBytes(&mut out, Bytes.asSlice(&ld.stem))
+    run pushBytes(&mut out, Bytes.asSlice(&ld.bytes))
+    run pushU32(&mut out, ld.align)
+    run pushU8(&mut out, if ld.isReadOnly { 1 } else { 0 })
+    run pushU8(&mut out, if ld.isZeroFill { 1 } else { 0 })
+    run pushU8(&mut out, if ld.isThreadLocal { 1 } else { 0 })
+    i = i + usize.ONE
+  }
+
+  let urefs = List<Bytes>.asSlice(&tmpl.undefinedRefs)
+  run pushU32(&mut out, usize.wrappingToU32(urefs.length))
+  i = usize.ZERO
+  while i < urefs.length {
+    run pushBytes(&mut out, Bytes.asSlice(&urefs[i]))
+    i = i + usize.ONE
+  }
+
+  let irefs = List<Bytes>.asSlice(&tmpl.internalRefs)
+  run pushU32(&mut out, usize.wrappingToU32(irefs.length))
+  i = usize.ZERO
+  while i < irefs.length {
+    run pushBytes(&mut out, Bytes.asSlice(&irefs[i]))
+    i = i + usize.ONE
+  }
+
+  run pushBytes(&mut out, Bytes.asSlice(&tmpl.reconcileFacts.funcName))
+  run pushU8(&mut out, if tmpl.reconcileFacts.isInline { 1 } else { 0 })
+  run pushU8(&mut out, if tmpl.reconcileFacts.hasStaticStorage { 1 } else { 0 })
+  run pushU8(&mut out, if tmpl.reconcileFacts.hasExternDecl { 1 } else { 0 })
+  run pushU8(&mut out, if tmpl.reconcileFacts.addressTaken { 1 } else { 0 })
+  run pushU8(&mut out, if tmpl.reconcileFacts.usesModifiableStaticLocal { 1 } else { 0 })
+  run pushU8(&mut out, if tmpl.reconcileFacts.usesInternalLinkageRef { 1 } else { 0 })
+
+  return move out
+}
+
+struct DecodedBodyRecord {
+  reads: BodyReadSet,
+  template: FragmentTemplate,
+}
+
+effect fn decodeBodyRecord(data: &[u8], idents: &IdentTable) -> Option<DecodedBodyRecord>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut r = Reader { pos: usize.ZERO, ok: true }
+  if readU32(data, &mut r) != MAGIC_L4 || !r.ok {
+    return Option<DecodedBodyRecord>.none()
+  }
+
+  let idCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut identReads = run List<BodyIdentRead>.makeWithCapacity(idCount)
+  let mut i = usize.ZERO
+  while i < idCount && r.ok {
+    let sp = run readBytes(data, &mut r)
+    let found = readU8(data, &mut r) != 0
+    let isTypedef = readU8(data, &mut r) != 0
+    let declDigest = readHash(data, &mut r)
+    let id = match IdentTable.lookup(idents, Bytes.asSlice(&sp)) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => if found { return Option<DecodedBodyRecord>.none() } else { Ident.NONE }
+    }
+    if id != Ident.NONE {
+      run List<BodyIdentRead>.append(&mut identReads, BodyIdentRead {
+        name: id,
+        found: found,
+        isTypedef: isTypedef,
+        declDigest: declDigest,
+      })
+    }
+    i = i + usize.ONE
+  }
+
+  let tagCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut tagReads = run List<BodyTagRead>.makeWithCapacity(tagCount)
+  i = usize.ZERO
+  while i < tagCount && r.ok {
+    let sp = run readBytes(data, &mut r)
+    let found = readU8(data, &mut r) != 0
+    let kind = tagKindFromU8(readU8(data, &mut r))
+    let version = readU32(data, &mut r)
+    let isComplete = readU8(data, &mut r) != 0
+    let contentDigest = readHash(data, &mut r)
+    let id = match IdentTable.lookup(idents, Bytes.asSlice(&sp)) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => if found { return Option<DecodedBodyRecord>.none() } else { Ident.NONE }
+    }
+    if id != Ident.NONE {
+      run List<BodyTagRead>.append(&mut tagReads, BodyTagRead {
+        name: id,
+        found: found,
+        kind: kind,
+        version: version,
+        isComplete: isComplete,
+        contentDigest: contentDigest,
+      })
+    }
+    i = i + usize.ONE
+  }
+
+  let ciCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut constInitReads = run List<BodyConstInitRead>.makeWithCapacity(ciCount)
+  i = usize.ZERO
+  while i < ciCount && r.ok {
+    let sp = run readBytes(data, &mut r)
+    let found = readU8(data, &mut r) != 0
+    let initDigest = readHash(data, &mut r)
+    let id = match IdentTable.lookup(idents, Bytes.asSlice(&sp)) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => if found { return Option<DecodedBodyRecord>.none() } else { Ident.NONE }
+    }
+    if id != Ident.NONE {
+      run List<BodyConstInitRead>.append(&mut constInitReads, BodyConstInitRead {
+        name: id,
+        found: found,
+        initDigest: initDigest,
+      })
+    }
+    i = i + usize.ONE
+  }
+
+  let calCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut calleeReads = run List<BodyCalleeRead>.makeWithCapacity(calCount)
+  i = usize.ZERO
+  while i < calCount && r.ok {
+    let sp = run readBytes(data, &mut r)
+    let hasDef = readU8(data, &mut r) != 0
+    let ssaDigest = readHash(data, &mut r)
+    let id = match IdentTable.lookup(idents, Bytes.asSlice(&sp)) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => if hasDef { return Option<DecodedBodyRecord>.none() } else { Ident.NONE }
+    }
+    if id != Ident.NONE {
+      run List<BodyCalleeRead>.append(&mut calleeReads, BodyCalleeRead {
+        calleeName: id,
+        hasDefinition: hasDef,
+        ssaDigest: ssaDigest,
+      })
+    }
+    i = i + usize.ONE
+  }
+
+  let codeBytes = run readBytes(data, &mut r)
+  let templateDigest = readHash(data, &mut r)
+
+  let locCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut localData = run List<LocalDataTemplate>.makeWithCapacity(locCount)
+  i = usize.ZERO
+  while i < locCount && r.ok {
+    let slotId = readU32(data, &mut r)
+    let kind = localDataKindFromU8(readU8(data, &mut r))
+    let stem = run readBytes(data, &mut r)
+    let bytes = run readBytes(data, &mut r)
+    let align = readU32(data, &mut r)
+    let isReadOnly = readU8(data, &mut r) != 0
+    let isZeroFill = readU8(data, &mut r) != 0
+    let isThreadLocal = readU8(data, &mut r) != 0
+    run List<LocalDataTemplate>.append(&mut localData, LocalDataTemplate {
+      slotId: slotId,
+      kind: kind,
+      stem: move stem,
+      bytes: move bytes,
+      align: align,
+      isReadOnly: isReadOnly,
+      isZeroFill: isZeroFill,
+      isThreadLocal: isThreadLocal,
+      pointers: List<LocalDataPointerTemplate>.make(),
+    })
+    i = i + usize.ONE
+  }
+
+  let urefCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut undefinedRefs = run List<Bytes>.makeWithCapacity(urefCount)
+  i = usize.ZERO
+  while i < urefCount && r.ok {
+    run List<Bytes>.append(&mut undefinedRefs, run readBytes(data, &mut r))
+    i = i + usize.ONE
+  }
+
+  let irefCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<DecodedBodyRecord>.none() }
+  let mut internalRefs = run List<Bytes>.makeWithCapacity(irefCount)
+  i = usize.ZERO
+  while i < irefCount && r.ok {
+    run List<Bytes>.append(&mut internalRefs, run readBytes(data, &mut r))
+    i = i + usize.ONE
+  }
+
+  let funcName = run readBytes(data, &mut r)
+  let isInline = readU8(data, &mut r) != 0
+  let hasStaticStorage = readU8(data, &mut r) != 0
+  let hasExternDecl = readU8(data, &mut r) != 0
+  let addressTaken = readU8(data, &mut r) != 0
+  let usesModStatic = readU8(data, &mut r) != 0
+  let usesInternalRef = readU8(data, &mut r) != 0
+  if !r.ok {
+    return Option<DecodedBodyRecord>.none()
+  }
+
+  return Option<DecodedBodyRecord>.some(DecodedBodyRecord {
+    reads: BodyReadSet {
+      identReads: move identReads,
+      tagReads: move tagReads,
+      constInitReads: move constInitReads,
+      calleeReads: move calleeReads,
+    },
+    template: FragmentTemplate {
+      codeBytes: move codeBytes,
+      relocs: List<TemplateReloc>.make(),
+      localData: move localData,
+      undefinedRefs: move undefinedRefs,
+      internalRefs: move internalRefs,
+      diagnostics: List<StoredDiagnostic>.make(),
+      debugRows: List<TemplateDebugRow>.make(),
+      reconcileFacts: BodyReconcileFacts {
+        funcName: move funcName,
+        isInline: isInline,
+        hasStaticStorage: hasStaticStorage,
+        hasExternDecl: hasExternDecl,
+        addressTaken: addressTaken,
+        usesModifiableStaticLocal: usesModStatic,
+        usesInternalLinkageRef: usesInternalRef,
+        blockExternDecls: List<BlockExternFact>.make(),
+      },
+      templateDigest: templateDigest,
+    },
+  })
+}
+
+// =================================================================================================
+// No-Op Build Record (`BuildInputs` + `FileTime.statBatch`, §4.5)
+// =================================================================================================
+
+fn sameTimestamp(a: FileTimestamp, b: FileTimestamp) -> bool {
+  return a.seconds == b.seconds && a.nanoseconds == b.nanoseconds
+}
+
+fn sameStatEntry(a: StatBatchEntry, b: StatBatchEntry) -> bool {
+  if a.exists != b.exists { return false }
+  if !a.exists { return true }
+  return a.isDirectory == b.isDirectory
+    && a.bytes == b.bytes
+    && sameTimestamp(a.modified, b.modified)
+    && sameTimestamp(a.changed, b.changed)
+}
+
+effect fn pushStatEntry(out: &mut Bytes, st: StatBatchEntry) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU8(&mut out.*, if st.exists { 1 } else { 0 })
+  run pushU8(&mut out.*, if st.isDirectory { 1 } else { 0 })
+  run pushU64(&mut out.*, st.bytes)
+  run pushU64(&mut out.*, i64.wrappingToU64(st.modified.seconds))
+  run pushU32(&mut out.*, st.modified.nanoseconds)
+  run pushU64(&mut out.*, i64.wrappingToU64(st.changed.seconds))
+  return run pushU32(&mut out.*, st.changed.nanoseconds)
+}
+
+fn readStatEntry(src: &[u8], r: &mut Reader) -> StatBatchEntry {
+  let exists = readU8(src, &mut r.*) != 0
+  let isDirectory = readU8(src, &mut r.*) != 0
+  let bytes = readU64(src, &mut r.*)
+  let mSec = u64.wrappingToI64(readU64(src, &mut r.*))
+  let mNsec = readU32(src, &mut r.*)
+  let cSec = u64.wrappingToI64(readU64(src, &mut r.*))
+  let cNsec = readU32(src, &mut r.*)
+  return StatBatchEntry {
+    exists: exists,
+    isDirectory: isDirectory,
+    bytes: bytes,
+    modified: FileTimestamp { seconds: mSec, nanoseconds: mNsec },
+    changed: FileTimestamp { seconds: cSec, nanoseconds: cNsec },
+  }
+}
+
+effect fn makeOsHostInput() -> Option<CcHostInput> ! OutOfMemoryError ? &mut Allocator {
+  return run CcHostInput.capture()
+}
+
+fn emptyCounters() -> PersistCounters {
+  return PersistCounters {
+    l1Hits: 0,
+    l1Stores: 0,
+    l2Hits: 0,
+    l2Stores: 0,
+    l3Hits: 0,
+    l3Stores: 0,
+    l4Hits: 0,
+    l4Stores: 0,
+    noopHits: 0,
+    noopStores: 0,
+  }
+}
+
+impl PersistCache {
+  /// Returns a disabled cache handle (used under `--no-cache` and `--differential`).
+  pub fn disabled() -> PersistCache {
+    return PersistCache {
+      disk: Option<DiskCache>.none(),
+      counters: emptyCounters(),
+    }
+  }
+
+  /// Opens the default persistent cache (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`).
+  /// Falls back cleanly to a disabled handle if the host environment cannot open the cache.
+  pub effect fn openDefault() -> PersistCache
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let mut host = match move run makeOsHostInput() {
+      Option<CcHostInput>.Some { value } => move value
+      Option<CcHostInput>.None => { return PersistCache.disabled() }
+    }
+    let rootRes = run Effect.result(DiskCache.defaultRoot())
+      |> Effect.provideMut<HostInput>(&mut host)
+    let root = match move rootRes {
+      Result<Path, FileError | HostInputError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | HostInputError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return PersistCache.disabled() }
+        HostInputError _ => { return PersistCache.disabled() }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    // Entries hold what one compiler made of a file: a rebuilt compiler, which may lower the same
+    // tokens differently, reads and writes its own directory, named by the size and times of the
+    // running executable.
+    let identity = match move run compilerIdentity(&mut host) {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return PersistCache.disabled() }
+    }
+    let digest = ContentHash.of(Bytes.asSlice(&identity))
+    let mut name = Bytes.make()
+    run appendHexWord(&mut name, digest.high)
+    run appendHexWord(&mut name, digest.low)
+    let scoped = match move run Effect.result(Path.joinBytes(&root, Bytes.asSlice(&name))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return PersistCache.disabled() }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    return run PersistCache.openAt(&scoped, RetentionPolicy.default())
+  }
+
+  /// Opens a persistent cache rooted at `root` with an explicit [`RetentionPolicy`].
+  pub effect fn openAt(root: &Path, policy: RetentionPolicy) -> PersistCache
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let opened = run Effect.result(DiskCache.open(root, policy))
+    return match move opened {
+      Result<DiskCache, DiskCacheError | OutOfMemoryError>.Success { value } =>
+        PersistCache { disk: Option<DiskCache>.some(move value), counters: emptyCounters() }
+      Result<DiskCache, DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+        DiskCacheError _ => PersistCache.disabled()
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+
+  /// Returns `true` when backed by an active on-disk `DiskCache`.
+  pub fn isEnabled(self: &Self) -> bool {
+    return Option<DiskCache>.isSome(&self.disk)
+  }
+
+  /// Returns current on-disk `DiskCache` statistics when enabled.
+  pub fn stats(self: &Self) -> Option<CacheStats> {
+    return match &self.disk {
+      Option<DiskCache>.Some { value } => Option<CacheStats>.some(DiskCache.stats(&value))
+      Option<DiskCache>.None => Option<CacheStats>.none()
+    }
+  }
+
+  /// Atomically flushes all staged writes into an immutable segment and publishes `index.bin`
+  /// (compacting automatically if the [`RetentionPolicy`] is exceeded).
+  pub effect fn flush(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.flush(&mut value))
+      if let Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } = move res {
+        match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  // ---- Layer 1: TokenFile (§4.1) ----
+
+  /// Attempts to load a cached Layer 1 `TokenFile` for `(contentHash, dialect)` from `DiskCache`.
+  pub effect fn loadTokenFile(
+    self: &mut Self,
+    rawBytes: &[u8],
+    contentHash: ContentHash,
+    dialect: u32,
+    idents: &mut IdentTable,
+  ) -> Option<TokenFile>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let key = run makeL1Key(contentHash, dialect)
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<TokenFile>.none() }
+    }
+    let decoded = run decodeTokenFile(Bytes.asSlice(&payload), rawBytes, contentHash, dialect, &mut idents.*)
+    if Option<TokenFile>.isSome(&decoded) {
+      self.counters.l1Hits = self.counters.l1Hits + 1
+    }
+    return move decoded
+  }
+
+  /// Stages a freshly lexed Layer 1 `TokenFile` into `DiskCache`.
+  pub effect fn storeTokenFile(
+    self: &mut Self,
+    tf: &TokenFile,
+    rawBytes: &[u8],
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) {
+      return ()
+    }
+    let key = run makeL1Key(tf.contentHash, tf.dialect)
+    let encoded = run encodeTokenFile(tf, rawBytes, idents)
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&encoded)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.l1Stores = self.counters.l1Stores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  // ---- Layer 2: IncludeMemo summary (§4.2) ----
+
+  /// Loads a persisted Layer 2 inclusion summary for `(fileHash, modeHash)`.
+  pub effect fn loadIncludeSummary(
+    self: &mut Self,
+    fileHash: ContentHash,
+    modeHash: ContentHash,
+  ) -> Option<IncludeDiskSummary>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let key = run makeL2Key(fileHash, modeHash)
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<IncludeDiskSummary>.none() }
+    }
+    let decoded = run decodeIncludeSummary(Bytes.asSlice(&payload))
+    if Option<IncludeDiskSummary>.isSome(&decoded) {
+      self.counters.l2Hits = self.counters.l2Hits + 1
+    }
+    return move decoded
+  }
+
+  /// Stages a portable Layer 2 inclusion summary into `DiskCache`.
+  pub effect fn storeIncludeSummary(self: &mut Self, summary: &IncludeDiskSummary) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) || summary.isTimeDependent {
+      return ()
+    }
+    let key = run makeL2Key(summary.fileHash, summary.modeHash)
+    let encoded = run encodeIncludeSummary(summary)
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&encoded)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.l2Stores = self.counters.l2Stores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  // ---- Layer 3: DeclCache summary (§4.3) ----
+
+  /// Loads a persisted Layer 3 declaration-chunk summary for `(chunkDigest, modeHash)`.
+  pub effect fn loadDeclSummary(
+    self: &mut Self,
+    chunkDigest: ContentHash,
+    modeHash: ContentHash,
+  ) -> Option<DeclDiskSummary>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let key = run makeL3Key(chunkDigest, modeHash)
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<DeclDiskSummary>.none() }
+    }
+    let decoded = run decodeDeclSummary(Bytes.asSlice(&payload))
+    if Option<DeclDiskSummary>.isSome(&decoded) {
+      self.counters.l3Hits = self.counters.l3Hits + 1
+    }
+    return move decoded
+  }
+
+  /// Stages a portable Layer 3 declaration-chunk summary into `DiskCache`.
+  pub effect fn storeDeclSummary(self: &mut Self, summary: &DeclDiskSummary) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) {
+      return ()
+    }
+    let key = run makeL3Key(summary.chunkDigest, summary.modeHash)
+    let encoded = run encodeDeclSummary(summary)
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&encoded)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.l3Stores = self.counters.l3Stores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  // ---- Layer 4: BodyCache (§4.4) ----
+
+  /// Attempts to load and validate a compiled Layer 4 [`FragmentTemplate`] from `DiskCache`.
+  /// When valid against `env`, inserts it into `store` (incrementing `bodiesReplayed`) and
+  /// returns its `entryIdx`.
+  pub effect fn loadBodyTemplate(
+    self: &mut Self,
+    key: BodyCacheKey,
+    targetTag: u32,
+    optTag: u32,
+    env: &BodyReadEnv<'_>,
+    idents: &IdentTable,
+    store: &mut BodyCacheStore,
+  ) -> Option<u32>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let dKey = run makeL4Key(key, targetTag, optTag)
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, dKey)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<u32>.none() }
+    }
+    let rec = match move run decodeBodyRecord(Bytes.asSlice(&payload), idents) {
+      Option<DecodedBodyRecord>.Some { value } => move value
+      Option<DecodedBodyRecord>.None => { return Option<u32>.none() }
+    }
+    if !BodyCacheStore.validateReads(&rec.reads, env) {
+      return Option<u32>.none()
+    }
+    let idx = run BodyCacheStore.insertReplayed(&mut store.*, key, move rec.reads, move rec.template)
+    self.counters.l4Hits = self.counters.l4Hits + 1
+    return Option<u32>.some(idx)
+  }
+
+  /// Stages a freshly compiled Layer 4 body (`BodyReadSet` + `FragmentTemplate`) into `DiskCache`.
+  pub effect fn storeBodyTemplate(
+    self: &mut Self,
+    key: BodyCacheKey,
+    targetTag: u32,
+    optTag: u32,
+    reads: &BodyReadSet,
+    tmpl: &FragmentTemplate,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) {
+      return ()
+    }
+    let dKey = run makeL4Key(key, targetTag, optTag)
+    let encoded = run encodeBodyRecord(reads, tmpl, idents)
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, dKey, Bytes.asSlice(&encoded)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.l4Stores = self.counters.l4Stores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  // ---- No-Op Build Cache (`BuildInputs` + `FileTime.statBatch`, §4.5) ----
+
+  /// Validates a recorded build for `buildKey` using a single `FileTime.statBatch` pass across
+  /// every watched input file/directory and every declared output file.
+  ///
+  /// Returns `Some(cachedStderr)` on a verified no-op hit (restoring missing object artifacts from
+  /// `DiskCache` when available), or `None` when any input changed or no record exists.
+  pub effect fn tryNoOpHit(
+    self: &mut Self,
+    buildKey: Key128,
+  ) -> Option<Bytes>
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, buildKey)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<Bytes>.none() }
+    }
+    let src = Bytes.asSlice(&payload)
+    let mut r = Reader { pos: usize.ZERO, ok: true }
+    if readU32(src, &mut r) != MAGIC_NOOP || !r.ok {
+      return Option<Bytes>.none()
+    }
+    let watchCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<Bytes>.none() }
+
+    let mut allPaths = run List<Path>.makeWithCapacity(watchCount + 4)
+    let mut watchExpected = run List<StatBatchEntry>.makeWithCapacity(watchCount)
+    let mut i = usize.ZERO
+    while i < watchCount && r.ok {
+      let pBytes = run readBytes(src, &mut r)
+      let st = readStatEntry(src, &mut r)
+      match move run Effect.result(Path.fromBytes(Bytes.asSlice(&pBytes))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+          run List<Path>.append(&mut allPaths, move p)
+          run List<StatBatchEntry>.append(&mut watchExpected, st)
+        }
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => { return Option<Bytes>.none() }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      i = i + usize.ONE
+    }
+
+    let outCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<Bytes>.none() }
+    let mut outPaths = run List<Bytes>.makeWithCapacity(outCount)
+    let mut outExpected = run List<StatBatchEntry>.makeWithCapacity(outCount)
+    let mut outHasArtifact = run List<bool>.makeWithCapacity(outCount)
+    let mut outArtKeys = run List<Key128>.makeWithCapacity(outCount)
+    i = usize.ZERO
+    while i < outCount && r.ok {
+      let pBytes = run readBytes(src, &mut r)
+      let st = readStatEntry(src, &mut r)
+      let hasArt = readU8(src, &mut r) != 0
+      let artKey = if hasArt { readKey128(src, &mut r) } else { Key128 { high: 0, low: 0 } }
+      match move run Effect.result(Path.fromBytes(Bytes.asSlice(&pBytes))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+          run List<Path>.append(&mut allPaths, move p)
+        }
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => { return Option<Bytes>.none() }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      run List<Bytes>.append(&mut outPaths, move pBytes)
+      run List<StatBatchEntry>.append(&mut outExpected, st)
+      run List<bool>.append(&mut outHasArtifact, hasArt)
+      run List<Key128>.append(&mut outArtKeys, artKey)
+      i = i + usize.ONE
+    }
+    let stderrBytes = run readBytes(src, &mut r)
+    if !r.ok {
+      return Option<Bytes>.none()
+    }
+
+    // Single batched `stat` pass over every watched input AND output path!
+    let liveStats = run statBatch(List<Path>.asSlice(&allPaths))
+    let liveSlice = List<StatBatchEntry>.asSlice(&liveStats)
+    if liveSlice.length != watchCount + outCount {
+      return Option<Bytes>.none()
+    }
+
+    // Verify every watched input file/directory is unchanged.
+    let wExpSlice = List<StatBatchEntry>.asSlice(&watchExpected)
+    i = usize.ZERO
+    while i < watchCount {
+      if !sameStatEntry(liveSlice[i], wExpSlice[i]) {
+        return Option<Bytes>.none()
+      }
+      i = i + usize.ONE
+    }
+
+    // Verify every output file matches on disk (or restore cached artifact bytes from `DiskCache`).
+    let oExpSlice = List<StatBatchEntry>.asSlice(&outExpected)
+    let oPathSlice = List<Bytes>.asSlice(&outPaths)
+    let oHasSlice = List<bool>.asSlice(&outHasArtifact)
+    let oKeySlice = List<Key128>.asSlice(&outArtKeys)
+    i = usize.ZERO
+    while i < outCount {
+      let liveOut = liveSlice[watchCount + i]
+      if !sameStatEntry(liveOut, oExpSlice[i]) {
+        if !oHasSlice[i] {
+          return Option<Bytes>.none()
+        }
+        let artOpt = match &self.disk {
+          Option<DiskCache>.Some { value } => run DiskCache.get(&value, oKeySlice[i])
+          Option<DiskCache>.None => Option<Bytes>.none()
+        }
+        let artBytes = match move artOpt {
+          Option<Bytes>.Some { value } => move value
+          Option<Bytes>.None => { return Option<Bytes>.none() }
+        }
+        match move run Effect.result(Path.fromBytes(Bytes.asSlice(&oPathSlice[i]))) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value: outP } => {
+            if let Result<(), FileError>.Failure { .. } = move run Effect.result(
+              FileSystem.writeFile(&outP, Bytes.asSlice(&artBytes)),
+            ) {
+              return Option<Bytes>.none()
+            }
+          }
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError _ => { return Option<Bytes>.none() }
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+      i = i + usize.ONE
+    }
+
+    self.counters.noopHits = self.counters.noopHits + 1
+    return Option<Bytes>.some(move stderrBytes)
+  }
+
+  /// Records watched input paths, output stats, and optional cached object artifacts for a clean
+  /// build. Strictly skips recording when `isTimeDependent` is `true` (`__DATE__`/`__TIME__`/
+  /// `__TIMESTAMP__`, per §4.2 / §4.5).
+  pub effect fn recordNoOpBuild(
+    self: &mut Self,
+    buildKey: Key128,
+    isTimeDependent: bool,
+    watchedPaths: &[Bytes],
+    outputPaths: &[Bytes],
+    outputArtifacts: &[Bytes],
+    stderrBytes: &[u8],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) || isTimeDependent {
+      return ()
+    }
+    let mut allPaths = run List<Path>.makeWithCapacity(watchedPaths.length + outputPaths.length)
+    let mut validWatched = run List<Bytes>.makeWithCapacity(watchedPaths.length)
+    let mut i = usize.ZERO
+    while i < watchedPaths.length {
+      let raw = Bytes.asSlice(&watchedPaths[i])
+      if raw.length > usize.ZERO {
+        match move run Effect.result(Path.fromBytes(raw)) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+            run List<Path>.append(&mut allPaths, move p)
+            run List<Bytes>.append(&mut validWatched, run Bytes.copy(raw))
+          }
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError _ => {}
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+      i = i + usize.ONE
+    }
+    let watchCount = List<Bytes>.length(&validWatched)
+    let mut validOut = run List<Bytes>.makeWithCapacity(outputPaths.length)
+    let mut validOutIdx = run List<usize>.makeWithCapacity(outputPaths.length)
+    i = usize.ZERO
+    while i < outputPaths.length {
+      let raw = Bytes.asSlice(&outputPaths[i])
+      if raw.length > usize.ZERO && !sameBytes(raw, b"/dev/null") {
+        match move run Effect.result(Path.fromBytes(raw)) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+            run List<Path>.append(&mut allPaths, move p)
+            run List<Bytes>.append(&mut validOut, run Bytes.copy(raw))
+            run List<usize>.append(&mut validOutIdx, i)
+          }
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError _ => {}
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+      i = i + usize.ONE
+    }
+
+    let snapped = run statBatch(List<Path>.asSlice(&allPaths))
+    let snapSlice = List<StatBatchEntry>.asSlice(&snapped)
+    let outCount = List<Bytes>.length(&validOut)
+    if snapSlice.length != watchCount + outCount {
+      return ()
+    }
+
+    let mut enc = Bytes.make()
+    run pushU32(&mut enc, MAGIC_NOOP)
+    run pushU32(&mut enc, usize.wrappingToU32(watchCount))
+    let wSlice = List<Bytes>.asSlice(&validWatched)
+    i = usize.ZERO
+    while i < watchCount {
+      run pushBytes(&mut enc, Bytes.asSlice(&wSlice[i]))
+      run pushStatEntry(&mut enc, snapSlice[i])
+      i = i + usize.ONE
+    }
+
+    run pushU32(&mut enc, usize.wrappingToU32(outCount))
+    let oSlice = List<Bytes>.asSlice(&validOut)
+    let oIdxSlice = List<usize>.asSlice(&validOutIdx)
+    i = usize.ZERO
+    while i < outCount {
+      run pushBytes(&mut enc, Bytes.asSlice(&oSlice[i]))
+      run pushStatEntry(&mut enc, snapSlice[watchCount + i])
+      let origIdx = oIdxSlice[i]
+      if origIdx < outputArtifacts.length && Bytes.length(&outputArtifacts[origIdx]) > usize.ZERO {
+        let artBytes = Bytes.asSlice(&outputArtifacts[origIdx])
+        let artKey = Key128.hash(artBytes)
+        if let Option<DiskCache>.Some { value } = &mut self.disk {
+          drop run Effect.result(DiskCache.put(&mut value, artKey, artBytes))
+        }
+        run pushU8(&mut enc, 1)
+        run pushKey128(&mut enc, artKey)
+      } else {
+        run pushU8(&mut enc, 0)
+      }
+      i = i + usize.ONE
+    }
+    run pushBytes(&mut enc, stderrBytes)
+
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, buildKey, Bytes.asSlice(&enc)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.noopStores = self.counters.noopStores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Validates watched input stats via a single `FileTime.statBatch` pass and returns the cached
+  /// encoded unit fragment (`AArch64` / `X86` + `localSymbols`) for linked `--project` sessions.
+  pub effect fn tryLoadUnitFragment(
+    self: &mut Self,
+    fragKey: Key128,
+  ) -> Option<CachedUnitFragment>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, fragKey)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<CachedUnitFragment>.none() }
+    }
+    let src = Bytes.asSlice(&payload)
+    let mut r = Reader { pos: usize.ZERO, ok: true }
+    if readU32(src, &mut r) != MAGIC_FRAG || !r.ok {
+      return Option<CachedUnitFragment>.none()
+    }
+    let watchCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<CachedUnitFragment>.none() }
+
+    let mut paths = run List<Path>.makeWithCapacity(watchCount)
+    let mut expected = run List<StatBatchEntry>.makeWithCapacity(watchCount)
+    let mut i = usize.ZERO
+    while i < watchCount && r.ok {
+      let pBytes = run readBytes(src, &mut r)
+      let st = readStatEntry(src, &mut r)
+      match move run Effect.result(Path.fromBytes(Bytes.asSlice(&pBytes))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+          run List<Path>.append(&mut paths, move p)
+          run List<StatBatchEntry>.append(&mut expected, st)
+        }
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => { return Option<CachedUnitFragment>.none() }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      i = i + usize.ONE
+    }
+    if !r.ok { return Option<CachedUnitFragment>.none() }
+
+    let liveStats = run statBatch(List<Path>.asSlice(&paths))
+    let liveSlice = List<StatBatchEntry>.asSlice(&liveStats)
+    let expSlice = List<StatBatchEntry>.asSlice(&expected)
+    if liveSlice.length != expSlice.length {
+      return Option<CachedUnitFragment>.none()
+    }
+    i = usize.ZERO
+    while i < expSlice.length {
+      if !sameStatEntry(liveSlice[i], expSlice[i]) {
+        return Option<CachedUnitFragment>.none()
+      }
+      i = i + usize.ONE
+    }
+
+    let encodedA64 = run readBytes(src, &mut r)
+    let encodedX86 = run readBytes(src, &mut r)
+    let locCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<CachedUnitFragment>.none() }
+    let mut localSymbols = run List<Bytes>.makeWithCapacity(locCount)
+    i = usize.ZERO
+    while i < locCount && r.ok {
+      run List<Bytes>.append(&mut localSymbols, run readBytes(src, &mut r))
+      i = i + usize.ONE
+    }
+    let stderrBytes = run readBytes(src, &mut r)
+    if !r.ok { return Option<CachedUnitFragment>.none() }
+
+    self.counters.noopHits = self.counters.noopHits + 1
+    return Option<CachedUnitFragment>.some(CachedUnitFragment {
+      encodedA64: move encodedA64,
+      encodedX86: move encodedX86,
+      localSymbols: move localSymbols,
+      stderrBytes: move stderrBytes,
+    })
+  }
+
+  /// Stages a unit's watched input stats and encoded fragment into `DiskCache` (skipped when
+  /// `isTimeDependent == true`).
+  pub effect fn recordUnitFragment(
+    self: &mut Self,
+    fragKey: Key128,
+    isTimeDependent: bool,
+    watchedPaths: &[Bytes],
+    encodedA64: &[u8],
+    encodedX86: &[u8],
+    localSymbols: &[Bytes],
+    stderrBytes: &[u8],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) || isTimeDependent {
+      return ()
+    }
+    let mut paths = run List<Path>.makeWithCapacity(watchedPaths.length)
+    let mut validPaths = run List<Bytes>.makeWithCapacity(watchedPaths.length)
+    let mut i = usize.ZERO
+    while i < watchedPaths.length {
+      let raw = Bytes.asSlice(&watchedPaths[i])
+      if raw.length > usize.ZERO {
+        match move run Effect.result(Path.fromBytes(raw)) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+            run List<Path>.append(&mut paths, move p)
+            run List<Bytes>.append(&mut validPaths, run Bytes.copy(raw))
+          }
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError _ => {}
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+      i = i + usize.ONE
+    }
+    let snapped = run statBatch(List<Path>.asSlice(&paths))
+    let snapSlice = List<StatBatchEntry>.asSlice(&snapped)
+    let vpSlice = List<Bytes>.asSlice(&validPaths)
+    if snapSlice.length != vpSlice.length {
+      return ()
+    }
+
+    let mut enc = Bytes.make()
+    run pushU32(&mut enc, MAGIC_FRAG)
+    run pushU32(&mut enc, usize.wrappingToU32(vpSlice.length))
+    i = usize.ZERO
+    while i < vpSlice.length {
+      run pushBytes(&mut enc, Bytes.asSlice(&vpSlice[i]))
+      run pushStatEntry(&mut enc, snapSlice[i])
+      i = i + usize.ONE
+    }
+    run pushBytes(&mut enc, encodedA64)
+    run pushBytes(&mut enc, encodedX86)
+    run pushU32(&mut enc, usize.wrappingToU32(localSymbols.length))
+    i = usize.ZERO
+    while i < localSymbols.length {
+      run pushBytes(&mut enc, Bytes.asSlice(&localSymbols[i]))
+      i = i + usize.ONE
+    }
+    run pushBytes(&mut enc, stderrBytes)
+
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, fragKey, Bytes.asSlice(&enc)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.noopStores = self.counters.noopStores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+}
