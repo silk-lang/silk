@@ -1,10 +1,7 @@
 # The silk tool
 
-`silk` is the one command people type for Silk. It owns what must behave the same in every
-project: Silk versions (`silk use`, `silk set`), release notes (`silk change`) and itself
-(`silk update self`). Every other command, `silk build`, `silk test`, `silk lsp` and anything the
-tool does not know, runs unchanged in the compiler, `silkc`, of the Silk version the directory
-selects. So editors, scripts and habit reach the pinned compiler too.
+`silk` manages Silk versions, release notes and itself, and forwards every other command to the
+`silkc` of the version the directory selects.
 
 ```sh
 silk use                    # install the version this project pins
@@ -19,20 +16,13 @@ silk update self            # update the tool (--dev: to the newest dev release)
 silk change minor "Reads now return a future."   # record a change for the next release
 ```
 
-`silk change` also plans, cuts and queries releases (`status`, `version`, `release`, `snapshot`,
-`since`, `recover`; see `silk change --help` and the repository README). It reads the `[release]`
-table of `silk.toml`.
+`silk change` also plans, cuts and queries releases from the `[release]` table of `silk.toml`; see
+`silk change --help`.
 
 `silk help` prints the overview of the compiler the directory selects, which lists the commands that
 compiler runs, then the tool's own; with no installed compiler to ask, it lists the tool's commands
 and says how to install one. `silk help <command>` of a project command is the compiler's.
 `silk --version` is forwarded too, so it reports the Silk version the directory selects.
-
-`list`, `which`, `use` and `set` take `--json`. The commands never prompt and report progress on
-standard error: a download from GitHub draws a live bar with its bytes, rate and time left on a
-terminal and leaves one row when it finishes, and writes only that row elsewhere. `SILK_PROGRESS`
-(`auto`, `live`, `plain` or `never`) picks the display, as it does for `silk build`. Exit statuses: 0 success, 1 failure, 2 usage or configuration error, 3 version
-not installed, 4 download failed, 5 verification failed.
 
 ## Store
 
@@ -47,20 +37,13 @@ Installed versions live in `$SILK_HOME` (default `~/.silk`):
   toolchains/<version>/lib/silk/stdlib
 ```
 
-Versions released before the compiler was renamed hold it as `toolchains/<version>/bin/silk`;
-the tool runs those too. Any version of the tool reads a store another wrote: the layout does not
-change between releases.
+Any version of the tool reads a store another wrote: the layout does not change between releases.
 
 ## Selection and forwarding
 
-A command selects a version by the first of these that applies: `silk +<version>`,
-`SILK_TOOLCHAIN`, `silk-version` in the nearest `silk.toml` (the workspace that lists the package
-first, then the package; `0.0.0` means unpinned), and `default` in `settings.toml`. The tool then
-replaces itself with that version's `bin/silkc`, passing the arguments unchanged (without
-`+<version>`) and setting `SILK_TOOLCHAIN` to the full version and `SILK_HOME`. It never parses a
-forwarded command's flags. A first word one edit away from `use`, `set`, `update` or `change`,
-and from no command the selected compiler lists, is answered with a suggestion instead of being
-forwarded.
+The selection order is documented in `src/Toolchains.silk`. A first word one edit away from `use`,
+`set`, `update` or `change`, and from no command the selected compiler lists, is answered with a
+suggestion instead of being forwarded.
 
 A workspace's pin covers its members. When a member's own `silk-version` names another version,
 the tool prints a note naming both manifests and runs the workspace's version.
@@ -80,10 +63,9 @@ The tool reads two things from a manifest: the root `silk-version`, and the rele
 
 ## Installing a version
 
-`silk use` downloads `silk-<version>-<target>.tar.gz` and its `.minisig` from the GitHub release,
+`silk use` downloads `silk-<version>-<target>.tar.gz` (`.zip` on Windows) and its `.minisig` from the GitHub release,
 or from `$SILK_TOOLCHAIN_MIRROR/v<version>/` when set. Installation needs a valid signature by the
-release key with the trusted comment `silk v<version> <archive>`, and a compiler (`bin/silkc`, or
-`bin/silk` in earlier releases). The signature covers every byte of the archive, compiler included. The archive
+release key with the trusted comment `silk v<version> <archive>`, and a compiler, `bin/silkc`. The signature covers every byte of the archive, compiler included. The archive
 is unpacked into a hidden staging directory under `toolchains/` and renamed into place, so an
 interrupted install leaves nothing half written. The toolchain keeps no copy of the tool.
 Installs hold an `flock` on `$SILK_HOME/.install.lock`, so two concurrent installs of a release
@@ -100,16 +82,6 @@ empty. Pins and the default are always written as the full version.
 Every release archive carries the tool as `bin/silk` beside the compiler `bin/silkc`, built from
 the same sources. `silk update self` takes the newest stable release (the newest dev release while
 none is stable, or always with `--dev`), checks the archive's signature, and replaces `bin/silk`
-through a staging directory, so the name always holds a whole program. It also removes the
-`bin/sew` that dev releases before the rename installed. It installs no Silk version. This and
+through a staging directory, so the name always holds a whole program. It installs no Silk version. This and
 install.sh are the only ways the tool changes. `silk update silk` changes nothing and says how to
 move to a newer Silk instead.
-
-## Develop
-
-From this directory:
-
-```sh
-silkc test --root src/tests.silk --no-cache --stdlib ../stdlib
-silkc build --stdlib ../stdlib --release
-```
