@@ -1,0 +1,1401 @@
+//! IEEE 754-2019 Binary Integer Decimal (BID) floating-point arithmetic (`Dec32`, `Dec64`,
+//! `Dec128`).
+//!
+//! # When to use
+//!
+//! Use [`Dec32`], [`Dec64`], and [`Dec128`] for exact IEEE 754-2019 BID decimal floating-point
+//! arithmetic (C23 `_Decimal32`, `_Decimal64`, `_Decimal128`), constant folding, conversions, and
+//! preferred quantum exponent preservation.
+//!
+//! # Details
+//!
+//! All three formats use standard IEEE 754-2019 Binary Integer Decimal (BID) encoding:
+//! - [`Dec32`]: 32-bit BID32 (`7` decimal digits, quantum exponent `-101..+90`, bias `101`).
+//! - [`Dec64`]: 64-bit BID64 (`16` decimal digits, quantum exponent `-398..+369`, bias `398`).
+//! - [`Dec128`]: 128-bit BID128 (`34` decimal digits, quantum exponent `-6176..+6111`, bias `6176`).
+//!
+//! Arithmetic preserves the IEEE 754-2019 preferred quantum exponent (`min(qa, qb)` for add/sub,
+//! `qa + qb` for multiply, `min(qa + qb, qc)` for fused multiply-add, `qa - qb` for divide), so
+//! cohorts such as `1.0` and `1.00` maintain distinct representations while comparing numerically
+//! equal. All five `FE_DEC_*` rounding modes, signed zeros, `DEC_INFINITY`, quiet `DEC_NAN`, and
+//! signaling `sNaN` are supported in ordinary Silk with zero compiler privilege.
+//!
+//! @category Numbers
+
+import silk.collections.bytes { Bytes }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.i32
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.num.wide_int { WideInt }
+
+/// IEEE 754-2019 / C23 `FE_DEC_*` decimal rounding direction.
+pub enum DecimalRounding {
+  /// Round to nearest, ties to even (`FE_DEC_TONEAREST`).
+  Tonearest,
+  /// Round toward zero / truncate (`FE_DEC_TOWARDZERO`).
+  TowardZero,
+  /// Round toward positive infinity (`FE_DEC_UPWARD`).
+  Upward,
+  /// Round toward negative infinity (`FE_DEC_DOWNWARD`).
+  Downward,
+  /// Round to nearest, ties away from zero (`FE_DEC_TONEARESTFROMZERO`).
+  TonearestFromZero,
+}
+
+/// Result of comparing two IEEE 754-2019 decimal floating-point values.
+pub enum DecimalOrder {
+  Less,
+  Equal,
+  Greater,
+  Unordered,
+}
+
+/// IEEE 754-2019 32-bit BID decimal floating-point value (`_Decimal32`).
+pub struct Dec32 {
+  /// Raw 32-bit BID32 bit pattern.
+  pub bits: u32,
+}
+
+impl Copy for Dec32 {}
+
+/// IEEE 754-2019 64-bit BID decimal floating-point value (`_Decimal64`).
+pub struct Dec64 {
+  /// Raw 64-bit BID64 bit pattern.
+  pub bits: u64,
+}
+
+impl Copy for Dec64 {}
+
+/// IEEE 754-2019 128-bit BID decimal floating-point value (`_Decimal128`).
+pub struct Dec128 {
+  /// High 64 bits of the BID128 bit pattern (contains sign and combination field).
+  pub high: u64,
+  /// Low 64 bits of the BID128 bit pattern.
+  pub low: u64,
+}
+
+impl Copy for Dec128 {}
+
+// ---- Internal Format & Arbitrary-Precision Unpacked Decimal ----
+
+struct FormatSpec {
+  precision: usize,
+  qMin: i32,
+  qMax: i32,
+  bias: i32,
+}
+
+impl Copy for FormatSpec {}
+
+fn spec32() -> FormatSpec { return FormatSpec { precision: 7, qMin: -101, qMax: 90, bias: 101 } }
+fn spec64() -> FormatSpec { return FormatSpec { precision: 16, qMin: -398, qMax: 369, bias: 398 } }
+fn spec128() -> FormatSpec { return FormatSpec { precision: 34, qMin: -6176, qMax: 6111, bias: 6176 } }
+
+const KIND_FINITE: u8 = 0
+const KIND_INF: u8 = 1
+const KIND_QNAN: u8 = 2
+const KIND_SNAN: u8 = 3
+
+struct Unpacked {
+  kind: u8,
+  negative: bool,
+  exponent: i32,
+  coeff: WideInt,
+}
+
+const WORK_BITS: usize = 512
+
+effect fn pow10Wide(bits: usize, exp: usize) -> WideInt ! OutOfMemoryError ? &mut Allocator {
+  let mut res = run WideInt.fromU64(bits, 1)
+  let mut base = run WideInt.fromU64(bits, 10)
+  let mut e = exp
+  while e > usize.ZERO {
+    if (e & usize.ONE) != usize.ZERO {
+      res = run WideInt.mul(&res, &base)
+    }
+    e = e / 2
+    if e > usize.ZERO {
+      base = run WideInt.mul(&base, &base)
+    }
+  }
+  return move res
+}
+
+effect fn decimalDigits(value: &WideInt) -> usize ! OutOfMemoryError ? &mut Allocator {
+  if WideInt.isZero(value) { return usize.ZERO }
+  let formatted = run WideInt.formatUnsignedDecimal(value)
+  return Bytes.length(&formatted)
+}
+
+effect fn maxCoeffFor(bits: usize, precision: usize) -> WideInt ! OutOfMemoryError ? &mut Allocator {
+  let p10 = run pow10Wide(bits, precision)
+  let one = run WideInt.fromU64(bits, 1)
+  return run WideInt.sub(&p10, &one)
+}
+
+// ---- Unpack / Pack BID32, BID64, BID128 ----
+
+effect fn unpack32(v: Dec32) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  let b = v.bits
+  let neg = u32.shiftRight(b, 31) != 0
+  let top5 = u32.shiftRight(b, 26) & 0x1F
+  if top5 == 0x1E {
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+  if top5 == 0x1F {
+    let isSignaling = (u32.shiftRight(b, 25) & 1) != 0
+    return Unpacked {
+      kind: if isSignaling { KIND_SNAN } else { KIND_QNAN },
+      negative: neg,
+      exponent: 0,
+      coeff: run WideInt.zero(WORK_BITS),
+    }
+  }
+  let top2 = u32.shiftRight(b, 29) & 3
+  let mut biased: u32 = 0
+  let mut sig: u32 = 0
+  if top2 == 3 {
+    biased = u32.shiftRight(b, 21) & 0xFF
+    sig = 0x00800000 | (b & 0x001FFFFF)
+    if sig > 9999999 { sig = 0 }
+  } else {
+    biased = u32.shiftRight(b, 23) & 0xFF
+    sig = b & 0x007FFFFF
+  }
+  let exp = u32.wrappingToI32(biased) - 101
+  return Unpacked {
+    kind: KIND_FINITE,
+    negative: neg,
+    exponent: exp,
+    coeff: run WideInt.fromU64(WORK_BITS, u32.toU64(sig)),
+  }
+}
+
+fn pack32Unpacked(u: &Unpacked) -> Dec32 {
+  let signBit: u32 = if u.negative { 0x80000000 } else { 0 }
+  if u.kind == KIND_INF { return Dec32 { bits: signBit | 0x78000000 } }
+  if u.kind == KIND_QNAN { return Dec32 { bits: signBit | 0x7C000000 } }
+  if u.kind == KIND_SNAN { return Dec32 { bits: signBit | 0x7E000000 } }
+  let biased = i32.wrappingToU32(u.exponent + 101) & 0xFF
+  let sig = u64.wrappingToU32(WideInt.toU64(&u.coeff))
+  if sig > 0x007FFFFF {
+    return Dec32 { bits: signBit | 0x60000000 | u32.shiftLeft(biased, 21) | (sig & 0x001FFFFF) }
+  }
+  return Dec32 { bits: signBit | u32.shiftLeft(biased, 23) | (sig & 0x007FFFFF) }
+}
+
+effect fn unpack64(v: Dec64) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  let b = v.bits
+  let neg = u64.shiftRight(b, 63) != 0
+  let top5 = u64.shiftRight(b, 58) & 0x1F
+  if top5 == 0x1E {
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+  if top5 == 0x1F {
+    let isSignaling = (u64.shiftRight(b, 57) & 1) != 0
+    return Unpacked {
+      kind: if isSignaling { KIND_SNAN } else { KIND_QNAN },
+      negative: neg,
+      exponent: 0,
+      coeff: run WideInt.zero(WORK_BITS),
+    }
+  }
+  let top2 = u64.shiftRight(b, 61) & 3
+  let mut biased: u64 = 0
+  let mut sig: u64 = 0
+  if top2 == 3 {
+    biased = u64.shiftRight(b, 51) & 0x3FF
+    sig = 0x0020000000000000 | (b & 0x0007FFFFFFFFFFFF)
+    if sig > 9999999999999999 { sig = 0 }
+  } else {
+    biased = u64.shiftRight(b, 53) & 0x3FF
+    sig = b & 0x001FFFFFFFFFFFFF
+  }
+  let exp = u64.wrappingToI32(biased) - 398
+  return Unpacked {
+    kind: KIND_FINITE,
+    negative: neg,
+    exponent: exp,
+    coeff: run WideInt.fromU64(WORK_BITS, sig),
+  }
+}
+
+fn pack64Unpacked(u: &Unpacked) -> Dec64 {
+  let signBit: u64 = if u.negative { 0x8000000000000000 } else { 0 }
+  if u.kind == KIND_INF { return Dec64 { bits: signBit | 0x7800000000000000 } }
+  if u.kind == KIND_QNAN { return Dec64 { bits: signBit | 0x7C00000000000000 } }
+  if u.kind == KIND_SNAN { return Dec64 { bits: signBit | 0x7E00000000000000 } }
+  let biased = u32.toU64(i32.wrappingToU32(u.exponent + 398) & 0x3FF)
+  let sig = WideInt.toU64(&u.coeff)
+  if sig > 0x001FFFFFFFFFFFFF {
+    return Dec64 {
+      bits: signBit | 0x6000000000000000 | u64.shiftLeft(biased, 51) | (sig & 0x0007FFFFFFFFFFFF),
+    }
+  }
+  return Dec64 {
+    bits: signBit | u64.shiftLeft(biased, 53) | (sig & 0x001FFFFFFFFFFFFF),
+  }
+}
+
+effect fn unpack128(v: Dec128) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  let h = v.high
+  let l = v.low
+  let neg = u64.shiftRight(h, 63) != 0
+  let top5 = u64.shiftRight(h, 58) & 0x1F
+  if top5 == 0x1E {
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+  if top5 == 0x1F {
+    let isSignaling = (u64.shiftRight(h, 57) & 1) != 0
+    return Unpacked {
+      kind: if isSignaling { KIND_SNAN } else { KIND_QNAN },
+      negative: neg,
+      exponent: 0,
+      coeff: run WideInt.zero(WORK_BITS),
+    }
+  }
+  let top2 = u64.shiftRight(h, 61) & 3
+  let mut biased: u64 = 0
+  let mut sigHi: u64 = 0
+  if top2 == 3 {
+    biased = u64.shiftRight(h, 47) & 0x3FFF
+    sigHi = 0x0002000000000000 | (h & 0x00007FFFFFFFFFFF)
+  } else {
+    biased = u64.shiftRight(h, 49) & 0x3FFF
+    sigHi = h & 0x0001FFFFFFFFFFFF
+  }
+  let limbs: [u32; 4] = [
+    u64.wrappingToU32(l),
+    u64.wrappingToU32(u64.shiftRight(l, 32)),
+    u64.wrappingToU32(sigHi),
+    u64.wrappingToU32(u64.shiftRight(sigHi, 32)),
+  ]
+  let mut coeff = run WideInt.fromLimbs(WORK_BITS, &limbs)
+  let maxC = run maxCoeffFor(WORK_BITS, 34)
+  if WideInt.compareUnsigned(&coeff, &maxC) > 0 {
+    coeff = run WideInt.zero(WORK_BITS)
+  }
+  let exp = u64.wrappingToI32(biased) - 6176
+  return Unpacked { kind: KIND_FINITE, negative: neg, exponent: exp, coeff: move coeff }
+}
+
+fn pack128Unpacked(u: &Unpacked) -> Dec128 {
+  let signBit: u64 = if u.negative { 0x8000000000000000 } else { 0 }
+  if u.kind == KIND_INF { return Dec128 { high: signBit | 0x7800000000000000, low: 0 } }
+  if u.kind == KIND_QNAN { return Dec128 { high: signBit | 0x7C00000000000000, low: 0 } }
+  if u.kind == KIND_SNAN { return Dec128 { high: signBit | 0x7E00000000000000, low: 0 } }
+  let biased = u32.toU64(i32.wrappingToU32(u.exponent + 6176) & 0x3FFF)
+  let lo = u32.toU64(WideInt.limb(&u.coeff, 0)) | u64.shiftLeft(u32.toU64(WideInt.limb(&u.coeff, 1)), 32)
+  let hi = u32.toU64(WideInt.limb(&u.coeff, 2)) | u64.shiftLeft(u32.toU64(WideInt.limb(&u.coeff, 3)), 32)
+  if hi > 0x0001FFFFFFFFFFFF {
+    return Dec128 {
+      high: signBit | 0x6000000000000000 | u64.shiftLeft(biased, 47) | (hi & 0x00007FFFFFFFFFFF),
+      low: lo,
+    }
+  }
+  return Dec128 {
+    high: signBit | u64.shiftLeft(biased, 49) | (hi & 0x0001FFFFFFFFFFFF),
+    low: lo,
+  }
+}
+
+// ---- Rounding & Preferred Quantum Engine ----
+
+fn shouldRoundUp(
+  negative: bool,
+  qIsOdd: bool,
+  remCmpHalf: i32,
+  remNonZero: bool,
+  sticky: bool,
+  rounding: DecimalRounding,
+) -> bool {
+  let anyTail = remNonZero || sticky
+  if !anyTail { return false }
+  return match rounding {
+    DecimalRounding.TowardZero => false
+    DecimalRounding.Upward => !negative
+    DecimalRounding.Downward => negative
+    DecimalRounding.Tonearest => {
+      if remCmpHalf > 0 { true }
+      else if remCmpHalf < 0 { false }
+      else { sticky || qIsOdd }
+    }
+    DecimalRounding.TonearestFromZero => remCmpHalf >= 0
+  }
+}
+
+effect fn finalizeFinite(
+  spec: FormatSpec,
+  negative: bool,
+  mut coeff: WideInt,
+  mut exp: i32,
+  sticky: bool,
+  rounding: DecimalRounding,
+) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  let bits = WideInt.bitWidth(&coeff)
+  if WideInt.isZero(&coeff) && !sticky {
+    let clamped = if exp < spec.qMin { spec.qMin } else if exp > spec.qMax { spec.qMax } else { exp }
+    return Unpacked { kind: KIND_FINITE, negative: negative, exponent: clamped, coeff: run WideInt.zero(WORK_BITS) }
+  }
+
+  let digits = run decimalDigits(&coeff)
+  let overDigits: i32 = if digits > spec.precision { usize.wrappingToI32(digits - spec.precision) } else { 0 }
+  let underExp: i32 = if exp < spec.qMin { spec.qMin - exp } else { 0 }
+  let dropCount: i32 = if overDigits > underExp { overDigits } else { underExp }
+
+  if dropCount > 0 {
+    let dropU = i32.toUsize(dropCount)
+    if dropU > digits + usize.ONE {
+      // Entire magnitude shifted below half-ULP -> becomes sticky tail only.
+      let anyTail = !WideInt.isZero(&coeff) || sticky
+      let up = shouldRoundUp(negative, false, -1, false, anyTail, rounding)
+      let resC = if up { run WideInt.fromU64(WORK_BITS, 1) } else { run WideInt.zero(WORK_BITS) }
+      let resExp = exp + dropCount
+      return Unpacked {
+        kind: KIND_FINITE,
+        negative: negative,
+        exponent: if resExp < spec.qMin { spec.qMin } else if resExp > spec.qMax { spec.qMax } else { resExp },
+        coeff: move resC,
+      }
+    }
+    let scale = run pow10Wide(bits, dropU)
+    let dr = run WideInt.udivRem(&coeff, &scale)
+    let half = run WideInt.lshr(&scale, usize.ONE)
+    let remCmp = WideInt.compareUnsigned(&dr.remainder, &half)
+    let remNz = !WideInt.isZero(&dr.remainder)
+    let qOdd = WideInt.bit(&dr.quotient, usize.ZERO)
+    coeff = move dr.quotient
+    exp = exp + dropCount
+    if shouldRoundUp(negative, qOdd, remCmp, remNz, sticky, rounding) {
+      let one = run WideInt.fromU64(bits, 1)
+      coeff = run WideInt.add(&coeff, &one)
+      let limit = run pow10Wide(bits, spec.precision)
+      if WideInt.compareUnsigned(&coeff, &limit) >= 0 {
+        let ten = run WideInt.fromU64(bits, 10)
+        coeff = run WideInt.udiv(&coeff, &ten)
+        exp = exp + 1
+      }
+    }
+  } else if sticky {
+    // No digits dropped, but there was a non-zero sticky tail below the LSB.
+    let qOdd = WideInt.bit(&coeff, usize.ZERO)
+    if shouldRoundUp(negative, qOdd, -1, false, true, rounding) {
+      let one = run WideInt.fromU64(bits, 1)
+      coeff = run WideInt.add(&coeff, &one)
+      let limit = run pow10Wide(bits, spec.precision)
+      if WideInt.compareUnsigned(&coeff, &limit) >= 0 {
+        let ten = run WideInt.fromU64(bits, 10)
+        coeff = run WideInt.udiv(&coeff, &ten)
+        exp = exp + 1
+      }
+    }
+  }
+
+  // Clamp high exponent into `qMax` by shifting trailing zeros into the coefficient if they fit.
+  if exp > spec.qMax {
+    let curDigits = run decimalDigits(&coeff)
+    let excess = i32.toUsize(exp - spec.qMax)
+    if curDigits + excess <= spec.precision {
+      let factor = run pow10Wide(bits, excess)
+      coeff = run WideInt.mul(&coeff, &factor)
+      exp = spec.qMax
+    } else {
+      // Overflow -> Inf or max finite depending on rounding mode.
+      let returnMaxFinite = match rounding {
+        DecimalRounding.TowardZero => true
+        DecimalRounding.Upward => negative
+        DecimalRounding.Downward => !negative
+        _ => false
+      }
+      if returnMaxFinite {
+        return Unpacked {
+          kind: KIND_FINITE,
+          negative: negative,
+          exponent: spec.qMax,
+          coeff: run maxCoeffFor(WORK_BITS, spec.precision),
+        }
+      }
+      return Unpacked {
+        kind: KIND_INF,
+        negative: negative,
+        exponent: 0,
+        coeff: run WideInt.zero(WORK_BITS),
+      }
+    }
+  }
+
+  return Unpacked {
+    kind: KIND_FINITE,
+    negative: negative,
+    exponent: exp,
+    coeff: run WideInt.resizeUnsigned(&coeff, WORK_BITS),
+  }
+}
+
+// ---- Core Arithmetic on Unpacked Decimals ----
+
+effect fn makeQNaN(neg: bool) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  return Unpacked { kind: KIND_QNAN, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+}
+
+effect fn addUnpacked(
+  spec: FormatSpec,
+  a: &Unpacked,
+  b: &Unpacked,
+  rounding: DecimalRounding,
+) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  if a.kind == KIND_SNAN || a.kind == KIND_QNAN { return run makeQNaN(a.negative) }
+  if b.kind == KIND_SNAN || b.kind == KIND_QNAN { return run makeQNaN(b.negative) }
+  if a.kind == KIND_INF || b.kind == KIND_INF {
+    if a.kind == KIND_INF && b.kind == KIND_INF && a.negative != b.negative {
+      return run makeQNaN(false)
+    }
+    let neg = if a.kind == KIND_INF { a.negative } else { b.negative }
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+
+  let prefQ = if a.exponent < b.exponent { a.exponent } else { b.exponent }
+  let aZero = WideInt.isZero(&a.coeff)
+  let bZero = WideInt.isZero(&b.coeff)
+  if aZero && bZero {
+    let neg = if a.negative == b.negative {
+      a.negative
+    } else {
+      rounding == DecimalRounding.Downward
+    }
+    return run finalizeFinite(spec, neg, run WideInt.zero(WORK_BITS), prefQ, false, rounding)
+  }
+  if aZero {
+    // Adding zero still adopts `min(a.exp, b.exp)` if `b` can scale down within precision!
+    let bDigits = run decimalDigits(&b.coeff)
+    let mut c = run WideInt.clone(&b.coeff)
+    let mut e = b.exponent
+    if e > prefQ {
+      let maxShift = if spec.precision > bDigits { spec.precision - bDigits } else { usize.ZERO }
+      let want = i32.toUsize(e - prefQ)
+      let shift = if want < maxShift { want } else { maxShift }
+      if shift > usize.ZERO {
+        let p = run pow10Wide(WORK_BITS, shift)
+        c = run WideInt.mul(&c, &p)
+        e = e - usize.wrappingToI32(shift)
+      }
+    }
+    return run finalizeFinite(spec, b.negative, move c, e, false, rounding)
+  }
+  if bZero {
+    let aDigits = run decimalDigits(&a.coeff)
+    let mut c = run WideInt.clone(&a.coeff)
+    let mut e = a.exponent
+    if e > prefQ {
+      let maxShift = if spec.precision > aDigits { spec.precision - aDigits } else { usize.ZERO }
+      let want = i32.toUsize(e - prefQ)
+      let shift = if want < maxShift { want } else { maxShift }
+      if shift > usize.ZERO {
+        let p = run pow10Wide(WORK_BITS, shift)
+        c = run WideInt.mul(&c, &p)
+        e = e - usize.wrappingToI32(shift)
+      }
+    }
+    return run finalizeFinite(spec, a.negative, move c, e, false, rounding)
+  }
+
+  // Order operands so `hiExp >= loExp`.
+  let hiIsA = a.exponent >= b.exponent
+  let hiNeg = if hiIsA { a.negative } else { b.negative }
+  let loNeg = if hiIsA { b.negative } else { a.negative }
+  let hiExp = if hiIsA { a.exponent } else { b.exponent }
+  let loExp = if hiIsA { b.exponent } else { a.exponent }
+  let hiCoeff = if hiIsA { &a.coeff } else { &b.coeff }
+  let loCoeff = if hiIsA { &b.coeff } else { &a.coeff }
+
+  let diff = i32.toUsize(hiExp - loExp)
+  let loDigits = run decimalDigits(loCoeff)
+  let maxExactGap = spec.precision + 4
+  if diff > maxExactGap + loDigits {
+    // Huge gap: fold `lo` into a 1-unit sticky perturbation at `hiExp - (spec.precision + 3)`
+    // so both addition and subtraction round with 100% IEEE 754 accuracy without huge shifts.
+    let guardShift = spec.precision + 3
+    let scale = run pow10Wide(WORK_BITS, guardShift)
+    let scaledHi = run WideInt.mul(hiCoeff, &scale)
+    let one = run WideInt.fromU64(WORK_BITS, 1)
+    let resExp = hiExp - usize.wrappingToI32(guardShift)
+    if hiNeg == loNeg {
+      return run finalizeFinite(spec, hiNeg, move scaledHi, resExp, true, rounding)
+    } else {
+      let subbed = run WideInt.sub(&scaledHi, &one)
+      return run finalizeFinite(spec, hiNeg, move subbed, resExp, true, rounding)
+    }
+  }
+
+  // Exact alignment in wide arithmetic (`WORK_BITS` = 512 bits holds up to 154 decimal digits!).
+  let factor = run pow10Wide(WORK_BITS, diff)
+  let alignedHi = run WideInt.mul(hiCoeff, &factor)
+  if hiNeg == loNeg {
+    let sum = run WideInt.add(&alignedHi, loCoeff)
+    return run finalizeFinite(spec, hiNeg, move sum, loExp, false, rounding)
+  }
+  let cmp = WideInt.compareUnsigned(&alignedHi, loCoeff)
+  if cmp == 0 {
+    let zeroNeg = rounding == DecimalRounding.Downward
+    return run finalizeFinite(spec, zeroNeg, run WideInt.zero(WORK_BITS), loExp, false, rounding)
+  }
+  if cmp > 0 {
+    let diffC = run WideInt.sub(&alignedHi, loCoeff)
+    return run finalizeFinite(spec, hiNeg, move diffC, loExp, false, rounding)
+  }
+  let diffC = run WideInt.sub(loCoeff, &alignedHi)
+  return run finalizeFinite(spec, loNeg, move diffC, loExp, false, rounding)
+}
+
+effect fn mulUnpacked(
+  spec: FormatSpec,
+  a: &Unpacked,
+  b: &Unpacked,
+  rounding: DecimalRounding,
+) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  if a.kind == KIND_SNAN || a.kind == KIND_QNAN { return run makeQNaN(a.negative) }
+  if b.kind == KIND_SNAN || b.kind == KIND_QNAN { return run makeQNaN(b.negative) }
+  let neg = a.negative != b.negative
+  if a.kind == KIND_INF || b.kind == KIND_INF {
+    if (a.kind == KIND_FINITE && WideInt.isZero(&a.coeff))
+      || (b.kind == KIND_FINITE && WideInt.isZero(&b.coeff)) {
+      return run makeQNaN(false)
+    }
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+  let prod = run WideInt.mul(&a.coeff, &b.coeff)
+  let exp = a.exponent + b.exponent
+  return run finalizeFinite(spec, neg, move prod, exp, false, rounding)
+}
+
+effect fn fmaUnpacked(
+  spec: FormatSpec,
+  a: &Unpacked,
+  b: &Unpacked,
+  c: &Unpacked,
+  rounding: DecimalRounding,
+) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  if a.kind == KIND_SNAN || a.kind == KIND_QNAN { return run makeQNaN(a.negative) }
+  if b.kind == KIND_SNAN || b.kind == KIND_QNAN { return run makeQNaN(b.negative) }
+  if c.kind == KIND_SNAN || c.kind == KIND_QNAN { return run makeQNaN(c.negative) }
+  let prodNeg = a.negative != b.negative
+  if a.kind == KIND_INF || b.kind == KIND_INF {
+    if (a.kind == KIND_FINITE && WideInt.isZero(&a.coeff))
+      || (b.kind == KIND_FINITE && WideInt.isZero(&b.coeff)) {
+      return run makeQNaN(false)
+    }
+    let infProd = Unpacked { kind: KIND_INF, negative: prodNeg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+    return run addUnpacked(spec, &infProd, c, rounding)
+  }
+  // Exact unrounded product `a * b`, then single-rounded add with `c`!
+  let exactProd = Unpacked {
+    kind: KIND_FINITE,
+    negative: prodNeg,
+    exponent: a.exponent + b.exponent,
+    coeff: run WideInt.mul(&a.coeff, &b.coeff),
+  }
+  return run addUnpacked(spec, &exactProd, c, rounding)
+}
+
+effect fn divUnpacked(
+  spec: FormatSpec,
+  a: &Unpacked,
+  b: &Unpacked,
+  rounding: DecimalRounding,
+) -> Unpacked ! OutOfMemoryError ? &mut Allocator {
+  if a.kind == KIND_SNAN || a.kind == KIND_QNAN { return run makeQNaN(a.negative) }
+  if b.kind == KIND_SNAN || b.kind == KIND_QNAN { return run makeQNaN(b.negative) }
+  let neg = a.negative != b.negative
+  if a.kind == KIND_INF && b.kind == KIND_INF { return run makeQNaN(false) }
+  if a.kind == KIND_INF {
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+  if b.kind == KIND_INF {
+    return run finalizeFinite(spec, neg, run WideInt.zero(WORK_BITS), spec.qMin, false, rounding)
+  }
+  let aZero = WideInt.isZero(&a.coeff)
+  let bZero = WideInt.isZero(&b.coeff)
+  if bZero {
+    if aZero { return run makeQNaN(false) }
+    return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+  }
+  let prefQ = a.exponent - b.exponent
+  if aZero {
+    return run finalizeFinite(spec, neg, run WideInt.zero(WORK_BITS), prefQ, false, rounding)
+  }
+
+  let da = run decimalDigits(&a.coeff)
+  let db = run decimalDigits(&b.coeff)
+  let mut scale = usize.ZERO
+  let targetDigits = spec.precision + 2
+  if da < db + targetDigits {
+    scale = db + targetDigits - da
+  }
+  let scaledA = if scale > usize.ZERO {
+    let p = run pow10Wide(WORK_BITS, scale)
+    run WideInt.mul(&a.coeff, &p)
+  } else {
+    run WideInt.clone(&a.coeff)
+  }
+  let dr = run WideInt.udivRem(&scaledA, &b.coeff)
+  let mut q = move dr.quotient
+  let remNz = !WideInt.isZero(&dr.remainder)
+  let mut qExp = prefQ - usize.wrappingToI32(scale)
+  // When exact, strip excess trailing zeros only up toward the IEEE 754 preferred quantum `qa - qb`.
+  if !remNz {
+    let ten = run WideInt.fromU64(WORK_BITS, 10)
+    while qExp < prefQ && !WideInt.isZero(&q) {
+      let step = run WideInt.udivRem(&q, &ten)
+      if !WideInt.isZero(&step.remainder) { break }
+      q = move step.quotient
+      qExp = qExp + 1
+    }
+  }
+  return run finalizeFinite(spec, neg, move q, qExp, remNz, rounding)
+}
+
+effect fn compareUnpacked(a: &Unpacked, b: &Unpacked) -> DecimalOrder ! OutOfMemoryError ? &mut Allocator {
+  if a.kind == KIND_QNAN || a.kind == KIND_SNAN || b.kind == KIND_QNAN || b.kind == KIND_SNAN {
+    return DecimalOrder.Unordered
+  }
+  let aZero = a.kind == KIND_FINITE && WideInt.isZero(&a.coeff)
+  let bZero = b.kind == KIND_FINITE && WideInt.isZero(&b.coeff)
+  if aZero && bZero { return DecimalOrder.Equal }
+  if a.kind == KIND_INF || b.kind == KIND_INF {
+    if a.kind == KIND_INF && b.kind == KIND_INF {
+      if a.negative == b.negative { return DecimalOrder.Equal }
+      return if a.negative { DecimalOrder.Less } else { DecimalOrder.Greater }
+    }
+    if a.kind == KIND_INF {
+      return if a.negative { DecimalOrder.Less } else { DecimalOrder.Greater }
+    }
+    return if b.negative { DecimalOrder.Greater } else { DecimalOrder.Less }
+  }
+  if aZero { return if b.negative { DecimalOrder.Greater } else { DecimalOrder.Less } }
+  if bZero { return if a.negative { DecimalOrder.Less } else { DecimalOrder.Greater } }
+  if a.negative != b.negative {
+    return if a.negative { DecimalOrder.Less } else { DecimalOrder.Greater }
+  }
+  // Both finite, non-zero, same sign: compare magnitudes `(da - 1 + ea)` vs `(db - 1 + eb)` first.
+  let da = run decimalDigits(&a.coeff)
+  let db = run decimalDigits(&b.coeff)
+  let aMag = usize.wrappingToI32(da) + a.exponent
+  let bMag = usize.wrappingToI32(db) + b.exponent
+  let mut magCmp: i32 = 0
+  if aMag < bMag {
+    magCmp = -1
+  } else if aMag > bMag {
+    magCmp = 1
+  } else if a.exponent == b.exponent {
+    magCmp = WideInt.compareUnsigned(&a.coeff, &b.coeff)
+  } else if a.exponent > b.exponent {
+    let diff = i32.toUsize(a.exponent - b.exponent)
+    let p = run pow10Wide(WORK_BITS, diff)
+    let scaledA = run WideInt.mul(&a.coeff, &p)
+    magCmp = WideInt.compareUnsigned(&scaledA, &b.coeff)
+  } else {
+    let diff = i32.toUsize(b.exponent - a.exponent)
+    let p = run pow10Wide(WORK_BITS, diff)
+    let scaledB = run WideInt.mul(&b.coeff, &p)
+    magCmp = WideInt.compareUnsigned(&a.coeff, &scaledB)
+  }
+  if magCmp == 0 { return DecimalOrder.Equal }
+  if a.negative {
+    return if magCmp > 0 { DecimalOrder.Less } else { DecimalOrder.Greater }
+  }
+  return if magCmp < 0 { DecimalOrder.Less } else { DecimalOrder.Greater }
+}
+
+// ---- Conversions: Integers, Binary Floats (f32/f64), Strings ----
+
+effect fn fromI64Unpacked(spec: FormatSpec, value: i64, rounding: DecimalRounding) -> Unpacked
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let neg = value < 0
+  let mag: u64 = if neg { u64.wrappingSubtract(0, i64.wrappingToU64(value)) } else { i64.wrappingToU64(value) }
+  let c = run WideInt.fromU64(WORK_BITS, mag)
+  return run finalizeFinite(spec, neg, move c, 0, false, rounding)
+}
+
+effect fn fromU64Unpacked(spec: FormatSpec, value: u64, rounding: DecimalRounding) -> Unpacked
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let c = run WideInt.fromU64(WORK_BITS, value)
+  return run finalizeFinite(spec, false, move c, 0, false, rounding)
+}
+
+effect fn toI64Unpacked(u: &Unpacked) -> i64 ! OutOfMemoryError ? &mut Allocator {
+  if u.kind != KIND_FINITE || WideInt.isZero(&u.coeff) { return 0 }
+  let mut c = run WideInt.clone(&u.coeff)
+  if u.exponent < 0 {
+    let sh = i32.toUsize(0 - u.exponent)
+    let d = run decimalDigits(&c)
+    if sh >= d { return 0 }
+    let p = run pow10Wide(WORK_BITS, sh)
+    c = run WideInt.udiv(&c, &p)
+  } else if u.exponent > 0 {
+    let sh = i32.toUsize(u.exponent)
+    if sh > 20 { return if u.negative { i64.MIN } else { i64.MAX } }
+    let p = run pow10Wide(WORK_BITS, sh)
+    c = run WideInt.mul(&c, &p)
+  }
+  let maxMag = run WideInt.fromU64(WORK_BITS, if u.negative { 0x8000000000000000 } else { 0x7FFFFFFFFFFFFFFF })
+  if WideInt.compareUnsigned(&c, &maxMag) >= 0 {
+    return if u.negative { i64.MIN } else { i64.MAX }
+  }
+  let mag = WideInt.toU64(&c)
+  if u.negative { return u64.wrappingToI64(u64.wrappingSubtract(0, mag)) }
+  return u64.wrappingToI64(mag)
+}
+
+effect fn toU64Unpacked(u: &Unpacked) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  if u.kind != KIND_FINITE || u.negative || WideInt.isZero(&u.coeff) { return 0 }
+  let mut c = run WideInt.clone(&u.coeff)
+  if u.exponent < 0 {
+    let sh = i32.toUsize(0 - u.exponent)
+    let d = run decimalDigits(&c)
+    if sh >= d { return 0 }
+    let p = run pow10Wide(WORK_BITS, sh)
+    c = run WideInt.udiv(&c, &p)
+  } else if u.exponent > 0 {
+    let sh = i32.toUsize(u.exponent)
+    if sh > 20 { return u64.MAX }
+    let p = run pow10Wide(WORK_BITS, sh)
+    c = run WideInt.mul(&c, &p)
+  }
+  let maxU = run WideInt.fromU64(WORK_BITS, u64.MAX)
+  if WideInt.compareUnsigned(&c, &maxU) >= 0 { return u64.MAX }
+  return WideInt.toU64(&c)
+}
+
+// Exact binary floating-point (IEEE 754 f64) -> BID decimal conversion using wide integer arithmetic.
+effect fn fromF64Unpacked(spec: FormatSpec, value: f64, rounding: DecimalRounding) -> Unpacked
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let bits = f64.toBits(value)
+  let neg = u64.shiftRight(bits, 63) != 0
+  let expField = u64.shiftRight(bits, 52) & 0x7FF
+  let frac = bits & 0x000FFFFFFFFFFFFF
+  if expField == 0x7FF {
+    if frac == 0 {
+      return Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) }
+    }
+    return run makeQNaN(neg)
+  }
+  if expField == 0 && frac == 0 {
+    return run finalizeFinite(spec, neg, run WideInt.zero(WORK_BITS), 0, false, rounding)
+  }
+  let mut mant: u64 = frac
+  let mut binExp: i32 = 0
+  if expField == 0 {
+    binExp = -1074
+  } else {
+    mant = mant | 0x0010000000000000
+    binExp = u64.wrappingToI32(expField) - 1075
+  }
+  // Strip trailing zeros from binary mantissa to minimize exponent magnitude.
+  while (mant & 1) == 0 {
+    mant = u64.shiftRight(mant, 1)
+    binExp = binExp + 1
+  }
+  if binExp >= 0 {
+    // Exact integer `mant * 2^binExp` in wide bits (max `binExp <= 1023`, so 1152 bits suffices!).
+    let wBits: usize = 1152
+    let m = run WideInt.fromU64(wBits, mant)
+    let shifted = run WideInt.shl(&m, i32.toUsize(binExp))
+    return run finalizeFinite(spec, neg, move shifted, 0, false, rounding)
+  }
+  // Negative binary exponent: exact rational `mant / 2^k` where `k = -binExp <= 1074`.
+  // Compute scaled decimal quotient `(mant * 10^scale) / 2^k` so `scale` yields at least `spec.precision + 2` digits!
+  let k = i32.toUsize(0 - binExp)
+  // Approximate decimal exponent: floor(log10(mant) - k * log10(2)) -> scale = ceil(k * 0.30103) + spec.precision + 2.
+  let approxDrop = (k * 30103) / 100000
+  let scale = approxDrop + spec.precision + 4
+  let needBits = k + 128 + (scale * 34) / 10
+  let wBits = ((needBits + 63) / 64) * 64
+  let m = run WideInt.fromU64(wBits, mant)
+  let p10 = run pow10Wide(wBits, scale)
+  let num = run WideInt.mul(&m, &p10)
+  let q = run WideInt.lshr(&num, k)
+  // Check if any of the shifted-out low `k` bits were non-zero (`rem != 0`).
+  let recon = run WideInt.shl(&q, k)
+  let remNz = !WideInt.equals(&recon, &num)
+  let mut qFinal = move q
+  let mut decExp = 0 - usize.wrappingToI32(scale)
+  if !remNz {
+    // Strip trailing zeros for shortest exact decimal representation of exact dyadic rational!
+    let ten = run WideInt.fromU64(wBits, 10)
+    while !WideInt.isZero(&qFinal) {
+      let step = run WideInt.udivRem(&qFinal, &ten)
+      if !WideInt.isZero(&step.remainder) { break }
+      qFinal = move step.quotient
+      decExp = decExp + 1
+    }
+  }
+  return run finalizeFinite(spec, neg, move qFinal, decExp, remNz, rounding)
+}
+
+// Decimal -> IEEE 754 f64 conversion via exact binary scaling.
+effect fn toF64Unpacked(u: &Unpacked) -> f64 ! OutOfMemoryError ? &mut Allocator {
+  let signBit: u64 = if u.negative { 0x8000000000000000 } else { 0 }
+  if u.kind == KIND_QNAN || u.kind == KIND_SNAN { return f64.fromBits(0x7FF8000000000000) }
+  if u.kind == KIND_INF { return f64.fromBits(signBit | 0x7FF0000000000000) }
+  if WideInt.isZero(&u.coeff) { return f64.fromBits(signBit) }
+  // Fast range check for overflow/underflow of IEEE 754 binary64 (~1e-325 .. ~1e+309).
+  let d = run decimalDigits(&u.coeff)
+  let sciExp = usize.wrappingToI32(d) - 1 + u.exponent
+  if sciExp > 309 { return f64.fromBits(signBit | 0x7FF0000000000000) }
+  if sciExp < -326 { return f64.fromBits(signBit) }
+
+  // Express `coeff * 10^exp` as rational `num / den` and extract 53-bit binary significand + round-to-even!
+  let absExp = i32.toUsize(if u.exponent < 0 { 0 - u.exponent } else { u.exponent })
+  let wBits = ((absExp * 4 + 256 + 63) / 64) * 64
+  let mut num = run WideInt.resizeUnsigned(&u.coeff, wBits)
+  let mut den = run WideInt.fromU64(wBits, 1)
+  if u.exponent > 0 {
+    let p = run pow10Wide(wBits, absExp)
+    num = run WideInt.mul(&num, &p)
+  } else if u.exponent < 0 {
+    den = run pow10Wide(wBits, absExp)
+  }
+  // Find integer binary exponent `e` such that `2^e <= num/den < 2^(e+1)`.
+  let numBits = WideInt.activeBits(&num)
+  let denBits = WideInt.activeBits(&den)
+  let mut binExp: i32 = usize.wrappingToI32(numBits) - usize.wrappingToI32(denBits)
+  // Align so `q = floor((num / den) * 2^(52 - binExp))` is in `[2^52, 2^53)`.
+  let mut shift = 52 - binExp
+  let mut sNum = run WideInt.clone(&num)
+  let mut sDen = run WideInt.clone(&den)
+  if shift > 0 {
+    sNum = run WideInt.shl(&sNum, i32.toUsize(shift))
+  } else if shift < 0 {
+    sDen = run WideInt.shl(&sDen, i32.toUsize(0 - shift))
+  }
+  let mut dr = run WideInt.udivRem(&sNum, &sDen)
+  let mut q = WideInt.toU64(&dr.quotient)
+  if q >= 0x0020000000000000 {
+    binExp = binExp + 1
+    sDen = run WideInt.shl(&sDen, usize.ONE)
+    dr = run WideInt.udivRem(&sNum, &sDen)
+    q = WideInt.toU64(&dr.quotient)
+  } else if q < 0x0010000000000000 {
+    binExp = binExp - 1
+    sNum = run WideInt.shl(&sNum, usize.ONE)
+    dr = run WideInt.udivRem(&sNum, &sDen)
+    q = WideInt.toU64(&dr.quotient)
+  }
+  // Subnormal adjustment if `binExp < -1022`.
+  let mut biasedExp: i32 = binExp + 1023
+  if biasedExp <= 0 {
+    let subShift = i32.toUsize(1 - biasedExp)
+    if subShift > 54 { return f64.fromBits(signBit) }
+    sDen = run WideInt.shl(&sDen, subShift)
+    dr = run WideInt.udivRem(&sNum, &sDen)
+    q = WideInt.toU64(&dr.quotient)
+    biasedExp = 0
+  }
+  // Round to nearest, ties to even: compare `2 * remainder` with `sDen`.
+  let rem2 = run WideInt.shl(&dr.remainder, usize.ONE)
+  let cmpHalf = WideInt.compareUnsigned(&rem2, &sDen)
+  if cmpHalf > 0 || (cmpHalf == 0 && (q & 1) != 0) {
+    q = q + 1
+    if biasedExp == 0 && q >= 0x0010000000000000 {
+      biasedExp = 1
+    } else if biasedExp > 0 && q >= 0x0020000000000000 {
+      q = u64.shiftRight(q, 1)
+      biasedExp = biasedExp + 1
+    }
+  }
+  if biasedExp >= 0x7FF {
+    return f64.fromBits(signBit | 0x7FF0000000000000)
+  }
+  let outBits = signBit | u64.shiftLeft(u32.toU64(i32.wrappingToU32(biasedExp)), 52) | (q & 0x000FFFFFFFFFFFFF)
+  return f64.fromBits(outBits)
+}
+
+// ---- Parsing & Formatting Decimal Strings (Preserving Quantum!) ----
+
+fn asciiLower(b: u8) -> u8 {
+  if b >= 65 && b <= 90 { return b + 32 }
+  return b
+}
+
+fn eqIgnoreCase(a: &[u8], lowerTarget: &[u8]) -> bool {
+  if a.length != lowerTarget.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if asciiLower(a[i]) != lowerTarget[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn parseUnpacked(
+  spec: FormatSpec,
+  text: &[u8],
+  rounding: DecimalRounding,
+) -> Option<Unpacked> ! OutOfMemoryError ? &mut Allocator {
+  let mut i = usize.ZERO
+  while i < text.length && (text[i] == 32 || text[i] == 9) { i = i + usize.ONE }
+  if i >= text.length { return Option<Unpacked>.none() }
+  let mut neg = false
+  if text[i] == 45 {
+    neg = true
+    i = i + usize.ONE
+  } else if text[i] == 43 {
+    i = i + usize.ONE
+  }
+  let rest = Slice.view<u8>(text, i, text.length - i)
+  if eqIgnoreCase(rest, b"inf") || eqIgnoreCase(rest, b"infinity") {
+    return Option<Unpacked>.some(Unpacked { kind: KIND_INF, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) })
+  }
+  if eqIgnoreCase(rest, b"nan") {
+    return Option<Unpacked>.some(Unpacked { kind: KIND_QNAN, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) })
+  }
+  if eqIgnoreCase(rest, b"snan") {
+    return Option<Unpacked>.some(Unpacked { kind: KIND_SNAN, negative: neg, exponent: 0, coeff: run WideInt.zero(WORK_BITS) })
+  }
+
+  let mut sawDigit = false
+  let mut sawDot = false
+  let mut fracDigits: i32 = 0
+  let mut coeff = run WideInt.zero(WORK_BITS)
+  let mut storedDigits = usize.ZERO
+  let mut extraExp: i32 = 0
+  let mut sticky = false
+  let maxStored = spec.precision + 8
+
+  while i < text.length {
+    let b = text[i]
+    if b >= 48 && b <= 57 {
+      sawDigit = true
+      if sawDot { fracDigits = fracDigits + 1 }
+      let digitVal = u8.toU64(b - 48)
+      if !WideInt.isZero(&coeff) || digitVal != 0 {
+        if storedDigits < maxStored {
+          coeff = run WideInt.mulU32(&coeff, 10)
+          let dW = run WideInt.fromU64(WORK_BITS, digitVal)
+          coeff = run WideInt.add(&coeff, &dW)
+          storedDigits = storedDigits + usize.ONE
+        } else {
+          extraExp = extraExp + 1
+          if digitVal != 0 { sticky = true }
+        }
+      }
+      i = i + usize.ONE
+    } else if b == 46 && !sawDot {
+      sawDot = true
+      i = i + usize.ONE
+    } else {
+      break
+    }
+  }
+  if !sawDigit { return Option<Unpacked>.none() }
+
+  let mut explicitExp: i32 = 0
+  if i < text.length && (text[i] == 101 || text[i] == 69) {
+    i = i + usize.ONE
+    let mut expNeg = false
+    if i < text.length && text[i] == 45 {
+      expNeg = true
+      i = i + usize.ONE
+    } else if i < text.length && text[i] == 43 {
+      i = i + usize.ONE
+    }
+    let mut sawExpDigit = false
+    let mut mag: i32 = 0
+    while i < text.length && text[i] >= 48 && text[i] <= 57 {
+      sawExpDigit = true
+      if mag < 1000000 {
+        mag = mag * 10 + u8.toI32(text[i] - 48)
+      }
+      i = i + usize.ONE
+    }
+    if !sawExpDigit { return Option<Unpacked>.none() }
+    explicitExp = if expNeg { 0 - mag } else { mag }
+  }
+  // Allow optional C23 decimal suffix (`df`/`dd`/`dl`, case-insensitive).
+  if i + 2 == text.length && (text[i] == 100 || text[i] == 68) {
+    let s2 = asciiLower(text[i + usize.ONE])
+    if s2 == 102 || s2 == 100 || s2 == 108 {
+      i = i + 2
+    }
+  }
+  if i != text.length { return Option<Unpacked>.none() }
+
+  let finalExp = explicitExp - fracDigits + extraExp
+  return Option<Unpacked>.some(run finalizeFinite(spec, neg, move coeff, finalExp, sticky, rounding))
+}
+
+// ---- Public APIs: Dec32, Dec64, Dec128 ----
+
+impl Dec32 {
+  pub fn fromBits(bits: u32) -> Dec32 { return Dec32 { bits: bits } }
+  pub fn toBits(self: Self) -> u32 { return self.bits }
+  pub fn infinity(negative: bool) -> Dec32 {
+    let sign: u32 = if negative { 0x80000000 } else { 0 }
+    return Dec32 { bits: sign | 0x78000000 }
+  }
+  pub fn nan() -> Dec32 { return Dec32 { bits: 0x7C000000 } }
+  pub fn signalingNan() -> Dec32 { return Dec32 { bits: 0x7E000000 } }
+  pub fn neg(self: Self) -> Dec32 { return Dec32 { bits: self.bits ^ 0x80000000 } }
+  pub fn abs(self: Self) -> Dec32 { return Dec32 { bits: self.bits & 0x7FFFFFFF } }
+  pub fn isNegative(self: Self) -> bool { return u32.shiftRight(self.bits, 31) != 0 }
+  pub fn isInfinite(self: Self) -> bool { return (u32.shiftRight(self.bits, 26) & 0x1F) == 0x1E }
+  pub fn isNaN(self: Self) -> bool { return (u32.shiftRight(self.bits, 26) & 0x1F) == 0x1F }
+  pub fn isSignalingNaN(self: Self) -> bool { return (u32.shiftRight(self.bits, 25) & 0x3F) == 0x3F }
+  pub fn isFinite(self: Self) -> bool { return (u32.shiftRight(self.bits, 27) & 0x0F) != 0x0F }
+
+  /// Returns the unbiased quantum exponent for finite values, or `None` for Inf/NaN.
+  pub fn quantum(self: Self) -> Option<i32> {
+    if !self.isFinite() { return Option<i32>.none() }
+    let top2 = u32.shiftRight(self.bits, 29) & 3
+    let biased = if top2 == 3 { u32.shiftRight(self.bits, 21) & 0xFF } else { u32.shiftRight(self.bits, 23) & 0xFF }
+    return Option<i32>.some(u32.wrappingToI32(biased) - 101)
+  }
+
+  /// True when `a` and `b` have the same quantum exponent (or both are Inf / both NaN).
+  pub fn sameQuantum(a: Dec32, b: Dec32) -> bool {
+    if a.isInfinite() && b.isInfinite() { return true }
+    if a.isNaN() && b.isNaN() { return true }
+    return match a.quantum() {
+      Option<i32>.Some { value: qa } => match b.quantum() {
+        Option<i32>.Some { value: qb } => qa == qb
+        Option<i32>.None => false
+      }
+      Option<i32>.None => false
+    }
+  }
+
+  pub effect fn fromI64(value: i64, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromI64Unpacked(spec32(), value, rounding)
+    return pack32Unpacked(&u)
+  }
+  pub effect fn fromU64(value: u64, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromU64Unpacked(spec32(), value, rounding)
+    return pack32Unpacked(&u)
+  }
+  pub effect fn fromF64(value: f64, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromF64Unpacked(spec32(), value, rounding)
+    return pack32Unpacked(&u)
+  }
+  pub effect fn fromF32(value: f32, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    return run Dec32.fromF64(f32.toF64(value), rounding)
+  }
+  pub effect fn toI64(self: Self) -> i64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack32(self)
+    return run toI64Unpacked(&u)
+  }
+  pub effect fn toU64(self: Self) -> u64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack32(self)
+    return run toU64Unpacked(&u)
+  }
+  pub effect fn toF64(self: Self) -> f64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack32(self)
+    return run toF64Unpacked(&u)
+  }
+  pub effect fn toF32(self: Self) -> f32 ! OutOfMemoryError ? &mut Allocator {
+    return f64.toF32(run self.toF64())
+  }
+  pub effect fn toDec64(self: Self) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack32(self)
+    if u.kind == KIND_SNAN { return Dec64.nan() }
+    return pack64Unpacked(&u)
+  }
+  pub effect fn toDec128(self: Self) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack32(self)
+    if u.kind == KIND_SNAN { return Dec128.nan() }
+    return pack128Unpacked(&u)
+  }
+  pub effect fn parse(text: &[u8], rounding: DecimalRounding) -> Option<Dec32> ! OutOfMemoryError ? &mut Allocator {
+    return match move run parseUnpacked(spec32(), text, rounding) {
+      Option<Unpacked>.Some { value } => Option<Dec32>.some(pack32Unpacked(&value))
+      Option<Unpacked>.None => Option<Dec32>.none()
+    }
+  }
+  pub effect fn add(a: Dec32, b: Dec32, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack32(a)
+    let ub = run unpack32(b)
+    let r = run addUnpacked(spec32(), &ua, &ub, rounding)
+    return pack32Unpacked(&r)
+  }
+  pub effect fn sub(a: Dec32, b: Dec32, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    return run Dec32.add(a, b.neg(), rounding)
+  }
+  pub effect fn mul(a: Dec32, b: Dec32, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack32(a)
+    let ub = run unpack32(b)
+    let r = run mulUnpacked(spec32(), &ua, &ub, rounding)
+    return pack32Unpacked(&r)
+  }
+  pub effect fn fma(a: Dec32, b: Dec32, c: Dec32, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack32(a)
+    let ub = run unpack32(b)
+    let uc = run unpack32(c)
+    let r = run fmaUnpacked(spec32(), &ua, &ub, &uc, rounding)
+    return pack32Unpacked(&r)
+  }
+  pub effect fn div(a: Dec32, b: Dec32, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack32(a)
+    let ub = run unpack32(b)
+    let r = run divUnpacked(spec32(), &ua, &ub, rounding)
+    return pack32Unpacked(&r)
+  }
+  pub effect fn compare(a: Dec32, b: Dec32) -> DecimalOrder ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack32(a)
+    let ub = run unpack32(b)
+    return run compareUnpacked(&ua, &ub)
+  }
+}
+
+impl Dec64 {
+  pub fn fromBits(bits: u64) -> Dec64 { return Dec64 { bits: bits } }
+  pub fn toBits(self: Self) -> u64 { return self.bits }
+  pub fn infinity(negative: bool) -> Dec64 {
+    let sign: u64 = if negative { 0x8000000000000000 } else { 0 }
+    return Dec64 { bits: sign | 0x7800000000000000 }
+  }
+  pub fn nan() -> Dec64 { return Dec64 { bits: 0x7C00000000000000 } }
+  pub fn signalingNan() -> Dec64 { return Dec64 { bits: 0x7E00000000000000 } }
+  pub fn neg(self: Self) -> Dec64 { return Dec64 { bits: self.bits ^ 0x8000000000000000 } }
+  pub fn abs(self: Self) -> Dec64 { return Dec64 { bits: self.bits & 0x7FFFFFFFFFFFFFFF } }
+  pub fn isNegative(self: Self) -> bool { return u64.shiftRight(self.bits, 63) != 0 }
+  pub fn isInfinite(self: Self) -> bool { return (u64.shiftRight(self.bits, 58) & 0x1F) == 0x1E }
+  pub fn isNaN(self: Self) -> bool { return (u64.shiftRight(self.bits, 58) & 0x1F) == 0x1F }
+  pub fn isSignalingNaN(self: Self) -> bool { return (u64.shiftRight(self.bits, 57) & 0x3F) == 0x3F }
+  pub fn isFinite(self: Self) -> bool { return (u64.shiftRight(self.bits, 59) & 0x0F) != 0x0F }
+
+  /// Returns the unbiased quantum exponent for finite values, or `None` for Inf/NaN.
+  pub fn quantum(self: Self) -> Option<i32> {
+    if !self.isFinite() { return Option<i32>.none() }
+    let top2 = u64.shiftRight(self.bits, 61) & 3
+    let biased = if top2 == 3 { u64.shiftRight(self.bits, 51) & 0x3FF } else { u64.shiftRight(self.bits, 53) & 0x3FF }
+    return Option<i32>.some(u64.wrappingToI32(biased) - 398)
+  }
+
+  /// True when `a` and `b` have the same quantum exponent (or both are Inf / both NaN).
+  pub fn sameQuantum(a: Dec64, b: Dec64) -> bool {
+    if a.isInfinite() && b.isInfinite() { return true }
+    if a.isNaN() && b.isNaN() { return true }
+    return match a.quantum() {
+      Option<i32>.Some { value: qa } => match b.quantum() {
+        Option<i32>.Some { value: qb } => qa == qb
+        Option<i32>.None => false
+      }
+      Option<i32>.None => false
+    }
+  }
+
+  pub effect fn fromI64(value: i64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromI64Unpacked(spec64(), value, rounding)
+    return pack64Unpacked(&u)
+  }
+  pub effect fn fromU64(value: u64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromU64Unpacked(spec64(), value, rounding)
+    return pack64Unpacked(&u)
+  }
+  pub effect fn fromF64(value: f64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromF64Unpacked(spec64(), value, rounding)
+    return pack64Unpacked(&u)
+  }
+  pub effect fn fromF32(value: f32, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    return run Dec64.fromF64(f32.toF64(value), rounding)
+  }
+  pub effect fn toI64(self: Self) -> i64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack64(self)
+    return run toI64Unpacked(&u)
+  }
+  pub effect fn toU64(self: Self) -> u64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack64(self)
+    return run toU64Unpacked(&u)
+  }
+  pub effect fn toF64(self: Self) -> f64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack64(self)
+    return run toF64Unpacked(&u)
+  }
+  pub effect fn toF32(self: Self) -> f32 ! OutOfMemoryError ? &mut Allocator {
+    return f64.toF32(run self.toF64())
+  }
+  pub effect fn toDec32(self: Self, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack64(self)
+    if u.kind == KIND_INF { return Dec32.infinity(u.negative) }
+    if u.kind != KIND_FINITE { return Dec32.nan() }
+    let r = run finalizeFinite(spec32(), u.negative, move u.coeff, u.exponent, false, rounding)
+    return pack32Unpacked(&r)
+  }
+  pub effect fn toDec128(self: Self) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack64(self)
+    if u.kind == KIND_SNAN { return Dec128.nan() }
+    return pack128Unpacked(&u)
+  }
+  pub effect fn parse(text: &[u8], rounding: DecimalRounding) -> Option<Dec64> ! OutOfMemoryError ? &mut Allocator {
+    return match move run parseUnpacked(spec64(), text, rounding) {
+      Option<Unpacked>.Some { value } => Option<Dec64>.some(pack64Unpacked(&value))
+      Option<Unpacked>.None => Option<Dec64>.none()
+    }
+  }
+  pub effect fn add(a: Dec64, b: Dec64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack64(a)
+    let ub = run unpack64(b)
+    let r = run addUnpacked(spec64(), &ua, &ub, rounding)
+    return pack64Unpacked(&r)
+  }
+  pub effect fn sub(a: Dec64, b: Dec64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    return run Dec64.add(a, b.neg(), rounding)
+  }
+  pub effect fn mul(a: Dec64, b: Dec64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack64(a)
+    let ub = run unpack64(b)
+    let r = run mulUnpacked(spec64(), &ua, &ub, rounding)
+    return pack64Unpacked(&r)
+  }
+  pub effect fn fma(a: Dec64, b: Dec64, c: Dec64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack64(a)
+    let ub = run unpack64(b)
+    let uc = run unpack64(c)
+    let r = run fmaUnpacked(spec64(), &ua, &ub, &uc, rounding)
+    return pack64Unpacked(&r)
+  }
+  pub effect fn div(a: Dec64, b: Dec64, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack64(a)
+    let ub = run unpack64(b)
+    let r = run divUnpacked(spec64(), &ua, &ub, rounding)
+    return pack64Unpacked(&r)
+  }
+  pub effect fn compare(a: Dec64, b: Dec64) -> DecimalOrder ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack64(a)
+    let ub = run unpack64(b)
+    return run compareUnpacked(&ua, &ub)
+  }
+}
+
+impl Dec128 {
+  pub fn fromBits(high: u64, low: u64) -> Dec128 { return Dec128 { high: high, low: low } }
+  pub fn infinity(negative: bool) -> Dec128 {
+    let sign: u64 = if negative { 0x8000000000000000 } else { 0 }
+    return Dec128 { high: sign | 0x7800000000000000, low: 0 }
+  }
+  pub fn nan() -> Dec128 { return Dec128 { high: 0x7C00000000000000, low: 0 } }
+  pub fn signalingNan() -> Dec128 { return Dec128 { high: 0x7E00000000000000, low: 0 } }
+  pub fn neg(self: Self) -> Dec128 { return Dec128 { high: self.high ^ 0x8000000000000000, low: self.low } }
+  pub fn abs(self: Self) -> Dec128 { return Dec128 { high: self.high & 0x7FFFFFFFFFFFFFFF, low: self.low } }
+  pub fn isNegative(self: Self) -> bool { return u64.shiftRight(self.high, 63) != 0 }
+  pub fn isInfinite(self: Self) -> bool { return (u64.shiftRight(self.high, 58) & 0x1F) == 0x1E }
+  pub fn isNaN(self: Self) -> bool { return (u64.shiftRight(self.high, 58) & 0x1F) == 0x1F }
+  pub fn isSignalingNaN(self: Self) -> bool { return (u64.shiftRight(self.high, 57) & 0x3F) == 0x3F }
+  pub fn isFinite(self: Self) -> bool { return (u64.shiftRight(self.high, 59) & 0x0F) != 0x0F }
+
+  /// Returns the unbiased quantum exponent for finite values, or `None` for Inf/NaN.
+  pub fn quantum(self: Self) -> Option<i32> {
+    if !self.isFinite() { return Option<i32>.none() }
+    let top2 = u64.shiftRight(self.high, 61) & 3
+    let biased = if top2 == 3 { u64.shiftRight(self.high, 47) & 0x3FFF } else { u64.shiftRight(self.high, 49) & 0x3FFF }
+    return Option<i32>.some(u64.wrappingToI32(biased) - 6176)
+  }
+
+  /// True when `a` and `b` have the same quantum exponent (or both are Inf / both NaN).
+  pub fn sameQuantum(a: Dec128, b: Dec128) -> bool {
+    if a.isInfinite() && b.isInfinite() { return true }
+    if a.isNaN() && b.isNaN() { return true }
+    return match a.quantum() {
+      Option<i32>.Some { value: qa } => match b.quantum() {
+        Option<i32>.Some { value: qb } => qa == qb
+        Option<i32>.None => false
+      }
+      Option<i32>.None => false
+    }
+  }
+
+  pub effect fn fromI64(value: i64, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromI64Unpacked(spec128(), value, rounding)
+    return pack128Unpacked(&u)
+  }
+  pub effect fn fromU64(value: u64, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromU64Unpacked(spec128(), value, rounding)
+    return pack128Unpacked(&u)
+  }
+  pub effect fn fromF64(value: f64, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let u = run fromF64Unpacked(spec128(), value, rounding)
+    return pack128Unpacked(&u)
+  }
+  pub effect fn fromF32(value: f32, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    return run Dec128.fromF64(f32.toF64(value), rounding)
+  }
+  pub effect fn toI64(self: Self) -> i64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack128(self)
+    return run toI64Unpacked(&u)
+  }
+  pub effect fn toU64(self: Self) -> u64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack128(self)
+    return run toU64Unpacked(&u)
+  }
+  pub effect fn toF64(self: Self) -> f64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack128(self)
+    return run toF64Unpacked(&u)
+  }
+  pub effect fn toF32(self: Self) -> f32 ! OutOfMemoryError ? &mut Allocator {
+    return f64.toF32(run self.toF64())
+  }
+  pub effect fn toDec32(self: Self, rounding: DecimalRounding) -> Dec32 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack128(self)
+    if u.kind == KIND_INF { return Dec32.infinity(u.negative) }
+    if u.kind != KIND_FINITE { return Dec32.nan() }
+    let r = run finalizeFinite(spec32(), u.negative, move u.coeff, u.exponent, false, rounding)
+    return pack32Unpacked(&r)
+  }
+  pub effect fn toDec64(self: Self, rounding: DecimalRounding) -> Dec64 ! OutOfMemoryError ? &mut Allocator {
+    let u = run unpack128(self)
+    if u.kind == KIND_INF { return Dec64.infinity(u.negative) }
+    if u.kind != KIND_FINITE { return Dec64.nan() }
+    let r = run finalizeFinite(spec64(), u.negative, move u.coeff, u.exponent, false, rounding)
+    return pack64Unpacked(&r)
+  }
+  pub effect fn parse(text: &[u8], rounding: DecimalRounding) -> Option<Dec128> ! OutOfMemoryError ? &mut Allocator {
+    return match move run parseUnpacked(spec128(), text, rounding) {
+      Option<Unpacked>.Some { value } => Option<Dec128>.some(pack128Unpacked(&value))
+      Option<Unpacked>.None => Option<Dec128>.none()
+    }
+  }
+  pub effect fn add(a: Dec128, b: Dec128, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack128(a)
+    let ub = run unpack128(b)
+    let r = run addUnpacked(spec128(), &ua, &ub, rounding)
+    return pack128Unpacked(&r)
+  }
+  pub effect fn sub(a: Dec128, b: Dec128, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    return run Dec128.add(a, b.neg(), rounding)
+  }
+  pub effect fn mul(a: Dec128, b: Dec128, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack128(a)
+    let ub = run unpack128(b)
+    let r = run mulUnpacked(spec128(), &ua, &ub, rounding)
+    return pack128Unpacked(&r)
+  }
+  pub effect fn fma(a: Dec128, b: Dec128, c: Dec128, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack128(a)
+    let ub = run unpack128(b)
+    let uc = run unpack128(c)
+    let r = run fmaUnpacked(spec128(), &ua, &ub, &uc, rounding)
+    return pack128Unpacked(&r)
+  }
+  pub effect fn div(a: Dec128, b: Dec128, rounding: DecimalRounding) -> Dec128 ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack128(a)
+    let ub = run unpack128(b)
+    let r = run divUnpacked(spec128(), &ua, &ub, rounding)
+    return pack128Unpacked(&r)
+  }
+  pub effect fn compare(a: Dec128, b: Dec128) -> DecimalOrder ! OutOfMemoryError ? &mut Allocator {
+    let ua = run unpack128(a)
+    let ub = run unpack128(b)
+    return run compareUnpacked(&ua, &ub)
+  }
+}

@@ -21,6 +21,7 @@ import hir.Hir {
   Range,
 }
 import backend.CAbi
+import backend.CAbiClassifier
 import backend.CleanupNeeds {CleanupNeeds}
 import backend.Coroutine {Facts as CoroutineFacts}
 import backend.RuntimeType
@@ -30,6 +31,7 @@ import backend.RuntimeType {Projection as RuntimeProjection}
 import backend.Gap {Code as GapCode, Gap as BackendGap, Source as GapSource}
 import backend.DropGlue {Child as GlueChild, Remainder}
 import backend.InstanceKey {InstanceKey, ProviderEntry}
+import backend.InstanceRecipe {InstanceRecipe}
 import backend.UnionDispatch {Arm as DispatchArm, Borrowed as DispatchBorrow, UnionDispatch}
 import backend.MirInline
 import backend.SsaPipeline {Pass as SsaPass}
@@ -385,6 +387,7 @@ import semantic.EmissionAndAssembly {
   instanceFastPath,
   instanceInlining,
   instanceLines,
+  isDirectPoolCalleeMirEligible,
   moduleFastPath,
   moduleLines,
   summaryDigest,
@@ -3569,8 +3572,21 @@ pub effect fn proofDigest(function: &MirFunction) -> Option<ContentHash> ! OutOf
 pub effect fn resolveInlineSummary(resolver: &mut Resolver, owner: &mut Query<Answer, NoRejection>, key: Key) -> Answer
 ! Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError ? &mut Allocator | &mut Types {
   let mut dependencies = List<Dependency>.make()
+  // On non-framed direct builds (`§6.4`), MIR performs no inlining (`inlineRule` returns `Never`
+  // when `direct` and non-framed), so the ordinary (`raw = false`) MIR variant is already
+  // un-spliced. Reusing it here avoids lowering a duplicate raw MIR body for every direct callee.
+  let mut mirName = key.name
+  if resolver.direct && key.name < List<BackendInstance>.length(&resolver.backendInstances) {
+    let variantKey = InstanceKey.copy(&List<BackendInstance>.asSlice(&resolver.backendInstances)[key.name].key)
+    let variantObserving = List<BackendInstance>.asSlice(&resolver.backendInstances)[key.name].observing
+    let variantRaw = List<BackendInstance>.asSlice(&resolver.backendInstances)[key.name].raw
+    let isFramed = Option<CoroutineFacts>.isSome(&List<BackendInstance>.asSlice(&resolver.backendInstances)[key.name].suspension)
+    if variantRaw && !isFramed && !inlinesMir(&resolver.*, &Option<CoroutineFacts>.none(), &variantKey) {
+      mirName = run exactBackendVariant(&mut resolver.*, &variantKey, variantObserving, &Option<CoroutineFacts>.none(), false)
+    }
+  }
   let lowered = run demandChild(&mut resolver.*, &mut owner.*, &mut dependencies, Key {family: Family.Mir, module: key.module,
-    declaration: key.declaration, member: key.member, name: key.name, external: false}, Span.make(usize.ZERO, usize.ZERO))
+    declaration: key.declaration, member: key.member, name: mirName, external: false}, Span.make(usize.ZERO, usize.ZERO))
   let mut inlinable = false
   let mut hotInlinable = false
   let mut directive = usize.ZERO
@@ -3581,6 +3597,8 @@ pub effect fn resolveInlineSummary(resolver: &mut Resolver, owner: &mut Query<An
   let mut callees = List<InstanceKey>.make()
   let mut shift7Calls = Bytes.make()
   let mut encodings = Bytes.make()
+  let mut ssaPoolEligible = false
+  let mut ssaBodyDigest = ContentHash {high: 0, low: 0}
   if let Option<MirSlot>.Some {value: slot} = move run coalescedMirSlot(&mut resolver.*, &lowered) {
     let function = mirAt(&resolver.*, slot.coalesced, slot.index)
     inlinable = MirInline.inlinable(function)
@@ -3614,9 +3632,29 @@ pub effect fn resolveInlineSummary(resolver: &mut Resolver, owner: &mut Query<An
       } }
       at = at + usize.ONE
     }
+    // For optimized direct builds (§6.4), record whether this callee may enter `SsaInlinePool`
+    // and, ONLY when eligible, hash its full MIR recipe + callee identities so edits to an
+    // inlinable callee invalidate its callers while edits to `@inlineNever` or oversized callees
+    // leave `ssaBodyDigest` zero and preserve caller early cutoff.
+    ssaPoolEligible = resolver.direct && isDirectPoolCalleeMirEligible(&resolver.*, function)
+    if ssaPoolEligible {
+      let recipe = run InstanceRecipe.make(function)
+      let mut bodyBytes = Bytes.make()
+      run RuntimeEncoding.field(&mut bodyBytes, Bytes.asSlice(&recipe.shape))
+      let recipeCallees = List<InstanceKey>.asSlice(&recipe.callees)
+      run RuntimeEncoding.word(&mut bodyBytes, usize.toU64(recipeCallees.length))
+      let mut rAt = usize.ZERO
+      while rAt < recipeCallees.length {
+        let encodedCallee = run InstanceKey.encoding(&recipeCallees[rAt])
+        run RuntimeEncoding.field(&mut bodyBytes, Bytes.asSlice(&encodedCallee))
+        rAt = rAt + usize.ONE
+      }
+      ssaBodyDigest = ContentHash.of(Bytes.asSlice(&bodyBytes))
+    }
   }
   return memberSuccess(Value.InlineSummary {inlinable: inlinable, hotInlinable: hotInlinable, directive: directive, size: size, hotSize: hotSize,
-    suspends: suspends, pure: pure, callees: move callees, shift7Calls: move shift7Calls, encodings: move encodings},
+    suspends: suspends, pure: pure, callees: move callees, shift7Calls: move shift7Calls, encodings: move encodings,
+    ssaPoolEligible: ssaPoolEligible, ssaBodyDigest: ssaBodyDigest},
     move dependencies)
 }
 
@@ -4093,26 +4131,23 @@ effect fn explicitInlineAlways(resolver: &mut Resolver, key: &InstanceKey) -> bo
 
 // The one inlining rule of a call. A suspension point of a frame variant inlines only what frame
 // selection chose, and a frame variant's other calls inline a value forwarder, whatever the
-// backend: LLVM inlines too late to coalesce these into the frame. Optimized direct builds inline
-// any quiet inlinable callee; optimized LLVM builds (without line tables) splice explicit
-// `@inlineAlways` small leaves so trivial generic wrappers disappear before LLVM IR emission.
-// Unoptimized (`--optimization none`) and debug (`--debug true`) builds do not splice MIR.
+// backend: LLVM inlines too late to coalesce these into the frame. Per §6.4, optimized direct
+// builds moved `Quiet` inlining (and the quiet half of `ForwarderOrQuiet`) off MIR onto the
+// two-stage parallel `backend.SsaInline` pass; optimized LLVM builds (without line tables) keep
+// explicit `@inlineAlways` small leaves on MIR.
 fn inlineRule(direct: bool, fullInlining: bool, framed: bool, selected: bool, suspending: bool) -> InlineRule {
   if !fullInlining { return InlineRule.Never }
   if suspending { return InlineRule.Frame }
-  if framed && direct { return InlineRule.ForwarderOrQuiet }
   if framed && selected { return InlineRule.Forwarder }
-  if direct { return InlineRule.Quiet }
+  if direct { return InlineRule.Never }
   return InlineRule.AlwaysLeaf
 }
 
-// Whether this MIR variant runs full inlining through the raw-MIR wrapper query. LLVM selects
-// callees only in suspendable frames; direct builds may also inline synchronous calls. Line tables
-// keep every authored boundary. Optimized non-framed LLVM builds splice explicit `@inlineAlways`
-// small leaves in place during single-pass `lowerMir` without a second `Family.Mir` query.
+// Whether this MIR variant runs full inlining through the raw-MIR wrapper query. Both direct and
+// LLVM builds now use MIR inlining only for suspendable coroutine frames (`Frame` / `Forwarder`,
+// §6.4); direct `Quiet` inlining runs on SSA in the parallel emission phase.
 pub fn inlinesMir(resolver: &Resolver, facts: &Option<CoroutineFacts>, key: &InstanceKey) -> bool {
   if !instanceInlining(resolver, key) || instanceLines(resolver, key) { return false }
-  if resolver.direct { return true }
   if let Option<CoroutineFacts>.Some {value} = &facts.* { return List<InstanceKey>.length(&value.inline) != usize.ZERO }
   return false
 }
@@ -4252,10 +4287,8 @@ effect fn inlineCalls(resolver: &mut Resolver, owner: &mut Query<Answer, NoRejec
   while List<usize>.length(&pending) != usize.ZERO {
     let last = List<usize>.length(&pending) - usize.ONE
     let at = List<usize>.remove(&mut pending, last)
-    // In direct optimized builds, inline small straight-line wrapper drop glues (such as
-    // `List<POD>` or small multi-field struct glues) at `Statement.Drop` so nested drop-glue
-    // chains and empty drop hooks collapse without touching core `NativeIndirect` reclaim glues.
-    if resolver.direct && fullInlining && !compact {
+    // Per §6.4, direct drop-glue splicing moved to SSA (`SsaInline` + `SsaPipeline`).
+    if false && resolver.direct && fullInlining && !compact {
       let maxDrops: usize = if Option<Interned<Type>>.isSome(&InstanceKey.glueType(&function.key)) { 8 } else { 2 }
       let stmtCount = List<MirStatement>.length(&List<MirBlock>.asSlice(&function.blocks)[at].statements)
       let mut sIdx = usize.ZERO
@@ -4562,7 +4595,7 @@ effect fn inlineCalls(resolver: &mut Resolver, owner: &mut Query<Answer, NoRejec
     }
   }
   let mut foldedConstAny = false
-  if resolver.direct && fullInlining && !framed && !instanceFastPath(&resolver.*, &function.key) {
+  if false && resolver.direct && fullInlining && !framed && !instanceFastPath(&resolver.*, &function.key) {
     let mut constKnown = InstanceTable.make()
     let mut constResult = List<u8>.make()
     let mut constChain = List<u64>.make()
@@ -7251,7 +7284,7 @@ pub effect fn foreignLayouts(resolver: &mut Resolver, owner: &mut Query<Answer, 
 // passes (SEM0244 for a vector, SEM0187 for a record no C compiler lays out the same way).
 pub effect fn foreignLane(resolver: &mut Resolver, owner: &mut Query<Answer, NoRejection>, dependencies: &mut List<Dependency>, ty: &Interned<Type>, module: &ModuleId, span: Span, result: bool) -> CAbi.Lane
 ! ForeignRefusal | Cycle | InvalidModulePath | RevisionMismatch | OutOfMemoryError ? &mut Allocator | &mut Types {
-  if !CAbi.supported(&resolver.target) { return CompilerBug.panic(b"a target without a C ABI classified a C lane") }
+  if !CAbiClassifier.supported(&resolver.target) { return CompilerBug.panic(b"a target without a C ABI classified a C lane") }
   if let Option<Shared<Rejection>>.Some {value: diagnostic} = move run foreignTypeGap(&mut resolver.*, module, ty, span) {
     fail ForeignRefusal {diagnostic: move diagnostic}
   }
@@ -7709,7 +7742,7 @@ pub effect fn cSignature(
     resultSpan,
     true,
   )
-  CAbi.assignArguments(&mut parameters, &result, &resolver.target)
+  run CAbi.assignArguments(&mut parameters, &result, &resolver.target)
   let mut callbackContracts = Bytes.make()
   if ForeignContract.hasCallbacks(written.behavior) {
     callbackContracts = run callbackContractIdentity(&mut resolver.*, &mut owner.*, &mut dependencies.*, declaration,

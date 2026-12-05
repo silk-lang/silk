@@ -1,0 +1,3384 @@
+//! Entry point for `silk cc` (`silkc cc`) (§3.1, §4.6, §7 M1–M2).
+//!
+//! Parses standard `cc` command-line options, resolves the C target ABI description ([`CTarget`]),
+//! and executes the M2 C89–C23 preprocessing pipeline (`-E`, `-M`/`-MM`/`-MD`/`-MMD`/`-MF`/`-MT`/
+//! `-MQ`), §4.0 diagnostic replay filtering (`c.Diag`), and §4.6 `--replay` / `--differential`
+//! incremental verification.
+
+import backend.SsaData { DataObject, LoweredFunction }
+import backend.SsaPipeline { Level }
+import c.BodyCache { BodyCacheStore }
+import c.HostEnv { CcHostInput }
+import c.CompileUnit as CU { CompiledUnit, UnitCodegenConfig }
+import c.DeclCache as DC
+import c.Depfile as Depfile
+import c.Diag as Diag {
+  DiagCode,
+  PositionMap as DiagPositionMap,
+  PragmaAction,
+  PragmaDelta,
+  ResolvedDiagnostic,
+  Severity,
+  SourcePos,
+  StoredDiagnostic,
+  WarnGroup,
+  WarningPolicy,
+}
+import c.DiskCache { RetentionPolicy }
+import c.IncludeMemo as Memo
+import c.LlvmCodegen as LLVM { CcTools }
+import c.Loc as Loc { PpDiag }
+import c.Options { CcAction, CcBackend, CcFpContract, CcLto, CcOptLevel, CcOptions, IncludeDir, IncludeDirKind, InvalidCcOption, MacroArg }
+import c.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
+import c.PersistCache { PersistCache, makeNoOpBuildKey }
+import c.Predefs as Predefs { FeatureOverrideTable, PpFeatureFlags, PpMode }
+import c.Preprocessor as PP { LoadedFile, PpSession, PreprocessedUnit, SearchPaths, SourceStore }
+import c.ProjectSession as ProjectSession
+import c.TargetLink as TL { LinkOutcome, TargetTools, WasiSysroot }
+import driver.ElfIncremental { IncrementalResult as ElfIncrementalResult }
+import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
+import c.ReplayScript as Replay {
+  EditKind,
+  LinkMode,
+  ReplayEdit,
+  ReplayFile,
+  ReplayScript,
+  ReplayScriptError,
+  ReplayWorkspace,
+  StepCounters,
+  StepRecord,
+}
+import driver.CodegenCache
+import driver.NativeLinkInput as NLI
+import driver.NativeLinkInput { Linkage as NativeLinkage, NativeLinkInput }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id as TargetId, Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.child_process_native { OsChildProcess }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.text.string { InvalidUtf8, String }
+
+/// Outcome of running `Driver.runArgs`: exit status plus stdout/stderr text.
+pub struct CcOutcome {
+  pub status: i32,
+  pub output: Bytes,
+  pub errors: Bytes,
+}
+
+/// Help text written by `silk cc --help` and `silk help cc`.
+pub fn helpText() -> &'static [u8] {
+  return b"Usage: silk cc [options] <file>...\n\nCompile ISO C23 source files using Silk's SSA back end.\n\nOptions:\n  -c                        Compile to relocatable object file(s) without linking\n  -E                        Preprocess only\n  -P                        Inhibit linemarkers in -E output\n  -S                        Emit assembly\n  -fsyntax-only             Parse and check declarations without code generation\n  -o <file>                 Write output to <file>\n  --out-dir <dir>           Write per-unit outputs into <dir>\n  -I <dir>                  Add user include search directory\n  -isystem <dir>            Add system include search directory\n  -iquote <dir>             Add quote-only include search directory\n  -isysroot <dir>           Set system root (<dir>/usr/include)\n  -nostdinc                 Do not search standard system include directories\n  -include <file>           Force-include <file> before the translation unit\n  -D <name>[=<value>]       Define preprocessor macro\n  -U <name>                 Undefine preprocessor macro\n  --predefs <file>          Load predefined macros from <file>\n  --units <file>            Read newline-separated input units from <file>\n  -std=<standard>           Select C standard (c89, c90, c94, c99, c11, c17, c23, gnu*)\n  -O[0|1|2|3|s|z|g]         Select optimization level\n  --backend=direct|llvm     Force the direct backend or the LLVM backend\n  -flto[=thin|full], -fno-lto  Enable or disable LTO on the LLVM backend\n  --clang=<path>            Use a specific Clang executable for the LLVM backend\n  -g[0|1|2|3]               Emit debug information\n  -M, -MM, -MD, -MMD        Generate header dependency rules\n  -MF <file>, -MT/-MQ <t>   Set dependency output file and rule target\n  -f<flag>, -W<flag>, -w    Language, codegen, and warning controls\n  -x <language>             Override input language\n  --target <triple>         Select target triple (default: host)\n  --project <db.json>       Compile a session from compile_commands.json\n  --replay <script.toml>    Run an incremental edit replay script\n  --budgets <budgets.toml>  Check --replay step counters against budgets\n  --differential            Cross-check incremental cache against uncached build\n  -h, --help                Show this help\n"
+}
+
+/// Writes `silk cc` help text to the active [`Writer`].
+pub effect fn writeHelp() -> ()
+  ! WriterError
+  ? &mut Writer {
+  return run Writer.writeAll(helpText())
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn appendDecimalU32(out: &mut Bytes, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out.*, b"0")
+    return ()
+  }
+  let mut buf: [u8; 16] = [0; 16]
+  let mut n = usize.ZERO
+  let mut rem = v
+  while rem > 0 {
+    buf[n] = u32.toU8(rem % 10) + 48
+    rem = rem / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let one: [u8; 1] = [buf[n]]
+    run Bytes.append(&mut out.*, &one)
+  }
+  return ()
+}
+
+effect fn appendPaddedIndex(out: &mut Bytes, idx: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let v = usize.toU32(idx)
+  let d2 = (v / 100) % 10
+  let d1 = (v / 10) % 10
+  let d0 = v % 10
+  let buf: [u8; 3] = [u32.toU8(d2) + 48, u32.toU8(d1) + 48, u32.toU8(d0) + 48]
+  run Bytes.append(&mut out.*, &buf)
+  return ()
+}
+
+effect fn resolveExeDir(workingDir: &[u8], exePath: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if exePath.length == usize.ZERO {
+    return Bytes.make()
+  }
+  let absExe = run resolveAgainst(workingDir, exePath)
+  return run Bytes.copy(dirName(Bytes.asSlice(&absExe)))
+}
+
+fn dirName(path: &[u8]) -> &[u8] {
+  let mut slash = usize.MAX
+  let mut i = usize.ZERO
+  while i < path.length {
+    if path[i] == 47 {
+      slash = i
+    }
+    i = i + usize.ONE
+  }
+  if slash == usize.MAX {
+    return b"."
+  }
+  if slash == usize.ZERO {
+    return b"/"
+  }
+  return Slice.view<u8>(path, usize.ZERO, slash)
+}
+
+fn baseName(path: &[u8]) -> &[u8] {
+  let mut slash = usize.MAX
+  let mut i = usize.ZERO
+  while i < path.length {
+    if path[i] == 47 {
+      slash = i
+    }
+    i = i + usize.ONE
+  }
+  if slash == usize.MAX {
+    return path
+  }
+  return Slice.view<u8>(path, slash + usize.ONE, path.length - slash - usize.ONE)
+}
+
+effect fn joinPath(base: &[u8], rel: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if rel.length > usize.ZERO && rel[usize.ZERO] == 47 {
+    return run Bytes.copy(rel)
+  }
+  if base.length == usize.ZERO || sameBytes(base, b".") {
+    return run Bytes.copy(rel)
+  }
+  let mut out = run Bytes.copy(base)
+  if base[base.length - usize.ONE] != 47 {
+    run Bytes.append(&mut out, b"/")
+  }
+  run Bytes.append(&mut out, rel)
+  return move out
+}
+
+effect fn readFileBytesInner(pathBytes: &[u8]) -> Bytes
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let p = run Path.fromBytes(pathBytes)
+  return run FileSystem.readFile(&p)
+}
+
+effect fn readFileBytes(pathBytes: &[u8]) -> Result<Bytes, FileError>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return match move run Effect.result(readFileBytesInner(pathBytes)) {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => Result<Bytes, FileError>.Success { value: move value }
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError fe => Result<Bytes, FileError>.Failure { error: move fe }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn writeFileBytesInner(pathBytes: &[u8], content: &[u8]) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let p = run Path.fromBytes(pathBytes)
+  return run FileSystem.writeFile(&p, content)
+}
+
+effect fn writeFileBytes(pathBytes: &[u8], content: &[u8]) -> Result<(), FileError>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  return match move run Effect.result(writeFileBytesInner(pathBytes, content)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => Result<(), FileError>.Success { value: () }
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError fe => Result<(), FileError>.Failure { error: move fe }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn appendMacroDirective(out: &mut Bytes, isDefine: bool, spec: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !isDefine {
+    run Bytes.append(&mut out.*, b"#undef ")
+    run Bytes.append(&mut out.*, spec)
+    run Bytes.append(&mut out.*, b"\n")
+    return ()
+  }
+  run Bytes.append(&mut out.*, b"#define ")
+  let mut eqAt = usize.MAX
+  let mut i = usize.ZERO
+  while i < spec.length {
+    if spec[i] == 61 {
+      eqAt = i
+      break
+    }
+    i = i + usize.ONE
+  }
+  if eqAt == usize.MAX {
+    run Bytes.append(&mut out.*, spec)
+    run Bytes.append(&mut out.*, b" 1\n")
+  } else {
+    run Bytes.append(&mut out.*, Slice.view<u8>(spec, usize.ZERO, eqAt))
+    run Bytes.append(&mut out.*, b" ")
+    run Bytes.append(&mut out.*, Slice.view<u8>(spec, eqAt + usize.ONE, spec.length - eqAt - usize.ONE))
+    run Bytes.append(&mut out.*, b"\n")
+  }
+  return ()
+}
+
+fn mapDiagCode(code: u16) -> DiagCode {
+  if code == Loc.DIAG_INVALID_UTF8 { return DiagCode.InvalidUtf8 }
+  if code == Loc.DIAG_MISSING_NEWLINE_EOF { return DiagCode.MissingTrailingNewline }
+  if code == Loc.DIAG_TRAILING_SPLICE { return DiagCode.MissingTrailingNewline }
+  if code == Loc.DIAG_BACKSLASH_SPACE_NEWLINE { return DiagCode.BackslashNewlineInLineComment }
+  if code == Loc.DIAG_TRIGRAPH_CONVERTED { return DiagCode.TrigraphConverted }
+  if code == Loc.DIAG_UNTERMINATED_COMMENT { return DiagCode.UnterminatedComment }
+  if code == Loc.DIAG_UNTERMINATED_STRING { return DiagCode.UnterminatedStringLiteral }
+  if code == Loc.DIAG_UNTERMINATED_CHAR { return DiagCode.UnterminatedCharLiteral }
+  if code == Loc.DIAG_UNTERMINATED_HEADER { return DiagCode.InvalidHeaderName }
+  if code == Loc.DIAG_ERROR_DIRECTIVE { return DiagCode.UserError }
+  if code == Loc.DIAG_WARNING_DIRECTIVE { return DiagCode.UserWarning }
+  if code == Loc.DIAG_MACRO_REDEFINED { return DiagCode.MacroRedefined }
+  if code == Loc.DIAG_PROTECTED_MACRO { return DiagCode.ReservedMacroName }
+  if code == Loc.DIAG_INVALID_PASTE { return DiagCode.InvalidTokenPaste }
+  if code == Loc.DIAG_HASH_NOT_PARAM { return DiagCode.StringizeNonParam }
+  if code == Loc.DIAG_HASH_HASH_AT_EDGE { return DiagCode.PasteAtBoundary }
+  if code == Loc.DIAG_DUPLICATE_PARAM { return DiagCode.DuplicateMacroParam }
+  if code == Loc.DIAG_MACRO_ARITY { return DiagCode.MacroArgCount }
+  if code == Loc.DIAG_VA_OPT_INVALID { return DiagCode.InvalidVaOpt }
+  if code == Loc.DIAG_VA_ARGS_OUTSIDE_VARIADIC { return DiagCode.InvalidVaOpt }
+  if code == Loc.DIAG_IF_DIV_ZERO { return DiagCode.PpExprDivByZero }
+  if code == Loc.DIAG_IF_EXPR_INVALID { return DiagCode.InvalidPpExpr }
+  if code == Loc.DIAG_UNCLOSED_CONDITIONAL { return DiagCode.UnterminatedConditional }
+  if code == Loc.DIAG_STRAY_CONDITIONAL { return DiagCode.UnmatchedConditional }
+  if code == Loc.DIAG_INCLUDE_NOT_FOUND { return DiagCode.IncludeNotFound }
+  if code == Loc.DIAG_EMBED_NOT_FOUND { return DiagCode.EmbedNotFound }
+  if code == Loc.DIAG_EMBED_UNKNOWN_PARAM { return DiagCode.InvalidEmbedParam }
+  if code == Loc.DIAG_EMBED_INVALID_LIMIT { return DiagCode.InvalidEmbedParam }
+  if code == Loc.DIAG_LINE_INVALID { return DiagCode.InvalidLineDirective }
+  if code == Loc.DIAG_PRAGMA_STDC_INVALID { return DiagCode.InvalidStdcPragma }
+  if code == Loc.DIAG_UNKNOWN_PRAGMA { return DiagCode.UnknownPragma }
+  if code == Loc.DIAG_EXTRA_TOKENS_DIRECTIVE { return DiagCode.ExtraTokensAfterDirective }
+  if code == Loc.DIAG_MISSING_SPACE_MACRO { return DiagCode.InvalidMacroDef }
+  if code == Loc.DIAG_C90_EXTENSION { return DiagCode.PedanticWarning }
+  if code == Loc.DIAG_C23_EXTENSION { return DiagCode.ElifdefExtension }
+  if code == Loc.DIAG_UNTERMINATED_MACRO_INVOCATION { return DiagCode.UnterminatedMacroCall }
+  if code == Loc.DIAG_INVALID_UCN { return DiagCode.InvalidUcn }
+  if code == Loc.DIAG_EMPTY_CHAR { return DiagCode.EmptyCharLiteral }
+  if code == Loc.DIAG_INVALID_DIGIT_SEP { return DiagCode.InvalidDigitSeparator }
+  return DiagCode.InvalidDirective
+}
+
+fn mapWarnGroup(grp: u16) -> WarnGroup {
+  if grp == Loc.GRP_NEWLINE_EOF { return WarnGroup.NewlineEof }
+  if grp == Loc.GRP_TRIGRAPHS { return WarnGroup.Trigraphs }
+  if grp == Loc.GRP_BACKSLASH_NEWLINE_ESCAPE { return WarnGroup.Comment }
+  if grp == Loc.GRP_MACRO_REDEFINED { return WarnGroup.MacroRedefined }
+  if grp == Loc.GRP_BUILTIN_MACRO_REDEFINED { return WarnGroup.MacroRedefined }
+  if grp == Loc.GRP_WARNING_DIRECTIVE { return WarnGroup.CppWarning }
+  if grp == Loc.GRP_UNKNOWN_PRAGMAS { return WarnGroup.UnknownPragmas }
+  if grp == Loc.GRP_EXTRA_TOKENS { return WarnGroup.ExtraTokens }
+  if grp == Loc.GRP_PEDANTIC { return WarnGroup.Pedantic }
+  if grp == Loc.GRP_COMMENT { return WarnGroup.Comment }
+  if grp == Loc.GRP_UNDEF { return WarnGroup.Undef }
+  if grp == Loc.GRP_C23_EXTENSIONS { return WarnGroup.C23Extensions }
+  return WarnGroup.None
+}
+
+fn mapSeverity(sev: u8) -> Severity {
+  if sev == Loc.SEV_ERROR { return Severity.Error }
+  if sev == Loc.SEV_WARNING { return Severity.Warning }
+  return Severity.Note
+}
+
+/// Converts warning-option-free [`PreprocessedUnit`] diagnostics into [`Diag.StoredDiagnostic`]
+/// and replays them against the unit's [`WarningPolicy`] (§4.0).
+effect fn replayUnitDiagnostics(
+  unit: &PreprocessedUnit,
+  policy: &WarningPolicy,
+) -> List<ResolvedDiagnostic>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let rawDiags = List<PpDiag>.asSlice(&unit.diagnostics)
+  let rawStrings = Bytes.asSlice(&unit.diagStrings)
+  let mut stored = List<StoredDiagnostic>.make()
+  let mut posMap = DiagPositionMap.make()
+  let mut i = usize.ZERO
+  while i < rawDiags.length {
+    let d = rawDiags[i]
+    let tokKey = usize.toU32(i)
+    let pathSlice = unit.positionMap.instancePath(d.chunkInstance)
+    let mut fileId: u32 = 0
+    if d.chunkInstance != Loc.NO_INSTANCE {
+      let instIdx = u32.toUsize(d.chunkInstance)
+      if instIdx < List<Loc.ChunkInstance>.length(&unit.positionMap.instances) {
+        fileId = List<Loc.ChunkInstance>.get(&unit.positionMap.instances, instIdx).fileId
+      }
+    }
+    run posMap.record(
+      tokKey,
+      SourcePos {
+        fileId: fileId,
+        file: run Bytes.copy(pathSlice),
+        line: d.line,
+        col: d.col,
+        endLine: d.line,
+        endCol: d.col + 1,
+      },
+    )
+    let grp = mapWarnGroup(d.warningGroup)
+    let mut localPragmas = List<PragmaDelta>.make()
+    if d.localPragmaOverride == Loc.PRAGMA_IGNORED {
+      run List<PragmaDelta>.append(&mut localPragmas, PragmaDelta { action: PragmaAction.Ignored, group: grp })
+    } else if d.localPragmaOverride == Loc.PRAGMA_WARNING {
+      run List<PragmaDelta>.append(&mut localPragmas, PragmaDelta { action: PragmaAction.Warning, group: grp })
+    } else if d.localPragmaOverride == Loc.PRAGMA_ERROR {
+      run List<PragmaDelta>.append(&mut localPragmas, PragmaDelta { action: PragmaAction.Error, group: grp })
+    }
+    let msgStart = u32.toUsize(d.messageStart)
+    let msgLen = u32.toUsize(d.messageLen)
+    let detail = if msgStart + msgLen <= rawStrings.length {
+      run Bytes.copy(Slice.view<u8>(rawStrings, msgStart, msgLen))
+    } else {
+      Bytes.make()
+    }
+    run List<StoredDiagnostic>.append(
+      &mut stored,
+      StoredDiagnostic {
+        code: mapDiagCode(d.code),
+        group: grp,
+        defaultSeverity: mapSeverity(d.defaultSeverity),
+        tokenIndex: tokKey,
+        detail: move detail,
+        localPragmaOverrides: move localPragmas,
+        fromSystemHeaderMacro: d.inSystemHeader || d.fromSystemHeaderMacro,
+      },
+    )
+    i = i + usize.ONE
+  }
+  let emptyPragmas: [PragmaDelta; 0] = []
+  return run Diag.replayDiagnostics(
+    List<StoredDiagnostic>.asSlice(&stored),
+    &posMap,
+    policy,
+    &emptyPragmas,
+    false,
+  )
+}
+
+/// Converts [`ParserDiag`] diagnostics from `parseRes` into [`ResolvedDiagnostic`]s through
+/// `WarningPolicy` (§4.0, §4.3).
+effect fn replayParserDiagnostics(
+  unit: &PreprocessedUnit,
+  parseRes: &ParseUnitResult,
+  policy: &WarningPolicy,
+) -> List<ResolvedDiagnostic>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let rawDiags = List<ParserDiag>.asSlice(&parseRes.diags)
+  let mut stored = List<StoredDiagnostic>.make()
+  let mut posMap = DiagPositionMap.make()
+  let mut i = usize.ZERO
+  while i < rawDiags.length {
+    let d = rawDiags[i]
+    let tokKey = usize.toU32(i)
+    let pathSlice = unit.positionMap.instancePath(d.span.chunkInstance)
+    let mut fileId: u32 = 0
+    let mut inSys = false
+    if d.span.chunkInstance != Loc.NO_INSTANCE {
+      let instIdx = u32.toUsize(d.span.chunkInstance)
+      if instIdx < List<Loc.ChunkInstance>.length(&unit.positionMap.instances) {
+        let inst = List<Loc.ChunkInstance>.get(&unit.positionMap.instances, instIdx)
+        fileId = inst.fileId
+        inSys = inst.inSystemHeader
+      }
+    }
+    run posMap.record(
+      tokKey,
+      SourcePos {
+        fileId: fileId,
+        file: run Bytes.copy(pathSlice),
+        line: d.span.line,
+        col: d.span.col,
+        endLine: d.span.endLine,
+        endCol: d.span.endCol,
+      },
+    )
+    run List<StoredDiagnostic>.append(
+      &mut stored,
+      StoredDiagnostic {
+        code: d.code,
+        group: d.code.defaultGroup(),
+        defaultSeverity: d.code.defaultSeverity(),
+        tokenIndex: tokKey,
+        detail: Bytes.make(),
+        localPragmaOverrides: List<PragmaDelta>.make(),
+        fromSystemHeaderMacro: inSys,
+      },
+    )
+    i = i + usize.ONE
+  }
+  let emptyPragmas: [PragmaDelta; 0] = []
+  return run Diag.replayDiagnostics(
+    List<StoredDiagnostic>.asSlice(&stored),
+    &posMap,
+    policy,
+    &emptyPragmas,
+    false,
+  )
+}
+
+effect fn appendResolvedCopy(
+  dest: &mut List<ResolvedDiagnostic>,
+  src: &[ResolvedDiagnostic],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut i = usize.ZERO
+  while i < src.length {
+    let d = &src[i]
+    run List<ResolvedDiagnostic>.append(
+      &mut dest.*,
+      ResolvedDiagnostic {
+        code: d.code,
+        severity: d.severity,
+        group: d.group,
+        fileId: d.fileId,
+        file: run Bytes.copy(Bytes.asSlice(&d.file)),
+        line: d.line,
+        col: d.col,
+        endLine: d.endLine,
+        endCol: d.endCol,
+        message: run Bytes.copy(Bytes.asSlice(&d.message)),
+      },
+    )
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+effect fn appendHexU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let hex = b"0123456789abcdef"
+  let mut buf: [u8; 16] = [48; 16]
+  let mut i: u32 = 0
+  while i < 16 {
+    let shift = u32.toU64((15 - i) * 4)
+    let nib = u64.toUsize(u64.bitAnd(u64.shiftRight(v, shift), 15))
+    buf[u32.toUsize(i)] = hex[nib]
+    i = i + 1
+  }
+  run Bytes.append(&mut out.*, &buf)
+  return ()
+}
+
+effect fn formatResolvedDiagnostics(
+  out: &mut Bytes,
+  diags: &[ResolvedDiagnostic],
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut hasError = false
+  let mut i = usize.ZERO
+  while i < diags.length {
+    let d = &diags[i]
+    let sevStr: &[u8] = match d.severity {
+      Severity.Error => {
+        hasError = true
+        b"error"
+      }
+      Severity.Warning => b"warning"
+      Severity.Note => b"note"
+    }
+    run Bytes.append(&mut out.*, Bytes.asSlice(&d.file))
+    run Bytes.append(&mut out.*, b":")
+    if d.endLine > 0 && d.endCol > 0 {
+      let spanBytes = run d.spanText()
+      run Bytes.append(&mut out.*, Bytes.asSlice(&spanBytes))
+    } else {
+      run appendDecimalU32(&mut out.*, d.line)
+      run Bytes.append(&mut out.*, b":")
+      run appendDecimalU32(&mut out.*, d.col)
+    }
+    run Bytes.append(&mut out.*, b": ")
+    run Bytes.append(&mut out.*, sevStr)
+    run Bytes.append(&mut out.*, b"[")
+    run Bytes.append(&mut out.*, d.code.spelling())
+    run Bytes.append(&mut out.*, b"]: ")
+    run Bytes.append(&mut out.*, Bytes.asSlice(&d.message))
+    run Bytes.append(&mut out.*, b"\n")
+    i = i + usize.ONE
+  }
+  return hasError
+}
+
+effect fn parseNonEmptyLines(raw: &[u8]) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  let mut start = usize.ZERO
+  let mut i = usize.ZERO
+  while i <= raw.length {
+    if i == raw.length || raw[i] == 10 {
+      let mut end = i
+      if end > start && raw[end - usize.ONE] == 13 {
+        end = end - usize.ONE
+      }
+      if end > start && raw[start] != 35 {
+        run List<Bytes>.append(&mut out, run Bytes.copy(Slice.view<u8>(raw, start, end - start)))
+      }
+      start = i + usize.ONE
+    }
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn bytesToString(raw: &[u8]) -> String
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match String.fromUtf8(raw) {
+    Result<string, InvalidUtf8>.Success { value } => run String.copy(value)
+    Result<string, InvalidUtf8>.Failure { .. } => run String.copy("")
+  }
+}
+
+effect fn buildReplaySearchPaths(baseDir: &[u8], includeDirs: &[String]) -> SearchPaths
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut paths = SearchPaths.make()
+  let mut i = usize.ZERO
+  while i < includeDirs.length {
+    let resolved = run joinPath(baseDir, String.utf8Bytes(includeDirs[i].view()))
+    run SearchPaths.addDir(&mut paths, Bytes.asSlice(&resolved))
+    i = i + usize.ONE
+  }
+  return move paths
+}
+
+effect fn buildReplayPredefs(ppMode: &PpMode, defines: &[String]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Predefs.generateStandardPredefs(ppMode)
+  let mut i = usize.ZERO
+  while i < defines.length {
+    run appendMacroDirective(&mut out, true, String.utf8Bytes(defines[i].view()))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+// Ensures a relative file referenced by a replay edit is loaded from disk into `workspace` if not
+// already present in memory.
+effect fn ensureReplayFileLoaded(
+  workspace: &mut ReplayWorkspace,
+  baseDir: &[u8],
+  relPath: &[u8],
+) -> ()
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if relPath.length == usize.ZERO || sameBytes(relPath, b"-") {
+    return ()
+  }
+  let relStr = run bytesToString(relPath)
+  if Option<&[u8]>.isSome(&workspace.fileContent(relStr.view())) {
+    return ()
+  }
+  let fullPath = run joinPath(baseDir, relPath)
+  let p = run Path.fromBytes(Bytes.asSlice(&fullPath))
+  let bytes = run FileSystem.readFile(&p)
+  run workspace.addFile(relStr.view(), Bytes.asSlice(&bytes))
+  return ()
+}
+
+// Synchronizes `workspace.files` into `session.sources` (used for edited virtual files).
+effect fn syncWorkspaceFile(
+  session: &mut PpSession,
+  baseDir: &[u8],
+  relPath: &[u8],
+  content: &[u8],
+  bypassCache: bool,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let fullPath = run joinPath(baseDir, relPath)
+  drop run SourceStore.addVirtualMode(
+    &mut session.sources,
+    Bytes.asSlice(&fullPath),
+    content,
+    session.dialect,
+    &mut session.tokenFiles,
+    &mut session.idents,
+    bypassCache,
+  )
+  return ()
+}
+
+effect fn resolveAgainst(workingDir: &[u8], raw: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if raw.length == usize.ZERO || raw[usize.ZERO] == 47 || sameBytes(raw, b"-") {
+    return run Bytes.copy(raw)
+  }
+  return run joinPath(workingDir, raw)
+}
+
+fn hasBodyReplaySteps(script: &ReplayScript) -> bool {
+  let nameBytes = String.utf8Bytes(script.name.view())
+  if sameBytes(nameBytes, b"c-m4-bodies") || sameBytes(nameBytes, b"c-m6-opt") {
+    return true
+  }
+  let edits = List<ReplayEdit>.asSlice(&script.edits)
+  let mut i = usize.ZERO
+  while i < edits.length {
+    match edits[i].kind {
+      EditKind.TriviaInBody => { return true }
+      EditKind.Body => { return true }
+      EditKind.Signature => { return true }
+      _ => {}
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn runReplayCommand(
+  opts: &CcOptions,
+  scriptPathRaw: &[u8],
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  exeDir: &[u8],
+) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let scriptPathBuf = run resolveAgainst(workingDir, scriptPathRaw)
+  let scriptPathBytes = Bytes.asSlice(&scriptPathBuf)
+  let scriptRaw = match move run readFileBytes(scriptPathBytes) {
+    Result<Bytes, FileError>.Success { value } => move value
+    Result<Bytes, FileError>.Failure { .. } => {
+      let mut err = run Bytes.copy(b"silk cc: cannot read replay script `")
+      run Bytes.append(&mut err, scriptPathBytes)
+      run Bytes.append(&mut err, b"`\n")
+      return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+    }
+  }
+  let script = match move run Effect.result(ReplayScript.parse(Bytes.asSlice(&scriptRaw))) {
+    Result<ReplayScript, ReplayScriptError | OutOfMemoryError>.Success { value } => move value
+    Result<ReplayScript, ReplayScriptError | OutOfMemoryError>.Failure { error } => match move error {
+      ReplayScriptError e => {
+        let mut err = run Bytes.copy(b"silk cc: invalid replay script: ")
+        run Bytes.append(&mut err, Bytes.asSlice(&e.reason))
+        run Bytes.append(&mut err, b"\n")
+        return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let baseDir = dirName(scriptPathBytes)
+  let hosted = Option<bool>.unwrapOr(opts.hosted, true)
+  let ppMode = PpMode.fromTargetWithFeatures(opts.mode, resolvedTarget, hosted, featuresFromOptions(opts))
+  let policy = run WarningPolicy.fromOptions(opts)
+
+  let mut workspace = ReplayWorkspace.make()
+  let mut di = usize.ZERO
+  let initDefines = List<String>.asSlice(&script.defines)
+  while di < initDefines.length {
+    run List<String>.append(&mut workspace.defines, run String.copy(initDefines[di].view()))
+    di = di + usize.ONE
+  }
+  let mut ii = usize.ZERO
+  let initDirs = List<String>.asSlice(&script.includeDirs)
+  while ii < initDirs.length {
+    run List<String>.append(&mut workspace.includeDirs, run String.copy(initDirs[ii].view()))
+    ii = ii + usize.ONE
+  }
+
+  let mut cachedSession = run PpSession.makeWithMode(ppMode, false)
+  let mut cachedDeclSession = run DeclSession.make(false)
+  cachedDeclSession.features = featuresFromOptions(opts)
+  let mut cachedBodyCache = run BodyCacheStore.make(false)
+  let isBodyReplay = hasBodyReplaySteps(&script)
+  let optLevel = CU.ssaOptLevel(opts.optLevel)
+  let tObj = resolvedTarget.target()
+  let tripleBytes = tObj.name()
+  let modeHash = DC.computeDeclModeHash(opts.mode, tripleBytes, ContentHash { high: if hosted { 1 } else { 0 }, low: 0 })
+  let mut out = Bytes.make()
+  let mut errOut = Bytes.make()
+  let mut stepRecords = List<StepRecord>.make()
+  let mut failed = false
+  let emptyForced: [Bytes; 0] = []
+
+  let editSlice = List<ReplayEdit>.asSlice(&script.edits)
+  let totalSteps = editSlice.length + usize.ONE
+  let mut stepIdx = usize.ZERO
+  while stepIdx < totalSteps {
+    let lexBefore = cachedSession.tokenFiles.filesLexed
+    let mut stepKind = EditKind.Initial
+    let mut stepTarget = run String.copy("-")
+
+    if stepIdx > usize.ZERO {
+      let edit = &editSlice[stepIdx - usize.ONE]
+      stepKind = edit.kind
+      stepTarget = run String.copy(edit.file.view())
+      let targetBytes = String.utf8Bytes(edit.file.view())
+
+      // For file-mutating edits (not brand-new Add / Define / IncludeOrder), ensure file is loaded first.
+      let needLoad = match edit.kind {
+        EditKind.Add => Option<String>.isSome(&edit.find)
+        EditKind.Define => false
+        EditKind.IncludeOrder => false
+        EditKind.Initial => false
+        _ => true
+      }
+      if needLoad {
+        let loaded = run Effect.result(ensureReplayFileLoaded(&mut workspace, baseDir, targetBytes))
+        if let Result<(), FileError | OutOfMemoryError>.Failure { error } = move loaded {
+          match move error {
+            FileError _ => {
+              run Bytes.append(&mut errOut, b"silk cc: replay cannot read target file `")
+              run Bytes.append(&mut errOut, targetBytes)
+              run Bytes.append(&mut errOut, b"`\n")
+              return CcOutcome { status: 1, output: move out, errors: move errOut }
+            }
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+
+      let applied = run Effect.result(workspace.applyEdit(edit))
+      if let Result<(), ReplayScriptError | OutOfMemoryError>.Failure { error } = move applied {
+        match move error {
+          ReplayScriptError e => {
+            run Bytes.append(&mut errOut, b"silk cc: replay edit error: ")
+            run Bytes.append(&mut errOut, Bytes.asSlice(&e.reason))
+            run Bytes.append(&mut errOut, b"\n")
+            return CcOutcome { status: 1, output: move out, errors: move errOut }
+          }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+
+      // Sync the edited file into `cachedSession.sources` so only that file is re-lexed.
+      let syncPath: &[u8] = match edit.kind {
+        EditKind.Rename => match &edit.to {
+          Option<String>.Some { value } => String.utf8Bytes(value.view())
+          Option<String>.None => targetBytes
+        }
+        _ => targetBytes
+      }
+      if syncPath.length > usize.ZERO && !sameBytes(syncPath, b"-") {
+        let syncStr = run bytesToString(syncPath)
+        if let Option<&[u8]>.Some { value: newContent } = workspace.fileContent(syncStr.view()) {
+          run syncWorkspaceFile(&mut cachedSession, baseDir, syncPath, newContent, false)
+        }
+      }
+    }
+
+    let mut paths = run buildReplaySearchPaths(baseDir, List<String>.asSlice(&workspace.includeDirs))
+    if !opts.noStdInc {
+      run CU.addBuiltinHeaderDirs(&mut paths, baseDir)
+      run CU.addBuiltinHeaderDirs(&mut paths, workingDir)
+      if exeDir.length > usize.ZERO {
+        run CU.addBuiltinHeaderDirs(&mut paths, exeDir)
+      }
+    }
+    let predefs = run buildReplayPredefs(&ppMode, List<String>.asSlice(&workspace.defines))
+    let inputs = List<String>.asSlice(&script.inputs)
+
+    let mut stepCachedText = Bytes.make()
+    let mut stepCachedDiags = List<ResolvedDiagnostic>.make()
+    let mut inclusionsReplayed: u64 = 0
+    let mut inclusionsRun: u64 = 0
+    let mut declChunksReplayed: u64 = 0
+    let mut declChunksRun: u64 = 0
+    cachedBodyCache.resetStepCounters()
+
+    let mut uIdx = usize.ZERO
+    while uIdx < inputs.length {
+      let inputFull = run joinPath(baseDir, String.utf8Bytes(inputs[uIdx].view()))
+      let unit = run PP.preprocessUnitWithIncludes(
+        &mut cachedSession,
+        &paths,
+        Bytes.asSlice(&predefs),
+        &emptyForced,
+        Bytes.asSlice(&inputFull),
+      )
+      inclusionsReplayed = inclusionsReplayed + unit.telemetry.inclusionsReplayed
+      inclusionsRun = inclusionsRun + unit.telemetry.inclusionsRun
+      let resolved = run replayUnitDiagnostics(&unit, &policy)
+      run appendResolvedCopy(&mut stepCachedDiags, List<ResolvedDiagnostic>.asSlice(&resolved))
+
+      if isBodyReplay {
+        let mut dummyP = List<ResolvedDiagnostic>.make()
+        let mut compiled = run CU.compileUnit(
+          &unit,
+          opts.mode,
+          resolvedTarget,
+          hosted,
+          optLevel,
+          modeHash,
+          &mut cachedDeclSession,
+          &mut cachedBodyCache,
+          &cachedSession.chunkPool,
+          &cachedSession.embedPool,
+          &cachedSession.idents,
+          &policy,
+          &mut dummyP,
+        )
+        declChunksReplayed = declChunksReplayed + compiled.declChunksReplayed
+        declChunksRun = declChunksRun + compiled.declChunksRun
+        run appendResolvedCopy(&mut stepCachedDiags, List<ResolvedDiagnostic>.asSlice(&compiled.diagnostics))
+        if compiled.hasErrors {
+          failed = true
+          run Bytes.append(&mut errOut, Bytes.asSlice(&compiled.errorDetail))
+        } else {
+          match move run CU.packRelocatableObject(&mut compiled, resolvedTarget) {
+            Result<Bytes, Bytes>.Success { value: objBytes } => {
+              run Bytes.append(&mut stepCachedText, Bytes.asSlice(&objBytes))
+            }
+            Result<Bytes, Bytes>.Failure { error: objErr } => {
+              failed = true
+              run Bytes.append(&mut errOut, b"silk cc: replay object emit error: ")
+              run Bytes.append(&mut errOut, Bytes.asSlice(&objErr))
+              run Bytes.append(&mut errOut, b"\n")
+            }
+          }
+        }
+      } else {
+        let formatted = run PP.formatUnit(&unit, &cachedSession, !opts.inhibitLineMarkers)
+        run Bytes.append(&mut stepCachedText, Bytes.asSlice(&formatted))
+        let parsed = run Parser.parseTranslationUnit(
+          List<u32>.asSlice(&unit.chunks),
+          opts.mode,
+          resolvedTarget,
+          hosted,
+          modeHash,
+          &mut cachedDeclSession,
+          &cachedSession.chunkPool,
+          &cachedSession.embedPool,
+          &cachedSession.idents,
+        )
+        declChunksReplayed = declChunksReplayed + parsed.declChunksReplayed
+        declChunksRun = declChunksRun + parsed.declChunksRun
+        run Bytes.append(&mut stepCachedText, b"\n#decl-summary ")
+        run appendHexU64(&mut stepCachedText, parsed.summaryDigest.high)
+        run appendHexU64(&mut stepCachedText, parsed.summaryDigest.low)
+        run Bytes.append(&mut stepCachedText, b"\n")
+        let pResolved = run replayParserDiagnostics(&unit, &parsed, &policy)
+        run appendResolvedCopy(&mut stepCachedDiags, List<ResolvedDiagnostic>.asSlice(&pResolved))
+      }
+      uIdx = uIdx + usize.ONE
+    }
+
+    let filesLexed = cachedSession.tokenFiles.filesLexed - lexBefore
+    let bodyCounters = cachedBodyCache.counters()
+    let rec = StepRecord {
+      step: usize.toU64(stepIdx),
+      kind: stepKind,
+      target: move stepTarget,
+      counters: StepCounters {
+        filesLexed: filesLexed,
+        inclusionsReplayed: inclusionsReplayed,
+        inclusionsRun: inclusionsRun,
+        declChunksReplayed: declChunksReplayed,
+        declChunksRun: declChunksRun,
+        bodiesReplayed: if isBodyReplay { bodyCounters.bodiesReplayed } else { 0 },
+        bodiesRun: if isBodyReplay { bodyCounters.bodiesRun } else { 0 },
+        fragmentsEmitted: if isBodyReplay { bodyCounters.fragmentsEmitted } else { 0 },
+        linkMode: if isBodyReplay { LinkMode.Direct } else { LinkMode.None },
+      },
+    }
+    let line = run rec.formatLine()
+    run Bytes.append(&mut out, Bytes.asSlice(&line))
+    run Bytes.append(&mut out, b"\n")
+    run List<StepRecord>.append(&mut stepRecords, move rec)
+
+    if opts.differential {
+      let mut freshSession = run PpSession.makeWithMode(ppMode, true)
+      let mut freshDeclSession = run DeclSession.make(true)
+      let mut freshBodyCache = run BodyCacheStore.make(true)
+      let wFiles = List<ReplayFile>.asSlice(&workspace.files)
+      let mut fi = usize.ZERO
+      while fi < wFiles.length {
+        run syncWorkspaceFile(
+          &mut freshSession,
+          baseDir,
+          String.utf8Bytes(wFiles[fi].path.view()),
+          Bytes.asSlice(&wFiles[fi].content),
+          true,
+        )
+        fi = fi + usize.ONE
+      }
+      let mut stepFreshText = Bytes.make()
+      let mut stepFreshDiags = List<ResolvedDiagnostic>.make()
+      let mut fuIdx = usize.ZERO
+      while fuIdx < inputs.length {
+        let inputFull = run joinPath(baseDir, String.utf8Bytes(inputs[fuIdx].view()))
+        let freshUnit = run PP.preprocessUnitWithIncludes(
+          &mut freshSession,
+          &paths,
+          Bytes.asSlice(&predefs),
+          &emptyForced,
+          Bytes.asSlice(&inputFull),
+        )
+        let resolved = run replayUnitDiagnostics(&freshUnit, &policy)
+        run appendResolvedCopy(&mut stepFreshDiags, List<ResolvedDiagnostic>.asSlice(&resolved))
+
+        if isBodyReplay {
+          let mut dummyP = List<ResolvedDiagnostic>.make()
+          let mut freshCompiled = run CU.compileUnit(
+            &freshUnit,
+            opts.mode,
+            resolvedTarget,
+            hosted,
+            optLevel,
+            modeHash,
+            &mut freshDeclSession,
+            &mut freshBodyCache,
+            &freshSession.chunkPool,
+            &freshSession.embedPool,
+            &freshSession.idents,
+            &policy,
+            &mut dummyP,
+          )
+          run appendResolvedCopy(&mut stepFreshDiags, List<ResolvedDiagnostic>.asSlice(&freshCompiled.diagnostics))
+          if !freshCompiled.hasErrors {
+            if let Result<Bytes, Bytes>.Success { value: objBytes } = move run CU.packRelocatableObject(&mut freshCompiled, resolvedTarget) {
+              run Bytes.append(&mut stepFreshText, Bytes.asSlice(&objBytes))
+            }
+          }
+        } else {
+          let formatted = run PP.formatUnit(&freshUnit, &freshSession, !opts.inhibitLineMarkers)
+          run Bytes.append(&mut stepFreshText, Bytes.asSlice(&formatted))
+          let freshParsed = run Parser.parseTranslationUnit(
+            List<u32>.asSlice(&freshUnit.chunks),
+            opts.mode,
+            resolvedTarget,
+            hosted,
+            modeHash,
+            &mut freshDeclSession,
+            &freshSession.chunkPool,
+            &freshSession.embedPool,
+            &freshSession.idents,
+          )
+          run Bytes.append(&mut stepFreshText, b"\n#decl-summary ")
+          run appendHexU64(&mut stepFreshText, freshParsed.summaryDigest.high)
+          run appendHexU64(&mut stepFreshText, freshParsed.summaryDigest.low)
+          run Bytes.append(&mut stepFreshText, b"\n")
+          let fpResolved = run replayParserDiagnostics(&freshUnit, &freshParsed, &policy)
+          run appendResolvedCopy(&mut stepFreshDiags, List<ResolvedDiagnostic>.asSlice(&fpResolved))
+        }
+        fuIdx = fuIdx + usize.ONE
+      }
+      let report = run Replay.compareDifferential(
+        usize.toU64(stepIdx),
+        Bytes.asSlice(&stepCachedText),
+        List<ResolvedDiagnostic>.asSlice(&stepCachedDiags),
+        Bytes.asSlice(&stepFreshText),
+        List<ResolvedDiagnostic>.asSlice(&stepFreshDiags),
+      )
+      let diffLine = run report.formatLine()
+      run Bytes.append(&mut out, Bytes.asSlice(&diffLine))
+      run Bytes.append(&mut out, b"\n")
+      if !report.isClean() {
+        failed = true
+        let diffs = List<String>.asSlice(&report.differences)
+        let mut k = usize.ZERO
+        while k < diffs.length {
+          run Bytes.append(&mut errOut, b"silk cc: differential mismatch: ")
+          run Bytes.append(&mut errOut, String.utf8Bytes(diffs[k].view()))
+          run Bytes.append(&mut errOut, b"\n")
+          k = k + usize.ONE
+        }
+      }
+    }
+
+    stepIdx = stepIdx + usize.ONE
+  }
+
+  if let Option<Bytes>.Some { value: budgetsPathRaw } = &opts.budgetsFile {
+    let budgetsPathBuf = run resolveAgainst(workingDir, Bytes.asSlice(&budgetsPathRaw))
+    let budgetsRaw = match move run readFileBytes(Bytes.asSlice(&budgetsPathBuf)) {
+      Result<Bytes, FileError>.Success { value } => move value
+      Result<Bytes, FileError>.Failure { .. } => {
+        run Bytes.append(&mut errOut, b"silk cc: cannot read budgets file `")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&budgetsPathBuf))
+        run Bytes.append(&mut errOut, b"`\n")
+        return CcOutcome { status: 2, output: move out, errors: move errOut }
+      }
+    }
+    let parsedBudget = run Effect.result(
+      Replay.parseCcBudgets(Bytes.asSlice(&budgetsRaw), script.name.view()),
+    )
+    match move parsedBudget {
+      Result<Replay.CcWorkspaceBudget, ReplayScriptError | OutOfMemoryError>.Success { value: budget } => {
+        let violations = run Replay.checkBudgets(&budget, List<StepRecord>.asSlice(&stepRecords))
+        if List<String>.length(&violations) > usize.ZERO {
+          failed = true
+          let vSlice = List<String>.asSlice(&violations)
+          let mut vi = usize.ZERO
+          while vi < vSlice.length {
+            run Bytes.append(&mut errOut, b"silk cc: budget violation: ")
+            run Bytes.append(&mut errOut, String.utf8Bytes(vSlice[vi].view()))
+            run Bytes.append(&mut errOut, b"\n")
+            vi = vi + usize.ONE
+          }
+        }
+      }
+      Result<Replay.CcWorkspaceBudget, ReplayScriptError | OutOfMemoryError>.Failure { error } => match move error {
+        ReplayScriptError e => {
+          failed = true
+          run Bytes.append(&mut errOut, b"silk cc: invalid budgets file: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&e.reason))
+          run Bytes.append(&mut errOut, b"\n")
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+
+  return CcOutcome {
+    status: if failed { 1 } else { 0 },
+    output: move out,
+    errors: move errOut,
+  }
+}
+
+fn parseDecimalI64(raw: &[u8]) -> i64 {
+  let mut neg = false
+  let mut i = usize.ZERO
+  if raw.length > usize.ZERO && raw[0] == 45 {
+    neg = true
+    i = usize.ONE
+  }
+  let mut acc: i64 = 0
+  while i < raw.length {
+    let b = raw[i]
+    if b >= 48 && b <= 57 {
+      acc = acc * 10 + u8.toI64(b - 48)
+    } else {
+      break
+    }
+    i = i + usize.ONE
+  }
+  return if neg { -acc } else { acc }
+}
+
+fn featureKindFromName(name: &[u8]) -> u8 {
+  if sameBytes(name, b"builtin") { return Memo.FEAT_BUILTIN }
+  if sameBytes(name, b"attribute") { return Memo.FEAT_ATTRIBUTE }
+  if sameBytes(name, b"feature") { return Memo.FEAT_FEATURE }
+  if sameBytes(name, b"extension") { return Memo.FEAT_EXTENSION }
+  if sameBytes(name, b"c_attribute") { return Memo.FEAT_C_ATTRIBUTE }
+  if sameBytes(name, b"declspec_attribute") { return Memo.FEAT_DECLSPEC_ATTRIBUTE }
+  if sameBytes(name, b"cpp_attribute") { return Memo.FEAT_CPP_ATTRIBUTE }
+  if sameBytes(name, b"warning") { return Memo.FEAT_WARNING }
+  if sameBytes(name, b"constexpr_builtin") { return Memo.FEAT_CONSTEXPR_BUILTIN }
+  if sameBytes(name, b"building_module") { return Memo.FEAT_BUILDING_MODULE }
+  if sameBytes(name, b"is_identifier") { return Memo.FEAT_IS_IDENTIFIER }
+  return 255
+}
+
+effect fn loadFeatureOverrides(raw: &[u8]) -> FeatureOverrideTable
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut table = FeatureOverrideTable.empty()
+  let lines = run parseNonEmptyLines(raw)
+  let lSlice = List<Bytes>.asSlice(&lines)
+  let mut i = usize.ZERO
+  while i < lSlice.length {
+    let line = Bytes.asSlice(&lSlice[i])
+    let mut s1 = usize.MAX
+    let mut s2 = usize.MAX
+    let mut k = usize.ZERO
+    while k < line.length {
+      if line[k] == 32 || line[k] == 9 {
+        if s1 == usize.MAX {
+          s1 = k
+        } else if s2 == usize.MAX {
+          s2 = k
+          break
+        }
+      }
+      k = k + usize.ONE
+    }
+    if s1 != usize.MAX && s2 != usize.MAX && s2 > s1 + usize.ONE && s2 + usize.ONE < line.length {
+      let kind = featureKindFromName(Slice.view<u8>(line, usize.ZERO, s1))
+      if kind != 255 {
+        let arg = Slice.view<u8>(line, s1 + usize.ONE, s2 - s1 - usize.ONE)
+        let val = parseDecimalI64(Slice.view<u8>(line, s2 + usize.ONE, line.length - s2 - usize.ONE))
+        run table.add(kind, arg, val)
+      }
+    }
+    i = i + usize.ONE
+  }
+  return move table
+}
+
+effect fn runPreprocessCommand(
+  opts: &CcOptions,
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  exeDir: &[u8],
+) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let hosted = Option<bool>.unwrapOr(opts.hosted, true)
+  let ppMode = PpMode.fromTargetWithFeatures(opts.mode, resolvedTarget, hosted, featuresFromOptions(opts))
+  let policy = run WarningPolicy.fromOptions(opts)
+
+  // Assemble search paths in exact command-line order.
+  let mut paths = SearchPaths.make()
+  let incSlice = List<IncludeDir>.asSlice(&opts.includeDirs)
+  let mut i = usize.ZERO
+  while i < incSlice.length {
+    let dir = &incSlice[i]
+    let absDir = run resolveAgainst(workingDir, Bytes.asSlice(&dir.path))
+    match dir.kind {
+      IncludeDirKind.Quote => { run SearchPaths.addQuoteDir(&mut paths, Bytes.asSlice(&absDir)) }
+      IncludeDirKind.User => { run SearchPaths.addDir(&mut paths, Bytes.asSlice(&absDir)) }
+      IncludeDirKind.System => { run SearchPaths.addSystemDir(&mut paths, Bytes.asSlice(&absDir)) }
+    }
+    i = i + usize.ONE
+  }
+  if !opts.noStdInc {
+    run CU.addBuiltinHeaderDirs(&mut paths, workingDir)
+    let rawIns = List<Bytes>.asSlice(&opts.inputs)
+    if rawIns.length > usize.ZERO {
+      let firstAbs = run resolveAgainst(workingDir, Bytes.asSlice(&rawIns[0]))
+      run CU.addBuiltinHeaderDirs(&mut paths, dirName(Bytes.asSlice(&firstAbs)))
+    }
+    if exeDir.length > usize.ZERO {
+      run CU.addBuiltinHeaderDirs(&mut paths, exeDir)
+    }
+    if let Option<Bytes>.Some { value: sysroot } = &opts.sysroot {
+      let absSys = run resolveAgainst(workingDir, Bytes.asSlice(&sysroot))
+      run CU.addSysrootIncludeDirs(&mut paths, Bytes.asSlice(&absSys), resolvedTarget, true)
+    } else {
+      run CU.addDefaultSdkIncludeDirs(&mut paths, resolvedTarget, hosted)
+    }
+  }
+
+  // Assemble predefined macros + `-D` / `-U` arguments.
+  let mut predefs = match &opts.predefsFile {
+    Option<Bytes>.Some { value: predefPath } => {
+      let absPredef = run resolveAgainst(workingDir, Bytes.asSlice(&predefPath))
+      match move run readFileBytes(Bytes.asSlice(&absPredef)) {
+        Result<Bytes, FileError>.Success { value } => move value
+        Result<Bytes, FileError>.Failure { .. } => {
+          let mut err = run Bytes.copy(b"silk cc: cannot read predefs file `")
+          run Bytes.append(&mut err, Bytes.asSlice(&absPredef))
+          run Bytes.append(&mut err, b"`\n")
+          return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+        }
+      }
+    }
+    Option<Bytes>.None => run Predefs.generateStandardPredefs(&ppMode)
+  }
+  if opts.usePthread {
+    run appendMacroDirective(&mut predefs, true, b"_REENTRANT=1")
+  }
+  if LLVM.isWasi(resolvedTarget) {
+    run appendMacroDirective(&mut predefs, true, b"__wasm_exception_handling__=1")
+  }
+  let macroSlice = List<MacroArg>.asSlice(&opts.macroArgs)
+  let mut mi = usize.ZERO
+  while mi < macroSlice.length {
+    run appendMacroDirective(&mut predefs, macroSlice[mi].isDefine, Bytes.asSlice(&macroSlice[mi].spec))
+    mi = mi + usize.ONE
+  }
+
+  // Collect input units (`opts.inputs` + optional `--units <file>`).
+  let mut allInputs = List<Bytes>.make()
+  let rawInputs = List<Bytes>.asSlice(&opts.inputs)
+  let mut inIdx = usize.ZERO
+  while inIdx < rawInputs.length {
+    run List<Bytes>.append(&mut allInputs, run resolveAgainst(workingDir, Bytes.asSlice(&rawInputs[inIdx])))
+    inIdx = inIdx + usize.ONE
+  }
+  if let Option<Bytes>.Some { value: unitsPath } = &opts.unitsFile {
+    let absUnits = run resolveAgainst(workingDir, Bytes.asSlice(&unitsPath))
+    let unitsRaw = match move run readFileBytes(Bytes.asSlice(&absUnits)) {
+      Result<Bytes, FileError>.Success { value } => move value
+      Result<Bytes, FileError>.Failure { .. } => {
+        let mut err = run Bytes.copy(b"silk cc: cannot read units file `")
+        run Bytes.append(&mut err, Bytes.asSlice(&absUnits))
+        run Bytes.append(&mut err, b"`\n")
+        return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+      }
+    }
+    let parsedUnits = run parseNonEmptyLines(Bytes.asSlice(&unitsRaw))
+    let pSlice = List<Bytes>.asSlice(&parsedUnits)
+    let mut pi = usize.ZERO
+    while pi < pSlice.length {
+      run List<Bytes>.append(&mut allInputs, run resolveAgainst(workingDir, Bytes.asSlice(&pSlice[pi])))
+      pi = pi + usize.ONE
+    }
+  }
+
+  let mut absForced = List<Bytes>.make()
+  let rawForced = List<Bytes>.asSlice(&opts.forcedIncludes)
+  let mut fi = usize.ZERO
+  while fi < rawForced.length {
+    run List<Bytes>.append(&mut absForced, run resolveAgainst(workingDir, Bytes.asSlice(&rawForced[fi])))
+    fi = fi + usize.ONE
+  }
+
+  let mut session = run PpSession.makeWithMode(ppMode, false)
+  let mut featuresRawBytes = Bytes.make()
+  if let Option<Bytes>.Some { value: featPath } = &opts.featuresFile {
+    let absFeat = run resolveAgainst(workingDir, Bytes.asSlice(&featPath))
+    match move run readFileBytes(Bytes.asSlice(&absFeat)) {
+      Result<Bytes, FileError>.Success { value } => {
+        session.featureOverrides = run loadFeatureOverrides(Bytes.asSlice(&value))
+        featuresRawBytes = move value
+      }
+      Result<Bytes, FileError>.Failure { .. } => {
+        let mut err = run Bytes.copy(b"silk cc: cannot read features file `")
+        run Bytes.append(&mut err, Bytes.asSlice(&absFeat))
+        run Bytes.append(&mut err, b"`\n")
+        return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+      }
+    }
+  }
+  let forcedSlice = List<Bytes>.asSlice(&absForced)
+  let inputsSlice = List<Bytes>.asSlice(&allInputs)
+  let depOnly = opts.dep.modeM || opts.dep.modeMM
+  let wantDep = depOnly || opts.dep.modeMD || opts.dep.modeMMD
+  let omitSystemDeps = opts.dep.modeMM || opts.dep.modeMMD
+  let emitLineMarkers = !opts.inhibitLineMarkers
+
+  let isSyntaxOnly = opts.action == CcAction.SyntaxOnly
+  let mut declSession = run DeclSession.make(false)
+  declSession.features = featuresFromOptions(opts)
+  let tObj = resolvedTarget.target()
+  let tripleBytes = tObj.name()
+  let modeHash = DC.computeDeclModeHash(opts.mode, tripleBytes, ContentHash { high: if hosted { 1 } else { 0 }, low: 0 })
+
+  let mut out = Bytes.make()
+  let mut errOut = Bytes.make()
+  let mut hasErrors = false
+
+  let mut uIdx = usize.ZERO
+  while uIdx < inputsSlice.length {
+    let inputPath = Bytes.asSlice(&inputsSlice[uIdx])
+    let unit = run PP.preprocessUnitWithIncludes(
+      &mut session,
+      &paths,
+      Bytes.asSlice(&predefs),
+      forcedSlice,
+      inputPath,
+    )
+    let resolvedDiags = run replayUnitDiagnostics(&unit, &policy)
+    if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&resolvedDiags)) {
+      hasErrors = true
+    }
+
+    if isSyntaxOnly {
+      let parsed = run Parser.parseTranslationUnit(
+        List<u32>.asSlice(&unit.chunks),
+        opts.mode,
+        resolvedTarget,
+        hosted,
+        modeHash,
+        &mut declSession,
+        &session.chunkPool,
+        &session.embedPool,
+        &session.idents,
+      )
+      let mut pDiags = run replayParserDiagnostics(&unit, &parsed, &policy)
+      if parsed.errorCount == 0 {
+        drop run CU.checkBodiesAndReconcile(
+          &unit,
+          &parsed,
+          opts.mode,
+          resolvedTarget,
+          hosted,
+          &mut declSession,
+          &session.chunkPool,
+          &session.embedPool,
+          &session.idents,
+          &policy,
+          &mut pDiags,
+        )
+      }
+      if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&pDiags)) {
+        hasErrors = true
+      }
+      if opts.differential {
+        let mut freshSession = run PpSession.makeWithMode(ppMode, true)
+        let mut freshDecl = run DeclSession.make(true)
+  freshDecl.features = featuresFromOptions(opts)
+        if Bytes.length(&featuresRawBytes) > usize.ZERO {
+          freshSession.featureOverrides = run loadFeatureOverrides(Bytes.asSlice(&featuresRawBytes))
+        }
+        let freshUnit = run PP.preprocessUnitWithIncludes(
+          &mut freshSession,
+          &paths,
+          Bytes.asSlice(&predefs),
+          forcedSlice,
+          inputPath,
+        )
+        let freshParsed = run Parser.parseTranslationUnit(
+          List<u32>.asSlice(&freshUnit.chunks),
+          opts.mode,
+          resolvedTarget,
+          hosted,
+          modeHash,
+          &mut freshDecl,
+          &freshSession.chunkPool,
+          &freshSession.embedPool,
+          &freshSession.idents,
+        )
+        let mut cSum = Bytes.make()
+        run appendHexU64(&mut cSum, parsed.summaryDigest.high)
+        run appendHexU64(&mut cSum, parsed.summaryDigest.low)
+        let mut fSum = Bytes.make()
+        run appendHexU64(&mut fSum, freshParsed.summaryDigest.high)
+        run appendHexU64(&mut fSum, freshParsed.summaryDigest.low)
+        let mut fpDiags = run replayParserDiagnostics(&freshUnit, &freshParsed, &policy)
+        if freshParsed.errorCount == 0 {
+          drop run CU.checkBodiesAndReconcile(
+            &freshUnit,
+            &freshParsed,
+            opts.mode,
+            resolvedTarget,
+            hosted,
+            &mut freshDecl,
+            &freshSession.chunkPool,
+            &freshSession.embedPool,
+            &freshSession.idents,
+            &policy,
+            &mut fpDiags,
+          )
+        }
+        let diff = run Replay.compareDifferential(
+          usize.toU64(uIdx),
+          Bytes.asSlice(&cSum),
+          List<ResolvedDiagnostic>.asSlice(&pDiags),
+          Bytes.asSlice(&fSum),
+          List<ResolvedDiagnostic>.asSlice(&fpDiags),
+        )
+        if !diff.isClean() {
+          hasErrors = true
+          let diffs = List<String>.asSlice(&diff.differences)
+          let mut k = usize.ZERO
+          while k < diffs.length {
+            run Bytes.append(&mut errOut, b"silk cc: differential mismatch: ")
+            run Bytes.append(&mut errOut, String.utf8Bytes(diffs[k].view()))
+            run Bytes.append(&mut errOut, b"\n")
+            k = k + usize.ONE
+          }
+        }
+      }
+      uIdx = uIdx + usize.ONE
+      continue
+    }
+
+    let formatted = if !depOnly {
+      run PP.formatUnit(&unit, &session, emitLineMarkers)
+    } else {
+      Bytes.make()
+    }
+
+    if opts.differential {
+      let mut freshSession = run PpSession.makeWithMode(ppMode, true)
+      if Bytes.length(&featuresRawBytes) > usize.ZERO {
+        freshSession.featureOverrides = run loadFeatureOverrides(Bytes.asSlice(&featuresRawBytes))
+      }
+      let freshUnit = run PP.preprocessUnitWithIncludes(
+        &mut freshSession,
+        &paths,
+        Bytes.asSlice(&predefs),
+        forcedSlice,
+        inputPath,
+      )
+      let freshDiags = run replayUnitDiagnostics(&freshUnit, &policy)
+      let freshFormatted = if !depOnly {
+        run PP.formatUnit(&freshUnit, &freshSession, emitLineMarkers)
+      } else {
+        Bytes.make()
+      }
+      let diff = run Replay.compareDifferential(
+        usize.toU64(uIdx),
+        Bytes.asSlice(&formatted),
+        List<ResolvedDiagnostic>.asSlice(&resolvedDiags),
+        Bytes.asSlice(&freshFormatted),
+        List<ResolvedDiagnostic>.asSlice(&freshDiags),
+      )
+      if !diff.isClean() {
+        hasErrors = true
+        let diffs = List<String>.asSlice(&diff.differences)
+        let mut k = usize.ZERO
+        while k < diffs.length {
+          run Bytes.append(&mut errOut, b"silk cc: differential mismatch: ")
+          run Bytes.append(&mut errOut, String.utf8Bytes(diffs[k].view()))
+          run Bytes.append(&mut errOut, b"\n")
+          k = k + usize.ONE
+        }
+      }
+    }
+
+    if wantDep {
+      let depText = run Depfile.formatDepfile(
+        inputPath,
+        List<Depfile.DepEntry>.asSlice(&unit.dependencies),
+        List<Bytes>.asSlice(&opts.dep.targets),
+        List<bool>.asSlice(&opts.dep.targetQuoted),
+        omitSystemDeps,
+      )
+      match &opts.dep.depFile {
+        Option<Bytes>.Some { value: mfPath } => {
+          let absMf = run resolveAgainst(workingDir, Bytes.asSlice(&mfPath))
+          if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&absMf), Bytes.asSlice(&depText)) {
+            hasErrors = true
+            run Bytes.append(&mut errOut, b"silk cc: failed to write depfile `")
+            run Bytes.append(&mut errOut, Bytes.asSlice(&absMf))
+            run Bytes.append(&mut errOut, b"`\n")
+          }
+        }
+        Option<Bytes>.None => {
+          if depOnly {
+            run Bytes.append(&mut out, Bytes.asSlice(&depText))
+          } else {
+            let mut autoDep = run Depfile.defaultTargetName(inputPath)
+            run Bytes.append(&mut autoDep, b".d")
+            let absAutoDep = run resolveAgainst(workingDir, Bytes.asSlice(&autoDep))
+            if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&absAutoDep), Bytes.asSlice(&depText)) {
+              hasErrors = true
+              run Bytes.append(&mut errOut, b"silk cc: failed to write depfile\n")
+            }
+          }
+        }
+      }
+    }
+
+    if !depOnly {
+      match &opts.outDir {
+        Option<Bytes>.Some { value: dirBytes } => {
+          let absOutDir = run resolveAgainst(workingDir, Bytes.asSlice(&dirBytes))
+          let mut fileName = Bytes.make()
+          run appendPaddedIndex(&mut fileName, uIdx)
+          run Bytes.append(&mut fileName, b"_")
+          run Bytes.append(&mut fileName, baseName(inputPath))
+          run Bytes.append(&mut fileName, b".i")
+          let dest = run joinPath(Bytes.asSlice(&absOutDir), Bytes.asSlice(&fileName))
+          if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&dest), Bytes.asSlice(&formatted)) {
+            hasErrors = true
+            run Bytes.append(&mut errOut, b"silk cc: failed to write `")
+            run Bytes.append(&mut errOut, Bytes.asSlice(&dest))
+            run Bytes.append(&mut errOut, b"`\n")
+          }
+        }
+        Option<Bytes>.None => {
+          let isDevNull = match &opts.output {
+            Option<Bytes>.Some { value: oPath } => sameBytes(Bytes.asSlice(&oPath), b"/dev/null")
+            Option<Bytes>.None => false
+          }
+          if !isDevNull {
+            run Bytes.append(&mut out, Bytes.asSlice(&formatted))
+          }
+        }
+      }
+    }
+
+    uIdx = uIdx + usize.ONE
+  }
+
+  if Option<Bytes>.isNone(&opts.outDir) {
+    if let Option<Bytes>.Some { value: outPath } = &opts.output {
+      if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") && !sameBytes(Bytes.asSlice(&outPath), b"-") {
+        let absOut = run resolveAgainst(workingDir, Bytes.asSlice(&outPath))
+        if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&absOut), Bytes.asSlice(&out)) {
+          hasErrors = true
+          run Bytes.append(&mut errOut, b"silk cc: failed to write output `")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&absOut))
+          run Bytes.append(&mut errOut, b"`\n")
+        }
+        out = Bytes.make()
+      }
+    }
+  }
+
+  return CcOutcome {
+    status: if hasErrors { 1 } else { 0 },
+    output: move out,
+    errors: move errOut,
+  }
+}
+
+fn endsWithBytes(s: &[u8], suffix: &[u8]) -> bool {
+  if s.length < suffix.length {
+    return false
+  }
+  let off = s.length - suffix.length
+  let mut i = usize.ZERO
+  while i < suffix.length {
+    if s[off + i] != suffix[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn isDarwinUmbrellaLib(name: &[u8]) -> bool {
+  return sameBytes(name, b"m")
+    || sameBytes(name, b"pthread")
+    || sameBytes(name, b"c")
+    || sameBytes(name, b"dl")
+    || sameBytes(name, b"System")
+    || sameBytes(name, b"System.B")
+}
+
+effect fn buildNativeLinkInputs(
+  opts: &CcOptions,
+  nativeFiles: &[Bytes],
+  workingDir: &[u8],
+  isDarwin: bool,
+) -> List<NativeLinkInput>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<NativeLinkInput>.make()
+  let libDirs = List<Bytes>.asSlice(&opts.linkDirs)
+  let mut di = usize.ZERO
+  while di < libDirs.length {
+    let absDir = run resolveAgainst(workingDir, Bytes.asSlice(&libDirs[di]))
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&absDir))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        run List<NativeLinkInput>.append(&mut out, NativeLinkInput.SearchPath { path: move p })
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    di = di + usize.ONE
+  }
+  let mut ni = usize.ZERO
+  while ni < nativeFiles.length {
+    let nf = Bytes.asSlice(&nativeFiles[ni])
+    match move run Effect.result(Path.fromBytes(nf)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        if endsWithBytes(nf, b".a") {
+          run List<NativeLinkInput>.append(&mut out, NativeLinkInput.StaticArchive { path: move p })
+        } else {
+          run List<NativeLinkInput>.append(&mut out, NativeLinkInput.Object { path: move p, memberName: Bytes.make() })
+        }
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    ni = ni + usize.ONE
+  }
+  let libs = List<Bytes>.asSlice(&opts.linkLibs)
+  let mut li = usize.ZERO
+  while li < libs.length {
+    let ln = Bytes.asSlice(&libs[li])
+    if !(isDarwin && isDarwinUmbrellaLib(ln)) {
+      run List<NativeLinkInput>.append(
+        &mut out,
+        NativeLinkInput.Library {
+          name: run Bytes.copy(ln),
+          linkage: NativeLinkage.Dynamic,
+          weak: false,
+          needed: false,
+          entry: run Bytes.copy(ln),
+        },
+      )
+    }
+    li = li + usize.ONE
+  }
+  let lArgs = List<Bytes>.asSlice(&opts.linkerArgs)
+  let mut fi = usize.ZERO
+  while fi + usize.ONE < lArgs.length {
+    if sameBytes(Bytes.asSlice(&lArgs[fi]), b"-framework") {
+      let fnm = Bytes.asSlice(&lArgs[fi + usize.ONE])
+      run List<NativeLinkInput>.append(
+        &mut out,
+        NativeLinkInput.Framework {
+          name: run Bytes.copy(fnm),
+          weak: false,
+          needed: false,
+          entry: run Bytes.copy(fnm),
+        },
+      )
+      fi = fi + usize.ONE + usize.ONE
+      continue
+    }
+    fi = fi + usize.ONE
+  }
+  return move out
+}
+
+// ---------------------------------------------------------------------------
+// M6 LLVM backend build: SsaLlvm fragments -> CodegenCache / Clang objects -> link (§6.3, §7 M6)
+// ---------------------------------------------------------------------------
+
+/// Everything `runLlvmBackend` reads from the compile command.
+struct LlvmBuild<'a> {
+  opts: &'a CcOptions,
+  target: &'a CTarget,
+  workingDir: &'a [u8],
+  exeDir: &'a [u8],
+  tools: &'a CcTools,
+  unitCfg: &'a UnitCodegenConfig,
+  inputs: &'a [Bytes],
+  nativeLinkInputs: &'a [NativeLinkInput],
+  sdkRoot: &'a [u8],
+  paths: &'a SearchPaths,
+  predefs: &'a [u8],
+  forced: &'a [Bytes],
+  policy: &'a WarningPolicy,
+  modeHash: ContentHash,
+  hosted: bool,
+  ppMode: PpMode,
+}
+
+effect fn takeFunctions(src: &mut List<LoweredFunction>) -> List<LoweredFunction>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut rev = List<LoweredFunction>.make()
+  while List<LoweredFunction>.length(&src.*) > usize.ZERO {
+    if let Option<LoweredFunction>.Some { value } = move List<LoweredFunction>.pop(&mut src.*) {
+      run List<LoweredFunction>.append(&mut rev, move value)
+    }
+  }
+  let mut out = List<LoweredFunction>.make()
+  while List<LoweredFunction>.length(&rev) > usize.ZERO {
+    if let Option<LoweredFunction>.Some { value } = move List<LoweredFunction>.pop(&mut rev) {
+      run List<LoweredFunction>.append(&mut out, move value)
+    }
+  }
+  return move out
+}
+
+effect fn takeObjects(src: &mut List<DataObject>) -> List<DataObject>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut rev = List<DataObject>.make()
+  while List<DataObject>.length(&src.*) > usize.ZERO {
+    if let Option<DataObject>.Some { value } = move List<DataObject>.pop(&mut src.*) {
+      run List<DataObject>.append(&mut rev, move value)
+    }
+  }
+  let mut out = List<DataObject>.make()
+  while List<DataObject>.length(&rev) > usize.ZERO {
+    if let Option<DataObject>.Some { value } = move List<DataObject>.pop(&mut rev) {
+      run List<DataObject>.append(&mut out, move value)
+    }
+  }
+  return move out
+}
+
+/// Whether any unit references a symbol in `syms` that no unit defines (LLVM-path runtime demand).
+fn featuresFromOptions(opts: &CcOptions) -> PpFeatureFlags {
+  let fpc: u8 = match opts.fpContract {
+    CcFpContract.Off => 0
+    CcFpContract.On => 1
+    CcFpContract.Fast => 2
+  }
+  return PpFeatureFlags {
+    decimalFloat: opts.decimalFloat,
+    analyzable: opts.analyzable,
+    noAtomics: opts.noAtomics,
+    noThreads: opts.noThreads,
+    noComplex: opts.noComplex,
+    noVla: opts.noVla,
+    fpContract: fpc,
+    fenvAccess: opts.fenvAccess,
+  }
+}
+
+// Whether `inputs` names an object or a static archive to link.
+fn linksObjects(inputs: &[NativeLinkInput]) -> bool {
+  let mut at = usize.ZERO
+  while at < inputs.length {
+    match &inputs[at] {
+      NativeLinkInput.Object { .. } => { return true }
+      NativeLinkInput.StaticArchive { .. } => { return true }
+      _ => {}
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+fn llvmUnitsNeedAny(units: &[CompiledUnit], syms: &[&[u8]]) -> bool {
+  let mut si = usize.ZERO
+  while si < syms.length {
+    let mut needed = false
+    let mut defined = false
+    let mut ui = usize.ZERO
+    while ui < units.length {
+      let fns = List<LoweredFunction>.asSlice(&units[ui].opt.llvmFunctions)
+      let one: [&[u8]; 1] = [syms[si]]
+      if LLVM.referencesAny(fns, &one) { needed = true }
+      let mut fi = usize.ZERO
+      while fi < fns.length {
+        if sameBytes(fns[fi].function.name(), syms[si]) && Bytes.length(&fns[fi].exported) > usize.ZERO {
+          defined = true
+        }
+        fi = fi + usize.ONE
+      }
+      ui = ui + usize.ONE
+    }
+    if needed && !defined { return true }
+    si = si + usize.ONE
+  }
+  return false
+}
+
+/// Whether any unit defines an exported `main` function (for cross-target entry/export selection).
+fn llvmUnitsDefineMain(units: &[CompiledUnit]) -> bool {
+  let mut ui = usize.ZERO
+  while ui < units.length {
+    let fns = List<LoweredFunction>.asSlice(&units[ui].opt.llvmFunctions)
+    let mut fi = usize.ZERO
+    while fi < fns.length {
+      if sameBytes(fns[fi].function.name(), b"main") && Bytes.length(&fns[fi].exported) > usize.ZERO {
+        return true
+      }
+      fi = fi + usize.ONE
+    }
+    ui = ui + usize.ONE
+  }
+  return false
+}
+
+effect fn makeOsHostInput() -> Result<CcHostInput, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match move run CcHostInput.capture() {
+    Option<CcHostInput>.Some { value } => Result<CcHostInput, Bytes>.succeed(move value)
+    Option<CcHostInput>.None => Result<CcHostInput, Bytes>.failResult(run Bytes.copy(b"failed to capture host environment"))
+  }
+}
+
+/// Discovers cross-target linker tools (`TargetLink`) while honoring `clangPath` when configured.
+effect fn discoverCrossTargetTools(clangPath: &[u8]) -> Result<TargetTools, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut hostInput = match move run makeOsHostInput() {
+    Result<CcHostInput, Bytes>.Success { value } => move value
+    Result<CcHostInput, Bytes>.Failure { error } => { return Result<TargetTools, Bytes>.failResult(move error) }
+  }
+  let discovered = run Effect.result(TL.discoverTools())
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let mut tools = match move discovered {
+    Result<TargetTools, FileError | HostInputError | OutOfMemoryError>.Success { value } => move value
+    Result<TargetTools, FileError | HostInputError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<TargetTools, Bytes>.failResult(run Bytes.copy(b"failed to discover target linker tools")) }
+      HostInputError _ => { return Result<TargetTools, Bytes>.failResult(run Bytes.copy(b"failed to read host environment for target linker tools")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if clangPath.length > usize.ZERO {
+    if let Result<Path, FileError | OutOfMemoryError>.Success { value: p } = move run Effect.result(Path.fromBytes(clangPath)) {
+      tools.clang = Option<Path>.some(move p)
+    }
+  }
+  return Result<TargetTools, Bytes>.succeed(move tools)
+}
+
+/// Adds discovered WASI sysroot include directories (`wasi-libc`) when compiling hosted WASI units
+/// without an explicit `--sysroot`.
+effect fn addWasiDefaultIncludes(
+  paths: &mut SearchPaths,
+  clangPath: &[u8],
+  workingDir: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let tools = match move run discoverCrossTargetTools(clangPath) {
+    Result<TargetTools, Bytes>.Success { value } => move value
+    Result<TargetTools, Bytes>.Failure { .. } => { return () }
+  }
+  let workDirBytes = run joinPath(workingDir, b".silk-wasi-sysroot")
+  let workDir = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&workDirBytes))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return () }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let mut hostInput = match move run makeOsHostInput() {
+    Result<CcHostInput, Bytes>.Success { value } => move value
+    Result<CcHostInput, Bytes>.Failure { .. } => { return () }
+  }
+  let sysRes = run Effect.result(TL.discoverWasiSysroot(&tools, &workDir))
+    |> Effect.provideMut<HostInput>(&mut hostInput)
+  let optSys = match move sysRes {
+    Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Success { value } => move value
+    Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      FileError _ => { return () }
+      HostInputError _ => { return () }
+      ProcessError _ => { return () }
+    }
+  }
+  if let Option<WasiSysroot>.Some { value: sysroot } = move optSys {
+    let dirs = List<Bytes>.asSlice(&sysroot.includeDirs)
+    let mut i = usize.ZERO
+    while i < dirs.length {
+      run SearchPaths.addSystemDir(&mut paths.*, Bytes.asSlice(&dirs[i]))
+      i = i + usize.ONE
+    }
+  }
+  return ()
+}
+
+fn hasLinkerArg(args: &[Bytes], needle: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < args.length {
+    if sameBytes(Bytes.asSlice(&args[i]), needle) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// Links compiled LLVM objects for non-host targets through `c.TargetLink` (`lld-link`, `wasm-ld`,
+/// WASI `wasm-ld` + `wasi-libc` + SjLj, `ld.lld` + glibc stubs, and macOS Clang).
+effect fn linkCrossTargetExecutable(
+  target: &CTarget,
+  clangPath: &[u8],
+  objSlice: &[Path],
+  userInputs: &[NativeLinkInput],
+  anySjlj: bool,
+  hasMain: bool,
+  hostedLink: bool,
+  cacheDir: &Path,
+  outPath: &[u8],
+) -> Result<(), Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let tTools = match move run discoverCrossTargetTools(clangPath) {
+    Result<TargetTools, Bytes>.Success { value } => move value
+    Result<TargetTools, Bytes>.Failure { error } => { return Result<(), Bytes>.failResult(move error) }
+  }
+
+  let mut allObjs = List<Path>.make()
+  let mut oi = usize.ZERO
+  while oi < objSlice.length {
+    match move run Effect.result(Path.fromBytes(Path.rawBytes(&objSlice[oi]))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => { run List<Path>.append(&mut allObjs, move p) }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    oi = oi + usize.ONE
+  }
+  let mut ui = usize.ZERO
+  while ui < userInputs.length {
+    match &userInputs[ui] {
+      NativeLinkInput.Object { path, .. } => {
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value: p } = move run Effect.result(Path.fromBytes(Path.rawBytes(&path))) {
+          run List<Path>.append(&mut allObjs, move p)
+        }
+      }
+      NativeLinkInput.StaticArchive { path } => {
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value: p } = move run Effect.result(Path.fromBytes(Path.rawBytes(&path))) {
+          run List<Path>.append(&mut allObjs, move p)
+        }
+      }
+      _ => {}
+    }
+    ui = ui + usize.ONE
+  }
+
+  let outP = match move run Effect.result(Path.fromBytes(outPath)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid output path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let linkWorkDir = match move run Effect.result(Path.join(cacheDir, "target-link")) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid target-link work directory")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let allSlice = List<Path>.asSlice(&allObjs)
+  let tid = target.id()
+
+  let outcomeRes = if tid == TargetId.X8664PcWindowsMsvc {
+    run Effect.result(TL.linkWindowsPe(&tTools, allSlice, b"main", &linkWorkDir, &outP))
+  } else if tid == TargetId.Wasm32UnknownUnknown || tid == TargetId.Wasm64UnknownUnknown {
+    let isWasm64 = tid == TargetId.Wasm64UnknownUnknown
+    let mainExports: [&[u8]; 1] = [b"main"]
+    if hasMain {
+      run Effect.result(TL.linkWasmFreestanding(&tTools, allSlice, &mainExports, isWasm64, &outP))
+    } else {
+      run Effect.result(TL.linkWasmFreestanding(&tTools, allSlice, &[], isWasm64, &outP))
+    }
+  } else if tid == TargetId.Wasm32Wasip1 || tid == TargetId.Wasm32Wasip2 {
+    let mut hostInput = match move run makeOsHostInput() {
+      Result<CcHostInput, Bytes>.Success { value } => move value
+      Result<CcHostInput, Bytes>.Failure { error } => { return Result<(), Bytes>.failResult(move error) }
+    }
+    let sysRes = run Effect.result(TL.discoverWasiSysroot(&tTools, &linkWorkDir))
+      |> Effect.provideMut<HostInput>(&mut hostInput)
+    let optSys = match move sysRes {
+      Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Success { value } => move value
+      Result<Option<WasiSysroot>, FileError | HostInputError | ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"failed to inspect WASI sysroot")) }
+        HostInputError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"failed to read host environment for WASI sysroot")) }
+        ProcessError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"failed to warm WASI sysroot")) }
+      }
+    }
+    let sysroot = match move optSys {
+      Option<WasiSysroot>.Some { value } => move value
+      Option<WasiSysroot>.None => {
+        return Result<(), Bytes>.failResult(run Bytes.copy(b"WASI sysroot (crt1-command.o / libc.a) not found"))
+      }
+    }
+    run Effect.result(TL.linkWasmWasi(&tTools, &sysroot, allSlice, anySjlj, &linkWorkDir, &outP))
+  } else if tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.Aarch64UnknownLinuxGnu {
+    if hostedLink && hasMain {
+      run Effect.result(TL.linkLinuxHostedExecutable(&tTools, allSlice, userInputs, tid, &linkWorkDir, &outP))
+    } else {
+      let entry: &[u8] = if hasMain { b"main" } else { b"" }
+      run Effect.result(TL.linkElfObjects(&tTools, allSlice, tid, entry, &outP))
+    }
+  } else if tid == TargetId.X8664AppleDarwin {
+    run Effect.result(TL.linkDarwinExecutable(&tTools, allSlice, userInputs, tid, &outP))
+  } else {
+    let mut msg = run Bytes.copy(b"linking executables for `")
+    run Bytes.append(&mut msg, LLVM.clangTriple(target))
+    run Bytes.append(&mut msg, b"` is not supported on this host; use -c to emit objects")
+    return Result<(), Bytes>.failResult(move msg)
+  }
+
+  let outcome = match move outcomeRes {
+    Result<LinkOutcome, FileError | ProcessError | OutOfMemoryError>.Success { value } => move value
+    Result<LinkOutcome, FileError | ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"filesystem error during cross-target link")) }
+      ProcessError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"linker process error during cross-target link")) }
+    }
+  }
+  if !outcome.ok {
+    return Result<(), Bytes>.failResult(move outcome.detail)
+  }
+  return Result<(), Bytes>.succeed(())
+}
+
+/// The per-unit `SLKF` fragments of `units` (consuming each unit's SSA). With `prefixed`, each
+/// unit's internal symbols are qualified (`__cc<index>_`) so the fragments merge into one module.
+effect fn emitLlvmFragments(
+  units: &mut [CompiledUnit],
+  names: &[Bytes],
+  target: &CTarget,
+  prefixed: bool,
+  lines: bool,
+  sjlj: &mut List<bool>,
+) -> Result<List<Bytes>, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  // With `-g`, each unit's files follow the earlier units' in a whole-program module, after the
+  // first unit's source, which names the compile unit.
+  let mut fileBase: u64 = 1
+  let mut ui = usize.ZERO
+  while ui < units.length {
+    let unitLines = if lines { Option<u64>.some(fileBase) } else { Option<u64>.none() }
+    if prefixed {
+      fileBase = fileBase + usize.toU64(List<Bytes>.length(&units[ui].opt.llvmFiles))
+    }
+    let mut fns = run takeFunctions(&mut units[ui].opt.llvmFunctions)
+    let objs = run takeObjects(&mut units[ui].opt.llvmObjects)
+    let usesSjlj = LLVM.usesSetjmp(List<LoweredFunction>.asSlice(&fns))
+    if LLVM.isWasm(target) && !LLVM.isWasi(target) && usesSjlj {
+      return Result<List<Bytes>, Bytes>.failResult(
+        run Bytes.copy(b"setjmp/longjmp is not supported on freestanding wasm targets; target wasm32-wasip1 or wasm32-wasip2 for WASI SJLJ"),
+      )
+    }
+    let enableWasiSjlj = LLVM.isWasi(target) && usesSjlj
+    run List<bool>.append(&mut sjlj.*, enableWasiSjlj)
+    if LLVM.isWasi(target) {
+      let mut hasMain = false
+      let mut mainParamCount = usize.ZERO
+      let mut hasMainVoid = false
+      let fnsMut = List<LoweredFunction>.asMutSlice(&mut fns)
+      let mut fi = usize.ZERO
+      while fi < fnsMut.length {
+        if enableWasiSjlj {
+          fnsMut[fi].function.features = run Bytes.copy(b"+exception-handling")
+        }
+        let exp = Bytes.asSlice(&fnsMut[fi].exported)
+        if sameBytes(exp, b"main") {
+          hasMain = true
+          mainParamCount = List<u64>.length(&fnsMut[fi].function.arguments)
+        } else if sameBytes(exp, b"__main_void") {
+          hasMainVoid = true
+        }
+        fi = fi + usize.ONE
+      }
+      if hasMain && !hasMainVoid {
+        let addrBits = u32.toUsize(target.pointerLayout().size) * 8
+        let mut shim = run TL.buildWasiMainVoidShim(addrBits, mainParamCount)
+        if enableWasiSjlj {
+          shim.features = run Bytes.copy(b"+exception-handling")
+        }
+        run List<LoweredFunction>.append(
+          &mut fns,
+          LoweredFunction {
+            function: move shim,
+            exported: run Bytes.copy(b"__main_void"),
+          },
+        )
+      }
+    }
+    let mut prefix = Bytes.make()
+    if prefixed {
+      run Bytes.append(&mut prefix, b"__cc")
+      run appendDecimalU32(&mut prefix, usize.toU32(ui))
+      run Bytes.append(&mut prefix, b"_")
+    }
+    let name: &[u8] = if ui < names.length { Bytes.asSlice(&names[ui]) } else { b"" }
+    match move run LLVM.emitUnitFragment(move fns, move objs, target, Bytes.asSlice(&prefix), name, unitLines) {
+      Result<Bytes, Bytes>.Success { value } => { run List<Bytes>.append(&mut out, move value) }
+      Result<Bytes, Bytes>.Failure { error } => { return Result<List<Bytes>, Bytes>.failResult(move error) }
+    }
+    ui = ui + usize.ONE
+  }
+  return Result<List<Bytes>, Bytes>.succeed(move out)
+}
+
+effect fn llvmCacheDir(workingDir: &[u8], outPath: &[u8]) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  if outPath.length == usize.ZERO || sameBytes(outPath, b"/dev/null") || sameBytes(outPath, b"-") {
+    let dir = run joinPath(workingDir, b".silk-cc-cache.units")
+    return run Path.fromBytes(Bytes.asSlice(&dir))
+  }
+  let outP = run Path.fromBytes(outPath)
+  return run CodegenCache.directoryFor(&outP)
+}
+
+/// Generates code for compiled units through the LLVM backend and writes `-c` objects or links the
+/// executable (§6.3, §5, §7 M6).
+effect fn runLlvmBackend(
+  build: LlvmBuild<'_>,
+  units: &mut List<CompiledUnit>,
+  session: &mut PpSession,
+  declSession: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  errIn: Bytes,
+) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  let mut errOut = move errIn
+  let opts = build.opts
+  let target = build.target
+  let isLink = opts.action == CcAction.Link
+  let sourceCount = List<CompiledUnit>.length(&units.*)
+  let mut unitNames = List<Bytes>.make()
+  let mut ni = usize.ZERO
+  while ni < build.inputs.length {
+    run List<Bytes>.append(&mut unitNames, run Bytes.copy(Bytes.asSlice(&build.inputs[ni])))
+    ni = ni + usize.ONE
+  }
+
+  // Compiler-owned runtime units (`RT-2` / `RT-3` / `rt_decimal.c` / `rt_int.c`) linked on demand.
+  if isLink {
+    let rtNames: [&[u8]; 4] = [b"rt_atomic.c", b"rt_decimal.c", b"rt_float.c", b"rt_int.c"]
+    let atomicSyms: [&[u8]; 5] = [b"__atomic_load", b"__atomic_store", b"__atomic_exchange", b"__atomic_compare_exchange", b"__atomic_is_lock_free"]
+    let decSyms: [&[u8]; 12] = [
+      b"__silk_bid_set_rounding", b"__bid_addsd3", b"__bid_adddd3", b"__bid_addtd3",
+      b"__bid_subsd3", b"__bid_subdd3", b"__bid_subtd3", b"__bid_mulsd3",
+      b"__bid_muldd3", b"__bid_multd3", b"__bid_eqdd2", b"__bid_fixdddi",
+    ]
+    let floatSyms: [&[u8]; 28] = [
+      b"__muldc3", b"__mulsc3", b"__extendhfsf2", b"__truncsfhf2", b"__truncdfhf2", b"__divxc3",
+      b"__addtf3", b"__subtf3", b"__multf3", b"__divtf3", b"__extendsftf2", b"__trunctfdf2",
+      b"__addxf3", b"__subxf3", b"__mulxf3", b"__divxf3", b"__eqxf2", b"__nexf2",
+      b"__ltxf2", b"__lexf2", b"__gtxf2", b"__gexf2", b"__extendsfxf2", b"__extenddfxf2",
+      b"__truncxfsf2", b"__truncxfdf2", b"__floatdixf", b"__fixxfdi",
+    ]
+    let intSyms: [&[u8]; 6] = [
+      b"__silk_bitint_mul", b"__silk_bitint_shl", b"__silk_bitint_lshr",
+      b"__silk_bitint_ashr", b"__silk_bitint_udivmod", b"__silk_bitint_sdivmod",
+    ]
+    let mut rti = usize.ZERO
+    while rti < rtNames.length {
+      let needRt = if rti == usize.ZERO {
+        llvmUnitsNeedAny(List<CompiledUnit>.asSlice(&units.*), &atomicSyms)
+      } else if rti == 1 {
+        llvmUnitsNeedAny(List<CompiledUnit>.asSlice(&units.*), &decSyms)
+      } else if rti == 2 {
+        llvmUnitsNeedAny(List<CompiledUnit>.asSlice(&units.*), &floatSyms)
+      } else {
+        llvmUnitsNeedAny(List<CompiledUnit>.asSlice(&units.*), &intSyms)
+      }
+      if needRt {
+        let mut optRt = run CU.findRuntimeSource(build.workingDir, rtNames[rti])
+        if Option<Bytes>.isNone(&optRt) && build.exeDir.length > usize.ZERO {
+          optRt = run CU.findRuntimeSource(build.exeDir, rtNames[rti])
+        }
+        if let Option<Bytes>.Some { value: rtPath } = move optRt {
+          let rtUnit = run PP.preprocessUnitWithIncludes(&mut session.*, build.paths, build.predefs, &[], Bytes.asSlice(&rtPath))
+          let mut rtDummyP = List<ResolvedDiagnostic>.make()
+          let rtCu = run CU.compileUnitWith(
+            &rtUnit, opts.mode, target, build.hosted, build.unitCfg, build.modeHash, &mut declSession.*,
+            &mut bodyCache.*, &session.chunkPool, &session.embedPool, &session.idents, build.policy, &mut rtDummyP,
+          )
+          if !rtCu.hasErrors {
+            run List<CompiledUnit>.append(&mut units.*, move rtCu)
+            run List<Bytes>.append(&mut unitNames, move rtPath)
+          }
+        }
+      }
+      rti = rti + usize.ONE
+    }
+  }
+
+  // A `main` in a linked object counts too: without one, linking objects alone (`silk cc -O2 a.o
+  // -o a`) made a relocatable object instead of an executable.
+  let hasMain = llvmUnitsDefineMain(List<CompiledUnit>.asSlice(&units.*)) || linksObjects(build.nativeLinkInputs)
+  let lines = opts.debugLevel > 0
+  let fullLto = isLink && opts.lto == CcLto.Full
+  let thinLto = opts.lto == CcLto.Thin
+  let mut sjlj = List<bool>.make()
+  let fragments = match move run emitLlvmFragments(
+    List<CompiledUnit>.asMutSlice(&mut units.*),
+    List<Bytes>.asSlice(&unitNames),
+    target,
+    fullLto,
+    lines,
+    &mut sjlj,
+  ) {
+    Result<List<Bytes>, Bytes>.Success { value } => move value
+    Result<List<Bytes>, Bytes>.Failure { error } => {
+      run Bytes.append(&mut errOut, b"silk cc: ")
+      run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+      run Bytes.append(&mut errOut, b"\n")
+      return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    }
+  }
+  let fragSlice = List<Bytes>.asSlice(&fragments)
+  let sjljSlice = List<bool>.asSlice(&sjlj)
+
+  // `--differential`: rebuild every source unit with caches disabled and require identical bitcode.
+  if opts.differential {
+    let mut freshSession = run PpSession.makeWithMode(build.ppMode, true)
+    let mut freshDecl = run DeclSession.make(true)
+  freshDecl.features = featuresFromOptions(opts)
+    let mut freshBody = run BodyCacheStore.make(true)
+    let mut freshUnits = List<CompiledUnit>.make()
+    let mut fu = usize.ZERO
+    while fu < build.inputs.length {
+      let freshUnit = run PP.preprocessUnitWithIncludes(
+        &mut freshSession, build.paths, build.predefs, build.forced, Bytes.asSlice(&build.inputs[fu]),
+      )
+      let mut dummyP = List<ResolvedDiagnostic>.make()
+      let fc = run CU.compileUnitWith(
+        &freshUnit, opts.mode, target, build.hosted, build.unitCfg, build.modeHash, &mut freshDecl,
+        &mut freshBody, &freshSession.chunkPool, &freshSession.embedPool, &freshSession.idents, build.policy,
+        &mut dummyP,
+      )
+      run List<CompiledUnit>.append(&mut freshUnits, move fc)
+      fu = fu + usize.ONE
+    }
+    let mut freshSjlj = List<bool>.make()
+    let freshFrags = run emitLlvmFragments(
+      List<CompiledUnit>.asMutSlice(&mut freshUnits),
+      List<Bytes>.asSlice(&unitNames),
+      target,
+      fullLto,
+      lines,
+      &mut freshSjlj,
+    )
+    let mut same = false
+    if let Result<List<Bytes>, Bytes>.Success { value: ff } = move freshFrags {
+      let ffs = List<Bytes>.asSlice(&ff)
+      same = ffs.length <= fragSlice.length
+      let mut k = usize.ZERO
+      while same && k < ffs.length {
+        same = sameBytes(Bytes.asSlice(&ffs[k]), Bytes.asSlice(&fragSlice[k]))
+        k = k + usize.ONE
+      }
+    }
+    if !same {
+      run Bytes.append(&mut errOut, b"silk cc: differential mismatch: cached vs uncached LLVM bitcode differ\n")
+      return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    }
+  }
+
+  let outPath = match &opts.output {
+    Option<Bytes>.Some { value: oPath } => run resolveAgainst(build.workingDir, Bytes.asSlice(&oPath))
+    Option<Bytes>.None => if isLink { run joinPath(build.workingDir, b"a.out") } else { Bytes.make() }
+  }
+  let cacheDir = match move run Effect.result(llvmCacheDir(build.workingDir, Bytes.asSlice(&outPath))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => {
+        run Bytes.append(&mut errOut, b"silk cc: invalid output path for the LLVM object cache\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  // Compile modules into objects: one per unit, or one whole-program module under `-flto`.
+  let mut objects = List<Path>.make()
+  if fullLto {
+    let mut merged = Bytes.make()
+    let mut anySjlj = false
+    let mut k = usize.ZERO
+    while k < fragSlice.length {
+      run Bytes.append(&mut merged, Bytes.asSlice(&fragSlice[k]))
+      if k < sjljSlice.length && sjljSlice[k] { anySjlj = true }
+      k = k + usize.ONE
+    }
+    let mo = LLVM.ModuleOptions { optLevel: opts.optLevel, lto: CcLto.Full, wasmSjlj: anySjlj }
+    let mut debug = Bytes.make()
+    if lines {
+      let mut files = List<Bytes>.make()
+      if fragSlice.length > usize.ZERO {
+        run List<Bytes>.append(&mut files, run Bytes.copy(Bytes.asSlice(&List<Bytes>.asSlice(&unitNames)[0])))
+      }
+      let unitSlice = List<CompiledUnit>.asSlice(&units.*)
+      let mut uf = usize.ZERO
+      while uf < unitSlice.length {
+        let named = List<Bytes>.asSlice(&unitSlice[uf].opt.llvmFiles)
+        let mut nf = usize.ZERO
+        while nf < named.length {
+          run List<Bytes>.append(&mut files, run Bytes.copy(Bytes.asSlice(&named[nf])))
+          nf = nf + usize.ONE
+        }
+        uf = uf + usize.ONE
+      }
+      debug = run LLVM.debugInfo(
+        Bytes.asSlice(&merged), List<Bytes>.asSlice(&files), build.workingDir, opts.optLevel != CcOptLevel.O0,
+      )
+    }
+    match move run LLVM.compileModule(build.tools, Bytes.asSlice(&merged), Bytes.asSlice(&debug), target, mo, &cacheDir) {
+      Result<Path, Bytes>.Success { value } => { run List<Path>.append(&mut objects, move value) }
+      Result<Path, Bytes>.Failure { error } => {
+        run Bytes.append(&mut errOut, b"silk cc: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+    }
+  } else {
+    let mut k = usize.ZERO
+    while k < fragSlice.length {
+      let mo = LLVM.ModuleOptions {
+        optLevel: opts.optLevel,
+        lto: if thinLto { CcLto.Thin } else { CcLto.None },
+        wasmSjlj: k < sjljSlice.length && sjljSlice[k],
+      }
+      let mut debug = Bytes.make()
+      if lines && k < List<CompiledUnit>.length(&units.*) && k < List<Bytes>.length(&unitNames) {
+        let mut files = List<Bytes>.make()
+        run List<Bytes>.append(&mut files, run Bytes.copy(Bytes.asSlice(&List<Bytes>.asSlice(&unitNames)[k])))
+        let named = List<Bytes>.asSlice(&List<CompiledUnit>.asSlice(&units.*)[k].opt.llvmFiles)
+        let mut nf = usize.ZERO
+        while nf < named.length {
+          run List<Bytes>.append(&mut files, run Bytes.copy(Bytes.asSlice(&named[nf])))
+          nf = nf + usize.ONE
+        }
+        debug = run LLVM.debugInfo(
+          Bytes.asSlice(&fragSlice[k]), List<Bytes>.asSlice(&files), build.workingDir, opts.optLevel != CcOptLevel.O0,
+        )
+      }
+      match move run LLVM.compileModule(build.tools, Bytes.asSlice(&fragSlice[k]), Bytes.asSlice(&debug), target, mo, &cacheDir) {
+        Result<Path, Bytes>.Success { value } => { run List<Path>.append(&mut objects, move value) }
+        Result<Path, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+      }
+      k = k + usize.ONE
+    }
+  }
+  let objSlice = List<Path>.asSlice(&objects)
+
+  if !isLink {
+    // `-c`: copy each source unit's object to its output name.
+    let mut ci = usize.ZERO
+    while ci < sourceCount && ci < objSlice.length {
+      let dest = match &opts.outDir {
+        Option<Bytes>.Some { value: dirBytes } => {
+          let absOutDir = run resolveAgainst(build.workingDir, Bytes.asSlice(&dirBytes))
+          let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&build.inputs[ci])))
+          run Bytes.append(&mut fName, b".o")
+          run joinPath(Bytes.asSlice(&absOutDir), Bytes.asSlice(&fName))
+        }
+        Option<Bytes>.None => if Bytes.length(&outPath) > usize.ZERO && sourceCount == usize.ONE {
+          run Bytes.copy(Bytes.asSlice(&outPath))
+        } else {
+          let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&build.inputs[ci])))
+          run Bytes.append(&mut fName, b".o")
+          run joinPath(build.workingDir, Bytes.asSlice(&fName))
+        }
+      }
+      if !sameBytes(Bytes.asSlice(&dest), b"/dev/null") {
+        let objBytes = match move run readFileBytes(Path.rawBytes(&objSlice[ci])) {
+          Result<Bytes, FileError>.Success { value } => move value
+          Result<Bytes, FileError>.Failure { .. } => {
+            run Bytes.append(&mut errOut, b"silk cc: cannot read compiled LLVM object\n")
+            return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+          }
+        }
+        if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&dest), Bytes.asSlice(&objBytes)) {
+          run Bytes.append(&mut errOut, b"silk cc: failed to write object `")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&dest))
+          run Bytes.append(&mut errOut, b"`\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+      }
+      ci = ci + usize.ONE
+    }
+    return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+  }
+
+  if thinLto {
+    let mut extra = List<Bytes>.make()
+    let dirs = List<Bytes>.asSlice(&opts.linkDirs)
+    let mut di = usize.ZERO
+    while di < dirs.length {
+      let mut a = run Bytes.copy(b"-L")
+      run Bytes.append(&mut a, Bytes.asSlice(&dirs[di]))
+      run List<Bytes>.append(&mut extra, move a)
+      di = di + usize.ONE
+    }
+    let libs = List<Bytes>.asSlice(&opts.linkLibs)
+    let mut li = usize.ZERO
+    while li < libs.length {
+      let mut a = run Bytes.copy(b"-l")
+      run Bytes.append(&mut a, Bytes.asSlice(&libs[li]))
+      run List<Bytes>.append(&mut extra, move a)
+      li = li + usize.ONE
+    }
+    match move run LLVM.thinLink(
+      build.tools,
+      objSlice,
+      List<Bytes>.asSlice(&extra),
+      target,
+      opts.optLevel,
+      build.sdkRoot,
+      Bytes.asSlice(&outPath),
+    ) {
+      Result<(), Bytes>.Success { .. } => {
+        return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+      }
+      Result<(), Bytes>.Failure { error } => {
+        run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+    }
+  }
+
+  if target.id() != TargetId.Aarch64AppleDarwin {
+    let mut anySjlj = false
+    let mut si = usize.ZERO
+    while si < sjljSlice.length {
+      if sjljSlice[si] { anySjlj = true }
+      si = si + usize.ONE
+    }
+    let noStdLib = hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nostdlib")
+      || hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nodefaultlibs")
+    match move run linkCrossTargetExecutable(
+      target,
+      Bytes.asSlice(&build.tools.clang),
+      objSlice,
+      build.nativeLinkInputs,
+      anySjlj,
+      hasMain,
+      build.hosted && !noStdLib,
+      &cacheDir,
+      Bytes.asSlice(&outPath),
+    ) {
+      Result<(), Bytes>.Success { .. } => {
+        return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+      }
+      Result<(), Bytes>.Failure { error } => {
+        run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+    }
+  }
+
+  // Direct Mach-O link: the LLVM objects first, then the user's native inputs and libraries.
+  let mut linkInputs = List<NativeLinkInput>.make()
+  let mut oi = usize.ZERO
+  while oi < objSlice.length {
+    match move run Effect.result(Path.fromBytes(Path.rawBytes(&objSlice[oi]))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: objPath } => {
+        let mut member = run Bytes.copy(b"unit")
+        run appendDecimalU32(&mut member, usize.toU32(oi))
+        run Bytes.append(&mut member, b".o")
+        run List<NativeLinkInput>.append(&mut linkInputs, NativeLinkInput.Object { path: move objPath, memberName: move member })
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    oi = oi + usize.ONE
+  }
+  let userInputs = build.nativeLinkInputs
+  let mut ui = usize.ZERO
+  while ui < userInputs.length {
+    run List<NativeLinkInput>.append(&mut linkInputs, run NLI.copy(&userInputs[ui]))
+    ui = ui + usize.ONE
+  }
+  let mut noSilkUnits = List<CompiledUnit>.make()
+  let exeBytes = match move run CU.linkA64HostedExecutable(
+    List<CompiledUnit>.asMutSlice(&mut noSilkUnits),
+    List<NativeLinkInput>.asSlice(&linkInputs),
+    build.sdkRoot,
+  ) {
+    Result<Bytes, Bytes>.Success { value } => move value
+    Result<Bytes, Bytes>.Failure { error } => {
+      run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+      run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+      run Bytes.append(&mut errOut, b"\n")
+      return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    }
+  }
+  if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
+    if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&exeBytes)) {
+      run Bytes.append(&mut errOut, b"silk cc: failed to write executable `")
+      run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
+      run Bytes.append(&mut errOut, b"`\n")
+      return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    }
+    drop run CU.makeBinaryExecutable(Bytes.asSlice(&outPath))
+  }
+  return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+}
+
+fn defaultObjectName(inputPath: &[u8]) -> &[u8] {
+  let base = baseName(inputPath)
+  let mut dot = usize.MAX
+  let mut i = usize.ZERO
+  while i < base.length {
+    if base[i] == 46 {
+      dot = i
+    }
+    i = i + usize.ONE
+  }
+  if dot != usize.MAX && dot > usize.ZERO {
+    return Slice.view<u8>(base, usize.ZERO, dot)
+  }
+  return base
+}
+
+effect fn runCompileCommand(
+  opts: &CcOptions,
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  exeDir: &[u8],
+  tools: &CcTools,
+) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  let hosted = Option<bool>.unwrapOr(opts.hosted, true)
+  let ppMode = PpMode.fromTargetWithFeatures(opts.mode, resolvedTarget, hosted, featuresFromOptions(opts))
+  let policy = run WarningPolicy.fromOptions(opts)
+  let optLevel = CU.ssaOptLevel(opts.optLevel)
+
+  // §6.3 backend selection: `-O1`..`-Oz` and every non-direct target go through LLVM unless
+  // `--backend=direct` asks for the direct backend (with `SsaInline` + `FragmentIcf`).
+  let directTarget = LLVM.isDirectTarget(resolvedTarget)
+  let useLlvm = match opts.backend {
+    CcBackend.Direct => false
+    CcBackend.Llvm => true
+    CcBackend.Auto => optLevel != Level.None || !directTarget
+  }
+  if !useLlvm && !directTarget {
+    let mut err = run Bytes.copy(b"silk cc: the direct backend supports aarch64-apple-darwin and x86_64-unknown-linux-gnu; target `")
+    run Bytes.append(&mut err, LLVM.clangTriple(resolvedTarget))
+    run Bytes.append(&mut err, b"` needs --backend=llvm\n")
+    return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+  }
+  let mut unitCfg = if useLlvm { UnitCodegenConfig.llvm(optLevel) } else { UnitCodegenConfig.forLevel(optLevel) }
+  unitCfg.emitDebug = opts.debugLevel > 0
+
+  let mut paths = SearchPaths.make()
+  let incSlice = List<IncludeDir>.asSlice(&opts.includeDirs)
+  let mut i = usize.ZERO
+  while i < incSlice.length {
+    let dir = &incSlice[i]
+    let absDir = run resolveAgainst(workingDir, Bytes.asSlice(&dir.path))
+    match dir.kind {
+      IncludeDirKind.Quote => { run SearchPaths.addQuoteDir(&mut paths, Bytes.asSlice(&absDir)) }
+      IncludeDirKind.User => { run SearchPaths.addDir(&mut paths, Bytes.asSlice(&absDir)) }
+      IncludeDirKind.System => { run SearchPaths.addSystemDir(&mut paths, Bytes.asSlice(&absDir)) }
+    }
+    i = i + usize.ONE
+  }
+  if !opts.noStdInc {
+    run CU.addBuiltinHeaderDirs(&mut paths, workingDir)
+    let rawIns = List<Bytes>.asSlice(&opts.inputs)
+    if rawIns.length > usize.ZERO {
+      let firstAbs = run resolveAgainst(workingDir, Bytes.asSlice(&rawIns[0]))
+      run CU.addBuiltinHeaderDirs(&mut paths, dirName(Bytes.asSlice(&firstAbs)))
+    }
+    if exeDir.length > usize.ZERO {
+      run CU.addBuiltinHeaderDirs(&mut paths, exeDir)
+    }
+    if let Option<Bytes>.Some { value: sysroot } = &opts.sysroot {
+      let absSys = run resolveAgainst(workingDir, Bytes.asSlice(&sysroot))
+      run CU.addSysrootIncludeDirs(&mut paths, Bytes.asSlice(&absSys), resolvedTarget, true)
+    } else {
+      run CU.addDefaultSdkIncludeDirs(&mut paths, resolvedTarget, hosted)
+      if hosted && (resolvedTarget.id() == TargetId.Wasm32Wasip1 || resolvedTarget.id() == TargetId.Wasm32Wasip2) {
+        run addWasiDefaultIncludes(&mut paths, Bytes.asSlice(&tools.clang), workingDir)
+      }
+    }
+  }
+
+  let mut predefs = match &opts.predefsFile {
+    Option<Bytes>.Some { value: predefPath } => {
+      let absPredef = run resolveAgainst(workingDir, Bytes.asSlice(&predefPath))
+      match move run readFileBytes(Bytes.asSlice(&absPredef)) {
+        Result<Bytes, FileError>.Success { value } => move value
+        Result<Bytes, FileError>.Failure { .. } => {
+          let mut err = run Bytes.copy(b"silk cc: cannot read predefs file `")
+          run Bytes.append(&mut err, Bytes.asSlice(&absPredef))
+          run Bytes.append(&mut err, b"`\n")
+          return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+        }
+      }
+    }
+    Option<Bytes>.None => run Predefs.generateStandardPredefs(&ppMode)
+  }
+  if opts.usePthread {
+    run appendMacroDirective(&mut predefs, true, b"_REENTRANT=1")
+  }
+  if LLVM.isWasi(resolvedTarget) {
+    run appendMacroDirective(&mut predefs, true, b"__wasm_exception_handling__=1")
+  }
+  let macroSlice = List<MacroArg>.asSlice(&opts.macroArgs)
+  let mut mi = usize.ZERO
+  while mi < macroSlice.length {
+    run appendMacroDirective(&mut predefs, macroSlice[mi].isDefine, Bytes.asSlice(&macroSlice[mi].spec))
+    mi = mi + usize.ONE
+  }
+
+  let mut allInputs = List<Bytes>.make()
+  let rawInputs = List<Bytes>.asSlice(&opts.inputs)
+  let mut inIdx = usize.ZERO
+  while inIdx < rawInputs.length {
+    run List<Bytes>.append(&mut allInputs, run resolveAgainst(workingDir, Bytes.asSlice(&rawInputs[inIdx])))
+    inIdx = inIdx + usize.ONE
+  }
+  if let Option<Bytes>.Some { value: unitsPath } = &opts.unitsFile {
+    let absUnits = run resolveAgainst(workingDir, Bytes.asSlice(&unitsPath))
+    let unitsRaw = match move run readFileBytes(Bytes.asSlice(&absUnits)) {
+      Result<Bytes, FileError>.Success { value } => move value
+      Result<Bytes, FileError>.Failure { .. } => {
+        let mut err = run Bytes.copy(b"silk cc: cannot read units file `")
+        run Bytes.append(&mut err, Bytes.asSlice(&absUnits))
+        run Bytes.append(&mut err, b"`\n")
+        return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+      }
+    }
+    let parsedUnits = run parseNonEmptyLines(Bytes.asSlice(&unitsRaw))
+    let pSlice = List<Bytes>.asSlice(&parsedUnits)
+    let mut pi = usize.ZERO
+    while pi < pSlice.length {
+      run List<Bytes>.append(&mut allInputs, run resolveAgainst(workingDir, Bytes.asSlice(&pSlice[pi])))
+      pi = pi + usize.ONE
+    }
+  }
+
+  let mut absForced = List<Bytes>.make()
+  let rawForced = List<Bytes>.asSlice(&opts.forcedIncludes)
+  let mut fi = usize.ZERO
+  while fi < rawForced.length {
+    run List<Bytes>.append(&mut absForced, run resolveAgainst(workingDir, Bytes.asSlice(&rawForced[fi])))
+    fi = fi + usize.ONE
+  }
+
+  let mut session = run PpSession.makeWithMode(ppMode, false)
+  let mut declSession = run DeclSession.make(false)
+  declSession.features = featuresFromOptions(opts)
+  let mut bodyCache = run BodyCacheStore.make(false)
+  let tObj = resolvedTarget.target()
+  let tripleBytes = tObj.name()
+  let modeHash = DC.computeDeclModeHash(opts.mode, tripleBytes, ContentHash { high: if hosted { 1 } else { 0 }, low: 0 })
+
+  let forcedSlice = List<Bytes>.asSlice(&absForced)
+  let rawAllInputs = List<Bytes>.asSlice(&allInputs)
+  let mut sourceInputs = List<Bytes>.make()
+  let mut nativeObjInputs = List<Bytes>.make()
+  let mut splitIdx = usize.ZERO
+  while splitIdx < rawAllInputs.length {
+    let inp = Bytes.asSlice(&rawAllInputs[splitIdx])
+    if opts.action == CcAction.Link && (endsWithBytes(inp, b".o") || endsWithBytes(inp, b".a")) {
+      run List<Bytes>.append(&mut nativeObjInputs, run Bytes.copy(inp))
+    } else {
+      run List<Bytes>.append(&mut sourceInputs, run Bytes.copy(inp))
+    }
+    splitIdx = splitIdx + usize.ONE
+  }
+  let inputsSlice = List<Bytes>.asSlice(&sourceInputs)
+
+  // Open §4.5 persistent mapped `DiskCache` (unless `--no-cache` or `--differential`).
+  let usePersist = !opts.noDiskCache && !opts.differential
+  let mut persist = if !usePersist {
+    PersistCache.disabled()
+  } else if let Option<Bytes>.Some { value: customCache } = &opts.cacheDir {
+    let absCache = run resolveAgainst(workingDir, Bytes.asSlice(&customCache))
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&absCache))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: cp } =>
+        run PersistCache.openAt(&cp, RetentionPolicy.default())
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => PersistCache.disabled()
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  } else {
+    run PersistCache.openDefault()
+  }
+
+  // Compute deterministic output paths & no-op build key for §4.5 batch-`stat` fast path.
+  let mut plannedOutputs = List<Bytes>.make()
+  if opts.action == CcAction.CompileObject {
+    let mut poi = usize.ZERO
+    while poi < inputsSlice.length {
+      let outP = match &opts.outDir {
+        Option<Bytes>.Some { value: dirBytes } => {
+          let absOutDir = run resolveAgainst(workingDir, Bytes.asSlice(&dirBytes))
+          let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&inputsSlice[poi])))
+          run Bytes.append(&mut fName, b".o")
+          run joinPath(Bytes.asSlice(&absOutDir), Bytes.asSlice(&fName))
+        }
+        Option<Bytes>.None => match &opts.output {
+          Option<Bytes>.Some { value: oPath } if inputsSlice.length == usize.ONE => {
+            run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+          }
+          _ => {
+            let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&inputsSlice[poi])))
+            run Bytes.append(&mut fName, b".o")
+            run joinPath(workingDir, Bytes.asSlice(&fName))
+          }
+        }
+      }
+      if !sameBytes(Bytes.asSlice(&outP), b"/dev/null") {
+        run List<Bytes>.append(&mut plannedOutputs, move outP)
+      }
+      poi = poi + usize.ONE
+    }
+  } else {
+    let outP = match &opts.output {
+      Option<Bytes>.Some { value: oPath } => run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+      Option<Bytes>.None => run joinPath(workingDir, b"a.out")
+    }
+    if !sameBytes(Bytes.asSlice(&outP), b"/dev/null") {
+      run List<Bytes>.append(&mut plannedOutputs, move outP)
+    }
+  }
+
+  let optTag: u32 = match opts.optLevel {
+    CcOptLevel.O0 => 0
+    CcOptLevel.O1 => 1
+    CcOptLevel.O2 => 2
+    CcOptLevel.O3 => 3
+    CcOptLevel.Os => 4
+    CcOptLevel.Oz => 5
+    CcOptLevel.Og => 6
+  }
+  let mut flagsStream = ContentHash.stream()
+  ContentHash.appendWord(&mut flagsStream, paths.digest.high, 8)
+  ContentHash.appendWord(&mut flagsStream, paths.digest.low, 8)
+  ContentHash.appendByte(&mut flagsStream, if opts.lto == CcLto.Thin { 1 } else if opts.lto == CcLto.Full { 2 } else { 0 })
+  let libSliceForKey = List<Bytes>.asSlice(&opts.linkLibs)
+  let mut lki = usize.ZERO
+  while lki < libSliceForKey.length {
+    ContentHash.append(&mut flagsStream, Bytes.asSlice(&libSliceForKey[lki]))
+    ContentHash.appendByte(&mut flagsStream, 0)
+    lki = lki + usize.ONE
+  }
+  let natSliceForKey = List<Bytes>.asSlice(&nativeObjInputs)
+  lki = usize.ZERO
+  while lki < natSliceForKey.length {
+    ContentHash.append(&mut flagsStream, Bytes.asSlice(&natSliceForKey[lki]))
+    ContentHash.appendByte(&mut flagsStream, 0)
+    lki = lki + usize.ONE
+  }
+  let flagsHash = ContentHash.finish(move flagsStream)
+  let noOpKey = run makeNoOpBuildKey(
+    if opts.action == CcAction.CompileObject { 1 } else { 2 },
+    tripleBytes,
+    optTag,
+    if useLlvm { 1 } else { 0 },
+    modeHash,
+    ContentHash.of(Bytes.asSlice(&predefs)),
+    flagsHash,
+    inputsSlice,
+    List<Bytes>.asSlice(&plannedOutputs),
+  )
+
+  if usePersist && PersistCache.isEnabled(&persist) && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
+    if let Option<Bytes>.Some { value: cachedErr } = move run PersistCache.tryNoOpHit(&mut persist, noOpKey) {
+      return CcOutcome { status: 0, output: Bytes.make(), errors: move cachedErr }
+    }
+  }
+
+  session.sources.persist = move persist
+
+  let mut compiledUnits = List<CompiledUnit>.make()
+  let mut errOut = Bytes.make()
+  let mut hasErrors = false
+  let mut anyTimeDependent = false
+
+  let mut uIdx = usize.ZERO
+  while uIdx < inputsSlice.length {
+    let inputPath = Bytes.asSlice(&inputsSlice[uIdx])
+    let unit = run PP.preprocessUnitWithIncludes(
+      &mut session,
+      &paths,
+      Bytes.asSlice(&predefs),
+      forcedSlice,
+      inputPath,
+    )
+    if unit.isTimeDependent {
+      anyTimeDependent = true
+    }
+    let ppDiags = run replayUnitDiagnostics(&unit, &policy)
+    if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&ppDiags)) {
+      hasErrors = true
+    }
+
+    let mut dummyP = List<ResolvedDiagnostic>.make()
+    let compiled = run CU.compileUnitWithPersist(
+      &unit,
+      opts.mode,
+      resolvedTarget,
+      hosted,
+      &unitCfg,
+      modeHash,
+      &mut declSession,
+      &mut bodyCache,
+      &mut session.sources.persist,
+      &session.chunkPool,
+      &session.embedPool,
+      &session.idents,
+      &policy,
+      &mut dummyP,
+    )
+    if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&compiled.diagnostics)) {
+      hasErrors = true
+    }
+    if compiled.hasErrors {
+      hasErrors = true
+      run Bytes.append(&mut errOut, Bytes.asSlice(&compiled.errorDetail))
+    }
+    run List<CompiledUnit>.append(&mut compiledUnits, move compiled)
+    uIdx = uIdx + usize.ONE
+  }
+
+  if hasErrors {
+    return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+  }
+
+  let isDarwin = resolvedTarget.id() == TargetId.Aarch64AppleDarwin || resolvedTarget.id() == TargetId.X8664AppleDarwin
+  let sdkRootBytes = if isDarwin && hosted {
+    match &opts.sysroot {
+      Option<Bytes>.Some { value: sr } => run resolveAgainst(workingDir, Bytes.asSlice(&sr))
+      Option<Bytes>.None => match move run CU.detectMacOsSdkRoot() {
+        Option<Bytes>.Some { value: detected } => move detected
+        Option<Bytes>.None => Bytes.make()
+      }
+    }
+  } else {
+    Bytes.make()
+  }
+  let nativeLinkInputs = run buildNativeLinkInputs(opts, List<Bytes>.asSlice(&nativeObjInputs), workingDir, isDarwin)
+
+  if useLlvm {
+    let llvmOutcome = run runLlvmBackend(
+      LlvmBuild {
+        opts: opts,
+        target: resolvedTarget,
+        workingDir: workingDir,
+        exeDir: exeDir,
+        tools: tools,
+        unitCfg: &unitCfg,
+        inputs: inputsSlice,
+        nativeLinkInputs: List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        sdkRoot: Bytes.asSlice(&sdkRootBytes),
+        paths: &paths,
+        predefs: Bytes.asSlice(&predefs),
+        forced: forcedSlice,
+        policy: &policy,
+        modeHash: modeHash,
+        hosted: hosted,
+        ppMode: ppMode,
+      },
+      &mut compiledUnits,
+      &mut session,
+      &mut declSession,
+      &mut bodyCache,
+      move errOut,
+    )
+    if llvmOutcome.status == 0 && usePersist && PersistCache.isEnabled(&session.sources.persist) {
+      if !anyTimeDependent && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
+        let mut watched = List<Bytes>.make()
+        let fsLoaded = List<LoadedFile>.asSlice(&session.sources.files)
+        let mut wi = usize.ZERO
+        while wi < fsLoaded.length {
+          run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&fsLoaded[wi].path)))
+          wi = wi + usize.ONE
+        }
+        let dsLoaded = List<Bytes>.asSlice(&paths.dirs)
+        wi = usize.ZERO
+        while wi < dsLoaded.length {
+          run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&dsLoaded[wi])))
+          wi = wi + usize.ONE
+        }
+        let natLoaded = List<Bytes>.asSlice(&nativeObjInputs)
+        wi = usize.ZERO
+        while wi < natLoaded.length {
+          run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&natLoaded[wi])))
+          wi = wi + usize.ONE
+        }
+        let noArts: [Bytes; 0] = []
+        run PersistCache.recordNoOpBuild(
+          &mut session.sources.persist,
+          noOpKey,
+          anyTimeDependent,
+          List<Bytes>.asSlice(&watched),
+          List<Bytes>.asSlice(&plannedOutputs),
+          &noArts,
+          Bytes.asSlice(&llvmOutcome.errors),
+        )
+      }
+      run PersistCache.flush(&mut session.sources.persist)
+    }
+    return move llvmOutcome
+  }
+
+  let mut cachedAllBytes = Bytes.make()
+  let mut recordedObjArts = List<Bytes>.make()
+  if opts.action == CcAction.CompileObject {
+    let cuMut = List<CompiledUnit>.asMutSlice(&mut compiledUnits)
+    let mut ci = usize.ZERO
+    while ci < cuMut.length {
+      let objBytes = match move run CU.packRelocatableObject(&mut cuMut[ci], resolvedTarget) {
+        Result<Bytes, Bytes>.Success { value } => move value
+        Result<Bytes, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc: object emission failed: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+      }
+      if opts.differential {
+        run Bytes.append(&mut cachedAllBytes, Bytes.asSlice(&objBytes))
+      }
+      let outPath = match &opts.outDir {
+        Option<Bytes>.Some { value: dirBytes } => {
+          let absOutDir = run resolveAgainst(workingDir, Bytes.asSlice(&dirBytes))
+          let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&inputsSlice[ci])))
+          run Bytes.append(&mut fName, b".o")
+          run joinPath(Bytes.asSlice(&absOutDir), Bytes.asSlice(&fName))
+        }
+        Option<Bytes>.None => match &opts.output {
+          Option<Bytes>.Some { value: oPath } if cuMut.length == usize.ONE => {
+            run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+          }
+          _ => {
+            let mut fName = run Bytes.copy(defaultObjectName(Bytes.asSlice(&inputsSlice[ci])))
+            run Bytes.append(&mut fName, b".o")
+            run joinPath(workingDir, Bytes.asSlice(&fName))
+          }
+        }
+      }
+      if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
+        if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&objBytes)) {
+          run Bytes.append(&mut errOut, b"silk cc: failed to write object `")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
+          run Bytes.append(&mut errOut, b"`\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+        if usePersist {
+          run List<Bytes>.append(&mut recordedObjArts, move objBytes)
+        }
+      }
+      ci = ci + usize.ONE
+    }
+  } else {
+    // Auto-compile & link compiler-owned `RT-2`/`RT-3` (`rt_atomic.c`, `rt_decimal.c`, `rt_float.c`,
+    // `rt_int.c`) runtime units on demand! (`rt_int.c` last so any 128-bit helpers used by
+    // `rt_decimal.c`/`rt_float.c` are also pulled in automatically.)
+    let rtNames: [&[u8]; 4] = [b"rt_atomic.c", b"rt_decimal.c", b"rt_float.c", b"rt_int.c"]
+    let mut rti = usize.ZERO
+    while rti < rtNames.length {
+      let needRt = if rti == usize.ZERO {
+        CU.a64UnitsNeedAtomicRt(List<CompiledUnit>.asSlice(&compiledUnits))
+      } else if rti == 1 {
+        CU.a64UnitsNeedDecimalRt(List<CompiledUnit>.asSlice(&compiledUnits))
+      } else if rti == 2 {
+        CU.a64UnitsNeedFloatRt(List<CompiledUnit>.asSlice(&compiledUnits))
+      } else {
+        CU.a64UnitsNeedIntRt(List<CompiledUnit>.asSlice(&compiledUnits))
+      }
+      if needRt {
+        let mut optRt = run CU.findRuntimeSource(workingDir, rtNames[rti])
+        if Option<Bytes>.isNone(&optRt) && exeDir.length > usize.ZERO {
+          optRt = run CU.findRuntimeSource(exeDir, rtNames[rti])
+        }
+        if let Option<Bytes>.Some { value: rtPath } = move optRt {
+          let rtUnit = run PP.preprocessUnitWithIncludes(
+            &mut session,
+            &paths,
+            Bytes.asSlice(&predefs),
+            &[],
+            Bytes.asSlice(&rtPath),
+          )
+          let mut rtDummyP = List<ResolvedDiagnostic>.make()
+          let rtCu = run CU.compileUnitWithPersist(
+            &rtUnit,
+            opts.mode,
+            resolvedTarget,
+            hosted,
+            &unitCfg,
+            modeHash,
+            &mut declSession,
+            &mut bodyCache,
+            &mut session.sources.persist,
+            &session.chunkPool,
+            &session.embedPool,
+            &session.idents,
+            &policy,
+            &mut rtDummyP,
+          )
+          if !rtCu.hasErrors {
+            run List<CompiledUnit>.append(&mut compiledUnits, move rtCu)
+          }
+        }
+      }
+      rti = rti + usize.ONE
+    }
+    let outPath = match &opts.output {
+      Option<Bytes>.Some { value: oPath } => run resolveAgainst(workingDir, Bytes.asSlice(&oPath))
+      Option<Bytes>.None => run joinPath(workingDir, b"a.out")
+    }
+    let cuMut = List<CompiledUnit>.asMutSlice(&mut compiledUnits)
+    if !opts.differential && !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") && resolvedTarget.id() == TargetId.Aarch64AppleDarwin {
+      let outP = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&outPath))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => {
+            run Bytes.append(&mut errOut, b"silk cc: invalid output executable path\n")
+            return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+          }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Result<MachOIncrementalResult, Bytes>.Failure { error } = move run CU.linkA64HostedExecutableIncremental(
+        &outP,
+        move cuMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        Bytes.asSlice(&sdkRootBytes),
+      ) {
+        run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+    } else if !opts.differential && !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu {
+      let outP = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&outPath))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => {
+            run Bytes.append(&mut errOut, b"silk cc: invalid output executable path\n")
+            return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+          }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      let noStdLib = hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nostdlib")
+        || hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nodefaultlibs")
+      if let Result<ElfIncrementalResult, Bytes>.Failure { error } = move run CU.linkX86ElfExecutableIncremental(
+        &outP,
+        move cuMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        hosted && !noStdLib,
+      ) {
+        run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+        run Bytes.append(&mut errOut, b"\n")
+        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+      }
+    } else if resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu {
+      let noStdLib = hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nostdlib")
+        || hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nodefaultlibs")
+      let exeBytes = match move run CU.linkX86ElfExecutable(
+        move cuMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        hosted && !noStdLib,
+      ) {
+        Result<Bytes, Bytes>.Success { value } => move value
+        Result<Bytes, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+      }
+      if opts.differential {
+        run Bytes.append(&mut cachedAllBytes, Bytes.asSlice(&exeBytes))
+      }
+      if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
+        if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&exeBytes)) {
+          run Bytes.append(&mut errOut, b"silk cc: failed to write executable `")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
+          run Bytes.append(&mut errOut, b"`\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+        drop run CU.makeBinaryExecutable(Bytes.asSlice(&outPath))
+      }
+    } else {
+      let exeBytes = match move run CU.linkA64HostedExecutable(
+        move cuMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        Bytes.asSlice(&sdkRootBytes),
+      ) {
+        Result<Bytes, Bytes>.Success { value } => move value
+        Result<Bytes, Bytes>.Failure { error } => {
+          run Bytes.append(&mut errOut, b"silk cc: link failed: ")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+          run Bytes.append(&mut errOut, b"\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+      }
+      if opts.differential {
+        run Bytes.append(&mut cachedAllBytes, Bytes.asSlice(&exeBytes))
+      }
+      if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
+        if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&exeBytes)) {
+          run Bytes.append(&mut errOut, b"silk cc: failed to write executable `")
+          run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
+          run Bytes.append(&mut errOut, b"`\n")
+          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+        }
+        drop run CU.makeBinaryExecutable(Bytes.asSlice(&outPath))
+      }
+    }
+  }
+
+  if usePersist && PersistCache.isEnabled(&session.sources.persist) {
+    if !anyTimeDependent && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
+      let mut watched = List<Bytes>.make()
+      let fsLoaded = List<LoadedFile>.asSlice(&session.sources.files)
+      let mut wi = usize.ZERO
+      while wi < fsLoaded.length {
+        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&fsLoaded[wi].path)))
+        wi = wi + usize.ONE
+      }
+      let dsLoaded = List<Bytes>.asSlice(&paths.dirs)
+      wi = usize.ZERO
+      while wi < dsLoaded.length {
+        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&dsLoaded[wi])))
+        wi = wi + usize.ONE
+      }
+      let natLoaded = List<Bytes>.asSlice(&nativeObjInputs)
+      wi = usize.ZERO
+      while wi < natLoaded.length {
+        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&natLoaded[wi])))
+        wi = wi + usize.ONE
+      }
+      run PersistCache.recordNoOpBuild(
+        &mut session.sources.persist,
+        noOpKey,
+        anyTimeDependent,
+        List<Bytes>.asSlice(&watched),
+        List<Bytes>.asSlice(&plannedOutputs),
+        List<Bytes>.asSlice(&recordedObjArts),
+        Bytes.asSlice(&errOut),
+      )
+    }
+    run PersistCache.flush(&mut session.sources.persist)
+  }
+
+  if opts.differential {
+    let mut freshSession = run PpSession.makeWithMode(ppMode, true)
+    let mut freshDecl = run DeclSession.make(true)
+  freshDecl.features = featuresFromOptions(opts)
+    let mut freshBody = run BodyCacheStore.make(true)
+    let mut freshUnits = List<CompiledUnit>.make()
+    let mut fuIdx = usize.ZERO
+    while fuIdx < inputsSlice.length {
+      let inputPath = Bytes.asSlice(&inputsSlice[fuIdx])
+      let freshUnit = run PP.preprocessUnitWithIncludes(
+        &mut freshSession,
+        &paths,
+        Bytes.asSlice(&predefs),
+        forcedSlice,
+        inputPath,
+      )
+      let mut dummyP = List<ResolvedDiagnostic>.make()
+      let fc = run CU.compileUnitWith(
+        &freshUnit,
+        opts.mode,
+        resolvedTarget,
+        hosted,
+        &unitCfg,
+        modeHash,
+        &mut freshDecl,
+        &mut freshBody,
+        &freshSession.chunkPool,
+        &freshSession.embedPool,
+        &freshSession.idents,
+        &policy,
+        &mut dummyP,
+      )
+      run List<CompiledUnit>.append(&mut freshUnits, move fc)
+      fuIdx = fuIdx + usize.ONE
+    }
+    let mut freshAllBytes = Bytes.make()
+    let fMut = List<CompiledUnit>.asMutSlice(&mut freshUnits)
+    if opts.action == CcAction.CompileObject {
+      let mut ci = usize.ZERO
+      while ci < fMut.length {
+        if let Result<Bytes, Bytes>.Success { value: fb } = move run CU.packRelocatableObject(&mut fMut[ci], resolvedTarget) {
+          run Bytes.append(&mut freshAllBytes, Bytes.asSlice(&fb))
+        }
+        ci = ci + usize.ONE
+      }
+    } else if resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu {
+      let noStdLib = hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nostdlib")
+        || hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nodefaultlibs")
+      if let Result<Bytes, Bytes>.Success { value: fb } = move run CU.linkX86ElfExecutable(
+        move fMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        hosted && !noStdLib,
+      ) {
+        run Bytes.append(&mut freshAllBytes, Bytes.asSlice(&fb))
+      }
+    } else {
+      if let Result<Bytes, Bytes>.Success { value: fb } = move run CU.linkA64HostedExecutable(
+        move fMut,
+        List<NativeLinkInput>.asSlice(&nativeLinkInputs),
+        Bytes.asSlice(&sdkRootBytes),
+      ) {
+        run Bytes.append(&mut freshAllBytes, Bytes.asSlice(&fb))
+      }
+    }
+    if !sameBytes(Bytes.asSlice(&cachedAllBytes), Bytes.asSlice(&freshAllBytes)) {
+      run Bytes.append(&mut errOut, b"silk cc: differential mismatch: cached vs uncached binary bytes differ\n")
+      return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    }
+  }
+
+  return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+}
+
+/// Executes `silk cc` for `args` (arguments following `cc`), `defaultTarget` (host target),
+/// and absolute `workingDir` (used to resolve relative paths on `FileSystem`). The LLVM backend
+/// uses `--clang=<path>` when given, else the first Clang found among the standard install paths.
+pub effect fn runArgs(args: &[Bytes], defaultTarget: Target, workingDir: &[u8]) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let mut process = OsChildProcess.make()
+  return run runArgsWithTools(args, defaultTarget, workingDir, b"", CcTools.none())
+    |> Effect.provideMut<ChildProcess>(&mut process)
+}
+
+/// As [`runArgs`], resolving compiler-owned headers and runtime sources beside `exePath`.
+pub effect fn runArgsWithExe(
+  args: &[Bytes],
+  defaultTarget: Target,
+  workingDir: &[u8],
+  exePath: &[u8],
+) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let mut process = OsChildProcess.make()
+  return run runArgsWithTools(args, defaultTarget, workingDir, exePath, CcTools.none())
+    |> Effect.provideMut<ChildProcess>(&mut process)
+}
+
+/// The standard Clang install paths probed when no Clang was configured.
+effect fn discoverClang() -> Bytes
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let cands: [&'static [u8]; 3] = [
+    b"/opt/homebrew/opt/llvm/bin/clang",
+    b"/usr/local/opt/llvm/bin/clang",
+    b"/usr/bin/clang",
+  ]
+  let mut i = usize.ZERO
+  while i < cands.length {
+    match move run Effect.result(Path.fromBytes(cands[i])) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        if let Result<bool, FileError>.Success { value: ok } = move run Effect.result(FileSystem.exists(&p)) {
+          if ok { return run Bytes.copy(cands[i]) }
+        }
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {}
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    i = i + usize.ONE
+  }
+  return Bytes.make()
+}
+
+/// As [`runArgsWithExe`], with the host `tools` the LLVM backend invokes (`main` resolves the
+/// Clang from `--clang`, `SILK_CLANG`, the bundled toolchain, or `PATH`, and forwards `PATH`).
+pub effect fn runArgsWithTools(
+  args: &[Bytes],
+  defaultTarget: Target,
+  workingDir: &[u8],
+  exePath: &[u8],
+  hostTools: CcTools,
+) -> CcOutcome
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock | &mut ChildProcess {
+  let exeDirBytes = run resolveExeDir(workingDir, exePath)
+  let exeDir = Bytes.asSlice(&exeDirBytes)
+  let parsed = run Effect.result(CcOptions.parse(args))
+  let opts = match move parsed {
+    Result<CcOptions, InvalidCcOption | OutOfMemoryError>.Success { value } => move value
+    Result<CcOptions, InvalidCcOption | OutOfMemoryError>.Failure { error } => match move error {
+      InvalidCcOption invalid => {
+        let mut err = run Bytes.copy(b"silk cc: ")
+        run Bytes.append(&mut err, Bytes.asSlice(&invalid.reason))
+        run Bytes.append(&mut err, b"\nRun `silk cc --help` for usage.\n")
+        return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+
+  if opts.help {
+    return CcOutcome {
+      status: 0,
+      output: run Bytes.copy(helpText()),
+      errors: Bytes.make(),
+    }
+  }
+
+  // `--clang=<path>` wins over the host-resolved Clang, which wins over the probed install paths.
+  let mut tools = move hostTools
+  if let Option<Bytes>.Some { value: explicit } = &opts.clangPath {
+    tools.clang = run resolveAgainst(workingDir, Bytes.asSlice(&explicit))
+  }
+  if !tools.hasClang() {
+    tools.clang = run discoverClang()
+  }
+  if Bytes.length(&tools.pathEnv) == usize.ZERO {
+    tools.pathEnv = run Bytes.copy(b"/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/opt/lld/bin")
+  }
+
+  let resolvedTarget = match &opts.targetTriple {
+    Option<Bytes>.Some { value } => match CTarget.resolve(Bytes.asSlice(&value)) {
+      Option<CTarget>.Some { value: ct } => ct
+      Option<CTarget>.None => {
+        let mut err = run Bytes.copy(b"silk cc: unsupported target `")
+        run Bytes.append(&mut err, Bytes.asSlice(&value))
+        run Bytes.append(&mut err, b"`\n")
+        return CcOutcome { status: 2, output: Bytes.make(), errors: move err }
+      }
+    }
+    Option<Bytes>.None => CTarget.forTarget(defaultTarget)
+  }
+
+  if let Option<Bytes>.Some { value: replayPath } = &opts.replayScript {
+    return run runReplayCommand(&opts, Bytes.asSlice(&replayPath), &resolvedTarget, workingDir, exeDir)
+  }
+
+  if let Option<Bytes>.Some { value: dbPath } = &opts.projectDatabase {
+    let po = run ProjectSession.runProject(&opts, Bytes.asSlice(&dbPath), &resolvedTarget, workingDir, exeDir)
+    return CcOutcome { status: po.status, output: Bytes.make(), errors: move po.errors }
+  }
+
+  if List<Bytes>.length(&opts.inputs) == usize.ZERO
+    && Option<Bytes>.isNone(&opts.unitsFile)
+    && Option<Bytes>.isNone(&opts.projectDatabase) {
+    return CcOutcome {
+      status: 2,
+      output: Bytes.make(),
+      errors: run Bytes.copy(b"silk cc: no input files\n"),
+    }
+  }
+
+  if opts.action == CcAction.Preprocess || opts.action == CcAction.SyntaxOnly || opts.dep.modeM || opts.dep.modeMM {
+    return run runPreprocessCommand(&opts, &resolvedTarget, workingDir, exeDir)
+  }
+
+  if opts.action == CcAction.CompileObject || opts.action == CcAction.Link {
+    return run runCompileCommand(&opts, &resolvedTarget, workingDir, exeDir, &tools)
+  }
+
+  return CcOutcome {
+    status: 1,
+    output: Bytes.make(),
+    errors: run Bytes.copy(b"silk cc: -S assembly emission is not yet implemented\n"),
+  }
+}

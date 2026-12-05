@@ -1,0 +1,279 @@
+//! Comprehensive unit tests for M3 Wave 2 (`c.TypedTree`, `c.ConstEval`, `c.Parser`, live §4.3
+//! `DeclCache` multi-unit replay, lazy `#embed` array init, `FENV_ROUND` constant folding, and
+//! `c.Driver` `-fsyntax-only` + `c-m3-decls.toml` `--replay --budgets --differential`).
+
+import c.DeclCache as DC
+import c.Diag { DiagCode }
+import c.Driver as CcDriver
+import c.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
+import c.Predefs { PpMode }
+import c.Preprocessor as PP { PpSession, SearchPaths, SourceStore }
+import c.Standard { CStandard, LanguageMode }
+import c.TypedTree { FunctionBodyRecord, InitKind, TypedInit }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id, Target }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.usize
+import silk.platform.native.host_input { NativeHostInput }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_machine { MachineFileSystem }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInputError }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+
+fn hasParserDiag(res: &ParseUnitResult, code: DiagCode) -> bool {
+  let s = List<ParserDiag>.asSlice(&res.diags)
+  let mut i = usize.ZERO
+  while i < s.length {
+    if s[i].code == code {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn argList(items: &[&[u8]]) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  let mut i = usize.ZERO
+  while i < items.length {
+    run List<Bytes>.append(&mut out, run Bytes.copy(items[i]))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn checkExpressionsConstEvalEmbedAndTypedTree() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let target = CTarget.forId(Id.Aarch64AppleDarwin)
+  let c23 = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  let ppMode = PpMode.fromTarget(c23, &target, true)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut declSess = run DeclSession.make(false)
+  let mut paths = SearchPaths.make()
+  run SearchPaths.addDir(&mut paths, b"/res")
+
+  let payload: [u8; 4] = [1, 2, 3, 4]
+  drop run SourceStore.addVirtualRaw(&mut pp.sources, b"/res/blob.bin", &payload)
+
+  let src = b"struct Pair { int a; long b; };\nconstexpr struct Pair p = { .b = 20, .a = 10 };\nstatic_assert(p.a == 10 && p.b == 20);\nstatic_assert(__builtin_offsetof(struct Pair, b) == 8);\nstatic_assert((int)(0x1.8p+2 + 1.5) == 7);\nstatic_assert(_Generic(p.a, int: 1, default: 0) == 1);\nconst unsigned char emb[] = {\n#embed \"blob.bin\"\n};\nstatic_assert(sizeof(emb) == 4);\nint helper(int x) { return x + 1; }\n"
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/test/main.c",
+    src,
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+  let unit = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/main.c")
+  let tObj = target.target()
+  let modeHash = DC.computeDeclModeHash(c23, tObj.name(), ContentHash { high: 1, low: 0 })
+
+  let res = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&unit.chunks),
+    c23,
+    &target,
+    true,
+    modeHash,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(res.errorCount == 0, "valid C23 unit parses with 0 errors")
+  run Testing.expect(res.typed.staticAssertsChecked == 5, "all 5 static_asserts checked")
+  run Testing.expect(List<FunctionBodyRecord>.length(&res.typed.bodies) == 1, "1 function body range recorded for M4")
+
+  // Verify lazy `#embed` initializer used the O(1) `InitKind.EmbedRun` fast path!
+  let mut foundEmbedInit = false
+  let inits = List<TypedInit>.asSlice(&res.typed.inits)
+  let mut i = usize.ZERO
+  while i < inits.length {
+    if inits[i].kind == InitKind.EmbedRun && inits[i].embedByteCount == 4 {
+      foundEmbedInit = true
+      break
+    }
+    i = i + usize.ONE
+  }
+  run Testing.expect(foundEmbedInit, "array initializer used O(1) InitKind.EmbedRun fast path")
+  return ()
+}
+
+effect fn checkLiveDeclCacheAcrossUnitsAndSoundness() -> ()
+  ! AssertionError<'static> | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let target = CTarget.forId(Id.Aarch64AppleDarwin)
+  let c23 = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  let ppMode = PpMode.fromTarget(c23, &target, true)
+  let mut pp = run PpSession.makeWithMode(ppMode, false)
+  let mut declSess = run DeclSession.make(false)
+  let mut paths = SearchPaths.make()
+  run SearchPaths.addDir(&mut paths, b"/inc")
+
+  // Shared header reused across Unit A and Unit B -> Unit B MUST replay the header chunk!
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/inc/shared.h",
+    b"struct Vec2 { int x; int y; };\nint dot(struct Vec2 a, struct Vec2 b);\n",
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/inc/packed_use.h",
+    b"struct P { char c; int i; };\n",
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/test/u1.c",
+    b"#include \"shared.h\"\n#include \"packed_use.h\"\nstatic_assert(sizeof(struct Vec2) == 8 && sizeof(struct P) == 8);\n",
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/test/u2.c",
+    b"#include \"shared.h\"\n#pragma pack(push, 1)\n#include \"packed_use.h\"\n#pragma pack(pop)\nstatic_assert(sizeof(struct Vec2) == 8 && sizeof(struct P) == 5);\n",
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+
+  let tObj = target.target()
+  let modeHash = DC.computeDeclModeHash(c23, tObj.name(), ContentHash { high: 1, low: 0 })
+
+  let u1 = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/u1.c")
+  let r1 = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&u1.chunks),
+    c23,
+    &target,
+    true,
+    modeHash,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(r1.errorCount == 0, "u1 succeeds")
+  run Testing.expect(r1.declChunksRun >= 3, "u1 populates cache")
+
+  // Unit 2 replays `shared.h` (fast-path hit!), MISSES `packed_use.h` because `#pragma pack(push, 1)`
+  // changed `PragmaState.digest()`, and verifies `sizeof(struct P) == 5`!
+  let u2 = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/u2.c")
+  let r2 = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&u2.chunks),
+    c23,
+    &target,
+    true,
+    modeHash,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(r2.errorCount == 0, "u2 succeeds with packed sizeof(struct P) == 5")
+  run Testing.expect(r2.declChunksReplayed >= 1, "u2 replayed shared.h from live DeclCache")
+  run Testing.expect(declSess.declCache.fastPathHits >= 1, "shared.h hit O(1) fast path")
+
+  // Verify rejecting diagnostic code on `constexpr` non-active union member (`CE-4`, C0121).
+  drop run SourceStore.addVirtual(
+    &mut pp.sources,
+    b"/test/bad_union.c",
+    b"union U { int i; float f; };\nconstexpr union U u = { .i = 1 };\nconstexpr float bad = u.f;\n",
+    pp.dialect,
+    &mut pp.tokenFiles,
+    &mut pp.idents,
+  )
+  let ub = run PP.preprocessUnit(&mut pp, &paths, b"", b"/test/bad_union.c")
+  let rb = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&ub.chunks),
+    c23,
+    &target,
+    true,
+    modeHash,
+    &mut declSess,
+    &pp.chunkPool,
+    &pp.embedPool,
+    &pp.idents,
+  )
+  run Testing.expect(rb.errorCount > 0 && hasParserDiag(&rb, DiagCode.ConstExprNonActiveUnionMember), "CE-4 non-active union member emits C0121")
+  return ()
+}
+
+effect fn checkM3ReplayAndDifferential(cwd: &[u8]) -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let basePath = run Path.fromBytes(cwd)
+  let probe = run Path.join(&basePath, "fixtures/replay/c-m3-decls.toml")
+  let scriptPath: &[u8] = if run FileSystem.exists(&probe) {
+    b"fixtures/replay/c-m3-decls.toml"
+  } else {
+    b"compiler/fixtures/replay/c-m3-decls.toml"
+  }
+  let budgetsPath: &[u8] = if run FileSystem.exists(&probe) {
+    b"fixtures/replay/budgets.toml"
+  } else {
+    b"compiler/fixtures/replay/budgets.toml"
+  }
+  let args = run argList(&[
+    b"--replay", scriptPath,
+    b"--budgets", budgetsPath,
+    b"--differential",
+  ])
+  let res = run CcDriver.runArgs(List<Bytes>.asSlice(&args), Target.forId(Id.Aarch64AppleDarwin), cwd)
+  run Testing.expect(res.status == 0, "M3 c-m3-decls replay + budgets + differential passes with 0 differences")
+  run Testing.expect(Bytes.length(&res.output) > 0, "M3 replay emitted counter & differential lines")
+  return ()
+}
+
+test effect fn cParserExpressionsConstEvalEmbed() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut clock = OsMonotonicClock.make()
+  run checkExpressionsConstEvalEmbedAndTypedTree()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn cParserLiveDeclCacheAndSoundness() -> ()
+  ! AssertionError<'static> | FileError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut clock = OsMonotonicClock.make()
+  run checkLiveDeclCacheAcrossUnitsAndSoundness()
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}
+
+test effect fn cParserM3ReplayAndDifferential() -> ()
+  ! AssertionError<'static> | FileError | HostInputError | OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let cwd = run NativeHostInput.workingDirectory() |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut fs = run MachineFileSystem.make() |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut clock = OsMonotonicClock.make()
+  run checkM3ReplayAndDifferential(Bytes.asSlice(&cwd))
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  return ()
+}

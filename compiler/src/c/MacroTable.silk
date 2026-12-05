@@ -1,0 +1,381 @@
+//! Preprocessor token chunks, shared macro definitions, and per-unit macro table (§4.0, §4.2).
+//!
+//! `MacroTable` maintains an O(1) `IdentId`-indexed active table, a dense list of currently
+//! defined macro IDs (for iterating the smaller side of the §4.2 bulk negative-lookup check),
+//! an order-independent 128-bit digest of the active macro table (for the §4.0 per-name fast
+//! path), and the `push_macro` / `pop_macro` stack.
+
+import c.Ident as Ident { IdentTable }
+import c.Loc { LineCol, LineDirectiveMark }
+import c.Token as Tok
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Sentinel meaning "macro is not defined".
+pub const UNDEF_ID: u32 = u32.MAX
+
+/// Compact preprocessing token used in macro replacement lists, expansion buffers, and shared
+/// immutable output chunks.
+pub struct PpToken {
+  pub kind: u8,
+  pub flags: u8,
+  pub pad: u16,
+  pub ident: u32,
+  pub textStart: u32,
+  pub textLen: u32,
+}
+
+impl Copy for PpToken {}
+
+/// Immutable output chunk produced by preprocessing one file inclusion (§4.2).
+/// Carries chunk-local `(line, col)` positions and `#line` marks so moving or replaying a chunk
+/// never invalidates its identity (§3.3, §4.0).
+pub struct TokenChunk {
+  pub tokens: List<PpToken>,
+  pub text: Bytes,
+  pub locs: List<LineCol>,
+  pub lineMarks: List<LineDirectiveMark>,
+  pub lineFileStrings: Bytes,
+}
+
+/// Shared pool of immutable `TokenChunk`s referenced by memo entries and unit output streams.
+pub struct ChunkPool {
+  pub chunks: List<TokenChunk>,
+}
+
+/// One macro definition with its unexpanded replacement list and canonical 128-bit digest (§4.2).
+pub struct MacroDef {
+  pub name: u32,
+  pub isFunctionLike: bool,
+  pub isVariadic: bool,
+  pub hasGnuNamedVararg: bool,
+  pub definedInSystemHeader: bool,
+  pub params: List<u32>,
+  pub body: List<PpToken>,
+  pub bodyText: Bytes,
+  pub digest: ContentHash,
+  /// Precomputed `macroBindingContribution(name, digest)` so `#define`/`#undef`/replay update
+  /// the order-independent macro table digest with a single XOR and zero SipHash work.
+  pub bindingContrib: ContentHash,
+}
+
+/// Shared append-only pool of `MacroDef` values referenced by `u32` definition IDs.
+pub struct MacroPool {
+  pub defs: List<MacroDef>,
+}
+
+/// One entry on the `push_macro` stack.
+pub struct PushEntry {
+  pub name: u32,
+  pub defId: u32,
+}
+
+impl Copy for PushEntry {}
+
+/// Per-unit active macro table with order-independent 128-bit digest (§4.0).
+pub struct MacroTable {
+  /// `IdentId -> defId` in `MacroPool`, or `UNDEF_ID` if undefined.
+  slots: List<u32>,
+  /// Dense list of currently defined `IdentId`s for O(|defined|) iteration.
+  pub definedNames: List<u32>,
+  /// `IdentId -> position in definedNames`, or `UNDEF_ID`.
+  definedPos: List<u32>,
+  /// Order-independent 128-bit XOR digest of all currently defined `(ident, def.digest)` pairs.
+  pub digestHigh: u64,
+  pub digestLow: u64,
+  /// Ordered stack of `push_macro` frames.
+  pub pushStack: List<PushEntry>,
+}
+
+/// Computes the 128-bit order-independent contribution of one `(ident, defDigest)` binding.
+pub fn macroBindingContribution(ident: u32, defDigest: ContentHash) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.appendWord(&mut stream, u32.toU64(ident), 4)
+  ContentHash.appendWord(&mut stream, defDigest.high, 8)
+  ContentHash.appendWord(&mut stream, defDigest.low, 8)
+  return ContentHash.finish(move stream)
+}
+
+/// Computes the canonical 128-bit digest of a macro definition (parameters + replacement list).
+pub fn computeMacroDigest(
+  isFunctionLike: bool,
+  isVariadic: bool,
+  hasGnuNamedVararg: bool,
+  params: &[u32],
+  body: &[PpToken],
+  bodyText: &[u8],
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  let mut header: u64 = 0
+  if isFunctionLike { header = u64.bitOr(header, 1) }
+  if isVariadic { header = u64.bitOr(header, 2) }
+  if hasGnuNamedVararg { header = u64.bitOr(header, 4) }
+  ContentHash.appendWord(&mut stream, header, 1)
+  ContentHash.appendWord(&mut stream, usize.toU64(params.length), 4)
+  let mut p = usize.ZERO
+  while p < params.length {
+    ContentHash.appendWord(&mut stream, u32.toU64(params[p]), 4)
+    p = p + usize.ONE
+  }
+  ContentHash.appendWord(&mut stream, usize.toU64(body.length), 4)
+  let mut i = usize.ZERO
+  while i < body.length {
+    let tok = body[i]
+    let spaceBit: u8 = if i > usize.ZERO && u8.bitAnd(tok.flags, Tok.FLAG_SPACE) != 0 { 1 } else { 0 }
+    ContentHash.appendByte(&mut stream, tok.kind)
+    ContentHash.appendByte(&mut stream, spaceBit)
+    if tok.kind == Tok.TK_IDENT {
+      ContentHash.appendWord(&mut stream, u32.toU64(tok.ident), 4)
+    } else {
+      let s = u32.toUsize(tok.textStart)
+      let len = u32.toUsize(tok.textLen)
+      ContentHash.appendWord(&mut stream, usize.toU64(len), 4)
+      ContentHash.append(&mut stream, Slice.view<u8>(bodyText, s, len))
+    }
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move stream)
+}
+
+/// Returns the byte spelling of a `PpToken` (from `idents` for `TK_IDENT`, or `text` otherwise).
+pub fn ppTokenBytes<'a>(tok: PpToken, text: &'a [u8], idents: &'a IdentTable) -> &'a [u8] {
+  if tok.kind == Tok.TK_IDENT && tok.ident != Ident.NONE {
+    return IdentTable.spelling(idents, tok.ident)
+  }
+  if tok.kind == Tok.TK_EMBED_RUN || tok.kind == Tok.TK_PLACEMARKER {
+    return b""
+  }
+  let s = u32.toUsize(tok.textStart)
+  let len = u32.toUsize(tok.textLen)
+  return Slice.view<u8>(text, s, len)
+}
+
+impl ChunkPool {
+  pub fn make() -> ChunkPool {
+    return ChunkPool {
+      chunks: List<TokenChunk>.make(),
+    }
+  }
+
+  pub effect fn add(self: &mut Self, tokens: List<PpToken>, text: Bytes) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = usize.toU32(List<TokenChunk>.length(&self.chunks))
+    run List<TokenChunk>.append(
+      &mut self.chunks,
+      TokenChunk {
+        tokens: move tokens,
+        text: move text,
+        locs: List<LineCol>.make(),
+        lineMarks: List<LineDirectiveMark>.make(),
+        lineFileStrings: Bytes.make(),
+      },
+    )
+    return id
+  }
+
+  pub effect fn addWithLocs(
+    self: &mut Self,
+    tokens: List<PpToken>,
+    text: Bytes,
+    locs: List<LineCol>,
+    lineMarks: List<LineDirectiveMark>,
+    lineFileStrings: Bytes,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = usize.toU32(List<TokenChunk>.length(&self.chunks))
+    run List<TokenChunk>.append(
+      &mut self.chunks,
+      TokenChunk {
+        tokens: move tokens,
+        text: move text,
+        locs: move locs,
+        lineMarks: move lineMarks,
+        lineFileStrings: move lineFileStrings,
+      },
+    )
+    return id
+  }
+}
+
+impl MacroPool {
+  pub fn make() -> MacroPool {
+    return MacroPool {
+      defs: List<MacroDef>.make(),
+    }
+  }
+
+  pub effect fn add(self: &mut Self, def: MacroDef) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let id = usize.toU32(List<MacroDef>.length(&self.defs))
+    run List<MacroDef>.append(&mut self.defs, move def)
+    return id
+  }
+}
+
+impl MacroTable {
+  pub fn make() -> MacroTable {
+    return MacroTable {
+      slots: List<u32>.make(),
+      definedNames: List<u32>.make(),
+      definedPos: List<u32>.make(),
+      digestHigh: 0,
+      digestLow: 0,
+      pushStack: List<PushEntry>.make(),
+    }
+  }
+
+  effect fn ensureSlot(self: &mut Self, ident: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = u32.toUsize(ident)
+    let cur = List<u32>.length(&self.slots)
+    if idx >= cur {
+      let need = idx + usize.ONE - cur
+      run List<u32>.appendRepeated(&mut self.slots, UNDEF_ID, need)
+      run List<u32>.appendRepeated(&mut self.definedPos, UNDEF_ID, need)
+    }
+    return ()
+  }
+
+  /// O(1) lookup of `ident`'s active definition ID, or `UNDEF_ID` if undefined.
+  pub fn get(self: &Self, ident: u32) -> u32 {
+    if ident == Ident.NONE {
+      return UNDEF_ID
+    }
+    let idx = u32.toUsize(ident)
+    if idx >= List<u32>.length(&self.slots) {
+      return UNDEF_ID
+    }
+    return List<u32>.get(&self.slots, idx)
+  }
+
+  /// O(1) test of whether `ident` is currently defined as a macro.
+  pub fn isDefined(self: &Self, ident: u32) -> bool {
+    return MacroTable.get(self, ident) != UNDEF_ID
+  }
+
+  /// Current order-independent 128-bit digest of the entire active macro table (§4.0).
+  pub fn digest(self: &Self) -> ContentHash {
+    return ContentHash { high: self.digestHigh, low: self.digestLow }
+  }
+
+  /// Number of currently defined macros.
+  pub fn definedCount(self: &Self) -> usize {
+    return List<u32>.length(&self.definedNames)
+  }
+
+  /// Defines (or redefines) `ident` to `defId` in `pool`, updating the order-independent digest.
+  pub effect fn define(self: &mut Self, ident: u32, defId: u32, pool: &MacroPool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run MacroTable.ensureSlot(&mut self.*, ident)
+    let idx = u32.toUsize(ident)
+    let oldId = List<u32>.get(&self.slots, idx)
+    if oldId == defId {
+      return ()
+    }
+    let defsSlice = List<MacroDef>.asSlice(&pool.defs)
+    if oldId != UNDEF_ID {
+      let oldContrib = defsSlice[u32.toUsize(oldId)].bindingContrib
+      self.digestHigh = u64.bitXor(self.digestHigh, oldContrib.high)
+      self.digestLow = u64.bitXor(self.digestLow, oldContrib.low)
+    } else {
+      let pos = usize.toU32(List<u32>.length(&self.definedNames))
+      run List<u32>.append(&mut self.definedNames, ident)
+      List<u32>.set(&mut self.definedPos, idx, pos)
+    }
+    let newContrib = defsSlice[u32.toUsize(defId)].bindingContrib
+    self.digestHigh = u64.bitXor(self.digestHigh, newContrib.high)
+    self.digestLow = u64.bitXor(self.digestLow, newContrib.low)
+    List<u32>.set(&mut self.slots, idx, defId)
+    return ()
+  }
+
+  /// Undefines `ident`, updating the dense `definedNames` list and order-independent digest.
+  pub fn undef(self: &mut Self, ident: u32, pool: &MacroPool) -> () {
+    if ident == Ident.NONE {
+      return ()
+    }
+    let idx = u32.toUsize(ident)
+    if idx >= List<u32>.length(&self.slots) {
+      return ()
+    }
+    let oldId = List<u32>.get(&self.slots, idx)
+    if oldId == UNDEF_ID {
+      return ()
+    }
+    let defsSlice = List<MacroDef>.asSlice(&pool.defs)
+    let oldContrib = defsSlice[u32.toUsize(oldId)].bindingContrib
+    self.digestHigh = u64.bitXor(self.digestHigh, oldContrib.high)
+    self.digestLow = u64.bitXor(self.digestLow, oldContrib.low)
+    List<u32>.set(&mut self.slots, idx, UNDEF_ID)
+
+    let pos = u32.toUsize(List<u32>.get(&self.definedPos, idx))
+    let lastIdx = List<u32>.length(&self.definedNames) - usize.ONE
+    if pos != lastIdx {
+      let movedIdent = List<u32>.get(&self.definedNames, lastIdx)
+      List<u32>.set(&mut self.definedNames, pos, movedIdent)
+      List<u32>.set(&mut self.definedPos, u32.toUsize(movedIdent), usize.toU32(pos))
+    }
+    drop List<u32>.pop(&mut self.definedNames)
+    List<u32>.set(&mut self.definedPos, idx, UNDEF_ID)
+    return ()
+  }
+
+  /// Pushes the current state of `ident` onto the `push_macro` stack.
+  pub effect fn pushMacro(self: &mut Self, ident: u32) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let cur = MacroTable.get(&self.*, ident)
+    run List<PushEntry>.append(&mut self.pushStack, PushEntry { name: ident, defId: cur })
+    return ()
+  }
+
+  /// Finds the top `push_macro` entry for `ident` without popping; returns `usize.MAX` if none.
+  pub fn peekPushIndex(self: &Self, ident: u32) -> usize {
+    let mut i = List<PushEntry>.length(&self.pushStack)
+    while i > usize.ZERO {
+      i = i - usize.ONE
+      if List<PushEntry>.get(&self.pushStack, i).name == ident {
+        return i
+      }
+    }
+    return usize.MAX
+  }
+
+  /// Pops the most recent `push_macro` entry for `ident` and restores its macro binding.
+  pub effect fn popMacro(self: &mut Self, ident: u32, pool: &MacroPool) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let idx = MacroTable.peekPushIndex(&self.*, ident)
+    if idx == usize.MAX {
+      return false
+    }
+    let entry = List<PushEntry>.get(&self.pushStack, idx)
+    let n = List<PushEntry>.length(&self.pushStack)
+    let mut k = idx
+    while k + usize.ONE < n {
+      let next = List<PushEntry>.get(&self.pushStack, k + usize.ONE)
+      List<PushEntry>.set(&mut self.pushStack, k, next)
+      k = k + usize.ONE
+    }
+    drop List<PushEntry>.pop(&mut self.pushStack)
+    if entry.defId == UNDEF_ID {
+      MacroTable.undef(&mut self.*, ident, pool)
+    } else {
+      run MacroTable.define(&mut self.*, ident, entry.defId, pool)
+    }
+    return true
+  }
+}

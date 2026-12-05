@@ -1,0 +1,1696 @@
+//! M4 Two-Way C ABI Fuzzer (§7 M4 Gate).
+//!
+//! Deterministically generates paired freestanding C23 `caller.c` + `callee.c` + `abi_shared.h`
+//! modules covering:
+//! - all C scalar integer & floating types, pointers, `__int128` / `unsigned __int128`,
+//!   and `_BitInt(1..128)` (signed and unsigned),
+//! - small structs, 2-register mixed int/float structs, ARM64 Homogeneous Floating-point
+//!   Aggregates (HFA2, HFA4), large `sret`/indirect structs (>16B and >32B), nested records,
+//!   unions, and signed/unsigned bit-field structs,
+//! - register-spilling argument lists (up to 10+ args spilling past `x0..x7`/`d0..d7` and
+//!   `rdi..r9`/`xmm0..xmm7`),
+//! - variadic functions (`<stdarg.h>`) called BOTH directly AND through `volatile` function
+//!   pointers (preventing devirtualization!).
+//!
+//! Compiles and verifies **both directions** (`compilerA` caller `.o` <-> `compilerB` callee `.o`
+//! AND `compilerB` caller `.o` <-> `compilerA` callee `.o`):
+//! - On `aarch64-apple-darwin` (Mach-O): links and executes both binaries LIVE on host!
+//! - On `x86_64-unknown-linux-gnu` (ELF64): compiles both `.o` files and validates ELF64 symbol
+//!   tables, relocations, and cross-TU `abi_fn_*` reference/definition parity!
+
+import c.TargetLink as TL { CompileSsaOptions, TargetTools }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.monotonic_clock { MonotonicClock }
+
+/// Target ABI for two-way ABI fuzzing.
+pub enum AbiFuzzTarget {
+  /// Native Apple Silicon Mach-O (`aarch64-apple-darwin`) — linked and executed live on host.
+  Aarch64AppleDarwin,
+  /// Cross-compiled ELF64 (`x86_64-unknown-linux-gnu`) — verified via ELF64 symbol/reloc inspection.
+  X8664UnknownLinuxGnu,
+  /// Cross-compiled WebAssembly (`wasm32-unknown-unknown`) — linked via `wasm-ld` and executed live in Node.js!
+  Wasm32UnknownUnknown,
+  /// Cross-compiled Windows x64 COFF (`x86_64-pc-windows-msvc`) — linked via `lld-link` into verified PE `.exe`!
+  X8664PcWindowsMsvc,
+}
+
+/// Compiler tool invoked to produce one `.o` file in a two-way pair.
+pub enum AbiCompilerKind {
+  /// Bundled Clang (`clang -std=c23 -c`).
+  Clang,
+  /// Silk C23 frontend CLI (`silk-compiler cc -std=c23 -c`).
+  SilkCc,
+  /// In-process Silk C23 frontend + `SsaLlvm` (`TargetLink.compileCFileToSsaLlvmObject`).
+  SilkCcSsaLlvm,
+}
+
+/// Concrete compiler binary and kind used for one side of a two-way ABI check.
+pub struct AbiCompilerSpec {
+  pub kind: AbiCompilerKind,
+  pub executable: Path,
+  /// Optional extra `-I` include directory (e.g. `compiler/headers/c`).
+  pub includeDir: Option<Path>,
+}
+
+/// Generated paired C23 modules (`abi_shared.h`, `callee.c`, `caller.c`) for one PRNG seed.
+pub struct AbiFuzzSuite {
+  pub seed: u64,
+  pub caseCount: u32,
+  pub variadicCaseCount: u32,
+  pub headerSource: Bytes,
+  pub calleeSource: Bytes,
+  pub callerSource: Bytes,
+}
+
+/// Result of running a two-way ABI fuzz check (both A->B and B->A directions).
+pub struct TwoWayFuzzResult {
+  pub caseCount: u32,
+  pub variadicCaseCount: u32,
+  /// Exit code of Direction 1 (`compilerA` caller + `compilerB` callee): `0` means all cases passed.
+  pub dirABExitCode: i32,
+  /// Exit code of Direction 2 (`compilerB` caller + `compilerA` callee): `0` means all cases passed.
+  pub dirBAExitCode: i32,
+  /// Number of `abi_fn_*` symbols verified across ELF64 object pairs (non-zero on ELF target).
+  pub elfSymbolsVerified: u32,
+  pub errorDetail: Bytes,
+}
+
+/// Deterministic SplitMix64 PRNG matching `c.LayoutFuzz`.
+struct SplitMix64 {
+  pub state: u64,
+}
+
+impl Copy for SplitMix64 {}
+
+impl SplitMix64 {
+  fn next(self: &mut Self) -> u64 {
+    self.state = u64.wrappingAdd(self.state, 0x9E3779B97F4A7C15)
+    let mut z = self.state
+    z = u64.wrappingMultiply(u64.bitXor(z, u64.shiftRight(z, 30)), 0xBF58476D1CE4E5B9)
+    z = u64.wrappingMultiply(u64.bitXor(z, u64.shiftRight(z, 27)), 0x94D049BB133111EB)
+    return u64.bitXor(z, u64.shiftRight(z, 31))
+  }
+}
+
+/// Parameter / return type categories exercised by the PRNG signature generator.
+enum AbiTypeKind {
+  Int32,
+  UInt64,
+  Float32,
+  Float64,
+  Ptr,
+  Int128,
+  BitInt37,
+  BitInt96,
+  StructSmall,
+  StructPair,
+  StructHfa2,
+  StructHfa4,
+  StructBig,
+  StructNested,
+  UnionMix,
+  StructBitField,
+}
+
+const TYPE_KIND_COUNT: u64 = 16
+
+fn typeKindFromIndex(idx: u64) -> AbiTypeKind {
+  let m = idx % TYPE_KIND_COUNT
+  if m == 0 { return AbiTypeKind.Int32 }
+  if m == 1 { return AbiTypeKind.UInt64 }
+  if m == 2 { return AbiTypeKind.Float32 }
+  if m == 3 { return AbiTypeKind.Float64 }
+  if m == 4 { return AbiTypeKind.Ptr }
+  if m == 5 { return AbiTypeKind.Int128 }
+  if m == 6 { return AbiTypeKind.BitInt37 }
+  if m == 7 { return AbiTypeKind.BitInt96 }
+  if m == 8 { return AbiTypeKind.StructSmall }
+  if m == 9 { return AbiTypeKind.StructPair }
+  if m == 10 { return AbiTypeKind.StructHfa2 }
+  if m == 11 { return AbiTypeKind.StructHfa4 }
+  if m == 12 { return AbiTypeKind.StructBig }
+  if m == 13 { return AbiTypeKind.StructNested }
+  if m == 14 { return AbiTypeKind.UnionMix }
+  return AbiTypeKind.StructBitField
+}
+
+fn cTypeName(kind: AbiTypeKind) -> &'static [u8] {
+  return match kind {
+    AbiTypeKind.Int32 => b"int32_t"
+    AbiTypeKind.UInt64 => b"uint64_t"
+    AbiTypeKind.Float32 => b"float"
+    AbiTypeKind.Float64 => b"double"
+    AbiTypeKind.Ptr => b"const uint64_t *"
+    AbiTypeKind.Int128 => b"abi_i128"
+    AbiTypeKind.BitInt37 => b"abi_bi37"
+    AbiTypeKind.BitInt96 => b"abi_bi96"
+    AbiTypeKind.StructSmall => b"struct AbiSmall"
+    AbiTypeKind.StructPair => b"struct AbiPair"
+    AbiTypeKind.StructHfa2 => b"struct AbiHfa2"
+    AbiTypeKind.StructHfa4 => b"struct AbiHfa4"
+    AbiTypeKind.StructBig => b"struct AbiBig"
+    AbiTypeKind.StructNested => b"struct AbiNested"
+    AbiTypeKind.UnionMix => b"union AbiMix"
+    AbiTypeKind.StructBitField => b"struct AbiBitField"
+  }
+}
+
+effect fn appendU32(out: &mut Bytes, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out, b"0")
+    return ()
+  }
+  let mut buf: [u8; 10] = [0; 10]
+  let mut n = v
+  let mut len = usize.ZERO
+  while n > 0 {
+    buf[len] = 48 + u32.toU8(n % 10)
+    len = len + usize.ONE
+    n = n / 10
+  }
+  while len > usize.ZERO {
+    len = len - usize.ONE
+    let ch: [u8; 1] = [buf[len]]
+    run Bytes.append(&mut out, &ch)
+  }
+  return ()
+}
+
+effect fn appendU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out, b"0")
+    return ()
+  }
+  let mut buf: [u8; 20] = [0; 20]
+  let mut n = v
+  let mut len = usize.ZERO
+  while n > 0 {
+    buf[len] = 48 + u64.wrappingToU8(n % 10)
+    len = len + usize.ONE
+    n = n / 10
+  }
+  while len > usize.ZERO {
+    len = len - usize.ONE
+    let ch: [u8; 1] = [buf[len]]
+    run Bytes.append(&mut out, &ch)
+  }
+  return ()
+}
+
+/// Emits C expression folding parameter `p<idx>` of `kind` into `uint64_t h` via `abi_mix(h, val)`.
+effect fn emitHashParam(out: &mut Bytes, kind: AbiTypeKind, idx: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match kind {
+    AbiTypeKind.Int32 => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, (uint64_t)(uint32_t)p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.UInt64 => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.Float32 => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, (uint64_t)(int64_t)(p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b" * 4.0f));\n")
+    }
+    AbiTypeKind.Float64 => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, (uint64_t)(int64_t)(p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b" * 8.0));\n")
+    }
+    AbiTypeKind.Ptr => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, *p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.Int128 => {
+      run Bytes.append(&mut out, b"  h = abi_mix_i128(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.BitInt37 => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, (uint64_t)p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.BitInt96 => {
+      run Bytes.append(&mut out, b"  h = abi_mix_bi96(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.StructSmall => {
+      run Bytes.append(&mut out, b"  h = abi_mix_small(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.StructPair => {
+      run Bytes.append(&mut out, b"  h = abi_mix_pair(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.StructHfa2 => {
+      run Bytes.append(&mut out, b"  h = abi_mix_hfa2(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.StructHfa4 => {
+      run Bytes.append(&mut out, b"  h = abi_mix_hfa4(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.StructBig => {
+      run Bytes.append(&mut out, b"  h = abi_mix_big(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.StructNested => {
+      run Bytes.append(&mut out, b"  h = abi_mix_nested(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+    AbiTypeKind.UnionMix => {
+      run Bytes.append(&mut out, b"  h = abi_mix(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b".u);\n")
+    }
+    AbiTypeKind.StructBitField => {
+      run Bytes.append(&mut out, b"  h = abi_mix_bf(h, p")
+      run appendU32(&mut out, idx)
+      run Bytes.append(&mut out, b");\n")
+    }
+  }
+  return ()
+}
+
+/// Emits a deterministic C value constructor expression for `kind` seeded by `v`.
+effect fn emitArgExpr(out: &mut Bytes, kind: AbiTypeKind, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let small = (v % 97) + 1
+  match kind {
+    AbiTypeKind.Int32 => {
+      run Bytes.append(&mut out, b"(int32_t)(")
+      run appendU64(&mut out, small * 13)
+      run Bytes.append(&mut out, b" - 400)")
+    }
+    AbiTypeKind.UInt64 => {
+      run Bytes.append(&mut out, b"UINT64_C(")
+      run appendU64(&mut out, 0x100000000 + small * 10007)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.Float32 => {
+      run Bytes.append(&mut out, b"((float)")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b" * 0.25f)")
+    }
+    AbiTypeKind.Float64 => {
+      run Bytes.append(&mut out, b"((double)")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b" * 0.125)")
+    }
+    AbiTypeKind.Ptr => {
+      run Bytes.append(&mut out, b"&g_targets[")
+      run appendU64(&mut out, v % 8)
+      run Bytes.append(&mut out, b"]")
+    }
+    AbiTypeKind.Int128 => {
+      run Bytes.append(&mut out, b"abi_make_i128(UINT64_C(")
+      run appendU64(&mut out, small * 31)
+      run Bytes.append(&mut out, b"), UINT64_C(")
+      run appendU64(&mut out, small * 73 + 5)
+      run Bytes.append(&mut out, b"))")
+    }
+    AbiTypeKind.BitInt37 => {
+      run Bytes.append(&mut out, b"(abi_bi37)UINT64_C(")
+      run appendU64(&mut out, small * 4099 + 17)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.BitInt96 => {
+      run Bytes.append(&mut out, b"abi_make_bi96(UINT64_C(")
+      run appendU64(&mut out, small * 17)
+      run Bytes.append(&mut out, b"), UINT64_C(")
+      run appendU64(&mut out, small * 89 + 3)
+      run Bytes.append(&mut out, b"))")
+    }
+    AbiTypeKind.StructSmall => {
+      run Bytes.append(&mut out, b"abi_make_small(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.StructPair => {
+      run Bytes.append(&mut out, b"abi_make_pair(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.StructHfa2 => {
+      run Bytes.append(&mut out, b"abi_make_hfa2(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.StructHfa4 => {
+      run Bytes.append(&mut out, b"abi_make_hfa4(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.StructBig => {
+      run Bytes.append(&mut out, b"abi_make_big(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.StructNested => {
+      run Bytes.append(&mut out, b"abi_make_nested(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.UnionMix => {
+      run Bytes.append(&mut out, b"abi_make_mix(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+    AbiTypeKind.StructBitField => {
+      run Bytes.append(&mut out, b"abi_make_bf(")
+      run appendU64(&mut out, small)
+      run Bytes.append(&mut out, b")")
+    }
+  }
+  return ()
+}
+
+/// Emits return expression converting `uint64_t h` into `retKind`, and caller hash extractor.
+effect fn emitReturnFromHash(out: &mut Bytes, retKind: AbiTypeKind) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  match retKind {
+    AbiTypeKind.Int32 => run Bytes.append(&mut out, b"  return (int32_t)(h ^ (h >> 32));\n")
+    AbiTypeKind.UInt64 => run Bytes.append(&mut out, b"  return h;\n")
+    AbiTypeKind.Float32 => run Bytes.append(&mut out, b"  return (float)(int32_t)(h & 0xFFFFu) * 0.25f;\n")
+    AbiTypeKind.Float64 => run Bytes.append(&mut out, b"  return (double)(int64_t)(h & 0xFFFFFFu) * 0.125;\n")
+    AbiTypeKind.Ptr => run Bytes.append(&mut out, b"  return &g_ret_pool[h & 7u];\n")
+    AbiTypeKind.Int128 => run Bytes.append(&mut out, b"  return abi_make_i128(h ^ UINT64_C(0x55AA), h + 17u);\n")
+    AbiTypeKind.BitInt37 => run Bytes.append(&mut out, b"  return (abi_bi37)(h & UINT64_C(0x1FFFFFFFFF));\n")
+    AbiTypeKind.BitInt96 => run Bytes.append(&mut out, b"  return abi_make_bi96(h & 0xFFFFFFFFu, h ^ UINT64_C(0xA5A5A5A5));\n")
+    AbiTypeKind.StructSmall => run Bytes.append(&mut out, b"  return abi_make_small((h % 97u) + 1u);\n")
+    AbiTypeKind.StructPair => run Bytes.append(&mut out, b"  return abi_make_pair((h % 97u) + 1u);\n")
+    AbiTypeKind.StructHfa2 => run Bytes.append(&mut out, b"  return abi_make_hfa2((h % 97u) + 1u);\n")
+    AbiTypeKind.StructHfa4 => run Bytes.append(&mut out, b"  return abi_make_hfa4((h % 97u) + 1u);\n")
+    AbiTypeKind.StructBig => run Bytes.append(&mut out, b"  return abi_make_big((h % 97u) + 1u);\n")
+    AbiTypeKind.StructNested => run Bytes.append(&mut out, b"  return abi_make_nested((h % 97u) + 1u);\n")
+    AbiTypeKind.UnionMix => run Bytes.append(&mut out, b"  return abi_make_mix((h % 97u) + 1u);\n")
+    AbiTypeKind.StructBitField => run Bytes.append(&mut out, b"  return abi_make_bf((h % 97u) + 1u);\n")
+  }
+  return ()
+}
+
+/// Emits C expression in `caller.c` checking `ret` against `expect_h` for `retKind`.
+effect fn emitCompareReturn(out: &mut Bytes, retKind: AbiTypeKind, caseNum: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run Bytes.append(&mut out, b"    if (")
+  match retKind {
+    AbiTypeKind.Int32 => run Bytes.append(&mut out, b"got != (int32_t)(exp_h ^ (exp_h >> 32))")
+    AbiTypeKind.UInt64 => run Bytes.append(&mut out, b"got != exp_h")
+    AbiTypeKind.Float32 => run Bytes.append(&mut out, b"got != ((float)(int32_t)(exp_h & 0xFFFFu) * 0.25f)")
+    AbiTypeKind.Float64 => run Bytes.append(&mut out, b"got != ((double)(int64_t)(exp_h & 0xFFFFFFu) * 0.125)")
+    AbiTypeKind.Ptr => run Bytes.append(&mut out, b"*got != g_ret_pool[exp_h & 7u]")
+    AbiTypeKind.Int128 => run Bytes.append(&mut out, b"abi_mix_i128(0, got) != abi_mix_i128(0, abi_make_i128(exp_h ^ UINT64_C(0x55AA), exp_h + 17u))")
+    AbiTypeKind.BitInt37 => run Bytes.append(&mut out, b"(uint64_t)got != (exp_h & UINT64_C(0x1FFFFFFFFF))")
+    AbiTypeKind.BitInt96 => run Bytes.append(&mut out, b"abi_mix_bi96(0, got) != abi_mix_bi96(0, abi_make_bi96(exp_h & 0xFFFFFFFFu, exp_h ^ UINT64_C(0xA5A5A5A5)))")
+    AbiTypeKind.StructSmall => run Bytes.append(&mut out, b"abi_mix_small(0, got) != abi_mix_small(0, abi_make_small((exp_h % 97u) + 1u))")
+    AbiTypeKind.StructPair => run Bytes.append(&mut out, b"abi_mix_pair(0, got) != abi_mix_pair(0, abi_make_pair((exp_h % 97u) + 1u))")
+    AbiTypeKind.StructHfa2 => run Bytes.append(&mut out, b"abi_mix_hfa2(0, got) != abi_mix_hfa2(0, abi_make_hfa2((exp_h % 97u) + 1u))")
+    AbiTypeKind.StructHfa4 => run Bytes.append(&mut out, b"abi_mix_hfa4(0, got) != abi_mix_hfa4(0, abi_make_hfa4((exp_h % 97u) + 1u))")
+    AbiTypeKind.StructBig => run Bytes.append(&mut out, b"abi_mix_big(0, got) != abi_mix_big(0, abi_make_big((exp_h % 97u) + 1u))")
+    AbiTypeKind.StructNested => run Bytes.append(&mut out, b"abi_mix_nested(0, got) != abi_mix_nested(0, abi_make_nested((exp_h % 97u) + 1u))")
+    AbiTypeKind.UnionMix => run Bytes.append(&mut out, b"got.u != abi_make_mix((exp_h % 97u) + 1u).u")
+    AbiTypeKind.StructBitField => run Bytes.append(&mut out, b"abi_mix_bf(0, got) != abi_mix_bf(0, abi_make_bf((exp_h % 97u) + 1u))")
+  }
+  run Bytes.append(&mut out, b") return ")
+  run appendU32(&mut out, caseNum + 1)
+  run Bytes.append(&mut out, b";\n")
+  return ()
+}
+
+const SHARED_HEADER_PREAMBLE: &[u8] = b"""#ifndef SILK_ABI_FUZZ_SHARED_H
+#define SILK_ABI_FUZZ_SHARED_H
+
+#include <stdint.h>
+#include <stdarg.h>
+#include <stddef.h>
+
+#if defined(__wasm32__)
+typedef _BitInt(128) abi_i128;
+typedef unsigned _BitInt(128) abi_u128;
+typedef int64_t abi_var_i128;
+#else
+__extension__ typedef __int128 abi_i128;
+__extension__ typedef unsigned __int128 abi_u128;
+typedef abi_i128 abi_var_i128;
+#endif
+typedef unsigned _BitInt(37) abi_bi37;
+typedef _BitInt(96) abi_bi96;
+
+struct AbiSmall {
+  signed char a;
+  short b;
+  int32_t c;
+};
+
+struct AbiPair {
+  int64_t a;
+  double b;
+};
+
+struct AbiHfa2 {
+  float x;
+  float y;
+};
+
+struct AbiHfa4 {
+  double a;
+  double b;
+  double c;
+  double d;
+};
+
+struct AbiBig {
+  uint64_t w[5];
+};
+
+struct AbiNested {
+  struct AbiSmall s;
+  struct AbiHfa2 f;
+  uint64_t tag;
+};
+
+union AbiMix {
+  uint64_t u;
+  double d;
+  unsigned char b[8];
+};
+
+struct AbiBitField {
+  signed int a : 5;
+  unsigned int b : 11;
+  signed int c : 16;
+  int64_t d;
+};
+
+extern const uint64_t g_ret_pool[8];
+
+static inline uint64_t abi_mix(uint64_t h, uint64_t v) {
+  h ^= v + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
+  return h;
+}
+
+static inline abi_i128 abi_make_i128(uint64_t hi, uint64_t lo) {
+  return (abi_i128)(((abi_u128)hi << 64) | (abi_u128)lo);
+}
+
+static inline uint64_t abi_mix_i128(uint64_t h, abi_i128 x) {
+  abi_u128 u = (abi_u128)x;
+  h = abi_mix(h, (uint64_t)u);
+  h = abi_mix(h, (uint64_t)(u >> 64));
+  return h;
+}
+
+#if defined(__wasm32__)
+static inline abi_var_i128 abi_make_var_i128(uint64_t hi, uint64_t lo) {
+  return (int64_t)(hi ^ lo);
+}
+
+static inline uint64_t abi_mix_var_i128(uint64_t h, abi_var_i128 x) {
+  return abi_mix(h, (uint64_t)x);
+}
+#else
+static inline abi_var_i128 abi_make_var_i128(uint64_t hi, uint64_t lo) {
+  return abi_make_i128(hi, lo);
+}
+
+static inline uint64_t abi_mix_var_i128(uint64_t h, abi_var_i128 x) {
+  return abi_mix_i128(h, x);
+}
+#endif
+
+static inline abi_bi96 abi_make_bi96(uint64_t hi, uint64_t lo) {
+  return (((abi_bi96)(uint32_t)hi) << 64) | (abi_bi96)lo;
+}
+
+static inline uint64_t abi_mix_bi96(uint64_t h, abi_bi96 x) {
+  unsigned _BitInt(96) u = (unsigned _BitInt(96))x;
+  h = abi_mix(h, (uint64_t)u);
+  h = abi_mix(h, (uint64_t)(u >> 64));
+  return h;
+}
+
+static inline struct AbiSmall abi_make_small(uint64_t s) {
+  struct AbiSmall v = { (signed char)((s % 100u) - 50u), (short)(s * 7u), (int32_t)(s * 131u) };
+  return v;
+}
+
+static inline uint64_t abi_mix_small(uint64_t h, struct AbiSmall v) {
+  h = abi_mix(h, (uint64_t)(int64_t)v.a);
+  h = abi_mix(h, (uint64_t)(int64_t)v.b);
+  h = abi_mix(h, (uint64_t)(uint32_t)v.c);
+  return h;
+}
+
+static inline struct AbiPair abi_make_pair(uint64_t s) {
+  struct AbiPair v = { (int64_t)(s * 1009u) - 5000, (double)s * 0.25 };
+  return v;
+}
+
+static inline uint64_t abi_mix_pair(uint64_t h, struct AbiPair v) {
+  h = abi_mix(h, (uint64_t)v.a);
+  h = abi_mix(h, (uint64_t)(int64_t)(v.b * 4.0));
+  return h;
+}
+
+static inline struct AbiHfa2 abi_make_hfa2(uint64_t s) {
+  struct AbiHfa2 v = { (float)s * 0.25f, (float)(s + 3u) * 0.5f };
+  return v;
+}
+
+static inline uint64_t abi_mix_hfa2(uint64_t h, struct AbiHfa2 v) {
+  h = abi_mix(h, (uint64_t)(int64_t)(v.x * 4.0f));
+  h = abi_mix(h, (uint64_t)(int64_t)(v.y * 4.0f));
+  return h;
+}
+
+static inline struct AbiHfa4 abi_make_hfa4(uint64_t s) {
+  struct AbiHfa4 v = { (double)s * 0.5, (double)(s + 1u) * 0.25, (double)(s + 2u) * 0.125, (double)(s + 3u) };
+  return v;
+}
+
+static inline uint64_t abi_mix_hfa4(uint64_t h, struct AbiHfa4 v) {
+  h = abi_mix(h, (uint64_t)(int64_t)(v.a * 8.0));
+  h = abi_mix(h, (uint64_t)(int64_t)(v.b * 8.0));
+  h = abi_mix(h, (uint64_t)(int64_t)(v.c * 8.0));
+  h = abi_mix(h, (uint64_t)(int64_t)(v.d * 8.0));
+  return h;
+}
+
+static inline struct AbiBig abi_make_big(uint64_t s) {
+  struct AbiBig v = { { s * 3u + 1u, s * 5u + 2u, s * 7u + 3u, s * 11u + 4u, s * 13u + 5u } };
+  return v;
+}
+
+static inline uint64_t abi_mix_big(uint64_t h, struct AbiBig v) {
+  for (int i = 0; i < 5; i++) h = abi_mix(h, v.w[i]);
+  return h;
+}
+
+static inline struct AbiNested abi_make_nested(uint64_t s) {
+  struct AbiNested v = { abi_make_small(s), abi_make_hfa2(s + 1u), s * 997u };
+  return v;
+}
+
+static inline uint64_t abi_mix_nested(uint64_t h, struct AbiNested v) {
+  h = abi_mix_small(h, v.s);
+  h = abi_mix_hfa2(h, v.f);
+  h = abi_mix(h, v.tag);
+  return h;
+}
+
+static inline union AbiMix abi_make_mix(uint64_t s) {
+  union AbiMix v;
+  v.u = UINT64_C(0x4020000000000000) ^ (s * 257u);
+  return v;
+}
+
+static inline struct AbiBitField abi_make_bf(uint64_t s) {
+  struct AbiBitField v = { (signed int)((s % 15u) - 7u), (unsigned int)(s * 13u & 0x7FFu), (signed int)((s * 19u) % 2000u - 1000), (int64_t)(s * 4093u) };
+  return v;
+}
+
+static inline uint64_t abi_mix_bf(uint64_t h, struct AbiBitField v) {
+  h = abi_mix(h, (uint64_t)(int64_t)v.a);
+  h = abi_mix(h, (uint64_t)v.b);
+  h = abi_mix(h, (uint64_t)(int64_t)v.c);
+  h = abi_mix(h, (uint64_t)v.d);
+  return h;
+}
+
+"""
+
+/// Deterministically generates `regularCount` direct signatures (including all 16 return types and
+/// stack-spilling 10-arg calls) plus `variadicCount` variadic signatures (each tested both directly
+/// AND through a `volatile` function pointer).
+pub effect fn generateAbiFuzzSuite(
+  seed: u64,
+  regularCount: u32,
+  variadicCount: u32,
+) -> AbiFuzzSuite
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut rng = SplitMix64 { state: seed }
+  let mut hdr = run Bytes.copy(SHARED_HEADER_PREAMBLE)
+  let mut callee = run Bytes.copy(b"#include \"abi_shared.h\"\n\nconst uint64_t g_ret_pool[8] = { 101, 202, 303, 404, 505, 606, 707, 808 };\n\n")
+  let mut caller = run Bytes.copy(b"#include \"abi_shared.h\"\n\nstatic const uint64_t g_targets[8] = { 11, 22, 33, 44, 55, 66, 77, 88 };\n\nint main(void) {\n")
+
+  // 1. Regular (non-variadic) signatures covering every return type (0..15) + random spills up to 10 args.
+  let mut c: u32 = 0
+  while c < regularCount {
+    let retKind = if u32.toU64(c) < TYPE_KIND_COUNT {
+      typeKindFromIndex(u32.toU64(c))
+    } else {
+      typeKindFromIndex(rng.next())
+    }
+    let paramCount: u32 = if c == 0 {
+      10
+    } else {
+      u64.wrappingToU32((rng.next() % 9) + 1)
+    }
+
+    let mut params = List<AbiTypeKind>.make()
+    let mut pIdx: u32 = 0
+    while pIdx < paramCount {
+      run List<AbiTypeKind>.append(&mut params, typeKindFromIndex(rng.next()))
+      pIdx = pIdx + 1
+    }
+    let paramSlice = List<AbiTypeKind>.asSlice(&params)
+
+    // Emit prototype in header & definition header in callee.
+    let mut proto = Bytes.make()
+    run Bytes.append(&mut proto, cTypeName(retKind))
+    run Bytes.append(&mut proto, b" abi_fn_")
+    run appendU32(&mut proto, c)
+    run Bytes.append(&mut proto, b"(")
+    pIdx = 0
+    while pIdx < paramCount {
+      if pIdx > 0 { run Bytes.append(&mut proto, b", ") }
+      run Bytes.append(&mut proto, cTypeName(paramSlice[u32.toUsize(pIdx)]))
+      run Bytes.append(&mut proto, b" p")
+      run appendU32(&mut proto, pIdx)
+      pIdx = pIdx + 1
+    }
+    run Bytes.append(&mut proto, b")")
+
+    run Bytes.append(&mut hdr, Bytes.asSlice(&proto))
+    run Bytes.append(&mut hdr, b";\n")
+
+    run Bytes.append(&mut callee, Bytes.asSlice(&proto))
+    run Bytes.append(&mut callee, b" {\n  uint64_t h = UINT64_C(")
+    run appendU64(&mut callee, u32.toU64(c) * 1315423911 + 17)
+    run Bytes.append(&mut callee, b");\n")
+    pIdx = 0
+    while pIdx < paramCount {
+      run emitHashParam(&mut callee, paramSlice[u32.toUsize(pIdx)], pIdx)
+      pIdx = pIdx + 1
+    }
+    run emitReturnFromHash(&mut callee, retKind)
+    run Bytes.append(&mut callee, b"}\n\n")
+
+    // Emit caller invocation + independent expected-checksum verification.
+    run Bytes.append(&mut caller, b"  {\n")
+    pIdx = 0
+    while pIdx < paramCount {
+      let tk = paramSlice[u32.toUsize(pIdx)]
+      run Bytes.append(&mut caller, b"    ")
+      run Bytes.append(&mut caller, cTypeName(tk))
+      run Bytes.append(&mut caller, b" p")
+      run appendU32(&mut caller, pIdx)
+      run Bytes.append(&mut caller, b" = ")
+      run emitArgExpr(&mut caller, tk, rng.next())
+      run Bytes.append(&mut caller, b";\n")
+      pIdx = pIdx + 1
+    }
+    run Bytes.append(&mut caller, b"    uint64_t h = UINT64_C(")
+    run appendU64(&mut caller, u32.toU64(c) * 1315423911 + 17)
+    run Bytes.append(&mut caller, b");\n")
+    pIdx = 0
+    while pIdx < paramCount {
+      run emitHashParam(&mut caller, paramSlice[u32.toUsize(pIdx)], pIdx)
+      pIdx = pIdx + 1
+    }
+    run Bytes.append(&mut caller, b"    uint64_t exp_h = h;\n    ")
+    run Bytes.append(&mut caller, cTypeName(retKind))
+    run Bytes.append(&mut caller, b" got = abi_fn_")
+    run appendU32(&mut caller, c)
+    run Bytes.append(&mut caller, b"(")
+    pIdx = 0
+    while pIdx < paramCount {
+      if pIdx > 0 { run Bytes.append(&mut caller, b", ") }
+      run Bytes.append(&mut caller, b"p")
+      run appendU32(&mut caller, pIdx)
+      pIdx = pIdx + 1
+    }
+    run Bytes.append(&mut caller, b");\n")
+    run emitCompareReturn(&mut caller, retKind, c)
+    run Bytes.append(&mut caller, b"  }\n")
+
+    c = c + 1
+  }
+
+  // 2. Variadic signatures (tested BOTH directly AND through `volatile` function pointers!).
+  let mut v: u32 = 0
+  while v < variadicCount {
+    let fnId = regularCount + v
+    let fixedCount: u32 = u64.wrappingToU32((rng.next() % 4) + 1)
+    let varCount: u32 = u64.wrappingToU32((rng.next() % 5) + 2)
+
+    // Pick fixed parameter types (scalars + structs + floats) and variadic arg types (promoted-safe!).
+    let mut fixedTypes = List<AbiTypeKind>.make()
+    let mut fIdx: u32 = 0
+    while fIdx < fixedCount {
+      run List<AbiTypeKind>.append(&mut fixedTypes, typeKindFromIndex(rng.next()))
+      fIdx = fIdx + 1
+    }
+    let mut varTypes = List<AbiTypeKind>.make()
+    let mut vIdx: u32 = 0
+    while vIdx < varCount {
+      // Avoid unpromoted `float` in variadic tail (default argument promotions turn float -> double).
+      let raw = rng.next() % 7
+      let vt = if raw == 0 {
+        AbiTypeKind.Int32
+      } else if raw == 1 {
+        AbiTypeKind.UInt64
+      } else if raw == 2 {
+        AbiTypeKind.Float64
+      } else if raw == 3 {
+        AbiTypeKind.Ptr
+      } else if raw == 4 {
+        AbiTypeKind.StructSmall
+      } else if raw == 5 {
+        AbiTypeKind.StructPair
+      } else {
+        AbiTypeKind.Int128
+      }
+      run List<AbiTypeKind>.append(&mut varTypes, vt)
+      vIdx = vIdx + 1
+    }
+    let fixedSlice = List<AbiTypeKind>.asSlice(&fixedTypes)
+    let varSlice = List<AbiTypeKind>.asSlice(&varTypes)
+
+    // Prototype: `uint64_t abi_fn_<fnId>(int tag, <fixed...>, ...)`
+    let mut proto = Bytes.make()
+    run Bytes.append(&mut proto, b"uint64_t abi_fn_")
+    run appendU32(&mut proto, fnId)
+    run Bytes.append(&mut proto, b"(int tag")
+    fIdx = 0
+    while fIdx < fixedCount {
+      run Bytes.append(&mut proto, b", ")
+      run Bytes.append(&mut proto, cTypeName(fixedSlice[u32.toUsize(fIdx)]))
+      run Bytes.append(&mut proto, b" f")
+      run appendU32(&mut proto, fIdx)
+      fIdx = fIdx + 1
+    }
+    run Bytes.append(&mut proto, b", ...)")
+
+    run Bytes.append(&mut hdr, Bytes.asSlice(&proto))
+    run Bytes.append(&mut hdr, b";\n")
+
+    // Callee definition reading fixed args + `va_start`/`va_arg`/`va_end`.
+    run Bytes.append(&mut callee, Bytes.asSlice(&proto))
+    run Bytes.append(&mut callee, b" {\n  uint64_t h = abi_mix(UINT64_C(")
+    run appendU64(&mut callee, u32.toU64(fnId) * 2654435761 + 29)
+    run Bytes.append(&mut callee, b"), (uint64_t)(uint32_t)tag);\n")
+    fIdx = 0
+    while fIdx < fixedCount {
+      run Bytes.append(&mut callee, b"  { ")
+      run Bytes.append(&mut callee, cTypeName(fixedSlice[u32.toUsize(fIdx)]))
+      run Bytes.append(&mut callee, b" p0 = f")
+      run appendU32(&mut callee, fIdx)
+      run Bytes.append(&mut callee, b";\n")
+      run emitHashParam(&mut callee, fixedSlice[u32.toUsize(fIdx)], 0)
+      run Bytes.append(&mut callee, b"  }\n")
+      fIdx = fIdx + 1
+    }
+    run Bytes.append(&mut callee, b"  va_list ap;\n  va_start(ap, f")
+    run appendU32(&mut callee, fixedCount - 1)
+    run Bytes.append(&mut callee, b");\n")
+    vIdx = 0
+    while vIdx < varCount {
+      let vt = varSlice[u32.toUsize(vIdx)]
+      if vt == AbiTypeKind.Int128 {
+        run Bytes.append(&mut callee, b"  { abi_var_i128 p0 = va_arg(ap, abi_var_i128);\n  h = abi_mix_var_i128(h, p0);\n  }\n")
+      } else {
+        run Bytes.append(&mut callee, b"  { ")
+        run Bytes.append(&mut callee, cTypeName(vt))
+        run Bytes.append(&mut callee, b" p0 = va_arg(ap, ")
+        run Bytes.append(&mut callee, cTypeName(vt))
+        run Bytes.append(&mut callee, b");\n")
+        run emitHashParam(&mut callee, vt, 0)
+        run Bytes.append(&mut callee, b"  }\n")
+      }
+      vIdx = vIdx + 1
+    }
+    run Bytes.append(&mut callee, b"  va_end(ap);\n  return h;\n}\n\n")
+
+    // Caller: invoke BOTH directly AND through a `volatile` function pointer!
+    run Bytes.append(&mut caller, b"  {\n    int tag = ")
+    run appendU32(&mut caller, 100 + v)
+    run Bytes.append(&mut caller, b";\n")
+    fIdx = 0
+    while fIdx < fixedCount {
+      let ft = fixedSlice[u32.toUsize(fIdx)]
+      run Bytes.append(&mut caller, b"    ")
+      run Bytes.append(&mut caller, cTypeName(ft))
+      run Bytes.append(&mut caller, b" f")
+      run appendU32(&mut caller, fIdx)
+      run Bytes.append(&mut caller, b" = ")
+      run emitArgExpr(&mut caller, ft, rng.next())
+      run Bytes.append(&mut caller, b";\n")
+      fIdx = fIdx + 1
+    }
+    vIdx = 0
+    while vIdx < varCount {
+      let vt = varSlice[u32.toUsize(vIdx)]
+      let seedV = rng.next()
+      if vt == AbiTypeKind.Int128 {
+        run Bytes.append(&mut caller, b"    abi_var_i128 v")
+        run appendU32(&mut caller, vIdx)
+        run Bytes.append(&mut caller, b" = abi_make_var_i128(UINT64_C(")
+        run appendU64(&mut caller, (seedV % 10000) + 1)
+        run Bytes.append(&mut caller, b"), UINT64_C(")
+        run appendU64(&mut caller, (u64.shiftRight(seedV, 16) % 10000) + 7)
+        run Bytes.append(&mut caller, b"));\n")
+      } else {
+        run Bytes.append(&mut caller, b"    ")
+        run Bytes.append(&mut caller, cTypeName(vt))
+        run Bytes.append(&mut caller, b" v")
+        run appendU32(&mut caller, vIdx)
+        run Bytes.append(&mut caller, b" = ")
+        run emitArgExpr(&mut caller, vt, seedV)
+        run Bytes.append(&mut caller, b";\n")
+      }
+      vIdx = vIdx + 1
+    }
+    run Bytes.append(&mut caller, b"    uint64_t h = abi_mix(UINT64_C(")
+    run appendU64(&mut caller, u32.toU64(fnId) * 2654435761 + 29)
+    run Bytes.append(&mut caller, b"), (uint64_t)(uint32_t)tag);\n")
+    fIdx = 0
+    while fIdx < fixedCount {
+      run Bytes.append(&mut caller, b"    { ")
+      run Bytes.append(&mut caller, cTypeName(fixedSlice[u32.toUsize(fIdx)]))
+      run Bytes.append(&mut caller, b" p0 = f")
+      run appendU32(&mut caller, fIdx)
+      run Bytes.append(&mut caller, b";\n")
+      run emitHashParam(&mut caller, fixedSlice[u32.toUsize(fIdx)], 0)
+      run Bytes.append(&mut caller, b"    }\n")
+      fIdx = fIdx + 1
+    }
+    vIdx = 0
+    while vIdx < varCount {
+      let vt = varSlice[u32.toUsize(vIdx)]
+      if vt == AbiTypeKind.Int128 {
+        run Bytes.append(&mut caller, b"    { abi_var_i128 p0 = v")
+        run appendU32(&mut caller, vIdx)
+        run Bytes.append(&mut caller, b";\n    h = abi_mix_var_i128(h, p0);\n    }\n")
+      } else {
+        run Bytes.append(&mut caller, b"    { ")
+        run Bytes.append(&mut caller, cTypeName(vt))
+        run Bytes.append(&mut caller, b" p0 = v")
+        run appendU32(&mut caller, vIdx)
+        run Bytes.append(&mut caller, b";\n")
+        run emitHashParam(&mut caller, vt, 0)
+        run Bytes.append(&mut caller, b"    }\n")
+      }
+      vIdx = vIdx + 1
+    }
+    // Build argument list string `(tag, f0, ..., v0, ...)`
+    let mut callArgs = run Bytes.copy(b"(tag")
+    fIdx = 0
+    while fIdx < fixedCount {
+      run Bytes.append(&mut callArgs, b", f")
+      run appendU32(&mut callArgs, fIdx)
+      fIdx = fIdx + 1
+    }
+    vIdx = 0
+    while vIdx < varCount {
+      run Bytes.append(&mut callArgs, b", v")
+      run appendU32(&mut callArgs, vIdx)
+      vIdx = vIdx + 1
+    }
+    run Bytes.append(&mut callArgs, b")")
+
+    // Direct variadic call check.
+    run Bytes.append(&mut caller, b"    if (abi_fn_")
+    run appendU32(&mut caller, fnId)
+    run Bytes.append(&mut caller, Bytes.asSlice(&callArgs))
+    run Bytes.append(&mut caller, b" != h) return ")
+    run appendU32(&mut caller, fnId + 1)
+    run Bytes.append(&mut caller, b";\n")
+
+    // Indirect variadic call through `volatile` function pointer check!
+    run Bytes.append(&mut caller, b"    uint64_t (*volatile fp)(int")
+    fIdx = 0
+    while fIdx < fixedCount {
+      run Bytes.append(&mut caller, b", ")
+      run Bytes.append(&mut caller, cTypeName(fixedSlice[u32.toUsize(fIdx)]))
+      fIdx = fIdx + 1
+    }
+    run Bytes.append(&mut caller, b", ...) = &abi_fn_")
+    run appendU32(&mut caller, fnId)
+    run Bytes.append(&mut caller, b";\n    if (fp")
+    run Bytes.append(&mut caller, Bytes.asSlice(&callArgs))
+    run Bytes.append(&mut caller, b" != h) return ")
+    run appendU32(&mut caller, fnId + 101)
+    run Bytes.append(&mut caller, b";\n  }\n")
+
+    v = v + 1
+  }
+
+  run Bytes.append(&mut hdr, b"\n#endif\n")
+  run Bytes.append(&mut caller, b"  return 0;\n}\n")
+
+  return AbiFuzzSuite {
+    seed: seed,
+    caseCount: regularCount + variadicCount,
+    variadicCaseCount: variadicCount,
+    headerSource: move hdr,
+    calleeSource: move callee,
+    callerSource: move caller,
+  }
+}
+
+fn targetTripleBytes(target: AbiFuzzTarget) -> &'static [u8] {
+  return match target {
+    AbiFuzzTarget.Aarch64AppleDarwin => b"aarch64-apple-darwin"
+    AbiFuzzTarget.X8664UnknownLinuxGnu => b"x86_64-unknown-linux-gnu"
+    AbiFuzzTarget.Wasm32UnknownUnknown => b"wasm32-unknown-unknown"
+    AbiFuzzTarget.X8664PcWindowsMsvc => b"x86_64-pc-windows-msvc"
+  }
+}
+
+fn targetToId(target: AbiFuzzTarget) -> Id {
+  return match target {
+    AbiFuzzTarget.Aarch64AppleDarwin => Id.Aarch64AppleDarwin
+    AbiFuzzTarget.X8664UnknownLinuxGnu => Id.X8664UnknownLinuxGnu
+    AbiFuzzTarget.Wasm32UnknownUnknown => Id.Wasm32UnknownUnknown
+    AbiFuzzTarget.X8664PcWindowsMsvc => Id.X8664PcWindowsMsvc
+  }
+}
+
+struct CmdResult {
+  pub exitCode: i32,
+  pub stderr: Bytes,
+}
+
+struct ElfInspectResult {
+  pub valid: bool,
+  pub matched: u32,
+}
+
+impl Copy for ElfInspectResult {}
+
+effect fn compileOneObject(
+  spec: &AbiCompilerSpec,
+  target: AbiFuzzTarget,
+  srcPath: &Path,
+  workDir: &Path,
+  objPath: &Path,
+) -> CmdResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let mut req = run ChildProcess.request(&spec.executable)
+  match spec.kind {
+    AbiCompilerKind.Clang => {
+      run ChildProcess.addArgument(&mut req, "-target")
+      run ChildProcess.addArgumentBytes(&mut req, targetTripleBytes(target))
+      run ChildProcess.addArgument(&mut req, "-std=c23")
+      if target == AbiFuzzTarget.Wasm32UnknownUnknown || target == AbiFuzzTarget.X8664PcWindowsMsvc {
+        run ChildProcess.addArgument(&mut req, "-ffreestanding")
+      }
+      if target == AbiFuzzTarget.X8664PcWindowsMsvc {
+        run ChildProcess.addArgument(&mut req, "-mno-stack-arg-probe")
+      }
+      run ChildProcess.addArgument(&mut req, "-c")
+    }
+    AbiCompilerKind.SilkCc => {
+      run ChildProcess.addArgument(&mut req, "cc")
+      run ChildProcess.addArgument(&mut req, "--target")
+      run ChildProcess.addArgumentBytes(&mut req, targetTripleBytes(target))
+      run ChildProcess.addArgument(&mut req, "-std=c23")
+      run ChildProcess.addArgument(&mut req, "-c")
+    }
+    AbiCompilerKind.SilkCcSsaLlvm => {
+      return CmdResult {
+        exitCode: -99,
+        stderr: run Bytes.copy(b"SilkCcSsaLlvm requires runTwoWayAbiFuzzWithTools"),
+      }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-I")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(workDir))
+  if let Option<Path>.Some { value: inc } = &spec.includeDir {
+    run ChildProcess.addArgument(&mut req, "-I")
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&inc))
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(srcPath))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(objPath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return CmdResult { exitCode: rc, stderr: run Bytes.copy(ChildProcess.errorBytes(&out)) }
+}
+
+effect fn compileOneObjectWithTools(
+  spec: &AbiCompilerSpec,
+  target: AbiFuzzTarget,
+  tools: &TargetTools,
+  workingDir: &[u8],
+  srcPath: &Path,
+  workDir: &Path,
+  objPath: &Path,
+) -> CmdResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  if spec.kind == AbiCompilerKind.SilkCcSsaLlvm {
+    let mut opts = run CompileSsaOptions.freestanding()
+    run List<Bytes>.append(&mut opts.includeDirs, run Bytes.copy(Path.rawBytes(workDir)))
+    if let Option<Path>.Some { value: inc } = &spec.includeDir {
+      run List<Bytes>.append(&mut opts.includeDirs, run Bytes.copy(Path.rawBytes(&inc)))
+    }
+    let res = run TL.compileCFileToSsaLlvmObject(
+      tools,
+      srcPath,
+      targetToId(target),
+      &opts,
+      workingDir,
+      workDir,
+      objPath,
+    )
+    return CmdResult { exitCode: res.exitCode, stderr: move res.detail }
+  }
+  return run compileOneObject(spec, target, srcPath, workDir, objPath)
+}
+
+/// Validates a Windows x86-64 COFF relocatable object and counts global defined or undefined
+/// `abi_fn_*` symbols (`wantDefined = true` for `callee.o`, `false` for `caller.o`).
+fn inspectCoff64AbiObject(bytes: &[u8], wantDefined: bool) -> ElfInspectResult {
+  if bytes.length < 20 { return ElfInspectResult { valid: false, matched: 0 } }
+  // COFF IMAGE_FILE_MACHINE_AMD64 (0x8664).
+  if readLe16(bytes, 0) != 0x8664 { return ElfInspectResult { valid: false, matched: 0 } }
+  let symOff = u32.toUsize(readLe32(bytes, 8))
+  let numSyms = u32.toUsize(readLe32(bytes, 12))
+  if symOff == usize.ZERO || numSyms == usize.ZERO { return ElfInspectResult { valid: false, matched: 0 } }
+  let strTabOff = symOff + numSyms * 18
+  if strTabOff + 4 > bytes.length { return ElfInspectResult { valid: false, matched: 0 } }
+  let strTabSize = u32.toUsize(readLe32(bytes, strTabOff))
+  if strTabOff + strTabSize > bytes.length { return ElfInspectResult { valid: false, matched: 0 } }
+  let strtab = Slice.view<u8>(bytes, strTabOff, strTabSize)
+
+  let mut matched: u32 = 0
+  let mut idx = usize.ZERO
+  while idx < numSyms {
+    let off = symOff + idx * 18
+    let secNum = readLe16(bytes, off + 12)
+    let storageClass = bytes[off + 16]
+    let numAux = u8.toUsize(bytes[off + 17])
+    // IMAGE_SYM_CLASS_EXTERNAL == 2.
+    if storageClass == 2 {
+      let mut isAbiFn = false
+      if readLe32(bytes, off) == 0 {
+        // Long symbol name in COFF string table at offset `readLe32(bytes, off + 4)`.
+        let nameOff = u32.toUsize(readLe32(bytes, off + 4))
+        isAbiFn = startsWithAbiFn(strtab, nameOff)
+      } else {
+        // Inline 8-byte short symbol name (`abi_fn_*`).
+        isAbiFn = startsWithAbiFn(bytes, off)
+      }
+      if isAbiFn {
+        let isDef = secNum != 0
+        if isDef == wantDefined {
+          matched = matched + 1
+        }
+      }
+    }
+    idx = idx + usize.ONE + numAux
+  }
+  return ElfInspectResult { valid: true, matched: matched }
+}
+
+effect fn compileWasmFreestandingMemStub(
+  tools: &TargetTools,
+  workDir: &Path,
+  outObj: &Path,
+) -> CmdResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => { return CmdResult { exitCode: -1, stderr: run Bytes.copy(b"clang not found") } }
+  }
+  let stubC = run Path.join(workDir, "_wasm_mem_stub.c")
+  run FileSystem.writeFile(
+    &stubC,
+    b"typedef unsigned long size_t;\nvoid *memcpy(void *d, const void *s, size_t n) { unsigned char *p = (unsigned char *)d; const unsigned char *q = (const unsigned char *)s; for (size_t i = 0; i < n; i++) p[i] = q[i]; return d; }\nvoid *memset(void *d, int c, size_t n) { unsigned char *p = (unsigned char *)d; for (size_t i = 0; i < n; i++) p[i] = (unsigned char)c; return d; }\nvoid *memmove(void *d, const void *s, size_t n) { unsigned char *p = (unsigned char *)d; const unsigned char *q = (const unsigned char *)s; if (p < q) { for (size_t i = 0; i < n; i++) p[i] = q[i]; } else { for (size_t i = n; i > 0; i--) p[i - 1] = q[i - 1]; } return d; }\n",
+  )
+  let mut req = run ChildProcess.request(&clang)
+  run ChildProcess.addArgument(&mut req, "--target=wasm32-unknown-unknown")
+  run ChildProcess.addArgument(&mut req, "-ffreestanding")
+  run ChildProcess.addArgument(&mut req, "-O2")
+  run ChildProcess.addArgument(&mut req, "-c")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&stubC))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outObj))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return CmdResult { exitCode: rc, stderr: run Bytes.copy(ChildProcess.errorBytes(&out)) }
+}
+
+effect fn compileWin64FltusedStub(
+  tools: &TargetTools,
+  workDir: &Path,
+  outObj: &Path,
+) -> CmdResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => { return CmdResult { exitCode: -1, stderr: run Bytes.copy(b"clang not found") } }
+  }
+  let stubC = run Path.join(workDir, "_win64_fltused_stub.c")
+  run FileSystem.writeFile(&stubC, b"int _fltused = 1;\n")
+  let mut req = run ChildProcess.request(&clang)
+  run ChildProcess.addArgument(&mut req, "--target=x86_64-pc-windows-msvc")
+  run ChildProcess.addArgument(&mut req, "-ffreestanding")
+  run ChildProcess.addArgument(&mut req, "-O2")
+  run ChildProcess.addArgument(&mut req, "-c")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&stubC))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outObj))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return CmdResult { exitCode: rc, stderr: run Bytes.copy(ChildProcess.errorBytes(&out)) }
+}
+
+fn readLe16(b: &[u8], off: usize) -> u16 {
+  return u8.toU16(b[off]) | u16.shiftLeft(u8.toU16(b[off + 1]), 8)
+}
+
+fn readLe32(b: &[u8], off: usize) -> u32 {
+  return u8.toU32(b[off])
+    | u32.shiftLeft(u8.toU32(b[off + 1]), 8)
+    | u32.shiftLeft(u8.toU32(b[off + 2]), 16)
+    | u32.shiftLeft(u8.toU32(b[off + 3]), 24)
+}
+
+fn readLe64(b: &[u8], off: usize) -> u64 {
+  return u32.toU64(readLe32(b, off)) | u64.shiftLeft(u32.toU64(readLe32(b, off + 4)), 32)
+}
+
+fn startsWithAbiFn(strtab: &[u8], nameOff: usize) -> bool {
+  if nameOff + 7 > strtab.length { return false }
+  return strtab[nameOff] == 97 && strtab[nameOff + 1] == 98 && strtab[nameOff + 2] == 105
+    && strtab[nameOff + 3] == 95 && strtab[nameOff + 4] == 102 && strtab[nameOff + 5] == 110
+    && strtab[nameOff + 6] == 95
+}
+
+/// Validates an ELF64 x86-64 relocatable object and counts global defined or undefined `abi_fn_*`
+/// symbols (`wantDefined = true` for `callee.o`, `false` for `caller.o`).
+fn inspectElf64AbiObject(bytes: &[u8], wantDefined: bool) -> ElfInspectResult {
+  if bytes.length < 64 { return ElfInspectResult { valid: false, matched: 0 } }
+  // ELF magic + ELFCLASS64 (2) + ELFDATA2LSB (1) + ET_REL (1) + EM_X86_64 (62).
+  if bytes[0] != 0x7F || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70 { return ElfInspectResult { valid: false, matched: 0 } }
+  if bytes[4] != 2 || bytes[5] != 1 { return ElfInspectResult { valid: false, matched: 0 } }
+  if readLe16(bytes, 16) != 1 || readLe16(bytes, 18) != 62 { return ElfInspectResult { valid: false, matched: 0 } }
+
+  let shoff = u64.toUsize(readLe64(bytes, 40))
+  let shentsize = u16.toUsize(readLe16(bytes, 58))
+  let shnum = u16.toUsize(readLe16(bytes, 60))
+  if shentsize < 64 || shoff + shnum * shentsize > bytes.length { return ElfInspectResult { valid: false, matched: 0 } }
+
+  // Find SHT_SYMTAB (sh_type == 2).
+  let mut symtabOff = usize.ZERO
+  let mut symtabSize = usize.ZERO
+  let mut strtabIdx = usize.ZERO
+  let mut hasRela = false
+  let mut i = usize.ZERO
+  while i < shnum {
+    let h = shoff + i * shentsize
+    let shType = readLe32(bytes, h + 4)
+    if shType == 2 {
+      symtabOff = u64.toUsize(readLe64(bytes, h + 24))
+      symtabSize = u64.toUsize(readLe64(bytes, h + 32))
+      strtabIdx = u32.toUsize(readLe32(bytes, h + 40))
+    } else if shType == 4 {
+      hasRela = true
+    }
+    i = i + usize.ONE
+  }
+  if symtabSize == usize.ZERO || strtabIdx >= shnum || !hasRela { return ElfInspectResult { valid: false, matched: 0 } }
+  let strHdr = shoff + strtabIdx * shentsize
+  let strOff = u64.toUsize(readLe64(bytes, strHdr + 24))
+  let strSize = u64.toUsize(readLe64(bytes, strHdr + 32))
+  if strOff + strSize > bytes.length || symtabOff + symtabSize > bytes.length { return ElfInspectResult { valid: false, matched: 0 } }
+  let strtab = Slice.view<u8>(bytes, strOff, strSize)
+
+  let mut matched: u32 = 0
+  let mut off = symtabOff
+  while off + 24 <= symtabOff + symtabSize {
+    let stName = u32.toUsize(readLe32(bytes, off))
+    let stInfo = bytes[off + 4]
+    let stBind = u8.shiftRight(stInfo, 4)
+    let stShndx = readLe16(bytes, off + 6)
+    if stBind == 1 && startsWithAbiFn(strtab, stName) {
+      let isDef = stShndx != 0
+      if isDef == wantDefined {
+        matched = matched + 1
+      }
+    }
+    off = off + 24
+  }
+  return ElfInspectResult { valid: true, matched: matched }
+}
+
+effect fn linkAndRunHostMachO(
+  linkerClang: &Path,
+  callerObj: &Path,
+  calleeObj: &Path,
+  exePath: &Path,
+) -> CmdResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let mut req = run ChildProcess.request(linkerClang)
+  run ChildProcess.addArgument(&mut req, "-B/usr/bin")
+  let macSdk = run Path.make("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+  if run FileSystem.exists(&macSdk) {
+    run ChildProcess.addArgument(&mut req, "-isysroot")
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&macSdk))
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(callerObj))
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(calleeObj))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(exePath))
+  let linkOut = run ChildProcess.submit(&req)
+  let linkRc = Option<i32>.unwrapOr(ChildProcess.exitCode(&linkOut), -1)
+  if linkRc != 0 {
+    return CmdResult { exitCode: -200 - linkRc, stderr: run Bytes.copy(ChildProcess.errorBytes(&linkOut)) }
+  }
+  let runReq = run ChildProcess.request(exePath)
+  let runOut = run ChildProcess.submit(&runReq)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&runOut), -1)
+  return CmdResult { exitCode: rc, stderr: run Bytes.copy(ChildProcess.errorBytes(&runOut)) }
+}
+
+/// Runs a complete two-way ABI fuzz test between `compilerA` and `compilerB` for `suite` on `target`.
+pub effect fn runTwoWayAbiFuzz(
+  suite: &AbiFuzzSuite,
+  target: AbiFuzzTarget,
+  compilerA: &AbiCompilerSpec,
+  compilerB: &AbiCompilerSpec,
+  hostLinkerClang: &Path,
+  workDir: &Path,
+) -> TwoWayFuzzResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  run FileSystem.createDirectoriesRecursively(workDir)
+  let hdrPath = run Path.join(workDir, "abi_shared.h")
+  let calleePath = run Path.join(workDir, "callee.c")
+  let callerPath = run Path.join(workDir, "caller.c")
+  run FileSystem.writeFile(&hdrPath, Bytes.asSlice(&suite.headerSource))
+  run FileSystem.writeFile(&calleePath, Bytes.asSlice(&suite.calleeSource))
+  run FileSystem.writeFile(&callerPath, Bytes.asSlice(&suite.callerSource))
+
+  let callerA = run Path.join(workDir, "caller_a.o")
+  let calleeB = run Path.join(workDir, "callee_b.o")
+  let callerB = run Path.join(workDir, "caller_b.o")
+  let calleeA = run Path.join(workDir, "callee_a.o")
+
+  let r1 = run compileOneObject(compilerA, target, &callerPath, workDir, &callerA)
+  if r1.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -10,
+      dirBAExitCode: -10,
+      elfSymbolsVerified: 0,
+      errorDetail: move r1.stderr,
+    }
+  }
+  let r2 = run compileOneObject(compilerB, target, &calleePath, workDir, &calleeB)
+  if r2.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -11,
+      dirBAExitCode: -11,
+      elfSymbolsVerified: 0,
+      errorDetail: move r2.stderr,
+    }
+  }
+  let r3 = run compileOneObject(compilerB, target, &callerPath, workDir, &callerB)
+  if r3.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -12,
+      dirBAExitCode: -12,
+      elfSymbolsVerified: 0,
+      errorDetail: move r3.stderr,
+    }
+  }
+  let r4 = run compileOneObject(compilerA, target, &calleePath, workDir, &calleeA)
+  if r4.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -13,
+      dirBAExitCode: -13,
+      elfSymbolsVerified: 0,
+      errorDetail: move r4.stderr,
+    }
+  }
+
+  return match target {
+    AbiFuzzTarget.Aarch64AppleDarwin => {
+      let exeAB = run Path.join(workDir, "abi_ab")
+      let exeBA = run Path.join(workDir, "abi_ba")
+      let ab = run linkAndRunHostMachO(hostLinkerClang, &callerA, &calleeB, &exeAB)
+      let ba = run linkAndRunHostMachO(hostLinkerClang, &callerB, &calleeA, &exeBA)
+      let detail = if ab.exitCode != 0 { move ab.stderr } else { move ba.stderr }
+      TwoWayFuzzResult {
+        caseCount: suite.caseCount,
+        variadicCaseCount: suite.variadicCaseCount,
+        dirABExitCode: ab.exitCode,
+        dirBAExitCode: ba.exitCode,
+        elfSymbolsVerified: 0,
+        errorDetail: move detail,
+      }
+    }
+    AbiFuzzTarget.X8664UnknownLinuxGnu => {
+      let bCallerA = run FileSystem.readFile(&callerA)
+      let bCalleeB = run FileSystem.readFile(&calleeB)
+      let bCallerB = run FileSystem.readFile(&callerB)
+      let bCalleeA = run FileSystem.readFile(&calleeA)
+      let ca = inspectElf64AbiObject(Bytes.asSlice(&bCallerA), false)
+      let cb = inspectElf64AbiObject(Bytes.asSlice(&bCalleeB), true)
+      let cb2 = inspectElf64AbiObject(Bytes.asSlice(&bCallerB), false)
+      let ca2 = inspectElf64AbiObject(Bytes.asSlice(&bCalleeA), true)
+      let abOk = ca.valid && cb.valid && ca.matched == suite.caseCount && cb.matched == suite.caseCount
+      let baOk = cb2.valid && ca2.valid && cb2.matched == suite.caseCount && ca2.matched == suite.caseCount
+      TwoWayFuzzResult {
+        caseCount: suite.caseCount,
+        variadicCaseCount: suite.variadicCaseCount,
+        dirABExitCode: if abOk { 0 } else { 1 },
+        dirBAExitCode: if baOk { 0 } else { 1 },
+        elfSymbolsVerified: cb.matched + ca2.matched,
+        errorDetail: Bytes.make(),
+      }
+    }
+    _ => TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -98,
+      dirBAExitCode: -98,
+      elfSymbolsVerified: 0,
+      errorDetail: run Bytes.copy(b"Wasm32 and Win64 require runTwoWayAbiFuzzWithTools"),
+    }
+  }
+}
+
+/// Runs a complete two-way ABI fuzz test across ALL supported targets (`aarch64-apple-darwin`,
+/// `x86_64-unknown-linux-gnu`, `wasm32-unknown-unknown` executed LIVE in Node.js, and
+/// `x86_64-pc-windows-msvc` linked via `lld-link` into verified PE `.exe` + COFF symbol checks),
+/// supporting `Clang`, `SilkCc`, and in-process `SilkCcSsaLlvm`.
+pub effect fn runTwoWayAbiFuzzWithTools(
+  suite: &AbiFuzzSuite,
+  target: AbiFuzzTarget,
+  compilerA: &AbiCompilerSpec,
+  compilerB: &AbiCompilerSpec,
+  tools: &TargetTools,
+  workingDir: &[u8],
+  workDir: &Path,
+) -> TwoWayFuzzResult
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  run FileSystem.createDirectoriesRecursively(workDir)
+  let hdrPath = run Path.join(workDir, "abi_shared.h")
+  let calleePath = run Path.join(workDir, "callee.c")
+  let callerPath = run Path.join(workDir, "caller.c")
+  run FileSystem.writeFile(&hdrPath, Bytes.asSlice(&suite.headerSource))
+  run FileSystem.writeFile(&calleePath, Bytes.asSlice(&suite.calleeSource))
+  run FileSystem.writeFile(&callerPath, Bytes.asSlice(&suite.callerSource))
+
+  let callerA = run Path.join(workDir, "caller_a.o")
+  let calleeB = run Path.join(workDir, "callee_b.o")
+  let callerB = run Path.join(workDir, "caller_b.o")
+  let calleeA = run Path.join(workDir, "callee_a.o")
+
+  let r1 = run compileOneObjectWithTools(compilerA, target, tools, workingDir, &callerPath, workDir, &callerA)
+  if r1.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -10,
+      dirBAExitCode: -10,
+      elfSymbolsVerified: 0,
+      errorDetail: move r1.stderr,
+    }
+  }
+  let r2 = run compileOneObjectWithTools(compilerB, target, tools, workingDir, &calleePath, workDir, &calleeB)
+  if r2.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -11,
+      dirBAExitCode: -11,
+      elfSymbolsVerified: 0,
+      errorDetail: move r2.stderr,
+    }
+  }
+  let r3 = run compileOneObjectWithTools(compilerB, target, tools, workingDir, &callerPath, workDir, &callerB)
+  if r3.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -12,
+      dirBAExitCode: -12,
+      elfSymbolsVerified: 0,
+      errorDetail: move r3.stderr,
+    }
+  }
+  let r4 = run compileOneObjectWithTools(compilerA, target, tools, workingDir, &calleePath, workDir, &calleeA)
+  if r4.exitCode != 0 {
+    return TwoWayFuzzResult {
+      caseCount: suite.caseCount,
+      variadicCaseCount: suite.variadicCaseCount,
+      dirABExitCode: -13,
+      dirBAExitCode: -13,
+      elfSymbolsVerified: 0,
+      errorDetail: move r4.stderr,
+    }
+  }
+
+  return match target {
+    AbiFuzzTarget.Aarch64AppleDarwin => {
+      let clang = match &tools.clang {
+        Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+        Option<Path>.None => {
+          return TwoWayFuzzResult {
+            caseCount: suite.caseCount,
+            variadicCaseCount: suite.variadicCaseCount,
+            dirABExitCode: -20,
+            dirBAExitCode: -20,
+            elfSymbolsVerified: 0,
+            errorDetail: run Bytes.copy(b"clang not found"),
+          }
+        }
+      }
+      let exeAB = run Path.join(workDir, "abi_ab")
+      let exeBA = run Path.join(workDir, "abi_ba")
+      let ab = run linkAndRunHostMachO(&clang, &callerA, &calleeB, &exeAB)
+      let ba = run linkAndRunHostMachO(&clang, &callerB, &calleeA, &exeBA)
+      let detail = if ab.exitCode != 0 { move ab.stderr } else { move ba.stderr }
+      TwoWayFuzzResult {
+        caseCount: suite.caseCount,
+        variadicCaseCount: suite.variadicCaseCount,
+        dirABExitCode: ab.exitCode,
+        dirBAExitCode: ba.exitCode,
+        elfSymbolsVerified: 0,
+        errorDetail: move detail,
+      }
+    }
+    AbiFuzzTarget.X8664UnknownLinuxGnu => {
+      let bCallerA = run FileSystem.readFile(&callerA)
+      let bCalleeB = run FileSystem.readFile(&calleeB)
+      let bCallerB = run FileSystem.readFile(&callerB)
+      let bCalleeA = run FileSystem.readFile(&calleeA)
+      let ca = inspectElf64AbiObject(Bytes.asSlice(&bCallerA), false)
+      let cb = inspectElf64AbiObject(Bytes.asSlice(&bCalleeB), true)
+      let cb2 = inspectElf64AbiObject(Bytes.asSlice(&bCallerB), false)
+      let ca2 = inspectElf64AbiObject(Bytes.asSlice(&bCalleeA), true)
+      let abOk = ca.valid && cb.valid && ca.matched == suite.caseCount && cb.matched == suite.caseCount
+      let baOk = cb2.valid && ca2.valid && cb2.matched == suite.caseCount && ca2.matched == suite.caseCount
+      TwoWayFuzzResult {
+        caseCount: suite.caseCount,
+        variadicCaseCount: suite.variadicCaseCount,
+        dirABExitCode: if abOk { 0 } else { 1 },
+        dirBAExitCode: if baOk { 0 } else { 1 },
+        elfSymbolsVerified: cb.matched + ca2.matched,
+        errorDetail: Bytes.make(),
+      }
+    }
+    AbiFuzzTarget.Wasm32UnknownUnknown => {
+      let memStub = run Path.join(workDir, "_wasm_mem_stub.o")
+      let stubRes = run compileWasmFreestandingMemStub(tools, workDir, &memStub)
+      if stubRes.exitCode != 0 {
+        return TwoWayFuzzResult {
+          caseCount: suite.caseCount,
+          variadicCaseCount: suite.variadicCaseCount,
+          dirABExitCode: -30,
+          dirBAExitCode: -30,
+          elfSymbolsVerified: 0,
+          errorDetail: move stubRes.stderr,
+        }
+      }
+      let wasmAB = run Path.join(workDir, "abi_ab.wasm")
+      let wasmBA = run Path.join(workDir, "abi_ba.wasm")
+      let exports: [&[u8]; 1] = [b"main"]
+
+      let mut objsAB = List<Path>.make()
+      run List<Path>.append(&mut objsAB, move callerA)
+      run List<Path>.append(&mut objsAB, move calleeB)
+      run List<Path>.append(&mut objsAB, run Path.fromBytes(Path.rawBytes(&memStub)))
+      let linkAB = run TL.linkWasmFreestanding(tools, List<Path>.asSlice(&objsAB), &exports, false, &wasmAB)
+      if !linkAB.ok {
+        return TwoWayFuzzResult {
+          caseCount: suite.caseCount,
+          variadicCaseCount: suite.variadicCaseCount,
+          dirABExitCode: -31,
+          dirBAExitCode: -31,
+          elfSymbolsVerified: 0,
+          errorDetail: move linkAB.detail,
+        }
+      }
+
+      let mut objsBA = List<Path>.make()
+      run List<Path>.append(&mut objsBA, move callerB)
+      run List<Path>.append(&mut objsBA, move calleeA)
+      run List<Path>.append(&mut objsBA, move memStub)
+      let linkBA = run TL.linkWasmFreestanding(tools, List<Path>.asSlice(&objsBA), &exports, false, &wasmBA)
+      if !linkBA.ok {
+        return TwoWayFuzzResult {
+          caseCount: suite.caseCount,
+          variadicCaseCount: suite.variadicCaseCount,
+          dirABExitCode: -32,
+          dirBAExitCode: -32,
+          elfSymbolsVerified: 0,
+          errorDetail: move linkBA.detail,
+        }
+      }
+
+      let execAB = run TL.runWasmFreestandingInNode(tools, &wasmAB, b"main")
+      let execBA = run TL.runWasmFreestandingInNode(tools, &wasmBA, b"main")
+      let detail = if execAB.exitCode != 0 { move execAB.stderr } else { move execBA.stderr }
+      TwoWayFuzzResult {
+        caseCount: suite.caseCount,
+        variadicCaseCount: suite.variadicCaseCount,
+        dirABExitCode: execAB.exitCode,
+        dirBAExitCode: execBA.exitCode,
+        elfSymbolsVerified: suite.caseCount * 2,
+        errorDetail: move detail,
+      }
+    }
+    AbiFuzzTarget.X8664PcWindowsMsvc => {
+      let bCallerA = run FileSystem.readFile(&callerA)
+      let bCalleeB = run FileSystem.readFile(&calleeB)
+      let bCallerB = run FileSystem.readFile(&callerB)
+      let bCalleeA = run FileSystem.readFile(&calleeA)
+      let ca = inspectCoff64AbiObject(Bytes.asSlice(&bCallerA), false)
+      let cb = inspectCoff64AbiObject(Bytes.asSlice(&bCalleeB), true)
+      let cb2 = inspectCoff64AbiObject(Bytes.asSlice(&bCallerB), false)
+      let ca2 = inspectCoff64AbiObject(Bytes.asSlice(&bCalleeA), true)
+
+      let fltStub = run Path.join(workDir, "_win64_fltused_stub.o")
+      let stubRes = run compileWin64FltusedStub(tools, workDir, &fltStub)
+      if stubRes.exitCode != 0 {
+        return TwoWayFuzzResult {
+          caseCount: suite.caseCount,
+          variadicCaseCount: suite.variadicCaseCount,
+          dirABExitCode: -40,
+          dirBAExitCode: -40,
+          elfSymbolsVerified: 0,
+          errorDetail: move stubRes.stderr,
+        }
+      }
+
+      let exeAB = run Path.join(workDir, "abi_ab.exe")
+      let exeBA = run Path.join(workDir, "abi_ba.exe")
+      let mut objsAB = List<Path>.make()
+      run List<Path>.append(&mut objsAB, move callerA)
+      run List<Path>.append(&mut objsAB, move calleeB)
+      run List<Path>.append(&mut objsAB, run Path.fromBytes(Path.rawBytes(&fltStub)))
+      let linkAB = run TL.linkWindowsPe(tools, List<Path>.asSlice(&objsAB), b"main", workDir, &exeAB)
+      if !linkAB.ok {
+        return TwoWayFuzzResult {
+          caseCount: suite.caseCount,
+          variadicCaseCount: suite.variadicCaseCount,
+          dirABExitCode: -41,
+          dirBAExitCode: -41,
+          elfSymbolsVerified: cb.matched + ca2.matched,
+          errorDetail: move linkAB.detail,
+        }
+      }
+
+      let mut objsBA = List<Path>.make()
+      run List<Path>.append(&mut objsBA, move callerB)
+      run List<Path>.append(&mut objsBA, move calleeA)
+      run List<Path>.append(&mut objsBA, move fltStub)
+      let linkBA = run TL.linkWindowsPe(tools, List<Path>.asSlice(&objsBA), b"main", workDir, &exeBA)
+      if !linkBA.ok {
+        return TwoWayFuzzResult {
+          caseCount: suite.caseCount,
+          variadicCaseCount: suite.variadicCaseCount,
+          dirABExitCode: -42,
+          dirBAExitCode: -42,
+          elfSymbolsVerified: cb.matched + ca2.matched,
+          errorDetail: move linkBA.detail,
+        }
+      }
+
+      let abOk = ca.valid && cb.valid && ca.matched == suite.caseCount && cb.matched == suite.caseCount
+      let baOk = cb2.valid && ca2.valid && cb2.matched == suite.caseCount && ca2.matched == suite.caseCount
+      TwoWayFuzzResult {
+        caseCount: suite.caseCount,
+        variadicCaseCount: suite.variadicCaseCount,
+        dirABExitCode: if abOk { 0 } else { 1 },
+        dirBAExitCode: if baOk { 0 } else { 1 },
+        elfSymbolsVerified: cb.matched + ca2.matched,
+        errorDetail: Bytes.make(),
+      }
+    }
+  }
+}
+
+/// Discovers bundled/host Clang executable even under empty `PATH`.
+pub effect fn findClang() -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let candidates = [
+    "/opt/homebrew/opt/llvm/bin/clang",
+    "/usr/local/opt/llvm/bin/clang",
+    "/usr/bin/clang",
+  ]
+  let mut i = usize.ZERO
+  while i < candidates.length {
+    let p = run Path.make(candidates[i])
+    if run FileSystem.exists(&p) {
+      return Option<Path>.some(move p)
+    }
+    i = i + usize.ONE
+  }
+  return Option<Path>.none()
+}

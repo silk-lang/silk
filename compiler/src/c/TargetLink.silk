@@ -1,0 +1,1946 @@
+//! M6 Cross-Target `SsaLlvm` Object Compilation, Linking (`lld-link`, `wasm-ld`, `ld.lld`,
+//! host Mach-O), WASI `setjmp`/`longjmp` Runtime Support, and Live Wasm/WASI Execution.
+//!
+//! Provides standalone, `CImportBoundary`-clean entry points usable both by `c.Driver` on
+//! integration and directly by `c.AbiFuzz` and `c.NineTripleCases`:
+//! - **9-triple `SsaLlvm` lowering**: runs Silk's C23 frontend (`Preprocessor` -> `Parser` ->
+//!   `Stmt` -> `Reconcile` -> `LowerData`/`LowerSsa` -> `SsaVerification`/`SsaLegalize`/
+//!   `SsaPipeline`) -> `SsaLlvm.emitUnitFragment` -> `Bitcode.compile` ->
+//!   `clang -x ir -c --target=<triple>` for all 9 supported triples.
+//! - **Windows (`x86_64-pc-windows-msvc`)**: generates SDK-free import libraries via
+//!   `llvm-dlltool` (`kernel32.lib`, `ntdll.lib`, `ucrtbase.lib`) and links COFF `.o` objects
+//!   through `lld-link` into verified PE/COFF `.exe` binaries (`MZ` + `PE\0\0`).
+//! - **WebAssembly (`wasm32-unknown-unknown`, `wasm64-unknown-unknown`, `wasm32-wasip1`,
+//!   `wasm32-wasip2`)**: links standard Wasm `.o` objects through `wasm-ld` (including `wasi-libc`
+//!   `crt1-command.o` / `libc.a` + Wasm EH SjLj `__c_longjmp` tag + `rt.c` for hosted WASI
+//!   `setjmp`/`longjmp`) and executes live on Node.js (`WebAssembly.instantiate` & `require("wasi")`).
+//! - **Linux ELF64 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) & macOS Mach-O
+//!   (`aarch64-apple-darwin`, `x86_64-apple-darwin`)**: object magic verification, `ld.lld`
+//!   linking, and live host ARM64 execution.
+
+import backend.Bitcode
+import backend.SsaData { DataObject, Lowered, LoweredFunction }
+import backend.SsaFunction { Kind, SsaFunction }
+import backend.SsaLegalize
+import backend.SsaLegalize { LegalizeOptions }
+import backend.SsaLlvm
+import backend.SsaLlvm { EmitOptions, Unsupported as LlvmUnsupported }
+import backend.SsaPipeline
+import backend.SsaPipeline { Level, Skipped }
+import backend.SsaVerification
+import c.CompileUnit as CU
+import c.HostEnv { CcHostInput }
+import c.DeclCache as DC
+import c.Diag { ResolvedDiagnostic, Severity, WarningPolicy }
+import c.Loc as Loc { PpDiag }
+import c.LowerData as LD { CDataObject }
+import c.LowerSsa as LS
+import c.Parser as Parser { DeclSession, ParserDiag }
+import c.Predefs as Predefs { PpMode }
+import c.Preprocessor as PP { PpSession, SearchPaths }
+import c.Reconcile as Rec { EmitFunctionSpec, EmitObjectSpec, ReconcileDiag, SymbolBinding }
+import c.Scope { DeclKind }
+import c.Standard { LanguageMode }
+import c.Stmt as Stmt { TypedBody }
+import c.TypedTree { ExprKind, FunctionBodyRecord, TypedDecl, TypedExpr }
+import driver.LinuxLink
+import driver.NativeLinkInput { NativeLinkInput }
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Id }
+import silk.build.toolchain as Toolchain
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { WriterError }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError, ProcessRequest }
+import silk.system.filesystem { DirectoryEntry, FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.text.string { String }
+
+/// Discovered cross-compilation and linking toolchain paths.
+pub struct TargetTools {
+  pub clang: Option<Path>,
+  pub wasmLd: Option<Path>,
+  pub lldLink: Option<Path>,
+  pub ldLld: Option<Path>,
+  pub llvmDlltool: Option<Path>,
+  pub node: Option<Path>,
+  pub zig: Option<Path>,
+}
+
+/// Discovered WASI sysroot headers and link archives (`crt1-command.o`, `libc.a`, helper archives).
+pub struct WasiSysroot {
+  pub includeDirs: List<Bytes>,
+  pub crt1: Path,
+  pub libs: List<Path>,
+  pub sjljRtSource: Option<Path>,
+}
+
+/// Outcome of compiling an object or linking an output artifact.
+pub struct LinkOutcome {
+  pub ok: bool,
+  pub exitCode: i32,
+  pub detail: Bytes,
+}
+
+/// Outcome of executing a linked binary or Wasm/WASI module.
+pub struct ExecOutcome {
+  pub exitCode: i32,
+  pub stdout: Bytes,
+  pub stderr: Bytes,
+}
+
+/// Options controlling `compileCSourceToSsaLlvmObject` and `compileCFileToSsaLlvmObject`.
+pub struct CompileSsaOptions {
+  pub optFlag: Bytes,
+  pub hosted: bool,
+  pub enableWasmSjlj: bool,
+  pub includeDirs: List<Bytes>,
+  pub systemIncludeDirs: List<Bytes>,
+  pub extraDefines: List<Bytes>,
+}
+
+impl CompileSsaOptions {
+  /// Default freestanding `-O0` compilation options.
+  pub effect fn freestanding() -> CompileSsaOptions
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return CompileSsaOptions {
+      optFlag: run Bytes.copy(b"-O0"),
+      hosted: false,
+      enableWasmSjlj: false,
+      includeDirs: List<Bytes>.make(),
+      systemIncludeDirs: List<Bytes>.make(),
+      extraDefines: List<Bytes>.make(),
+    }
+  }
+
+  /// Default hosted `-O0` compilation options.
+  pub effect fn hostedDefault() -> CompileSsaOptions
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return CompileSsaOptions {
+      optFlag: run Bytes.copy(b"-O0"),
+      hosted: true,
+      enableWasmSjlj: false,
+      includeDirs: List<Bytes>.make(),
+      systemIncludeDirs: List<Bytes>.make(),
+      extraDefines: List<Bytes>.make(),
+    }
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn readLe16(b: &[u8], off: usize) -> u16 {
+  return u8.toU16(b[off]) | u16.shiftLeft(u8.toU16(b[off + usize.ONE]), 8)
+}
+
+fn readLe32(b: &[u8], off: usize) -> u32 {
+  return u8.toU32(b[off])
+    | u32.shiftLeft(u8.toU32(b[off + usize.ONE]), 8)
+    | u32.shiftLeft(u8.toU32(b[off + 2]), 16)
+    | u32.shiftLeft(u8.toU32(b[off + 3]), 24)
+}
+
+/// Canonical LLVM target triple string for each of the 9 supported `Target.Id` values.
+pub fn targetTriple(id: Id) -> &'static [u8] {
+  return match id {
+    Id.Aarch64AppleDarwin => b"aarch64-apple-darwin"
+    Id.X8664AppleDarwin => b"x86_64-apple-darwin"
+    Id.Aarch64UnknownLinuxGnu => b"aarch64-unknown-linux-gnu"
+    Id.X8664UnknownLinuxGnu => b"x86_64-unknown-linux-gnu"
+    Id.X8664PcWindowsMsvc => b"x86_64-pc-windows-msvc"
+    Id.Wasm32UnknownUnknown => b"wasm32-unknown-unknown"
+    Id.Wasm32Wasip1 => b"wasm32-wasip1"
+    Id.Wasm32Wasip2 => b"wasm32-wasip2"
+    Id.Wasm64UnknownUnknown => b"wasm64-unknown-unknown"
+  }
+}
+
+/// Returns `true` for all four WebAssembly target triples.
+pub fn isWasmTarget(id: Id) -> bool {
+  return id == Id.Wasm32UnknownUnknown
+    || id == Id.Wasm32Wasip1
+    || id == Id.Wasm32Wasip2
+    || id == Id.Wasm64UnknownUnknown
+}
+
+/// Returns `true` for WASI targets (`wasm32-wasip1`, `wasm32-wasip2`).
+pub fn isWasiTarget(id: Id) -> bool {
+  return id == Id.Wasm32Wasip1 || id == Id.Wasm32Wasip2
+}
+
+/// Returns pointer width in bits for `id` (`32` for `wasm32-*`, `64` for all others).
+pub fn addressBitsForTarget(id: Id) -> usize {
+  if id == Id.Wasm32UnknownUnknown || id == Id.Wasm32Wasip1 || id == Id.Wasm32Wasip2 {
+    return 32
+  }
+  return 64
+}
+
+/// Verifies relocatable object-file magic and machine/CPU header for `id`.
+pub fn verifyObjectMagic(bytes: &[u8], id: Id) -> bool {
+  if bytes.length < 16 {
+    return false
+  }
+  return match id {
+    Id.Aarch64AppleDarwin => {
+      // MH_MAGIC_64 (0xFEEDFACF LE) + CPU_TYPE_ARM64 (0x0100000C LE)
+      readLe32(bytes, 0) == 0xFEEDFACF && readLe32(bytes, 4) == 0x0100000C
+    }
+    Id.X8664AppleDarwin => {
+      // MH_MAGIC_64 (0xFEEDFACF LE) + CPU_TYPE_X86_64 (0x01000007 LE)
+      readLe32(bytes, 0) == 0xFEEDFACF && readLe32(bytes, 4) == 0x01000007
+    }
+    Id.Aarch64UnknownLinuxGnu => {
+      // ELF64 LE ET_REL EM_AARCH64 (183)
+      bytes.length >= 20
+        && bytes[0] == 0x7F && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+        && bytes[4] == 2 && bytes[5] == 1
+        && readLe16(bytes, 16) == 1 && readLe16(bytes, 18) == 183
+    }
+    Id.X8664UnknownLinuxGnu => {
+      // ELF64 LE ET_REL EM_X86_64 (62)
+      bytes.length >= 20
+        && bytes[0] == 0x7F && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70
+        && bytes[4] == 2 && bytes[5] == 1
+        && readLe16(bytes, 16) == 1 && readLe16(bytes, 18) == 62
+    }
+    Id.X8664PcWindowsMsvc => {
+      // COFF IMAGE_FILE_MACHINE_AMD64 (0x8664)
+      readLe16(bytes, 0) == 0x8664
+    }
+    Id.Wasm32UnknownUnknown => verifyWasmModule(bytes)
+    Id.Wasm32Wasip1 => verifyWasmModule(bytes)
+    Id.Wasm32Wasip2 => verifyWasmModule(bytes)
+    Id.Wasm64UnknownUnknown => verifyWasmModule(bytes)
+  }
+}
+
+/// Verifies a Windows x86-64 PE/COFF executable (`MZ` DOS header -> `PE\0\0` + `0x8664`).
+pub fn verifyPeExecutable(bytes: &[u8]) -> bool {
+  if bytes.length < 64 {
+    return false
+  }
+  if bytes[0] != 0x4D || bytes[1] != 0x5A {
+    return false
+  }
+  let peOff = u32.toUsize(readLe32(bytes, 60))
+  if peOff + 6 > bytes.length {
+    return false
+  }
+  return bytes[peOff] == 0x50
+    && bytes[peOff + usize.ONE] == 0x45
+    && bytes[peOff + 2] == 0
+    && bytes[peOff + 3] == 0
+    && readLe16(bytes, peOff + 4) == 0x8664
+}
+
+/// Verifies a WebAssembly binary header (`\0asm` version 1).
+pub fn verifyWasmModule(bytes: &[u8]) -> bool {
+  if bytes.length < 8 {
+    return false
+  }
+  return bytes[0] == 0x00
+    && bytes[1] == 0x61
+    && bytes[2] == 0x73
+    && bytes[3] == 0x6D
+    && bytes[4] == 0x01
+    && bytes[5] == 0x00
+    && bytes[6] == 0x00
+    && bytes[7] == 0x00
+}
+
+/// Verifies an ELF64 executable or relocatable output (`\x7fELF`, class 64, LE, machine match).
+pub fn verifyElf64Binary(bytes: &[u8], id: Id) -> bool {
+  if bytes.length < 20 {
+    return false
+  }
+  if bytes[0] != 0x7F || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70 {
+    return false
+  }
+  if bytes[4] != 2 || bytes[5] != 1 {
+    return false
+  }
+  let wantMachine: u16 = if id == Id.Aarch64UnknownLinuxGnu { 183 } else { 62 }
+  return readLe16(bytes, 18) == wantMachine
+}
+
+// =================================================================================================
+// Tool & WASI Sysroot Discovery
+// =================================================================================================
+
+effect fn firstExistingPath(candidates: &[string]) -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut i = usize.ZERO
+  while i < candidates.length {
+    let p = run Path.make(candidates[i])
+    if run FileSystem.exists(&p) {
+      return Option<Path>.some(move p)
+    }
+    i = i + usize.ONE
+  }
+  return Option<Path>.none()
+}
+
+fn homePrefixOfPath(raw: &[u8]) -> Option<&[u8]> {
+  // Match `/Users/<user>/...` or `/home/<user>/...` (3rd slash ends home prefix).
+  let isUsers = raw.length >= 8 && sameBytes(Slice.view<u8>(raw, 0, 7), b"/Users/")
+  let isHome = raw.length >= 7 && sameBytes(Slice.view<u8>(raw, 0, 6), b"/home/")
+  if !isUsers && !isHome {
+    return Option<&[u8]>.none()
+  }
+  let mut slashes: u32 = 0
+  let mut i = usize.ZERO
+  while i < raw.length {
+    if raw[i] == 47 {
+      slashes = slashes + 1
+      if slashes == 3 && i > usize.ONE {
+        return Option<&[u8]>.some(Slice.view<u8>(raw, usize.ZERO, i))
+      }
+    }
+    i = i + usize.ONE
+  }
+  return Option<&[u8]>.none()
+}
+
+/// Derives the user's home directory from `HOME` when set, or from `/Users/<name>` / `/home/<name>`
+/// prefix of `hintPath` or working directory (when `silk test` sanitizes `HOME`).
+effect fn resolveHomeDir(hintPath: &Option<Path>) -> Option<Path>
+  ! FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut Allocator {
+  if let Option<Bytes>.Some { value: homeBytes } = move run HostInput.variableNamed("HOME") {
+    if Bytes.length(&homeBytes) > usize.ZERO {
+      return Option<Path>.some(run Path.fromBytes(Bytes.asSlice(&homeBytes)))
+    }
+  }
+  if let Option<Path>.Some { value: hp } = &hintPath.* {
+    if let Option<&[u8]>.Some { value: pref } = homePrefixOfPath(Path.rawBytes(&hp)) {
+      return Option<Path>.some(run Path.fromBytes(pref))
+    }
+  }
+  let cwdBytes = run CcHostInput.currentDirectory()
+  if let Option<&[u8]>.Some { value: pref2 } = homePrefixOfPath(Bytes.asSlice(&cwdBytes)) {
+    return Option<Path>.some(run Path.fromBytes(pref2))
+  }
+  return Option<Path>.none()
+}
+
+effect fn findSiblingOrFallback(clang: &Option<Path>, siblingName: string, fallbacks: &[string]) -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if let Option<Path>.Some { value: clangPath } = &clang.* {
+    if let Option<Path>.Some { value: binDir } = move run Path.parent(&clangPath) {
+      let sib = run Path.join(&binDir, siblingName)
+      if run FileSystem.exists(&sib) {
+        return Option<Path>.some(move sib)
+      }
+    }
+  }
+  return run firstExistingPath(fallbacks)
+}
+
+/// Discovers bundled Silk LLVM tools (`clang`, `wasm-ld`, `lld-link`, `ld.lld`, `llvm-dlltool`),
+/// plus `node` and `zig`, with Homebrew/system fallbacks.
+pub effect fn discoverTools() -> TargetTools
+  ! FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut Allocator {
+  let fallbackSelf = run Path.make("/usr/bin/silkc")
+  let clang = match move run Toolchain.compiler(&fallbackSelf, Option<&[u8]>.none()) {
+    Option<Path>.Some { value } => Option<Path>.some(move value)
+    Option<Path>.None => run firstExistingPath(&[
+      "/opt/homebrew/opt/llvm/bin/clang",
+      "/usr/local/opt/llvm/bin/clang",
+      "/usr/bin/clang",
+    ])
+  }
+  let wasmLd = run findSiblingOrFallback(&clang, "wasm-ld", &[
+    "/opt/homebrew/opt/lld/bin/wasm-ld",
+    "/opt/homebrew/opt/llvm/bin/wasm-ld",
+    "/usr/local/opt/lld/bin/wasm-ld",
+    "/usr/bin/wasm-ld",
+  ])
+  let lldLink = run findSiblingOrFallback(&clang, "lld-link", &[
+    "/opt/homebrew/opt/lld/bin/lld-link",
+    "/opt/homebrew/opt/llvm/bin/lld-link",
+    "/usr/local/opt/lld/bin/lld-link",
+    "/usr/bin/lld-link",
+  ])
+  let ldLld = run findSiblingOrFallback(&clang, "ld.lld", &[
+    "/opt/homebrew/opt/lld/bin/ld.lld",
+    "/opt/homebrew/opt/llvm/bin/ld.lld",
+    "/usr/local/opt/lld/bin/ld.lld",
+    "/usr/bin/ld.lld",
+  ])
+  let llvmDlltool = run findSiblingOrFallback(&clang, "llvm-dlltool", &[
+    "/opt/homebrew/opt/llvm/bin/llvm-dlltool",
+    "/usr/local/opt/llvm/bin/llvm-dlltool",
+    "/usr/bin/llvm-dlltool",
+  ])
+  let node = run firstExistingPath(&[
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+  ])
+  let mut zig = Option<Path>.none()
+  if let Option<Path>.Some { value: homePath } = move run resolveHomeDir(&clang) {
+    let homeZig = run Path.join(&homePath, "zig/zig")
+    if run FileSystem.exists(&homeZig) {
+      zig = Option<Path>.some(move homeZig)
+    }
+  }
+  if Option<Path>.isNone(&zig) {
+    zig = run firstExistingPath(&[
+      "/opt/homebrew/bin/zig",
+      "/usr/local/bin/zig",
+      "/usr/bin/zig",
+    ])
+  }
+  return TargetTools {
+    clang: move clang,
+    wasmLd: move wasmLd,
+    lldLink: move lldLink,
+    ldLld: move ldLld,
+    llvmDlltool: move llvmDlltool,
+    node: move node,
+    zig: move zig,
+  }
+}
+
+effect fn toolRequest(tool: &Path) -> ProcessRequest
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let mut req = run ChildProcess.request(tool)
+  let mut pathEnv = Bytes.make()
+  if let Option<Path>.Some { value: dir } = move run Path.parent(tool) {
+    run Bytes.append(&mut pathEnv, Path.rawBytes(&dir))
+    run Bytes.append(&mut pathEnv, b":")
+  }
+  run Bytes.append(&mut pathEnv, b"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+  run ChildProcess.setVariableBytes(&mut req, b"PATH", Bytes.asSlice(&pathEnv))
+  return move req
+}
+
+fn parseArMemberSize(hdr: &[u8], off: usize) -> usize {
+  let mut acc = usize.ZERO
+  let mut i = off + 48
+  let end = off + 58
+  while i < end {
+    let ch = hdr[i]
+    if ch >= 48 && ch <= 57 {
+      acc = acc * 10 + u8.toUsize(ch - 48)
+    }
+    i = i + usize.ONE
+  }
+  return acc
+}
+
+fn isArArchiveWithWasmMember(bytes: &[u8]) -> bool {
+  if bytes.length < 80 {
+    return false
+  }
+  // Standard Unix ar magic: "!<arch>\n"
+  if bytes[0] != 33 || bytes[1] != 60 || bytes[2] != 97 || bytes[3] != 114
+    || bytes[4] != 99 || bytes[5] != 104 || bytes[6] != 62 || bytes[7] != 10 {
+    return false
+  }
+  // Walk ar member headers directly (skipping `/` symbol index and `//` GNU long-names table).
+  let mut pos: usize = 8
+  let mut hops: u32 = 0
+  while pos + 60 <= bytes.length && hops < 16 {
+    let memberSize = parseArMemberSize(bytes, pos)
+    let bodyOff = pos + 60
+    if bodyOff + 8 <= bytes.length {
+      // Skip special symbol/string-table members (`/` or `//`).
+      let isSpecial = bytes[pos] == 47 && (bytes[pos + usize.ONE] == 32 || bytes[pos + usize.ONE] == 47)
+      if !isSpecial {
+        return verifyWasmModule(Slice.view<u8>(bytes, bodyOff, 8))
+      }
+    }
+    let padded = if (memberSize & usize.ONE) == usize.ONE { memberSize + usize.ONE } else { memberSize }
+    if bodyOff + padded <= pos {
+      break
+    }
+    pos = bodyOff + padded
+    hops = hops + 1
+  }
+  return false
+}
+
+struct ZigWasiCacheScan {
+  crt1: Option<Path>,
+  libcA: Option<Path>,
+  zigcA: Option<Path>,
+  rtA: Option<Path>,
+}
+
+effect fn scanZigCacheWasiLibs(cacheO: &Path) -> ZigWasiCacheScan
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut crt1 = Option<Path>.none()
+  let mut libcA = Option<Path>.none()
+  let mut zigcA = Option<Path>.none()
+  let mut rtA = Option<Path>.none()
+
+  let entriesRes = run Effect.result(FileSystem.listDirectory(cacheO))
+  let entries = match move entriesRes {
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return ZigWasiCacheScan { crt1: move crt1, libcA: move libcA, zigcA: move zigcA, rtA: move rtA } }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let slice = List<DirectoryEntry>.asSlice(&entries)
+  let mut i = usize.ZERO
+  while i < slice.length {
+    let dirPath = &slice[i].path
+    if Option<Path>.isNone(&crt1) {
+      let cand = match move run Effect.result(Path.join(dirPath, "crt1-command.o")) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => Option<Path>.none()
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Option<Path>.Some { value: p } = move cand {
+        if let Result<Bytes, FileError | OutOfMemoryError>.Success { value: data } = move run Effect.result(FileSystem.readFile(&p)) {
+          if verifyWasmModule(Bytes.asSlice(&data)) {
+            crt1 = Option<Path>.some(move p)
+          }
+        }
+      }
+    }
+    if Option<Path>.isNone(&libcA) {
+      let cand = match move run Effect.result(Path.join(dirPath, "libc.a")) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => Option<Path>.none()
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Option<Path>.Some { value: p } = move cand {
+        if let Result<Bytes, FileError | OutOfMemoryError>.Success { value: data } = move run Effect.result(FileSystem.readFile(&p)) {
+          if isArArchiveWithWasmMember(Bytes.asSlice(&data)) {
+            libcA = Option<Path>.some(move p)
+          }
+        }
+      }
+    }
+    if Option<Path>.isNone(&zigcA) {
+      let cand = match move run Effect.result(Path.join(dirPath, "libzigc.a")) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => Option<Path>.none()
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Option<Path>.Some { value: p } = move cand {
+        if let Result<Bytes, FileError | OutOfMemoryError>.Success { value: data } = move run Effect.result(FileSystem.readFile(&p)) {
+          if isArArchiveWithWasmMember(Bytes.asSlice(&data)) {
+            zigcA = Option<Path>.some(move p)
+          }
+        }
+      }
+    }
+    if Option<Path>.isNone(&rtA) {
+      let cand = match move run Effect.result(Path.join(dirPath, "libcompiler_rt.a")) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => Option<Path>.some(move value)
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => Option<Path>.none()
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      if let Option<Path>.Some { value: p } = move cand {
+        if let Result<Bytes, FileError | OutOfMemoryError>.Success { value: data } = move run Effect.result(FileSystem.readFile(&p)) {
+          if isArArchiveWithWasmMember(Bytes.asSlice(&data)) {
+            rtA = Option<Path>.some(move p)
+          }
+        }
+      }
+    }
+    if Option<Path>.isSome(&crt1)
+      && Option<Path>.isSome(&libcA)
+      && Option<Path>.isSome(&zigcA)
+      && Option<Path>.isSome(&rtA) {
+      break
+    }
+    i = i + usize.ONE
+  }
+  return ZigWasiCacheScan { crt1: move crt1, libcA: move libcA, zigcA: move zigcA, rtA: move rtA }
+}
+
+/// Discovers a usable WASI sysroot (`wasi-libc` headers, `crt1-command.o`, `libc.a`, helper
+/// archives, and Wasm SjLj `rt.c`). Checks standard `wasi-sysroot` directories first, then Zig's
+/// bundled `wasi-libc` headers and cached archives (warming Zig's cache on demand if empty).
+pub effect fn discoverWasiSysroot(
+  tools: &TargetTools,
+  workDir: &Path,
+) -> Option<WasiSysroot>
+  ! FileError | HostInputError | ProcessError | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  // 1. Check standard wasi-sdk sysroot paths.
+  let stdRoots = [
+    "/opt/homebrew/share/wasi-sysroot",
+    "/opt/wasi-sdk/share/wasi-sysroot",
+    "/usr/share/wasi-sysroot",
+  ]
+  let mut ri = usize.ZERO
+  while ri < stdRoots.length {
+    let root = run Path.make(stdRoots[ri])
+    let crt1 = run Path.join(&root, "lib/wasm32-wasi/crt1-command.o")
+    let libcA = run Path.join(&root, "lib/wasm32-wasi/libc.a")
+    let inc = run Path.join(&root, "include/wasm32-wasi")
+    let hasCrt1 = run FileSystem.exists(&crt1)
+    let hasLibc = run FileSystem.exists(&libcA)
+    if hasCrt1 && hasLibc {
+      let mut incs = List<Bytes>.make()
+      if run FileSystem.exists(&inc) {
+        run List<Bytes>.append(&mut incs, run Bytes.copy(Path.rawBytes(&inc)))
+      } else {
+        let incPlain = run Path.join(&root, "include")
+        run List<Bytes>.append(&mut incs, run Bytes.copy(Path.rawBytes(&incPlain)))
+      }
+      let mut libs = List<Path>.make()
+      run List<Path>.append(&mut libs, move libcA)
+      return Option<WasiSysroot>.some(WasiSysroot {
+        includeDirs: move incs,
+        crt1: move crt1,
+        libs: move libs,
+        sjljRtSource: Option<Path>.none(),
+      })
+    }
+    ri = ri + usize.ONE
+  }
+
+  // 2. Use Zig's bundled wasi-libc headers + cached wasm32-wasi crt1/libc archives.
+  let zigPath = match &tools.zig {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => { return Option<WasiSysroot>.none() }
+  }
+  let zigDir = match move run Path.parent(&zigPath) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return Option<WasiSysroot>.none() }
+  }
+  let incWasi = run Path.join(&zigDir, "lib/libc/include/wasm-wasi-musl")
+  let incMusl = run Path.join(&zigDir, "lib/libc/include/generic-musl")
+  if !run FileSystem.exists(&incWasi) {
+    return Option<WasiSysroot>.none()
+  }
+  let rtSrc = run Path.join(&zigDir, "lib/libc/wasi/libc-top-half/musl/src/setjmp/wasm32/rt.c")
+  let rtOpt = if run FileSystem.exists(&rtSrc) {
+    Option<Path>.some(move rtSrc)
+  } else {
+    Option<Path>.none()
+  }
+
+  let homePath = match move run resolveHomeDir(&tools.zig) {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return Option<WasiSysroot>.none() }
+  }
+  let cacheO = run Path.join(&homePath, ".cache/zig/o")
+
+  let mut scanned = run scanZigCacheWasiLibs(&cacheO)
+  if Option<Path>.isNone(&scanned.crt1) || Option<Path>.isNone(&scanned.libcA) {
+    // Warm Zig's wasm32-wasi libc cache once with a tiny hello program.
+    run FileSystem.createDirectoriesRecursively(workDir)
+    let warmC = run Path.join(workDir, "_wasi_warm.c")
+    let warmWasm = run Path.join(workDir, "_wasi_warm.wasm")
+    run FileSystem.writeFile(&warmC, b"#include <stdio.h>\nint main(void) { printf(\"w\"); return 0; }\n")
+    let mut req = run toolRequest(&zigPath)
+    run ChildProcess.addArgument(&mut req, "cc")
+    run ChildProcess.addArgument(&mut req, "--target=wasm32-wasi")
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&warmC))
+    run ChildProcess.addArgument(&mut req, "-o")
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&warmWasm))
+    drop run ChildProcess.submit(&req)
+    scanned = run scanZigCacheWasiLibs(&cacheO)
+  }
+
+  let crt1 = match move scanned.crt1 {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return Option<WasiSysroot>.none() }
+  }
+  let libcA = match move scanned.libcA {
+    Option<Path>.Some { value } => move value
+    Option<Path>.None => { return Option<WasiSysroot>.none() }
+  }
+
+  let mut incs = List<Bytes>.make()
+  run List<Bytes>.append(&mut incs, run Bytes.copy(Path.rawBytes(&incWasi)))
+  if run FileSystem.exists(&incMusl) {
+    run List<Bytes>.append(&mut incs, run Bytes.copy(Path.rawBytes(&incMusl)))
+  }
+  let mut libs = List<Path>.make()
+  run List<Path>.append(&mut libs, run Path.fromBytes(Path.rawBytes(&libcA)))
+  if let Option<Path>.Some { value: zc } = move scanned.zigcA {
+    run List<Path>.append(&mut libs, move zc)
+  }
+  if let Option<Path>.Some { value: rta } = move scanned.rtA {
+    run List<Path>.append(&mut libs, move rta)
+  }
+  // Repeat libc.a once to resolve cyclic libc <-> libzigc/libcompiler_rt references cleanly.
+  run List<Path>.append(&mut libs, move libcA)
+
+  return Option<WasiSysroot>.some(WasiSysroot {
+    includeDirs: move incs,
+    crt1: move crt1,
+    libs: move libs,
+    sjljRtSource: move rtOpt,
+  })
+}
+
+// =================================================================================================
+// C23 Frontend -> `SsaData.Lowered` -> `SsaLlvm` -> Target Object Compilation (All 9 Triples)
+// =================================================================================================
+
+effect fn appendMacroDefine(out: &mut Bytes, spec: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run Bytes.append(&mut out.*, b"#define ")
+  let mut eqAt = usize.MAX
+  let mut i = usize.ZERO
+  while i < spec.length {
+    if spec[i] == 61 {
+      eqAt = i
+      break
+    }
+    i = i + usize.ONE
+  }
+  if eqAt == usize.MAX {
+    run Bytes.append(&mut out.*, spec)
+    run Bytes.append(&mut out.*, b" 1\n")
+  } else {
+    run Bytes.append(&mut out.*, Slice.view<u8>(spec, usize.ZERO, eqAt))
+    run Bytes.append(&mut out.*, b" ")
+    run Bytes.append(&mut out.*, Slice.view<u8>(spec, eqAt + usize.ONE, spec.length - eqAt - usize.ONE))
+    run Bytes.append(&mut out.*, b"\n")
+  }
+  return ()
+}
+
+/// Emits a tiny WASI `__main_void` shim calling `main` so `wasi-libc` `crt1-command.o` (`_start`)
+/// enters a Silk-compiled `int main(void)` cleanly.
+/// Synthesizes WASI `crt1-command.o`'s 1-instruction `__main_void` wrapper calling `main`.
+pub effect fn buildWasiMainVoidShim(addressBits: usize, mainParamCount: usize) -> SsaFunction
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut f = run SsaFunction.make(b"__main_void", addressBits)
+  let i32Kind = Kind.integer(32)
+  let ptrKind = Kind.address(addressBits)
+  f.setResult(i32Kind)
+  let entry = run f.newBlock()
+  f.startBlock(entry)
+  let rc = if mainParamCount == usize.ZERO {
+    let noArgs: [u64; 0] = []
+    run f.call(b"main", &noArgs, i32Kind)
+  } else {
+    let zeroI32 = run f.integer(32, 0)
+    let nullPtr = run f.constant(ptrKind, 0)
+    let twoArgs: [u64; 2] = [zeroI32, nullPtr]
+    run f.call(b"main", &twoArgs, i32Kind)
+  }
+  run f.ret(rc)
+  run f.finish()
+  return move f
+}
+
+/// Lowers one C23 source file on disk through Silk's C23 frontend (`Preprocessor` -> `Parser` ->
+/// `Stmt` -> `Reconcile` -> `LowerData` -> `LowerSsa` -> `SsaVerification` -> `SsaLegalize` ->
+/// `SsaPipeline`) into a target-neutral `SsaData.Lowered` unit ready for `SsaLlvm`.
+pub effect fn lowerCFileToSsaUnit(
+  srcPath: &Path,
+  targetId: Id,
+  opts: &CompileSsaOptions,
+  workingDir: &[u8],
+) -> Result<Lowered, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let target = CTarget.forId(targetId)
+  let mode = Option<LanguageMode>.unwrapOr(LanguageMode.parse(b"c23"), LanguageMode.default())
+  let ppMode = PpMode.fromTarget(mode, &target, opts.hosted)
+
+  let mut paths = SearchPaths.make()
+  let incSlice = List<Bytes>.asSlice(&opts.includeDirs)
+  let mut i = usize.ZERO
+  while i < incSlice.length {
+    run SearchPaths.addDir(&mut paths, Bytes.asSlice(&incSlice[i]))
+    i = i + usize.ONE
+  }
+  // Always discover compiler-owned headers (`compiler/headers/c`) before platform SDK headers.
+  run CU.addBuiltinHeaderDirs(&mut paths, workingDir)
+  let sysIncSlice = List<Bytes>.asSlice(&opts.systemIncludeDirs)
+  i = usize.ZERO
+  while i < sysIncSlice.length {
+    run SearchPaths.addSystemDir(&mut paths, Bytes.asSlice(&sysIncSlice[i]))
+    i = i + usize.ONE
+  }
+  if sysIncSlice.length == usize.ZERO {
+    run CU.addDefaultSdkIncludeDirs(&mut paths, &target, opts.hosted)
+  }
+
+  let mut predefs = run Predefs.generateStandardPredefs(&ppMode)
+  if opts.enableWasmSjlj {
+    run appendMacroDefine(&mut predefs, b"__wasm_exception_handling__=1")
+  }
+  let defSlice = List<Bytes>.asSlice(&opts.extraDefines)
+  i = usize.ZERO
+  while i < defSlice.length {
+    run appendMacroDefine(&mut predefs, Bytes.asSlice(&defSlice[i]))
+    i = i + usize.ONE
+  }
+
+  let mut session = run PpSession.makeWithMode(ppMode, false)
+  let noForced: [Bytes; 0] = []
+  let ppUnit = run PP.preprocessUnitWithIncludes(
+    &mut session,
+    &paths,
+    Bytes.asSlice(&predefs),
+    &noForced,
+    Path.rawBytes(srcPath),
+  )
+
+  let rawPpDiags = List<PpDiag>.asSlice(&ppUnit.diagnostics)
+  let mut pdi = usize.ZERO
+  while pdi < rawPpDiags.length {
+    if rawPpDiags[pdi].defaultSeverity == Loc.SEV_ERROR {
+      let mut msg = run Bytes.copy(b"preprocess error: ")
+      let off = u32.toUsize(rawPpDiags[pdi].messageStart)
+      let len = u32.toUsize(rawPpDiags[pdi].messageLen)
+      let dStrs = Bytes.asSlice(&ppUnit.diagStrings)
+      if off + len <= dStrs.length {
+        run Bytes.append(&mut msg, Slice.view<u8>(dStrs, off, len))
+      }
+      return Result<Lowered, Bytes>.failResult(move msg)
+    }
+    pdi = pdi + usize.ONE
+  }
+
+  let mut declSess = run DeclSession.make(false)
+  let tObj = target.target()
+  let modeHash = DC.computeDeclModeHash(mode, tObj.name(), ContentHash { high: if opts.hosted { 1 } else { 0 }, low: 0 })
+  let parsed = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&ppUnit.chunks),
+    mode,
+    &target,
+    opts.hosted,
+    modeHash,
+    &mut declSess,
+    &session.chunkPool,
+    &session.embedPool,
+    &session.idents,
+  )
+  let pDiags = List<ParserDiag>.asSlice(&parsed.diags)
+  let mut pi = usize.ZERO
+  while pi < pDiags.length {
+    if pDiags[pi].code.defaultSeverity() == Severity.Error {
+      let mut msg = run Bytes.copy(b"parse error: ")
+      run Bytes.append(&mut msg, pDiags[pi].code.spelling())
+      return Result<Lowered, Bytes>.failResult(move msg)
+    }
+    pi = pi + usize.ONE
+  }
+
+  let decls = List<TypedDecl>.asSlice(&parsed.typed.decls)
+  let bodyRecs = List<FunctionBodyRecord>.asSlice(&parsed.typed.bodies)
+  let mut bodies = List<TypedBody>.make()
+  let mut bi = usize.ZERO
+  while bi < bodyRecs.length {
+    let fDecl = decls[u32.toUsize(bodyRecs[bi].declId)]
+    let tb = run Stmt.parseFunctionBody(
+      List<u32>.asSlice(&ppUnit.chunks),
+      &bodyRecs[bi],
+      fDecl,
+      &parsed.scope,
+      mode,
+      &target,
+      opts.hosted,
+      &mut declSess,
+      &session.chunkPool,
+      &session.embedPool,
+      &session.idents,
+    )
+    run List<TypedBody>.append(&mut bodies, move tb)
+    bi = bi + usize.ONE
+  }
+
+  let plan = run Rec.reconcileUnitWithLabels(
+    &parsed.typed,
+    List<TypedBody>.asSlice(&bodies),
+    &declSess.types,
+    &session.idents,
+    List<Bytes>.asSlice(&declSess.asmLabels),
+    &target,
+    mode,
+  )
+  let policy = WarningPolicy.default()
+  let mut resolvedDiags = List<ResolvedDiagnostic>.make()
+  run CU.appendBodyAndReconcileDiags(
+    &mut resolvedDiags,
+    &ppUnit,
+    List<TypedBody>.asSlice(&bodies),
+    List<ReconcileDiag>.asSlice(&plan.diags),
+    &policy,
+  )
+  let rdSlice = List<ResolvedDiagnostic>.asSlice(&resolvedDiags)
+  let mut rdi = usize.ZERO
+  while rdi < rdSlice.length {
+    if rdSlice[rdi].severity == Severity.Error {
+      let mut msg = run Bytes.copy(b"body/reconcile error: ")
+      run Bytes.append(&mut msg, rdSlice[rdi].code.spelling())
+      run Bytes.append(&mut msg, b": ")
+      run Bytes.append(&mut msg, Bytes.asSlice(&rdSlice[rdi].message))
+      return Result<Lowered, Bytes>.failResult(move msg)
+    }
+    rdi = rdi + usize.ONE
+  }
+
+  let mut loweredUnit = Lowered.make()
+  let mut auxObjects = List<CDataObject>.make()
+
+  // File-scope data objects.
+  let objSpecs = List<EmitObjectSpec>.asSlice(&plan.objects)
+  let mut oi = usize.ZERO
+  while oi < objSpecs.length {
+    let os = &objSpecs[oi]
+    let d = decls[os.declIndex]
+    let cObj = run LD.lowerFileObject(
+      Bytes.asSlice(&os.linkSymbol),
+      d,
+      os.exported,
+      os.isInternal,
+      os.isTentativeZero,
+      &parsed.typed,
+      &declSess,
+      &session.embedPool,
+      &target,
+      &mut auxObjects,
+    )
+    run List<DataObject>.append(&mut loweredUnit.objects, move cObj.data)
+    oi = oi + usize.ONE
+  }
+
+  // Compute transitive demand for header `InlineOnly` functions.
+  let fnSpecs = List<EmitFunctionSpec>.asSlice(&plan.functions)
+  let bodySlice = List<TypedBody>.asSlice(&bodies)
+  let mut fnNeeded = List<bool>.make()
+  let mut fnEmitAsLocal = List<bool>.make()
+  let mut nfi = usize.ZERO
+  while nfi < fnSpecs.length {
+    let need = fnSpecs[nfi].binding != SymbolBinding.InlineOnly
+    run List<bool>.append(&mut fnNeeded, need)
+    run List<bool>.append(&mut fnEmitAsLocal, false)
+    nfi = nfi + usize.ONE
+  }
+  let mut demandChanged = true
+  while demandChanged {
+    demandChanged = false
+    let mut ci = usize.ZERO
+    while ci < fnSpecs.length {
+      if List<bool>.get(&fnNeeded, ci) {
+        let exs = List<TypedExpr>.asSlice(&bodySlice[fnSpecs[ci].bodyIndex].typed.exprs)
+        let mut ei = usize.ZERO
+        while ei < exs.length {
+          let ex = exs[ei]
+          if ex.kind == ExprKind.DeclRef && ex.declKind == DeclKind.Function && ex.declScopeDepth == 0 {
+            let mut ji = usize.ZERO
+            while ji < fnSpecs.length {
+              if !List<bool>.get(&fnNeeded, ji)
+                && fnSpecs[ji].binding == SymbolBinding.InlineOnly
+                && fnSpecs[ji].isHeaderInline
+                && fnSpecs[ji].name == ex.symIdent {
+                List<bool>.set(&mut fnNeeded, ji, true)
+                List<bool>.set(&mut fnEmitAsLocal, ji, true)
+                demandChanged = true
+              }
+              ji = ji + usize.ONE
+            }
+          }
+          ei = ei + usize.ONE
+        }
+      }
+      ci = ci + usize.ONE
+    }
+  }
+
+  let optLevel = if sameBytes(Bytes.asSlice(&opts.optFlag), b"-O0") { Level.None } else { Level.Speed }
+  let skipped = Skipped.none()
+  let isAarch64 = targetId == Id.Aarch64AppleDarwin || targetId == Id.Aarch64UnknownLinuxGnu
+  let mut hasMain = false
+  let mut mainParamCount = usize.ZERO
+  let mut hasMainVoid = false
+
+  let mut fi = usize.ZERO
+  while fi < fnSpecs.length {
+    let fs = &fnSpecs[fi]
+    let asLocalInline = List<bool>.get(&fnEmitAsLocal, fi)
+    if fs.binding != SymbolBinding.InlineOnly || asLocalInline {
+      let mut lowered = run LS.lowerFunctionBody(
+        Bytes.asSlice(&fs.linkSymbol),
+        &bodySlice[fs.bodyIndex],
+        decls,
+        mode,
+        &target,
+        &declSess,
+        &session.embedPool,
+        &session.idents,
+      )
+      run SsaVerification.verify(&lowered.function, b"c-lower")
+      drop run SsaLegalize.legalize(
+        &mut lowered.function,
+        LegalizeOptions {
+          widenNarrowWide: true,
+          lowerWideDivRem: false,
+          lowerWideFloatCasts: false,
+        },
+      )
+      run SsaPipeline.prepare(&mut lowered.function, optLevel, &skipped, isAarch64, false)
+      if opts.enableWasmSjlj && isWasmTarget(targetId) {
+        lowered.function.features = run Bytes.copy(b"+exception-handling")
+      }
+
+      let exportedBytes = if fs.binding == SymbolBinding.Local || asLocalInline {
+        Bytes.make()
+      } else {
+        run Bytes.copy(Bytes.asSlice(&fs.exportedSymbol))
+      }
+      if sameBytes(Bytes.asSlice(&exportedBytes), b"main") {
+        hasMain = true
+        mainParamCount = List<u64>.length(&lowered.function.arguments)
+      } else if sameBytes(Bytes.asSlice(&exportedBytes), b"__main_void") {
+        hasMainVoid = true
+      }
+
+      run List<LoweredFunction>.append(
+        &mut loweredUnit.functions,
+        LoweredFunction {
+          function: move lowered.function,
+          exported: move exportedBytes,
+        },
+      )
+
+      // Move per-function local objects (`static` locals, string literals) into the unit.
+      let mut revLoc = List<CDataObject>.make()
+      while List<CDataObject>.length(&lowered.localObjects) > usize.ZERO {
+        if let Option<CDataObject>.Some { value } = move List<CDataObject>.pop(&mut lowered.localObjects) {
+          run List<CDataObject>.append(&mut revLoc, move value)
+        }
+      }
+      while List<CDataObject>.length(&revLoc) > usize.ZERO {
+        if let Option<CDataObject>.Some { value } = move List<CDataObject>.pop(&mut revLoc) {
+          run List<DataObject>.append(&mut loweredUnit.objects, move value.data)
+        }
+      }
+    }
+    fi = fi + usize.ONE
+  }
+
+  // Move file-scope auxiliary objects into the unit.
+  let mut revAux = List<CDataObject>.make()
+  while List<CDataObject>.length(&auxObjects) > usize.ZERO {
+    if let Option<CDataObject>.Some { value } = move List<CDataObject>.pop(&mut auxObjects) {
+      run List<CDataObject>.append(&mut revAux, move value)
+    }
+  }
+  while List<CDataObject>.length(&revAux) > usize.ZERO {
+    if let Option<CDataObject>.Some { value } = move List<CDataObject>.pop(&mut revAux) {
+      run List<DataObject>.append(&mut loweredUnit.objects, move value.data)
+    }
+  }
+
+  // WASI `crt1-command.o` enters `__main_void`; synthesize the 1-instruction wrapper when `main`
+  // is defined in a WASI translation unit.
+  if isWasiTarget(targetId) && hasMain && !hasMainVoid {
+    let mut shim = run buildWasiMainVoidShim(addressBitsForTarget(targetId), mainParamCount)
+    if opts.enableWasmSjlj {
+      shim.features = run Bytes.copy(b"+exception-handling")
+    }
+    run List<LoweredFunction>.append(
+      &mut loweredUnit.functions,
+      LoweredFunction {
+        function: move shim,
+        exported: run Bytes.copy(b"__main_void"),
+      },
+    )
+  }
+
+  return Result<Lowered, Bytes>.succeed(move loweredUnit)
+}
+
+/// Emits `unit` through `SsaLlvm` -> `Bitcode.compile` -> `clang -x ir -c --target=<triple>`
+/// into a verified relocatable object file at `objPath`.
+pub effect fn compileSsaUnitToObject(
+  tools: &TargetTools,
+  unit: &Lowered,
+  targetId: Id,
+  optFlag: &[u8],
+  enableWasmSjlj: bool,
+  unitPrefix: &[u8],
+  workDir: &Path,
+  objPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found") }
+    }
+  }
+
+  let mut emitOpts = EmitOptions.plain()
+  emitOpts.unitPrefix = run Bytes.copy(unitPrefix)
+  emitOpts.allowStrictFloat = !isWasmTarget(targetId)
+  emitOpts.dsoLocalInternal = false
+
+  let fragRes = run Effect.result(SsaLlvm.emitUnitFragment(unit, addressBitsForTarget(targetId), &emitOpts))
+  let frag = match move fragRes {
+    Result<Bytes, LlvmUnsupported | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, LlvmUnsupported | OutOfMemoryError>.Failure { error } => match move error {
+      LlvmUnsupported u => {
+        let mut d = run Bytes.copy(b"SsaLlvm unsupported: ")
+        run Bytes.append(&mut d, String.utf8Bytes(u.reason))
+        return LinkOutcome { ok: false, exitCode: -2, detail: move d }
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+
+  let bcBytes = run Bitcode.compile(Bytes.asSlice(&frag))
+  run FileSystem.createDirectoriesRecursively(workDir)
+  let bcPath = run Path.join(workDir, "_ssa_unit.bc")
+  run FileSystem.writeFile(&bcPath, Bytes.asSlice(&bcBytes))
+
+  let mut req = run toolRequest(&clang)
+  run ChildProcess.addArgument(&mut req, "-x")
+  run ChildProcess.addArgument(&mut req, "ir")
+  run ChildProcess.addArgument(&mut req, "-c")
+  run ChildProcess.addArgumentBytes(&mut req, optFlag)
+  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
+  run ChildProcess.addArgument(&mut req, "-target")
+  run ChildProcess.addArgumentBytes(&mut req, targetTriple(targetId))
+  if enableWasmSjlj && isWasmTarget(targetId) {
+    run ChildProcess.addArgument(&mut req, "-mexception-handling")
+    run ChildProcess.addArgument(&mut req, "-mllvm")
+    run ChildProcess.addArgument(&mut req, "-wasm-enable-sjlj")
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&bcPath))
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(objPath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let objBytes = run FileSystem.readFile(objPath)
+  if !verifyObjectMagic(Bytes.asSlice(&objBytes), targetId) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -3,
+      detail: run Bytes.copy(b"compiled object failed target magic/header verification"),
+    }
+  }
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+/// End-to-end helper: compiles a C23 source file on disk via Silk's C23 frontend + `SsaLlvm`
+/// into a target relocatable object file at `objPath`.
+pub effect fn compileCFileToSsaLlvmObject(
+  tools: &TargetTools,
+  srcPath: &Path,
+  targetId: Id,
+  opts: &CompileSsaOptions,
+  workingDir: &[u8],
+  workDir: &Path,
+  objPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator | &mut MonotonicClock {
+  let lowered = match move run lowerCFileToSsaUnit(srcPath, targetId, opts, workingDir) {
+    Result<Lowered, Bytes>.Success { value } => move value
+    Result<Lowered, Bytes>.Failure { error } => {
+      return LinkOutcome { ok: false, exitCode: -4, detail: move error }
+    }
+  }
+  return run compileSsaUnitToObject(
+    tools,
+    &lowered,
+    targetId,
+    Bytes.asSlice(&opts.optFlag),
+    opts.enableWasmSjlj,
+    b"",
+    workDir,
+    objPath,
+  )
+}
+
+/// End-to-end helper: writes `source` to `workDir/<filename>` and compiles it via Silk's C23
+/// frontend + `SsaLlvm` into `objPath`.
+pub effect fn compileCSourceToSsaLlvmObject(
+  tools: &TargetTools,
+  source: &[u8],
+  filename: string,
+  targetId: Id,
+  opts: &CompileSsaOptions,
+  workingDir: &[u8],
+  workDir: &Path,
+  objPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator | &mut MonotonicClock {
+  run FileSystem.createDirectoriesRecursively(workDir)
+  let srcPath = run Path.join(workDir, filename)
+  run FileSystem.writeFile(&srcPath, source)
+  return run compileCFileToSsaLlvmObject(tools, &srcPath, targetId, opts, workingDir, workDir, objPath)
+}
+
+// =================================================================================================
+// Cross-Target Linkers (`lld-link`, `wasm-ld`, `ld.lld`, host Mach-O)
+// =================================================================================================
+
+effect fn buildWindowsImportLib(
+  dlltool: &Path,
+  defPath: &Path,
+  defBody: &[u8],
+  libPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  run FileSystem.writeFile(defPath, defBody)
+  let mut req = run toolRequest(dlltool)
+  run ChildProcess.addArgument(&mut req, "-m")
+  run ChildProcess.addArgument(&mut req, "i386:x86-64")
+  run ChildProcess.addArgument(&mut req, "-d")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(defPath))
+  run ChildProcess.addArgument(&mut req, "-l")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(libPath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return LinkOutcome {
+    ok: rc == 0,
+    exitCode: rc,
+    detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+  }
+}
+
+/// Links `x86_64-pc-windows-msvc` COFF `.o` objects through `lld-link` using SDK-free import
+/// libraries generated by `llvm-dlltool` (`kernel32.lib`, `ntdll.lib`, `ucrtbase.lib`) and
+/// verifies the resulting PE/COFF `.exe` header (`MZ` + `PE\0\0` + `0x8664`).
+pub effect fn linkWindowsPe(
+  tools: &TargetTools,
+  objects: &[Path],
+  entrySymbol: &[u8],
+  workDir: &Path,
+  outExePath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let lldLink = match &tools.lldLink {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"lld-link not found") }
+    }
+  }
+  let dlltool = match &tools.llvmDlltool {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"llvm-dlltool not found") }
+    }
+  }
+
+  run FileSystem.createDirectoriesRecursively(workDir)
+  let k32Def = run Path.join(workDir, "kernel32.def")
+  let k32Lib = run Path.join(workDir, "kernel32.lib")
+  let k32Res = run buildWindowsImportLib(
+    &dlltool,
+    &k32Def,
+    b"LIBRARY kernel32.dll\nEXPORTS\nExitProcess\nGetStdHandle\nWriteFile\nReadFile\nGetProcessHeap\nHeapAlloc\nHeapFree\nGetLastError\n",
+    &k32Lib,
+  )
+  if !k32Res.ok {
+    return move k32Res
+  }
+
+  let ntDef = run Path.join(workDir, "ntdll.def")
+  let ntLib = run Path.join(workDir, "ntdll.lib")
+  let ntRes = run buildWindowsImportLib(
+    &dlltool,
+    &ntDef,
+    b"LIBRARY ntdll.dll\nEXPORTS\nRtlExitUserProcess\n__chkstk\n_fltused\n",
+    &ntLib,
+  )
+  if !ntRes.ok {
+    return move ntRes
+  }
+
+  let ucrtDef = run Path.join(workDir, "ucrtbase.def")
+  let ucrtLib = run Path.join(workDir, "ucrtbase.lib")
+  let ucrtRes = run buildWindowsImportLib(
+    &dlltool,
+    &ucrtDef,
+    b"LIBRARY ucrtbase.dll\nEXPORTS\nexit\nabort\nmalloc\nfree\nmemcpy\nmemset\nmemmove\nstrlen\nputs\nprintf\n",
+    &ucrtLib,
+  )
+  if !ucrtRes.ok {
+    return move ucrtRes
+  }
+
+  let mut req = run toolRequest(&lldLink)
+  run ChildProcess.addArgument(&mut req, "/machine:x64")
+  run ChildProcess.addArgument(&mut req, "/subsystem:console")
+  let mut entryFlag = run Bytes.copy(b"/entry:")
+  run Bytes.append(&mut entryFlag, entrySymbol)
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&entryFlag))
+  let mut outFlag = run Bytes.copy(b"/out:")
+  run Bytes.append(&mut outFlag, Path.rawBytes(outExePath))
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&outFlag))
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&k32Lib))
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&ntLib))
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&ucrtLib))
+
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let peBytes = run FileSystem.readFile(outExePath)
+  if !verifyPeExecutable(Bytes.asSlice(&peBytes)) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -5,
+      detail: run Bytes.copy(b"lld-link output failed PE/COFF MZ+PE header check"),
+    }
+  }
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+/// Links freestanding `wasm32-unknown-unknown` or `wasm64-unknown-unknown` `.o` objects through
+/// `wasm-ld` (`--no-entry`, `-mwasm64` when `isWasm64`, explicit `--export=<sym>` exports) and
+/// verifies the `\0asm` module header.
+pub effect fn linkWasmFreestanding(
+  tools: &TargetTools,
+  objects: &[Path],
+  exports: &[&[u8]],
+  isWasm64: bool,
+  outWasmPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let wasmLd = match &tools.wasmLd {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"wasm-ld not found") }
+    }
+  }
+  let mut req = run toolRequest(&wasmLd)
+  if isWasm64 {
+    run ChildProcess.addArgument(&mut req, "-mwasm64")
+  }
+  run ChildProcess.addArgument(&mut req, "--no-entry")
+  let mut ei = usize.ZERO
+  while ei < exports.length {
+    let mut flag = run Bytes.copy(b"--export=")
+    run Bytes.append(&mut flag, exports[ei])
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&flag))
+    ei = ei + usize.ONE
+  }
+  let mut oi = usize.ZERO
+  while oi < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[oi]))
+    oi = oi + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outWasmPath))
+
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let wasmBytes = run FileSystem.readFile(outWasmPath)
+  if !verifyWasmModule(Bytes.asSlice(&wasmBytes)) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -5,
+      detail: run Bytes.copy(b"wasm-ld output failed \\0asm header check"),
+    }
+  }
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+/// Links hosted WASI (`wasm32-wasip1` / `wasm32-wasip2`) `.o` objects through `wasm-ld` against
+/// `sysroot` (`crt1-command.o` + `libc.a` + helper archives). When `enableSjlj` is true, compiles
+/// and links the Wasm EH `__c_longjmp` tag and `wasi-libc` SjLj runtime (`__wasm_setjmp`,
+/// `__wasm_setjmp_test`, `__wasm_longjmp`).
+pub effect fn linkWasmWasi(
+  tools: &TargetTools,
+  sysroot: &WasiSysroot,
+  objects: &[Path],
+  enableSjlj: bool,
+  workDir: &Path,
+  outWasmPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let wasmLd = match &tools.wasmLd {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"wasm-ld not found") }
+    }
+  }
+
+  let mut sjljObjs = List<Path>.make()
+  if enableSjlj {
+    let clang = match &tools.clang {
+      Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+      Option<Path>.None => {
+        return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found for WASI SjLj tag") }
+      }
+    }
+    run FileSystem.createDirectoriesRecursively(workDir)
+
+    // 1. Assemble the standard LLVM Wasm EH SjLj `__c_longjmp` exception tag (`i32` payload).
+    let tagS = run Path.join(workDir, "_c_longjmp_tag.s")
+    let tagO = run Path.join(workDir, "_c_longjmp_tag.o")
+    run FileSystem.writeFile(&tagS, b".globl __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n")
+    let mut tagReq = run toolRequest(&clang)
+    run ChildProcess.addArgument(&mut tagReq, "--target=wasm32-wasip1")
+    run ChildProcess.addArgument(&mut tagReq, "-mexception-handling")
+    run ChildProcess.addArgument(&mut tagReq, "-c")
+    run ChildProcess.addArgumentBytes(&mut tagReq, Path.rawBytes(&tagS))
+    run ChildProcess.addArgument(&mut tagReq, "-o")
+    run ChildProcess.addArgumentBytes(&mut tagReq, Path.rawBytes(&tagO))
+    let tagOut = run ChildProcess.submit(&tagReq)
+    let tagRc = Option<i32>.unwrapOr(ChildProcess.exitCode(&tagOut), -1)
+    if tagRc != 0 {
+      return LinkOutcome { ok: false, exitCode: tagRc, detail: run Bytes.copy(ChildProcess.errorBytes(&tagOut)) }
+    }
+    run List<Path>.append(&mut sjljObjs, move tagO)
+
+    // 2. Compile the 80-line WASI SjLj runtime (`__wasm_setjmp`, `__wasm_setjmp_test`, `__wasm_longjmp`).
+    if let Option<Path>.Some { value: rtSrc } = &sysroot.sjljRtSource {
+      let rtO = run Path.join(workDir, "_wasi_sjlj_rt.o")
+      let mut rtReq = run toolRequest(&clang)
+      run ChildProcess.addArgument(&mut rtReq, "--target=wasm32-wasip1")
+      run ChildProcess.addArgument(&mut rtReq, "-mexception-handling")
+      run ChildProcess.addArgument(&mut rtReq, "-mllvm")
+      run ChildProcess.addArgument(&mut rtReq, "-wasm-enable-sjlj")
+      run ChildProcess.addArgument(&mut rtReq, "-O2")
+      run ChildProcess.addArgument(&mut rtReq, "-c")
+      let incs = List<Bytes>.asSlice(&sysroot.includeDirs)
+      let mut ii = usize.ZERO
+      while ii < incs.length {
+        run ChildProcess.addArgument(&mut rtReq, "-isystem")
+        run ChildProcess.addArgumentBytes(&mut rtReq, Bytes.asSlice(&incs[ii]))
+        ii = ii + usize.ONE
+      }
+      run ChildProcess.addArgumentBytes(&mut rtReq, Path.rawBytes(&rtSrc))
+      run ChildProcess.addArgument(&mut rtReq, "-o")
+      run ChildProcess.addArgumentBytes(&mut rtReq, Path.rawBytes(&rtO))
+      let rtOut = run ChildProcess.submit(&rtReq)
+      let rtRc = Option<i32>.unwrapOr(ChildProcess.exitCode(&rtOut), -1)
+      if rtRc != 0 {
+        return LinkOutcome { ok: false, exitCode: rtRc, detail: run Bytes.copy(ChildProcess.errorBytes(&rtOut)) }
+      }
+      run List<Path>.append(&mut sjljObjs, move rtO)
+    }
+  }
+
+  let mut req = run toolRequest(&wasmLd)
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&sysroot.crt1))
+  let mut oi = usize.ZERO
+  while oi < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[oi]))
+    oi = oi + usize.ONE
+  }
+  let sjSlice = List<Path>.asSlice(&sjljObjs)
+  let mut si = usize.ZERO
+  while si < sjSlice.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&sjSlice[si]))
+    si = si + usize.ONE
+  }
+  let libSlice = List<Path>.asSlice(&sysroot.libs)
+  let mut li = usize.ZERO
+  while li < libSlice.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&libSlice[li]))
+    li = li + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outWasmPath))
+
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let wasmBytes = run FileSystem.readFile(outWasmPath)
+  if !verifyWasmModule(Bytes.asSlice(&wasmBytes)) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -5,
+      detail: run Bytes.copy(b"WASI wasm-ld output failed \\0asm header check"),
+    }
+  }
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+/// Links Linux ELF64 objects (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) through
+/// `ld.lld` as a static freestanding ELF executable (or relocatable merged object when `entrySymbol`
+/// is empty) and verifies the ELF64 header and machine field.
+pub effect fn linkElfObjects(
+  tools: &TargetTools,
+  objects: &[Path],
+  targetId: Id,
+  entrySymbol: &[u8],
+  outPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let ldLld = match &tools.ldLld {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"ld.lld not found") }
+    }
+  }
+  let mut req = run toolRequest(&ldLld)
+  if entrySymbol.length == usize.ZERO {
+    run ChildProcess.addArgument(&mut req, "-r")
+  } else {
+    run ChildProcess.addArgument(&mut req, "-e")
+    run ChildProcess.addArgumentBytes(&mut req, entrySymbol)
+  }
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outPath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let elfBytes = run FileSystem.readFile(outPath)
+  if !verifyElf64Binary(Bytes.asSlice(&elfBytes), targetId) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -5,
+      detail: run Bytes.copy(b"ld.lld output failed ELF64 header/machine verification"),
+    }
+  }
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+fn isGlibcStubLibName(name: &[u8]) -> bool {
+  return sameBytes(name, b"c")
+    || sameBytes(name, b"m")
+    || sameBytes(name, b"pthread")
+    || sameBytes(name, b"dl")
+    || sameBytes(name, b"rt")
+    || sameBytes(name, b"gcc_s")
+}
+
+/// Links hosted Linux ELF64 objects (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`)
+/// with Silk's built-in glibc 2.28 stub DSOs (`libc.so.6`, `libm.so.6`, `libpthread.so.0`,
+/// `libdl.so.2`, `libgcc_s.so.1`) and CRT `_start` startup object (`driver.LinuxLink`), honoring
+/// user `-L<dir>` and `-l<name>` inputs.
+pub effect fn linkLinuxHostedExecutable(
+  tools: &TargetTools,
+  objects: &[Path],
+  userInputs: &[NativeLinkInput],
+  targetId: Id,
+  cacheDir: &Path,
+  outPath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found for Linux glibc stub generation") }
+    }
+  }
+  let ldLld = match &tools.ldLld {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"ld.lld not found") }
+    }
+  }
+
+  let targetObj = CTarget.forId(targetId).target()
+  let mut linkerFlags = List<Bytes>.make()
+  let mut ldFlag = run Bytes.copy(b"--ld-path=")
+  run Bytes.append(&mut ldFlag, Path.rawBytes(&ldLld))
+  run List<Bytes>.append(&mut linkerFlags, move ldFlag)
+
+  let stubDir = run LinuxLink.stubDirectory(cacheDir, Path.rawBytes(&clang), List<Bytes>.asSlice(&linkerFlags), &targetObj)
+  run FileSystem.createDirectoriesRecursively(cacheDir)
+  let stemPath = run Path.join(cacheDir, "glibc-stub-scratch")
+
+  let mut hostInput = match move run CcHostInput.capture() {
+    Option<CcHostInput>.Some { value } => move value
+    Option<CcHostInput>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"failed to capture host environment for glibc stubs") }
+    }
+  }
+
+  let buildRes = run Effect.result(
+    LinuxLink.build(&clang, List<Bytes>.asSlice(&linkerFlags), &stubDir, Path.rawBytes(&stemPath), &targetObj, true),
+  ) |> Effect.provideMut<HostInput>(&mut hostInput)
+  match move buildRes {
+    Result<i32, FileError | HostInputError | ProcessError | OutOfMemoryError | WriterError>.Success { value: rc } => {
+      if rc != 0 {
+        return LinkOutcome { ok: false, exitCode: rc, detail: run Bytes.copy(b"failed to build glibc link stubs") }
+      }
+    }
+    Result<i32, FileError | HostInputError | ProcessError | OutOfMemoryError | WriterError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      FileError fe => { fail move fe }
+      ProcessError pe => { fail move pe }
+      HostInputError _ => {
+        return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"host input error building glibc link stubs") }
+      }
+      WriterError _ => {
+        return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"writer error building glibc link stubs") }
+      }
+    }
+  }
+
+  let mut req = run toolRequest(&ldLld)
+  run ChildProcess.addArgument(&mut req, "--eh-frame-hdr")
+  let mut dynLink = run Bytes.copy(b"--dynamic-linker=")
+  run Bytes.append(&mut dynLink, LinuxLink.interpreter(&targetObj))
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&dynLink))
+
+  let startObj = run Path.join(&stubDir, "start.o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&startObj))
+
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+
+  // Forward user `-L<dir>` search paths and non-glibc `-l<name>` libraries.
+  i = usize.ZERO
+  while i < userInputs.length {
+    match &userInputs[i] {
+      NativeLinkInput.SearchPath { path } => {
+        let mut arg = run Bytes.copy(b"-L")
+        run Bytes.append(&mut arg, Path.rawBytes(&path))
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+      }
+      NativeLinkInput.Library { name, .. } => {
+        let ln = Bytes.asSlice(&name)
+        if !isGlibcStubLibName(ln) {
+          let mut arg = run Bytes.copy(b"-l")
+          run Bytes.append(&mut arg, ln)
+          run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+        }
+      }
+      _ => {}
+    }
+    i = i + usize.ONE
+  }
+
+  // Append glibc 2.28 + libgcc_s stub DSOs under `--as-needed` so only referenced DSOs become `DT_NEEDED`.
+  run ChildProcess.addArgument(&mut req, "--as-needed")
+  let stubLibs = LinuxLink.libraries()
+  i = usize.ZERO
+  while i < stubLibs.length {
+    let libPath = run Path.joinBytes(&stubDir, stubLibs[i])
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&libPath))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "--no-as-needed")
+
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outPath))
+
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  if rc != 0 {
+    return LinkOutcome {
+      ok: false,
+      exitCode: rc,
+      detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+    }
+  }
+  let elfBytes = run FileSystem.readFile(outPath)
+  if !verifyElf64Binary(Bytes.asSlice(&elfBytes), targetId) {
+    return LinkOutcome {
+      ok: false,
+      exitCode: -5,
+      detail: run Bytes.copy(b"ld.lld output failed ELF64 header/machine verification"),
+    }
+  }
+  drop run CU.makeBinaryExecutable(Path.rawBytes(outPath))
+  return LinkOutcome { ok: true, exitCode: 0, detail: Bytes.make() }
+}
+
+/// Links Darwin Mach-O objects (`aarch64-apple-darwin` or `x86_64-apple-darwin`) into a runnable
+/// macOS executable via Clang (supports Rosetta 2 execution for `x86_64-apple-darwin` on arm64 Macs).
+pub effect fn linkDarwinExecutable(
+  tools: &TargetTools,
+  objects: &[Path],
+  userInputs: &[NativeLinkInput],
+  targetId: Id,
+  outExePath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found") }
+    }
+  }
+  let mut req = run toolRequest(&clang)
+  let mut targArg = run Bytes.copy(b"--target=")
+  run Bytes.append(&mut targArg, targetTriple(targetId))
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&targArg))
+  run ChildProcess.addArgument(&mut req, "-B/usr/bin")
+  if let Option<Bytes>.Some { value: sdk } = move run CU.detectMacOsSdkRoot() {
+    run ChildProcess.addArgument(&mut req, "-isysroot")
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&sdk))
+  }
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < userInputs.length {
+    match &userInputs[i] {
+      NativeLinkInput.SearchPath { path } => {
+        let mut arg = run Bytes.copy(b"-L")
+        run Bytes.append(&mut arg, Path.rawBytes(&path))
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+      }
+      NativeLinkInput.Library { name, .. } => {
+        let mut arg = run Bytes.copy(b"-l")
+        run Bytes.append(&mut arg, Bytes.asSlice(&name))
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&arg))
+      }
+      NativeLinkInput.Framework { name, .. } => {
+        run ChildProcess.addArgument(&mut req, "-framework")
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&name))
+      }
+      _ => {}
+    }
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outExePath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return LinkOutcome {
+    ok: rc == 0,
+    exitCode: rc,
+    detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+  }
+}
+
+/// Links host `aarch64-apple-darwin` Mach-O objects into a runnable executable via Clang.
+pub effect fn linkHostDarwinExecutable(
+  tools: &TargetTools,
+  objects: &[Path],
+  outExePath: &Path,
+) -> LinkOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let clang = match &tools.clang {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return LinkOutcome { ok: false, exitCode: -1, detail: run Bytes.copy(b"clang not found") }
+    }
+  }
+  let mut req = run toolRequest(&clang)
+  run ChildProcess.addArgument(&mut req, "-B/usr/bin")
+  if let Option<Bytes>.Some { value: sdk } = move run CU.detectMacOsSdkRoot() {
+    run ChildProcess.addArgument(&mut req, "-isysroot")
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&sdk))
+  }
+  let mut i = usize.ZERO
+  while i < objects.length {
+    run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&objects[i]))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(outExePath))
+  let out = run ChildProcess.submit(&req)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  return LinkOutcome {
+    ok: rc == 0,
+    exitCode: rc,
+    detail: run Bytes.copy(ChildProcess.errorBytes(&out)),
+  }
+}
+
+// =================================================================================================
+// Live Execution Helpers (Host Native, Node.js Wasm, Node.js WASI)
+// =================================================================================================
+
+/// Executes a native host binary and returns its exit code, stdout, and stderr.
+pub effect fn runNativeBinary(exePath: &Path) -> ExecOutcome
+  ! ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let req = run ChildProcess.request(exePath)
+  let out = run ChildProcess.submit(&req)
+  return ExecOutcome {
+    exitCode: Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1),
+    stdout: run Bytes.copy(ChildProcess.outputBytes(&out)),
+    stderr: run Bytes.copy(ChildProcess.errorBytes(&out)),
+  }
+}
+
+fn parseDecimalI32(raw: &[u8]) -> Option<i32> {
+  if raw.length == usize.ZERO {
+    return Option<i32>.none()
+  }
+  let mut i = usize.ZERO
+  let mut neg = false
+  if raw[0] == 45 {
+    neg = true
+    i = usize.ONE
+  }
+  if i >= raw.length {
+    return Option<i32>.none()
+  }
+  let mut acc: u64 = 0
+  let mut any = false
+  while i < raw.length {
+    let ch = raw[i]
+    if ch == 10 || ch == 13 || ch == 32 {
+      break
+    }
+    if ch < 48 || ch > 57 {
+      return Option<i32>.none()
+    }
+    acc = acc * 10 + u8.toU64(ch - 48)
+    any = true
+    i = i + usize.ONE
+  }
+  if !any {
+    return Option<i32>.none()
+  }
+  let signed = u64.wrappingToI32(acc)
+  return Option<i32>.some(if neg { i32.wrappingNegate(signed) } else { signed })
+}
+
+/// Instantiates a freestanding `.wasm` module in Node.js, calls `exportName()`, and returns its
+/// integer result as `exitCode` (or `-999` on Node/WebAssembly error).
+pub effect fn runWasmFreestandingInNode(
+  tools: &TargetTools,
+  wasmPath: &Path,
+  exportName: &[u8],
+) -> ExecOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let node = match &tools.node {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return ExecOutcome { exitCode: -998, stdout: Bytes.make(), stderr: run Bytes.copy(b"node not found") }
+    }
+  }
+  let mut req = run toolRequest(&node)
+  run ChildProcess.addArgument(&mut req, "-e")
+  run ChildProcess.addArgument(
+    &mut req,
+    "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then(r=>{const fn=r.instance.exports[process.argv[2]]; if(typeof fn!=='function'){process.stderr.write('missing export '+process.argv[2]); process.exit(99);} process.stdout.write(String(fn()));}).catch(e=>{process.stderr.write(String(e)); process.exit(98);});",
+  )
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(wasmPath))
+  run ChildProcess.addArgumentBytes(&mut req, exportName)
+  let out = run ChildProcess.submit(&req)
+  let procRc = Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1)
+  let stdout = run Bytes.copy(ChildProcess.outputBytes(&out))
+  let stderr = run Bytes.copy(ChildProcess.errorBytes(&out))
+  if procRc != 0 {
+    return ExecOutcome { exitCode: -900 - procRc, stdout: move stdout, stderr: move stderr }
+  }
+  let parsed = Option<i32>.unwrapOr(parseDecimalI32(Bytes.asSlice(&stdout)), -999)
+  return ExecOutcome { exitCode: parsed, stdout: move stdout, stderr: move stderr }
+}
+
+/// Executes a hosted WASI preview1 `.wasm` module live on Node.js `require("wasi").WASI`
+/// (with Wasm Exception Handling enabled for `setjmp`/`longjmp`), returning the WASI exit code
+/// and captured stdout/stderr.
+pub effect fn runWasiInNode(
+  tools: &TargetTools,
+  wasmPath: &Path,
+) -> ExecOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let node = match &tools.node {
+    Option<Path>.Some { value } => run Path.fromBytes(Path.rawBytes(&value))
+    Option<Path>.None => {
+      return ExecOutcome { exitCode: -998, stdout: Bytes.make(), stderr: run Bytes.copy(b"node not found") }
+    }
+  }
+  let mut req = run toolRequest(&node)
+  run ChildProcess.addArgument(&mut req, "--no-warnings")
+  run ChildProcess.addArgument(&mut req, "-e")
+  run ChildProcess.addArgument(
+    &mut req,
+    "const fs=require('fs'); const {WASI}=require('wasi'); (async()=>{const wasi=new WASI({version:'preview1'}); const mod=await WebAssembly.compile(fs.readFileSync(process.argv[1])); const inst=await WebAssembly.instantiate(mod, wasi.getImportObject()); const code=wasi.start(inst); process.exit(typeof code==='number'?code:0);})().catch(e=>{process.stderr.write(String(e)); process.exit(97);});",
+  )
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(wasmPath))
+  let out = run ChildProcess.submit(&req)
+  return ExecOutcome {
+    exitCode: Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1),
+    stdout: run Bytes.copy(ChildProcess.outputBytes(&out)),
+    stderr: run Bytes.copy(ChildProcess.errorBytes(&out)),
+  }
+}

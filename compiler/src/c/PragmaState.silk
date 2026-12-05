@@ -1,0 +1,1127 @@
+//! Semantic pragma state tracked across translation units and cached declaration chunks (§4.3,
+//! `PP-15`, `EXT-1`).
+//!
+//! Tracks:
+//! - `#pragma pack`: active structure-packing alignment and push/pop stack (including optional
+//!   named stack entries `#pragma pack(push, id, n)` / `#pragma pack(pop, id)`).
+//! - All five ISO C23 `STDC` pragmas (`FP_CONTRACT`, `FENV_ACCESS`, `FENV_ROUND`,
+//!   `FENV_DEC_ROUND`, `CX_LIMITED_RANGE`) with compound-statement lexical scoping and placement
+//!   checking (ISO C23 6.10.6p2).
+//! - `#pragma GCC visibility push(...)` / `pop` symbol-visibility stack (`EXT-1`).
+//!
+//! Computes a deterministic 128-bit `ContentHash` digest of the entire active pragma state so
+//! §4.3 `DeclCache` can validate pragma entry state on every cache lookup (including `pshpack` /
+//! `poppack` headers) and replay exit state identically.
+
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// On/off/default switch for `STDC FP_CONTRACT`, `FENV_ACCESS`, and `CX_LIMITED_RANGE`.
+pub enum StdcSwitch {
+  Default,
+  Off,
+  On,
+}
+
+/// Rounding direction for `#pragma STDC FENV_ROUND` (ISO C23 7.6.2).
+pub enum StdcRoundMode {
+  Dynamic,
+  Downward,
+  ToNearest,
+  ToNearestFromZero,
+  TowardZero,
+  Upward,
+}
+
+/// Decimal rounding direction for `#pragma STDC FENV_DEC_ROUND` (ISO C23 7.6.3).
+pub enum StdcDecRoundMode {
+  Dynamic,
+  Downward,
+  ToNearest,
+  ToNearestFromZero,
+  TowardZero,
+  Upward,
+}
+
+/// Symbol visibility controlled by `#pragma GCC visibility` (`EXT-1`).
+pub enum Visibility {
+  Default,
+  Hidden,
+  Internal,
+  Protected,
+}
+
+/// Syntactic context in which a `#pragma` appears (needed for ISO C23 6.10.6p2 `STDC` placement).
+pub enum PragmaPlacement {
+  /// Outside any external declaration at file scope.
+  FileScope,
+  /// At the start of a compound statement before any declaration or statement.
+  BlockHead,
+  /// Inside a compound statement after at least one declaration or statement.
+  AfterBlockItem,
+}
+
+/// Diagnostic kind produced when parsing or applying a semantic `#pragma`.
+pub enum PragmaDiagKind {
+  None,
+  InvalidPackSyntax,
+  InvalidPackAlignment,
+  PackPopEmpty,
+  PackPopLabelNotFound,
+  InvalidStdcSyntax,
+  StdcMisplacedInBlock,
+  InvalidVisibilitySyntax,
+  VisibilityPopEmpty,
+}
+
+/// Snapshot of the five ISO C23 `STDC` pragmas.
+pub struct StdcPragmaState {
+  pub fpContract: StdcSwitch,
+  pub fenvAccess: StdcSwitch,
+  pub cxLimitedRange: StdcSwitch,
+  pub fenvRound: StdcRoundMode,
+  pub fenvDecRound: StdcDecRoundMode,
+}
+
+impl Copy for StdcPragmaState {}
+
+impl StdcPragmaState {
+  pub fn default() -> StdcPragmaState {
+    return StdcPragmaState {
+      fpContract: StdcSwitch.Default,
+      fenvAccess: StdcSwitch.Default,
+      cxLimitedRange: StdcSwitch.Default,
+      fenvRound: StdcRoundMode.Dynamic,
+      fenvDecRound: StdcDecRoundMode.Dynamic,
+    }
+  }
+
+  pub fn equals(self: &Self, other: &StdcPragmaState) -> bool {
+    return self.fpContract == other.fpContract
+      && self.fenvAccess == other.fenvAccess
+      && self.cxLimitedRange == other.cxLimitedRange
+      && self.fenvRound == other.fenvRound
+      && self.fenvDecRound == other.fenvDecRound
+  }
+}
+
+/// One pushed entry on the `#pragma pack` stack.
+pub struct PackFrame {
+  pub hasLabel: bool,
+  pub labelStart: u32,
+  pub labelLen: u32,
+  /// Saved packing alignment (`0` = default / natural alignment).
+  pub pack: u32,
+}
+
+impl Copy for PackFrame {}
+
+/// Structured pragma event parsed from a `TK_PRAGMA_TOKEN` payload.
+///
+/// Any label offsets (`labelStart`, `labelLen`) refer into the `payload: &[u8]` slice that was
+/// passed to `parsePragmaPayload`.
+pub union PragmaEvent {
+  /// `#pragma pack()` — reset active packing alignment to target default (`0`).
+  PackReset,
+  /// `#pragma pack(n)` — set active packing alignment to `alignment`.
+  PackSet {
+    pub alignment: u32,
+  },
+  /// `#pragma pack(push [, id] [, n])`.
+  PackPush {
+    pub hasLabel: bool,
+    pub labelStart: u32,
+    pub labelLen: u32,
+    pub hasAlignment: bool,
+    pub alignment: u32,
+  },
+  /// `#pragma pack(pop [, id] [, n])`.
+  PackPop {
+    pub hasLabel: bool,
+    pub labelStart: u32,
+    pub labelLen: u32,
+    pub hasAlignment: bool,
+    pub alignment: u32,
+  },
+  /// `#pragma pack(show)`.
+  PackShow,
+  /// `#pragma STDC FP_CONTRACT ON|OFF|DEFAULT`.
+  StdcFpContract {
+    pub mode: StdcSwitch,
+  },
+  /// `#pragma STDC FENV_ACCESS ON|OFF|DEFAULT`.
+  StdcFenvAccess {
+    pub mode: StdcSwitch,
+  },
+  /// `#pragma STDC CX_LIMITED_RANGE ON|OFF|DEFAULT`.
+  StdcCxLimitedRange {
+    pub mode: StdcSwitch,
+  },
+  /// `#pragma STDC FENV_ROUND <direction>`.
+  StdcFenvRound {
+    pub mode: StdcRoundMode,
+  },
+  /// `#pragma STDC FENV_DEC_ROUND <direction>`.
+  StdcFenvDecRound {
+    pub mode: StdcDecRoundMode,
+  },
+  /// `#pragma GCC visibility push(default|hidden|internal|protected)`.
+  GccVisibilityPush {
+    pub visibility: Visibility,
+  },
+  /// `#pragma GCC visibility pop`.
+  GccVisibilityPop,
+  /// Unrecognized pragma (ignored without changing state).
+  Unknown,
+  /// Recognized pragma with invalid syntax or argument.
+  Malformed {
+    pub diag: PragmaDiagKind,
+  },
+}
+
+impl Copy for PragmaEvent {}
+
+/// Result of applying a raw pragma payload to `PragmaState`.
+pub struct PragmaApplyResult {
+  pub event: PragmaEvent,
+  pub diag: PragmaDiagKind,
+}
+
+impl Copy for PragmaApplyResult {}
+
+/// Full semantic pragma state for a translation unit or cached declaration chunk boundary (§4.3).
+pub struct PragmaState {
+  /// Active `#pragma pack` alignment (`0` = default / natural alignment; otherwise `1|2|4|8|16`).
+  pub currentPack: u32,
+  /// Stack of pushed `#pragma pack` entries.
+  pub packStack: List<PackFrame>,
+  /// Backing bytes for optional `#pragma pack(push, id, ...)` labels.
+  pub packLabels: Bytes,
+  /// Active ISO C23 `STDC` pragma settings.
+  pub stdc: StdcPragmaState,
+  /// Lexical block stack for `STDC` pragmas (ISO C23 6.10.6p2).
+  pub stdcStack: List<StdcPragmaState>,
+  /// Active `#pragma GCC visibility` setting.
+  pub currentVisibility: Visibility,
+  /// Stack of pushed `#pragma GCC visibility` entries.
+  pub visibilityStack: List<Visibility>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers for payload scanning and encoding
+// ---------------------------------------------------------------------------
+
+fn stdcSwitchTag(v: StdcSwitch) -> u8 {
+  return match v {
+    StdcSwitch.Default => 0
+    StdcSwitch.Off => 1
+    StdcSwitch.On => 2
+  }
+}
+
+fn stdcRoundTag(v: StdcRoundMode) -> u8 {
+  return match v {
+    StdcRoundMode.Dynamic => 0
+    StdcRoundMode.Downward => 1
+    StdcRoundMode.ToNearest => 2
+    StdcRoundMode.ToNearestFromZero => 3
+    StdcRoundMode.TowardZero => 4
+    StdcRoundMode.Upward => 5
+  }
+}
+
+fn stdcDecRoundTag(v: StdcDecRoundMode) -> u8 {
+  return match v {
+    StdcDecRoundMode.Dynamic => 0
+    StdcDecRoundMode.Downward => 1
+    StdcDecRoundMode.ToNearest => 2
+    StdcDecRoundMode.ToNearestFromZero => 3
+    StdcDecRoundMode.TowardZero => 4
+    StdcDecRoundMode.Upward => 5
+  }
+}
+
+fn visibilityTag(v: Visibility) -> u8 {
+  return match v {
+    Visibility.Default => 0
+    Visibility.Hidden => 1
+    Visibility.Internal => 2
+    Visibility.Protected => 3
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn isSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn isIdentStart(b: u8) -> bool {
+  return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+fn isIdentContinue(b: u8) -> bool {
+  return isIdentStart(b) || (b >= 48 && b <= 57)
+}
+
+fn isDigit(b: u8) -> bool {
+  return b >= 48 && b <= 57
+}
+
+struct PayloadSpan {
+  start: usize,
+  len: usize,
+}
+
+impl Copy for PayloadSpan {}
+
+/// Mini scanner over a `#pragma` payload (handles both preprocessor-spaced tokens like
+/// `pack ( push , 1 )` and compact text like `pack(push, 1)`).
+struct PayloadScanner {
+  at: usize,
+}
+
+impl Copy for PayloadScanner {}
+
+impl PayloadScanner {
+  fn make() -> PayloadScanner {
+    return PayloadScanner { at: usize.ZERO }
+  }
+
+  fn skipSpace(self: &mut Self, bytes: &[u8]) -> () {
+    while self.at < bytes.length && isSpace(bytes[self.at]) {
+      self.at = self.at + usize.ONE
+    }
+    return ()
+  }
+
+  fn isAtEnd(self: &mut Self, bytes: &[u8]) -> bool {
+    PayloadScanner.skipSpace(&mut self.*, bytes)
+    return self.at >= bytes.length
+  }
+
+  fn nextToken(self: &mut Self, bytes: &[u8]) -> Option<PayloadSpan> {
+    PayloadScanner.skipSpace(&mut self.*, bytes)
+    if self.at >= bytes.length {
+      return Option<PayloadSpan>.none()
+    }
+    let start = self.at
+    let b = bytes[start]
+    if isIdentStart(b) {
+      self.at = self.at + usize.ONE
+      while self.at < bytes.length && isIdentContinue(bytes[self.at]) {
+        self.at = self.at + usize.ONE
+      }
+      return Option<PayloadSpan>.some(PayloadSpan { start: start, len: self.at - start })
+    }
+    if isDigit(b) {
+      self.at = self.at + usize.ONE
+      while self.at < bytes.length && isIdentContinue(bytes[self.at]) {
+        self.at = self.at + usize.ONE
+      }
+      return Option<PayloadSpan>.some(PayloadSpan { start: start, len: self.at - start })
+    }
+    // Single punctuation byte (`(`, `)`, `,`, etc.).
+    self.at = self.at + usize.ONE
+    return Option<PayloadSpan>.some(PayloadSpan { start: start, len: usize.ONE })
+  }
+}
+
+fn spanBytes<'a>(bytes: &'a [u8], span: PayloadSpan) -> &'a [u8] {
+  return Slice.view<u8>(bytes, span.start, span.len)
+}
+
+/// Validates and parses a `#pragma pack` alignment integer (`1`, `2`, `4`, `8`, or `16`).
+fn parsePackAlignment(tok: &[u8]) -> Option<u32> {
+  if tok.length == usize.ZERO || !isDigit(tok[0]) {
+    return Option<u32>.none()
+  }
+  let mut val: u64 = 0
+  let mut i = usize.ZERO
+  while i < tok.length {
+    let b = tok[i]
+    if !isDigit(b) {
+      return Option<u32>.none()
+    }
+    val = val * 10 + u8.toU64(b - 48)
+    if val > 65536 {
+      return Option<u32>.none()
+    }
+    i = i + usize.ONE
+  }
+  if val == 1 || val == 2 || val == 4 || val == 8 || val == 16 {
+    return Option<u32>.some(u64.toU32(val))
+  }
+  return Option<u32>.none()
+}
+
+fn isDecimalNumberToken(tok: &[u8]) -> bool {
+  if tok.length == usize.ZERO {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < tok.length {
+    if !isDigit(tok[i]) {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn parseStdcSwitch(tok: &[u8]) -> Option<StdcSwitch> {
+  if sameBytes(tok, b"ON") {
+    return Option<StdcSwitch>.some(StdcSwitch.On)
+  }
+  if sameBytes(tok, b"OFF") {
+    return Option<StdcSwitch>.some(StdcSwitch.Off)
+  }
+  if sameBytes(tok, b"DEFAULT") {
+    return Option<StdcSwitch>.some(StdcSwitch.Default)
+  }
+  return Option<StdcSwitch>.none()
+}
+
+fn parseStdcRoundMode(tok: &[u8]) -> Option<StdcRoundMode> {
+  if sameBytes(tok, b"FE_DYNAMIC") {
+    return Option<StdcRoundMode>.some(StdcRoundMode.Dynamic)
+  }
+  if sameBytes(tok, b"FE_DOWNWARD") {
+    return Option<StdcRoundMode>.some(StdcRoundMode.Downward)
+  }
+  if sameBytes(tok, b"FE_TONEAREST") {
+    return Option<StdcRoundMode>.some(StdcRoundMode.ToNearest)
+  }
+  if sameBytes(tok, b"FE_TONEARESTFROMZERO") {
+    return Option<StdcRoundMode>.some(StdcRoundMode.ToNearestFromZero)
+  }
+  if sameBytes(tok, b"FE_TOWARDZERO") {
+    return Option<StdcRoundMode>.some(StdcRoundMode.TowardZero)
+  }
+  if sameBytes(tok, b"FE_UPWARD") {
+    return Option<StdcRoundMode>.some(StdcRoundMode.Upward)
+  }
+  return Option<StdcRoundMode>.none()
+}
+
+fn parseStdcDecRoundMode(tok: &[u8]) -> Option<StdcDecRoundMode> {
+  if sameBytes(tok, b"FE_DEC_DYNAMIC") {
+    return Option<StdcDecRoundMode>.some(StdcDecRoundMode.Dynamic)
+  }
+  if sameBytes(tok, b"FE_DEC_DOWNWARD") {
+    return Option<StdcDecRoundMode>.some(StdcDecRoundMode.Downward)
+  }
+  if sameBytes(tok, b"FE_DEC_TONEAREST") {
+    return Option<StdcDecRoundMode>.some(StdcDecRoundMode.ToNearest)
+  }
+  if sameBytes(tok, b"FE_DEC_TONEARESTFROMZERO") {
+    return Option<StdcDecRoundMode>.some(StdcDecRoundMode.ToNearestFromZero)
+  }
+  if sameBytes(tok, b"FE_DEC_TOWARDZERO") {
+    return Option<StdcDecRoundMode>.some(StdcDecRoundMode.TowardZero)
+  }
+  if sameBytes(tok, b"FE_DEC_UPWARD") {
+    return Option<StdcDecRoundMode>.some(StdcDecRoundMode.Upward)
+  }
+  return Option<StdcDecRoundMode>.none()
+}
+
+fn parseVisibility(tok: &[u8]) -> Option<Visibility> {
+  if sameBytes(tok, b"default") {
+    return Option<Visibility>.some(Visibility.Default)
+  }
+  if sameBytes(tok, b"hidden") {
+    return Option<Visibility>.some(Visibility.Hidden)
+  }
+  if sameBytes(tok, b"internal") {
+    return Option<Visibility>.some(Visibility.Internal)
+  }
+  if sameBytes(tok, b"protected") {
+    return Option<Visibility>.some(Visibility.Protected)
+  }
+  return Option<Visibility>.none()
+}
+
+/// Parses `#pragma pack(...)` after the `pack` keyword.
+fn parsePackPayload(sc: &mut PayloadScanner, bytes: &[u8]) -> PragmaEvent {
+  let lp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+  }
+  if !sameBytes(spanBytes(bytes, lp), b"(") {
+    return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+  }
+  let arg0 = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+  }
+  let arg0Bytes = spanBytes(bytes, arg0)
+  // `#pragma pack()`
+  if sameBytes(arg0Bytes, b")") {
+    if !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+      return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+    }
+    return PragmaEvent.PackReset
+  }
+  // `#pragma pack(show)`
+  if sameBytes(arg0Bytes, b"show") {
+    let rp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+    }
+    if !sameBytes(spanBytes(bytes, rp), b")") || !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+      return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+    }
+    return PragmaEvent.PackShow
+  }
+  // `#pragma pack(push [, id] [, n])` or `#pragma pack(pop [, id] [, n])`
+  let isPush = sameBytes(arg0Bytes, b"push")
+  let isPop = sameBytes(arg0Bytes, b"pop")
+  if isPush || isPop {
+    let mut hasLabel = false
+    let mut labelStart: u32 = 0
+    let mut labelLen: u32 = 0
+    let mut hasAlignment = false
+    let mut alignment: u32 = 0
+
+    let nextTok = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+    }
+    let nextBytes = spanBytes(bytes, nextTok)
+    if sameBytes(nextBytes, b")") {
+      if !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+        return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+      }
+    } else if sameBytes(nextBytes, b",") {
+      // First optional argument after comma: either an identifier label or a packing alignment.
+      let a1 = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+        Option.Some { value } => value
+        Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+      }
+      let a1Bytes = spanBytes(bytes, a1)
+      if isDecimalNumberToken(a1Bytes) {
+        match parsePackAlignment(a1Bytes) {
+          Option.Some { value } => {
+            hasAlignment = true
+            alignment = value
+          }
+          Option.None => {
+            return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackAlignment }
+          }
+        }
+        let rp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+          Option.Some { value } => value
+          Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+        }
+        if !sameBytes(spanBytes(bytes, rp), b")") || !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+          return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+        }
+      } else if a1Bytes.length > usize.ZERO && isIdentStart(a1Bytes[0]) {
+        hasLabel = true
+        labelStart = usize.toU32(a1.start)
+        labelLen = usize.toU32(a1.len)
+        let afterLabel = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+          Option.Some { value } => value
+          Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+        }
+        let afterBytes = spanBytes(bytes, afterLabel)
+        if sameBytes(afterBytes, b")") {
+          if !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+            return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+          }
+        } else if sameBytes(afterBytes, b",") {
+          let a2 = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+            Option.Some { value } => value
+            Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+          }
+          let a2Bytes = spanBytes(bytes, a2)
+          match parsePackAlignment(a2Bytes) {
+            Option.Some { value } => {
+              hasAlignment = true
+              alignment = value
+            }
+            Option.None => {
+              let kind = if isDecimalNumberToken(a2Bytes) {
+                PragmaDiagKind.InvalidPackAlignment
+              } else {
+                PragmaDiagKind.InvalidPackSyntax
+              }
+              return PragmaEvent.Malformed { diag: kind }
+            }
+          }
+          let rp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+            Option.Some { value } => value
+            Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+          }
+          if !sameBytes(spanBytes(bytes, rp), b")") || !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+            return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+          }
+        } else {
+          return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+        }
+      } else {
+        return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+      }
+    } else {
+      return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+    }
+
+    if isPush {
+      return PragmaEvent.PackPush {
+        hasLabel: hasLabel,
+        labelStart: labelStart,
+        labelLen: labelLen,
+        hasAlignment: hasAlignment,
+        alignment: alignment,
+      }
+    }
+    return PragmaEvent.PackPop {
+      hasLabel: hasLabel,
+      labelStart: labelStart,
+      labelLen: labelLen,
+      hasAlignment: hasAlignment,
+      alignment: alignment,
+    }
+  }
+
+  // `#pragma pack(n)`
+  if isDecimalNumberToken(arg0Bytes) {
+    let aligned = match parsePackAlignment(arg0Bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackAlignment } }
+    }
+    let rp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax } }
+    }
+    if !sameBytes(spanBytes(bytes, rp), b")") || !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+      return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+    }
+    return PragmaEvent.PackSet { alignment: aligned }
+  }
+  return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidPackSyntax }
+}
+
+/// Parses `#pragma STDC ...` after the `STDC` keyword.
+fn parseStdcPayload(sc: &mut PayloadScanner, bytes: &[u8]) -> PragmaEvent {
+  let nameTok = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax } }
+  }
+  let valTok = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax } }
+  }
+  if !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+    return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+  }
+  let nameBytes = spanBytes(bytes, nameTok)
+  let valBytes = spanBytes(bytes, valTok)
+  if sameBytes(nameBytes, b"FP_CONTRACT") {
+    return match parseStdcSwitch(valBytes) {
+      Option.Some { value } => PragmaEvent.StdcFpContract { mode: value }
+      Option.None => PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+    }
+  }
+  if sameBytes(nameBytes, b"FENV_ACCESS") {
+    return match parseStdcSwitch(valBytes) {
+      Option.Some { value } => PragmaEvent.StdcFenvAccess { mode: value }
+      Option.None => PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+    }
+  }
+  if sameBytes(nameBytes, b"CX_LIMITED_RANGE") {
+    return match parseStdcSwitch(valBytes) {
+      Option.Some { value } => PragmaEvent.StdcCxLimitedRange { mode: value }
+      Option.None => PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+    }
+  }
+  if sameBytes(nameBytes, b"FENV_ROUND") {
+    return match parseStdcRoundMode(valBytes) {
+      Option.Some { value } => PragmaEvent.StdcFenvRound { mode: value }
+      Option.None => PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+    }
+  }
+  if sameBytes(nameBytes, b"FENV_DEC_ROUND") {
+    return match parseStdcDecRoundMode(valBytes) {
+      Option.Some { value } => PragmaEvent.StdcFenvDecRound { mode: value }
+      Option.None => PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+    }
+  }
+  return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidStdcSyntax }
+}
+
+/// Parses `#pragma GCC visibility ...` after the `GCC` keyword.
+fn parseGccPayload(sc: &mut PayloadScanner, bytes: &[u8]) -> PragmaEvent {
+  let subTok = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Unknown }
+  }
+  if !sameBytes(spanBytes(bytes, subTok), b"visibility") {
+    return PragmaEvent.Unknown
+  }
+  let actionTok = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax } }
+  }
+  let actionBytes = spanBytes(bytes, actionTok)
+  if sameBytes(actionBytes, b"pop") {
+    if !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+      return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax }
+    }
+    return PragmaEvent.GccVisibilityPop
+  }
+  if sameBytes(actionBytes, b"push") {
+    let lp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax } }
+    }
+    let visTok = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax } }
+    }
+    let rp = match PayloadScanner.nextToken(&mut sc.*, bytes) {
+      Option.Some { value } => value
+      Option.None => { return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax } }
+    }
+    if !sameBytes(spanBytes(bytes, lp), b"(")
+      || !sameBytes(spanBytes(bytes, rp), b")")
+      || !PayloadScanner.isAtEnd(&mut sc.*, bytes) {
+      return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax }
+    }
+    return match parseVisibility(spanBytes(bytes, visTok)) {
+      Option.Some { value } => PragmaEvent.GccVisibilityPush { visibility: value }
+      Option.None => PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax }
+    }
+  }
+  return PragmaEvent.Malformed { diag: PragmaDiagKind.InvalidVisibilitySyntax }
+}
+
+/// Parses one `TK_PRAGMA_TOKEN` payload byte slice into a structured `PragmaEvent`.
+pub fn parsePragmaPayload(payload: &[u8]) -> PragmaEvent {
+  let mut sc = PayloadScanner.make()
+  let first = match PayloadScanner.nextToken(&mut sc, payload) {
+    Option.Some { value } => value
+    Option.None => { return PragmaEvent.Unknown }
+  }
+  let firstBytes = spanBytes(payload, first)
+  if sameBytes(firstBytes, b"pack") {
+    return parsePackPayload(&mut sc, payload)
+  }
+  if sameBytes(firstBytes, b"STDC") {
+    return parseStdcPayload(&mut sc, payload)
+  }
+  if sameBytes(firstBytes, b"GCC") {
+    return parseGccPayload(&mut sc, payload)
+  }
+  return PragmaEvent.Unknown
+}
+
+/// Returns `true` if `event` modifies file-outliving state (`#pragma pack` or `#pragma GCC
+/// visibility`) that survives past the end of a skipped function body (§3.2).
+pub fn isOutlivingPragma(event: PragmaEvent) -> bool {
+  return match event {
+    PragmaEvent.PackReset => true
+    PragmaEvent.PackSet { .. } => true
+    PragmaEvent.PackPush { .. } => true
+    PragmaEvent.PackPop { .. } => true
+    PragmaEvent.GccVisibilityPush { .. } => true
+    PragmaEvent.GccVisibilityPop => true
+    _ => false
+  }
+}
+
+impl PragmaState {
+  /// Creates the initial default pragma state at translation-unit start.
+  pub fn make() -> PragmaState {
+    return PragmaState {
+      currentPack: 0,
+      packStack: List<PackFrame>.make(),
+      packLabels: Bytes.make(),
+      stdc: StdcPragmaState.default(),
+      stdcStack: List<StdcPragmaState>.make(),
+      currentVisibility: Visibility.Default,
+      visibilityStack: List<Visibility>.make(),
+    }
+  }
+
+  /// Creates an independent deep copy of `self` (used by §4.3 `DeclCache` to record and replay
+  /// chunk exit pragma states).
+  pub effect fn clone(self: &Self) -> PragmaState
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut packCopy = run List<PackFrame>.makeWithCapacity(List<PackFrame>.length(&self.packStack))
+    let packSlice = List<PackFrame>.asSlice(&self.packStack)
+    let mut i = usize.ZERO
+    while i < packSlice.length {
+      run List<PackFrame>.append(&mut packCopy, packSlice[i])
+      i = i + usize.ONE
+    }
+    let labelsCopy = run Bytes.copy(Bytes.asSlice(&self.packLabels))
+
+    let mut stdcCopy = run List<StdcPragmaState>.makeWithCapacity(
+      List<StdcPragmaState>.length(&self.stdcStack),
+    )
+    let stdcSlice = List<StdcPragmaState>.asSlice(&self.stdcStack)
+    let mut j = usize.ZERO
+    while j < stdcSlice.length {
+      run List<StdcPragmaState>.append(&mut stdcCopy, stdcSlice[j])
+      j = j + usize.ONE
+    }
+
+    let mut visCopy = run List<Visibility>.makeWithCapacity(
+      List<Visibility>.length(&self.visibilityStack),
+    )
+    let visSlice = List<Visibility>.asSlice(&self.visibilityStack)
+    let mut k = usize.ZERO
+    while k < visSlice.length {
+      run List<Visibility>.append(&mut visCopy, visSlice[k])
+      k = k + usize.ONE
+    }
+
+    return PragmaState {
+      currentPack: self.currentPack,
+      packStack: move packCopy,
+      packLabels: move labelsCopy,
+      stdc: self.stdc,
+      stdcStack: move stdcCopy,
+      currentVisibility: self.currentVisibility,
+      visibilityStack: move visCopy,
+    }
+  }
+
+  /// Replaces `self` with a deep copy of `source` (used on §4.3 cache replay).
+  pub effect fn restoreFrom(self: &mut Self, source: &PragmaState) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let copy = run PragmaState.clone(source)
+    self.* = move copy
+    return ()
+  }
+
+  /// Pushes the active `STDC` pragma state when entering a compound statement (ISO C23 6.10.6p2).
+  pub effect fn enterBlock(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<StdcPragmaState>.append(&mut self.stdcStack, self.stdc)
+    return ()
+  }
+
+  /// Pops and restores the enclosing `STDC` pragma state when leaving a compound statement.
+  pub fn leaveBlock(self: &mut Self) -> () {
+    match List<StdcPragmaState>.pop(&mut self.stdcStack) {
+      Option.Some { value } => {
+        self.stdc = value
+      }
+      Option.None => {}
+    }
+    return ()
+  }
+
+  /// Applies a parsed `PragmaEvent` (whose label offsets index `payload`) to `self`.
+  pub effect fn applyEvent(
+    self: &mut Self,
+    event: PragmaEvent,
+    payload: &[u8],
+    placement: PragmaPlacement,
+  ) -> PragmaDiagKind
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return match event {
+      PragmaEvent.PackReset => {
+        self.currentPack = 0
+        PragmaDiagKind.None
+      }
+      PragmaEvent.PackSet { alignment } => {
+        self.currentPack = alignment
+        PragmaDiagKind.None
+      }
+      PragmaEvent.PackPush { hasLabel, labelStart, labelLen, hasAlignment, alignment } => {
+        let mut storedStart: u32 = 0
+        let mut storedLen: u32 = 0
+        if hasLabel {
+          storedStart = usize.toU32(Bytes.length(&self.packLabels))
+          storedLen = labelLen
+          let lbl = Slice.view<u8>(payload, u32.toUsize(labelStart), u32.toUsize(labelLen))
+          run Bytes.append(&mut self.packLabels, lbl)
+        }
+        run List<PackFrame>.append(
+          &mut self.packStack,
+          PackFrame {
+            hasLabel: hasLabel,
+            labelStart: storedStart,
+            labelLen: storedLen,
+            pack: self.currentPack,
+          },
+        )
+        if hasAlignment {
+          self.currentPack = alignment
+        }
+        PragmaDiagKind.None
+      }
+      PragmaEvent.PackPop { hasLabel, labelStart, labelLen, hasAlignment, alignment } => {
+        let depth = List<PackFrame>.length(&self.packStack)
+        if depth == usize.ZERO {
+          return PragmaDiagKind.PackPopEmpty
+        }
+        if !hasLabel {
+          match List<PackFrame>.pop(&mut self.packStack) {
+            Option.Some { value } => {
+              self.currentPack = if hasAlignment { alignment } else { value.pack }
+            }
+            Option.None => {}
+          }
+          return PragmaDiagKind.None
+        }
+        let targetLabel = Slice.view<u8>(payload, u32.toUsize(labelStart), u32.toUsize(labelLen))
+        let mut found = false
+        let mut foundIdx = usize.ZERO
+        let mut i = depth
+        let stackSlice = List<PackFrame>.asSlice(&self.packStack)
+        let labelsSlice = Bytes.asSlice(&self.packLabels)
+        while i > usize.ZERO {
+          i = i - usize.ONE
+          let frame = stackSlice[i]
+          if frame.hasLabel {
+            let fLabel = Slice.view<u8>(
+              labelsSlice,
+              u32.toUsize(frame.labelStart),
+              u32.toUsize(frame.labelLen),
+            )
+            if sameBytes(fLabel, targetLabel) {
+              found = true
+              foundIdx = i
+              break
+            }
+          }
+        }
+        drop stackSlice
+        drop labelsSlice
+        if !found {
+          return PragmaDiagKind.PackPopLabelNotFound
+        }
+        let mut restoredPack: u32 = 0
+        while List<PackFrame>.length(&self.packStack) > foundIdx {
+          match List<PackFrame>.pop(&mut self.packStack) {
+            Option.Some { value } => {
+              restoredPack = value.pack
+            }
+            Option.None => {}
+          }
+        }
+        self.currentPack = if hasAlignment { alignment } else { restoredPack }
+        PragmaDiagKind.None
+      }
+      PragmaEvent.PackShow => PragmaDiagKind.None
+      PragmaEvent.StdcFpContract { mode } => {
+        if placement == PragmaPlacement.AfterBlockItem {
+          return PragmaDiagKind.StdcMisplacedInBlock
+        }
+        self.stdc.fpContract = mode
+        PragmaDiagKind.None
+      }
+      PragmaEvent.StdcFenvAccess { mode } => {
+        if placement == PragmaPlacement.AfterBlockItem {
+          return PragmaDiagKind.StdcMisplacedInBlock
+        }
+        self.stdc.fenvAccess = mode
+        PragmaDiagKind.None
+      }
+      PragmaEvent.StdcCxLimitedRange { mode } => {
+        if placement == PragmaPlacement.AfterBlockItem {
+          return PragmaDiagKind.StdcMisplacedInBlock
+        }
+        self.stdc.cxLimitedRange = mode
+        PragmaDiagKind.None
+      }
+      PragmaEvent.StdcFenvRound { mode } => {
+        if placement == PragmaPlacement.AfterBlockItem {
+          return PragmaDiagKind.StdcMisplacedInBlock
+        }
+        self.stdc.fenvRound = mode
+        PragmaDiagKind.None
+      }
+      PragmaEvent.StdcFenvDecRound { mode } => {
+        if placement == PragmaPlacement.AfterBlockItem {
+          return PragmaDiagKind.StdcMisplacedInBlock
+        }
+        self.stdc.fenvDecRound = mode
+        PragmaDiagKind.None
+      }
+      PragmaEvent.GccVisibilityPush { visibility } => {
+        run List<Visibility>.append(&mut self.visibilityStack, self.currentVisibility)
+        self.currentVisibility = visibility
+        PragmaDiagKind.None
+      }
+      PragmaEvent.GccVisibilityPop => {
+        match List<Visibility>.pop(&mut self.visibilityStack) {
+          Option.Some { value } => {
+            self.currentVisibility = value
+            PragmaDiagKind.None
+          }
+          Option.None => PragmaDiagKind.VisibilityPopEmpty
+        }
+      }
+      PragmaEvent.Unknown => PragmaDiagKind.None
+      PragmaEvent.Malformed { diag } => diag
+    }
+  }
+
+  /// Parses `payload` and applies the resulting event to `self`.
+  pub effect fn applyPayload(
+    self: &mut Self,
+    payload: &[u8],
+    placement: PragmaPlacement,
+  ) -> PragmaApplyResult
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ev = parsePragmaPayload(payload)
+    let diag = run PragmaState.applyEvent(&mut self.*, ev, payload, placement)
+    return PragmaApplyResult { event: ev, diag: diag }
+  }
+
+  /// Parses `payload` and applies it ONLY if it outlives a skipped function body (`#pragma pack`
+  /// or `#pragma GCC visibility`), ignoring block-scoped `STDC` pragmas (§3.2).
+  pub effect fn applyOutlivingPayload(self: &mut Self, payload: &[u8]) -> PragmaDiagKind
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ev = parsePragmaPayload(payload)
+    if !isOutlivingPragma(ev) {
+      return PragmaDiagKind.None
+    }
+    return run PragmaState.applyEvent(&mut self.*, ev, payload, PragmaPlacement.FileScope)
+  }
+
+  /// Computes a deterministic 128-bit digest of the entire active pragma state for §4.3
+  /// `DeclCache` entry/exit checks.
+  pub fn digest(self: &Self) -> ContentHash {
+    let mut stream = ContentHash.stream()
+    ContentHash.append(&mut stream, b"c-pragma-v1")
+    ContentHash.appendWord(&mut stream, u32.toU64(self.currentPack), 4)
+
+    let packSlice = List<PackFrame>.asSlice(&self.packStack)
+    let labelsSlice = Bytes.asSlice(&self.packLabels)
+    ContentHash.appendWord(&mut stream, usize.toU64(packSlice.length), 4)
+    let mut i = usize.ZERO
+    while i < packSlice.length {
+      let f = packSlice[i]
+      ContentHash.appendByte(&mut stream, if f.hasLabel { 1 } else { 0 })
+      ContentHash.appendWord(&mut stream, u32.toU64(f.pack), 4)
+      if f.hasLabel {
+        let lbl = Slice.view<u8>(labelsSlice, u32.toUsize(f.labelStart), u32.toUsize(f.labelLen))
+        ContentHash.appendWord(&mut stream, usize.toU64(lbl.length), 4)
+        ContentHash.append(&mut stream, lbl)
+      }
+      i = i + usize.ONE
+    }
+
+    ContentHash.appendByte(&mut stream, stdcSwitchTag(self.stdc.fpContract))
+    ContentHash.appendByte(&mut stream, stdcSwitchTag(self.stdc.fenvAccess))
+    ContentHash.appendByte(&mut stream, stdcSwitchTag(self.stdc.cxLimitedRange))
+    ContentHash.appendByte(&mut stream, stdcRoundTag(self.stdc.fenvRound))
+    ContentHash.appendByte(&mut stream, stdcDecRoundTag(self.stdc.fenvDecRound))
+
+    let stdcSlice = List<StdcPragmaState>.asSlice(&self.stdcStack)
+    ContentHash.appendWord(&mut stream, usize.toU64(stdcSlice.length), 4)
+    let mut j = usize.ZERO
+    while j < stdcSlice.length {
+      let s = stdcSlice[j]
+      ContentHash.appendByte(&mut stream, stdcSwitchTag(s.fpContract))
+      ContentHash.appendByte(&mut stream, stdcSwitchTag(s.fenvAccess))
+      ContentHash.appendByte(&mut stream, stdcSwitchTag(s.cxLimitedRange))
+      ContentHash.appendByte(&mut stream, stdcRoundTag(s.fenvRound))
+      ContentHash.appendByte(&mut stream, stdcDecRoundTag(s.fenvDecRound))
+      j = j + usize.ONE
+    }
+
+    ContentHash.appendByte(&mut stream, visibilityTag(self.currentVisibility))
+    let visSlice = List<Visibility>.asSlice(&self.visibilityStack)
+    ContentHash.appendWord(&mut stream, usize.toU64(visSlice.length), 4)
+    let mut k = usize.ZERO
+    while k < visSlice.length {
+      ContentHash.appendByte(&mut stream, visibilityTag(visSlice[k]))
+      k = k + usize.ONE
+    }
+
+    return ContentHash.finish(move stream)
+  }
+
+  /// Exact structural equality between two pragma states.
+  pub fn equals(self: &Self, other: &PragmaState) -> bool {
+    if self.currentPack != other.currentPack || self.currentVisibility != other.currentVisibility {
+      return false
+    }
+    if !StdcPragmaState.equals(&self.stdc, &other.stdc) {
+      return false
+    }
+    let ps1 = List<PackFrame>.asSlice(&self.packStack)
+    let ps2 = List<PackFrame>.asSlice(&other.packStack)
+    if ps1.length != ps2.length {
+      return false
+    }
+    let lb1 = Bytes.asSlice(&self.packLabels)
+    let lb2 = Bytes.asSlice(&other.packLabels)
+    let mut i = usize.ZERO
+    while i < ps1.length {
+      let a = ps1[i]
+      let b = ps2[i]
+      if a.hasLabel != b.hasLabel || a.pack != b.pack {
+        return false
+      }
+      if a.hasLabel {
+        let la = Slice.view<u8>(lb1, u32.toUsize(a.labelStart), u32.toUsize(a.labelLen))
+        let lb = Slice.view<u8>(lb2, u32.toUsize(b.labelStart), u32.toUsize(b.labelLen))
+        if !sameBytes(la, lb) {
+          return false
+        }
+      }
+      i = i + usize.ONE
+    }
+    let ss1 = List<StdcPragmaState>.asSlice(&self.stdcStack)
+    let ss2 = List<StdcPragmaState>.asSlice(&other.stdcStack)
+    if ss1.length != ss2.length {
+      return false
+    }
+    let mut j = usize.ZERO
+    while j < ss1.length {
+      if !StdcPragmaState.equals(&ss1[j], &ss2[j]) {
+        return false
+      }
+      j = j + usize.ONE
+    }
+    let vs1 = List<Visibility>.asSlice(&self.visibilityStack)
+    let vs2 = List<Visibility>.asSlice(&other.visibilityStack)
+    if vs1.length != vs2.length {
+      return false
+    }
+    let mut k = usize.ZERO
+    while k < vs1.length {
+      if vs1[k] != vs2[k] {
+        return false
+      }
+      k = k + usize.ONE
+    }
+    return true
+  }
+}

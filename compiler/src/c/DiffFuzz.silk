@@ -1,0 +1,1202 @@
+//! M6 Deterministic UB-Free Differential Fuzzer (`c.DiffFuzz`, §7 M6 Gate).
+//!
+//! # When to use
+//! Use [`generateCsmithProgram`], [`generateYarpgenProgram`], [`generateBatchProgram`], and
+//! [`runDifferentialRange`] to generate and differentially verify 1,000 Csmith-style + 1,000
+//! YARPGen-style strictly UB-free C23 programs across Clang `-O0`, Clang `-O2`, UBSan,
+//! `silk cc -O0` (direct), and `silk cc -O2` (LLVM).
+//!
+//! # Details
+//! - **Csmith-style generator (`GeneratorKind.Csmith`, seeds `1..1000`)**: safe arithmetic/div/mod/
+//!   shift wrappers guaranteeing zero signed overflow, div-by-zero, invalid shift, or OOB access;
+//!   nested structs, unions (active member reads only), signed and unsigned bit-fields, multi-level
+//!   pointers, bounded arrays, `if`/`else`, `switch` (with fallthrough and `default`), bounded
+//!   `for`/`while` loops with `break`/`continue`, bounded recursion, function pointers, `static`/
+//!   global/`volatile` state, and `_Generic` type dispatch, printing a deterministic CRC-32
+//!   checksum of all globals.
+//! - **YARPGen-style generator (`GeneratorKind.Yarpgen`, seeds `1..1000`)**: UB-free 1D and 2D
+//!   loop nests, mixed signed/unsigned integer widths (`int8_t`..`uint64_t`), bitwise/arithmetic/
+//!   conditional-select expression trees, loop-carried reductions, and exact dyadic/integer-bounded
+//!   floating-point (`float`/`double`) computations with `#pragma STDC FP_CONTRACT OFF` (guaranteed
+//!   NaN-free, Inf-free, overflow-free, and FMA-drift-free across `-O0` and `-O2`), printing a
+//!   deterministic 64-bit hash of all final array and scalar state.
+//! - **External tools**: detects external `csmith` and `yarpgen` binaries when installed on the
+//!   host via [`detectExternalGenerators`].
+//! - Pure `silk.*` imports only (respects `CImportBoundary`).
+
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+
+/// Which deterministic C program generator to invoke.
+pub enum GeneratorKind {
+  /// Csmith-style safe-math, aggregates, pointers, control flow, `_Generic`, CRC-32 checksum.
+  Csmith,
+  /// YARPGen-style loop nests, mixed integer widths, reductions, guarded FP, 64-bit state hash.
+  Yarpgen,
+}
+
+/// Which C compiler driver is invoked on one side of a differential comparison.
+pub enum DiffCompilerKind {
+  /// Host/bundled Clang (`clang -std=c23 ...`).
+  Clang,
+  /// Silk C23 frontend (`silk-compiler cc -std=c23 ...`).
+  SilkCc,
+}
+
+/// Configuration for one compiler under test in [`runDifferentialRange`].
+pub struct DiffCompilerSpec {
+  pub kind: DiffCompilerKind,
+  pub executable: Path,
+  /// Optimization flag such as `"-O0"` or `"-O2"`.
+  pub optFlag: Bytes,
+  /// Optional extra flag (e.g. `"-fsanitize=undefined"`), empty when unused.
+  pub extraFlag1: Bytes,
+  /// Optional second extra flag (e.g. `"-fno-sanitize-recover=all"`), empty when unused.
+  pub extraFlag2: Bytes,
+  /// Optional extra `-isystem` directory (e.g. `compiler/headers/c`).
+  pub systemIncludeDir: Option<Path>,
+}
+
+/// Optional external `csmith` / `yarpgen` binaries discovered on the host.
+pub struct ExternalGenerators {
+  pub csmith: Option<Path>,
+  pub yarpgen: Option<Path>,
+}
+
+/// Summary of running [`runDifferentialRange`] over `count` seeds.
+pub struct DiffRunSummary {
+  pub kind: GeneratorKind,
+  pub startSeed: u64,
+  pub totalSeeds: u64,
+  pub passedSeeds: u64,
+  pub failedSeeds: u64,
+  pub firstFailedSeed: u64,
+  pub refCompileErrors: u64,
+  pub candCompileErrors: u64,
+  pub runtimeErrors: u64,
+  pub firstFailureDetail: Bytes,
+}
+
+struct Rng {
+  state: u64,
+}
+
+impl Rng {
+  fn make(seed: u64, salt: u64) -> Rng {
+    let mut s = u64.wrappingAdd(seed, salt)
+    if s == 0 { s = 0x9e3779b97f4a7c15 }
+    return Rng { state: s }
+  }
+
+  fn next(self: &mut Self) -> u64 {
+    self.state = u64.wrappingAdd(self.state, 0x9e3779b97f4a7c15)
+    let mut z = self.state
+    z = u64.wrappingMultiply(u64.bitXor(z, u64.shiftRight(z, 30)), 0xbf58476d1ce4e5b9)
+    z = u64.wrappingMultiply(u64.bitXor(z, u64.shiftRight(z, 27)), 0x94d049bb133111eb)
+    return u64.bitXor(z, u64.shiftRight(z, 31))
+  }
+
+  fn range(self: &mut Self, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    return self.next() % bound
+  }
+
+  fn signedSmall(self: &mut Self, absMax: u64) -> u64 {
+    let span = absMax * 2 + 1
+    return self.range(span)
+  }
+}
+
+effect fn appendStr(out: &mut Bytes, s: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  return run Bytes.append(&mut out.*, s)
+}
+
+effect fn appendU64(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  if value == 0 {
+    return run Bytes.append(&mut out.*, b"0")
+  }
+  let mut buf: [u8; 20] = [0; 20]
+  let mut at: usize = 20
+  let mut v = value
+  while v > 0 {
+    at = at - usize.ONE
+    buf[at] = u64.toU8(48 + (v % 10))
+    v = v / 10
+  }
+  return run Bytes.append(&mut out.*, Slice.view<u8>(&buf, at, 20 - at))
+}
+
+effect fn appendSignedFromOffset(out: &mut Bytes, raw: u64, absMax: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  if raw < absMax {
+    run appendStr(&mut out.*, b"(-")
+    run appendU64(&mut out.*, absMax - raw)
+    return run appendStr(&mut out.*, b")")
+  }
+  return run appendU64(&mut out.*, raw - absMax)
+}
+
+effect fn appendHex32(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  run appendStr(&mut out.*, b"0x")
+  let mut shift: u64 = 28
+  let mut i = usize.ZERO
+  while i < 8 {
+    let nib = u64.toUsize(u64.bitAnd(u64.shiftRight(value, shift), 15))
+    run Bytes.append(&mut out.*, Slice.view<u8>(digits, nib, usize.ONE))
+    if shift >= 4 { shift = shift - 4 }
+    i = i + usize.ONE
+  }
+  return run appendStr(&mut out.*, b"u")
+}
+
+/// Locates a host Clang executable suitable as the differential reference oracle.
+pub effect fn findClang() -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let candidates = [
+    "/opt/homebrew/opt/llvm/bin/clang",
+    "/usr/local/opt/llvm/bin/clang",
+    "/usr/bin/clang",
+  ]
+  let mut at = usize.ZERO
+  while at < candidates.length {
+    let p = run Path.make(candidates[at])
+    if run FileSystem.exists(&p) {
+      return Option<Path>.some(move p)
+    }
+    at = at + usize.ONE
+  }
+  return Option<Path>.none()
+}
+
+/// Detects optional external `csmith` and `yarpgen` executables on standard host locations.
+pub effect fn detectExternalGenerators() -> ExternalGenerators
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let csmithPaths = [
+    "/opt/homebrew/bin/csmith",
+    "/usr/local/bin/csmith",
+    "/usr/bin/csmith",
+  ]
+  let yarpgenPaths = [
+    "/opt/homebrew/bin/yarpgen",
+    "/usr/local/bin/yarpgen",
+    "/usr/bin/yarpgen",
+  ]
+  let mut foundCsmith = Option<Path>.none()
+  let mut at = usize.ZERO
+  while at < csmithPaths.length {
+    let p = run Path.make(csmithPaths[at])
+    if run FileSystem.exists(&p) {
+      foundCsmith = Option<Path>.some(move p)
+      break
+    }
+    at = at + usize.ONE
+  }
+  let mut foundYarpgen = Option<Path>.none()
+  at = usize.ZERO
+  while at < yarpgenPaths.length {
+    let p = run Path.make(yarpgenPaths[at])
+    if run FileSystem.exists(&p) {
+      foundYarpgen = Option<Path>.some(move p)
+      break
+    }
+    at = at + usize.ONE
+  }
+  return ExternalGenerators { csmith: move foundCsmith, yarpgen: move foundYarpgen }
+}
+
+/// Invokes an external `csmith` binary for `seed` when present on the host, returning the
+/// generated C source bytes.
+pub effect fn invokeExternalCsmith(csmithBin: &Path, seed: u64) -> Option<Bytes>
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let mut req = run ChildProcess.request(csmithBin)
+  run ChildProcess.addArgument(&mut req, "--seed")
+  let mut seedTxt = Bytes.make()
+  run appendU64(&mut seedTxt, seed)
+  run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&seedTxt))
+  let out = run ChildProcess.submit(&req)
+  if Option<i32>.unwrapOr(ChildProcess.exitCode(&out), -1) != 0 {
+    return Option<Bytes>.none()
+  }
+  return Option<Bytes>.some(run Bytes.copy(ChildProcess.outputBytes(&out)))
+}
+
+// =================================================================================================
+// Shared Strictly UB-Free C23 Runtime Preamble
+// =================================================================================================
+
+effect fn appendSafeRuntimePreamble(out: &mut Bytes) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendStr(&mut out.*, b"#pragma STDC FP_CONTRACT OFF\n")
+  run appendStr(&mut out.*, b"#include <stdint.h>\n")
+  run appendStr(&mut out.*, b"#include <stdio.h>\n\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_add_i32(int32_t a, int32_t b) {\n")
+  run appendStr(&mut out.*, b"  return (int32_t)((uint32_t)a + (uint32_t)b);\n}\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_sub_i32(int32_t a, int32_t b) {\n")
+  run appendStr(&mut out.*, b"  return (int32_t)((uint32_t)a - (uint32_t)b);\n}\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_mul_i32(int32_t a, int32_t b) {\n")
+  run appendStr(&mut out.*, b"  return (int32_t)((uint32_t)a * (uint32_t)b);\n}\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_div_i32(int32_t a, int32_t b) {\n")
+  run appendStr(&mut out.*, b"  if (b == 0 || (a == INT32_MIN && b == -1)) return a;\n")
+  run appendStr(&mut out.*, b"  return a / b;\n}\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_mod_i32(int32_t a, int32_t b) {\n")
+  run appendStr(&mut out.*, b"  if (b == 0 || (a == INT32_MIN && b == -1)) return a;\n")
+  run appendStr(&mut out.*, b"  return a % b;\n}\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_neg_i32(int32_t a) {\n")
+  run appendStr(&mut out.*, b"  return (a == INT32_MIN) ? a : -a;\n}\n")
+  run appendStr(&mut out.*, b"static inline uint32_t df_shl_u32(uint32_t a, uint32_t s) {\n")
+  run appendStr(&mut out.*, b"  return a << (s & 31u);\n}\n")
+  run appendStr(&mut out.*, b"static inline uint32_t df_shr_u32(uint32_t a, uint32_t s) {\n")
+  run appendStr(&mut out.*, b"  return a >> (s & 31u);\n}\n")
+  run appendStr(&mut out.*, b"static inline int32_t df_ashr_i32(int32_t a, uint32_t s) {\n")
+  run appendStr(&mut out.*, b"  uint32_t sh = s & 31u;\n")
+  run appendStr(&mut out.*, b"  if (a >= 0) return (int32_t)((uint32_t)a >> sh);\n")
+  run appendStr(&mut out.*, b"  return (int32_t)(~((~(uint32_t)a) >> sh));\n}\n")
+  run appendStr(&mut out.*, b"static inline int64_t df_add_i64(int64_t a, int64_t b) {\n")
+  run appendStr(&mut out.*, b"  return (int64_t)((uint64_t)a + (uint64_t)b);\n}\n")
+  run appendStr(&mut out.*, b"static inline int64_t df_sub_i64(int64_t a, int64_t b) {\n")
+  run appendStr(&mut out.*, b"  return (int64_t)((uint64_t)a - (uint64_t)b);\n}\n")
+  run appendStr(&mut out.*, b"static inline int64_t df_mul_i64(int64_t a, int64_t b) {\n")
+  run appendStr(&mut out.*, b"  return (int64_t)((uint64_t)a * (uint64_t)b);\n}\n")
+  run appendStr(&mut out.*, b"static inline int64_t df_div_i64(int64_t a, int64_t b) {\n")
+  run appendStr(&mut out.*, b"  if (b == 0 || (a == INT64_MIN && b == -1)) return a;\n")
+  run appendStr(&mut out.*, b"  return a / b;\n}\n")
+  run appendStr(&mut out.*, b"static inline int64_t df_mod_i64(int64_t a, int64_t b) {\n")
+  run appendStr(&mut out.*, b"  if (b == 0 || (a == INT64_MIN && b == -1)) return a;\n")
+  run appendStr(&mut out.*, b"  return a % b;\n}\n")
+  run appendStr(&mut out.*, b"static inline uint32_t df_crc_byte(uint32_t crc, uint8_t b) {\n")
+  run appendStr(&mut out.*, b"  crc ^= (uint32_t)b;\n")
+  run appendStr(&mut out.*, b"  for (int i = 0; i < 8; i++) {\n")
+  run appendStr(&mut out.*, b"    uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));\n")
+  run appendStr(&mut out.*, b"    crc = (crc >> 1) ^ (0xEDB88320u & mask);\n")
+  run appendStr(&mut out.*, b"  }\n  return crc;\n}\n")
+  run appendStr(&mut out.*, b"static inline uint32_t df_crc_u32(uint32_t crc, uint32_t v) {\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_byte(crc, (uint8_t)(v & 0xFFu));\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_byte(crc, (uint8_t)((v >> 8) & 0xFFu));\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_byte(crc, (uint8_t)((v >> 16) & 0xFFu));\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_byte(crc, (uint8_t)((v >> 24) & 0xFFu));\n")
+  run appendStr(&mut out.*, b"  return crc;\n}\n")
+  run appendStr(&mut out.*, b"static inline uint32_t df_crc_u64(uint32_t crc, uint64_t v) {\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, (uint32_t)(v & 0xFFFFFFFFull));\n")
+  run appendStr(&mut out.*, b"  return df_crc_u32(crc, (uint32_t)(v >> 32));\n}\n")
+  run appendStr(&mut out.*, b"static inline uint64_t df_fnv_u64(uint64_t h, uint64_t v) {\n")
+  run appendStr(&mut out.*, b"  h ^= v; h *= 0x100000001b3ull; return h;\n}\n")
+  run appendStr(&mut out.*, b"#define DF_GENERIC_MIX(x) _Generic((x), \\\n")
+  run appendStr(&mut out.*, b"  int32_t: (uint32_t)df_add_i32((int32_t)(x), 17), \\\n")
+  run appendStr(&mut out.*, b"  uint32_t: (((uint32_t)(x) << 3) | ((uint32_t)(x) >> 29)), \\\n")
+  run appendStr(&mut out.*, b"  int64_t: (uint32_t)((uint64_t)df_sub_i64((int64_t)(x), 31) ^ ((uint64_t)(x) >> 32)), \\\n")
+  run appendStr(&mut out.*, b"  uint64_t: (uint32_t)(((uint64_t)(x) * 2654435761ull) >> 16), \\\n")
+  run appendStr(&mut out.*, b"  default: (uint32_t)(x))\n\n")
+}
+
+// =================================================================================================
+// Generator A: Csmith-Style UB-Free C23 Program Generator (seeds 1..1000)
+// =================================================================================================
+
+effect fn appendCsmithExpr(out: &mut Bytes, rng: &mut Rng, depth: usize, seed: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if depth == usize.ZERO {
+    let pick = rng.range(7)
+    if pick == 0 {
+      return run appendSignedFromOffset(&mut out.*, rng.signedSmall(120), 120)
+    } else if pick == 1 {
+      return run appendStr(&mut out.*, b"a")
+    } else if pick == 2 {
+      return run appendStr(&mut out.*, b"b")
+    } else if pick == 3 {
+      run appendStr(&mut out.*, b"cs_arr_")
+      run appendU64(&mut out.*, seed)
+      run appendStr(&mut out.*, b"[")
+      run appendU64(&mut out.*, rng.range(4))
+      return run appendStr(&mut out.*, b"]")
+    } else if pick == 4 {
+      run appendStr(&mut out.*, b"(int32_t)cs_outer_")
+      run appendU64(&mut out.*, seed)
+      return run appendStr(&mut out.*, b".in.bf_s")
+    } else if pick == 5 {
+      run appendStr(&mut out.*, b"(int32_t)cs_vol_")
+      return run appendU64(&mut out.*, seed)
+    } else {
+      run appendStr(&mut out.*, b"(int32_t)cs_outer_")
+      run appendU64(&mut out.*, seed)
+      return run appendStr(&mut out.*, b".in.bf_u")
+    }
+  }
+  let op = rng.range(9)
+  if op == 0 {
+    run appendStr(&mut out.*, b"df_add_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b", ")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 1 {
+    run appendStr(&mut out.*, b"df_sub_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b", ")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 2 {
+    run appendStr(&mut out.*, b"df_mul_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b", ")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 3 {
+    run appendStr(&mut out.*, b"df_div_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b", ")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 4 {
+    run appendStr(&mut out.*, b"df_mod_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b", ")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 5 {
+    run appendStr(&mut out.*, b"(int32_t)df_shl_u32((uint32_t)(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b"), ")
+    run appendU64(&mut out.*, rng.range(13))
+    return run appendStr(&mut out.*, b"u)")
+  } else if op == 6 {
+    run appendStr(&mut out.*, b"df_ashr_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b", ")
+    run appendU64(&mut out.*, rng.range(11))
+    return run appendStr(&mut out.*, b"u)")
+  } else if op == 7 {
+    run appendStr(&mut out.*, b"((")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b") ^ (")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b"))")
+  } else {
+    run appendStr(&mut out.*, b"((")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b" > 0) ? (")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    run appendStr(&mut out.*, b") : df_neg_i32(")
+    run appendCsmithExpr(&mut out.*, &mut rng.*, depth - usize.ONE, seed)
+    return run appendStr(&mut out.*, b"))")
+  }
+}
+
+effect fn appendCsmithSeedBody(out: &mut Bytes, seed: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut rng = Rng.make(seed, 0xC517_0001_0000_0001)
+  let bfUWidth = 3 + rng.range(6) // 3..8 bits
+  let bfSWidth = 4 + rng.range(5) // 4..8 bits
+  let bfU2Width = 2 + rng.range(5) // 2..6 bits
+  let loopTrip = 4 + rng.range(6) // 4..9 iterations
+  let recDepth = 2 + rng.range(4) // 2..5 recursion depth
+  let breakAt = 2 + rng.range(loopTrip - 1)
+  let skipMod = 2 + rng.range(3)
+  let unionActive = rng.range(2) // 0 => i32 member active, 1 => u64 member active
+
+  // Nested structs + bit-fields + union.
+  run appendStr(&mut out.*, b"struct CsInner_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" {\n  unsigned bf_u : ")
+  run appendU64(&mut out.*, bfUWidth)
+  run appendStr(&mut out.*, b";\n  int bf_s : ")
+  run appendU64(&mut out.*, bfSWidth)
+  run appendStr(&mut out.*, b";\n  unsigned bf_u2 : ")
+  run appendU64(&mut out.*, bfU2Width)
+  run appendStr(&mut out.*, b";\n  int16_t tag;\n  uint32_t mask;\n};\n")
+
+  run appendStr(&mut out.*, b"union CsUnion_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" { int32_t as_i32; uint64_t as_u64; };\n")
+
+  run appendStr(&mut out.*, b"struct CsOuter_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" {\n  struct CsInner_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" in;\n  union CsUnion_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" u;\n  int64_t big;\n};\n")
+
+  // Globals: array, nested struct, volatile counter.
+  run appendStr(&mut out.*, b"static int32_t cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[4] = { ")
+  let mut k = usize.ZERO
+  while k < 4 {
+    if k > usize.ZERO { run appendStr(&mut out.*, b", ") }
+    run appendSignedFromOffset(&mut out.*, rng.signedSmall(500), 500)
+    k = k + usize.ONE
+  }
+  run appendStr(&mut out.*, b" };\n")
+
+  run appendStr(&mut out.*, b"static volatile uint32_t cs_vol_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" = ")
+  run appendHex32(&mut out.*, rng.next())
+  run appendStr(&mut out.*, b";\n")
+
+  run appendStr(&mut out.*, b"static struct CsOuter_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" = { { ")
+  run appendU64(&mut out.*, rng.range(7))
+  run appendStr(&mut out.*, b"u, ")
+  run appendSignedFromOffset(&mut out.*, rng.signedSmall(5), 5)
+  run appendStr(&mut out.*, b", ")
+  run appendU64(&mut out.*, rng.range(3))
+  run appendStr(&mut out.*, b"u, ")
+  run appendSignedFromOffset(&mut out.*, rng.signedSmall(90), 90)
+  run appendStr(&mut out.*, b", ")
+  run appendHex32(&mut out.*, rng.next())
+  run appendStr(&mut out.*, b" }, { .as_i32 = 0 }, (int64_t)")
+  run appendSignedFromOffset(&mut out.*, rng.signedSmall(10000), 10000)
+  run appendStr(&mut out.*, b" };\n")
+
+  // Function-pointer helpers A & B (with static local state).
+  run appendStr(&mut out.*, b"static int32_t cs_fna_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(int32_t a, int32_t b) {\n  static int32_t st = ")
+  run appendSignedFromOffset(&mut out.*, rng.signedSmall(50), 50)
+  run appendStr(&mut out.*, b";\n  int32_t r = ")
+  run appendCsmithExpr(&mut out.*, &mut rng, 2, seed)
+  run appendStr(&mut out.*, b";\n  st = df_add_i32(st, r & 255);\n  return df_add_i32(r, st);\n}\n")
+
+  run appendStr(&mut out.*, b"static int32_t cs_fnb_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(int32_t a, int32_t b) {\n  int32_t r = ")
+  run appendCsmithExpr(&mut out.*, &mut rng, 2, seed)
+  run appendStr(&mut out.*, b";\n  return df_sub_i32(r, df_div_i32(b, ")
+  run appendU64(&mut out.*, 2 + rng.range(7))
+  run appendStr(&mut out.*, b"));\n}\n")
+
+  // Bounded recursion helper.
+  run appendStr(&mut out.*, b"static int32_t cs_rec_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(int32_t d, int32_t acc) {\n")
+  run appendStr(&mut out.*, b"  if (d <= 0) return acc;\n")
+  run appendStr(&mut out.*, b"  int32_t step = df_add_i32(acc, (d * ")
+  run appendU64(&mut out.*, 3 + rng.range(11))
+  run appendStr(&mut out.*, b") ^ (int32_t)cs_vol_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b");\n")
+  run appendStr(&mut out.*, b"  return cs_rec_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(d - 1, df_mod_i32(step, 100003));\n}\n")
+
+  // Main runner function for this seed returning its CRC-32 checksum.
+  run appendStr(&mut out.*, b"static uint32_t cs_run_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(void) {\n")
+  run appendStr(&mut out.*, b"  int32_t (*ops[2])(int32_t, int32_t) = { cs_fna_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b", cs_fnb_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" };\n")
+  run appendStr(&mut out.*, b"  int32_t *p1 = &cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[0];\n  int32_t **p2 = &p1;\n")
+  run appendStr(&mut out.*, b"  for (int i = 0; i < ")
+  run appendU64(&mut out.*, loopTrip)
+  run appendStr(&mut out.*, b"; i++) {\n")
+  run appendStr(&mut out.*, b"    if ((i % ")
+  run appendU64(&mut out.*, skipMod)
+  run appendStr(&mut out.*, b") == 1 && i > 0) continue;\n")
+  run appendStr(&mut out.*, b"    int idx = (i + (int)(cs_vol_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" & 3u)) & 3;\n")
+  run appendStr(&mut out.*, b"    *p2 = &cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[idx];\n")
+  run appendStr(&mut out.*, b"    int32_t a = **p2;\n    int32_t b = cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[(idx + 1) & 3];\n")
+  run appendStr(&mut out.*, b"    int32_t v = ops[(uint32_t)(i + idx) & 1u](a, b);\n")
+  run appendStr(&mut out.*, b"    switch ((uint32_t)v & 3u) {\n")
+  run appendStr(&mut out.*, b"      case 0u: v = df_add_i32(v, ")
+  run appendU64(&mut out.*, 5 + rng.range(30))
+  run appendStr(&mut out.*, b"); /* fallthrough */\n")
+  run appendStr(&mut out.*, b"      case 1u: **p2 = df_sub_i32(v, a); break;\n")
+  run appendStr(&mut out.*, b"      case 2u: **p2 = (int32_t)df_shr_u32((uint32_t)v, 2u) ^ b; break;\n")
+  run appendStr(&mut out.*, b"      default: **p2 = df_mul_i32(v & 1023, ")
+  run appendSignedFromOffset(&mut out.*, rng.signedSmall(19), 19)
+  run appendStr(&mut out.*, b"); break;\n    }\n")
+  run appendStr(&mut out.*, b"    cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.bf_u = (unsigned)(v & 7);\n")
+  run appendStr(&mut out.*, b"    cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.bf_s = (int)((v & 7) - 4);\n")
+  run appendStr(&mut out.*, b"    cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.bf_u2 = (unsigned)((i + 1) & 3);\n")
+  run appendStr(&mut out.*, b"    cs_vol_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" = cs_vol_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b" ^ DF_GENERIC_MIX(v) ^ DF_GENERIC_MIX((uint32_t)v);\n")
+  run appendStr(&mut out.*, b"    cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".big = df_add_i64(cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".big, (int64_t)DF_GENERIC_MIX(cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".big));\n")
+  run appendStr(&mut out.*, b"    if (i == ")
+  run appendU64(&mut out.*, breakAt)
+  run appendStr(&mut out.*, b" && (v & 1) == 0) break;\n  }\n")
+
+  // Bounded while loop + recursion + active union write.
+  run appendStr(&mut out.*, b"  int w = 0;\n  while (w < 3) {\n")
+  run appendStr(&mut out.*, b"    cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[w] = cs_rec_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(")
+  run appendU64(&mut out.*, recDepth)
+  run appendStr(&mut out.*, b", cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[w]);\n    w++;\n  }\n")
+
+  if unionActive == 0 {
+    run appendStr(&mut out.*, b"  cs_outer_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b".u.as_i32 = df_add_i32(cs_arr_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b"[0], cs_arr_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b"[3]);\n")
+  } else {
+    run appendStr(&mut out.*, b"  cs_outer_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b".u.as_u64 = (uint64_t)cs_outer_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b".big ^ ((uint64_t)cs_vol_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b" << 17);\n")
+  }
+
+  // Deterministic CRC-32 over all globals.
+  run appendStr(&mut out.*, b"  uint32_t crc = 0xFFFFFFFFu;\n")
+  run appendStr(&mut out.*, b"  for (int i = 0; i < 4; i++) crc = df_crc_u32(crc, (uint32_t)cs_arr_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"[i]);\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, cs_vol_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b");\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, (uint32_t)cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.bf_u);\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, (uint32_t)(int32_t)cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.bf_s);\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, (uint32_t)cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.bf_u2);\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, (uint32_t)(int32_t)cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.tag);\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".in.mask);\n")
+  run appendStr(&mut out.*, b"  crc = df_crc_u64(crc, (uint64_t)cs_outer_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b".big);\n")
+  if unionActive == 0 {
+    run appendStr(&mut out.*, b"  crc = df_crc_u32(crc, (uint32_t)cs_outer_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b".u.as_i32);\n")
+  } else {
+    run appendStr(&mut out.*, b"  crc = df_crc_u64(crc, cs_outer_")
+    run appendU64(&mut out.*, seed)
+    run appendStr(&mut out.*, b".u.as_u64);\n")
+  }
+  run appendStr(&mut out.*, b"  return crc ^ 0xFFFFFFFFu;\n}\n\n")
+}
+
+// =================================================================================================
+// Generator B: YARPGen-Style UB-Free C23 Loop-Nest / Mixed-Width / Guarded-FP Generator (1..1000)
+// =================================================================================================
+
+effect fn appendYarpExprI64(out: &mut Bytes, rng: &mut Rng, depth: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if depth == usize.ZERO {
+    let pick = rng.range(8)
+    if pick == 0 { return run appendStr(&mut out.*, b"(int64_t)v_i8") }
+    if pick == 1 { return run appendStr(&mut out.*, b"(int64_t)v_u8") }
+    if pick == 2 { return run appendStr(&mut out.*, b"(int64_t)v_i16") }
+    if pick == 3 { return run appendStr(&mut out.*, b"(int64_t)v_u16") }
+    if pick == 4 { return run appendStr(&mut out.*, b"(int64_t)v_i32") }
+    if pick == 5 { return run appendStr(&mut out.*, b"(int64_t)v_u32") }
+    if pick == 6 { return run appendStr(&mut out.*, b"v_i64") }
+    return run appendStr(&mut out.*, b"(int64_t)(v_u64 & 0xFFFFull)")
+  }
+  let op = rng.range(8)
+  if op == 0 {
+    run appendStr(&mut out.*, b"df_add_i64(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b", ")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 1 {
+    run appendStr(&mut out.*, b"df_sub_i64(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b", ")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 2 {
+    run appendStr(&mut out.*, b"df_mul_i64(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b", ")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b")")
+  } else if op == 3 {
+    run appendStr(&mut out.*, b"df_div_i64(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b", (")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b" | 1ll))")
+  } else if op == 4 {
+    run appendStr(&mut out.*, b"df_mod_i64(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b", (")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b" | 3ll))")
+  } else if op == 5 {
+    run appendStr(&mut out.*, b"(int64_t)((uint64_t)(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b") ^ (uint64_t)(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b"))")
+  } else if op == 6 {
+    run appendStr(&mut out.*, b"(int64_t)(((uint64_t)(")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b") & 0xFFFFFFFFull) << ")
+    run appendU64(&mut out.*, rng.range(16))
+    return run appendStr(&mut out.*, b")")
+  } else {
+    run appendStr(&mut out.*, b"((")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b" < ")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b") ? (")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    run appendStr(&mut out.*, b") : (")
+    run appendYarpExprI64(&mut out.*, &mut rng.*, depth - usize.ONE)
+    return run appendStr(&mut out.*, b"))")
+  }
+}
+
+effect fn appendYarpgenSeedBody(out: &mut Bytes, seed: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut rng = Rng.make(seed, 0x7A49_6E00_0000_0007)
+  let d1 = 4 + rng.range(5) // 4..8
+  let d2 = 4 + rng.range(5) // 4..8
+  let fpDiv = if rng.range(2) == 0 { b"2.0" } else { b"4.0" }
+  let fpScale = 1 + rng.range(7)
+
+  run appendStr(&mut out.*, b"static uint64_t yg_run_")
+  run appendU64(&mut out.*, seed)
+  run appendStr(&mut out.*, b"(void) {\n")
+  run appendStr(&mut out.*, b"  int8_t  a_i8[")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"][")
+  run appendU64(&mut out.*, d2)
+  run appendStr(&mut out.*, b"];\n  uint16_t a_u16[")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"][")
+  run appendU64(&mut out.*, d2)
+  run appendStr(&mut out.*, b"];\n  int32_t a_i32[")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"];\n  uint64_t a_u64[")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"];\n  double a_f64[")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"];\n  float a_f32[")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"];\n")
+
+  // Deterministic initialization loop.
+  let initMul = 3 + rng.range(29)
+  let initOff = rng.range(127)
+  run appendStr(&mut out.*, b"  for (int i = 0; i < ")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"; i++) {\n")
+  run appendStr(&mut out.*, b"    a_i32[i] = (int32_t)((i * ")
+  run appendU64(&mut out.*, initMul)
+  run appendStr(&mut out.*, b" + ")
+  run appendU64(&mut out.*, initOff)
+  run appendStr(&mut out.*, b") - 64);\n")
+  run appendStr(&mut out.*, b"    a_u64[i] = (uint64_t)(i + 1) * ")
+  run appendU64(&mut out.*, 17 + rng.range(97))
+  run appendStr(&mut out.*, b"ull;\n")
+  run appendStr(&mut out.*, b"    a_f64[i] = (double)((i % 7) - 3) * 0.5;\n")
+  run appendStr(&mut out.*, b"    a_f32[i] = (float)((i % 5) - 2) * 0.25f;\n")
+  run appendStr(&mut out.*, b"    for (int j = 0; j < ")
+  run appendU64(&mut out.*, d2)
+  run appendStr(&mut out.*, b"; j++) {\n")
+  run appendStr(&mut out.*, b"      int v = ((i * 11 + j * ")
+  run appendU64(&mut out.*, 5 + rng.range(13))
+  run appendStr(&mut out.*, b" + ")
+  run appendU64(&mut out.*, rng.range(53))
+  run appendStr(&mut out.*, b") & 127) - 64;\n")
+  run appendStr(&mut out.*, b"      a_i8[i][j] = (int8_t)v;\n")
+  run appendStr(&mut out.*, b"      a_u16[i][j] = (uint16_t)((uint32_t)(i * 37 + j * 19 + ")
+  run appendU64(&mut out.*, rng.range(251))
+  run appendStr(&mut out.*, b") & 0x3FFFu);\n    }\n  }\n")
+
+  // Loop-carried reductions over 2D nest with all 8 integer widths + conditional selects + exact FP.
+  run appendStr(&mut out.*, b"  uint64_t red_sum = ")
+  run appendU64(&mut out.*, 1 + rng.range(999))
+  run appendStr(&mut out.*, b"ull;\n  uint64_t red_xor = 0x511c23ull;\n")
+  run appendStr(&mut out.*, b"  int32_t red_min = 1000000;\n  int32_t red_max = -1000000;\n")
+
+  run appendStr(&mut out.*, b"  for (int i = 0; i < ")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"; i++) {\n    for (int j = 0; j < ")
+  run appendU64(&mut out.*, d2)
+  run appendStr(&mut out.*, b"; j++) {\n")
+  run appendStr(&mut out.*, b"      int8_t v_i8 = a_i8[i][j];\n")
+  run appendStr(&mut out.*, b"      uint8_t v_u8 = (uint8_t)(v_i8 & 0x7F);\n")
+  run appendStr(&mut out.*, b"      int16_t v_i16 = (int16_t)((int32_t)a_u16[i][j] - 4096);\n")
+  run appendStr(&mut out.*, b"      uint16_t v_u16 = a_u16[i][j];\n")
+  run appendStr(&mut out.*, b"      int32_t v_i32 = a_i32[i];\n")
+  run appendStr(&mut out.*, b"      uint32_t v_u32 = (uint32_t)v_u16 + (uint32_t)v_u8 + 1u;\n")
+  run appendStr(&mut out.*, b"      int64_t v_i64 = (int64_t)v_i32 * (int64_t)((v_i8 & 7) + 1);\n")
+  run appendStr(&mut out.*, b"      uint64_t v_u64 = a_u64[i] ^ ((uint64_t)v_u32 << (uint32_t)((i + j) & 15));\n")
+  run appendStr(&mut out.*, b"      int64_t e1 = ")
+  run appendYarpExprI64(&mut out.*, &mut rng, 2)
+  run appendStr(&mut out.*, b";\n      int64_t e2 = ")
+  run appendYarpExprI64(&mut out.*, &mut rng, 2)
+  run appendStr(&mut out.*, b";\n")
+  run appendStr(&mut out.*, b"      int32_t sel = (e1 >= e2) ? (int32_t)(e1 & 0xFFFFll) : (int32_t)(e2 & 0xFFFFll);\n")
+  run appendStr(&mut out.*, b"      a_i8[i][j] = (int8_t)((sel & 127) - 64);\n")
+  run appendStr(&mut out.*, b"      a_u16[i][j] = (uint16_t)(((uint32_t)sel ^ (uint32_t)v_u16) & 0x7FFFu);\n")
+  run appendStr(&mut out.*, b"      a_i32[i] = df_add_i32(a_i32[i], sel);\n")
+  run appendStr(&mut out.*, b"      a_u64[i] = a_u64[i] + (uint64_t)(uint32_t)sel;\n")
+  run appendStr(&mut out.*, b"      red_sum += (uint64_t)(uint32_t)sel;\n")
+  run appendStr(&mut out.*, b"      red_xor ^= ((uint64_t)e1 + ((uint64_t)e2 << 1));\n")
+  run appendStr(&mut out.*, b"      if (sel < red_min) red_min = sel;\n")
+  run appendStr(&mut out.*, b"      if (sel > red_max) red_max = sel;\n")
+
+  // Strictly exact, NaN/Inf/overflow-free, FMA-drift-free float & double updates.
+  run appendStr(&mut out.*, b"      double qd = (double)((sel & 31) - 16) * 0.25;\n")
+  run appendStr(&mut out.*, b"      double td = (a_f64[i] + qd * (double)")
+  run appendU64(&mut out.*, fpScale)
+  run appendStr(&mut out.*, b") / ")
+  run appendStr(&mut out.*, fpDiv)
+  run appendStr(&mut out.*, b";\n      if (td > 256.0) td = 256.0; else if (td < -256.0) td = -256.0;\n")
+  run appendStr(&mut out.*, b"      a_f64[i] = (double)(int32_t)(td * 16.0) * 0.0625;\n")
+  run appendStr(&mut out.*, b"      float qf = (float)((sel & 15) - 8) * 0.5f;\n")
+  run appendStr(&mut out.*, b"      float tf = (a_f32[i] - qf) * 0.5f;\n")
+  run appendStr(&mut out.*, b"      if (tf > 128.0f) tf = 128.0f; else if (tf < -128.0f) tf = -128.0f;\n")
+  run appendStr(&mut out.*, b"      a_f32[i] = (float)(int32_t)(tf * 16.0f) * 0.0625f;\n")
+  run appendStr(&mut out.*, b"    }\n  }\n")
+
+  // Final deterministic 64-bit FNV-1a hash of all arrays and reductions.
+  run appendStr(&mut out.*, b"  uint64_t h = 0xcbf29ce484222325ull;\n")
+  run appendStr(&mut out.*, b"  h = df_fnv_u64(h, red_sum);\n  h = df_fnv_u64(h, red_xor);\n")
+  run appendStr(&mut out.*, b"  h = df_fnv_u64(h, (uint64_t)(uint32_t)red_min);\n")
+  run appendStr(&mut out.*, b"  h = df_fnv_u64(h, (uint64_t)(uint32_t)red_max);\n")
+  run appendStr(&mut out.*, b"  for (int i = 0; i < ")
+  run appendU64(&mut out.*, d1)
+  run appendStr(&mut out.*, b"; i++) {\n")
+  run appendStr(&mut out.*, b"    h = df_fnv_u64(h, (uint64_t)(uint32_t)a_i32[i]);\n")
+  run appendStr(&mut out.*, b"    h = df_fnv_u64(h, a_u64[i]);\n")
+  run appendStr(&mut out.*, b"    h = df_fnv_u64(h, (uint64_t)(int64_t)(a_f64[i] * 16.0));\n")
+  run appendStr(&mut out.*, b"    h = df_fnv_u64(h, (uint64_t)(int64_t)(a_f32[i] * 16.0f));\n")
+  run appendStr(&mut out.*, b"    for (int j = 0; j < ")
+  run appendU64(&mut out.*, d2)
+  run appendStr(&mut out.*, b"; j++) {\n")
+  run appendStr(&mut out.*, b"      h = df_fnv_u64(h, (uint64_t)(uint8_t)a_i8[i][j]);\n")
+  run appendStr(&mut out.*, b"      h = df_fnv_u64(h, (uint64_t)a_u16[i][j]);\n")
+  run appendStr(&mut out.*, b"    }\n  }\n  return h;\n}\n\n")
+}
+
+/// Generates one standalone Csmith-style UB-free C23 program for `seed`.
+pub effect fn generateCsmithProgram(seed: u64) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  return run generateBatchProgram(GeneratorKind.Csmith, seed, 1)
+}
+
+/// Generates one standalone YARPGen-style UB-free C23 program for `seed`.
+pub effect fn generateYarpgenProgram(seed: u64) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  return run generateBatchProgram(GeneratorKind.Yarpgen, seed, 1)
+}
+
+/// Generates a C23 harness containing `count` independent seeds starting at `startSeed`, printing
+/// one deterministic checksum line per seed (`S<seed>=<hex>` or `Y<seed>=<hex>`).
+pub effect fn generateBatchProgram(kind: GeneratorKind, startSeed: u64, count: u64) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run appendSafeRuntimePreamble(&mut out)
+  let mut i: u64 = 0
+  while i < count {
+    let seed = startSeed + i
+    match kind {
+      GeneratorKind.Csmith => { run appendCsmithSeedBody(&mut out, seed) }
+      GeneratorKind.Yarpgen => { run appendYarpgenSeedBody(&mut out, seed) }
+    }
+    i = i + 1
+  }
+  run appendStr(&mut out, b"int main(void) {\n")
+  i = 0
+  while i < count {
+    let seed = startSeed + i
+    match kind {
+      GeneratorKind.Csmith => {
+        run appendStr(&mut out, b"  printf(\"S")
+        run appendU64(&mut out, seed)
+        run appendStr(&mut out, b"=%08x\\n\", cs_run_")
+        run appendU64(&mut out, seed)
+        run appendStr(&mut out, b"());\n")
+      }
+      GeneratorKind.Yarpgen => {
+        run appendStr(&mut out, b"  printf(\"Y")
+        run appendU64(&mut out, seed)
+        run appendStr(&mut out, b"=%016llx\\n\", (unsigned long long)yg_run_")
+        run appendU64(&mut out, seed)
+        run appendStr(&mut out, b"());\n")
+      }
+    }
+    i = i + 1
+  }
+  run appendStr(&mut out, b"  return 0;\n}\n")
+  return move out
+}
+
+// =================================================================================================
+// Compilation, Execution, and Line-by-Line Differential Verification
+// =================================================================================================
+
+struct ExecOutput {
+  exitCode: i32,
+  stdout: Bytes,
+  stderr: Bytes,
+}
+
+effect fn compileAndExecute(
+  spec: &DiffCompilerSpec,
+  srcPath: &Path,
+  exePath: &Path,
+) -> ExecOutput
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let mut req = run ChildProcess.request(&spec.executable)
+  let mut pathEnv = Bytes.make()
+  if let Option<Path>.Some { value: dir } = move run Path.parent(&spec.executable) {
+    run Bytes.append(&mut pathEnv, Path.rawBytes(&dir))
+    run Bytes.append(&mut pathEnv, b":")
+  }
+  run Bytes.append(&mut pathEnv, b"/usr/bin:/bin")
+  run ChildProcess.setVariableBytes(&mut req, b"PATH", Bytes.asSlice(&pathEnv))
+
+  match spec.kind {
+    DiffCompilerKind.Clang => {
+      run ChildProcess.addArgument(&mut req, "-std=c23")
+      if Bytes.length(&spec.optFlag) > usize.ZERO {
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&spec.optFlag))
+      }
+      if Bytes.length(&spec.extraFlag1) > usize.ZERO {
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&spec.extraFlag1))
+      }
+      if Bytes.length(&spec.extraFlag2) > usize.ZERO {
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&spec.extraFlag2))
+      }
+      let usrBin = run Path.make("/usr/bin")
+      if run FileSystem.exists(&usrBin) {
+        run ChildProcess.addArgument(&mut req, "-B/usr/bin")
+      }
+      let macSdk = run Path.make("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+      if run FileSystem.exists(&macSdk) {
+        run ChildProcess.addArgument(&mut req, "-isysroot")
+        run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&macSdk))
+      }
+      run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(srcPath))
+      run ChildProcess.addArgument(&mut req, "-o")
+      run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(exePath))
+    }
+    DiffCompilerKind.SilkCc => {
+      run ChildProcess.addArgument(&mut req, "cc")
+      run ChildProcess.addArgument(&mut req, "-std=c23")
+      if Bytes.length(&spec.optFlag) > usize.ZERO {
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&spec.optFlag))
+      }
+      if Bytes.length(&spec.extraFlag1) > usize.ZERO {
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&spec.extraFlag1))
+      }
+      if Bytes.length(&spec.extraFlag2) > usize.ZERO {
+        run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&spec.extraFlag2))
+      }
+      if let Option<Path>.Some { value: incDir } = &spec.systemIncludeDir {
+        run ChildProcess.addArgument(&mut req, "-isystem")
+        run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(&incDir))
+      }
+      run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(srcPath))
+      run ChildProcess.addArgument(&mut req, "-o")
+      run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(exePath))
+    }
+  }
+
+  let comp = run ChildProcess.submit(&req)
+  let compRc = Option<i32>.unwrapOr(ChildProcess.exitCode(&comp), -1)
+  if compRc != 0 {
+    return ExecOutput {
+      exitCode: -1000 - compRc,
+      stdout: Bytes.make(),
+      stderr: run Bytes.copy(ChildProcess.errorBytes(&comp)),
+    }
+  }
+
+  let execReq = run ChildProcess.request(exePath)
+  let execOut = run ChildProcess.submit(&execReq)
+  let rc = Option<i32>.unwrapOr(ChildProcess.exitCode(&execOut), -1)
+  return ExecOutput {
+    exitCode: rc,
+    stdout: run Bytes.copy(ChildProcess.outputBytes(&execOut)),
+    stderr: run Bytes.copy(ChildProcess.errorBytes(&execOut)),
+  }
+}
+
+fn equalSlices(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn splitLines(bytes: &[u8]) -> List<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let mut lines = List<Bytes>.make()
+  let mut start = usize.ZERO
+  let mut at = usize.ZERO
+  while at < bytes.length {
+    if bytes[at] == 10 {
+      let mut end = at
+      if end > start && bytes[end - usize.ONE] == 13 {
+        end = end - usize.ONE
+      }
+      if end > start {
+        run List<Bytes>.append(&mut lines, run Bytes.copy(Slice.view<u8>(bytes, start, end - start)))
+      }
+      start = at + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  if start < bytes.length {
+    run List<Bytes>.append(&mut lines, run Bytes.copy(Slice.view<u8>(bytes, start, bytes.length - start)))
+  }
+  return move lines
+}
+
+/// Runs differential verification over seeds `[startSeed .. startSeed + count)` in batches of
+/// `batchSize` seeds, compiling and executing `refSpec` **once** per batch and comparing every
+/// seed's checksum line against every compiler in `candidates`.
+pub effect fn runMultiDifferentialRange(
+  kind: GeneratorKind,
+  startSeed: u64,
+  count: u64,
+  batchSize: u64,
+  refSpec: &DiffCompilerSpec,
+  candidates: &[DiffCompilerSpec],
+  workDir: &Path,
+) -> List<DiffRunSummary>
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  run FileSystem.createDirectoriesRecursively(workDir)
+  let effBatch = if batchSize == 0 { 1 } else { batchSize }
+  let mut summaries = run List<DiffRunSummary>.makeWithCapacity(candidates.length)
+  let mut ci = usize.ZERO
+  while ci < candidates.length {
+    run List<DiffRunSummary>.append(
+      &mut summaries,
+      DiffRunSummary {
+        kind: kind,
+        startSeed: startSeed,
+        totalSeeds: count,
+        passedSeeds: 0,
+        failedSeeds: 0,
+        firstFailedSeed: 0,
+        refCompileErrors: 0,
+        candCompileErrors: 0,
+        runtimeErrors: 0,
+        firstFailureDetail: Bytes.make(),
+      },
+    )
+    ci = ci + usize.ONE
+  }
+
+  let mut offset: u64 = 0
+  while offset < count {
+    let remaining = count - offset
+    let thisBatch = if remaining < effBatch { remaining } else { effBatch }
+    let batchStart = startSeed + offset
+
+    let src = run generateBatchProgram(kind, batchStart, thisBatch)
+    let mut stem = Bytes.make()
+    match kind {
+      GeneratorKind.Csmith => { run appendStr(&mut stem, b"cs_") }
+      GeneratorKind.Yarpgen => { run appendStr(&mut stem, b"yg_") }
+    }
+    run appendU64(&mut stem, batchStart)
+    let mut cName = run Bytes.copy(Bytes.asSlice(&stem))
+    run appendStr(&mut cName, b".c")
+    let mut refExeName = run Bytes.copy(Bytes.asSlice(&stem))
+    run appendStr(&mut refExeName, b"_ref")
+
+    let srcPath = run Path.joinBytes(workDir, Bytes.asSlice(&cName))
+    let refExePath = run Path.joinBytes(workDir, Bytes.asSlice(&refExeName))
+    run FileSystem.writeFile(&srcPath, Bytes.asSlice(&src))
+
+    let refOut = run compileAndExecute(refSpec, &srcPath, &refExePath)
+    let refLines = if refOut.exitCode == 0 {
+      run splitLines(Bytes.asSlice(&refOut.stdout))
+    } else {
+      List<Bytes>.make()
+    }
+    let rSlice = List<Bytes>.asSlice(&refLines)
+    let expectedCount = u64.toUsize(thisBatch)
+
+    ci = usize.ZERO
+    while ci < candidates.length {
+      let mut candExeName = run Bytes.copy(Bytes.asSlice(&stem))
+      run appendStr(&mut candExeName, b"_c")
+      run appendU64(&mut candExeName, usize.toU64(ci))
+      let candExePath = run Path.joinBytes(workDir, Bytes.asSlice(&candExeName))
+
+      let sumSlice = List<DiffRunSummary>.asMutSlice(&mut summaries)
+      let sum = &mut sumSlice[ci]
+      if refOut.exitCode <= -1000 {
+        sum.refCompileErrors = sum.refCompileErrors + thisBatch
+        sum.failedSeeds = sum.failedSeeds + thisBatch
+        if sum.firstFailedSeed == 0 {
+          sum.firstFailedSeed = batchStart
+          sum.firstFailureDetail = run Bytes.copy(Bytes.asSlice(&refOut.stderr))
+        }
+      } else if refOut.exitCode != 0 {
+        sum.runtimeErrors = sum.runtimeErrors + thisBatch
+        sum.failedSeeds = sum.failedSeeds + thisBatch
+        if sum.firstFailedSeed == 0 {
+          sum.firstFailedSeed = batchStart
+          sum.firstFailureDetail = run Bytes.copy(Bytes.asSlice(&refOut.stderr))
+        }
+      } else {
+        let candOut = run compileAndExecute(&candidates[ci], &srcPath, &candExePath)
+        if candOut.exitCode <= -1000 {
+          sum.candCompileErrors = sum.candCompileErrors + thisBatch
+          sum.failedSeeds = sum.failedSeeds + thisBatch
+          if sum.firstFailedSeed == 0 {
+            sum.firstFailedSeed = batchStart
+            sum.firstFailureDetail = run Bytes.copy(Bytes.asSlice(&candOut.stderr))
+          }
+        } else if candOut.exitCode != 0 {
+          sum.runtimeErrors = sum.runtimeErrors + thisBatch
+          sum.failedSeeds = sum.failedSeeds + thisBatch
+          if sum.firstFailedSeed == 0 {
+            sum.firstFailedSeed = batchStart
+            sum.firstFailureDetail = run Bytes.copy(Bytes.asSlice(&candOut.stderr))
+          }
+        } else {
+          let candLines = run splitLines(Bytes.asSlice(&candOut.stdout))
+          let cSlice = List<Bytes>.asSlice(&candLines)
+          if rSlice.length != expectedCount || cSlice.length != expectedCount {
+            sum.failedSeeds = sum.failedSeeds + thisBatch
+            if sum.firstFailedSeed == 0 {
+              sum.firstFailedSeed = batchStart
+              sum.firstFailureDetail = run Bytes.copy(b"checksum line count mismatch")
+            }
+          } else {
+            let mut k = usize.ZERO
+            while k < expectedCount {
+              if equalSlices(Bytes.asSlice(&rSlice[k]), Bytes.asSlice(&cSlice[k])) {
+                sum.passedSeeds = sum.passedSeeds + 1
+              } else {
+                sum.failedSeeds = sum.failedSeeds + 1
+                if sum.firstFailedSeed == 0 {
+                  sum.firstFailedSeed = batchStart + usize.toU64(k)
+                  let mut msg = run Bytes.copy(b"checksum mismatch ref=")
+                  run appendStr(&mut msg, Bytes.asSlice(&rSlice[k]))
+                  run appendStr(&mut msg, b" cand=")
+                  run appendStr(&mut msg, Bytes.asSlice(&cSlice[k]))
+                  sum.firstFailureDetail = move msg
+                }
+              }
+              k = k + usize.ONE
+            }
+          }
+        }
+      }
+      ci = ci + usize.ONE
+    }
+
+    offset = offset + thisBatch
+  }
+
+  return move summaries
+}
+
+/// Runs differential verification over seeds `[startSeed .. startSeed + count)` in batches of
+/// `batchSize` seeds, verifying that EVERY seed's checksum output matches byte-for-byte between
+/// `refSpec` and `candSpec`.
+pub effect fn runDifferentialRange(
+  kind: GeneratorKind,
+  startSeed: u64,
+  count: u64,
+  batchSize: u64,
+  refSpec: &DiffCompilerSpec,
+  candSpec: &DiffCompilerSpec,
+  workDir: &Path,
+) -> DiffRunSummary
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut FileSystem | &mut Allocator {
+  let mut cands = List<DiffCompilerSpec>.make()
+  let clonedInc = match &candSpec.systemIncludeDir {
+    Option<Path>.Some { value } => Option<Path>.some(run Path.fromBytes(Path.rawBytes(&value)))
+    Option<Path>.None => Option<Path>.none()
+  }
+  run List<DiffCompilerSpec>.append(
+    &mut cands,
+    DiffCompilerSpec {
+      kind: candSpec.kind,
+      executable: run Path.fromBytes(Path.rawBytes(&candSpec.executable)),
+      optFlag: run Bytes.copy(Bytes.asSlice(&candSpec.optFlag)),
+      extraFlag1: run Bytes.copy(Bytes.asSlice(&candSpec.extraFlag1)),
+      extraFlag2: run Bytes.copy(Bytes.asSlice(&candSpec.extraFlag2)),
+      systemIncludeDir: move clonedInc,
+    },
+  )
+  let mut results = run runMultiDifferentialRange(
+    kind,
+    startSeed,
+    count,
+    batchSize,
+    refSpec,
+    List<DiffCompilerSpec>.asSlice(&cands),
+    workDir,
+  )
+  let slice = List<DiffRunSummary>.asSlice(&results)
+  let first = &slice[usize.ZERO]
+  return DiffRunSummary {
+    kind: first.kind,
+    startSeed: first.startSeed,
+    totalSeeds: first.totalSeeds,
+    passedSeeds: first.passedSeeds,
+    failedSeeds: first.failedSeeds,
+    firstFailedSeed: first.firstFailedSeed,
+    refCompileErrors: first.refCompileErrors,
+    candCompileErrors: first.candCompileErrors,
+    runtimeErrors: first.runtimeErrors,
+    firstFailureDetail: run Bytes.copy(Bytes.asSlice(&first.firstFailureDetail)),
+  }
+}

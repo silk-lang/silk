@@ -1,0 +1,498 @@
+//! Serial unit-end reconciliation pass (§3.2, `XD-1`–`XD-5`, C23 6.7.5, 6.9, 6.9.3).
+//!
+//! Runs once per translation unit after all file-scope declarations and parallel function-body
+//! tasks complete:
+//! 1. Determines `inline` vs external definition symbol emission and binding (C23 6.7.5).
+//! 2. Resolves tentative definitions to zero-filled objects or merges them with explicit
+//!    definitions (C23 6.9.3), checking completeness at end of TU.
+//! 3. Reports whole-unit diagnostics:
+//!    - Used-but-undefined internal-linkage identifiers (C23 6.9p3).
+//!    - External-linkage `inline` definitions with modifiable `static`/`_Thread_local` locals or
+//!      references to internal-linkage identifiers (C23 6.7.5p3).
+//!    - External-linkage `inline` declarations never defined in the TU (C23 6.7.4p7, warning).
+//! 4. Validates all block-scope `extern` declarations collected across body tasks against file
+//!    scope and against each other for type/linkage conflicts.
+
+import c.Ident { IdentTable }
+import c.Scope { DeclKind, Linkage }
+import c.Standard { LanguageMode }
+import c.Stmt { BlockExternRecord, InternalRefRecord, TypedBody }
+import c.Type { TypeArena, TypeId }
+import c.TypedTree { NO_ASM_LABEL, SC_EXTERN, SC_THREAD_LOCAL, Span, TypedDecl, TypedUnit }
+import semantic.CTarget { CTarget }
+import semantic.Target { Id }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+
+/// Whole-unit reconciliation diagnostic kind (`XD-1`–`XD-5`).
+pub enum ReconcileDiagKind {
+  UndefinedInternalLinkage,
+  InlineDefModifiableStaticLocal,
+  InlineDefRefersToInternal,
+  InlineDeclNeverDefined,
+  TentativeDefIncompleteType,
+  BlockExternTypeConflict,
+}
+
+/// One diagnostic produced by unit-end reconciliation.
+pub struct ReconcileDiag {
+  pub kind: ReconcileDiagKind,
+  pub isError: bool,
+  pub name: u32,
+  pub span: Span,
+}
+
+impl Copy for ReconcileDiag {}
+
+/// Final symbol emission binding determined by reconciliation.
+pub enum SymbolBinding {
+  /// Exported external-linkage symbol.
+  External,
+  /// Internal-linkage (`static`) TU-local symbol.
+  Local,
+  /// Pure C99/C23 `inline` definition (no external symbol emitted unless an external declaration
+  /// forces emission).
+  InlineOnly,
+}
+
+/// One function definition selected for emission by reconciliation.
+pub struct EmitFunctionSpec {
+  pub bodyIndex: usize,
+  pub declId: u32,
+  pub name: u32,
+  pub linkSymbol: Bytes,
+  pub exportedSymbol: Bytes,
+  pub binding: SymbolBinding,
+  /// `true` when the function carries `__attribute__((gnu_inline))` or `__attribute__((always_inline))`.
+  pub isHeaderInline: bool,
+}
+
+/// One file-scope data object selected for emission by reconciliation.
+pub struct EmitObjectSpec {
+  pub declIndex: usize,
+  pub declId: u32,
+  pub name: u32,
+  pub linkSymbol: Bytes,
+  pub exported: bool,
+  pub isInternal: bool,
+  pub isTentativeZero: bool,
+  pub isThreadLocal: bool,
+}
+
+/// Complete reconciliation output for one translation unit (§3.2).
+pub struct UnitReconcilePlan {
+  pub functions: List<EmitFunctionSpec>,
+  pub objects: List<EmitObjectSpec>,
+  pub diags: List<ReconcileDiag>,
+  pub errorCount: u64,
+}
+
+struct NameSummary {
+  name: u32,
+  kind: DeclKind,
+  linkage: Linkage,
+  hasAnyInline: bool,
+  hasAnyNonInline: bool,
+  hasAnyExternInline: bool,
+  hasAnyGnuInline: bool,
+  hasAnyAlwaysInline: bool,
+  hasBodyDef: bool,
+  bodyIndex: usize,
+  bodyDeclId: u32,
+  hasExplicitObjDef: bool,
+  explicitObjDeclIdx: usize,
+  hasTentativeObj: bool,
+  tentativeObjDeclIdx: usize,
+  latestTy: TypeId,
+  latestSpan: Span,
+  isThreadLocal: bool,
+  asmLabelIdx: u32,
+}
+
+impl Copy for NameSummary {}
+
+effect fn formatReconcileSymbol(
+  spelling: &[u8],
+  asmLabelIdx: u32,
+  asmLabels: &[Bytes],
+  target: &CTarget,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if asmLabelIdx != NO_ASM_LABEL {
+    let idx = u32.toUsize(asmLabelIdx)
+    if idx < asmLabels.length {
+      let raw = Bytes.asSlice(&asmLabels[idx])
+      if raw.length > usize.ZERO {
+        let tid = target.id()
+        if tid == Id.Aarch64AppleDarwin || tid == Id.X8664AppleDarwin {
+          // Mach-O object emitter strips leading `\x01` and emits the label verbatim.
+          let mut out = run Bytes.makeWithCapacity(raw.length + usize.ONE)
+          let lead: [u8; 1] = [1]
+          run Bytes.append(&mut out, &lead)
+          run Bytes.append(&mut out, raw)
+          return move out
+        }
+        return run Bytes.copy(raw)
+      }
+    }
+  }
+  return run Bytes.copy(spelling)
+}
+
+fn findSummary(list: &List<NameSummary>, name: u32) -> usize {
+  let s = List<NameSummary>.asSlice(list)
+  let mut i = usize.ZERO
+  while i < s.length {
+    if s[i].name == name {
+      return i
+    }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+/// Runs serial whole-unit reconciliation over `unit` and its checked `bodies` (§3.2).
+pub effect fn reconcileUnit(
+  unit: &TypedUnit,
+  bodies: &[TypedBody],
+  types: &TypeArena,
+  idents: &IdentTable,
+  target: &CTarget,
+  mode: LanguageMode,
+) -> UnitReconcilePlan
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let emptyLabels: [Bytes; 0] = []
+  return run reconcileUnitWithLabels(unit, bodies, types, idents, &emptyLabels, target, mode)
+}
+
+/// Runs serial whole-unit reconciliation applying GNU `__asm("label")` symbol renames (`EXT-2`).
+pub effect fn reconcileUnitWithLabels(
+  unit: &TypedUnit,
+  bodies: &[TypedBody],
+  types: &TypeArena,
+  idents: &IdentTable,
+  asmLabels: &[Bytes],
+  target: &CTarget,
+  mode: LanguageMode,
+) -> UnitReconcilePlan
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut summaries = List<NameSummary>.make()
+  let mut diags = List<ReconcileDiag>.make()
+  let mut errorCount: u64 = 0
+
+  // 1. Fold all file-scope declarations by identifier name.
+  let decls = List<TypedDecl>.asSlice(&unit.decls)
+  let mut di = usize.ZERO
+  while di < decls.length {
+    let d = decls[di]
+    if d.kind == DeclKind.Function || d.kind == DeclKind.Object {
+      let idx = findSummary(&summaries, d.name)
+      let isExt = u32.bitAnd(d.storageClass, SC_EXTERN) != 0
+      let isTls = u32.bitAnd(d.storageClass, SC_THREAD_LOCAL) != 0
+      if idx == usize.MAX {
+        run List<NameSummary>.append(
+          &mut summaries,
+          NameSummary {
+            name: d.name,
+            kind: d.kind,
+            linkage: d.linkage,
+            hasAnyInline: d.isInline,
+            hasAnyNonInline: !d.isInline,
+            hasAnyExternInline: d.isInline && isExt,
+            hasAnyGnuInline: d.isGnuInline,
+            hasAnyAlwaysInline: d.isAlwaysInline,
+            hasBodyDef: d.kind == DeclKind.Function && d.isDefined,
+            bodyIndex: usize.MAX,
+            bodyDeclId: if d.kind == DeclKind.Function && d.isDefined { d.declId } else { u32.MAX },
+            hasExplicitObjDef: d.kind == DeclKind.Object && d.isDefined && !d.isTentative,
+            explicitObjDeclIdx: if d.kind == DeclKind.Object && d.isDefined && !d.isTentative { di } else { usize.MAX },
+            hasTentativeObj: d.kind == DeclKind.Object && d.isTentative,
+            tentativeObjDeclIdx: if d.kind == DeclKind.Object && d.isTentative { di } else { usize.MAX },
+            latestTy: d.ty,
+            latestSpan: d.span,
+            isThreadLocal: isTls,
+            asmLabelIdx: d.asmLabelIdx,
+          },
+        )
+      } else {
+        let mut s = List<NameSummary>.get(&summaries, idx)
+        if d.isInline {
+          s.hasAnyInline = true
+          if isExt { s.hasAnyExternInline = true }
+        } else {
+          s.hasAnyNonInline = true
+        }
+        if d.isGnuInline { s.hasAnyGnuInline = true }
+        if d.isAlwaysInline { s.hasAnyAlwaysInline = true }
+        if d.kind == DeclKind.Function && d.isDefined {
+          s.hasBodyDef = true
+          s.bodyDeclId = d.declId
+        }
+        if d.kind == DeclKind.Object {
+          if d.isDefined && !d.isTentative {
+            s.hasExplicitObjDef = true
+            s.explicitObjDeclIdx = di
+          } else if d.isTentative {
+            s.hasTentativeObj = true
+            s.tentativeObjDeclIdx = di
+          }
+        }
+        if isTls { s.isThreadLocal = true }
+        if d.asmLabelIdx != NO_ASM_LABEL { s.asmLabelIdx = d.asmLabelIdx }
+        s.latestTy = d.ty
+        s.latestSpan = d.span
+        List<NameSummary>.set(&mut summaries, idx, s)
+      }
+    }
+    di = di + usize.ONE
+  }
+
+  // Attach parsed `TypedBody` indices to their corresponding summaries.
+  let mut bi = usize.ZERO
+  while bi < bodies.length {
+    let bName = bodies[bi].funcName
+    let idx = findSummary(&summaries, bName)
+    if idx != usize.MAX {
+      let mut s = List<NameSummary>.get(&summaries, idx)
+      s.hasBodyDef = true
+      s.bodyIndex = bi
+      s.bodyDeclId = bodies[bi].declId
+      List<NameSummary>.set(&mut summaries, idx, s)
+    }
+    bi = bi + usize.ONE
+  }
+
+  // 2. Emit functions & objects according to C23 6.7.5 (`inline`) & 6.9.3 (tentative defs).
+  let mut functions = List<EmitFunctionSpec>.make()
+  let mut objects = List<EmitObjectSpec>.make()
+
+  let sumLen = List<NameSummary>.length(&summaries)
+  let mut si = usize.ZERO
+  while si < sumLen {
+    let s = List<NameSummary>.get(&summaries, si)
+    let spelling = IdentTable.spelling(idents, s.name)
+
+    if s.kind == DeclKind.Function {
+      if s.hasBodyDef && s.bodyIndex != usize.MAX {
+        let facts = bodies[s.bodyIndex].reconcileFacts
+        let binding = if s.linkage == Linkage.Internal {
+          SymbolBinding.Local
+        } else if s.hasAnyGnuInline && s.hasAnyExternInline && !s.hasAnyNonInline {
+          SymbolBinding.InlineOnly
+        } else if !s.hasAnyGnuInline && s.hasAnyInline && !s.hasAnyNonInline && !s.hasAnyExternInline {
+          SymbolBinding.InlineOnly
+        } else {
+          SymbolBinding.External
+        }
+
+        // C23 6.7.5p3: external-linkage `inline` definition cannot define modifiable static/TLS
+        // locals or reference internal-linkage identifiers!
+        if s.linkage == Linkage.External && s.hasAnyInline {
+          if facts.definesModifiableStaticLocal {
+            errorCount = errorCount + 1
+            run List<ReconcileDiag>.append(
+              &mut diags,
+              ReconcileDiag {
+                kind: ReconcileDiagKind.InlineDefModifiableStaticLocal,
+                isError: true,
+                name: s.name,
+                span: s.latestSpan,
+              },
+            )
+          }
+          if facts.usesInternalLinkage {
+            errorCount = errorCount + 1
+            let iRefs = List<InternalRefRecord>.asSlice(&bodies[s.bodyIndex].internalRefs)
+            let refSpan = if iRefs.length > usize.ZERO { iRefs[0].span } else { s.latestSpan }
+            run List<ReconcileDiag>.append(
+              &mut diags,
+              ReconcileDiag {
+                kind: ReconcileDiagKind.InlineDefRefersToInternal,
+                isError: true,
+                name: s.name,
+                span: refSpan,
+              },
+            )
+          }
+        }
+
+        let linkSym = run formatReconcileSymbol(spelling, s.asmLabelIdx, asmLabels, target)
+        let expSym = if binding == SymbolBinding.External {
+          run Bytes.copy(Bytes.asSlice(&linkSym))
+        } else {
+          Bytes.make()
+        }
+        run List<EmitFunctionSpec>.append(
+          &mut functions,
+          EmitFunctionSpec {
+            bodyIndex: s.bodyIndex,
+            declId: s.bodyDeclId,
+            name: s.name,
+            linkSymbol: move linkSym,
+            exportedSymbol: move expSym,
+            binding: binding,
+            isHeaderInline: s.hasAnyGnuInline || s.hasAnyAlwaysInline,
+          },
+        )
+      } else if s.linkage == Linkage.External && s.hasAnyInline {
+        // C23 6.7.4p7: external-linkage `inline` function declared without definition in TU!
+        run List<ReconcileDiag>.append(
+          &mut diags,
+          ReconcileDiag {
+            kind: ReconcileDiagKind.InlineDeclNeverDefined,
+            isError: false,
+            name: s.name,
+            span: s.latestSpan,
+          },
+        )
+      }
+    } else if s.kind == DeclKind.Object {
+      let isInternal = s.linkage == Linkage.Internal
+      if s.hasExplicitObjDef && s.explicitObjDeclIdx != usize.MAX {
+        let d = decls[s.explicitObjDeclIdx]
+        run List<EmitObjectSpec>.append(
+          &mut objects,
+          EmitObjectSpec {
+            declIndex: s.explicitObjDeclIdx,
+            declId: d.declId,
+            name: s.name,
+            linkSymbol: run formatReconcileSymbol(spelling, s.asmLabelIdx, asmLabels, target),
+            exported: !isInternal,
+            isInternal: isInternal,
+            isTentativeZero: false,
+            isThreadLocal: s.isThreadLocal,
+          },
+        )
+      } else if s.hasTentativeObj && s.tentativeObjDeclIdx != usize.MAX {
+        let d = decls[s.tentativeObjDeclIdx]
+        if !types.isComplete(d.ty) {
+          errorCount = errorCount + 1
+          run List<ReconcileDiag>.append(
+            &mut diags,
+            ReconcileDiag {
+              kind: ReconcileDiagKind.TentativeDefIncompleteType,
+              isError: true,
+              name: s.name,
+              span: d.span,
+            },
+          )
+        } else {
+          run List<EmitObjectSpec>.append(
+            &mut objects,
+            EmitObjectSpec {
+              declIndex: s.tentativeObjDeclIdx,
+              declId: d.declId,
+              name: s.name,
+              linkSymbol: run formatReconcileSymbol(spelling, s.asmLabelIdx, asmLabels, target),
+              exported: !isInternal,
+              isInternal: isInternal,
+              isTentativeZero: true,
+              isThreadLocal: s.isThreadLocal,
+            },
+          )
+        }
+      }
+    }
+    si = si + usize.ONE
+  }
+
+  // 3. Check used-but-undefined internal-linkage identifiers across all bodies (C23 6.9p3).
+  bi = usize.ZERO
+  while bi < bodies.length {
+    let refs = List<InternalRefRecord>.asSlice(&bodies[bi].internalRefs)
+    let mut ri = usize.ZERO
+    while ri < refs.length {
+      let r = refs[ri]
+      let idx = findSummary(&summaries, r.name)
+      if idx != usize.MAX {
+        let s = List<NameSummary>.get(&summaries, idx)
+        let isDef = if s.kind == DeclKind.Function {
+          s.hasBodyDef
+        } else {
+          s.hasExplicitObjDef || s.hasTentativeObj
+        }
+        if s.linkage == Linkage.Internal && !isDef {
+          errorCount = errorCount + 1
+          run List<ReconcileDiag>.append(
+            &mut diags,
+            ReconcileDiag {
+              kind: ReconcileDiagKind.UndefinedInternalLinkage,
+              isError: true,
+              name: r.name,
+              span: s.latestSpan,
+            },
+          )
+        }
+      }
+      ri = ri + usize.ONE
+    }
+    bi = bi + usize.ONE
+  }
+
+  // 4. Validate block-scope `extern` declarations across bodies against file scope and each other!
+  let mut seenBlockExterns = List<BlockExternRecord>.make()
+  bi = usize.ZERO
+  while bi < bodies.length {
+    let beSlice = List<BlockExternRecord>.asSlice(&bodies[bi].blockExterns)
+    let mut ei = usize.ZERO
+    while ei < beSlice.length {
+      let be = beSlice[ei]
+      // Check against file-scope declaration of the same name.
+      let idx = findSummary(&summaries, be.name)
+      if idx != usize.MAX {
+        let s = List<NameSummary>.get(&summaries, idx)
+        if s.kind != be.kind || !types.isCompatible(s.latestTy, be.ty, target, mode) {
+          errorCount = errorCount + 1
+          run List<ReconcileDiag>.append(
+            &mut diags,
+            ReconcileDiag {
+              kind: ReconcileDiagKind.BlockExternTypeConflict,
+              isError: true,
+              name: be.name,
+              span: be.span,
+            },
+          )
+        }
+      }
+      // Check against earlier block-scope `extern` declarations across all bodies.
+      let prevSlice = List<BlockExternRecord>.asSlice(&seenBlockExterns)
+      let mut pi = usize.ZERO
+      while pi < prevSlice.length {
+        if prevSlice[pi].name == be.name {
+          if prevSlice[pi].kind != be.kind || !types.isCompatible(prevSlice[pi].ty, be.ty, target, mode) {
+            errorCount = errorCount + 1
+            run List<ReconcileDiag>.append(
+              &mut diags,
+              ReconcileDiag {
+                kind: ReconcileDiagKind.BlockExternTypeConflict,
+                isError: true,
+                name: be.name,
+                span: be.span,
+              },
+            )
+          }
+          break
+        }
+        pi = pi + usize.ONE
+      }
+      drop prevSlice
+      run List<BlockExternRecord>.append(&mut seenBlockExterns, be)
+      ei = ei + usize.ONE
+    }
+    bi = bi + usize.ONE
+  }
+
+  return UnitReconcilePlan {
+    functions: move functions,
+    objects: move objects,
+    diags: move diags,
+    errorCount: errorCount,
+  }
+}

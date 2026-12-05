@@ -1,0 +1,667 @@
+//! Clang `-E` token-equivalence differential oracle (§7 M2, §8.1).
+//!
+//! Normalizes preprocessed `-E` output streams (tracking `# <line> "<file>"`
+//! linemarkers, collapsing trivia, and lexing C23/legacy preprocessing tokens)
+//! and compares `silk cc -E` against bundled/host `clang -E` across all 7 ISO
+//! standard modes (`c89`, `c90`, `c94`, `c99`, `c11`, `c17`, `c23`), pinpointing
+//! the exact first token mismatch (`index`, `file`, `line`, `expected`, `actual`).
+
+import c.Standard { CStandard, LanguageMode }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.child_process { ChildProcess, ProcessError }
+import silk.system.filesystem { FileError, FileSystem, Path }
+
+/// Coarse preprocessing token class emitted by [`normalizePreprocessed`].
+pub enum OracleTokenKind {
+  Identifier,
+  PpNumber,
+  StringLiteral,
+  CharLiteral,
+  Punctuator,
+  Other,
+}
+
+/// One normalized preprocessing token with its linemarker-resolved source file and line.
+pub struct OracleToken {
+  pub kind: OracleTokenKind,
+  pub text: Bytes,
+  pub file: Bytes,
+  pub line: u32,
+}
+
+/// First token divergence between the oracle (`expected`) and candidate (`actual`) streams.
+pub struct TokenMismatch {
+  pub index: usize,
+  pub expectedFile: Bytes,
+  pub expectedLine: u32,
+  pub expectedText: Bytes,
+  pub actualFile: Bytes,
+  pub actualLine: u32,
+  pub actualText: Bytes,
+}
+
+/// Result of comparing two normalized preprocessing token streams.
+pub struct OracleResult {
+  pub matched: bool,
+  pub expectedCount: usize,
+  pub actualCount: usize,
+  pub mismatch: Option<TokenMismatch>,
+}
+
+/// Captured stdout, stderr, and exit code from invoking `clang -E`.
+pub struct ClangOutput {
+  pub exitCode: i32,
+  pub stdout: Bytes,
+  pub stderr: Bytes,
+}
+
+/// Error returned when invoking the Clang oracle fails (e.g., Clang returned nonzero).
+pub struct OracleError {
+  pub reason: Bytes,
+}
+
+fn sameBytes(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < left.length {
+    if left[i] != right[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn isSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 11 || b == 12 || b == 13
+}
+
+fn isDigit(b: u8) -> bool {
+  return b >= 48 && b <= 57
+}
+
+fn isIdentStart(b: u8) -> bool {
+  return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 128
+}
+
+fn isIdentContinue(b: u8) -> bool {
+  return isIdentStart(b) || isDigit(b)
+}
+
+effect fn appendDecimalU64(out: &mut Bytes, value: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value == 0 {
+    run Bytes.append(&mut out, b"0")
+    return ()
+  }
+  let mut digits: [u8; 20] = [0; 20]
+  let mut count = usize.ZERO
+  let mut rem = value
+  while rem > 0 {
+    digits[count] = u64.toU8(rem % 10) + 48
+    rem = rem / 10
+    count = count + usize.ONE
+  }
+  while count > usize.ZERO {
+    count = count - usize.ONE
+    let ch: [u8; 1] = [digits[count]]
+    run Bytes.append(&mut out, &ch)
+  }
+  return ()
+}
+
+// Matches the longest multi-character C23/C94 punctuator at `text[at..]`, returning its byte length.
+fn punctuatorLength(text: &[u8], at: usize) -> usize {
+  let rem = text.length - at
+  let b0 = text[at]
+  if rem >= 4 {
+    if b0 == 37 && text[at + 1] == 58 && text[at + 2] == 37 && text[at + 3] == 58 {
+      return 4 // %:%:
+    }
+  }
+  if rem >= 3 {
+    let b1 = text[at + 1]
+    let b2 = text[at + 2]
+    if b0 == 46 && b1 == 46 && b2 == 46 { return 3 } // ...
+    if b0 == 60 && b1 == 60 && b2 == 61 { return 3 } // <<=
+    if b0 == 62 && b1 == 62 && b2 == 61 { return 3 } // >>=
+  }
+  if rem >= 2 {
+    let b1 = text[at + 1]
+    if (b0 == 45 && b1 == 62) // ->
+      || (b0 == 43 && b1 == 43) // ++
+      || (b0 == 45 && b1 == 45) // --
+      || (b0 == 60 && b1 == 60) // <<
+      || (b0 == 62 && b1 == 62) // >>
+      || (b0 == 60 && b1 == 61) // <=
+      || (b0 == 62 && b1 == 61) // >=
+      || (b0 == 61 && b1 == 61) // ==
+      || (b0 == 33 && b1 == 61) // !=
+      || (b0 == 38 && b1 == 38) // &&
+      || (b0 == 124 && b1 == 124) // ||
+      || (b0 == 42 && b1 == 61) // *=
+      || (b0 == 47 && b1 == 61) // /=
+      || (b0 == 37 && b1 == 61) // %=
+      || (b0 == 43 && b1 == 61) // +=
+      || (b0 == 45 && b1 == 61) // -=
+      || (b0 == 38 && b1 == 61) // &=
+      || (b0 == 94 && b1 == 61) // ^=
+      || (b0 == 124 && b1 == 61) // |=
+      || (b0 == 35 && b1 == 35) // ##
+      || (b0 == 58 && b1 == 58) // :: (C23)
+      || (b0 == 60 && b1 == 58) // <:
+      || (b0 == 58 && b1 == 62) // :>
+      || (b0 == 60 && b1 == 37) // <%
+      || (b0 == 37 && b1 == 62) // %>
+      || (b0 == 37 && b1 == 58) // %:
+    {
+      return 2
+    }
+  }
+  return 1
+}
+
+fn isSinglePunctuator(b: u8) -> bool {
+  return b == 91 || b == 93 || b == 40 || b == 41 || b == 123 || b == 125
+    || b == 46 || b == 38 || b == 42 || b == 43 || b == 45 || b == 126
+    || b == 33 || b == 47 || b == 37 || b == 60 || b == 62 || b == 94
+    || b == 124 || b == 63 || b == 58 || b == 59 || b == 61 || b == 44 || b == 35
+}
+
+// Checks whether `text[at..]` starts a prefixed string/char literal (`L`, `u`, `U`, `u8`).
+// Returns the byte offset of the opening quote (`"` or `'`) if so.
+fn literalPrefixQuoteOffset(text: &[u8], at: usize) -> Option<usize> {
+  let rem = text.length - at
+  if rem >= 3 && text[at] == 117 && text[at + 1] == 56 && (text[at + 2] == 34 || text[at + 2] == 39) {
+    return Option<usize>.some(2) // u8"..." or u8'...'
+  }
+  if rem >= 2 && (text[at] == 76 || text[at] == 117 || text[at] == 85)
+    && (text[at + 1] == 34 || text[at + 1] == 39) {
+    return Option<usize>.some(1) // L / u / U
+  }
+  return Option<usize>.none()
+}
+
+// Scans a quoted string or char literal starting at `quoteAt` (where `text[quoteAt]` is `"` or `'`).
+fn scanQuoted(text: &[u8], quoteAt: usize) -> usize {
+  let quote = text[quoteAt]
+  let mut i = quoteAt + usize.ONE
+  while i < text.length {
+    let ch = text[i]
+    if ch == 92 && i + usize.ONE < text.length {
+      i = i + 2
+      continue
+    }
+    if ch == quote {
+      return i + usize.ONE
+    }
+    if ch == 10 {
+      return i
+    }
+    i = i + usize.ONE
+  }
+  return i
+}
+
+// Parses a linemarker line starting at `#` (`text[hashAt] == '#'`).
+// Updates `currentLine` and `currentFile` when a line number (and optional filename) is present,
+// and returns the index of the newline/EOF ending the directive line.
+effect fn consumeDirectiveLine(
+  text: &[u8],
+  hashAt: usize,
+  currentLine: &mut u32,
+  currentFile: &mut Bytes,
+) -> usize
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut i = hashAt + usize.ONE
+  while i < text.length && isSpace(text[i]) {
+    i = i + usize.ONE
+  }
+  // Optional `line` keyword (`#line 10 "foo.c"`).
+  if i + 4 <= text.length
+    && text[i] == 108 && text[i + 1] == 105 && text[i + 2] == 110 && text[i + 3] == 101
+    && (i + 4 == text.length || isSpace(text[i + 4])) {
+    i = i + 4
+    while i < text.length && isSpace(text[i]) {
+      i = i + usize.ONE
+    }
+  }
+  // Parse line number if present (`# 42 "file.c"`).
+  if i < text.length && isDigit(text[i]) {
+    let mut num: u32 = 0
+    while i < text.length && isDigit(text[i]) {
+      num = num * 10 + u8.toU32(text[i] - 48)
+      i = i + usize.ONE
+    }
+    currentLine.* = num
+    while i < text.length && isSpace(text[i]) {
+      i = i + usize.ONE
+    }
+    if i < text.length && text[i] == 34 {
+      let start = i + usize.ONE
+      i = start
+      let mut name = Bytes.make()
+      while i < text.length && text[i] != 34 && text[i] != 10 {
+        if text[i] == 92 && i + usize.ONE < text.length {
+          i = i + usize.ONE
+        }
+        let ch: [u8; 1] = [text[i]]
+        run Bytes.append(&mut name, &ch)
+        i = i + usize.ONE
+      }
+      currentFile.* = move name
+    }
+  }
+  while i < text.length && text[i] != 10 {
+    i = i + usize.ONE
+  }
+  return i
+}
+
+/// Normalizes `-E` preprocessed C text into a stream of [`OracleToken`] values.
+///
+/// Tracks `# <line> "<file>"` / `#line` linemarkers, collapses whitespace and blank
+/// lines, and preserves exact preprocessing token boundaries.
+pub effect fn normalizePreprocessed(text: &[u8], initialFile: &[u8]) -> List<OracleToken>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut tokens = List<OracleToken>.make()
+  let mut curFile = run Bytes.copy(initialFile)
+  let mut curLine: u32 = 1
+  let mut atLineStart = true
+  let mut i = usize.ZERO
+
+  while i < text.length {
+    let b = text[i]
+    if b == 10 {
+      curLine = curLine + 1
+      atLineStart = true
+      i = i + usize.ONE
+      continue
+    }
+    if isSpace(b) {
+      i = i + usize.ONE
+      continue
+    }
+    // Linemarker or `#pragma` directive line at start of line.
+    if atLineStart && b == 35 {
+      // Check if it's `# <digits>` or `#line <digits>` (linemarker).
+      let mut peek = i + usize.ONE
+      while peek < text.length && isSpace(text[peek]) {
+        peek = peek + usize.ONE
+      }
+      let isLineMarker = peek < text.length && (
+        isDigit(text[peek])
+          || (peek + 4 <= text.length
+            && text[peek] == 108 && text[peek + 1] == 105
+            && text[peek + 2] == 110 && text[peek + 3] == 101
+            && (peek + 4 == text.length || isSpace(text[peek + 4])))
+      )
+      if isLineMarker {
+        i = run consumeDirectiveLine(text, i, &mut curLine, &mut curFile)
+        if i < text.length && text[i] == 10 {
+          // Do not increment `curLine` past the linemarker's declared line for the next line!
+          i = i + usize.ONE
+        }
+        atLineStart = true
+        continue
+      }
+    }
+    atLineStart = false
+
+    // Prefixed string or character literal (`L"..."`, `u8'...'`, etc.).
+    if let Option<usize>.Some { value: quoteOffset } = literalPrefixQuoteOffset(text, i) {
+      let quoteByte = text[i + quoteOffset]
+      let end = scanQuoted(text, i + quoteOffset)
+      let kind = if quoteByte == 34 { OracleTokenKind.StringLiteral } else { OracleTokenKind.CharLiteral }
+      run List<OracleToken>.append(
+        &mut tokens,
+        OracleToken {
+          kind: kind,
+          text: run Bytes.copy(Slice.view<u8>(text, i, end - i)),
+          file: run Bytes.copy(Bytes.asSlice(&curFile)),
+          line: curLine,
+        },
+      )
+      i = end
+      continue
+    }
+
+    // Unprefixed string or char literal.
+    if b == 34 || b == 39 {
+      let end = scanQuoted(text, i)
+      let kind = if b == 34 { OracleTokenKind.StringLiteral } else { OracleTokenKind.CharLiteral }
+      run List<OracleToken>.append(
+        &mut tokens,
+        OracleToken {
+          kind: kind,
+          text: run Bytes.copy(Slice.view<u8>(text, i, end - i)),
+          file: run Bytes.copy(Bytes.asSlice(&curFile)),
+          line: curLine,
+        },
+      )
+      i = end
+      continue
+    }
+
+    // Preprocessing number: `[0-9]` or `.[0-9]`.
+    if isDigit(b) || (b == 46 && i + usize.ONE < text.length && isDigit(text[i + usize.ONE])) {
+      let start = i
+      i = i + usize.ONE
+      while i < text.length {
+        let c = text[i]
+        // Exponent sign `[eEpP][+-]`.
+        if (c == 101 || c == 69 || c == 112 || c == 80)
+          && i + usize.ONE < text.length
+          && (text[i + usize.ONE] == 43 || text[i + usize.ONE] == 45) {
+          i = i + 2
+          continue
+        }
+        // C23 digit separator `'<alnum>` inside pp-number.
+        if c == 39 && i + usize.ONE < text.length && isIdentContinue(text[i + usize.ONE]) {
+          i = i + 2
+          continue
+        }
+        if isIdentContinue(c) || c == 46 {
+          i = i + usize.ONE
+        } else {
+          break
+        }
+      }
+      run List<OracleToken>.append(
+        &mut tokens,
+        OracleToken {
+          kind: OracleTokenKind.PpNumber,
+          text: run Bytes.copy(Slice.view<u8>(text, start, i - start)),
+          file: run Bytes.copy(Bytes.asSlice(&curFile)),
+          line: curLine,
+        },
+      )
+      continue
+    }
+
+    // Identifier (including UCN escapes `\uXXXX` / `\UXXXXXXXX` and UTF-8 bytes).
+    if isIdentStart(b)
+      || (b == 92 && i + usize.ONE < text.length && (text[i + usize.ONE] == 117 || text[i + usize.ONE] == 85)) {
+      let start = i
+      while i < text.length {
+        let c = text[i]
+        if isIdentContinue(c) {
+          i = i + usize.ONE
+        } else if c == 92 && i + usize.ONE < text.length && (text[i + usize.ONE] == 117 || text[i + usize.ONE] == 85) {
+          i = i + 2
+        } else {
+          break
+        }
+      }
+      run List<OracleToken>.append(
+        &mut tokens,
+        OracleToken {
+          kind: OracleTokenKind.Identifier,
+          text: run Bytes.copy(Slice.view<u8>(text, start, i - start)),
+          file: run Bytes.copy(Bytes.asSlice(&curFile)),
+          line: curLine,
+        },
+      )
+      continue
+    }
+
+    // Punctuator.
+    if isSinglePunctuator(b) {
+      let len = punctuatorLength(text, i)
+      run List<OracleToken>.append(
+        &mut tokens,
+        OracleToken {
+          kind: OracleTokenKind.Punctuator,
+          text: run Bytes.copy(Slice.view<u8>(text, i, len)),
+          file: run Bytes.copy(Bytes.asSlice(&curFile)),
+          line: curLine,
+        },
+      )
+      i = i + len
+      continue
+    }
+
+    // Any other non-whitespace character.
+    run List<OracleToken>.append(
+      &mut tokens,
+      OracleToken {
+        kind: OracleTokenKind.Other,
+        text: run Bytes.copy(Slice.view<u8>(text, i, usize.ONE)),
+        file: run Bytes.copy(Bytes.asSlice(&curFile)),
+        line: curLine,
+      },
+    )
+    i = i + usize.ONE
+  }
+
+  return move tokens
+}
+
+/// Compares two normalized preprocessing token streams and pinpoints the exact first mismatch.
+pub effect fn compareStreams(expected: &[OracleToken], actual: &[OracleToken]) -> OracleResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let limit = if expected.length < actual.length { expected.length } else { actual.length }
+  let mut i = usize.ZERO
+  while i < limit {
+    let e = &expected[i]
+    let a = &actual[i]
+    if e.kind != a.kind || !sameBytes(Bytes.asSlice(&e.text), Bytes.asSlice(&a.text)) {
+      return OracleResult {
+        matched: false,
+        expectedCount: expected.length,
+        actualCount: actual.length,
+        mismatch: Option<TokenMismatch>.some(TokenMismatch {
+          index: i,
+          expectedFile: run Bytes.copy(Bytes.asSlice(&e.file)),
+          expectedLine: e.line,
+          expectedText: run Bytes.copy(Bytes.asSlice(&e.text)),
+          actualFile: run Bytes.copy(Bytes.asSlice(&a.file)),
+          actualLine: a.line,
+          actualText: run Bytes.copy(Bytes.asSlice(&a.text)),
+        }),
+      }
+    }
+    i = i + usize.ONE
+  }
+  if expected.length != actual.length {
+    if expected.length > actual.length {
+      let e = &expected[limit]
+      return OracleResult {
+        matched: false,
+        expectedCount: expected.length,
+        actualCount: actual.length,
+        mismatch: Option<TokenMismatch>.some(TokenMismatch {
+          index: limit,
+          expectedFile: run Bytes.copy(Bytes.asSlice(&e.file)),
+          expectedLine: e.line,
+          expectedText: run Bytes.copy(Bytes.asSlice(&e.text)),
+          actualFile: run Bytes.copy(b"<eof>"),
+          actualLine: 0,
+          actualText: run Bytes.copy(b"<eof>"),
+        }),
+      }
+    }
+    let a = &actual[limit]
+    return OracleResult {
+      matched: false,
+      expectedCount: expected.length,
+      actualCount: actual.length,
+      mismatch: Option<TokenMismatch>.some(TokenMismatch {
+        index: limit,
+        expectedFile: run Bytes.copy(b"<eof>"),
+        expectedLine: 0,
+        expectedText: run Bytes.copy(b"<eof>"),
+        actualFile: run Bytes.copy(Bytes.asSlice(&a.file)),
+        actualLine: a.line,
+        actualText: run Bytes.copy(Bytes.asSlice(&a.text)),
+      }),
+    }
+  }
+  return OracleResult {
+    matched: true,
+    expectedCount: expected.length,
+    actualCount: actual.length,
+    mismatch: Option<TokenMismatch>.none(),
+  }
+}
+
+/// Normalizes and compares two raw `-E` preprocessed text buffers.
+pub effect fn comparePreprocessedText(
+  expectedText: &[u8],
+  actualText: &[u8],
+  initialFile: &[u8],
+) -> OracleResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let expected = run normalizePreprocessed(expectedText, initialFile)
+  let actual = run normalizePreprocessed(actualText, initialFile)
+  return run compareStreams(List<OracleToken>.asSlice(&expected), List<OracleToken>.asSlice(&actual))
+}
+
+/// Formats a [`TokenMismatch`] pinpointing index, file, line, expected, and actual token.
+pub effect fn formatMismatch(m: &TokenMismatch) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run Bytes.append(&mut out, b"token #")
+  run appendDecimalU64(&mut out, usize.toU64(m.index))
+  run Bytes.append(&mut out, b" mismatch: expected ")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.expectedFile))
+  run Bytes.append(&mut out, b":")
+  run appendDecimalU64(&mut out, u32.toU64(m.expectedLine))
+  run Bytes.append(&mut out, b" `")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.expectedText))
+  run Bytes.append(&mut out, b"`, actual ")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.actualFile))
+  run Bytes.append(&mut out, b":")
+  run appendDecimalU64(&mut out, u32.toU64(m.actualLine))
+  run Bytes.append(&mut out, b" `")
+  run Bytes.append(&mut out, Bytes.asSlice(&m.actualText))
+  run Bytes.append(&mut out, b"`")
+  return move out
+}
+
+/// Returns the Clang-accepted `-std=...` flag spelling for a [`LanguageMode`].
+///
+/// Note: Clang spells ISO C94 (`silk cc -std=c94`) as `-std=iso9899:199409`.
+pub fn stdFlagForMode(mode: LanguageMode) -> &'static [u8] {
+  if mode.gnuExtensions {
+    return match mode.standard {
+      CStandard.C90 => b"-std=gnu90"
+      CStandard.C94 => b"-std=iso9899:199409"
+      CStandard.C99 => b"-std=gnu99"
+      CStandard.C11 => b"-std=gnu11"
+      CStandard.C17 => b"-std=gnu17"
+      CStandard.C23 => b"-std=gnu23"
+    }
+  }
+  return match mode.standard {
+    CStandard.C90 => b"-std=c90"
+    CStandard.C94 => b"-std=iso9899:199409"
+    CStandard.C99 => b"-std=c99"
+    CStandard.C11 => b"-std=c11"
+    CStandard.C17 => b"-std=c17"
+    CStandard.C23 => b"-std=c23"
+  }
+}
+
+/// All 7 ISO C standard flags accepted by Clang (`c89`, `c90`, `c94`/`iso9899:199409`, `c99`, `c11`, `c17`, `c23`).
+pub fn allSevenIsoStdFlags() -> [&'static [u8]; 7] {
+  return [
+    b"-std=c89",
+    b"-std=c90",
+    b"-std=iso9899:199409",
+    b"-std=c99",
+    b"-std=c11",
+    b"-std=c17",
+    b"-std=c23",
+  ]
+}
+
+/// Discovers a host/bundled Clang executable even when `PATH` is unset under `silk test`.
+pub effect fn findClangBinary() -> Option<Path>
+  ! FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let candidates = [
+    "/opt/homebrew/opt/llvm/bin/clang",
+    "/usr/local/opt/llvm/bin/clang",
+    "/usr/bin/clang",
+  ]
+  let mut i = usize.ZERO
+  while i < candidates.length {
+    let candidate = run Path.make(candidates[i])
+    if run FileSystem.exists(&candidate) {
+      return Option<Path>.some(move candidate)
+    }
+    i = i + usize.ONE
+  }
+  return Option<Path>.none()
+}
+
+/// Runs `<clang> -E [-dM] <stdFlag> -x c <extraArgs...> <inputFile>` and captures its output.
+pub effect fn runClangPreprocess(
+  clangPath: &Path,
+  inputFile: &Path,
+  stdFlag: &[u8],
+  extraArgs: &[Bytes],
+  dumpMacros: bool,
+) -> ClangOutput
+  ! ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let mut req = run ChildProcess.request(clangPath)
+  run ChildProcess.addArgumentBytes(&mut req, b"-E")
+  if dumpMacros {
+    run ChildProcess.addArgumentBytes(&mut req, b"-dM")
+  }
+  run ChildProcess.addArgumentBytes(&mut req, stdFlag)
+  run ChildProcess.addArgumentBytes(&mut req, b"-x")
+  run ChildProcess.addArgumentBytes(&mut req, b"c")
+  let mut i = usize.ZERO
+  while i < extraArgs.length {
+    run ChildProcess.addArgumentBytes(&mut req, Bytes.asSlice(&extraArgs[i]))
+    i = i + usize.ONE
+  }
+  run ChildProcess.addArgumentBytes(&mut req, Path.rawBytes(inputFile))
+  let res = run ChildProcess.submit(&req)
+  let code = Option<i32>.unwrapOr(ChildProcess.exitCode(&res), -1)
+  return ClangOutput {
+    exitCode: code,
+    stdout: run Bytes.copy(ChildProcess.outputBytes(&res)),
+    stderr: run Bytes.copy(ChildProcess.errorBytes(&res)),
+  }
+}
+
+/// Runs Clang `-E` on `inputFile` and differentially checks `silkPreprocessed` against it.
+pub effect fn compareWithClang(
+  clangPath: &Path,
+  inputFile: &Path,
+  stdFlag: &[u8],
+  extraArgs: &[Bytes],
+  silkPreprocessed: &[u8],
+) -> OracleResult
+  ! OracleError | ProcessError | OutOfMemoryError
+  ? &mut ChildProcess | &mut Allocator {
+  let clangOut = run runClangPreprocess(clangPath, inputFile, stdFlag, extraArgs, false)
+  if clangOut.exitCode != 0 {
+    fail OracleError { reason: move clangOut.stderr }
+  }
+  return run comparePreprocessedText(
+    Bytes.asSlice(&clangOut.stdout),
+    silkPreprocessed,
+    Path.rawBytes(inputFile),
+  )
+}
