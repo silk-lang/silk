@@ -1,20 +1,19 @@
 ---
 name: test-audit
-description: 'Author, review, and audit Silk tests and CI checks: source-written Silk tests, the shared native corpus, ci/ tasks, the flows walk, and the Selfhost CI workflows. Use when adding or changing a test or CI step, reviewing a PR that does, or sweeping a scope for duplicate proof, wasted CI time, brittle gates, or non-Silk scripts.'
+description: 'Audit and simplify Silk tests and CI checks: source-written Silk tests, the shared native corpus, ci/ tasks, the flows walk, and the Selfhost CI workflows. Use to sweep a scope for duplicate proof, wasted CI time, brittle gates, or non-Silk scripts, and when adding or changing a test or CI step.'
 ---
 
 # Test and CI audit
 
-**Authoring** checks every new or changed test or CI step in an implementation task. **Audit**
-examines a requested scope for low-value proof, wasted CI time, and brittle gates. **Campaign**
-covers a whole subsystem or the whole CI; read [CAMPAIGN.md](CAMPAIGN.md) only for that mode.
-Ordinary test work does not start a broader audit. Optimize for confidence per CI minute, not for
-deletion count or coverage optics.
+**Audit**, the main use, examines a requested scope for low-value proof, wasted CI time, and
+brittle gates. **Campaign** covers a whole subsystem or the whole CI; read
+[CAMPAIGN.md](CAMPAIGN.md) only when one is requested. **Authoring**: every new or changed test or
+CI step, in an audit or in ordinary work, passes the authoring gate below; ordinary test work does
+not start a broader audit. Optimize for confidence per CI minute, not for deletion count or
+coverage optics.
 
 Read `AGENTS.md`, `.github/CI.md`, `compiler/README.md`, `corpus/README.md`, and the current
-`.github/workflows/selfhost.yml` and `release-cross.yml`. The language definition lives in
-`reference/`. Apply the green-field policy: replace superseded checks and update callers, fixtures,
-docs, and workflows in the same change.
+`.github/workflows/selfhost.yml` and `release-cross.yml`.
 
 ## Budgets
 
@@ -22,8 +21,9 @@ docs, and workflows in the same change.
   first job's start to `Focused Linux Silk`. Each job after N1 must fit in what is left after the N1
   build. A change that adds time to a job names the job, its new duration, and what it cut to pay
   for it.
-- Source-written tests finish **within 1 s on Linux CI**; aim for **under 500 ms**. The `ci` task
-  that reads `silk test` logs warns above 1 s and fails at 3 s.
+- A source-written test finishes within 1 s on Linux CI; aim for under 500 ms. The `ci`
+  `test-times` task warns over 1 s and fails a test at 3 s, but only for the logs a workflow step
+  passes it.
 - No new job, matrix leg, or runner to make a check fit: make it cheaper or move it.
 
 ## Authoring gate
@@ -32,36 +32,32 @@ Before adding or changing a test or CI step, name:
 
 1. Its observable behavior, invariant, or independent contract.
 2. A credible regression that makes it fail.
-3. Why no existing check catches that regression at a cheaper tier. `.github/CI.md` requires each
-   check to be the only one that catches its regression; find the check that would turn red first.
+3. Why no existing check catches that regression at a cheaper tier: find the check that would turn
+   red first (`.github/CI.md` requires one check per regression).
 4. Whether it needs an export, flag, wrapper, environment variable, or injection hook with no
    production purpose. Use the owning actor and existing Silk providers instead.
 5. Its cost: per-test time, or for a CI step its seconds on the measured runner and which job's
    critical path it lengthens.
 
-A missing answer means the change is not ready. A test that cannot fail for a reason distinct from
-its neighbors is not a test; delete it. For a regression, show it fails on pre-fix code for the
-intended reason and passes after the repair; report missing control evidence explicitly.
+A missing answer means the change is not ready. For a regression, show it fails on pre-fix code
+for the intended reason and passes after the repair; report missing control evidence explicitly.
 
 ## Cheapest adequate proof
 
-- Parser, resolution, typing, ownership, Effect, target selection, and diagnostics use structured
-  source-written assertions: one shared analysis snapshot per source program per test root. Demand
-  only the facts the claim needs. Assert diagnostic codes and byte spans, never message text.
-- Compile-time execution uses the static evaluator (`StaticExecution`); typing success is not proof
-  of execution.
-- Target-neutral runtime behavior belongs in the shared native corpus (`corpus/`, run by the `ci`
-  corpus task). A rejected program belongs in `corpus/invalid` with its code and span, not in a
-  process test that greps stderr.
-- Lowering and ABI claims use retained MIR, LLVM IR, objects, symbols, or separately compiled C
-  fixtures. Execute Wasm only for intended WebAssembly behavior.
+AGENTS.md's Tests section assigns claims to tiers. In addition:
+
+- Target-selection claims also use structured assertions. Structured assertions share one analysis
+  snapshot per source program per test root and demand only the facts the claim needs. Diagnostic
+  spans are byte spans; never assert message text.
+- Typing success is not proof of compile-time execution; run it through `StaticExecution`.
+- A rejected program belongs in `corpus/invalid` with its code and span, not in a process test that
+  greps stderr.
+- Lowering claims may also use retained MIR. Execute Wasm only for intended WebAssembly behavior.
 - A process-level claim (a CLI command's exit status and the files it leaves, a server's lifecycle,
-  a toolchain layout) belongs in a `ci` task or the flows walk, built by the pinned seed, never in a
-  new TypeScript, shell, Python, or PowerShell harness.
+  a toolchain layout) belongs in a `ci` task or the flows walk.
 - Target-specific claims run on the target only when they depend on it: platform runtime code,
   ABI, stack probes, trap mapping, link stubs. Everything target-neutral runs once, on x86-64 Linux.
-- Performance claims belong in opt-in benchmarks. No timing, byte-count, or instruction-count
-  assertions in correctness checks.
+- Performance claims belong in opt-in benchmarks.
 
 ## Common offenses in this repository
 
@@ -83,21 +79,13 @@ Each was measured in Selfhost CI; look for the pattern before approving anything
 | Judge built by the compiler it judges | A harness compiled by N1 can pass vacuously after N1 miscompiles it | Build judges with the pinned seed; guard counts |
 | Silent shrinking | A subset selector or log check that passes with zero cases | Require selected == judged, and a committed floor |
 | Tests of disposable tooling | Unit tests of the TypeScript harness that wrapped the Silk compiler | Test the stable actor; delete the wrapper with its tests |
-| Non-Silk scripts | ~40,000 lines of TS/JS/sh/ps1/py around a self-hosted compiler | Port to `ci` tasks and tests; keep only what Silk cannot run |
 | Unwired or drifting checks | A test-time checker no job ran; a skill documenting a 2 s limit the script set at 3 s | Wire it or delete it; keep docs and code in one change |
 
 ## Non-Silk code
 
-A script in TypeScript, JavaScript, shell, Python, or PowerShell stays only when it must:
-
-- it ships to users and runs before Silk exists (`install.sh`, `install.ps1`) or is the JavaScript
-  host shipped in `stdlib/host`;
-- it bootstraps what Silk needs to run at all (the LLVM installers, the seed's digest check);
-- it is an independent oracle whose value is that it is not Silk (the compression fixtures from
-  liblzma, Brotli, GNU tar, and Info-ZIP), and its outputs are committed.
-
-Everything else is a `ci` task or test. Workflow `run:` blocks stay one-line invocations of a task;
-logic in YAML is an offense of the same kind.
+The preflight's `NonSilkCode` check (`ci/src/preflight/NonSilkCode.silk`) fails on any tracked
+script outside its allowlist. Logic in a workflow `run:` block is the same offense: port it to a
+`ci` task.
 
 ## Caching and LOUD GAPS
 
@@ -124,22 +112,15 @@ A baseline failure may be a product defect: do not delete a valid assertion to h
 
 ## Verification
 
-Use a native compiler (an installed `silk`, or N1 as `selfhost.yml` builds it) and the pinned seed
-for `ci` tasks. From the repository root:
-
-```sh
-silk test compiler/src/semantic/SemanticStaticCases.silk -o /tmp/selfhost-tests --stdlib stdlib --no-cache > /tmp/selfhost-tests.log
-"$SILK_SEED" task --manifest-path ci/silk.toml --stdlib stdlib test-times /tmp/selfhost-tests.log [more logs]
-```
-
-Check the test command's exit status before reading the timing result. Local timings are
-diagnostic; Linux CI is the budget authority. For corpus work, run the `ci` corpus task with
-`SILK_COMPILER` naming the compiler under test and a case selection. Do not rebuild compilers or
-rerun the CI-covered suite as handoff ceremony.
+Time tests as `selfhost.yml` does: run `silk test` with a native compiler as its "Run the
+compiler source tests with N1" step does, saving each log with `tee`, then run the seed's
+`test-times` task on those logs as its "Check the compiler source tests' times" step does. Check the
+test command's exit status before reading the timing result. Local timings are diagnostic; Linux CI
+is the budget authority. For corpus work, run
+`corpus run --compiler <compiler under test> --cases <names>` with the seed; `SILK_COMPILER` cannot
+name the compiler under test.
 
 ## Hand off
 
-Follow the repository workflow: reuse the task's PR, finish edits before the final push, and use CI
-on that exact head as the completion guard. Report retained proof owners, removed duplication,
-seconds saved per job and on the critical path, controls and checks actually run, structured gaps
-and not-checked scope, and the PR and CI state.
+Report retained proof owners, removed duplication, seconds saved per job and on the critical path,
+controls and checks actually run, structured gaps and not-checked scope, and the PR and CI state.

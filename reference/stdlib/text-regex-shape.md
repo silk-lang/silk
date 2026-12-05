@@ -187,7 +187,9 @@ Reads an ECMAScript Unicode (`u`) pattern as `Regex.compile` would, without comp
 A valid pattern lists every capture group, named or not, in number order. An invalid one
 carries the message and offset `Regex.compile` would report, and `limit` for a pattern
 longer than 65,536 bytes, groups nested deeper than 255 levels, or 255 or more captures.
-Group names must be ASCII identifiers written out, as the module documentation explains.
+Group names must be ASCII identifiers written out, because a typed pattern names its groups
+after fields: a name with a `\u` escape or a non-ASCII character is an error here even
+though `Regex.compile` accepts it.
 
 
 Category: Text.

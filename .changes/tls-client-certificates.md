@@ -2,8 +2,13 @@
 bump: minor
 ---
 
-`silk.tls.server` can ask for client certificates. `ServerConfig` gains a required `clientAuth` field: `ClientAuth.Off`, or `ClientAuth.Request` with trust anchors, a validation time, whether a certificate is required, and whether an untrusted chain fails the handshake. The server checks the client's CertificateVerify and validates its chain, and `Server.clientCertificateStatus` and `Server.clientCertificates` report the result. `ServerLimits` gains `clientCertificates`, `clientCertificateBytes`, `clientTrust` and `clientValidation`.
+Let `silk.tls.server` request and validate client certificates, and add `silk.tls.signature`, which checks TLS 1.3 CertificateVerify signatures.
 
-`CertificatePath.validate` takes a `CertificatePurpose` (`ServerAuth` or `ClientAuth`) and checks ExtendedKeyUsage along the whole path for it. `CertificateProfile.inspect` no longer checks ExtendedKeyUsage; `CertificateProfile.checkPurpose` does. `CertificateRole.ServerLeaf` is now `CertificateRole.Leaf`, and `ExtendedKeyUsage` gains `clientAuth`.
+## Migration
 
-New `silk.tls.signature` checks TLS 1.3 CertificateVerify signatures for ECDSA P-256 and P-384, RSA-PSS with SHA-256, SHA-384 and SHA-512, and Ed25519. `silk.tls.client` uses it, and `TlsError.CertificateVerify` now carries a `SignatureFailure` in place of the removed `CertificateVerifyFailure`.
+- Set the new required `ServerConfig.clientAuth` field; `ClientAuth.Off` keeps the previous behavior.
+- Set `clientCertificates`, `clientCertificateBytes`, `clientTrust` and `clientValidation` where you build `ServerLimits` field by field, or start from `ServerLimits.defaults()`.
+- Pass a `CertificatePurpose` (`CertificatePurpose.ServerAuth` for a server's chain) to `CertificatePath.validate`.
+- Call `CertificateProfile.checkPurpose` after `CertificateProfile.inspect` where you relied on `inspect` to check ExtendedKeyUsage.
+- Write `CertificateRole.Leaf` instead of `CertificateRole.ServerLeaf`.
+- Match a `SignatureFailure` in `TlsError.CertificateVerify` instead of the removed `CertificateVerifyFailure`.

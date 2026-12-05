@@ -416,8 +416,14 @@ changed nothing.
 pub struct Exchange
 ```
 
-One question sent to the servers of a configuration. See the module documentation for the
-protocol.
+One question sent to the servers of a configuration, with retries and TCP fallback, without
+doing any input or output. Make one with [`Exchange.make`](#Exchange.impl.make), then call [`Exchange.poll`](#Exchange.impl.poll) with
+the time of a `MonotonicClock`: for `Step.Send`, send [`Exchange.packet`](#Exchange.impl.packet) to the step's server;
+for `Step.Wait`, give each reply to [`Exchange.receive`](#Exchange.impl.receive) until the step's time, and report a
+failed send or broken TCP connection to [`Exchange.transportFailed`](#Exchange.impl.transportFailed); for `Step.Done`, call
+[`Exchange.finish`](#Exchange.impl.finish) for the result. It tries each server in turn for `attempts` rounds,
+doubling the wait each round, asks a truncated UDP reply again over TCP, skips a server that
+answers SERVFAIL, NOTIMP or REFUSED, and asks again without EDNS after a FORMERR.
 
 <a id="Exchange.impl"></a>
 
