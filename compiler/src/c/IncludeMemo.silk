@@ -1,0 +1,503 @@
+//! §4.2 preprocessing include memo store, read sets, bulk negative filter, per-name fast path,
+//! diagnostic pragma deltas/reads, and §4.6 telemetry counters.
+//!
+//! Each `MemoEntry` covers one inclusion of a file `F` (including everything `F` includes), keyed
+//! by `(F.contentHash, modeHash)` — never by path and never by warning options (§4.0).
+
+import c.Loc { DiagPragmaOp, DiagPragmaRead, PpDiag }
+import c.MacroTable as MT { MacroDef, MacroPool, MacroTable }
+import semantic.ContentHash { ContentHash }
+import semantic.InternIndex { InternIndex }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+// Include & embed resolution kinds stored in `IncludeRead.kind`.
+pub const INC_QUOTE: u8 = 0
+pub const INC_ANGLE: u8 = 1
+pub const INC_NEXT_QUOTE: u8 = 2
+pub const INC_NEXT_ANGLE: u8 = 3
+pub const INC_HAS_QUOTE: u8 = 4
+pub const INC_HAS_ANGLE: u8 = 5
+pub const INC_HAS_NEXT_QUOTE: u8 = 6
+pub const INC_HAS_NEXT_ANGLE: u8 = 7
+pub const INC_EMBED_QUOTE: u8 = 8
+pub const INC_EMBED_ANGLE: u8 = 9
+pub const INC_HAS_EMBED_QUOTE: u8 = 10
+pub const INC_HAS_EMBED_ANGLE: u8 = 11
+
+// Feature operator kinds stored in `FeatureRead.kind`.
+pub const FEAT_BUILTIN: u8 = 0
+pub const FEAT_ATTRIBUTE: u8 = 1
+pub const FEAT_FEATURE: u8 = 2
+pub const FEAT_EXTENSION: u8 = 3
+pub const FEAT_C_ATTRIBUTE: u8 = 4
+pub const FEAT_DECLSPEC_ATTRIBUTE: u8 = 5
+pub const FEAT_CPP_ATTRIBUTE: u8 = 6
+pub const FEAT_WARNING: u8 = 7
+pub const FEAT_CONSTEXPR_BUILTIN: u8 = 8
+pub const FEAT_BUILDING_MODULE: u8 = 9
+pub const FEAT_IS_IDENTIFIER: u8 = 10
+
+/// One positive macro-name read recorded against the outer context (§4.2).
+pub struct MacroRead {
+  pub ident: u32,
+  pub wasDefined: bool,
+  pub defDigest: ContentHash,
+}
+
+impl Copy for MacroRead {}
+
+/// One `#include` / `#include_next` / `__has_include*` / `#embed` / `__has_embed` resolution
+/// in the entry's include tree. `includerRef == 0` names the entry's root file `F`;
+/// `includerRef == k > 0` names the file resolved by `includeReads[k - 1]`.
+pub struct IncludeRead {
+  pub includerRef: u32,
+  pub kind: u8,
+  pub found: bool,
+  pub nameStart: u32,
+  pub nameLen: u32,
+  pub resolvedHash: ContentHash,
+}
+
+impl Copy for IncludeRead {}
+
+/// One `#pragma once` membership check recorded against this unit's resolved file identity.
+/// `fileRef == 0` names `F`; `fileRef == k > 0` names `includeReads[k - 1]`.
+pub struct OnceRead {
+  pub fileRef: u32,
+  pub alreadySeen: bool,
+}
+
+impl Copy for OnceRead {}
+
+/// One `__has_builtin` / `__has_attribute` / `__has_feature` / `__has_extension` /
+/// `__has_c_attribute` answer recorded as a read (§4.0).
+pub struct FeatureRead {
+  pub kind: u8,
+  pub argIdent: u32,
+  pub result: i64,
+}
+
+impl Copy for FeatureRead {}
+
+/// One `pop_macro` that consumed a frame pushed outside this entry (§4.2).
+pub struct MacroStackRead {
+  pub name: u32,
+  pub wasPresent: bool,
+  pub wasDefined: bool,
+  pub defDigest: ContentHash,
+}
+
+impl Copy for MacroStackRead {}
+
+/// One net macro-table effect applied on replay (`defId == MT.UNDEF_ID` means `#undef`).
+pub struct MacroDeltaOp {
+  pub name: u32,
+  pub defId: u32,
+}
+
+impl Copy for MacroDeltaOp {}
+
+/// One ordered `push_macro` / `pop_macro` stack effect applied on replay.
+pub struct StackDeltaOp {
+  pub isPush: bool,
+  pub name: u32,
+  pub pushedDefId: u32,
+}
+
+impl Copy for StackDeltaOp {}
+
+/// Compact deduplicated set of identifier IDs passed through unexpanded as "not a macro" (§4.2).
+pub struct NegativeFilter {
+  pub idents: List<u32>,
+  table: List<u32>,
+}
+
+/// Result of one bulk negative-lookup intersection check.
+pub struct BulkCheckResult {
+  pub collided: bool,
+  pub comparisons: u64,
+  pub iteratedNegativeSide: bool,
+}
+
+impl Copy for BulkCheckResult {}
+
+fn hashU32(x: u32) -> usize {
+  let mut h = u32.toU64(x)
+  h = u64.wrappingMultiply(u64.bitXor(h, u64.shiftRight(h, 16)), 73244475)
+  h = u64.wrappingMultiply(u64.bitXor(h, u64.shiftRight(h, 16)), 73244475)
+  h = u64.bitXor(h, u64.shiftRight(h, 16))
+  return u64.toUsize(h)
+}
+
+impl NegativeFilter {
+  pub fn empty() -> NegativeFilter {
+    return NegativeFilter {
+      idents: List<u32>.make(),
+      table: List<u32>.make(),
+    }
+  }
+
+  /// Builds a deduplicated `NegativeFilter` with an open-addressed probe table from `rawIdents`.
+  pub effect fn fromList(rawIdents: List<u32>) -> NegativeFilter
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let n = List<u32>.length(&rawIdents)
+    if n == usize.ZERO {
+      return NegativeFilter.empty()
+    }
+    let mut cap: usize = 8
+    while cap < n * 2 {
+      cap = cap + cap
+    }
+    let mut table = run List<u32>.makeWithCapacity(cap)
+    run List<u32>.appendRepeated(&mut table, u32.MAX, cap)
+    let mask = cap - usize.ONE
+    let mut unique = run List<u32>.makeWithCapacity(n)
+    let rawSlice = List<u32>.asSlice(&rawIdents)
+    let mut tableSlice = List<u32>.asMutSlice(&mut table)
+    let mut i = usize.ZERO
+    while i < rawSlice.length {
+      let id = rawSlice[i]
+      let mut slot = usize.bitAnd(hashU32(id), mask)
+      let mut found = false
+      while true {
+        let cur = tableSlice[slot]
+        if cur == u32.MAX {
+          tableSlice[slot] = id
+          break
+        }
+        if cur == id {
+          found = true
+          break
+        }
+        slot = usize.bitAnd(slot + usize.ONE, mask)
+      }
+      if !found {
+        run List<u32>.append(&mut unique, id)
+      }
+      i = i + usize.ONE
+    }
+    drop rawSlice
+    drop tableSlice
+    return NegativeFilter {
+      idents: move unique,
+      table: move table,
+    }
+  }
+
+  /// Number of unique negative identifier reads in this filter.
+  pub fn count(self: &Self) -> usize {
+    return List<u32>.length(&self.idents)
+  }
+
+  /// Intersects `self` with `macros.definedNames`, iterating the smaller side (§4.2).
+  pub fn intersectsMacros(self: &Self, macros: &MacroTable) -> BulkCheckResult {
+    let negCount = List<u32>.length(&self.idents)
+    let defCount = MacroTable.definedCount(macros)
+    if negCount == usize.ZERO || defCount == usize.ZERO {
+      return BulkCheckResult {
+        collided: false,
+        comparisons: 0,
+        iteratedNegativeSide: negCount <= defCount,
+      }
+    }
+    if negCount <= defCount {
+      let negSlice = List<u32>.asSlice(&self.idents)
+      let mut i = usize.ZERO
+      while i < negSlice.length {
+        if MacroTable.isDefined(macros, negSlice[i]) {
+          return BulkCheckResult {
+            collided: true,
+            comparisons: usize.toU64(i + usize.ONE),
+            iteratedNegativeSide: true,
+          }
+        }
+        i = i + usize.ONE
+      }
+      return BulkCheckResult {
+        collided: false,
+        comparisons: usize.toU64(negSlice.length),
+        iteratedNegativeSide: true,
+      }
+    }
+    let defSlice = List<u32>.asSlice(&macros.definedNames)
+    let tableSlice = List<u32>.asSlice(&self.table)
+    let mask = tableSlice.length - usize.ONE
+    let mut probes: u64 = 0
+    let mut i = usize.ZERO
+    while i < defSlice.length {
+      let id = defSlice[i]
+      let mut slot = usize.bitAnd(hashU32(id), mask)
+      while true {
+        probes = probes + 1
+        let cur = tableSlice[slot]
+        if cur == u32.MAX {
+          break
+        }
+        if cur == id {
+          return BulkCheckResult {
+            collided: true,
+            comparisons: probes,
+            iteratedNegativeSide: false,
+          }
+        }
+        slot = usize.bitAnd(slot + usize.ONE, mask)
+      }
+      i = i + usize.ONE
+    }
+    return BulkCheckResult {
+      collided: false,
+      comparisons: probes,
+      iteratedNegativeSide: false,
+    }
+  }
+}
+
+/// One cached inclusion of a file `F` (with everything `F` includes) (§4.2).
+pub struct MemoEntry {
+  pub contentHash: ContentHash,
+  pub modeHash: ContentHash,
+  pub samplePath: Bytes,
+  pub recordedRootFileId: u32,
+  pub recordedRootDirIdx: u32,
+  pub recordedSourceEpoch: u64,
+  pub recordedSearchPathsDigest: ContentHash,
+  pub recordedResolvedIds: List<u32>,
+  /// Order-independent macro table digest on entry (§4.0 per-name fast path).
+  pub entryMacroDigest: ContentHash,
+  pub positiveReads: List<MacroRead>,
+  pub negativeFilter: NegativeFilter,
+  pub includeReads: List<IncludeRead>,
+  pub strings: Bytes,
+  pub onceReads: List<OnceRead>,
+  pub featureReads: List<FeatureRead>,
+  pub stackReads: List<MacroStackRead>,
+  pub diagPragmaReads: List<DiagPragmaRead>,
+  pub usedFile: bool,
+  pub fileStart: u32,
+  pub fileLen: u32,
+  pub usedBaseFile: bool,
+  pub baseFileStart: u32,
+  pub baseFileLen: u32,
+  pub usedIncludeLevel: bool,
+  pub includeLevel: u32,
+  pub usedIncludeNextRoot: bool,
+  pub includeNextDirIdx: u32,
+  pub startsWithLParen: bool,
+  pub macroDelta: List<MacroDeltaOp>,
+  pub onceDelta: List<u32>,
+  pub stackDelta: List<StackDeltaOp>,
+  pub diagPragmaDelta: List<DiagPragmaOp>,
+  pub chunks: List<u32>,
+  /// Parallel to `chunks`: `fileRef` (`0` = root `F`, `k > 0` = `includeReads[k - 1]`) for
+  /// rebuilding per-unit `PositionMap` instances on replay without mutating shared chunks.
+  pub chunkFileRefs: List<u32>,
+  pub diagnostics: List<PpDiag>,
+  pub diagStrings: Bytes,
+  pub errorCount: u32,
+  pub totalOutputTokens: u64,
+}
+
+impl MemoEntry {
+  /// Returns the byte slice of `includeReads[idx]`'s written header/resource name.
+  pub fn includeName(self: &Self, idx: usize) -> &[u8] {
+    let r = List<IncludeRead>.get(&self.includeReads, idx)
+    let s = u32.toUsize(r.nameStart)
+    let len = u32.toUsize(r.nameLen)
+    return Slice.view<u8>(Bytes.asSlice(&self.strings), s, len)
+  }
+
+  /// Checks all positive macro reads against `macros` and `pool`.
+  pub fn checkPositiveReads(self: &Self, macros: &MacroTable, pool: &MacroPool) -> bool {
+    let reads = List<MacroRead>.asSlice(&self.positiveReads)
+    let defs = List<MacroDef>.asSlice(&pool.defs)
+    let mut i = usize.ZERO
+    while i < reads.length {
+      let r = reads[i]
+      let curId = MacroTable.get(macros, r.ident)
+      if r.wasDefined {
+        if curId == MT.UNDEF_ID {
+          return false
+        }
+        if !ContentHash.equals(defs[u32.toUsize(curId)].digest, r.defDigest) {
+          return false
+        }
+      } else {
+        if curId != MT.UNDEF_ID {
+          return false
+        }
+      }
+      i = i + usize.ONE
+    }
+    return true
+  }
+}
+
+/// Per-unit §4.6 telemetry counters (for `--replay` step lines and differential checks).
+pub struct UnitTelemetry {
+  pub filesLexed: u64,
+  pub inclusionsReplayed: u64,
+  pub inclusionsRun: u64,
+  pub pragmaOnceSkips: u64,
+  pub includeGuardSkips: u64,
+  pub fastPathHits: u64,
+  pub slowPathHits: u64,
+  pub notReusableCount: u64,
+}
+
+impl Copy for UnitTelemetry {}
+
+impl UnitTelemetry {
+  pub fn zero() -> UnitTelemetry {
+    return UnitTelemetry {
+      filesLexed: 0,
+      inclusionsReplayed: 0,
+      inclusionsRun: 0,
+      pragmaOnceSkips: 0,
+      includeGuardSkips: 0,
+      fastPathHits: 0,
+      slowPathHits: 0,
+      notReusableCount: 0,
+    }
+  }
+}
+
+/// Cumulative session-wide telemetry counters across preprocessing runs.
+pub struct MemoStats {
+  pub totalInclusions: u64,
+  pub pragmaOnceSkips: u64,
+  pub includeGuardSkips: u64,
+  pub memoLookups: u64,
+  pub memoHits: u64,
+  pub memoFastPathHits: u64,
+  pub memoSlowPathHits: u64,
+  pub memoMissesNoEntry: u64,
+  pub memoMissesValidated: u64,
+  pub candidatesChecked: u64,
+  pub failPositiveRead: u64,
+  pub failNegativeBulk: u64,
+  pub failIncludeTree: u64,
+  pub failOnceSet: u64,
+  pub failFeature: u64,
+  pub failMacroStack: u64,
+  pub failDiagPragma: u64,
+  pub failPosition: u64,
+  pub failPendingLParen: u64,
+  pub notReusableEntries: u64,
+  pub entriesRecorded: u64,
+  pub bulkChecksRun: u64,
+  pub bulkIteratedNeg: u64,
+  pub bulkIteratedDef: u64,
+  pub bulkComparisons: u64,
+  pub bulkCheckNanos: u64,
+  pub fastPathValidateNanos: u64,
+  pub slowPathPosValidateNanos: u64,
+  pub nonMacroValidateNanos: u64,
+  pub featureValidateNanos: u64,
+  pub includeTreeValidateNanos: u64,
+  pub featureChecksTotal: u64,
+  pub includeResolutionsTotal: u64,
+  pub includeTreeFastHits: u64,
+  pub includeTreeSlowWalks: u64,
+  pub replayApplyNanos: u64,
+  pub recordFreezeNanos: u64,
+}
+
+impl MemoStats {
+  pub fn make() -> MemoStats {
+    return MemoStats {
+      totalInclusions: 0,
+      pragmaOnceSkips: 0,
+      includeGuardSkips: 0,
+      memoLookups: 0,
+      memoHits: 0,
+      memoFastPathHits: 0,
+      memoSlowPathHits: 0,
+      memoMissesNoEntry: 0,
+      memoMissesValidated: 0,
+      candidatesChecked: 0,
+      failPositiveRead: 0,
+      failNegativeBulk: 0,
+      failIncludeTree: 0,
+      failOnceSet: 0,
+      failFeature: 0,
+      failMacroStack: 0,
+      failDiagPragma: 0,
+      failPosition: 0,
+      failPendingLParen: 0,
+      notReusableEntries: 0,
+      entriesRecorded: 0,
+      bulkChecksRun: 0,
+      bulkIteratedNeg: 0,
+      bulkIteratedDef: 0,
+      bulkComparisons: 0,
+      bulkCheckNanos: 0,
+      fastPathValidateNanos: 0,
+      slowPathPosValidateNanos: 0,
+      nonMacroValidateNanos: 0,
+      featureValidateNanos: 0,
+      includeTreeValidateNanos: 0,
+      featureChecksTotal: 0,
+      includeResolutionsTotal: 0,
+      includeTreeFastHits: 0,
+      includeTreeSlowWalks: 0,
+      replayApplyNanos: 0,
+      recordFreezeNanos: 0,
+    }
+  }
+}
+
+/// Cross-unit §4.2 inclusion memo store keyed by `(contentHash, modeHash)`.
+pub struct IncludeMemoStore {
+  pub entries: List<MemoEntry>,
+  index: InternIndex,
+  pub stats: MemoStats,
+}
+
+fn memoKeyHash(contentHash: ContentHash, modeHash: ContentHash) -> u64 {
+  return u64.bitXor(
+    u64.bitXor(contentHash.high, modeHash.low),
+    u64.wrappingMultiply(u64.bitXor(contentHash.low, modeHash.high), 11400714819323198485),
+  )
+}
+
+impl IncludeMemoStore {
+  pub fn make() -> IncludeMemoStore {
+    return IncludeMemoStore {
+      entries: List<MemoEntry>.make(),
+      index: InternIndex.make(),
+      stats: MemoStats.make(),
+    }
+  }
+
+  /// Returns the first candidate entry index for `(contentHash, modeHash)`, or `usize.MAX`.
+  pub fn firstCandidate(self: &Self, contentHash: ContentHash, modeHash: ContentHash) -> usize {
+    let hash = memoKeyHash(contentHash, modeHash)
+    return InternIndex.first(&self.index, hash)
+  }
+
+  /// Returns the next candidate entry index after `prev` in the same hash chain, or `usize.MAX`.
+  pub fn nextCandidate(self: &Self, prev: usize) -> usize {
+    return InternIndex.after(&self.index, prev)
+  }
+
+  /// Inserts a new `MemoEntry` into the store and returns its entry index.
+  pub effect fn insert(self: &mut Self, entry: MemoEntry) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let hash = memoKeyHash(entry.contentHash, entry.modeHash)
+    let idx = List<MemoEntry>.length(&self.entries)
+    run List<MemoEntry>.append(&mut self.entries, move entry)
+    run InternIndex.record(&mut self.index, hash)
+    self.stats.entriesRecorded = self.stats.entriesRecorded + 1
+    return idx
+  }
+}

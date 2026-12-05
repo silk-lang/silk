@@ -1,0 +1,852 @@
+//! Persistent content-addressed segment cache for `silk cc` (§4.5).
+//!
+//! # Details
+//!
+//! Stores compiler artifacts as immutable segment files under `<root>/segments/` (default
+//! `~/.silk/cache/v1/cc`, or `$SILK_HOME/cache/v1/cc` when `SILK_HOME` is set), mapped read-only
+//! via [`MappedFile`] on POSIX hosts with an automatic read-file fallback on targets without
+//! memory mapping. An append-only logical index (`<root>/index.bin`) maps 128-bit content keys to
+//! `(segmentId, offset, length)` spans and is published atomically via temporary file + rename.
+//!
+//! A [`RetentionPolicy`] bounds total on-disk segment bytes, segment file count, and live entry
+//! count. When a flush exceeds the policy, [`DiskCache.compact`] rewrites the newest live entries
+//! into a fresh immutable segment, atomically publishes the new index, unmaps superseded segments,
+//! and removes obsolete segment files so long replay sessions do not grow without bound.
+
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem {
+  AtomicWriteError,
+  DirectoryEntry,
+  FileError,
+  FileSystem,
+  Path,
+}
+import silk.system.host_input { HostInput, HostInputError }
+import silk.system.mapped_file { MappedFile }
+
+const SEGMENT_HEADER_BYTES: usize = 16
+const INDEX_HEADER_BYTES: usize = 24
+const INDEX_RECORD_BYTES: usize = 44
+
+/// A 128-bit content key used to address cached records.
+pub struct Key128 {
+  /// High 64 bits of the key.
+  pub high: u64,
+  /// Low 64 bits of the key.
+  pub low: u64,
+}
+
+impl Copy for Key128 {}
+
+impl Key128 {
+  /// Returns `true` when `a` and `b` carry the same 128-bit key.
+  pub fn equals(a: Key128, b: Key128) -> bool {
+    return a.high == b.high && a.low == b.low
+  }
+
+  /// Computes a deterministic 128-bit hash of `bytes`.
+  pub fn hash(bytes: &[u8]) -> Key128 {
+    let mut h1: u64 = 0x243F6A8885A308D3 ^ usize.toU64(bytes.length)
+    let mut h2: u64 = 0x13198A2E03707344 ^ u64.wrappingMultiply(usize.toU64(bytes.length), 0x9E3779B97F4A7C15)
+    let mut i = usize.ZERO
+    while i + 8 <= bytes.length {
+      let w = readU64Le(bytes, i)
+      h1 = mix64(h1 ^ w)
+      h2 = mix64(h2 ^ u64.wrappingAdd(w, 0x9E3779B97F4A7C15))
+      h1 = u64.wrappingAdd(h1, h2)
+      h2 = u64.wrappingAdd(u64.rotateLeft(h2, 19), h1)
+      i = i + 8
+    }
+    let mut tail: u64 = 0
+    let mut shift: u64 = 0
+    while i < bytes.length {
+      tail = tail | u64.shiftLeft(u8.toU64(bytes[i]), shift)
+      shift = shift + 8
+      i = i + usize.ONE
+    }
+    h1 = mix64(h1 ^ tail ^ 0xA4093822299F31D0)
+    h2 = mix64(h2 ^ u64.rotateLeft(tail, 27) ^ 0x082EFA98EC4E6C89)
+    let f1 = mix64(h1 ^ h2)
+    let f2 = mix64(u64.wrappingAdd(h2, f1))
+    return Key128 { high: f1, low: f2 }
+  }
+}
+
+/// Retention bounds enforced automatically on flush and explicitly via [`DiskCache.compact`].
+pub struct RetentionPolicy {
+  /// Maximum total bytes across committed segment files.
+  pub maxTotalBytes: u64,
+  /// Maximum number of committed segment files retained before compaction.
+  pub maxSegments: usize,
+  /// Maximum number of live index entries retained during compaction.
+  pub maxEntries: usize,
+}
+
+impl Copy for RetentionPolicy {}
+
+impl RetentionPolicy {
+  /// Returns the default retention policy (64 MiB, 64 segments, 131,072 entries).
+  pub fn default() -> RetentionPolicy {
+    return RetentionPolicy {
+      maxTotalBytes: 67108864,
+      maxSegments: 64,
+      maxEntries: 131072,
+    }
+  }
+}
+
+/// Snapshot of on-disk cache state for diagnostics, telemetry, and tests.
+pub struct CacheStats {
+  /// Number of live committed keys in the index.
+  pub entryCount: usize,
+  /// Number of committed segment files currently referenced.
+  pub segmentCount: usize,
+  /// Number of referenced segments backed by an active read-only memory mapping.
+  pub mappedSegmentCount: usize,
+  /// Total byte length across referenced committed segments.
+  pub totalSegmentBytes: u64,
+  /// Total number of compaction passes executed by this handle.
+  pub compactions: u64,
+}
+
+impl Copy for CacheStats {}
+
+/// Error returned when the on-disk cache cannot read, write, or atomically publish state.
+pub struct DiskCacheError {
+  /// Human-readable description of the failure.
+  pub detail: Bytes,
+}
+
+struct IndexEntry {
+  key: Key128,
+  segmentId: u32,
+  offset: u32,
+  length: u32,
+  generation: u64,
+  contentHash: u64,
+}
+
+impl Copy for IndexEntry {}
+
+struct SegmentRecord {
+  segmentId: u32,
+  contentHash: u64,
+  byteLength: u64,
+  mapping: Option<MappedFile>,
+  fallback: Bytes,
+}
+
+/// Persistent content-addressed segment store backed by read-only `mmap` and atomic rename publish.
+pub struct DiskCache {
+  root: Path,
+  segmentsDir: Path,
+  indexPath: Path,
+  policy: RetentionPolicy,
+  nextSegmentId: u32,
+  nextGeneration: u64,
+  compactions: u64,
+  entries: List<IndexEntry>,
+  segments: List<SegmentRecord>,
+  stagedKeys: List<Key128>,
+  stagedOffsets: List<u32>,
+  stagedLengths: List<u32>,
+  stagedPayload: Bytes,
+}
+
+fn mix64(mut x: u64) -> u64 {
+  x = u64.wrappingMultiply(x ^ u64.shiftRight(x, 30), 0xBF58476D1CE4E5B9)
+  x = u64.wrappingMultiply(x ^ u64.shiftRight(x, 27), 0x94D049BB133111EB)
+  return x ^ u64.shiftRight(x, 31)
+}
+
+fn readU32Le(bytes: &[u8], at: usize) -> u32 {
+  let b0 = u8.toU32(bytes[at])
+  let b1 = u32.shiftLeft(u8.toU32(bytes[at + 1]), 8)
+  let b2 = u32.shiftLeft(u8.toU32(bytes[at + 2]), 16)
+  let b3 = u32.shiftLeft(u8.toU32(bytes[at + 3]), 24)
+  return b0 | b1 | b2 | b3
+}
+
+fn readU64Le(bytes: &[u8], at: usize) -> u64 {
+  let lo = u32.toU64(readU32Le(bytes, at))
+  let hi = u32.toU64(readU32Le(bytes, at + 4))
+  return lo | u64.shiftLeft(hi, 32)
+}
+
+effect fn pushU32Le(out: &mut Bytes, value: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let buf: [u8; 4] = [
+    u32.wrappingToU8(value),
+    u32.wrappingToU8(u32.shiftRight(value, 8)),
+    u32.wrappingToU8(u32.shiftRight(value, 16)),
+    u32.wrappingToU8(u32.shiftRight(value, 24)),
+  ]
+  return run Bytes.append(&mut out.*, &buf)
+}
+
+effect fn pushU64Le(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU32Le(&mut out.*, u64.wrappingToU32(value))
+  return run pushU32Le(&mut out.*, u64.wrappingToU32(u64.shiftRight(value, 32)))
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn hexDigit(nibble: u8) -> u8 {
+  if nibble < 10 {
+    return 48 + nibble
+  }
+  return 87 + nibble
+}
+
+effect fn appendHexU32(out: &mut Bytes, value: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut buf: [u8; 8] = [0; 8]
+  let mut i = usize.ZERO
+  while i < 8 {
+    let shift: u32 = u32.wrappingSubtract(28, usize.wrappingToU32(i) * 4)
+    let nib = u32.wrappingToU8(u32.shiftRight(value, shift) & 0xF)
+    buf[i] = hexDigit(nib)
+    i = i + usize.ONE
+  }
+  return run Bytes.append(&mut out.*, &buf)
+}
+
+effect fn appendHexU64(out: &mut Bytes, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendHexU32(&mut out.*, u64.wrappingToU32(u64.shiftRight(value, 32)))
+  return run appendHexU32(&mut out.*, u64.wrappingToU32(value))
+}
+
+effect fn segmentFileName(segmentId: u32, contentHash: u64) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut name = run Bytes.copy(b"seg_")
+  run appendHexU32(&mut name, segmentId)
+  run Bytes.append(&mut name, b"_")
+  run appendHexU64(&mut name, contentHash)
+  run Bytes.append(&mut name, b".bin")
+  return move name
+}
+
+effect fn segmentPathFor(segmentsDir: &Path, segmentId: u32, contentHash: u64) -> Path
+  ! FileError | OutOfMemoryError
+  ? &mut Allocator {
+  let name = run segmentFileName(segmentId, contentHash)
+  return run Path.joinBytes(segmentsDir, Bytes.asSlice(&name))
+}
+
+effect fn cacheError(message: &[u8]) -> never ! DiskCacheError | OutOfMemoryError ? &mut Allocator {
+  fail DiskCacheError { detail: run Bytes.copy(message) }
+}
+
+effect fn writeAtomicOrFail(path: &Path, bytes: &[u8], context: &[u8]) -> ()
+  ! DiskCacheError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  match move run Effect.result(
+    FileSystem.writeFileAtomic(path, bytes, FileSystem.replaceExisting(), FileSystem.buffered()),
+  ) {
+    Result<(), AtomicWriteError>.Success { value } => {
+      drop value
+      return ()
+    }
+    Result<(), AtomicWriteError>.Failure { error } => {
+      drop error
+      return run cacheError(context)
+    }
+  }
+}
+
+effect fn loadSegmentRecord(
+  segmentsDir: &Path,
+  segmentId: u32,
+  contentHash: u64,
+) -> Option<SegmentRecord> ! OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let segPath = match move run Effect.result(segmentPathFor(segmentsDir, segmentId, contentHash)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => {
+      drop error
+      return Option<SegmentRecord>.none()
+    }
+  }
+  match move run Effect.result(MappedFile.mapReadOnly(&segPath)) {
+    Result<MappedFile, FileError>.Success { value } => {
+      let slice = MappedFile.bytes(&value)
+      if slice.length < SEGMENT_HEADER_BYTES
+        || !sameBytes(Slice.view<u8>(slice, usize.ZERO, 8), b"SLKSEG01")
+        || readU32Le(slice, 8) != segmentId {
+        drop value
+        return Option<SegmentRecord>.none()
+      }
+      let len = usize.toU64(slice.length)
+      return Option<SegmentRecord>.some(SegmentRecord {
+        segmentId: segmentId,
+        contentHash: contentHash,
+        byteLength: len,
+        mapping: Option<MappedFile>.some(move value),
+        fallback: Bytes.make(),
+      })
+    }
+    Result<MappedFile, FileError>.Failure { error } => {
+      if error.reason.code != FileSystem.unsupported().code {
+        drop error
+        return Option<SegmentRecord>.none()
+      }
+      drop error
+      match move run Effect.result(FileSystem.readFile(&segPath)) {
+        Result<Bytes, FileError | OutOfMemoryError>.Success { value } => {
+          let slice = Bytes.asSlice(&value)
+          if slice.length < SEGMENT_HEADER_BYTES
+            || !sameBytes(Slice.view<u8>(slice, usize.ZERO, 8), b"SLKSEG01")
+            || readU32Le(slice, 8) != segmentId {
+            drop value
+            return Option<SegmentRecord>.none()
+          }
+          let len = usize.toU64(slice.length)
+          return Option<SegmentRecord>.some(SegmentRecord {
+            segmentId: segmentId,
+            contentHash: contentHash,
+            byteLength: len,
+            mapping: Option<MappedFile>.none(),
+            fallback: move value,
+          })
+        }
+        Result<Bytes, FileError | OutOfMemoryError>.Failure { error: readErr } => {
+          drop readErr
+          return Option<SegmentRecord>.none()
+        }
+      }
+    }
+  }
+}
+
+fn segmentBytesView(seg: &SegmentRecord) -> &[u8] {
+  return match &seg.mapping {
+    Option<MappedFile>.Some { value } => MappedFile.bytes(&value)
+    Option<MappedFile>.None => Bytes.asSlice(&seg.fallback)
+  }
+}
+
+fn findEntryIndex(entries: &[IndexEntry], key: Key128) -> Option<usize> {
+  let mut i = usize.ZERO
+  while i < entries.length {
+    if Key128.equals(entries[i].key, key) {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+fn findSegmentIndex(segments: &[SegmentRecord], segmentId: u32) -> Option<usize> {
+  let mut i = usize.ZERO
+  while i < segments.length {
+    if segments[i].segmentId == segmentId {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+effect fn encodeIndex(
+  nextSegmentId: u32,
+  nextGeneration: u64,
+  entries: &[IndexEntry],
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = run Bytes.makeWithCapacity(INDEX_HEADER_BYTES + entries.length * INDEX_RECORD_BYTES)
+  run Bytes.append(&mut out, b"SLKIDX01")
+  run pushU32Le(&mut out, 1) // format version
+  run pushU32Le(&mut out, nextSegmentId)
+  run pushU64Le(&mut out, nextGeneration)
+  let mut i = usize.ZERO
+  while i < entries.length {
+    let e = entries[i]
+    run pushU64Le(&mut out, e.key.high)
+    run pushU64Le(&mut out, e.key.low)
+    run pushU32Le(&mut out, e.segmentId)
+    run pushU32Le(&mut out, e.offset)
+    run pushU32Le(&mut out, e.length)
+    run pushU64Le(&mut out, e.generation)
+    run pushU64Le(&mut out, e.contentHash)
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn encodeSegment(segmentId: u32, payload: &[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = run Bytes.makeWithCapacity(SEGMENT_HEADER_BYTES + payload.length)
+  run Bytes.append(&mut out, b"SLKSEG01")
+  run pushU32Le(&mut out, segmentId)
+  run pushU32Le(&mut out, 0)
+  run Bytes.append(&mut out, payload)
+  return move out
+}
+
+impl DiskCache {
+  /// Resolves the default on-disk cache directory (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`).
+  pub effect fn defaultRoot() -> Path
+    ! FileError | HostInputError | OutOfMemoryError
+    ? &mut HostInput | &mut Allocator {
+    match move run HostInput.variableNamed("SILK_HOME") {
+      Option<Bytes>.Some { value } => {
+        if Bytes.length(&value) > usize.ZERO {
+          let base = run Path.fromBytes(Bytes.asSlice(&value))
+          return run Path.join(&base, "cache/v1/cc")
+        }
+      }
+      Option<Bytes>.None => {}
+    }
+    match move run HostInput.variableNamed("HOME") {
+      Option<Bytes>.Some { value } => {
+        if Bytes.length(&value) > usize.ZERO {
+          let home = run Path.fromBytes(Bytes.asSlice(&value))
+          return run Path.join(&home, ".silk/cache/v1/cc")
+        }
+      }
+      Option<Bytes>.None => {}
+    }
+    return run Path.make("/tmp/.silk/cache/v1/cc")
+  }
+
+  /// Opens or initializes a persistent [`DiskCache`] at `root` with `policy`.
+  pub effect fn open(root: &Path, policy: RetentionPolicy) -> DiskCache
+    ! DiskCacheError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let segmentsDir = match move run Effect.result(Path.join(root, "segments")) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => {
+        drop error
+        return run cacheError(b"invalid cache root path")
+      }
+    }
+    let indexPath = match move run Effect.result(Path.join(root, "index.bin")) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => {
+        drop error
+        return run cacheError(b"invalid cache index path")
+      }
+    }
+    match move run Effect.result(FileSystem.createDirectoriesRecursively(&segmentsDir)) {
+      Result<(), FileError | OutOfMemoryError>.Success { value } => { drop value }
+      Result<(), FileError | OutOfMemoryError>.Failure { error } => {
+        drop error
+        return run cacheError(b"failed to create cache segments directory")
+      }
+    }
+
+    let mut nextSegmentId: u32 = 1
+    let mut nextGeneration: u64 = 1
+    let mut entries = List<IndexEntry>.make()
+    let mut segments = List<SegmentRecord>.make()
+
+    match move run Effect.result(FileSystem.readFile(&indexPath)) {
+      Result<Bytes, FileError | OutOfMemoryError>.Success { value } => {
+        let raw = Bytes.asSlice(&value)
+        if raw.length >= INDEX_HEADER_BYTES
+          && sameBytes(Slice.view<u8>(raw, usize.ZERO, 8), b"SLKIDX01")
+          && readU32Le(raw, 8) == 1 {
+          let storedSegId = readU32Le(raw, 12)
+          if storedSegId > nextSegmentId { nextSegmentId = storedSegId }
+          let storedGen = readU64Le(raw, 16)
+          if storedGen > nextGeneration { nextGeneration = storedGen }
+          let mut pos = INDEX_HEADER_BYTES
+          while pos + INDEX_RECORD_BYTES <= raw.length {
+            let entry = IndexEntry {
+              key: Key128 { high: readU64Le(raw, pos), low: readU64Le(raw, pos + 8) },
+              segmentId: readU32Le(raw, pos + 16),
+              offset: readU32Le(raw, pos + 20),
+              length: readU32Le(raw, pos + 24),
+              generation: readU64Le(raw, pos + 28),
+              contentHash: readU64Le(raw, pos + 36),
+            }
+            if entry.segmentId >= nextSegmentId {
+              nextSegmentId = entry.segmentId + 1
+            }
+            if entry.generation >= nextGeneration {
+              nextGeneration = entry.generation + 1
+            }
+            // Ensure the referenced segment exists and validates, loading & mapping it lazily once.
+            let mut segOk = false
+            match findSegmentIndex(List<SegmentRecord>.asSlice(&segments), entry.segmentId) {
+              Option<usize>.Some { value: sIdx } => {
+                let seg = &List<SegmentRecord>.asSlice(&segments)[sIdx]
+                let end = u32.toU64(entry.offset) + u32.toU64(entry.length)
+                segOk = seg.contentHash == entry.contentHash && end <= seg.byteLength
+              }
+              Option<usize>.None => {
+                match move run loadSegmentRecord(&segmentsDir, entry.segmentId, entry.contentHash) {
+                  Option<SegmentRecord>.Some { value: rec } => {
+                    let end = u32.toU64(entry.offset) + u32.toU64(entry.length)
+                    segOk = end <= rec.byteLength
+                    run List<SegmentRecord>.append(&mut segments, move rec)
+                  }
+                  Option<SegmentRecord>.None => { segOk = false }
+                }
+              }
+            }
+            if segOk {
+              match findEntryIndex(List<IndexEntry>.asSlice(&entries), entry.key) {
+                Option<usize>.Some { value: existing } => {
+                  let mutSlice = List<IndexEntry>.asMutSlice(&mut entries)
+                  if entry.generation >= mutSlice[existing].generation {
+                    mutSlice[existing] = entry
+                  }
+                }
+                Option<usize>.None => {
+                  run List<IndexEntry>.append(&mut entries, entry)
+                }
+              }
+            }
+            pos = pos + INDEX_RECORD_BYTES
+          }
+        }
+      }
+      Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => {
+        drop error
+      }
+    }
+
+    let rootCopy = match move run Effect.result(Path.fromBytes(Path.rawBytes(root))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => {
+        drop error
+        return run cacheError(b"failed to clone cache root path")
+      }
+    }
+
+    return DiskCache {
+      root: move rootCopy,
+      segmentsDir: move segmentsDir,
+      indexPath: move indexPath,
+      policy: policy,
+      nextSegmentId: nextSegmentId,
+      nextGeneration: nextGeneration,
+      compactions: 0,
+      entries: move entries,
+      segments: move segments,
+      stagedKeys: List<Key128>.make(),
+      stagedOffsets: List<u32>.make(),
+      stagedLengths: List<u32>.make(),
+      stagedPayload: Bytes.make(),
+    }
+  }
+
+  /// Stages a `(key, payload)` record for publication on the next [`DiskCache.flush`].
+  pub effect fn put(self: &mut Self, key: Key128, payload: &[u8]) -> ()
+    ! DiskCacheError | OutOfMemoryError
+    ? &mut Allocator {
+    let baseOff = SEGMENT_HEADER_BYTES + Bytes.length(&self.stagedPayload)
+    if baseOff + payload.length > 0x7FFFFFFF {
+      return run cacheError(b"staged segment payload exceeds 32-bit offset limit")
+    }
+    run Bytes.append(&mut self.stagedPayload, payload)
+    run List<Key128>.append(&mut self.stagedKeys, key)
+    run List<u32>.append(&mut self.stagedOffsets, usize.wrappingToU32(baseOff))
+    run List<u32>.append(&mut self.stagedLengths, usize.wrappingToU32(payload.length))
+  }
+
+  /// Looks up `key`, checking uncommitted staged records first and then read-only mapped segments.
+  pub effect fn get(self: &Self, key: Key128) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+    let sKeys = List<Key128>.asSlice(&self.stagedKeys)
+    let sOffs = List<u32>.asSlice(&self.stagedOffsets)
+    let sLens = List<u32>.asSlice(&self.stagedLengths)
+    let stagedBytes = Bytes.asSlice(&self.stagedPayload)
+    let mut si = sKeys.length
+    while si > usize.ZERO {
+      si = si - usize.ONE
+      if Key128.equals(sKeys[si], key) {
+        let start = u32.toUsize(sOffs[si]) - SEGMENT_HEADER_BYTES
+        let len = u32.toUsize(sLens[si])
+        return Option<Bytes>.some(run Bytes.copy(Slice.view<u8>(stagedBytes, start, len)))
+      }
+    }
+
+    let entries = List<IndexEntry>.asSlice(&self.entries)
+    let eIdx = match findEntryIndex(entries, key) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => { return Option<Bytes>.none() }
+    }
+    let entry = entries[eIdx]
+    let segments = List<SegmentRecord>.asSlice(&self.segments)
+    let segIdx = match findSegmentIndex(segments, entry.segmentId) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => { return Option<Bytes>.none() }
+    }
+    let view = segmentBytesView(&segments[segIdx])
+    let start = u32.toUsize(entry.offset)
+    let len = u32.toUsize(entry.length)
+    if start + len > view.length {
+      return Option<Bytes>.none()
+    }
+    return Option<Bytes>.some(run Bytes.copy(Slice.view<u8>(view, start, len)))
+  }
+
+  /// Returns `true` if `key` is currently present in staged or committed entries.
+  pub fn contains(self: &Self, key: Key128) -> bool {
+    let sKeys = List<Key128>.asSlice(&self.stagedKeys)
+    let mut si = usize.ZERO
+    while si < sKeys.length {
+      if Key128.equals(sKeys[si], key) { return true }
+      si = si + usize.ONE
+    }
+    return match findEntryIndex(List<IndexEntry>.asSlice(&self.entries), key) {
+      Option<usize>.Some { value } => {
+        drop value
+        true
+      }
+      Option<usize>.None => false
+    }
+  }
+
+  /// Returns current cache statistics, including active memory-mapped segment counts and bytes.
+  pub fn stats(self: &Self) -> CacheStats {
+    let segs = List<SegmentRecord>.asSlice(&self.segments)
+    let mut totalBytes: u64 = 0
+    let mut mappedCount = usize.ZERO
+    let mut i = usize.ZERO
+    while i < segs.length {
+      totalBytes = totalBytes + segs[i].byteLength
+      match &segs[i].mapping {
+        Option<MappedFile>.Some { value } => {
+          if MappedFile.isMemoryMapped(&value) {
+            mappedCount = mappedCount + usize.ONE
+          }
+        }
+        Option<MappedFile>.None => {}
+      }
+      i = i + usize.ONE
+    }
+    return CacheStats {
+      entryCount: List<IndexEntry>.length(&self.entries),
+      segmentCount: segs.length,
+      mappedSegmentCount: mappedCount,
+      totalSegmentBytes: totalBytes,
+      compactions: self.compactions,
+    }
+  }
+
+  /// Publishes all staged writes into a new immutable segment file, atomically updates `index.bin`,
+  /// and automatically compacts if the cache exceeds [`RetentionPolicy`].
+  pub effect fn flush(self: &mut Self) -> ()
+    ! DiskCacheError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let stagedCount = List<Key128>.length(&self.stagedKeys)
+    if stagedCount > usize.ZERO {
+      let segId = self.nextSegmentId
+      self.nextSegmentId = segId + 1
+      let segBytes = run encodeSegment(segId, Bytes.asSlice(&self.stagedPayload))
+      let segHash = Key128.hash(Bytes.asSlice(&segBytes)).low
+      let segPath = match move run Effect.result(segmentPathFor(&self.segmentsDir, segId, segHash)) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => {
+          drop error
+          return run cacheError(b"failed to build segment path")
+        }
+      }
+      run writeAtomicOrFail(&segPath, Bytes.asSlice(&segBytes), b"failed to atomically publish cache segment")
+      let loaded = match move run loadSegmentRecord(&self.segmentsDir, segId, segHash) {
+        Option<SegmentRecord>.Some { value } => move value
+        Option<SegmentRecord>.None => {
+          return run cacheError(b"failed to map published cache segment")
+        }
+      }
+      run List<SegmentRecord>.append(&mut self.segments, move loaded)
+
+      let sKeys = List<Key128>.asSlice(&self.stagedKeys)
+      let sOffs = List<u32>.asSlice(&self.stagedOffsets)
+      let sLens = List<u32>.asSlice(&self.stagedLengths)
+      let mut i = usize.ZERO
+      while i < sKeys.length {
+        let gen = self.nextGeneration
+        self.nextGeneration = gen + 1
+        let rec = IndexEntry {
+          key: sKeys[i],
+          segmentId: segId,
+          offset: sOffs[i],
+          length: sLens[i],
+          generation: gen,
+          contentHash: segHash,
+        }
+        match findEntryIndex(List<IndexEntry>.asSlice(&self.entries), rec.key) {
+          Option<usize>.Some { value: existing } => {
+            let entriesMut = List<IndexEntry>.asMutSlice(&mut self.entries)
+            entriesMut[existing] = rec
+          }
+          Option<usize>.None => {
+            run List<IndexEntry>.append(&mut self.entries, rec)
+          }
+        }
+        i = i + usize.ONE
+      }
+
+      self.stagedKeys = List<Key128>.make()
+      self.stagedOffsets = List<u32>.make()
+      self.stagedLengths = List<u32>.make()
+      self.stagedPayload = Bytes.make()
+    }
+
+    let st = DiskCache.stats(&self.*)
+    if st.totalSegmentBytes > self.policy.maxTotalBytes
+      || st.segmentCount > self.policy.maxSegments
+      || st.entryCount > self.policy.maxEntries {
+      return run DiskCache.compact(&mut self.*)
+    }
+
+    let idxBytes = run encodeIndex(
+      self.nextSegmentId,
+      self.nextGeneration,
+      List<IndexEntry>.asSlice(&self.entries),
+    )
+    return run writeAtomicOrFail(&self.indexPath, Bytes.asSlice(&idxBytes), b"failed to publish cache index")
+  }
+
+  /// Rewrites the newest live entries that fit within [`RetentionPolicy`] into a single fresh
+  /// immutable segment, atomically publishes the new index, unmaps superseded segments, and
+  /// deletes obsolete segment files from disk.
+  pub effect fn compact(self: &mut Self) -> ()
+    ! DiskCacheError | OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    let oldEntries = List<IndexEntry>.asSlice(&self.entries)
+    // Order indices by `generation` descending (newest first) using simple in-place insertion sort.
+    let mut order = run List<usize>.makeWithCapacity(oldEntries.length)
+    let mut i = usize.ZERO
+    while i < oldEntries.length {
+      run List<usize>.append(&mut order, i)
+      i = i + usize.ONE
+    }
+    let ordMut = List<usize>.asMutSlice(&mut order)
+    i = usize.ONE
+    while i < ordMut.length {
+      let curIdx = ordMut[i]
+      let curGen = oldEntries[curIdx].generation
+      let mut j = i
+      while j > usize.ZERO && oldEntries[ordMut[j - usize.ONE]].generation < curGen {
+        ordMut[j] = ordMut[j - usize.ONE]
+        j = j - usize.ONE
+      }
+      ordMut[j] = curIdx
+      i = i + usize.ONE
+    }
+
+    let maxBytes = self.policy.maxTotalBytes
+    let maxEntries = self.policy.maxEntries
+    let segsBefore = List<SegmentRecord>.asSlice(&self.segments)
+    let mut newPayload = Bytes.make()
+    let mut newEntries = List<IndexEntry>.make()
+    let newSegId = self.nextSegmentId
+    self.nextSegmentId = newSegId + 1
+    let mut usedBytes: u64 = usize.toU64(SEGMENT_HEADER_BYTES)
+
+    let ordSlice = List<usize>.asSlice(&order)
+    i = usize.ZERO
+    while i < ordSlice.length && List<IndexEntry>.length(&newEntries) < maxEntries {
+      let e = oldEntries[ordSlice[i]]
+      let recLen = u32.toU64(e.length)
+      if usedBytes + recLen <= maxBytes {
+        match findSegmentIndex(segsBefore, e.segmentId) {
+          Option<usize>.Some { value: sIdx } => {
+            let view = segmentBytesView(&segsBefore[sIdx])
+            let start = u32.toUsize(e.offset)
+            let len = u32.toUsize(e.length)
+            if start + len <= view.length {
+              let newOff = SEGMENT_HEADER_BYTES + Bytes.length(&newPayload)
+              run Bytes.append(&mut newPayload, Slice.view<u8>(view, start, len))
+              run List<IndexEntry>.append(&mut newEntries, IndexEntry {
+                key: e.key,
+                segmentId: newSegId,
+                offset: usize.wrappingToU32(newOff),
+                length: e.length,
+                generation: e.generation,
+                contentHash: 0,
+              })
+              usedBytes = usedBytes + recLen
+            }
+          }
+          Option<usize>.None => {}
+        }
+      }
+      i = i + usize.ONE
+    }
+
+    let mut newSegments = List<SegmentRecord>.make()
+    let mut keepName = Bytes.make()
+    if List<IndexEntry>.length(&newEntries) > usize.ZERO && self.policy.maxSegments > usize.ZERO {
+      let segBytes = run encodeSegment(newSegId, Bytes.asSlice(&newPayload))
+      let segHash = Key128.hash(Bytes.asSlice(&segBytes)).low
+      keepName = run segmentFileName(newSegId, segHash)
+      let segPath = match move run Effect.result(segmentPathFor(&self.segmentsDir, newSegId, segHash)) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => {
+          drop error
+          return run cacheError(b"failed to build compacted segment path")
+        }
+      }
+      run writeAtomicOrFail(&segPath, Bytes.asSlice(&segBytes), b"failed to publish compacted cache segment")
+      let mut neMut = List<IndexEntry>.asMutSlice(&mut newEntries)
+      let mut k = usize.ZERO
+      while k < neMut.length {
+        neMut[k].contentHash = segHash
+        k = k + usize.ONE
+      }
+      let loaded = match move run loadSegmentRecord(&self.segmentsDir, newSegId, segHash) {
+        Option<SegmentRecord>.Some { value } => move value
+        Option<SegmentRecord>.None => {
+          return run cacheError(b"failed to map compacted cache segment")
+        }
+      }
+      run List<SegmentRecord>.append(&mut newSegments, move loaded)
+    } else {
+      newEntries = List<IndexEntry>.make()
+    }
+
+    let idxBytes = run encodeIndex(
+      self.nextSegmentId,
+      self.nextGeneration,
+      List<IndexEntry>.asSlice(&newEntries),
+    )
+    run writeAtomicOrFail(&self.indexPath, Bytes.asSlice(&idxBytes), b"failed to publish compacted cache index")
+
+    // Replace active entries & segments first so old mappings are unmapped before unlink.
+    self.entries = move newEntries
+    self.segments = move newSegments
+    self.compactions = self.compactions + 1
+
+    // Remove every obsolete segment file in `<root>/segments/`.
+    match move run Effect.result(FileSystem.listDirectory(&self.segmentsDir)) {
+      Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success { value: listing } => {
+        let items = List<DirectoryEntry>.asSlice(&listing)
+        let keepSlice = Bytes.asSlice(&keepName)
+        let mut li = usize.ZERO
+        while li < items.length {
+          let rawPath = Path.rawBytes(&items[li].path)
+          let mut baseStart = rawPath.length
+          while baseStart > usize.ZERO && rawPath[baseStart - usize.ONE] != 47 {
+            baseStart = baseStart - usize.ONE
+          }
+          let base = Slice.view<u8>(rawPath, baseStart, rawPath.length - baseStart)
+          if keepSlice.length == usize.ZERO || !sameBytes(base, keepSlice) {
+            drop run Effect.result(FileSystem.removeFile(&items[li].path))
+          }
+          li = li + usize.ONE
+        }
+      }
+      Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Failure { error } => {
+        drop error
+      }
+    }
+  }
+}

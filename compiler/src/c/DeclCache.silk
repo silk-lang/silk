@@ -1,0 +1,695 @@
+//! §4.3 Declaration chunk cache (`DeclCache`).
+//!
+//! Caches the file-scope semantic effects of whole preprocessed declaration chunks keyed by
+//! `(chunkSpellingDigest, modeHash)`:
+//! - **Boundary rule**: Only caches chunks entered AND exited at file scope with no declaration
+//!   open (`canCacheChunk`). Chunks starting or ending mid-declaration cleanly bypass caching
+//!   without blocking nested chunks from caching.
+//! - **Validation (§4.0, §4.3)**:
+//!   - Pragma entry digest (`PragmaState.digest`) is ALWAYS verified (protecting `pshpack` /
+//!     `poppack`, `STDC`, and `GCC visibility`).
+//!   - Fast path: when `ScopeTable.fileScopeDigest()` equals `entryScopeDigest` (and no anonymous
+//!     tag reads exist), all ordinary and tag reads are discharged in O(1).
+//!   - Slow path: verifies each recorded `OrdinaryRead` (found/undeclared, `isTypedef`,
+//!     `declDigest`) and `TagRead` (found/undeclared, `TagKind`, `version`, `isComplete`,
+//!     `contentDigest`).
+//! - **Replay**: Replays tags, ordinary declarations, tentative definitions, function body token
+//!   ranges, exit pragma state, and chunk-relative diagnostics — resolving any outer-declaration
+//!   or outer-tag note locations against the CURRENT unit's scope BEFORE applying the chunk's own
+//!   declarations.
+//! - **Differential mode**: `disableCache: true` bypasses lookups and insertions while keeping
+//!   telemetry accurate so `--differential` can assert bit-for-bit parity.
+
+import c.Loc as Loc { Loc as SourceLoc }
+import c.PragmaState { PragmaState }
+import c.Scope {
+  ChunkReadSet,
+  DeclKind,
+  Linkage,
+  NO_INDEX,
+  OrdinaryRead,
+  ScopeTable,
+  TagKind,
+  TagRead,
+}
+import c.Standard { CStandard, LanguageMode }
+import c.TokenStream { BodyRange }
+import semantic.ContentHash { ContentHash }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Kind of outer-declaration note reference attached to a cached diagnostic (§4.3).
+pub enum OuterNoteKind {
+  None,
+  /// Resolve `noteTargetName` in the current unit's file-scope ordinary namespace before replay.
+  OrdinaryDecl,
+  /// Resolve `noteTargetName` in the current unit's file-scope tag namespace before replay.
+  TagDecl,
+}
+
+/// One cached file-scope ordinary declaration effect.
+pub struct CachedDecl {
+  pub name: u32,
+  pub kind: DeclKind,
+  pub linkage: Linkage,
+  pub typeId: u32,
+  pub declId: u32,
+  pub declDigest: ContentHash,
+  pub tokenIndex: u32,
+  pub isTentative: bool,
+  pub isDefined: bool,
+}
+
+impl Copy for CachedDecl {}
+
+/// One cached file-scope tag declaration or completion effect.
+pub struct CachedTag {
+  pub name: u32,
+  pub kind: TagKind,
+  pub typeId: u32,
+  /// `true` if this effect completes the tag with `contentDigest`; `false` for forward decl.
+  pub isCompletion: bool,
+  pub contentDigest: ContentHash,
+  pub tokenIndex: u32,
+}
+
+impl Copy for CachedTag {}
+
+/// One cached tentative definition recorded by a file-scope chunk.
+pub struct CachedTentativeDef {
+  pub name: u32,
+  pub typeId: u32,
+  pub declId: u32,
+  pub tokenIndex: u32,
+}
+
+impl Copy for CachedTentativeDef {}
+
+/// One cached function body token range strictly contained within the chunk.
+pub struct CachedBodyRange {
+  pub funcName: u32,
+  pub declId: u32,
+  pub startTokenIndex: u32,
+  pub endTokenIndex: u32,
+  pub tokenCount: u32,
+  pub isBalanced: bool,
+  pub outlivingPragmaCount: u32,
+}
+
+impl Copy for CachedBodyRange {}
+
+/// One warning-option-free diagnostic stored relative to its chunk (§4.0, §4.3).
+pub struct CachedDeclDiag {
+  pub tokenIndex: u32,
+  pub diagCode: u16,
+  pub warnGroup: u16,
+  pub defaultSeverity: u8,
+  pub noteKind: OuterNoteKind,
+  /// `IdentId` of the outer declaration/tag to point the diagnostic note at on replay.
+  pub noteTargetName: u32,
+}
+
+impl Copy for CachedDeclDiag {}
+
+/// Replayed function body range bound to the current unit's `chunkInstance` and live `ordinal`.
+pub struct ReplayedBody {
+  pub funcName: u32,
+  pub declId: u32,
+  pub bodyOrdinal: u32,
+  pub range: BodyRange,
+}
+
+impl Copy for ReplayedBody {}
+
+/// Replayed diagnostic bound to the current unit's `chunkInstance` with its outer note resolved.
+pub struct ResolvedDeclDiag {
+  pub loc: SourceLoc,
+  pub diagCode: u16,
+  pub warnGroup: u16,
+  pub defaultSeverity: u8,
+  pub hasNote: bool,
+  pub noteLoc: SourceLoc,
+}
+
+impl Copy for ResolvedDeclDiag {}
+
+/// Materialized unit-local results returned by `DeclCacheStore.replayEntry`.
+pub struct ReplayEffects {
+  pub bodies: List<ReplayedBody>,
+  pub diags: List<ResolvedDeclDiag>,
+  pub tentativeDefs: List<CachedTentativeDef>,
+}
+
+/// Result of querying `DeclCacheStore.lookup`.
+pub union CacheLookupResult {
+  Hit {
+    pub entryIdx: u32,
+    pub usedFastPath: bool,
+  },
+  Miss,
+}
+
+impl Copy for CacheLookupResult {}
+
+/// One immutable §4.3 declaration cache entry.
+pub struct DeclCacheEntry {
+  pub chunkSpellingDigest: ContentHash,
+  pub modeHash: ContentHash,
+  pub entryScopeDigest: ContentHash,
+  pub entryPragmaDigest: ContentHash,
+  pub hasAnonymousTagRead: bool,
+  pub ordinaryReads: List<OrdinaryRead>,
+  pub tagReads: List<TagRead>,
+  pub decls: List<CachedDecl>,
+  pub tags: List<CachedTag>,
+  pub tentativeDefs: List<CachedTentativeDef>,
+  pub bodyRanges: List<CachedBodyRange>,
+  pub diags: List<CachedDeclDiag>,
+  pub exitPragmaState: PragmaState,
+  nextInBucket: u32,
+}
+
+/// Computes the canonical §4.0 declaration-cache mode hash from language mode, target triple, and
+/// semantic flag digest (excluding `-W*` warning options).
+pub fn computeDeclModeHash(
+  mode: LanguageMode,
+  targetTriple: &[u8],
+  semanticFlagsHash: ContentHash,
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"c-decl-mode-v1")
+  let stdTag: u8 = match mode.standard {
+    CStandard.C90 => 1
+    CStandard.C94 => 2
+    CStandard.C99 => 3
+    CStandard.C11 => 4
+    CStandard.C17 => 5
+    CStandard.C23 => 6
+  }
+  ContentHash.appendByte(&mut stream, stdTag)
+  ContentHash.appendByte(&mut stream, if mode.gnuExtensions { 1 } else { 0 })
+  ContentHash.appendWord(&mut stream, usize.toU64(targetTriple.length), 4)
+  ContentHash.append(&mut stream, targetTriple)
+  ContentHash.appendWord(&mut stream, semanticFlagsHash.high, 8)
+  ContentHash.appendWord(&mut stream, semanticFlagsHash.low, 8)
+  return ContentHash.finish(move stream)
+}
+
+/// §4.3 file-scope chunk boundary predicate: returns `true` iff the chunk was entered AND exited
+/// cleanly at file scope with no declaration open and no token crossing the boundary.
+pub fn canCacheChunk(
+  enteredAtFileScope: bool,
+  exitedAtFileScope: bool,
+  openDeclAtEntry: bool,
+  openDeclAtExit: bool,
+  hasCrossChunkToken: bool,
+) -> bool {
+  return enteredAtFileScope
+    && exitedAtFileScope
+    && !openDeclAtEntry
+    && !openDeclAtExit
+    && !hasCrossChunkToken
+}
+
+fn hashKeyPair(a: ContentHash, b: ContentHash) -> usize {
+  let mut h = u64.bitXor(a.high, u64.wrappingMultiply(a.low, 0x9e3779b97f4a7c15))
+  h = u64.bitXor(h, u64.wrappingMultiply(b.high, 0xbf58476d1ce4e5b9))
+  h = u64.bitXor(h, u64.wrappingMultiply(b.low, 0x94d049bb133111eb))
+  h = u64.bitXor(h, u64.shiftRight(h, 30))
+  return u64.toUsize(h)
+}
+
+fn sameHash(a: ContentHash, b: ContentHash) -> bool {
+  return a.high == b.high && a.low == b.low
+}
+
+/// Validates all recorded ordinary and tag reads against `scope` (slow path).
+fn validateReadsSlow(
+  ordinaryReads: &[OrdinaryRead],
+  tagReads: &[TagRead],
+  scope: &ScopeTable,
+) -> bool {
+  let mut i = usize.ZERO
+  while i < ordinaryReads.length {
+    let r = ordinaryReads[i]
+    match ScopeTable.peekFileOrdinary(&scope.*, r.name) {
+      Option.None => {
+        if r.found {
+          return false
+        }
+      }
+      Option.Some { value } => {
+        if !r.found {
+          return false
+        }
+        let curIsTypedef = value.kind == DeclKind.Typedef
+        if curIsTypedef != r.isTypedef || !sameHash(value.declDigest, r.declDigest) {
+          return false
+        }
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  let mut j = usize.ZERO
+  while j < tagReads.length {
+    let tr = tagReads[j]
+    if tr.byName {
+      match ScopeTable.peekFileTag(&scope.*, tr.name) {
+        Option.None => {
+          if tr.found {
+            return false
+          }
+        }
+        Option.Some { value } => {
+          if !tr.found {
+            return false
+          }
+          if value.kind != tr.kind
+            || value.version != tr.version
+            || value.isComplete != tr.isComplete
+            || !sameHash(value.contentDigest, tr.contentDigest) {
+            return false
+          }
+        }
+      }
+    } else {
+      match ScopeTable.getTagById(scope, tr.tagId) {
+        Option.None => { return false }
+        Option.Some { value } => {
+          if value.kind != tr.kind
+            || value.version != tr.version
+            || value.isComplete != tr.isComplete
+            || !sameHash(value.contentDigest, tr.contentDigest) {
+            return false
+          }
+        }
+      }
+    }
+    j = j + usize.ONE
+  }
+  return true
+}
+
+/// Builder helper for constructing an immutable `DeclCacheEntry` during a cache miss.
+pub struct DeclChunkBuilder {
+  pub chunkSpellingDigest: ContentHash,
+  pub modeHash: ContentHash,
+  pub entryScopeDigest: ContentHash,
+  pub entryPragmaDigest: ContentHash,
+  pub decls: List<CachedDecl>,
+  pub tags: List<CachedTag>,
+  pub tentativeDefs: List<CachedTentativeDef>,
+  pub bodyRanges: List<CachedBodyRange>,
+  pub diags: List<CachedDeclDiag>,
+}
+
+impl DeclChunkBuilder {
+  pub fn make(
+    chunkSpellingDigest: ContentHash,
+    modeHash: ContentHash,
+    entryScopeDigest: ContentHash,
+    entryPragmaDigest: ContentHash,
+  ) -> DeclChunkBuilder {
+    return DeclChunkBuilder {
+      chunkSpellingDigest: chunkSpellingDigest,
+      modeHash: modeHash,
+      entryScopeDigest: entryScopeDigest,
+      entryPragmaDigest: entryPragmaDigest,
+      decls: List<CachedDecl>.make(),
+      tags: List<CachedTag>.make(),
+      tentativeDefs: List<CachedTentativeDef>.make(),
+      bodyRanges: List<CachedBodyRange>.make(),
+      diags: List<CachedDeclDiag>.make(),
+    }
+  }
+
+  pub effect fn addDecl(self: &mut Self, d: CachedDecl) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<CachedDecl>.append(&mut self.decls, d)
+    return ()
+  }
+
+  pub effect fn addTag(self: &mut Self, t: CachedTag) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<CachedTag>.append(&mut self.tags, t)
+    return ()
+  }
+
+  pub effect fn addTentativeDef(self: &mut Self, td: CachedTentativeDef) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<CachedTentativeDef>.append(&mut self.tentativeDefs, td)
+    return ()
+  }
+
+  pub effect fn addBodyRange(self: &mut Self, br: CachedBodyRange) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<CachedBodyRange>.append(&mut self.bodyRanges, br)
+    return ()
+  }
+
+  pub effect fn addDiag(self: &mut Self, diag: CachedDeclDiag) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<CachedDeclDiag>.append(&mut self.diags, diag)
+    return ()
+  }
+
+  /// Finalizes this builder with the recorded `reads` and cloned `exitPragmaState` into a
+  /// `DeclCacheEntry` ready to insert into `DeclCacheStore`.
+  pub effect fn finish(
+    self: Self,
+    reads: ChunkReadSet,
+    exitPragmaState: &PragmaState,
+  ) -> DeclCacheEntry
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut hasAnon = false
+    let trs = List<TagRead>.asSlice(&reads.tagReads)
+    let mut i = usize.ZERO
+    while i < trs.length {
+      if !trs[i].byName {
+        hasAnon = true
+        break
+      }
+      i = i + usize.ONE
+    }
+    drop trs
+    let clonedPragma = run PragmaState.clone(exitPragmaState)
+    return DeclCacheEntry {
+      chunkSpellingDigest: self.chunkSpellingDigest,
+      modeHash: self.modeHash,
+      entryScopeDigest: self.entryScopeDigest,
+      entryPragmaDigest: self.entryPragmaDigest,
+      hasAnonymousTagRead: hasAnon,
+      ordinaryReads: move reads.ordinaryReads,
+      tagReads: move reads.tagReads,
+      decls: move self.decls,
+      tags: move self.tags,
+      tentativeDefs: move self.tentativeDefs,
+      bodyRanges: move self.bodyRanges,
+      diags: move self.diags,
+      exitPragmaState: move clonedPragma,
+      nextInBucket: NO_INDEX,
+    }
+  }
+}
+
+/// Session-wide §4.3 declaration chunk cache store.
+pub struct DeclCacheStore {
+  pub entries: List<DeclCacheEntry>,
+  buckets: List<u32>,
+  /// Disables cache hits and insertions when `true` (for `--differential` verification).
+  pub disableCache: bool,
+  /// Telemetry counters (§4.3, §4.6).
+  pub declChunksReplayed: u64,
+  pub declChunksRun: u64,
+  pub fastPathHits: u64,
+  pub slowPathHits: u64,
+  pub cacheMisses: u64,
+  pub bypassedChunks: u64,
+}
+
+impl DeclCacheStore {
+  pub fn make(disableCache: bool) -> DeclCacheStore {
+    return DeclCacheStore {
+      entries: List<DeclCacheEntry>.make(),
+      buckets: List<u32>.make(),
+      disableCache: disableCache,
+      declChunksReplayed: 0,
+      declChunksRun: 0,
+      fastPathHits: 0,
+      slowPathHits: 0,
+      cacheMisses: 0,
+      bypassedChunks: 0,
+    }
+  }
+
+  /// Records that one chunk was parsed rather than replayed.
+  pub fn recordChunkRun(self: &mut Self) -> () {
+    self.declChunksRun = self.declChunksRun + 1
+    return ()
+  }
+
+  /// Records that one chunk cleanly bypassed caching (e.g., started or ended mid-declaration).
+  pub fn recordBypassedChunk(self: &mut Self) -> () {
+    self.bypassedChunks = self.bypassedChunks + 1
+    self.declChunksRun = self.declChunksRun + 1
+    return ()
+  }
+
+  effect fn ensureBuckets(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let curCap = List<u32>.length(&self.buckets)
+    let count = List<DeclCacheEntry>.length(&self.entries)
+    if curCap > usize.ZERO && (count + usize.ONE) * 2 <= curCap {
+      return ()
+    }
+    let newCap = if curCap == usize.ZERO { 64 } else { curCap + curCap }
+    let mut newBuckets = run List<u32>.makeWithCapacity(newCap)
+    run List<u32>.appendRepeated(&mut newBuckets, NO_INDEX, newCap)
+    let mask = newCap - usize.ONE
+    let mut bSlice = List<u32>.asMutSlice(&mut newBuckets)
+    let mut eSlice = List<DeclCacheEntry>.asMutSlice(&mut self.entries)
+    let mut i = usize.ZERO
+    while i < eSlice.length {
+      let slot = usize.bitAnd(
+        hashKeyPair(eSlice[i].chunkSpellingDigest, eSlice[i].modeHash),
+        mask,
+      )
+      eSlice[i].nextInBucket = bSlice[slot]
+      bSlice[slot] = usize.toU32(i)
+      i = i + usize.ONE
+    }
+    drop bSlice
+    drop eSlice
+    self.buckets = move newBuckets
+    return ()
+  }
+
+  /// Inserts an immutable `DeclCacheEntry` into the cache (no-op if `disableCache == true`).
+  pub effect fn insert(self: &mut Self, entry: DeclCacheEntry) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if self.disableCache {
+      return ()
+    }
+    run DeclCacheStore.ensureBuckets(&mut self.*)
+    let idx = usize.toU32(List<DeclCacheEntry>.length(&self.entries))
+    let mask = List<u32>.length(&self.buckets) - usize.ONE
+    let slot = usize.bitAnd(
+      hashKeyPair(entry.chunkSpellingDigest, entry.modeHash),
+      mask,
+    )
+    let head = List<u32>.get(&self.buckets, slot)
+    let mut stored = move entry
+    stored.nextInBucket = head
+    run List<DeclCacheEntry>.append(&mut self.entries, move stored)
+    let mut bSlice = List<u32>.asMutSlice(&mut self.buckets)
+    bSlice[slot] = idx
+    drop bSlice
+    return ()
+  }
+
+  /// Queries the cache for a valid entry matching `(chunkSpellingDigest, modeHash)` under the
+  /// current `scope` and `pragmaState` (§4.0, §4.3).
+  pub fn lookup(
+    self: &mut Self,
+    chunkSpellingDigest: ContentHash,
+    modeHash: ContentHash,
+    scope: &ScopeTable,
+    pragmaState: &PragmaState,
+  ) -> CacheLookupResult {
+    if self.disableCache {
+      self.cacheMisses = self.cacheMisses + 1
+      return CacheLookupResult.Miss
+    }
+    let cap = List<u32>.length(&self.buckets)
+    if cap == usize.ZERO {
+      self.cacheMisses = self.cacheMisses + 1
+      return CacheLookupResult.Miss
+    }
+    let curPragmaDigest = PragmaState.digest(pragmaState)
+    let curScopeDigest = ScopeTable.fileScopeDigest(scope)
+    let mask = cap - usize.ONE
+    let slot = usize.bitAnd(hashKeyPair(chunkSpellingDigest, modeHash), mask)
+    let entries = List<DeclCacheEntry>.asSlice(&self.entries)
+    let mut cur = List<u32>.get(&self.buckets, slot)
+    while cur != NO_INDEX {
+      let e = &entries[u32.toUsize(cur)]
+      if sameHash(e.chunkSpellingDigest, chunkSpellingDigest) && sameHash(e.modeHash, modeHash) {
+        // Pragma entry digest MUST ALWAYS match (even on scope-digest fast path!).
+        if sameHash(e.entryPragmaDigest, curPragmaDigest) {
+          if !e.hasAnonymousTagRead && sameHash(e.entryScopeDigest, curScopeDigest) {
+            self.fastPathHits = self.fastPathHits + 1
+            return CacheLookupResult.Hit { entryIdx: cur, usedFastPath: true }
+          }
+          if validateReadsSlow(
+            List<OrdinaryRead>.asSlice(&e.ordinaryReads),
+            List<TagRead>.asSlice(&e.tagReads),
+            scope,
+          ) {
+            self.slowPathHits = self.slowPathHits + 1
+            return CacheLookupResult.Hit { entryIdx: cur, usedFastPath: false }
+          }
+        }
+      }
+      cur = e.nextInBucket
+    }
+    self.cacheMisses = self.cacheMisses + 1
+    return CacheLookupResult.Miss
+  }
+
+  /// Replays cached entry `entryIdx` into `scope` and `pragmaState` for `chunkInstance`,
+  /// resolving outer-declaration diagnostic notes BEFORE applying the chunk's own declarations.
+  pub effect fn replayEntry(
+    self: &mut Self,
+    entryIdx: u32,
+    chunkInstance: u32,
+    scope: &mut ScopeTable,
+    pragmaState: &mut PragmaState,
+  ) -> ReplayEffects
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let eIdx = u32.toUsize(entryIdx)
+    let entries = List<DeclCacheEntry>.asSlice(&self.entries)
+    let e = &entries[eIdx]
+
+    // 1. Resolve diagnostics and outer-declaration note locations BEFORE mutating `scope`, so
+    // notes referring to prior outer declarations resolve to the current unit's outer location.
+    let mut resolvedDiags = List<ResolvedDeclDiag>.make()
+    let diagSlice = List<CachedDeclDiag>.asSlice(&e.diags)
+    let mut d = usize.ZERO
+    while d < diagSlice.length {
+      let cd = diagSlice[d]
+      let mut hasNote = false
+      let mut noteLoc = SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 }
+      match cd.noteKind {
+        OuterNoteKind.None => {}
+        OuterNoteKind.OrdinaryDecl => {
+          match ScopeTable.peekFileOrdinary(&scope.*, cd.noteTargetName) {
+            Option.Some { value } => {
+              hasNote = true
+              noteLoc = value.loc
+            }
+            Option.None => {}
+          }
+        }
+        OuterNoteKind.TagDecl => {
+          match ScopeTable.peekFileTag(&scope.*, cd.noteTargetName) {
+            Option.Some { value } => {
+              hasNote = true
+              noteLoc = value.loc
+            }
+            Option.None => {}
+          }
+        }
+      }
+      run List<ResolvedDeclDiag>.append(
+        &mut resolvedDiags,
+        ResolvedDeclDiag {
+          loc: SourceLoc { chunkInstance: chunkInstance, tokenIndex: cd.tokenIndex },
+          diagCode: cd.diagCode,
+          warnGroup: cd.warnGroup,
+          defaultSeverity: cd.defaultSeverity,
+          hasNote: hasNote,
+          noteLoc: noteLoc,
+        },
+      )
+      d = d + usize.ONE
+    }
+
+    // 2. Replay tag declarations and completions into `scope`.
+    let tagSlice = List<CachedTag>.asSlice(&e.tags)
+    let mut t = usize.ZERO
+    while t < tagSlice.length {
+      let ct = tagSlice[t]
+      let loc = SourceLoc { chunkInstance: chunkInstance, tokenIndex: ct.tokenIndex }
+      let tid = run ScopeTable.declareTagInCurrentScope(&mut scope.*, ct.name, ct.kind, ct.typeId, loc)
+      if ct.isCompletion {
+        drop run ScopeTable.completeTag(&mut scope.*, tid, ct.typeId, ct.contentDigest, loc)
+      }
+      t = t + usize.ONE
+    }
+
+    // 3. Replay ordinary declarations into `scope`.
+    let declSlice = List<CachedDecl>.asSlice(&e.decls)
+    let mut k = usize.ZERO
+    while k < declSlice.length {
+      let cd = declSlice[k]
+      let loc = SourceLoc { chunkInstance: chunkInstance, tokenIndex: cd.tokenIndex }
+      drop run ScopeTable.declareOrdinary(
+        &mut scope.*,
+        cd.name,
+        cd.kind,
+        cd.linkage,
+        cd.typeId,
+        cd.declId,
+        cd.declDigest,
+        loc,
+        cd.isTentative,
+        cd.isDefined,
+      )
+      k = k + usize.ONE
+    }
+
+    // 4. Stamp function body ranges with `chunkInstance` and live ordinal snapshot.
+    let liveOrd = ScopeTable.currentOrdinal(&scope.*)
+    let mut bodies = List<ReplayedBody>.make()
+    let bodySlice = List<CachedBodyRange>.asSlice(&e.bodyRanges)
+    let mut b = usize.ZERO
+    while b < bodySlice.length {
+      let cb = bodySlice[b]
+      run List<ReplayedBody>.append(
+        &mut bodies,
+        ReplayedBody {
+          funcName: cb.funcName,
+          declId: cb.declId,
+          bodyOrdinal: liveOrd,
+          range: BodyRange {
+            startChunkInstance: chunkInstance,
+            startTokenIndex: cb.startTokenIndex,
+            endChunkInstance: chunkInstance,
+            endTokenIndex: cb.endTokenIndex,
+            tokenCount: cb.tokenCount,
+            isBalanced: cb.isBalanced,
+            outlivingPragmaCount: cb.outlivingPragmaCount,
+          },
+        },
+      )
+      b = b + usize.ONE
+    }
+
+    // 5. Copy tentative definitions.
+    let mut tentatives = List<CachedTentativeDef>.make()
+    let tentSlice = List<CachedTentativeDef>.asSlice(&e.tentativeDefs)
+    let mut m = usize.ZERO
+    while m < tentSlice.length {
+      run List<CachedTentativeDef>.append(&mut tentatives, tentSlice[m])
+      m = m + usize.ONE
+    }
+
+    // 6. Replay exit pragma state.
+    run PragmaState.restoreFrom(&mut pragmaState.*, &e.exitPragmaState)
+    drop entries
+
+    self.declChunksReplayed = self.declChunksReplayed + 1
+    return ReplayEffects {
+      bodies: move bodies,
+      diags: move resolvedDiags,
+      tentativeDefs: move tentatives,
+    }
+  }
+}

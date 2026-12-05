@@ -1,0 +1,687 @@
+//! Target legalization pass for one finished SSA function.
+//!
+//! # When to use
+//! Run [`legalize`] after target-neutral optimization passes and before direct backend emission
+//! when a function may contain non-power-of-two wide integers (`65..127` bits, e.g. C23
+//! `_BitInt(65..127)`) or 128-bit operations a backend lowers via compiler-rt runtime helpers
+//! (`__udivti3`, `__divti3`, `__umodti3`, `__modti3`, and 128-bit float conversions on wasm).
+//!
+//! # Details
+//! Legalization runs in two stages:
+//! 1. **Narrow-wide integer widening (`65..127` bits -> `i128`)**: Every scalar integer of width
+//!    `N` in `65..=127` is widened to `i128` maintaining the invariant that the upper `128 - N`
+//!    bits are zero. Arithmetic/shift results are masked to `N` bits; signed operations (`SDiv`,
+//!    `SRem`, `AShr`, `SExt`, signed `Compare`, `SIToFP`) sign-extend their inputs from `N` to
+//!    `128` bits first via `ashr(shl(x, 128 - N), 128 - N)`. Memory loads and stores of `N`-bit
+//!    integers decompose into exact-size 64-bit + tail accesses so adjacent bytes are never
+//!    over-read or overwritten.
+//! 2. **128-bit runtime helper lowering**: 128-bit `UDiv`, `SDiv`, `URem`, and `SRem` lower in
+//!    place to C-ABI `Operation.Call` instructions targeting `__udivti3`, `__divti3`, `__umodti3`,
+//!    and `__modti3`. When `lowerWideFloatCasts` is set, 128-bit integer/float conversions lower
+//!    to standard `__fix*ti` / `__float*ti*` calls.
+
+import backend.SsaFunction {
+  AbiExtension,
+  AbiValueClass,
+  Binary,
+  CallingConvention,
+  Cast,
+  Definition,
+  Edge,
+  Kind,
+  Operation,
+  ParameterAbi,
+  Predicate,
+  SsaFunction,
+  none,
+}
+import silk.collections.list {List}
+import silk.core.ownership {Copy}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u64
+import silk.num.usize
+
+/// Controls which legalizations [`legalize`] performs.
+pub struct LegalizeOptions {
+  /// Widen scalar integer widths `65..=127` to `i128` with exact masking and sign-extension.
+  pub widenNarrowWide: bool,
+  /// Lower 128-bit `UDiv`, `SDiv`, `URem`, and `SRem` to `__udivti3`/`__divti3`/`__umodti3`/`__modti3`.
+  pub lowerWideDivRem: bool,
+  /// Lower 128-bit integer<->float casts to standard compiler-rt calls (`__fix*ti`, `__float*ti*`).
+  pub lowerWideFloatCasts: bool,
+}
+
+impl Copy for LegalizeOptions {}
+
+impl LegalizeOptions {
+  /// Default legalization options for a target (`isWasm` enables 128-bit float-cast helper calls).
+  pub fn forTarget(isWasm: bool) -> LegalizeOptions {
+    return LegalizeOptions {
+      widenNarrowWide: true,
+      lowerWideDivRem: true,
+      lowerWideFloatCasts: isWasm,
+    }
+  }
+
+  /// Enables every legalization transformation.
+  pub fn all() -> LegalizeOptions {
+    return LegalizeOptions {
+      widenNarrowWide: true,
+      lowerWideDivRem: true,
+      lowerWideFloatCasts: true,
+    }
+  }
+}
+
+fn isNarrowWide(kind: Kind) -> bool {
+  return kind.isInteger() && !kind.isVector() && kind.bits > 64 && kind.bits < 128
+}
+
+fn isSignedPredicate(predicate: Predicate) -> bool {
+  return predicate == Predicate.Slt || predicate == Predicate.Sle
+    || predicate == Predicate.Sgt || predicate == Predicate.Sge
+}
+
+// High 64-bit mask for a width `bits` in `65..=127`.
+fn highMaskOf(bits: usize) -> u64 {
+  let hiBits = bits - 64
+  if hiBits >= 64 { return u64.MAX }
+  return u64.shiftLeft(1, usize.toU64(hiBits)) - 1
+}
+
+// Inserts `ashr(shl(val, 128 - bits), 128 - bits)` before `position` in `block` to sign-extend
+// an `i128` holding a `bits`-wide value (`65..=127`).
+effect fn insertSignExtend(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  val: u64,
+  bits: usize,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let i128Kind = Kind.integer(128)
+  let shiftAmt = run function.wideConstant(usize.toU64(128 - bits), 0)
+  let shl = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.Shl}, i128Kind, &[val, shiftAmt], place)
+  position.* = position.* + usize.ONE
+  let ashr = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.AShr}, i128Kind, &[shl, shiftAmt], place)
+  position.* = position.* + usize.ONE
+  return ashr
+}
+
+// Inserts `and(val, (1 << bits) - 1)` at `position` in `block`.
+effect fn insertMask(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  val: u64,
+  bits: usize,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let i128Kind = Kind.integer(128)
+  let maskVal = run function.wideConstant(u64.MAX, highMaskOf(bits))
+  let maskedVal = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.And}, i128Kind, &[val, maskVal], place)
+  position.* = position.* + usize.ONE
+  return maskedVal
+}
+
+// Emits exact-byte-width load for a `bits`-wide integer (`65..=127`, `storeSize` in `9..=16`)
+// at `address + offset`, returning the zero-masked `i128` value.
+effect fn insertNarrowWideLoad(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  address: u64,
+  offset: u64,
+  alignment: usize,
+  isVolatile: bool,
+  bits: usize,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let i128Kind = Kind.integer(128)
+  let i64Kind = Kind.integer(64)
+  let loAlign = if alignment < 8 { alignment } else { 8 }
+  let lo64 = run function.insertInstruction(
+    block, position.*, Operation.Load {offset: offset, alignment: loAlign, isVolatile: isVolatile}, i64Kind, &[address], place,
+  )
+  position.* = position.* + usize.ONE
+  let lo128 = run function.insertInstruction(block, position.*, Operation.Cast {operation: Cast.ZExt}, i128Kind, &[lo64], place)
+  position.* = position.* + usize.ONE
+
+  let totalBytes = (bits + 7) / 8
+  let remBytes = totalBytes - 8
+  let mut hiAcc = none()
+  let mut curByte = usize.ZERO
+  while curByte < remBytes {
+    let left = remBytes - curByte
+    let chunkBytes: usize = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { usize.ONE }
+    let chunkKind = Kind.integer(chunkBytes * 8)
+    let chunkOff = offset + 8 + usize.toU64(curByte)
+    let chunkVal = run function.insertInstruction(
+      block, position.*, Operation.Load {offset: chunkOff, alignment: usize.ONE, isVolatile: isVolatile}, chunkKind, &[address], place,
+    )
+    position.* = position.* + usize.ONE
+    let mut part = if chunkBytes == 8 {
+      chunkVal
+    } else {
+      let z = run function.insertInstruction(block, position.*, Operation.Cast {operation: Cast.ZExt}, i64Kind, &[chunkVal], place)
+      position.* = position.* + usize.ONE
+      z
+    }
+    if curByte > usize.ZERO {
+      let sh = run function.integer(64, usize.toU64(curByte * 8))
+      part = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.Shl}, i64Kind, &[part, sh], place)
+      position.* = position.* + usize.ONE
+    }
+    if hiAcc == none() {
+      hiAcc = part
+    } else {
+      hiAcc = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.Or}, i64Kind, &[hiAcc, part], place)
+      position.* = position.* + usize.ONE
+    }
+    curByte = curByte + chunkBytes
+  }
+  let hi128 = run function.insertInstruction(block, position.*, Operation.Cast {operation: Cast.ZExt}, i128Kind, &[hiAcc], place)
+  position.* = position.* + usize.ONE
+  let sh64 = run function.wideConstant(64, 0)
+  let hiShifted = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.Shl}, i128Kind, &[hi128, sh64], place)
+  position.* = position.* + usize.ONE
+  let combined = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.Or}, i128Kind, &[lo128, hiShifted], place)
+  position.* = position.* + usize.ONE
+  return run insertMask(&mut function.*, block, &mut position.*, combined, bits, place)
+}
+
+// Emits exact-byte-width store for a `bits`-wide integer (`65..=127`) held in `i128` value `val`
+// at `address + offset`.
+effect fn insertNarrowWideStore(
+  function: &mut SsaFunction,
+  block: usize,
+  position: &mut usize,
+  val: u64,
+  address: u64,
+  offset: u64,
+  alignment: usize,
+  isVolatile: bool,
+  bits: usize,
+  place: u64,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let i128Kind = Kind.integer(128)
+  let i64Kind = Kind.integer(64)
+  let loAlign = if alignment < 8 { alignment } else { 8 }
+  let lo64 = run function.insertInstruction(block, position.*, Operation.Cast {operation: Cast.Trunc}, i64Kind, &[val], place)
+  position.* = position.* + usize.ONE
+  drop run function.insertInstruction(
+    block, position.*, Operation.Store {offset: offset, alignment: loAlign, isVolatile: isVolatile}, Kind.unit(), &[lo64, address], place,
+  )
+  position.* = position.* + usize.ONE
+
+  let sh64 = run function.wideConstant(64, 0)
+  let hiShifted = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.LShr}, i128Kind, &[val, sh64], place)
+  position.* = position.* + usize.ONE
+  let hi64 = run function.insertInstruction(block, position.*, Operation.Cast {operation: Cast.Trunc}, i64Kind, &[hiShifted], place)
+  position.* = position.* + usize.ONE
+
+  let totalBytes = (bits + 7) / 8
+  let remBytes = totalBytes - 8
+  let mut curByte = usize.ZERO
+  while curByte < remBytes {
+    let left = remBytes - curByte
+    let chunkBytes: usize = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { usize.ONE }
+    let chunkKind = Kind.integer(chunkBytes * 8)
+    let mut part = hi64
+    if curByte > usize.ZERO {
+      let sh = run function.integer(64, usize.toU64(curByte * 8))
+      part = run function.insertInstruction(block, position.*, Operation.Binary {operation: Binary.LShr}, i64Kind, &[part, sh], place)
+      position.* = position.* + usize.ONE
+    }
+    if chunkBytes < 8 {
+      part = run function.insertInstruction(block, position.*, Operation.Cast {operation: Cast.Trunc}, chunkKind, &[part], place)
+      position.* = position.* + usize.ONE
+    }
+    let chunkOff = offset + 8 + usize.toU64(curByte)
+    drop run function.insertInstruction(
+      block, position.*, Operation.Store {offset: chunkOff, alignment: usize.ONE, isVolatile: isVolatile}, Kind.unit(), &[part, address], place,
+    )
+    position.* = position.* + usize.ONE
+    curByte = curByte + chunkBytes
+  }
+  return ()
+}
+
+// Stage 1: widen scalar integer widths `65..=127` to `i128` with exact masking & sign-extension.
+effect fn widenNarrowWideIntegers(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let origValueCount = function.valueCount()
+  let mut origBits = run List<usize>.makeWithCapacity(origValueCount)
+  let mut any = false
+  let mut v = usize.ZERO
+  while v < origValueCount {
+    let k = function.kindOf(usize.toU64(v))
+    if isNarrowWide(k) {
+      run List<usize>.append(&mut origBits, k.bits)
+      any = true
+    } else {
+      run List<usize>.append(&mut origBits, usize.ZERO)
+    }
+    v = v + usize.ONE
+  }
+  if isNarrowWide(function.result) { any = true }
+  if !any { return false }
+
+  let i128Kind = Kind.integer(128)
+  let origInstCount = function.instructionCount()
+  let mut instOp0Bits = run List<usize>.makeWithCapacity(origInstCount)
+  let mut ii0 = usize.ZERO
+  while ii0 < origInstCount {
+    let ops0 = function.operandsOf(ii0)
+    let ob = if ops0.length > usize.ZERO && u64.toUsize(ops0[usize.ZERO]) < origValueCount {
+      List<usize>.get(&origBits, u64.toUsize(ops0[usize.ZERO]))
+    } else {
+      usize.ZERO
+    }
+    run List<usize>.append(&mut instOp0Bits, ob)
+    ii0 = ii0 + usize.ONE
+  }
+
+  let mut substitution = run List<u64>.makeWithCapacity(origValueCount)
+  run List<u64>.appendRepeated(&mut substitution, none(), origValueCount)
+
+  // Widen function signature return kinds if narrow-wide.
+  if isNarrowWide(function.result) { function.result = i128Kind }
+  if isNarrowWide(function.secondResultKind) { function.secondResultKind = i128Kind }
+  if isNarrowWide(function.thirdResultKind) { function.thirdResultKind = i128Kind }
+  if isNarrowWide(function.fourthResultKind) { function.fourthResultKind = i128Kind }
+
+  // Widen constants (creating fresh `i128` constants) and arguments/parameters/results in place.
+  v = usize.ZERO
+  while v < origValueCount {
+    let bits = List<usize>.get(&origBits, v)
+    if bits != usize.ZERO {
+      let val = usize.toU64(v)
+      let def = function.value(val)
+      if def.definition == Definition.Constant {
+        let c = function.constantOf(val)
+        let wideC = run function.wideConstant(c.low, u64.bitAnd(c.high, highMaskOf(bits)))
+        List<u64>.set(&mut substitution, v, wideC)
+      } else {
+        function.setValueKind(val, i128Kind)
+      }
+    }
+    v = v + usize.ONE
+  }
+  while List<u64>.length(&substitution) < function.valueCount() {
+    run List<u64>.append(&mut substitution, none())
+  }
+  function.substitute(&mut substitution)
+
+  // Mask widened function arguments at entry so the zero-extended invariant holds at C boundaries.
+  if function.blockCount() > usize.ZERO {
+    let mut entryPos = usize.ZERO
+    let mut argIdx = usize.ZERO
+    let argCount = List<u64>.length(&function.arguments)
+    while argIdx < argCount {
+      let argVal = List<u64>.get(&function.arguments, argIdx)
+      let u = u64.toUsize(argVal)
+      if u < origValueCount && List<usize>.get(&origBits, u) != usize.ZERO {
+        let bits = List<usize>.get(&origBits, u)
+        let maskedArg = run insertMask(&mut function.*, usize.ZERO, &mut entryPos, argVal, bits, 0)
+        // Substitute uses of `argVal` AFTER the mask instruction we just inserted.
+        let maskInst = function.producerOf(maskedArg)
+        let blocks = function.blockCount()
+        let mut bi = usize.ZERO
+        while bi < blocks {
+          let instLen = List<usize>.length(&function.block(bi).instructions)
+          let mut ii = usize.ZERO
+          while ii < instLen {
+            let id = List<usize>.get(&function.block(bi).instructions, ii)
+            if id != maskInst {
+              let opLen = function.operandsOf(id).length
+              let mut oi = usize.ZERO
+              while oi < opLen {
+                if function.operandsOf(id)[oi] == argVal { function.setOperand(id, oi, maskedArg) }
+                oi = oi + usize.ONE
+              }
+            }
+            ii = ii + usize.ONE
+          }
+          if function.block(bi).value == argVal { function.setExitValue(bi, maskedArg) }
+          if function.block(bi).secondValue == argVal { function.setExitSecondValue(bi, maskedArg) }
+          if function.block(bi).thirdValue == argVal { function.setExitThirdValue(bi, maskedArg) }
+          if function.block(bi).fourthValue == argVal { function.setExitFourthValue(bi, maskedArg) }
+          let eCount = List<Edge>.length(&function.block(bi).edges)
+          let mut ei = usize.ZERO
+          while ei < eCount {
+            let aCount = List<u64>.length(&List<Edge>.asSlice(&function.block(bi).edges)[ei].arguments)
+            let mut ai = usize.ZERO
+            while ai < aCount {
+              if List<u64>.get(&List<Edge>.asSlice(&function.block(bi).edges)[ei].arguments, ai) == argVal {
+                function.setArgument(bi, ei, ai, maskedArg)
+              }
+              ai = ai + usize.ONE
+            }
+            ei = ei + usize.ONE
+          }
+          bi = bi + usize.ONE
+        }
+      }
+      argIdx = argIdx + usize.ONE
+    }
+  }
+
+  // Rewrite instructions whose result or operands originally had width `65..=127`.
+  let mut postSub = run List<u64>.makeWithCapacity(function.valueCount())
+  run List<u64>.appendRepeated(&mut postSub, none(), function.valueCount())
+  let mut anyPostSub = false
+
+  let blockCount = function.blockCount()
+  let mut b = usize.ZERO
+  while b < blockCount {
+    let mut pos = usize.ZERO
+    while pos < List<usize>.length(&function.block(b).instructions) {
+      let id = List<usize>.get(&function.block(b).instructions, pos)
+      let inst = function.instruction(id)
+      if inst.removed { pos = pos + usize.ONE continue }
+
+      let resBits = if inst.result != none() && u64.toUsize(inst.result) < origValueCount {
+        List<usize>.get(&origBits, u64.toUsize(inst.result))
+      } else {
+        usize.ZERO
+      }
+      let ops = function.operandsOf(id)
+      let op0 = if ops.length > usize.ZERO { ops[usize.ZERO] } else { none() }
+      let op1 = if ops.length > usize.ONE { ops[usize.ONE] } else { none() }
+      let op0Bits = if id < origInstCount {
+        List<usize>.get(&instOp0Bits, id)
+      } else {
+        usize.ZERO
+      }
+
+      if resBits == usize.ZERO && op0Bits == usize.ZERO {
+        pos = pos + usize.ONE
+        continue
+      }
+
+      if resBits != usize.ZERO {
+        function.setInstructionKind(id, i128Kind)
+      }
+
+      match inst.operation {
+        Operation.Load {offset, alignment, isVolatile} => {
+          if resBits != usize.ZERO {
+            let addr = op0
+            let mut insPos = pos
+            let loaded = run insertNarrowWideLoad(&mut function.*, b, &mut insPos, addr, offset, alignment, isVolatile, resBits, inst.place)
+            while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+            List<u64>.set(&mut postSub, u64.toUsize(inst.result), loaded)
+            anyPostSub = true
+            function.remove(id)
+            pos = insPos + usize.ONE
+            continue
+          }
+        }
+        Operation.Store {offset, alignment, isVolatile} => {
+          if op0Bits != usize.ZERO {
+            let val = op0
+            let addr = op1
+            let mut insPos = pos
+            run insertNarrowWideStore(&mut function.*, b, &mut insPos, val, addr, offset, alignment, isVolatile, op0Bits, inst.place)
+            function.remove(id)
+            pos = insPos + usize.ONE
+            continue
+          }
+        }
+        Operation.Binary {operation} => {
+          if resBits != usize.ZERO {
+            let left = op0
+            let right = op1
+            let mut insPos = pos
+            if operation == Binary.AShr {
+              let sLeft = run insertSignExtend(&mut function.*, b, &mut insPos, left, resBits, inst.place)
+              function.setOperand(id, usize.ZERO, sLeft)
+            } else if operation == Binary.SDiv || operation == Binary.SRem {
+              let sLeft = run insertSignExtend(&mut function.*, b, &mut insPos, left, resBits, inst.place)
+              let sRight = run insertSignExtend(&mut function.*, b, &mut insPos, right, resBits, inst.place)
+              function.setOperand(id, usize.ZERO, sLeft)
+              function.setOperand(id, usize.ONE, sRight)
+            }
+            // Advance past `id` and mask the result back to `resBits` if upper bits could be non-zero.
+            let mut afterPos = insPos + usize.ONE
+            if operation != Binary.LShr && operation != Binary.UDiv && operation != Binary.URem
+              && operation != Binary.And && operation != Binary.Or && operation != Binary.Xor {
+              let maskedRes = run insertMask(&mut function.*, b, &mut afterPos, inst.result, resBits, inst.place)
+              while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+              List<u64>.set(&mut postSub, u64.toUsize(inst.result), maskedRes)
+              anyPostSub = true
+            }
+            pos = afterPos
+            continue
+          }
+        }
+        Operation.Compare {predicate} => {
+          if op0Bits != usize.ZERO && isSignedPredicate(predicate) {
+            let left = op0
+            let right = op1
+            let mut insPos = pos
+            let sLeft = run insertSignExtend(&mut function.*, b, &mut insPos, left, op0Bits, inst.place)
+            let sRight = run insertSignExtend(&mut function.*, b, &mut insPos, right, op0Bits, inst.place)
+            function.setOperand(id, usize.ZERO, sLeft)
+            function.setOperand(id, usize.ONE, sRight)
+            pos = insPos + usize.ONE
+            continue
+          }
+        }
+        Operation.Cast {operation} => {
+          let srcVal = op0
+          let mut insPos = pos
+          if operation == Cast.ZExt && op0Bits != usize.ZERO {
+            // `srcVal` is already zero-extended in `i128` (whether widening to another narrow-wide or 128).
+            while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+            List<u64>.set(&mut postSub, u64.toUsize(inst.result), srcVal)
+            anyPostSub = true
+            function.remove(id)
+            pos = pos + usize.ONE
+            continue
+          } else if operation == Cast.SExt && op0Bits != usize.ZERO {
+            let mut extended = run insertSignExtend(&mut function.*, b, &mut insPos, srcVal, op0Bits, inst.place)
+            if resBits != usize.ZERO {
+              extended = run insertMask(&mut function.*, b, &mut insPos, extended, resBits, inst.place)
+            }
+            while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+            List<u64>.set(&mut postSub, u64.toUsize(inst.result), extended)
+            anyPostSub = true
+            function.remove(id)
+            pos = insPos + usize.ONE
+            continue
+          } else if operation == Cast.SExt && resBits != usize.ZERO {
+            // Sign-extending from `<= 64` bits to `resBits` (`65..127`): SExt to i128 then mask.
+            let mut afterPos = pos + usize.ONE
+            let maskedRes = run insertMask(&mut function.*, b, &mut afterPos, inst.result, resBits, inst.place)
+            while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+            List<u64>.set(&mut postSub, u64.toUsize(inst.result), maskedRes)
+            anyPostSub = true
+            pos = afterPos
+            continue
+          } else if operation == Cast.Trunc && resBits != usize.ZERO {
+            // Truncating from `> resBits` (`i128`) to `resBits`: mask to `resBits`.
+            let maskedRes = run insertMask(&mut function.*, b, &mut insPos, srcVal, resBits, inst.place)
+            while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+            List<u64>.set(&mut postSub, u64.toUsize(inst.result), maskedRes)
+            anyPostSub = true
+            function.remove(id)
+            pos = insPos + usize.ONE
+            continue
+          } else if operation == Cast.SIToFP && op0Bits != usize.ZERO {
+            let sVal = run insertSignExtend(&mut function.*, b, &mut insPos, srcVal, op0Bits, inst.place)
+            function.setOperand(id, usize.ZERO, sVal)
+            pos = insPos + usize.ONE
+            continue
+          } else if (operation == Cast.FPToSI || operation == Cast.FPToUI) && resBits != usize.ZERO {
+            let mut afterPos = pos + usize.ONE
+            let maskedRes = run insertMask(&mut function.*, b, &mut afterPos, inst.result, resBits, inst.place)
+            while List<u64>.length(&postSub) < function.valueCount() { run List<u64>.append(&mut postSub, none()) }
+            List<u64>.set(&mut postSub, u64.toUsize(inst.result), maskedRes)
+            anyPostSub = true
+            pos = afterPos
+            continue
+          }
+        }
+        _ => {}
+      }
+      pos = pos + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+
+  if anyPostSub {
+    // Substitute each old result `r` with its post-masked value `m`, EXCEPT inside `m`'s own
+    // producer instruction (which consumes `r` to produce `m`).
+    let subSlice = List<u64>.asSlice(&postSub)
+    let mut bi = usize.ZERO
+    while bi < blockCount {
+      let instLen = List<usize>.length(&function.block(bi).instructions)
+      let mut ii = usize.ZERO
+      while ii < instLen {
+        let instId = List<usize>.get(&function.block(bi).instructions, ii)
+        if !function.instruction(instId).removed {
+          let opLen = function.operandsOf(instId).length
+          let mut oi = usize.ZERO
+          while oi < opLen {
+            let orig = function.operandsOf(instId)[oi]
+            if orig != none() && u64.toUsize(orig) < subSlice.length {
+              let repl = subSlice[u64.toUsize(orig)]
+              if repl != none() && function.producerOf(repl) != instId {
+                function.setOperand(instId, oi, repl)
+              }
+            }
+            oi = oi + usize.ONE
+          }
+        }
+        ii = ii + usize.ONE
+      }
+      let ex0 = function.block(bi).value
+      if ex0 != none() && u64.toUsize(ex0) < subSlice.length && subSlice[u64.toUsize(ex0)] != none() {
+        function.setExitValue(bi, subSlice[u64.toUsize(ex0)])
+      }
+      let ex1 = function.block(bi).secondValue
+      if ex1 != none() && u64.toUsize(ex1) < subSlice.length && subSlice[u64.toUsize(ex1)] != none() {
+        function.setExitSecondValue(bi, subSlice[u64.toUsize(ex1)])
+      }
+      let ex2 = function.block(bi).thirdValue
+      if ex2 != none() && u64.toUsize(ex2) < subSlice.length && subSlice[u64.toUsize(ex2)] != none() {
+        function.setExitThirdValue(bi, subSlice[u64.toUsize(ex2)])
+      }
+      let ex3 = function.block(bi).fourthValue
+      if ex3 != none() && u64.toUsize(ex3) < subSlice.length && subSlice[u64.toUsize(ex3)] != none() {
+        function.setExitFourthValue(bi, subSlice[u64.toUsize(ex3)])
+      }
+      let eCount = List<Edge>.length(&function.block(bi).edges)
+      let mut ei = usize.ZERO
+      while ei < eCount {
+        let aCount = List<u64>.length(&List<Edge>.asSlice(&function.block(bi).edges)[ei].arguments)
+        let mut ai = usize.ZERO
+        while ai < aCount {
+          let aVal = List<u64>.get(&List<Edge>.asSlice(&function.block(bi).edges)[ei].arguments, ai)
+          if aVal != none() && u64.toUsize(aVal) < subSlice.length && subSlice[u64.toUsize(aVal)] != none() {
+            function.setArgument(bi, ei, ai, subSlice[u64.toUsize(aVal)])
+          }
+          ai = ai + usize.ONE
+        }
+        ei = ei + usize.ONE
+      }
+      bi = bi + usize.ONE
+    }
+  }
+
+  function.sweep()
+  return true
+}
+
+// Stage 2: lower 128-bit division/remainder (and optional 128-bit float casts) to C-ABI helper calls.
+effect fn lowerWideHelpers(function: &mut SsaFunction, lowerDivRem: bool, lowerFloatCasts: bool) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut changed = false
+  let mut binAbi = usize.MAX
+  let mut unaryAbi = usize.MAX
+  let blockCount = function.blockCount()
+  let mut b = usize.ZERO
+  while b < blockCount {
+    let count = List<usize>.length(&function.block(b).instructions)
+    let mut at = usize.ZERO
+    while at < count {
+      let id = List<usize>.get(&function.block(b).instructions, at)
+      let inst = function.instruction(id)
+      if inst.removed { at = at + usize.ONE continue }
+      match inst.operation {
+        Operation.Binary {operation} => {
+          if lowerDivRem && inst.kind.isInteger() && !inst.kind.isVector() && inst.kind.bits == 128 {
+            let helper: &[u8] = if operation == Binary.UDiv {
+              b"__udivti3"
+            } else if operation == Binary.SDiv {
+              b"__divti3"
+            } else if operation == Binary.URem {
+              b"__umodti3"
+            } else if operation == Binary.SRem {
+              b"__modti3"
+            } else {
+              b""
+            }
+            if helper.length != usize.ZERO {
+              if binAbi == usize.MAX {
+                let params = [ParameterAbi.plain(), ParameterAbi.plain()]
+                binAbi = run function.addCallAbiWithClass(CallingConvention.C, AbiExtension.None, AbiValueClass.Default, &params)
+              }
+              let sym = run function.symbolIndex(helper)
+              function.setOperation(id, Operation.Call {symbol: sym, fixed: usize.MAX, abi: binAbi, returnsTwice: false})
+              changed = true
+            }
+          }
+        }
+        Operation.Cast {operation} => {
+          if lowerFloatCasts {
+            let ops = function.operandsOf(id)
+            if ops.length == usize.ONE {
+              let srcKind = function.kindOf(ops[usize.ZERO])
+              let dstKind = inst.kind
+              let mut helper: &[u8] = b""
+              if !srcKind.isVector() && !dstKind.isVector() {
+                if operation == Cast.FPToSI && dstKind.isInteger() && dstKind.bits == 128 {
+                  if srcKind.bits == 32 { helper = b"__fixsfti" } else if srcKind.bits == 64 { helper = b"__fixdfti" }
+                } else if operation == Cast.FPToUI && dstKind.isInteger() && dstKind.bits == 128 {
+                  if srcKind.bits == 32 { helper = b"__fixunssfti" } else if srcKind.bits == 64 { helper = b"__fixunsdfti" }
+                } else if operation == Cast.SIToFP && srcKind.isInteger() && srcKind.bits == 128 {
+                  if dstKind.bits == 32 { helper = b"__floattisf" } else if dstKind.bits == 64 { helper = b"__floattidf" }
+                } else if operation == Cast.UIToFP && srcKind.isInteger() && srcKind.bits == 128 {
+                  if dstKind.bits == 32 { helper = b"__floatuntisf" } else if dstKind.bits == 64 { helper = b"__floatuntidf" }
+                }
+              }
+              if helper.length != usize.ZERO {
+                if unaryAbi == usize.MAX {
+                  let params = [ParameterAbi.plain()]
+                  unaryAbi = run function.addCallAbiWithClass(CallingConvention.C, AbiExtension.None, AbiValueClass.Default, &params)
+                }
+                let sym = run function.symbolIndex(helper)
+                function.setOperation(id, Operation.Call {symbol: sym, fixed: usize.MAX, abi: unaryAbi, returnsTwice: false})
+                changed = true
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+      at = at + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return changed
+}
+
+/// Legalizes `function` according to `options`: widens non-native `65..=127`-bit scalar integers
+/// to `i128` and lowers unsupported 128-bit operations to C-ABI compiler-rt helper calls. Answers
+/// whether it changed anything.
+pub effect fn legalize(function: &mut SsaFunction, options: LegalizeOptions) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut changed = false
+  if options.widenNarrowWide {
+    if run widenNarrowWideIntegers(&mut function.*) { changed = true }
+  }
+  if options.lowerWideDivRem || options.lowerWideFloatCasts {
+    if run lowerWideHelpers(&mut function.*, options.lowerWideDivRem, options.lowerWideFloatCasts) { changed = true }
+  }
+  return changed
+}

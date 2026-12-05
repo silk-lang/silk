@@ -1,0 +1,926 @@
+//! The platform supply one native link consumes, resolved as the platform-supplies reference
+//! requires: a project's explicit SDK or sysroot when it names one, else for macOS `SDKROOT` when
+//! it is set, else discovery through `xcrun` on a macOS host only, else the SDK the Command Line
+//! Tools or Xcode install at their fixed places. An automatic macOS request whose link declares no
+//! inputs, or that runs on another host, links against Silk's own libSystem stub (`DarwinLink`).
+//!
+//! The resolved supply records what was consulted (`SDKROOT` or `DEVELOPER_DIR`, and the
+//! discovery query's result), so a later change to the ambient environment cannot change it. An
+//! invalid `SDKROOT` fails and never falls back to discovery. Other operating systems need no SDK.
+
+import silk.system.host_path as HostPath
+import driver.CommandPath
+import semantic.Target { Target }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.collections.bytes { Bytes }
+import silk.system.child_process { ChildProcess, ProcessError, ProcessOutcome }
+import silk.core.effect { Effect }
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInput, HostInputError }
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value as JsonValue }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.crypto.sha2 { Sha256 }
+import silk.collections.slice { Slice }
+import silk.text.string { String }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.collections.list { List }
+
+/// One GNU compiler-support installation an explicit supply names.
+pub struct Installation {
+  pub root: Path,
+  pub target: Bytes,
+  pub origin: Bytes,
+}
+
+/// Automatic host discovery or the explicit platform supply carried by a compilation request.
+pub union Request {
+  /// Discovery for a compatible host target, as when nothing is requested.
+  Automatic,
+  /// A resolved request without an external SDK; never consults the host environment.
+  Builtin,
+  /// An installed SDK or sysroot, its linker and its compiler-support installations.
+  Explicit {
+    pub target: Bytes,
+    pub root: Path,
+    pub linker: Path,
+    pub origin: Bytes,
+    pub support: List<Installation>
+  },
+}
+
+/// One selected supply input, with the SHA-256 of the bytes resolution read.
+pub struct SupplyFile {
+  pub path: Path,
+
+  /// What the file is to the supply: `support` (a discovery tool), `metadata` or `stub`.
+  pub purpose: &'static [u8],
+
+  /// Where the file was selected from, for reporting.
+  pub origin: &'static [u8],
+  pub digest: [u8; 32],
+}
+
+/// One resolved platform supply: a macOS SDK, or an explicit GNU/Linux sysroot.
+pub struct Supply {
+  /// The SDK root (`-isysroot`) of a macOS target, or the sysroot (`--sysroot`) of a GNU/Linux one.
+  pub root: Path,
+
+  /// Whether the supply is for macOS: an SDK at `root`, or Silk's own libSystem stub.
+  pub darwin: bool,
+
+  /// Whether a macOS supply is Silk's own libSystem stub instead of an SDK. The link writes the
+  /// stub into its scratch directory and `root` names no directory.
+  pub stub: bool,
+
+  /// The compiler-support installation for the target (`--gcc-install-dir`), if one is declared.
+  pub support: Option<Path>,
+
+  /// The explicit linker (`--ld-path`), if one is declared.
+  pub linker: Option<Path>,
+
+  /// The deployment version, passed to Clang as `-mmacosx-version-min`.
+  pub deployment: Bytes,
+
+  /// Where the supply came from: `SDKROOT`, `SDK discovery`, or the explicit request's origin.
+  pub origin: Bytes,
+
+  /// The `DEVELOPER_DIR` value discovery forwarded to `xcrun`, if any.
+  pub developerDirectory: Option<Bytes>,
+
+  /// The SDK version its `SDKSettings.json` states.
+  pub version: Bytes,
+
+  /// Every file resolution read, in reading order: `xcrun` when discovered, `SDKSettings.json` and
+  /// `usr/lib/libSystem.tbd`. A link consumes the supply only while these bytes are unchanged.
+  pub files: List<SupplyFile>,
+}
+
+/// A supply that cannot be resolved, worded as the TypeScript `PlatformSupply` failure:
+/// `<code>: <subject> (<origin>)`, then the correction and any tool output.
+pub struct SupplyError {
+  pub code: &'static [u8],
+  pub subject: Bytes,
+  pub origin: Bytes,
+  pub correction: Bytes,
+  pub detail: Bytes,
+}
+
+/// The deployment a build uses when its profile names none.
+pub fn defaultDeployment() -> &'static [u8] {
+  return b"12.0"
+}
+
+/// The oldest deployment a written macOS profile may request, with an SDK or the built-in stub.
+pub fn minimumDeployment() -> &'static [u8] {
+  return b"11.0.0"
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < left.length {
+    if left[at] != right[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+fn startsWith(text: &[u8], prefix: &[u8]) -> bool {
+  return text.length >= prefix.length && same(Slice.view<u8>(text, 0, prefix.length), prefix)
+}
+
+// Find a root mapping key in the first TAPI document, never in an export group or an inlined
+// reexport. The offset leaves a flow sequence free to continue over subsequent lines.
+fn tapiField(text: &[u8], key: &[u8]) -> usize {
+  let mut next = usize.ZERO
+  let mut inDocument = false
+  while next < text.length {
+    let start = next
+    while next < text.length && text[next] != 10 { next = next + 1 }
+    let line = Slice.view<u8>(text, start, next - start)
+    if next < text.length { next = next + 1 }
+    if line.length == 0 || line[0] == 35 || tapiSpace(line[0]) { continue }
+    if startsWith(line, b"...") || (inDocument && startsWith(line, b"---")) { break }
+    inDocument = true
+    if startsWith(line, key) { return start + key.length }
+  }
+  return text.length
+}
+
+fn tapiSpace(byte: u8) -> bool {
+  return byte == 32 || byte == 9 || byte == 10 || byte == 13
+}
+
+fn skipTapiSpace(text: &[u8], offset: usize) -> usize {
+  let mut at = offset
+  while at < text.length {
+    if text[at] == 35 {
+      while at < text.length && text[at] != 10 { at = at + 1 }
+    } else if tapiSpace(text[at]) {
+      at = at + 1
+    } else {
+      break
+    }
+  }
+  return at
+}
+
+/// Selects a macOS target from the first TAPI document's root `targets` sequence. An ARM64
+/// consumer prefers `arm64-macos`, but can use the `arm64e-macos` stub contract when necessary.
+/// Returns empty for an unsupported or malformed sequence. This is not a machine-code CPU check.
+pub fn selectTapiTarget(document: &[u8], preferred: &[u8]) -> &'static [u8] {
+  let arm = same(preferred, b"arm64-macos")
+  if !arm && !same(preferred, b"x86_64-macos") { return b"" }
+  let mut at = skipTapiSpace(document, tapiField(document, b"targets:"))
+  if at == document.length || document[at] != 91 { return b"" }
+  let mut exact = false
+  let mut fallback = false
+  at = skipTapiSpace(document, at + 1)
+  while at < document.length && document[at] != 93 {
+    let quote = document[at]
+    let quoted = quote == 34 || quote == 39
+    if quoted { at = at + 1 }
+    let start = at
+    while at < document.length && !tapiSpace(document[at]) && document[at] != 44
+      && document[at] != 93 && (!quoted || document[at] != quote) {
+      at = at + 1
+    }
+    if start == at { return b"" }
+    let token = Slice.view<u8>(document, start, at - start)
+    exact = exact || same(token, preferred)
+    fallback = fallback || (arm && same(token, b"arm64e-macos"))
+    if quoted {
+      if at == document.length || document[at] != quote { return b"" }
+      at = at + 1
+    }
+    at = skipTapiSpace(document, at)
+    if at == document.length || document[at] == 93 { break }
+    if document[at] != 44 { return b"" }
+    at = skipTapiSpace(document, at + 1)
+  }
+  if at == document.length { return b"" }
+  if exact {
+    if arm { return b"arm64-macos" }
+    return b"x86_64-macos"
+  }
+  if fallback { return b"arm64e-macos" }
+  return b""
+}
+
+fn tapiInstallName(text: &[u8]) -> &[u8] {
+  let start = tapiField(text, b"install-name:")
+  let mut end = start
+  while end < text.length && text[end] != 10 && text[end] != 35 { end = end + 1 }
+  let name = trimmed(Slice.view<u8>(text, start, end - start))
+  if name.length >= 2 && (name[0] == 39 || name[0] == 34) && name[name.length - 1] == name[0] {
+    return Slice.view<u8>(name, 1, name.length - 2)
+  }
+  return name
+}
+
+effect fn failure(
+  code: &'static [u8],
+  subject: &[u8],
+  origin: &[u8],
+  correction: &[u8],
+  detail: &[u8],
+) -> never
+  ! SupplyError | OutOfMemoryError
+  ? &mut Allocator {
+  fail SupplyError {
+    code: code,
+    subject: run Bytes.copy(subject),
+    origin: run Bytes.copy(origin),
+    correction: run Bytes.copy(correction),
+    detail: run Bytes.copy(detail),
+  }
+}
+
+/// Encodes one to three decimal components in Mach-O's 16.8.8 version format. Omitted
+/// components are zero. Invalid syntax and out-of-range components have no encoding.
+pub fn packedVersion(version: &[u8]) -> Option<u32> {
+  let mut result: u32 = 0
+  let mut shift: u32 = 16
+  let mut limit: u32 = 65535
+  let mut at = usize.ZERO
+  while at < version.length {
+    let start = at
+    let mut value: u32 = 0
+    while at < version.length && version[at] >= 48 && version[at] <= 57 {
+      value = value * 10 + (u8.toU32(version[at]) - 48)
+      if value > limit { return Option<u32>.none() }
+      at = at + 1
+    }
+    if start == at { return Option<u32>.none() }
+    result = result | u32.shiftLeft(value, shift)
+    if at == version.length { return Option<u32>.some(result) }
+    if version[at] != 46 || shift == 0 { return Option<u32>.none() }
+    shift = shift - 8
+    limit = 255
+    at = at + 1
+  }
+  return Option<u32>.none()
+}
+
+fn effectiveDeployment(written: &[u8]) -> &[u8] {
+  if written.length == 0 { return defaultDeployment() }
+  return written
+}
+
+/// Encodes a written macOS deployment for `LC_BUILD_VERSION`, or the default when empty.
+/// Refuses deployments below the explicit deployment floor or outside the command's format.
+pub effect fn deploymentVersion(written: &[u8]) -> u32
+  ! SupplyError | OutOfMemoryError
+  ? &mut Allocator {
+  let version = effectiveDeployment(written)
+  if let Option<u32>.Some { value } = move packedVersion(version) {
+    if compareVersions(version, minimumDeployment()) >= 0 { return value }
+  }
+  return run failure(
+    b"DeploymentMismatch", version, b"macOS deployment",
+    b"Choose a representable macOS deployment of 11.0.0 or later.", b"",
+  )
+}
+
+// The numeric component of `version` at `index`, zero when absent.
+fn component(version: &[u8], index: usize) -> usize {
+  let mut current = usize.ZERO
+  let mut value = usize.ZERO
+  let mut at = usize.ZERO
+  while at < version.length {
+    let byte = version[at]
+    if byte == 46 {
+      if current == index {
+        return value
+      }
+      current = current + usize.ONE
+      value = usize.ZERO
+    } else if byte >= 48 && byte <= 57 && current == index {
+      value = value * usize.add(0, 10) + (u8.toUsize(byte) - usize.add(0, 48))
+    }
+    at = at + usize.ONE
+  }
+  if current == index {
+    return value
+  }
+  return usize.ZERO
+}
+
+/// Compares two dotted versions component by component, as the TypeScript `compareVersions`:
+/// -1, 0 or 1 as `left` sorts before, equal to or after `right`.
+pub fn compareVersions(left: &[u8], right: &[u8]) -> i32 {
+  let mut index = usize.ZERO
+  while index < usize.add(0, 3) {
+    let a = component(left, index)
+    let b = component(right, index)
+    if a < b {
+      return -1
+    }
+    if a > b {
+      return 1
+    }
+    index = index + usize.ONE
+  }
+  return 0
+}
+
+// The text of `text` without leading and trailing ASCII whitespace.
+fn trimmed(text: &[u8]) -> &[u8] {
+  let mut start = usize.ZERO
+  let mut end = text.length
+  while start < end
+    && (text[start] == 32 || text[start] == 10 || text[start] == 13 || text[start] == 9) {
+    start = start + usize.ONE
+  }
+  while end > start
+    && (text[end - usize.ONE] == 32 || text[end - usize.ONE] == 10 || text[end - usize.ONE] == 13
+      || text[end - usize.ONE] == 9) {
+    end = end - usize.ONE
+  }
+  return Slice.view<u8>(text, start, end - start)
+}
+
+// The `SupportedTargets.macosx` table of an SDK's settings.
+fn macosTable(settings: &JsonValue) -> Option<&JsonValue> {
+  return Json.fieldAt(Json.field(settings, "SupportedTargets"), "macosx")
+}
+
+// Whether the JSON array `value` holds the string `wanted`.
+fn holdsString(value: Option<&JsonValue>, wanted: &[u8]) -> bool {
+  let array = match move value {
+    Option<&JsonValue>.Some { value: found } => found
+    Option<&JsonValue>.None => {
+      return false
+    }
+  }
+  if let JsonValue.Array { values } = &array.* {
+    let children = List<JsonValue>.asSlice(&values)
+    let mut at = usize.ZERO
+    while at < children.length {
+      if let JsonValue.String { text } = &children[at] {
+        if same(String.utf8Bytes(String.view(&text)), wanted) {
+          return true
+        }
+      }
+      at = at + usize.ONE
+    }
+  }
+  return false
+}
+
+fn digestOf(bytes: &[u8]) -> [u8; 32] {
+  let mut state = Sha256.make()
+  Sha256.update(&mut state, bytes)
+  return state.finish()
+}
+
+// Reads one supply input, failing as `StorageFailed` when it cannot be read.
+effect fn readInput(path: &Path, origin: &'static [u8]) -> Bytes
+  ! SupplyError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let read = run Effect.result(FileSystem.readFile(path))
+  return match move read {
+    Result<Bytes, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError unreadable => {
+        drop unreadable
+        return run failure(
+          b"StorageFailed",
+          Path.rawBytes(path),
+          origin,
+          b"Provide an installed, readable input for this supply.",
+          b"",
+        )
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+}
+
+// Reads one supply input through its links and records its target and digest in `files`.
+effect fn recorded(
+  files: &mut List<SupplyFile>,
+  path: &Path,
+  purpose: &'static [u8],
+  origin: &'static [u8],
+) -> Bytes
+  ! SupplyError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  // An SDK's contracts are often links, such as `libSystem.tbd` to `libSystem.B.tbd`.
+  let canonicalPath = run followed(Path.rawBytes(path))
+  let selected = run Path.fromBytes(Bytes.asSlice(&canonicalPath))
+  let bytes = run readInput(&selected, origin)
+  run List<SupplyFile>.append(
+    &mut files.*,
+    SupplyFile {
+      path: move selected,
+      purpose: purpose,
+      origin: origin,
+      digest: digestOf(Bytes.asSlice(&bytes)),
+    },
+  )
+  return move bytes
+}
+
+// `path` with its symbolic links resolved, as the TypeScript resolver's `realPath` does: the
+// portable filesystem follows none, and SDKs and tools are often links. A path the host cannot resolve
+// stays as written, so reading it reports the failure.
+effect fn followed(path: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match move run HostPath.canonicalBytes(path) {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => run Bytes.copy(path)
+  }
+}
+
+/// Fails as `ChangedInput` when any file the supply selected no longer has the bytes resolution
+/// read: a changed input needs a new resolution, never a silently different supply.
+pub effect fn validate(self: &Supply) -> ()
+  ! SupplyError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let listed = List<SupplyFile>.asSlice(&self.files)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    let bytes = run readInput(&listed[at].path, listed[at].origin)
+    let current = digestOf(Bytes.asSlice(&bytes))
+    let expected = listed[at].digest
+    let mut index = usize.ZERO
+    while index < 32 {
+      if current[index] != expected[index] {
+        return run failure(
+          b"ChangedInput",
+          Path.rawBytes(&listed[at].path),
+          listed[at].origin,
+          b"Resolve a new supply snapshot after changing selected inputs.",
+          b"",
+        )
+      }
+      index = index + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return ()
+}
+
+// The SDK the Command Line Tools or Xcode install at their fixed places, the Command Line Tools'
+// first, when one holds an `SDKSettings.json`.
+effect fn installedSdk() -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let candidates = [
+    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+    "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+  ]
+  let mut at = usize.ZERO
+  while at < candidates.length {
+    let mut settings = run Bytes.copy(String.utf8Bytes(candidates[at]))
+    run Bytes.append(&mut settings, b"/SDKSettings.json")
+    if run CommandPath.exists(Bytes.asSlice(&settings), false) {
+      return Option<Bytes>.some(run Bytes.copy(String.utf8Bytes(candidates[at])))
+    }
+    at = at + usize.ONE
+  }
+  return Option<Bytes>.none()
+}
+
+// The first `xcrun` on `searchPath` that is a regular file, else the first one a symbolic link
+// resolves to.
+effect fn located(searchPath: &[u8]) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let candidates = run CommandPath.searchCandidates(searchPath, b"xcrun")
+  let listed = List<Bytes>.asSlice(&candidates)
+  let mut at = usize.ZERO
+  while at < listed.length {
+    if run CommandPath.exists(Bytes.asSlice(&listed[at]), false) {
+      return Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&listed[at])))
+    }
+    at = at + usize.ONE
+  }
+  return run CommandPath.search(searchPath, b"xcrun")
+}
+
+// Runs `xcrun --sdk macosx --show-sdk-path` with `PATH` and, when set, `DEVELOPER_DIR`, and
+// answers the SDK root it prints.
+effect fn discover(developerDirectory: &Option<Bytes>, files: &mut List<SupplyFile>) -> Bytes
+  ! SupplyError | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let searchPath = run HostInput.variableNamed("PATH")
+  let xcrun = match &searchPath {
+    Option<Bytes>.Some { value } => run located(Bytes.asSlice(&value))
+    Option<Bytes>.None => Option<Bytes>.none()
+  }
+  let tool = match move xcrun {
+    Option<Bytes>.Some { value } => move value
+    Option<Bytes>.None => run failure(
+      b"MissingCapability",
+      b"xcrun",
+      b"tool selection",
+      b"Set an absolute path to an installed executable tool.",
+      b"",
+    )
+  }
+  let program = run Path.fromBytes(Bytes.asSlice(&tool))
+  let discoveryTool = run recorded(&mut files.*, &program, b"support", b"SDK discovery tool")
+  drop discoveryTool
+  let mut process = run ChildProcess.request(&program)
+  run ChildProcess.addArgument(&mut process, "--sdk")
+  run ChildProcess.addArgument(&mut process, "macosx")
+  run ChildProcess.addArgument(&mut process, "--show-sdk-path")
+  if let Option<Bytes>.Some { value } = &searchPath {
+    run ChildProcess.setVariableBytes(&mut process, b"PATH", Bytes.asSlice(&value))
+  }
+  if let Option<Bytes>.Some { value } = &developerDirectory.* {
+    run ChildProcess.setVariableBytes(&mut process, b"DEVELOPER_DIR", Bytes.asSlice(&value))
+  }
+  let ran = run Effect.result(ChildProcess.execute(&process))
+  let outcome = match move ran {
+    Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Success { value } => move value
+    Result<ProcessOutcome, ProcessError | OutOfMemoryError>.Failure { error } => match move error {
+      ProcessError failed => {
+        drop failed
+        return run failure(
+          b"QueryFailed",
+          Bytes.asSlice(&tool),
+          b"native SDK discovery",
+          b"Select a runnable compatible tool.",
+          b"",
+        )
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let succeeded = match move ChildProcess.exitCode(&outcome) {
+    Option<i32>.Some { value } => value == 0
+    Option<i32>.None => false
+  }
+  if !succeeded {
+    return run failure(
+      b"QueryFailed",
+      Bytes.asSlice(&tool),
+      b"native SDK discovery",
+      b"Inspect the recorded tool output and correct the selected supply.",
+      ChildProcess.errorBytes(&outcome),
+    )
+  }
+  return run Bytes.copy(trimmed(ChildProcess.outputBytes(&outcome)))
+}
+
+// Validates the macOS SDK at `root`, selected from `origin`: it must state the target's macOS
+// architecture and a version in its `SDKSettings.json`, admit the deployment, and supply that
+// architecture's `libSystem` contract. An unset deployment rises to a newer SDK minimum.
+effect fn sdk(
+  target: &Target,
+  root: &[u8],
+  origin: Bytes,
+  developerDirectory: Option<Bytes>,
+  deployment: &[u8],
+  linker: Option<Path>,
+  files: List<SupplyFile>,
+) -> Supply
+  ! SupplyError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let mut files = move files
+
+  // Apple spells the architectures `arm64` and `x86_64`, in the settings and in the stubs.
+  let mut architecture: &[u8] = b"arm64"
+  let mut stubTarget: &[u8] = b"arm64-macos"
+  let mut correction: &[u8] = b"Select a macOS SDK that supports arm64."
+  if same(Target.architecture(target), b"x86_64") {
+    architecture = b"x86_64"
+    stubTarget = b"x86_64-macos"
+    correction = b"Select a macOS SDK that supports x86_64."
+  }
+  let text = root
+  if text.length == usize.ZERO || text[usize.ZERO] != 47 || same(text, b"/") {
+    return run failure(
+      b"InvalidConfiguration",
+      text,
+      Bytes.asSlice(&origin),
+      b"Select an absolute macOS SDK directory.",
+      b"",
+    )
+  }
+  let canonicalRoot = run followed(text)
+  let directory = run Path.fromBytes(Bytes.asSlice(&canonicalRoot))
+  let metadataPath = run Path.join(&directory, "SDKSettings.json")
+  let metadata = run recorded(&mut files, &metadataPath, b"metadata", b"SDK metadata")
+  let parsed = run Effect.result(Json.parse(Bytes.asSlice(&metadata)))
+  let settings = match move parsed {
+    Result<JsonValue, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<JsonValue, JsonError | OutOfMemoryError>.Failure { error } => match move error {
+      JsonError malformed => {
+        drop malformed
+        return run failure(
+          b"InvalidConfiguration",
+          Path.rawBytes(&metadataPath),
+          Bytes.asSlice(&origin),
+          b"Select an SDK with valid SDKSettings.json.",
+          b"",
+        )
+      }
+      OutOfMemoryError exhausted => {
+        fail move exhausted
+      }
+    }
+  }
+  let version = match move Json.asString(Json.field(&settings, "Version")) {
+    Option<string>.Some { value } => run Bytes.copy(String.utf8Bytes(value))
+    Option<string>.None => Bytes.make()
+  }
+  if !holdsString(Json.fieldAt(macosTable(&settings), "Archs"), architecture)
+    || packedVersion(Bytes.asSlice(&version)).isNone() {
+    return run failure(
+      b"TargetMismatch",
+      Path.rawBytes(&metadataPath),
+      Bytes.asSlice(&origin),
+      correction,
+      b"",
+    )
+  }
+  let mut requested = effectiveDeployment(deployment)
+  let requestedNumber = run deploymentVersion(deployment)
+  let mut maximum = Bytes.asSlice(&version)
+  if let Option<string>.Some { value } = move Json.asString(
+    Json.fieldAt(macosTable(&settings), "MaximumDeploymentTarget"),
+  ) {
+    maximum = String.utf8Bytes(value)
+  }
+  let mut belowMinimum = false
+  if let Option<string>.Some { value } = move Json.asString(
+    Json.fieldAt(macosTable(&settings), "MinimumDeploymentTarget"),
+  ) {
+    let minimum = String.utf8Bytes(value)
+    if let Option<u32>.Some { value: lower } = move packedVersion(minimum) {
+      if requestedNumber < lower && deployment.length == 0 {
+        requested = minimum
+      } else {
+        belowMinimum = requestedNumber < lower
+      }
+    } else {
+      belowMinimum = true
+    }
+  }
+  if belowMinimum || packedVersion(maximum).isNone() || compareVersions(requested, maximum) > 0 {
+    return run failure(
+      b"DeploymentMismatch",
+      requested,
+      Path.rawBytes(&metadataPath),
+      b"Choose an SDK admitting the requested deployment; the compiler will not raise it.",
+      b"",
+    )
+  }
+  let systemPath = run Path.join(&directory, "usr/lib/libSystem.tbd")
+  let system = run recorded(&mut files, &systemPath, b"stub", b"SDK libSystem contract")
+  let contract = Bytes.asSlice(&system)
+  if selectTapiTarget(contract, stubTarget).length == 0
+    || !same(tapiInstallName(contract), b"/usr/lib/libSystem.B.dylib") {
+    return run failure(
+      b"TargetMismatch",
+      Path.rawBytes(&systemPath),
+      b"SDK libSystem contract",
+      b"Supply a macOS libSystem contract for the target's architecture.",
+      b"",
+    )
+  }
+  return Supply {
+    root: move directory,
+    darwin: true,
+    stub: false,
+    support: Option<Path>.none(),
+    linker: move linker,
+    deployment: run Bytes.copy(requested),
+    origin: move origin,
+    developerDirectory: move developerDirectory,
+    version: move version,
+    files: move files,
+  }
+}
+
+// The supply of a macOS link with no SDK: Silk's own libSystem stub, which the link writes. A
+// written deployment must be 11.0.0 or later.
+effect fn stubbed(deployment: &[u8]) -> Supply
+  ! SupplyError | FileError | OutOfMemoryError
+  ? &mut Allocator {
+  drop run deploymentVersion(deployment)
+  let requested = effectiveDeployment(deployment)
+  return Supply {
+    root: run Path.make("/"),
+    darwin: true,
+    stub: true,
+    support: Option<Path>.none(),
+    linker: Option<Path>.none(),
+    // An SDK states its own version; the stub has none, so the link records the deployment.
+    version: run Bytes.copy(requested),
+    deployment: run Bytes.copy(requested),
+    origin: run Bytes.copy(b"Silk libSystem stub"),
+    developerDirectory: Option<Bytes>.none(),
+    files: List<SupplyFile>.make(),
+  }
+}
+
+// Records the explicit linker, which must be an installed file, and returns its path as written.
+// The digest is of the file its links lead to, but Clang runs the written path: lld picks its
+// flavor from the name it is run by, so `ld64.lld` linking to `lld` must stay `ld64.lld`.
+effect fn explicitLinker(linker: &Path, files: &mut List<SupplyFile>) -> Path
+  ! SupplyError | FileError | OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  let resolved = run followed(Path.rawBytes(linker))
+  if !run CommandPath.exists(Bytes.asSlice(&resolved), false) {
+    return run failure(
+      b"MissingCapability",
+      Path.rawBytes(linker),
+      b"tool selection",
+      b"Set an absolute path to an installed executable tool.",
+      b"",
+    )
+  }
+  let bytes = run recorded(&mut files.*, linker, b"linker", b"selected tool")
+  drop bytes
+  return run Path.fromBytes(Path.rawBytes(linker))
+}
+
+/// Resolves the platform supply a link for `target` on `host` consumes, with the profile's `libc`
+/// and `deployment` (empty for the default 12.0, or the macOS SDK's minimum when that is
+/// later): `None` when the link needs none.
+///
+/// A managed request is refused. An explicit request must name `target`; it supplies the macOS
+/// SDK, or the GNU/Linux sysroot and its compiler-support installation, and its linker. Otherwise
+/// a macOS SDK is `SDKROOT` when set, which must be valid and never falls back, else what `xcrun
+/// --sdk macosx --show-sdk-path` reports with `DEVELOPER_DIR` forwarded, on a macOS host only; a
+/// GNU/Linux target keeps the selected compiler's own sysroot. An automatic request for macOS
+/// whose link declares no inputs (`libraries` false) resolves to Silk's own libSystem stub on any
+/// host, as a GNU/Linux link uses Silk's glibc stubs, so a Mac links the same bytes another host
+/// does; so does one with inputs on another host. On a Mac a link with inputs needs the SDK: when
+/// `xcrun` is missing or cannot answer, the SDK the Command Line Tools or Xcode keep at their fixed
+/// places serves, else the refusal says how to install one. The stub deploys to 12.0 when the
+/// profile names no deployment.
+pub effect fn resolve(
+  target: &Target,
+  host: &Target,
+  libc: &[u8],
+  deployment: &[u8],
+  libraries: bool,
+  request: &Request,
+) -> Option<Supply>
+  ! SupplyError | FileError | HostInputError | OutOfMemoryError
+  ? &mut HostInput | &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let darwin = same(Target.operatingSystem(target), b"darwin")
+  match &request.* {
+    Request.Explicit { target: named, root, linker, origin, support } => {
+      if !same(Bytes.asSlice(&named), Target.name(target)) {
+        let mut correction = run Bytes.copy(b"Provide an explicit supply for ")
+        run Bytes.append(&mut correction, Target.name(target))
+        run Bytes.append(&mut correction, b".")
+        return run failure(
+          b"TargetMismatch",
+          Bytes.asSlice(&named),
+          Bytes.asSlice(&origin),
+          Bytes.asSlice(&correction),
+          b"",
+        )
+      }
+      let mut files = List<SupplyFile>.make()
+      let selectedLinker = run explicitLinker(&linker, &mut files)
+      if darwin {
+        return Option<Supply>.some(
+          run sdk(
+            target,
+            Path.rawBytes(&root),
+            run Bytes.copy(Bytes.asSlice(&origin)),
+            Option<Bytes>.none(),
+            deployment,
+            Option<Path>.some(move selectedLinker),
+            move files,
+          ),
+        )
+      }
+      let installations = List<Installation>.asSlice(&support)
+      let mut selectedSupport = Option<Path>.none()
+      let mut at = usize.ZERO
+      while at < installations.length {
+        if !same(Bytes.asSlice(&installations[at].target), Target.name(target)) {
+          let mut correction = run Bytes.copy(b"Declare support for ")
+          run Bytes.append(&mut correction, Target.name(target))
+          run Bytes.append(&mut correction, b".")
+          return run failure(
+            b"TargetMismatch",
+            Path.rawBytes(&installations[at].root),
+            Bytes.asSlice(&installations[at].origin),
+            Bytes.asSlice(&correction),
+            b"",
+          )
+        }
+        if let Option<Path>.None = &selectedSupport {
+          selectedSupport = Option<Path>.some(
+            run Path.fromBytes(Path.rawBytes(&installations[at].root)),
+          )
+        }
+        at = at + usize.ONE
+      }
+      return Option<Supply>.some(
+        Supply {
+          root: run Path.fromBytes(Path.rawBytes(&root)),
+          darwin: false,
+          stub: false,
+          support: move selectedSupport,
+          linker: Option<Path>.some(move selectedLinker),
+          deployment: Bytes.make(),
+          origin: run Bytes.copy(Bytes.asSlice(&origin)),
+          developerDirectory: Option<Bytes>.none(),
+          version: Bytes.make(),
+          files: move files,
+        },
+      )
+    }
+    Request.Builtin => {
+      if darwin && !same(libc, b"none") {
+        return Option<Supply>.some(run stubbed(deployment))
+      }
+      return Option<Supply>.none()
+    }
+    Request.Automatic => {}
+  }
+  if !darwin || same(libc, b"none") {
+    return Option<Supply>.none()
+  }
+  let mut origin = run Bytes.copy(b"SDKROOT")
+  let mut developerDirectory = Option<Bytes>.none()
+  let mut files = List<SupplyFile>.make()
+  let mut root = Bytes.make()
+  if let Option<Bytes>.Some { value } = move run HostInput.variableNamed("SDKROOT") {
+    root = move value
+  } else {
+    // One macOS SDK serves every Darwin architecture, so a Mac discovers it for an Intel or Apple
+    // silicon target alike, when a declared link input needs the SDK's other libraries or headers;
+    // another host has no `xcrun` to ask. An automatic request otherwise links against Silk's own
+    // libSystem stub, as does a Mac without developer tools.
+    if !same(Target.operatingSystem(host), b"darwin") || !libraries {
+      return Option<Supply>.some(run stubbed(deployment))
+    }
+    origin = run Bytes.copy(b"SDK discovery")
+    developerDirectory = run HostInput.variableNamed("DEVELOPER_DIR")
+    let searched = run Effect.result(discover(&developerDirectory, &mut files))
+    root = match move searched {
+      Result<Bytes, SupplyError | FileError | HostInputError | OutOfMemoryError>.Success {
+        value
+      } => move value
+      Result<Bytes, SupplyError | FileError | HostInputError | OutOfMemoryError>.Failure {
+        error
+      } => match move error {
+        SupplyError refused => {
+          // Without developer tools, `/usr/bin/xcrun` only offers to install them; an SDK the
+          // Command Line Tools or Xcode put at their fixed places serves the link all the same.
+          if let Option<Bytes>.Some { value: installed } = move run installedSdk() {
+            drop refused
+            origin = run Bytes.copy(b"installed SDK")
+            move installed
+          } else {
+            fail SupplyError {
+              code: refused.code,
+              subject: move refused.subject,
+              origin: move refused.origin,
+              correction: run Bytes.copy(
+                b"This build's native link inputs (C sources or libraries) need the macOS SDK. Install the Command Line Tools with `xcode-select --install`, or set SDKROOT to an SDK directory.",
+              ),
+              detail: move refused.detail,
+            }
+          }
+        }
+        FileError unreadable => {
+          fail move unreadable
+        }
+        HostInputError unavailable => {
+          fail move unavailable
+        }
+        OutOfMemoryError exhausted => {
+          fail move exhausted
+        }
+      }
+    }
+  }
+  return Option<Supply>.some(
+    run sdk(
+      target,
+      Bytes.asSlice(&root),
+      move origin,
+      move developerDirectory,
+      deployment,
+      Option<Path>.none(),
+      move files,
+    ),
+  )
+}

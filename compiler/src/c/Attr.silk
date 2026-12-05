@@ -1,0 +1,1138 @@
+//! C23 `[[ ... ]]` attribute parser (`AT-1`–`AT-8`) plus GNU `__attribute__((...))` and
+//! `__extension__` parsing needed by real platform headers.
+//!
+//! Handles:
+//! - Standard C23 attributes (`AT-2`–`AT-7`): `deprecated`, `fallthrough`, `maybe_unused`,
+//!   `nodiscard`, `noreturn`, `_Noreturn`, `unsequenced`, `reproducible`, including their
+//!   double-underscore spellings (`__deprecated__`, `___Noreturn__`, etc.) and optional string
+//!   reason arguments for `deprecated("reason")` / `nodiscard("reason")`.
+//! - Prefixed attributes (`AT-1`): `prefix::name` (e.g. `gnu::packed`, `gnu::aligned(16)`,
+//!   `gnu::visibility("hidden")`, `vendor::custom(...)`) with balanced `( ... )` token sequences
+//!   (handling nested `()`, `[]`, `{}`).
+//! - Unknown attributes (`AT-8`): cleanly parses balanced arguments and emits a warning
+//!   (`AttrDiagKind.UnknownAttribute`) without failing compilation.
+//! - Empty attribute clauses (`[[]]`, `[[,]]`) and consecutive sequences (`[[a]] [[b]]`).
+//! - GNU `__attribute__((...))` (recognizing `packed`, `aligned(N)`, `deprecated`, `unused`,
+//!   `warn_unused_result`, `noreturn`, `visibility("...")`, `fallthrough`, and cleanly skipping
+//!   balanced arguments for all other platform attributes such as `format`/`availability`/
+//!   `nonnull`/`always_inline`) and `__extension__`.
+
+import c.Ident as Ident { IdentTable }
+import c.Literal { Keyword }
+import c.Loc { LineCol, Loc as SourceLoc }
+import c.MacroTable { ChunkPool }
+import c.Embed { EmbedPool }
+import c.PragmaState { Visibility }
+import c.Token as Tok
+import c.TokenStream { CToken, CTokenKind, TokenStream }
+import semantic.CTarget { CTarget }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Diagnostic kind produced while parsing C23 or GNU attributes.
+pub enum AttrDiagKind {
+  /// Unknown standard or vendor attribute (`AT-8`, warning).
+  UnknownAttribute,
+  /// Invalid argument clause for a recognized attribute (error).
+  InvalidAttrArgs,
+  /// Malformed attribute syntax such as missing `]]` or `))` (error).
+  MalformedAttrSyntax,
+  /// C23 `[[_Noreturn]]` is deprecated in favor of `[[noreturn]]` (`AT-6`, warning).
+  DeprecatedUnderscoreNoreturn,
+  /// Invalid visibility argument string (error).
+  InvalidVisibilityArg,
+  /// Invalid or non-power-of-two alignment argument (error).
+  InvalidAlignArg,
+}
+
+/// One diagnostic recorded while parsing attributes.
+pub struct AttrDiag {
+  pub kind: AttrDiagKind,
+  pub isError: bool,
+  pub loc: SourceLoc,
+  pub lineCol: LineCol,
+  pub endLine: u32,
+  pub endCol: u32,
+}
+
+impl Copy for AttrDiag {}
+
+/// Aggregated semantic flags and diagnostics parsed from one or more attribute specifier sequences.
+pub struct AttrSet {
+  pub isDeprecated: bool,
+  pub hasDeprecatedReason: bool,
+  pub deprecatedReason: Bytes,
+  pub isFallthrough: bool,
+  pub isMaybeUnused: bool,
+  pub isNodiscard: bool,
+  pub hasNodiscardReason: bool,
+  pub nodiscardReason: Bytes,
+  pub isNoreturn: bool,
+  pub noreturnLoc: SourceLoc,
+  pub noreturnLineCol: LineCol,
+  pub noreturnEndLine: u32,
+  pub noreturnEndCol: u32,
+  pub isUnsequenced: bool,
+  pub isReproducible: bool,
+  pub isPacked: bool,
+  pub hasExplicitAlign: bool,
+  pub explicitAlign: u32,
+  pub hasAlignedDefault: bool,
+  pub hasVisibility: bool,
+  pub visibility: Visibility,
+  pub isReturnsTwice: bool,
+  pub isGnuInline: bool,
+  pub isAlwaysInline: bool,
+  pub isNoInline: bool,
+  pub isCold: bool,
+  pub isTransparentUnion: bool,
+  pub isWeak: bool,
+  pub hasAlias: bool,
+  pub aliasTarget: Bytes,
+  pub hasGnuExtension: bool,
+  pub parsedCount: u32,
+  pub unknownCount: u32,
+  pub diags: List<AttrDiag>,
+}
+
+impl AttrSet {
+  pub fn make() -> AttrSet {
+    return AttrSet {
+      isDeprecated: false,
+      hasDeprecatedReason: false,
+      deprecatedReason: Bytes.make(),
+      isFallthrough: false,
+      isMaybeUnused: false,
+      isNodiscard: false,
+      hasNodiscardReason: false,
+      nodiscardReason: Bytes.make(),
+      isNoreturn: false,
+      noreturnLoc: SourceLoc { chunkInstance: 0, tokenIndex: 0 },
+      noreturnLineCol: LineCol { line: 1, col: 1 },
+      noreturnEndLine: 1,
+      noreturnEndCol: 2,
+      isUnsequenced: false,
+      isReproducible: false,
+      isPacked: false,
+      hasExplicitAlign: false,
+      explicitAlign: 0,
+      hasAlignedDefault: false,
+      hasVisibility: false,
+      visibility: Visibility.Default,
+      isReturnsTwice: false,
+      isGnuInline: false,
+      isAlwaysInline: false,
+      isNoInline: false,
+      isCold: false,
+      isTransparentUnion: false,
+      isWeak: false,
+      hasAlias: false,
+      aliasTarget: Bytes.make(),
+      hasGnuExtension: false,
+      parsedCount: 0,
+      unknownCount: 0,
+      diags: List<AttrDiag>.make(),
+    }
+  }
+
+  pub fn hasErrors(self: &Self) -> bool {
+    let s = List<AttrDiag>.asSlice(&self.diags)
+    let mut i = usize.ZERO
+    while i < s.length {
+      if s[i].isError {
+        return true
+      }
+      i = i + usize.ONE
+    }
+    return false
+  }
+
+  effect fn recordDiag(
+    self: &mut Self,
+    kind: AttrDiagKind,
+    isError: bool,
+    loc: SourceLoc,
+    lc: LineCol,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run AttrSet.recordDiagSpan(&mut self.*, kind, isError, loc, lc, lc.line, lc.col + 1)
+  }
+
+  effect fn recordDiagSpan(
+    self: &mut Self,
+    kind: AttrDiagKind,
+    isError: bool,
+    loc: SourceLoc,
+    lc: LineCol,
+    endLine: u32,
+    endCol: u32,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    run List<AttrDiag>.append(
+      &mut self.diags,
+      AttrDiag {
+        kind: kind,
+        isError: isError,
+        loc: loc,
+        lineCol: lc,
+        endLine: endLine,
+        endCol: endCol,
+      },
+    )
+    return ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Internal name-normalization & token helpers
+// ---------------------------------------------------------------------------
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+/// Strips surrounding `__...__` from an attribute name or prefix (e.g. `__deprecated__` ->
+/// `deprecated`, `___Noreturn__` -> `_Noreturn`) per ISO C23 6.7.12.1p2 and GNU attribute rules.
+fn stripUnderscores<'a>(name: &'a [u8]) -> &'a [u8] {
+  if name.length >= 4
+    && name[0] == 95
+    && name[usize.ONE] == 95
+    && name[name.length - 2] == 95
+    && name[name.length - usize.ONE] == 95 {
+    return Slice.view<u8>(name, 2, name.length - 4)
+  }
+  return name
+}
+
+fn isNameToken(tok: CToken) -> bool {
+  return (tok.kind == CTokenKind.Ident || tok.kind == CTokenKind.Keyword)
+    && tok.ident != Ident.NONE
+}
+
+fn isPunct(tok: CToken, p: u8) -> bool {
+  return tok.kind == CTokenKind.Punct && tok.punct == p
+}
+
+fn isPowerOfTwoU64(v: u64) -> bool {
+  return v > 0 && u64.bitAnd(v, v - 1) == 0
+}
+
+fn parseVisibilityBytes(bytes: &[u8]) -> Option<Visibility> {
+  if sameBytes(bytes, b"default") {
+    return Option<Visibility>.some(Visibility.Default)
+  }
+  if sameBytes(bytes, b"hidden") {
+    return Option<Visibility>.some(Visibility.Hidden)
+  }
+  if sameBytes(bytes, b"internal") {
+    return Option<Visibility>.some(Visibility.Internal)
+  }
+  if sameBytes(bytes, b"protected") {
+    return Option<Visibility>.some(Visibility.Protected)
+  }
+  return Option<Visibility>.none()
+}
+
+/// Extracts UTF-8 / plain string content without the trailing NUL byte from a `StringLit` token.
+fn stringLiteralContent<'a>(stream: &'a TokenStream, tok: CToken) -> &'a [u8] {
+  let raw = TokenStream.tokenData(stream, tok)
+  let w = u32.toUsize(tok.stringUnitWidth)
+  if w > usize.ZERO && raw.length >= w {
+    return Slice.view<u8>(raw, usize.ZERO, raw.length - w)
+  }
+  return raw
+}
+
+struct ParenSkipResult {
+  balanced: bool,
+  endLine: u32,
+  endCol: u32,
+}
+
+impl Copy for ParenSkipResult {}
+
+/// Skips a balanced `( ... )` argument token sequence starting AFTER the opening `(` has been
+/// consumed, matching nested `()`, `[]`, and `{}` iteratively.
+effect fn skipBalancedParensSpan(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  startLc: LineCol,
+) -> ParenSkipResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut parenDepth: u32 = 1
+  let mut bracketDepth: u32 = 0
+  let mut braceDepth: u32 = 0
+  let mut lastEndLine = startLc.line
+  let mut lastEndCol = startLc.col + 1
+  let prevSuppress = stream.suppressLiteralDiags
+  stream.suppressLiteralDiags = true
+  while true {
+    let tok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    if tok.kind == CTokenKind.Eof {
+      stream.suppressLiteralDiags = prevSuppress
+      return ParenSkipResult { balanced: false, endLine: lastEndLine, endCol: lastEndCol }
+    }
+    lastEndLine = tok.endLine
+    lastEndCol = tok.endCol
+    if tok.kind == CTokenKind.Punct {
+      if tok.punct == Tok.TK_LPAREN {
+        parenDepth = parenDepth + 1
+      } else if tok.punct == Tok.TK_RPAREN {
+        parenDepth = parenDepth - 1
+        if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+          stream.suppressLiteralDiags = prevSuppress
+          return ParenSkipResult { balanced: true, endLine: lastEndLine, endCol: lastEndCol }
+        }
+        if parenDepth == 0 {
+          stream.suppressLiteralDiags = prevSuppress
+          return ParenSkipResult { balanced: false, endLine: lastEndLine, endCol: lastEndCol }
+        }
+      } else if tok.punct == Tok.TK_LBRACKET {
+        bracketDepth = bracketDepth + 1
+      } else if tok.punct == Tok.TK_RBRACKET {
+        if bracketDepth > 0 {
+          bracketDepth = bracketDepth - 1
+        }
+      } else if tok.punct == Tok.TK_LBRACE {
+        braceDepth = braceDepth + 1
+      } else if tok.punct == Tok.TK_RBRACE {
+        if braceDepth > 0 {
+          braceDepth = braceDepth - 1
+        }
+      }
+    }
+  }
+  stream.suppressLiteralDiags = prevSuppress
+  return ParenSkipResult { balanced: false, endLine: lastEndLine, endCol: lastEndCol }
+}
+
+effect fn skipBalancedParens(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let res = run skipBalancedParensSpan(
+    &mut stream.*,
+    chunkPool,
+    embedPool,
+    idents,
+    target,
+    LineCol { line: 1, col: 1 },
+  )
+  return res.balanced
+}
+
+/// Parses an optional single-string argument clause `( "reason" )` (after `(` is verified present)
+/// for `deprecated` / `nodiscard`. Returns `Some(Bytes)` on valid string, `None` on invalid args.
+effect fn parseOptionalStringArg(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+  attrLoc: SourceLoc,
+  attrLc: LineCol,
+) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  // Consume `(`.
+  drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+  let arg = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if arg.kind != CTokenKind.StringLit {
+    run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.InvalidAttrArgs, true, attrLoc, attrLc)
+    let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    return Option<Bytes>.none()
+  }
+  let strTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+  let copied = run Bytes.copy(stringLiteralContent(&stream.*, strTok))
+  let close = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if !isPunct(close, Tok.TK_RPAREN) {
+    run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.InvalidAttrArgs, true, attrLoc, attrLc)
+    let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    return Option<Bytes>.none()
+  }
+  drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+  return Option<Bytes>.some(move copied)
+}
+
+/// Parses GNU/vendor `aligned` / `aligned(N)` argument clause (when `(` may or may not follow).
+effect fn parseAlignedAttr(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+  attrLoc: SourceLoc,
+  attrLc: LineCol,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let next = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if !isPunct(next, Tok.TK_LPAREN) {
+    attrs.hasAlignedDefault = true
+    return ()
+  }
+  drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+  let arg = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if arg.kind == CTokenKind.IntConst {
+    let intTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    let close = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(close, Tok.TK_RPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let v = intTok.intVal.value
+      if isPowerOfTwoU64(v) && v <= 0x10000000 {
+        let align = u64.toU32(v)
+        if !attrs.hasExplicitAlign || align > attrs.explicitAlign {
+          attrs.hasExplicitAlign = true
+          attrs.explicitAlign = align
+        }
+      } else {
+        run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.InvalidAlignArg, true, attrLoc, attrLc)
+      }
+      return ()
+    }
+  }
+  // Complex constant expression or invalid syntax inside `aligned(...)` — skip balanced parens.
+  let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+  run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.InvalidAlignArg, true, attrLoc, attrLc)
+  return ()
+}
+
+/// Parses `visibility("default"|"hidden"|"internal"|"protected")`.
+effect fn parseVisibilityAttr(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+  attrLoc: SourceLoc,
+  attrLc: LineCol,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let next = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if !isPunct(next, Tok.TK_LPAREN) {
+    run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.InvalidVisibilityArg, true, attrLoc, attrLc)
+    return ()
+  }
+  match run parseOptionalStringArg(&mut stream.*, chunkPool, embedPool, idents, target, &mut attrs.*, attrLoc, attrLc) {
+    Option.Some { value } => {
+      match parseVisibilityBytes(Bytes.asSlice(&value)) {
+        Option.Some { value: vis } => {
+          attrs.hasVisibility = true
+          attrs.visibility = vis
+        }
+        Option.None => {
+          run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.InvalidVisibilityArg, true, attrLoc, attrLc)
+        }
+      }
+    }
+    Option.None => {}
+  }
+  return ()
+}
+
+/// Parses a single GNU attribute (used both inside `__attribute__((...))` and `[[gnu::...]]`).
+effect fn applyGnuAttribute(
+  rawName: &[u8],
+  loc: SourceLoc,
+  lc: LineCol,
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let name = stripUnderscores(rawName)
+  if sameBytes(name, b"packed") {
+    attrs.isPacked = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"aligned") {
+    run parseAlignedAttr(&mut stream.*, chunkPool, embedPool, idents, target, &mut attrs.*, loc, lc)
+    return ()
+  }
+  if sameBytes(name, b"deprecated") {
+    attrs.isDeprecated = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      // GNU/Clang `deprecated("msg")` or 2-arg `deprecated("msg", "replacement")`.
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let arg = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+      if arg.kind == CTokenKind.StringLit {
+        let strTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+        attrs.hasDeprecatedReason = true
+        attrs.deprecatedReason = run Bytes.copy(stringLiteralContent(&stream.*, strTok))
+        let sep = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+        if isPunct(sep, Tok.TK_COMMA) {
+          drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          let rep = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+          if rep.kind == CTokenKind.StringLit {
+            drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          }
+        }
+        let close = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+        if isPunct(close, Tok.TK_RPAREN) {
+          drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+        } else {
+          let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+        }
+      } else {
+        let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+      }
+    }
+    return ()
+  }
+  if sameBytes(name, b"returns_twice") {
+    attrs.isReturnsTwice = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"transparent_union") {
+    attrs.isTransparentUnion = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"weak") {
+    attrs.isWeak = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"gnu_inline") {
+    attrs.isGnuInline = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"always_inline") {
+    attrs.isAlwaysInline = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"noinline") {
+    attrs.isNoInline = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"cold") {
+    attrs.isCold = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"alias") {
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      match run parseOptionalStringArg(&mut stream.*, chunkPool, embedPool, idents, target, &mut attrs.*, loc, lc) {
+        Option.Some { value } => {
+          attrs.hasAlias = true
+          attrs.aliasTarget = move value
+        }
+        Option.None => {}
+      }
+    }
+    return ()
+  }
+  if sameBytes(name, b"unused") {
+    attrs.isMaybeUnused = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"warn_unused_result") {
+    attrs.isNodiscard = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"noreturn") {
+    attrs.isNoreturn = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"fallthrough") {
+    attrs.isFallthrough = true
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(p, Tok.TK_LPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    }
+    return ()
+  }
+  if sameBytes(name, b"visibility") {
+    run parseVisibilityAttr(&mut stream.*, chunkPool, embedPool, idents, target, &mut attrs.*, loc, lc)
+    return ()
+  }
+
+  // All other platform/GNU attributes (`format`, `availability`, `nonnull`, `weak`, `const`, `pure`, `malloc`, `section`, `used`, etc.): cleanly skip any
+  // balanced `( ... )` argument list without emitting false errors.
+  let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if isPunct(p, Tok.TK_LPAREN) {
+    drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    if !(run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)) {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, loc, lc)
+    }
+  }
+  return ()
+}
+
+/// Parses one C23 `[[ ... ]]` attribute specifier (after confirming `peekIsDoubleLBracket`).
+effect fn parseC23AttributeSpecifier(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  // Consume `[` and `[`.
+  let lb1 = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+  drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+
+  while true {
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if p.kind == CTokenKind.Eof {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, lb1.loc, lb1.lineCol)
+      return ()
+    }
+    if isPunct(p, Tok.TK_RBRACKET) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let rb2 = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+      if isPunct(rb2, Tok.TK_RBRACKET) {
+        drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      } else {
+        run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, rb2.loc, rb2.lineCol)
+      }
+      return ()
+    }
+    if isPunct(p, Tok.TK_COMMA) {
+      // Empty attribute clause permitted by ISO C23 6.7.12.1.
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      continue
+    }
+    if !isNameToken(p) {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, p.loc, p.lineCol)
+      // Recover until `,` or `]`.
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      continue
+    }
+
+    let firstTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    attrs.parsedCount = attrs.parsedCount + 1
+
+    // Check for `prefix::name` (`AT-1`).
+    let afterFirst = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(afterFirst, Tok.TK_COLON_COLON) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let secondTok = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+      if !isNameToken(secondTok) {
+        run AttrSet.recordDiag(
+          &mut attrs.*,
+          AttrDiagKind.MalformedAttrSyntax,
+          true,
+          secondTok.loc,
+          secondTok.lineCol,
+        )
+        continue
+      }
+      let nameTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let prefRaw = IdentTable.spelling(idents, firstTok.ident)
+      let nameRaw = IdentTable.spelling(idents, nameTok.ident)
+      let pref = stripUnderscores(prefRaw)
+      if sameBytes(pref, b"gnu") {
+        run applyGnuAttribute(
+          nameRaw,
+          firstTok.loc,
+          firstTok.lineCol,
+          &mut stream.*,
+          chunkPool,
+          embedPool,
+          idents,
+          target,
+          &mut attrs.*,
+        )
+      } else {
+        // Vendor/unknown prefixed attribute (`AT-8`): parse balanced args and warn.
+        attrs.unknownCount = attrs.unknownCount + 1
+        let argOpen = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+        if isPunct(argOpen, Tok.TK_LPAREN) {
+          drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          if !(run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)) {
+            run AttrSet.recordDiag(
+              &mut attrs.*,
+              AttrDiagKind.MalformedAttrSyntax,
+              true,
+              firstTok.loc,
+              firstTok.lineCol,
+            )
+            return ()
+          }
+        }
+        run AttrSet.recordDiag(
+          &mut attrs.*,
+          AttrDiagKind.UnknownAttribute,
+          false,
+          firstTok.loc,
+          firstTok.lineCol,
+        )
+      }
+    } else {
+      // Unprefixed standard C23 attribute (`AT-2`–`AT-7`) or unknown (`AT-8`).
+      let rawName = IdentTable.spelling(idents, firstTok.ident)
+      let norm = stripUnderscores(rawName)
+      let hasArgs = isPunct(afterFirst, Tok.TK_LPAREN)
+
+      if sameBytes(norm, b"deprecated") {
+        attrs.isDeprecated = true
+        if hasArgs {
+          match run parseOptionalStringArg(
+            &mut stream.*,
+            chunkPool,
+            embedPool,
+            idents,
+            target,
+            &mut attrs.*,
+            firstTok.loc,
+            firstTok.lineCol,
+          ) {
+            Option.Some { value } => {
+              attrs.hasDeprecatedReason = true
+              attrs.deprecatedReason = move value
+            }
+            Option.None => {}
+          }
+        }
+      } else if sameBytes(norm, b"nodiscard") {
+        attrs.isNodiscard = true
+        if hasArgs {
+          match run parseOptionalStringArg(
+            &mut stream.*,
+            chunkPool,
+            embedPool,
+            idents,
+            target,
+            &mut attrs.*,
+            firstTok.loc,
+            firstTok.lineCol,
+          ) {
+            Option.Some { value } => {
+              attrs.hasNodiscardReason = true
+              attrs.nodiscardReason = move value
+            }
+            Option.None => {}
+          }
+        }
+      } else if sameBytes(norm, b"fallthrough") {
+        attrs.isFallthrough = true
+        if hasArgs {
+          let lp = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          let sk = run skipBalancedParensSpan(&mut stream.*, chunkPool, embedPool, idents, target, lp.lineCol)
+          run AttrSet.recordDiagSpan(
+            &mut attrs.*,
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol,
+          )
+        }
+      } else if sameBytes(norm, b"maybe_unused") {
+        attrs.isMaybeUnused = true
+        if hasArgs {
+          let lp = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          let sk = run skipBalancedParensSpan(&mut stream.*, chunkPool, embedPool, idents, target, lp.lineCol)
+          run AttrSet.recordDiagSpan(
+            &mut attrs.*,
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol,
+          )
+        }
+      } else if sameBytes(norm, b"noreturn") || sameBytes(norm, b"_Noreturn") {
+        attrs.isNoreturn = true
+        attrs.noreturnLoc = firstTok.loc
+        attrs.noreturnLineCol = firstTok.lineCol
+        attrs.noreturnEndLine = firstTok.endLine
+        attrs.noreturnEndCol = firstTok.endCol
+        if sameBytes(norm, b"_Noreturn") {
+          run AttrSet.recordDiagSpan(
+            &mut attrs.*,
+            AttrDiagKind.DeprecatedUnderscoreNoreturn,
+            false,
+            firstTok.loc,
+            firstTok.lineCol,
+            firstTok.endLine,
+            firstTok.endCol,
+          )
+        }
+        if hasArgs {
+          let lp = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          let sk = run skipBalancedParensSpan(&mut stream.*, chunkPool, embedPool, idents, target, lp.lineCol)
+          run AttrSet.recordDiagSpan(
+            &mut attrs.*,
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol,
+          )
+        }
+      } else if sameBytes(norm, b"unsequenced") {
+        attrs.isUnsequenced = true
+        if hasArgs {
+          let lp = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          let sk = run skipBalancedParensSpan(&mut stream.*, chunkPool, embedPool, idents, target, lp.lineCol)
+          run AttrSet.recordDiagSpan(
+            &mut attrs.*,
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol,
+          )
+        }
+      } else if sameBytes(norm, b"reproducible") {
+        attrs.isReproducible = true
+        if hasArgs {
+          let lp = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          let sk = run skipBalancedParensSpan(&mut stream.*, chunkPool, embedPool, idents, target, lp.lineCol)
+          run AttrSet.recordDiagSpan(
+            &mut attrs.*,
+            AttrDiagKind.InvalidAttrArgs,
+            true,
+            lp.loc,
+            lp.lineCol,
+            sk.endLine,
+            sk.endCol,
+          )
+        }
+      } else {
+        // Unknown standard attribute (`AT-8`): skip balanced args and warn.
+        attrs.unknownCount = attrs.unknownCount + 1
+        if hasArgs {
+          drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          if !(run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)) {
+            run AttrSet.recordDiag(
+              &mut attrs.*,
+              AttrDiagKind.MalformedAttrSyntax,
+              true,
+              firstTok.loc,
+              firstTok.lineCol,
+            )
+            return ()
+          }
+        }
+        run AttrSet.recordDiag(
+          &mut attrs.*,
+          AttrDiagKind.UnknownAttribute,
+          false,
+          firstTok.loc,
+          firstTok.lineCol,
+        )
+      }
+    }
+
+    // After one attribute: expect `,` or `]]`.
+    let sep = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(sep, Tok.TK_COMMA) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    } else if !isPunct(sep, Tok.TK_RBRACKET) {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, sep.loc, sep.lineCol)
+    }
+  }
+  return ()
+}
+
+/// Parses one GNU `__attribute__(( ... ))` specifier (after consuming `__attribute__`).
+effect fn parseGnuAttributeSpecifier(
+  kwLoc: SourceLoc,
+  kwLc: LineCol,
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let lp1 = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if !isPunct(lp1, Tok.TK_LPAREN) {
+    run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, kwLoc, kwLc)
+    return ()
+  }
+  drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+
+  let lp2 = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if !isPunct(lp2, Tok.TK_LPAREN) {
+    run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, lp2.loc, lp2.lineCol)
+    let _ok = run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)
+    return ()
+  }
+  drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+
+  while true {
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if p.kind == CTokenKind.Eof {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, kwLoc, kwLc)
+      return ()
+    }
+    if isPunct(p, Tok.TK_RPAREN) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      let rp2 = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+      if isPunct(rp2, Tok.TK_RPAREN) {
+        drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      } else {
+        run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, rp2.loc, rp2.lineCol)
+      }
+      return ()
+    }
+    if isPunct(p, Tok.TK_COMMA) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      continue
+    }
+    if !isNameToken(p) {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, p.loc, p.lineCol)
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      continue
+    }
+
+    let nameTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    attrs.parsedCount = attrs.parsedCount + 1
+    let rawName = IdentTable.spelling(idents, nameTok.ident)
+    run applyGnuAttribute(
+      rawName,
+      nameTok.loc,
+      nameTok.lineCol,
+      &mut stream.*,
+      chunkPool,
+      embedPool,
+      idents,
+      target,
+      &mut attrs.*,
+    )
+
+    let sep = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if isPunct(sep, Tok.TK_COMMA) {
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+    } else if !isPunct(sep, Tok.TK_RPAREN) {
+      run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, sep.loc, sep.lineCol)
+    }
+  }
+  return ()
+}
+
+fn isNullabilityOrCallConv(sp: &[u8]) -> bool {
+  return sameBytes(sp, b"_Nonnull")
+    || sameBytes(sp, b"_Nullable")
+    || sameBytes(sp, b"_Null_unspecified")
+    || sameBytes(sp, b"_Nullable_result")
+    || sameBytes(sp, b"__nonnull")
+    || sameBytes(sp, b"__nullable")
+    || sameBytes(sp, b"__null_unspecified")
+    || sameBytes(sp, b"__cdecl")
+    || sameBytes(sp, b"__stdcall")
+    || sameBytes(sp, b"__fastcall")
+    || sameBytes(sp, b"__thiscall")
+    || sameBytes(sp, b"__vectorcall")
+    || sameBytes(sp, b"__w64")
+    || sameBytes(sp, b"__unaligned")
+}
+
+fn isParenExtensionAttr(sp: &[u8]) -> bool {
+  return sameBytes(sp, b"__declspec") || sameBytes(sp, b"__ptrauth")
+}
+
+/// Returns `true` if the current stream position begins a C23 `[[...]]` attribute specifier, GNU
+/// `__attribute__((...))`, `__extension__`, `__declspec(...)`, `__ptrauth(...)`, Apple nullability
+/// qualifier, or MSVC calling convention specifier.
+pub effect fn startsAttrSpecifier(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if TokenStream.peekIsDoubleLBracket(&stream.*, chunkPool) {
+    return true
+  }
+  let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+  if p.kind == CTokenKind.Keyword
+    && (p.keyword == Keyword.Attribute || p.keyword == Keyword.Extension) {
+    return true
+  }
+  if p.kind == CTokenKind.Ident && p.ident != Ident.NONE {
+    let sp = IdentTable.spelling(idents, p.ident)
+    if isNullabilityOrCallConv(sp) || isParenExtensionAttr(sp) {
+      return true
+    }
+  }
+  return false
+}
+
+/// Parses zero or more consecutive C23 `[[...]]`, GNU `__attribute__((...))`, `__extension__`,
+/// `__declspec(...)`, `__ptrauth(...)`, Apple nullability, and MSVC calling-convention specifiers
+/// into `attrs`. Returns `true` if at least one specifier was consumed.
+pub effect fn parseAttrSpecSeqInto(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+  attrs: &mut AttrSet,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut any = false
+  while true {
+    if TokenStream.peekIsDoubleLBracket(&stream.*, chunkPool) {
+      any = true
+      run parseC23AttributeSpecifier(&mut stream.*, chunkPool, embedPool, idents, target, &mut attrs.*)
+      continue
+    }
+    let p = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+    if p.kind == CTokenKind.Keyword && p.keyword == Keyword.Attribute {
+      any = true
+      let kw = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      run parseGnuAttributeSpecifier(
+        kw.loc,
+        kw.lineCol,
+        &mut stream.*,
+        chunkPool,
+        embedPool,
+        idents,
+        target,
+        &mut attrs.*,
+      )
+      continue
+    }
+    if p.kind == CTokenKind.Keyword && p.keyword == Keyword.Extension {
+      any = true
+      drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+      attrs.hasGnuExtension = true
+      continue
+    }
+    if p.kind == CTokenKind.Ident && p.ident != Ident.NONE {
+      let sp = IdentTable.spelling(idents, p.ident)
+      if isNullabilityOrCallConv(sp) {
+        any = true
+        drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+        continue
+      }
+      if isParenExtensionAttr(sp) {
+        any = true
+        let extTok = run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+        let lp = run TokenStream.peek(&mut stream.*, chunkPool, embedPool, idents, target)
+        if isPunct(lp, Tok.TK_LPAREN) {
+          drop run TokenStream.next(&mut stream.*, chunkPool, embedPool, idents, target)
+          if !(run skipBalancedParens(&mut stream.*, chunkPool, embedPool, idents, target)) {
+            run AttrSet.recordDiag(&mut attrs.*, AttrDiagKind.MalformedAttrSyntax, true, extTok.loc, extTok.lineCol)
+          }
+        }
+        continue
+      }
+    }
+    break
+  }
+  return any
+}
+
+/// Convenience wrapper parsing an attribute specifier sequence into a fresh `AttrSet`.
+pub effect fn parseAttrSpecSeq(
+  stream: &mut TokenStream,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> AttrSet
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut attrs = AttrSet.make()
+  drop run parseAttrSpecSeqInto(&mut stream.*, chunkPool, embedPool, idents, target, &mut attrs)
+  return move attrs
+}

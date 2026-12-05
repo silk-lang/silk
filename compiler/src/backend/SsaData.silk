@@ -1,0 +1,1252 @@
+//! Target-neutral SSA static data objects, lowered unit containers, and SSA lookup-table
+//! lowering shared across direct backends and front ends.
+//!
+//! # When to use
+//! Use [`DataObject`] and [`DataPointer`] to describe static data, read-only tables, thread-local
+//! templates, and pointer relocations emitted alongside [`SsaFunction`]s in a [`Lowered`] unit.
+//! Call [`lowerConstantSwitches`] on any finished `SsaFunction` to turn dense constant-mapping
+//! switches into deduplicated read-only lookup table objects.
+
+import backend.SsaFunction {
+  Binary,
+  Cast,
+  ConstantForm,
+  Definition,
+  Edge,
+  Exit,
+  Kind,
+  Operation,
+  Predicate,
+  SsaFunction,
+  masked,
+  none,
+}
+import semantic.ContentHash {ContentHash}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.core.option {Option}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// One address relocation inside a static data object's byte image.
+pub struct DataPointer {
+  /// Byte offset within the owning [`DataObject`]'s `image` where the address is patched.
+  pub offset: usize,
+  /// Target symbol name referenced by this pointer (for `blockTag != 0`, the owning function's symbol).
+  pub symbol: Bytes,
+  /// Unsigned byte addend added to `symbol`'s address.
+  pub addend: u64,
+  /// Pointer width in bytes (4 on 32-bit targets, 8 on 64-bit targets).
+  pub size: usize,
+  /// When non-zero, references the address of the basic block with `Block.addressTag == blockTag`
+  /// inside function `symbol` (`blockaddress(@symbol, %bb)`); `0` for a normal symbol relocation.
+  pub blockTag: u32,
+}
+
+/// One static data object emitted alongside lowered SSA functions.
+pub struct DataObject {
+  /// Link symbol name of this data object.
+  pub symbol: Bytes,
+  /// Minimum byte alignment (`1`, `2`, `4`, `8`, `16`, ...).
+  pub alignment: u64,
+  /// Initialized byte image of the object.
+  pub image: Bytes,
+  /// Address relocations inside `image`.
+  pub pointers: List<DataPointer>,
+  /// True when this object is a runtime frame-table entry.
+  pub framed: bool,
+  /// True when this object has thread-local storage duration.
+  pub local: bool,
+  /// True when this object is immutable and eligible for read-only storage.
+  pub readonly: bool,
+  /// True when this object is exported as part of the host ABI.
+  pub exported: bool,
+}
+
+/// One lowered and prepared SSA function paired with its optional host export symbol name.
+pub struct LoweredFunction {
+  /// Prepared SSA function ready for direct backend emission.
+  pub function: SsaFunction,
+  /// Host export symbol name, or empty for non-exported definitions.
+  pub exported: Bytes,
+}
+
+/// Target-neutral collection of lowered SSA functions, static data objects, and weak object
+/// declarations emitted together as one backend unit.
+pub struct Lowered {
+  /// Lowered SSA functions belonging to this unit.
+  pub functions: List<LoweredFunction>,
+  /// Static data objects emitted alongside `functions`.
+  pub objects: List<DataObject>,
+  /// Symbol names of weak data object declarations (resolved to null if undefined).
+  pub weakObjects: List<Bytes>,
+}
+
+impl Lowered {
+  /// Returns an empty lowered unit with no functions, objects, or weak declarations.
+  pub fn make() -> Lowered {
+    return Lowered {
+      functions: List<LoweredFunction>.make(),
+      objects: List<DataObject>.make(),
+      weakObjects: List<Bytes>.make(),
+    }
+  }
+}
+
+/// Writes the `size` least-significant bytes (up to 8) of `value` into `image` at `offset` in
+/// little-endian byte order.
+pub fn writeWord(image: &mut Bytes, offset: usize, size: usize, value: u64) -> () {
+  let slots = Bytes.asMutSlice(&mut image.*)
+  let mut rest = value
+  let mut at = usize.ZERO
+  while at < size && at < 8 {
+    slots[offset + at] = u64.wrappingToU8(rest)
+    rest = rest / 256
+    at = at + usize.ONE
+  }
+  return ()
+}
+
+/// Builds a content-addressed private symbol name by appending the 128-bit hex digest of
+/// `content` to `stem`, so identical read-only data objects deduplicate by symbol across units.
+pub effect fn contentName(stem: &[u8], content: &[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut name = run Bytes.copy(stem)
+  let digits = ContentHash.digits(ContentHash.of(content))
+  run Bytes.append(&mut name, &digits)
+  return move name
+}
+
+fn equalBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn defineReadonlySwitchTable(objects: &mut List<DataObject>, image: Bytes, alignment: usize) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let name = run contentName(b"silk.rodata.sw.", Bytes.asSlice(&image))
+  let existing = List<DataObject>.asSlice(&objects.*)
+  let mut i = usize.ZERO
+  while i < existing.length {
+    if equalBytes(Bytes.asSlice(&existing[i].symbol), Bytes.asSlice(&name)) {
+      return move name
+    }
+    i = i + usize.ONE
+  }
+  let mut aligned = alignment
+  if aligned == usize.ZERO { aligned = usize.ONE }
+  run List<DataObject>.append(&mut objects.*, DataObject {
+    symbol: run Bytes.copy(Bytes.asSlice(&name)),
+    alignment: usize.toU64(aligned),
+    image: move image,
+    pointers: List<DataPointer>.make(),
+    framed: false,
+    local: false,
+    readonly: true,
+    exported: false,
+  })
+  return move name
+}
+
+fn fitsSignedRange(values: &[u64], pkBits: usize, posMax: u64, negCount: u64) -> bool {
+  if pkBits < 8 { return false }
+  let negMin = masked(u64.MAX - (negCount - 1), pkBits)
+  let mut i = usize.ZERO
+  while i < values.length {
+    let v = values[i]
+    if v > posMax && v < negMin { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn emitSwitchTableLoad(
+  function: &mut SsaFunction,
+  objects: &mut List<DataObject>,
+  idxWord: u64,
+  wordKind: Kind,
+  values: &[u64],
+  pk: Kind,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let mut elemBytes: usize = 8
+  let mut useSigned = false
+  if pk.equals(Kind.flag()) {
+    elemBytes = usize.ONE
+  } else {
+    let mut maxU: u64 = 0
+    let mut i = usize.ZERO
+    while i < values.length {
+      if values[i] > maxU { maxU = values[i] }
+      i = i + usize.ONE
+    }
+    if maxU <= 255 {
+      elemBytes = usize.ONE
+    } else if maxU <= 65535 {
+      elemBytes = 2
+    } else if fitsSignedRange(values, pk.bits, 127, 128) {
+      elemBytes = usize.ONE
+      useSigned = true
+    } else if pk.bits >= 16 && fitsSignedRange(values, pk.bits, 32767, 32768) {
+      elemBytes = 2
+      useSigned = true
+    } else if pk.bits <= 32 || maxU <= 4294967295 {
+      elemBytes = 4
+    } else if pk.bits == 64 && fitsSignedRange(values, 64, 2147483647, 2147483648) {
+      elemBytes = 4
+      useSigned = true
+    } else {
+      elemBytes = 8
+    }
+  }
+  let mut image = run Bytes.zeroed(values.length * elemBytes)
+  let mut k = usize.ZERO
+  while k < values.length {
+    writeWord(&mut image, k * elemBytes, elemBytes, values[k])
+    k = k + usize.ONE
+  }
+  let tableSym = run defineReadonlySwitchTable(&mut objects.*, move image, elemBytes)
+  let base = run function.definedSymbolAddress(Bytes.asSlice(&tableSym), 0, false)
+  let byteOff = if elemBytes == usize.ONE {
+    idxWord
+  } else {
+    let shift: u64 = if elemBytes == 2 { 1 } else if elemBytes == 4 { 2 } else { 3 }
+    let shiftC = run function.constant(wordKind, shift)
+    run function.binary(Binary.Shl, idxWord, shiftC)
+  }
+  let ptr = run function.indexed(base, byteOff)
+  let elemKind = Kind.integer(elemBytes * 8)
+  let raw = run function.load(elemKind, ptr, 0, elemBytes)
+  let prod = function.producerOf(raw)
+  if prod != usize.MAX { function.markNonTrappingLoad(prod) }
+  if pk.equals(Kind.flag()) {
+    let zero8 = run function.constant(elemKind, 0)
+    return run function.compare(Predicate.Ne, raw, zero8)
+  }
+  if pk.bits == elemBytes * 8 { return raw }
+  if pk.bits < elemBytes * 8 { return run function.cast(Cast.Trunc, raw, pk) }
+  if useSigned { return run function.cast(Cast.SExt, raw, pk) }
+  return run function.cast(Cast.ZExt, raw, pk)
+}
+
+fn isConstantReturnBlock(function: &SsaFunction, block: usize, switchBlock: usize) -> Option<u64> {
+  if block == switchBlock { return Option<u64>.none() }
+  let b = function.block(block)
+  if b.exit != Exit.Return || b.value == none() || b.secondValue != none() { return Option<u64>.none() }
+  if List<usize>.length(&b.instructions) != usize.ZERO || List<u64>.length(&b.parameters) != usize.ZERO {
+    return Option<u64>.none()
+  }
+  if !function.isBits(b.value) { return Option<u64>.none() }
+  return Option<u64>.some(b.value)
+}
+
+/// Lowers dense constant-mapping switches (both join-block phi switches and constant-return
+/// switches) into O(1) branchless `.rodata` lookup table loads deduplicated by content hash in
+/// `objects`. Returns true if any switch was rewritten.
+pub effect fn lowerConstantSwitches(function: &mut SsaFunction, objects: &mut List<DataObject>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let initialBlocks = function.blockCount()
+  let ptrBits = function.addressBits
+  let wordKind = Kind.integer(ptrBits)
+  let mut changed = false
+  let mut block = usize.ZERO
+  while block < initialBlocks {
+    let exit = function.block(block).exit
+    if exit != Exit.Switch {
+      block = block + usize.ONE
+      continue
+    }
+    let discr = function.block(block).value
+    let caseCount = List<u64>.length(&function.block(block).cases)
+    let edgeCount = List<Edge>.length(&function.block(block).edges)
+    if discr == none() || caseCount < 4 || edgeCount != caseCount + usize.ONE {
+      block = block + usize.ONE
+      continue
+    }
+    let discrKind = function.kindOf(discr)
+    if !discrKind.isInteger() || discrKind.isVector() || discrKind.bits < 2 || discrKind.bits > 64 {
+      block = block + usize.ONE
+      continue
+    }
+    let maxVal = masked(u64.MAX, discrKind.bits)
+    let mut lo = masked(List<u64>.get(&function.block(block).cases, usize.ZERO), discrKind.bits)
+    let mut hi = lo
+    let mut ci = usize.ONE
+    while ci < caseCount {
+      let c = masked(List<u64>.get(&function.block(block).cases, ci), discrKind.bits)
+      if c < lo { lo = c }
+      if c > hi { hi = c }
+      ci = ci + usize.ONE
+    }
+    let span = hi - lo
+    if span > 1024 {
+      block = block + usize.ONE
+      continue
+    }
+    let tableLen = u64.toUsize(span) + usize.ONE
+    if tableLen > caseCount * 8 {
+      block = block + usize.ONE
+      continue
+    }
+    // Check that all case values are distinct (O(tableLen)).
+    let mut seen = run List<bool>.makeWithCapacity(tableLen)
+    run List<bool>.appendRepeated(&mut seen, false, tableLen)
+    let mut duplicate = false
+    ci = usize.ZERO
+    while ci < caseCount {
+      let off = u64.toUsize(masked(List<u64>.get(&function.block(block).cases, ci), discrKind.bits) - lo)
+      if List<bool>.get(&seen, off) {
+        duplicate = true
+        break
+      }
+      List<bool>.set(&mut seen, off, true)
+      ci = ci + usize.ONE
+    }
+    if duplicate {
+      block = block + usize.ONE
+      continue
+    }
+    let hasGaps = tableLen > caseCount
+    let fullRange = lo == 0 && hi == maxVal
+    let place = function.block(block).place
+
+    // Pattern A: all case edges jump to the same `joinBlock` passing constant or invariant args.
+    let joinBlock = List<Edge>.asSlice(&function.block(block).edges)[usize.ONE].block
+    let nArgs = List<u64>.length(&List<Edge>.asSlice(&function.block(block).edges)[usize.ONE].arguments)
+    let mut patternA = joinBlock != block && nArgs >= usize.ONE && nArgs <= 64
+      && List<u64>.length(&function.block(joinBlock).parameters) == nArgs
+    if patternA {
+      let edges = List<Edge>.asSlice(&function.block(block).edges)
+      ci = usize.ZERO
+      while ci < caseCount {
+        if edges[ci + usize.ONE].block != joinBlock || List<u64>.length(&edges[ci + usize.ONE].arguments) != nArgs {
+          patternA = false
+          break
+        }
+        ci = ci + usize.ONE
+      }
+    }
+    let mut paramVarying = List<bool>.make()
+    let mut varyingCount = usize.ZERO
+    let mut sentinelGaps = false
+    let mut sentinelParam = usize.MAX
+    let mut sentinelVal: u64 = 0
+    let mut validMask: u64 = 0
+    if patternA {
+      let edges = List<Edge>.asSlice(&function.block(block).edges)
+      let defaultInJoin = edges[usize.ZERO].block == joinBlock && List<u64>.length(&edges[usize.ZERO].arguments) == nArgs
+      sentinelGaps = hasGaps && !defaultInJoin
+      if patternA {
+        run List<bool>.appendRepeated(&mut paramVarying, false, nArgs)
+        let joinParams = List<u64>.asSlice(&function.block(joinBlock).parameters)
+        let mut p = usize.ZERO
+        while p < nArgs && patternA {
+          let firstArg = List<u64>.get(&edges[usize.ONE].arguments, p)
+          let mut invariant = true
+          ci = usize.ONE
+          while ci < caseCount {
+            if List<u64>.get(&edges[ci + usize.ONE].arguments, p) != firstArg {
+              invariant = false
+              break
+            }
+            ci = ci + usize.ONE
+          }
+          if invariant {
+            if hasGaps && !sentinelGaps && List<u64>.get(&edges[usize.ZERO].arguments, p) != firstArg {
+              patternA = false
+            }
+          } else {
+            let pk = function.kindOf(joinParams[p])
+            if (!pk.isInteger() && !pk.equals(Kind.flag())) || pk.isVector() || pk.bits > 64 {
+              patternA = false
+            } else {
+              if hasGaps && !sentinelGaps && !function.isBits(List<u64>.get(&edges[usize.ZERO].arguments, p)) {
+                patternA = false
+              }
+              ci = usize.ZERO
+              while ci < caseCount && patternA {
+                if !function.isBits(List<u64>.get(&edges[ci + usize.ONE].arguments, p)) {
+                  patternA = false
+                }
+                ci = ci + usize.ONE
+              }
+              if patternA {
+                List<bool>.set(&mut paramVarying, p, true)
+                varyingCount = varyingCount + usize.ONE
+              }
+            }
+          }
+          p = p + usize.ONE
+        }
+        if varyingCount == usize.ZERO || varyingCount > 4 { patternA = false }
+      }
+      // When the table has gaps whose default jumps to a different block than `joinBlock`,
+      // pick a free compact sentinel value for one varying integer parameter (keeping 1-byte
+      // packing when possible), or fall back to a 64-bit validity bitmask for `tableLen <= 64`.
+      if patternA && sentinelGaps {
+        let joinParams = List<u64>.asSlice(&function.block(joinBlock).parameters)
+        let mut p = usize.ZERO
+        while p < nArgs && sentinelParam == usize.MAX {
+          if List<bool>.get(&paramVarying, p) {
+            let pk = function.kindOf(joinParams[p])
+            if pk.isInteger() && !pk.isVector() && pk.bits >= 8 && pk.bits <= 64 {
+              let fullMax = masked(u64.MAX, pk.bits)
+              let cands: [u64; 4] = [255, if pk.bits >= 16 { 65535 } else { fullMax }, fullMax, 0]
+              let mut ck = usize.ZERO
+              while ck < 4 && sentinelParam == usize.MAX {
+                let cand = cands[ck]
+                if cand <= fullMax {
+                  let mut used = false
+                  ci = usize.ZERO
+                  while ci < caseCount {
+                    let av = List<u64>.get(&edges[ci + usize.ONE].arguments, p)
+                    if masked(function.constantOf(av).low, pk.bits) == cand {
+                      used = true
+                      break
+                    }
+                    ci = ci + usize.ONE
+                  }
+                  if !used {
+                    sentinelParam = p
+                    sentinelVal = cand
+                  }
+                }
+                ck = ck + usize.ONE
+              }
+            }
+          }
+          p = p + usize.ONE
+        }
+        if sentinelParam == usize.MAX {
+          if tableLen <= 64 {
+            let mut si = usize.ZERO
+            while si < tableLen {
+              if List<bool>.get(&seen, si) {
+                validMask = u64.bitOr(validMask, u64.shiftLeft(1, usize.toU64(si)))
+              }
+              si = si + usize.ONE
+            }
+          } else {
+            patternA = false
+          }
+        }
+      }
+    }
+
+    if patternA {
+      // Snapshot case values, default edge, and per-param constant tables before mutating `function`.
+      let mut caseOffsets = run List<usize>.makeWithCapacity(caseCount)
+      ci = usize.ZERO
+      while ci < caseCount {
+        let off = u64.toUsize(masked(List<u64>.get(&function.block(block).cases, ci), discrKind.bits) - lo)
+        run List<usize>.append(&mut caseOffsets, off)
+        ci = ci + usize.ONE
+      }
+      let defBlock = List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].block
+      let mut defArgs = List<u64>.make()
+      let defArgSlice = List<u64>.asSlice(&List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].arguments)
+      let mut da = usize.ZERO
+      while da < defArgSlice.length {
+        run List<u64>.append(&mut defArgs, defArgSlice[da])
+        da = da + usize.ONE
+      }
+      let mut paramKinds = run List<Kind>.makeWithCapacity(nArgs)
+      let mut invArgs = run List<u64>.makeWithCapacity(nArgs)
+      let mut tables = List<List<u64>>.make()
+      let mut sentinelTblIdx = usize.MAX
+      let mut p = usize.ZERO
+      while p < nArgs {
+        let pk = function.kindOf(List<u64>.get(&function.block(joinBlock).parameters, p))
+        run List<Kind>.append(&mut paramKinds, pk)
+        let firstArg = List<u64>.get(&List<Edge>.asSlice(&function.block(block).edges)[usize.ONE].arguments, p)
+        run List<u64>.append(&mut invArgs, firstArg)
+        if List<bool>.get(&paramVarying, p) {
+          let defVal: u64 = if hasGaps && !sentinelGaps {
+            masked(function.constantOf(List<u64>.get(&defArgs, p)).low, pk.bits)
+          } else if sentinelGaps && p == sentinelParam {
+            sentinelVal
+          } else {
+            0
+          }
+          if sentinelGaps && p == sentinelParam {
+            sentinelTblIdx = List<List<u64>>.length(&tables)
+          }
+          let mut vals = run List<u64>.makeWithCapacity(tableLen)
+          run List<u64>.appendRepeated(&mut vals, defVal, tableLen)
+          ci = usize.ZERO
+          while ci < caseCount {
+            let argVal = List<u64>.get(&List<Edge>.asSlice(&function.block(block).edges)[ci + usize.ONE].arguments, p)
+            let bits = masked(function.constantOf(argVal).low, pk.bits)
+            List<u64>.set(&mut vals, List<usize>.get(&caseOffsets, ci), bits)
+            ci = ci + usize.ONE
+          }
+          run List<List<u64>>.append(&mut tables, move vals)
+        }
+        p = p + usize.ONE
+      }
+
+      // Emit range check in `block` and table loads in fresh `loadBlock`.
+      let mut pos = List<usize>.length(&function.block(block).instructions)
+      let mut idx = discr
+      if lo != 0 {
+        let loC = run function.constant(discrKind, lo)
+        idx = run function.insertInstruction(block, pos, Operation.Binary {operation: Binary.Sub}, discrKind, &[discr, loC], place)
+        pos = pos + usize.ONE
+      }
+      let loadBlock = run function.newBlock()
+      if fullRange {
+        run function.setJump(block, loadBlock, &[])
+      } else {
+        let spanC = run function.constant(discrKind, span)
+        let inRange = run function.insertInstruction(block, pos, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[idx, spanC], place)
+        run function.setBranch(block, inRange, loadBlock, &[], defBlock, List<u64>.asSlice(&defArgs))
+      }
+      function.locate(place)
+      function.startBlock(loadBlock)
+      let idxWord = if discrKind.bits < ptrBits {
+        run function.cast(Cast.ZExt, idx, wordKind)
+      } else if discrKind.bits > ptrBits {
+        run function.cast(Cast.Trunc, idx, wordKind)
+      } else {
+        idx
+      }
+      if sentinelGaps && sentinelParam != usize.MAX {
+        let sentKind = List<Kind>.get(&paramKinds, sentinelParam)
+        let loadedSent = run emitSwitchTableLoad(&mut function.*, &mut objects.*, idxWord, wordKind,
+          List<u64>.asSlice(&List<List<u64>>.asSlice(&tables)[sentinelTblIdx]), sentKind)
+        let sentC = run function.constant(sentKind, sentinelVal)
+        let isValid = run function.compare(Predicate.Ne, loadedSent, sentC)
+        if varyingCount == usize.ONE {
+          let mut loadArgs = run List<u64>.makeWithCapacity(nArgs)
+          p = usize.ZERO
+          while p < nArgs {
+            if p == sentinelParam {
+              run List<u64>.append(&mut loadArgs, loadedSent)
+            } else {
+              run List<u64>.append(&mut loadArgs, List<u64>.get(&invArgs, p))
+            }
+            p = p + usize.ONE
+          }
+          run function.branchWith(isValid, joinBlock, List<u64>.asSlice(&loadArgs), defBlock, List<u64>.asSlice(&defArgs))
+        } else {
+          let restBlock = run function.newBlock()
+          run function.branchWith(isValid, restBlock, &[], defBlock, List<u64>.asSlice(&defArgs))
+          function.startBlock(restBlock)
+          let mut loadArgs = run List<u64>.makeWithCapacity(nArgs)
+          let mut tblIdx = usize.ZERO
+          p = usize.ZERO
+          while p < nArgs {
+            if List<bool>.get(&paramVarying, p) {
+              if p == sentinelParam {
+                run List<u64>.append(&mut loadArgs, loadedSent)
+              } else {
+                let loaded = run emitSwitchTableLoad(&mut function.*, &mut objects.*, idxWord, wordKind,
+                  List<u64>.asSlice(&List<List<u64>>.asSlice(&tables)[tblIdx]), List<Kind>.get(&paramKinds, p))
+                run List<u64>.append(&mut loadArgs, loaded)
+              }
+              tblIdx = tblIdx + usize.ONE
+            } else {
+              run List<u64>.append(&mut loadArgs, List<u64>.get(&invArgs, p))
+            }
+            p = p + usize.ONE
+          }
+          run function.jumpWith(joinBlock, List<u64>.asSlice(&loadArgs))
+        }
+      } else {
+        if sentinelGaps {
+          // `tableLen <= 64`: guard gap slots with a 64-bit validity bitmask before table loads.
+          let u64Kind = Kind.integer(64)
+          let idx64 = if discrKind.bits < 64 {
+            run function.cast(Cast.ZExt, idx, u64Kind)
+          } else {
+            idx
+          }
+          let maskC = run function.constant(u64Kind, validMask)
+          let shifted = run function.binary(Binary.LShr, maskC, idx64)
+          let one64 = run function.constant(u64Kind, 1)
+          let bit = run function.binary(Binary.And, shifted, one64)
+          let zero64 = run function.constant(u64Kind, 0)
+          let isValid = run function.compare(Predicate.Ne, bit, zero64)
+          let tableBlock = run function.newBlock()
+          run function.branchWith(isValid, tableBlock, &[], defBlock, List<u64>.asSlice(&defArgs))
+          function.startBlock(tableBlock)
+        }
+        let mut loadArgs = run List<u64>.makeWithCapacity(nArgs)
+        let mut tblIdx = usize.ZERO
+        p = usize.ZERO
+        while p < nArgs {
+          if List<bool>.get(&paramVarying, p) {
+            let loaded = run emitSwitchTableLoad(&mut function.*, &mut objects.*, idxWord, wordKind,
+              List<u64>.asSlice(&List<List<u64>>.asSlice(&tables)[tblIdx]), List<Kind>.get(&paramKinds, p))
+            run List<u64>.append(&mut loadArgs, loaded)
+            tblIdx = tblIdx + usize.ONE
+          } else {
+            run List<u64>.append(&mut loadArgs, List<u64>.get(&invArgs, p))
+          }
+          p = p + usize.ONE
+        }
+        run function.jumpWith(joinBlock, List<u64>.asSlice(&loadArgs))
+      }
+      changed = true
+      block = block + usize.ONE
+      continue
+    }
+
+    // Pattern B: all case edges jump with 0 args to 0-instruction constant `Return` blocks.
+    let mut patternB = true
+    let mut retKind = Kind.unit()
+    let mut firstRetSet = false
+    ci = usize.ZERO
+    while ci < caseCount {
+      let edge = &List<Edge>.asSlice(&function.block(block).edges)[ci + usize.ONE]
+      if List<u64>.length(&edge.arguments) != usize.ZERO {
+        patternB = false
+        break
+      }
+      match isConstantReturnBlock(&function.*, edge.block, block) {
+        Option<u64>.Some {value: rv} => {
+          let rk = function.kindOf(rv)
+          if (!rk.isInteger() && !rk.equals(Kind.flag())) || rk.isVector() || rk.bits > 64 {
+            patternB = false
+            break
+          }
+          if !firstRetSet {
+            retKind = rk
+            firstRetSet = true
+          } else if !rk.equals(retKind) {
+            patternB = false
+            break
+          }
+        }
+        Option<u64>.None => {
+          patternB = false
+          break
+        }
+      }
+      ci = ci + usize.ONE
+    }
+    let mut defRetBits: u64 = 0
+    if patternB && hasGaps {
+      let defEdge = &List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO]
+      if List<u64>.length(&defEdge.arguments) != usize.ZERO {
+        patternB = false
+      } else {
+        match isConstantReturnBlock(&function.*, defEdge.block, block) {
+          Option<u64>.Some {value: drv} => {
+            if !function.kindOf(drv).equals(retKind) {
+              patternB = false
+            } else {
+              defRetBits = masked(function.constantOf(drv).low, retKind.bits)
+            }
+          }
+          Option<u64>.None => { patternB = false }
+        }
+      }
+    }
+    if patternB {
+      let mut vals = run List<u64>.makeWithCapacity(tableLen)
+      run List<u64>.appendRepeated(&mut vals, defRetBits, tableLen)
+      ci = usize.ZERO
+      while ci < caseCount {
+        let off = u64.toUsize(masked(List<u64>.get(&function.block(block).cases, ci), discrKind.bits) - lo)
+        let tb = List<Edge>.asSlice(&function.block(block).edges)[ci + usize.ONE].block
+        let rv = function.block(tb).value
+        List<u64>.set(&mut vals, off, masked(function.constantOf(rv).low, retKind.bits))
+        ci = ci + usize.ONE
+      }
+      let defBlock = List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].block
+      let mut defArgs = List<u64>.make()
+      let defArgSlice = List<u64>.asSlice(&List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].arguments)
+      let mut da = usize.ZERO
+      while da < defArgSlice.length {
+        run List<u64>.append(&mut defArgs, defArgSlice[da])
+        da = da + usize.ONE
+      }
+      let mut pos = List<usize>.length(&function.block(block).instructions)
+      let mut idx = discr
+      if lo != 0 {
+        let loC = run function.constant(discrKind, lo)
+        idx = run function.insertInstruction(block, pos, Operation.Binary {operation: Binary.Sub}, discrKind, &[discr, loC], place)
+        pos = pos + usize.ONE
+      }
+      let loadBlock = run function.newBlock()
+      if fullRange {
+        run function.setJump(block, loadBlock, &[])
+      } else {
+        let spanC = run function.constant(discrKind, span)
+        let inRange = run function.insertInstruction(block, pos, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[idx, spanC], place)
+        run function.setBranch(block, inRange, loadBlock, &[], defBlock, List<u64>.asSlice(&defArgs))
+      }
+      function.locate(place)
+      function.startBlock(loadBlock)
+      let idxWord = if discrKind.bits < ptrBits {
+        run function.cast(Cast.ZExt, idx, wordKind)
+      } else if discrKind.bits > ptrBits {
+        run function.cast(Cast.Trunc, idx, wordKind)
+      } else {
+        idx
+      }
+      let loaded = run emitSwitchTableLoad(&mut function.*, &mut objects.*, idxWord, wordKind, List<u64>.asSlice(&vals), retKind)
+      run function.ret(loaded)
+      changed = true
+    }
+    block = block + usize.ONE
+  }
+  return changed
+}
+
+fn writeLittleEndianU64(image: &mut Bytes, offset: usize, width: usize, value: u64) -> () {
+  let slice = Bytes.asMutSlice(&mut image.*)
+  let mut i = usize.ZERO
+  while i < width && offset + i < slice.length {
+    slice[offset + i] = u64.toU8(u64.bitAnd(u64.shiftRight(value, usize.toU64(i) * 8), 255))
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+// The value a block's address becomes: the rank of its tag among the function's sorted `tags`,
+// or for a block without one, past them all.
+fn blockTagValue(tags: &[u32], tag: u32, block: usize) -> u64 {
+  if tag == 0 { return usize.toU64(tags.length + block) + 1 }
+  return tagRank(tags, tag)
+}
+
+// 1 plus the position of `tag` in the sorted `tags`; past them all when it isn't there.
+fn tagRank(tags: &[u32], tag: u32) -> u64 {
+  let mut low = usize.ZERO
+  let mut high = tags.length
+  while low < high {
+    let middle = (low + high) / 2
+    if tags[middle] < tag { low = middle + usize.ONE } else { high = middle }
+  }
+  if low < tags.length && tags[low] == tag { return usize.toU64(low) + 1 }
+  return usize.toU64(tags.length) + u32.toU64(tag) + 1
+}
+
+fn sortTags(tags: &mut [u32]) -> () {
+  let mut i = usize.ONE
+  while i < tags.length {
+    let held = tags[i]
+    let mut j = i
+    while j > usize.ZERO && tags[j - usize.ONE] > held {
+      tags[j] = tags[j - usize.ONE]
+      j = j - usize.ONE
+    }
+    tags[j] = held
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Lowers any `blockTag != 0` block-address relocations in `object` to integer tag values directly
+/// in `object.image` so direct backends (`AArch64Emit`, `X86Emit`, `WasmEmission`) can dispatch
+/// them via a desugared `Exit.Switch` without machine-level `blockaddress` relocations. `tags` are
+/// the owning function's, as `desugarIndirectBranch` filled them.
+pub effect fn desugarDataObjectBlockPointers(object: &mut DataObject, tags: &[u32]) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ps = List<DataPointer>.asSlice(&object.pointers)
+  let mut anyBlockPtr = false
+  let mut i = usize.ZERO
+  while i < ps.length {
+    if ps[i].blockTag != 0 {
+      anyBlockPtr = true
+      break
+    }
+    i = i + usize.ONE
+  }
+  if !anyBlockPtr { return false }
+  let mut kept = List<DataPointer>.make()
+  i = usize.ZERO
+  while i < ps.length {
+    if ps[i].blockTag != 0 {
+      writeLittleEndianU64(&mut object.image, ps[i].offset, ps[i].size, tagRank(tags, ps[i].blockTag))
+    } else {
+      run List<DataPointer>.append(
+        &mut kept,
+        DataPointer {
+          offset: ps[i].offset,
+          symbol: run Bytes.copy(Bytes.asSlice(&ps[i].symbol)),
+          addend: ps[i].addend,
+          size: ps[i].size,
+          blockTag: 0,
+        },
+      )
+    }
+    i = i + usize.ONE
+  }
+  object.pointers = move kept
+  return true
+}
+
+/// Desugars `Operation.BlockAddress` and `Exit.IndirectBranch` in `function` into integer block-tag
+/// constants and `Exit.Switch` terminators for direct backends (`AArch64Emit`, `X86Emit`,
+/// `WasmEmission`) while keeping LLVM (`SsaLlvm`) on native `blockaddress` + `indirectbr`.
+/// Must run before `SsaPromotion` so `Exit.Switch` targets carry no block parameters.
+///
+/// The function's address tags (C label names, sparse) become their rank among `tags`, which it
+/// fills sorted: 1 to n, so each switch is dense enough for a jump table. Pass `tags` to
+/// `desugarDataObjectBlockPointers` for the function's static objects.
+pub effect fn desugarIndirectBranch(function: &mut SsaFunction, tags: &mut List<u32>) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !function.hasIndirectBranch() { return false }
+  let ptrBits = function.addressBits
+  let addrKind = Kind.address(ptrBits)
+  let intKind = Kind.integer(ptrBits)
+  List<u32>.clear(&mut tags.*)
+  let mut tb = usize.ZERO
+  while tb < function.blockCount() {
+    let tag = function.blockAddressTag(tb)
+    if tag != 0 { run List<u32>.append(&mut tags.*, tag) }
+    tb = tb + usize.ONE
+  }
+  sortTags(List<u32>.asMutSlice(&mut tags.*))
+  let ranks = List<u32>.asSlice(&tags.*)
+
+  // 1. Replace every `Operation.BlockAddress { block }` with `constant(addrKind, block.addressTag)`.
+  let instCount = function.instructionCount()
+  let mut subs = List<u64>.make()
+  let mut anySub = false
+  let mut ii = usize.ZERO
+  while ii < instCount {
+    let inst = function.instruction(ii)
+    if !inst.removed {
+      if let Operation.BlockAddress {block: targetBlk} = inst.operation {
+        if !anySub {
+          run List<u64>.appendRepeated(&mut subs, none(), function.valueCount())
+          anySub = true
+        }
+        let tagVal = blockTagValue(ranks, function.blockAddressTag(targetBlk), targetBlk)
+        let c = run function.constant(addrKind, tagVal)
+        let resIdx = u64.toUsize(inst.result)
+        while List<u64>.length(&subs) <= resIdx {
+          run List<u64>.append(&mut subs, none())
+        }
+        List<u64>.set(&mut subs, resIdx, c)
+        function.remove(ii)
+      }
+    }
+    ii = ii + usize.ONE
+  }
+  if anySub {
+    function.substitute(&mut subs)
+  }
+
+  // 2. Replace every `Exit.IndirectBranch` with `PtrToInt(target)` + `Exit.Switch` over `addressTag`.
+  let origBlocks = function.blockCount()
+  let mut trapBlk = usize.MAX
+  let mut bi = usize.ZERO
+  while bi < origBlocks {
+    if function.block(bi).exit == Exit.IndirectBranch {
+      if trapBlk == usize.MAX {
+        trapBlk = run function.newBlock()
+        function.startBlock(trapBlk)
+        run function.trap()
+      }
+      let targetVal = function.block(bi).value
+      let place = function.block(bi).place
+      let pos = List<usize>.length(&function.block(bi).instructions)
+      let tagInt = run function.insertInstruction(bi, pos, Operation.Cast {operation: Cast.PtrToInt}, intKind, &[targetVal], place)
+      let mut cases = List<u64>.make()
+      let mut newEdges = List<Edge>.make()
+      run List<Edge>.append(&mut newEdges, Edge {block: trapBlk, arguments: List<u64>.make()})
+      let origEdgeCount = List<Edge>.length(&function.block(bi).edges)
+      let mut ei = usize.ZERO
+      while ei < origEdgeCount {
+        let dst = List<Edge>.asSlice(&function.block(bi).edges)[ei].block
+        let tagU64 = blockTagValue(ranks, function.blockAddressTag(dst), dst)
+        // Deduplicate case values so `SsaVerification` sees unique switch cases.
+        let existingCases = List<u64>.asSlice(&cases)
+        let mut dup = false
+        let mut ci = usize.ZERO
+        while ci < existingCases.length {
+          if existingCases[ci] == tagU64 {
+            dup = true
+            break
+          }
+          ci = ci + usize.ONE
+        }
+        if !dup {
+          run List<u64>.append(&mut cases, tagU64)
+          run List<Edge>.append(&mut newEdges, Edge {block: dst, arguments: List<u64>.make()})
+        }
+        ei = ei + usize.ONE
+      }
+      function.setSwitch(bi, tagInt, move cases, move newEdges)
+    }
+    bi = bi + usize.ONE
+  }
+  // 3. Copy a shared dispatch block back into each site, as LLVM's tail duplication does: a block
+  //    with no instructions but the cast, one parameter and the switch on it, reached by jumps
+  //    that pass the address. One switch per site keeps each site's branch history apart. The
+  //    dispatch block, left unreached, is removed.
+  let mut copied = false
+  let blockTotal = function.blockCount()
+  bi = usize.ZERO
+  while bi < blockTotal {
+    let found = function.block(bi)
+    if found.exit == Exit.Jump && List<Edge>.length(&found.edges) == usize.ONE {
+      let shared = List<Edge>.asSlice(&found.edges)[0].block
+      let passed = &List<Edge>.asSlice(&found.edges)[0].arguments
+      let dispatch = function.block(shared)
+      if shared != bi && shared < origBlocks && dispatch.exit == Exit.Switch && List<u64>.length(passed) == usize.ONE
+        && List<u64>.length(&dispatch.parameters) == usize.ONE && List<usize>.length(&dispatch.instructions) == usize.ONE {
+        let castAt = List<usize>.get(&dispatch.instructions, 0)
+        let castOperands = function.operandsOf(castAt)
+        if function.instruction(castAt).result == dispatch.value && castOperands.length == usize.ONE
+          && castOperands[0] == List<u64>.get(&dispatch.parameters, 0) {
+          let address = List<u64>.get(passed, 0)
+          let mut cases = List<u64>.make()
+          run List<u64>.appendSlice(&mut cases, List<u64>.asSlice(&dispatch.cases))
+          let mut edges = List<Edge>.make()
+          let shown = List<Edge>.asSlice(&dispatch.edges)
+          let mut ei = usize.ZERO
+          while ei < shown.length {
+            run List<Edge>.append(&mut edges, Edge {block: shown[ei].block, arguments: List<u64>.make()})
+            ei = ei + usize.ONE
+          }
+          let place = function.block(bi).place
+          let pos = List<usize>.length(&function.block(bi).instructions)
+          let tagInt = run function.insertInstruction(bi, pos, Operation.Cast {operation: Cast.PtrToInt}, intKind, &[address], place)
+          function.setSwitch(bi, tagInt, move cases, move edges)
+          copied = true
+        }
+      }
+    }
+    bi = bi + usize.ONE
+  }
+  // Clear addressTag after desugaring so CFG passes can freely optimize the switch.
+  bi = usize.ZERO
+  while bi < origBlocks {
+    if function.blockAddressTag(bi) != 0 {
+      function.setBlockAddressTag(bi, 0)
+    }
+    bi = bi + usize.ONE
+  }
+  if copied {
+    drop run function.compact()
+  }
+  return true
+}
+
+// The index `x` when `value` is `x * 8` (a multiply or a shift left by 3), else `none()`.
+fn scaledByEight(function: &SsaFunction, value: u64) -> u64 {
+  let producer = function.producerOf(value)
+  if producer == usize.MAX { return none() }
+  let operands = function.operandsOf(producer)
+  if operands.length != 2 { return none() }
+  match function.instruction(producer).operation {
+    Operation.Binary {operation: Binary.Mul} => {
+      if function.isBits(operands[1]) && function.constantOf(operands[1]).low == 8 { return operands[0] }
+      if function.isBits(operands[0]) && function.constantOf(operands[0]).low == 8 { return operands[1] }
+    }
+    Operation.Binary {operation: Binary.Shl} => {
+      if function.isBits(operands[1]) && function.constantOf(operands[1]).low == 3 { return operands[0] }
+    }
+    _ => {}
+  }
+  return none()
+}
+
+// The index `x` when `loaded` is the 8-byte entry `x` read from the object named `name`
+// (`load(index(@name, x * 8))`), else `none()`.
+fn tableIndexOf(function: &SsaFunction, loaded: u64, name: &[u8]) -> u64 {
+  let loadAt = function.producerOf(loaded)
+  if loadAt == usize.MAX { return none() }
+  if let Operation.Load {offset, isVolatile, ..} = function.instruction(loadAt).operation {
+    if offset != 0 || isVolatile || function.instruction(loadAt).kind.bits != 64 { return none() }
+    let indexAt = function.producerOf(function.operandsOf(loadAt)[0])
+    if indexAt == usize.MAX { return none() }
+    if let Operation.Index = function.instruction(indexAt).operation {
+      let base = function.operandsOf(indexAt)[0]
+      if !function.isConstant(base) { return none() }
+      let held = function.constantOf(base)
+      if held.form != ConstantForm.Symbol || held.low != 0 || !sameName(function.symbolName(held.symbol), name) { return none() }
+      let index = scaledByEight(function, function.operandsOf(indexAt)[1])
+      if index == none() { return none() }
+      let kind = function.kindOf(index)
+      if kind.bits != 64 || !kind.isInteger() || kind.isVector() { return none() }
+      return index
+    }
+  }
+  return none()
+}
+
+// How many operands, exit values and edge arguments of `function` are `value`.
+fn usesOf(function: &SsaFunction, value: u64) -> usize {
+  let mut count = usize.ZERO
+  let mut b = usize.ZERO
+  while b < function.blockCount() {
+    let blk = function.block(b)
+    let insts = List<usize>.asSlice(&blk.instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      if !function.instruction(insts[i]).removed {
+        let operands = function.operandsOf(insts[i])
+        let mut o = usize.ZERO
+        while o < operands.length {
+          if operands[o] == value { count = count + usize.ONE }
+          o = o + usize.ONE
+        }
+      }
+      i = i + usize.ONE
+    }
+    if blk.value == value { count = count + usize.ONE }
+    if blk.secondValue == value { count = count + usize.ONE }
+    if blk.thirdValue == value { count = count + usize.ONE }
+    if blk.fourthValue == value { count = count + usize.ONE }
+    let edges = List<Edge>.asSlice(&blk.edges)
+    let mut e = usize.ZERO
+    while e < edges.length {
+      let arguments = List<u64>.asSlice(&edges[e].arguments)
+      let mut a = usize.ZERO
+      while a < arguments.length {
+        if arguments[a] == value { count = count + usize.ONE }
+        a = a + usize.ONE
+      }
+      e = e + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return count
+}
+
+// The use count of every value of `function`: one pass, where `usesOf` is one pass per value.
+effect fn useCounts(function: &SsaFunction) -> List<u32> ! OutOfMemoryError ? &mut Allocator {
+  let mut counts = List<u32>.make()
+  let total = function.valueCount()
+  while List<u32>.length(&counts) < total { run List<u32>.append(&mut counts, 0) }
+  let mut b = usize.ZERO
+  while b < function.blockCount() {
+    let blk = function.block(b)
+    let insts = List<usize>.asSlice(&blk.instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      if !function.instruction(insts[i]).removed {
+        let operands = function.operandsOf(insts[i])
+        let mut o = usize.ZERO
+        while o < operands.length {
+          noteUse(&mut counts, operands[o])
+          o = o + usize.ONE
+        }
+      }
+      i = i + usize.ONE
+    }
+    noteUse(&mut counts, blk.value)
+    noteUse(&mut counts, blk.secondValue)
+    noteUse(&mut counts, blk.thirdValue)
+    noteUse(&mut counts, blk.fourthValue)
+    let edges = List<Edge>.asSlice(&blk.edges)
+    let mut e = usize.ZERO
+    while e < edges.length {
+      let arguments = List<u64>.asSlice(&edges[e].arguments)
+      let mut a = usize.ZERO
+      while a < arguments.length {
+        noteUse(&mut counts, arguments[a])
+        a = a + usize.ONE
+      }
+      e = e + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  return move counts
+}
+
+fn noteUse(counts: &mut List<u32>, value: u64) {
+  if value == none() { return }
+  let at = u64.toUsize(value)
+  if at < List<u32>.length(&counts.*) {
+    let seen = List<u32>.get(&counts.*, at)
+    List<u32>.set(&mut counts, at, seen + 1)
+  }
+}
+
+fn unused(counts: &List<u32>, value: u64) -> bool {
+  let at = u64.toUsize(value)
+  return at < List<u32>.length(counts) && List<u32>.get(counts, at) == 0
+}
+
+// Removes the instruction that makes `value` when nothing uses `value`, and then the makers of
+// its operands that this leaves unused. `counts` is `useCounts` of the function.
+effect fn removeIfUnused(function: &mut SsaFunction, counts: &mut List<u32>, value: u64) ! OutOfMemoryError ? &mut Allocator {
+  let mut work = List<u64>.make()
+  run List<u64>.append(&mut work, value)
+  while List<u64>.length(&work) != usize.ZERO {
+    let next = List<u64>.get(&work, List<u64>.length(&work) - usize.ONE)
+    let rest = List<u64>.length(&work) - usize.ONE
+    List<u64>.truncate(&mut work, rest)
+    if next == none() || function.isConstant(next) || !unused(&counts.*, next) { continue }
+    let at = function.producerOf(next)
+    if at == usize.MAX || function.instruction(at).removed { continue }
+    let made = function.instruction(at).operation
+    let follows = match made {
+      Operation.Cast {..} => true
+      Operation.Load {isVolatile, ..} => !isVolatile
+      _ => false
+    }
+    if !follows { continue }
+    let operands = function.operandsOf(at)
+    let mut o = usize.ZERO
+    while o < operands.length {
+      let operand = operands[o]
+      let slot = u64.toUsize(operand)
+      if operand != none() && slot < List<u32>.length(&counts.*) && List<u32>.get(&counts.*, slot) > 0 {
+        let seen = List<u32>.get(&counts.*, slot)
+        List<u32>.set(&mut counts, slot, seen - 1)
+      }
+      o = o + usize.ONE
+    }
+    function.remove(at)
+  }
+}
+
+/// After `desugarIndirectBranch` and `desugarDataObjectBlockPointers`: a switch on a tag read
+/// from `table[x]`, where `table` is a read-only array of this function's block tags (the
+/// `goto *table[x]` of a threaded interpreter), becomes a switch on `x` itself. The cases are
+/// then 0 to n-1, one jump table reaches the blocks, and the read of the tag is dead. Entries
+/// that hold no case of the switch keep going to its default.
+///
+/// The tag may reach the switch directly, or as a block parameter that every incoming edge
+/// fills from the table; those edges then pass `x` instead.
+pub effect fn switchOnTableIndex(function: &mut SsaFunction, table: &DataObject) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if !table.readonly || table.local || List<DataPointer>.length(&table.pointers) != usize.ZERO { return false }
+  let image = Bytes.asSlice(&table.image)
+  if image.length == usize.ZERO || image.length % 8 != usize.ZERO || image.length > 8 * 1024 { return false }
+  let name = Bytes.asSlice(&table.symbol)
+  let mut changed = false
+  // Values the rewrite stopped reading: tags, and the loads that passed them along edges.
+  let mut stale = List<u64>.make()
+  let blockTotal = function.blockCount()
+  let mut bi = usize.ZERO
+  while bi < blockTotal {
+    if function.block(bi).exit != Exit.Switch {
+      bi = bi + usize.ONE
+      continue
+    }
+    let tagInt = function.block(bi).value
+    let mut index = none()
+    let mut parameter = usize.MAX
+    // Incoming edges that pass the tag as a block parameter: block, edge, index value.
+    let mut fromBlocks = List<usize>.make()
+    let mut fromEdges = List<usize>.make()
+    let mut fromIndexes = List<u64>.make()
+    let castAt = function.producerOf(tagInt)
+    let mut source = none()
+    if castAt != usize.MAX {
+      if let Operation.Cast {operation: Cast.PtrToInt} = function.instruction(castAt).operation {
+        source = function.operandsOf(castAt)[0]
+        index = tableIndexOf(&function.*, source, name)
+      }
+    }
+    if index == none() && source != none() && !function.isConstant(source) {
+      let found = function.value(source)
+      if found.definition == Definition.Parameter && found.owner == bi && usesOf(&function.*, source) == usize.ONE {
+        let mut every = true
+        let mut pb = usize.ZERO
+        while pb < blockTotal && every {
+          let edges = List<Edge>.asSlice(&function.block(pb).edges)
+          let mut e = usize.ZERO
+          while e < edges.length {
+            if edges[e].block == bi {
+              let passed = if found.index < List<u64>.length(&edges[e].arguments) {
+                tableIndexOf(&function.*, List<u64>.get(&edges[e].arguments, found.index), name)
+              } else {
+                none()
+              }
+              if passed == none() {
+                every = false
+                break
+              }
+              run List<usize>.append(&mut fromBlocks, pb)
+              run List<usize>.append(&mut fromEdges, e)
+              run List<u64>.append(&mut fromIndexes, passed)
+            }
+            e = e + usize.ONE
+          }
+          pb = pb + usize.ONE
+        }
+        if every && List<usize>.length(&fromBlocks) != usize.ZERO { parameter = found.index }
+      }
+    }
+    if index == none() && parameter == usize.MAX {
+      bi = bi + usize.ONE
+      continue
+    }
+    let mut cases = List<u64>.make()
+    let mut edges = List<Edge>.make()
+    let oldCases = List<u64>.asSlice(&function.block(bi).cases)
+    let oldEdges = List<Edge>.asSlice(&function.block(bi).edges)
+    run List<Edge>.append(&mut edges, Edge {block: oldEdges[0].block, arguments: List<u64>.make()})
+    let mut entry = usize.ZERO
+    while entry * 8 < image.length {
+      let mut tag: u64 = 0
+      let mut byte = usize.ZERO
+      while byte < 8 {
+        tag = u64.bitOr(tag, u64.shiftLeft(u8.toU64(image[entry * 8 + byte]), usize.toU64(byte) * 8))
+        byte = byte + usize.ONE
+      }
+      let mut ci = usize.ZERO
+      while ci < oldCases.length {
+        if oldCases[ci] == tag {
+          run List<u64>.append(&mut cases, usize.toU64(entry))
+          run List<Edge>.append(&mut edges, Edge {block: oldEdges[ci + usize.ONE].block, arguments: List<u64>.make()})
+          break
+        }
+        ci = ci + usize.ONE
+      }
+      entry = entry + usize.ONE
+    }
+    if List<u64>.length(&cases) != usize.ZERO {
+      if parameter == usize.MAX {
+        function.setSwitch(bi, index, move cases, move edges)
+        // The tag is no longer read: its cast and its load are dropped at the end, where they
+        // would otherwise stay as a load that may trap.
+        run List<u64>.append(&mut stale, tagInt)
+      } else {
+        // The parameter keeps its address kind: each edge passes its index as one, and the
+        // cast in front of the switch turns it back.
+        let addressKind = function.kindOf(source)
+        let mut at = usize.ZERO
+        while at < List<usize>.length(&fromBlocks) {
+          let pb = List<usize>.get(&fromBlocks, at)
+          let place = function.block(pb).place
+          let pos = List<usize>.length(&function.block(pb).instructions)
+          let passed = run function.insertInstruction(pb, pos, Operation.Cast {operation: Cast.IntToPtr}, addressKind, &[List<u64>.get(&fromIndexes, at)], place)
+          let edgeAt = List<usize>.get(&fromEdges, at)
+          let loaded = List<u64>.get(&List<Edge>.asSlice(&function.block(pb).edges)[edgeAt].arguments, parameter)
+          function.setArgument(pb, edgeAt, parameter, passed)
+          run List<u64>.append(&mut stale, loaded)
+          at = at + usize.ONE
+        }
+        function.setSwitch(bi, tagInt, move cases, move edges)
+      }
+      changed = true
+    }
+    bi = bi + usize.ONE
+  }
+  if List<u64>.length(&stale) != usize.ZERO {
+    let mut counts = run useCounts(&function.*)
+    let mut si = usize.ZERO
+    while si < List<u64>.length(&stale) {
+      run removeIfUnused(&mut function, &mut counts, List<u64>.get(&stale, si))
+      si = si + usize.ONE
+    }
+  }
+  return changed
+}
+
+fn sameName(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut i = usize.ZERO
+  while i < left.length {
+    if left[i] != right[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}

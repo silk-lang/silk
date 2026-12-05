@@ -1,0 +1,693 @@
+//! Phase 5 character constant evaluation, escape sequence decoding, and string literal encoding
+//! (`TP-5`, `LEX-8`, `LEX-9`, `LEX-10`), parameterized by `semantic.CTarget` and `c.Standard`.
+
+import c.Standard { CStandard, LanguageMode }
+import c.Uax31
+import c.Uax31 { UcnContext, UcnResult, Utf8Decode }
+import semantic.CTarget { CTarget, IntKind }
+import silk.collections.bytes { Bytes }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+
+/// Encoding prefix on a C character constant or string literal.
+pub enum CharPrefix {
+  /// Unprefixed (`'a'`, `"abc"`).
+  Plain,
+  /// Wide (`L'a'`, `L"abc"`), using target `wchar_t`.
+  Wide,
+  /// UTF-8 (`u8'a'` in C23+, `u8"abc"` in C11+).
+  Utf8,
+  /// UTF-16 (`u'a'`, `u"abc"` in C11+).
+  Utf16,
+  /// UTF-32 (`U'a'`, `U"abc"` in C11+).
+  Utf32,
+}
+
+/// Reason an escape sequence failed validation (`LEX-9`).
+pub enum EscapeErrorKind {
+  TrailingBackslash,
+  UnknownEscape,
+  MissingHexDigits,
+  NumericEscapeOutOfRange,
+  InvalidUcn,
+}
+
+/// Result of decoding one escape sequence beginning at `\` inside a char constant or string literal.
+pub union DecodedEscape {
+  /// Raw numeric code unit from an octal (`\ooo`) or hexadecimal (`\x...`) escape; written directly
+  /// as a single code unit without UTF-8/UTF-16 re-encoding.
+  RawUnit {
+    pub value: u32,
+    pub next: usize,
+  },
+  /// Character or UCN Unicode scalar value; encoded in the target literal's character encoding.
+  Scalar {
+    pub codepoint: u32,
+    pub next: usize,
+  },
+  /// Malformed or out-of-range escape sequence.
+  Error {
+    pub kind: EscapeErrorKind,
+    pub next: usize,
+  },
+}
+
+impl Copy for DecodedEscape {}
+
+/// Reason a character constant or string literal failed Phase 5 evaluation (`TP-5`, `LEX-8`,
+/// `LEX-10`).
+pub enum CharConstErrorKind {
+  UnsupportedPrefixInMode,
+  EmptyConstant,
+  MultiCharNotAllowed,
+  MultiCharOverflow,
+  NonSingleCodeUnit,
+  InvalidUtf8,
+  EscapeError,
+}
+
+/// Evaluated value and type of a Phase 5 character constant (also usable directly in `#if`
+/// constant expressions).
+pub struct CharConstValue {
+  /// Signed value (sign-extended for signed types; valid whenever `isSigned` is `true`, or when
+  /// the unsigned value fits in `i64`).
+  pub signedValue: i64,
+  /// Unsigned value (two's-complement 64-bit bit pattern when `signedValue < 0`, or exact unsigned
+  /// value when `!isSigned`).
+  pub unsignedValue: u64,
+  /// `true` if the character constant's C type is signed (`int` for plain; `target.wcharSigned()`
+  /// for `L`; always `false` for `u8`, `u`, `U`).
+  pub isSigned: bool,
+  /// Underlying C integer type of the character constant.
+  pub intKind: IntKind,
+  /// `true` if a plain character constant contained more than one encoded byte (`-Wmultichar`).
+  pub isMultiChar: bool,
+}
+
+impl Copy for CharConstValue {}
+
+/// Result of evaluating a character constant.
+pub union CharConstResult {
+  Value {
+    pub value: CharConstValue,
+  },
+  Error {
+    pub kind: CharConstErrorKind,
+    pub offset: usize,
+  },
+}
+
+impl Copy for CharConstResult {}
+
+/// Encoded code-unit bytes of a single Phase 5 string literal (excluding the trailing NUL).
+pub struct EncodedString {
+  /// Little-endian encoded code units (without trailing NUL; call [`appendNul`] after Phase 6
+  /// string concatenation).
+  pub bytes: Bytes,
+  /// Width of each code unit in bytes (`1`, `2`, or `4`).
+  pub unitWidth: u32,
+  /// Number of encoded code units (excluding NUL).
+  pub unitCount: usize,
+}
+
+/// Result of encoding a Phase 5 string literal.
+pub union StringEncodeResult {
+  Encoded {
+    pub encoded: EncodedString,
+  },
+  Error {
+    pub kind: CharConstErrorKind,
+    pub offset: usize,
+  },
+}
+
+/// Parses a literal encoding prefix (`""`, `"L"`, `"u8"`, `"u"`, `"U"`).
+pub fn parsePrefix(bytes: &[u8]) -> Option<CharPrefix> {
+  if bytes.length == 0 {
+    return Option<CharPrefix>.some(CharPrefix.Plain)
+  }
+  if bytes == b"L" {
+    return Option<CharPrefix>.some(CharPrefix.Wide)
+  }
+  if bytes == b"u8" {
+    return Option<CharPrefix>.some(CharPrefix.Utf8)
+  }
+  if bytes == b"u" {
+    return Option<CharPrefix>.some(CharPrefix.Utf16)
+  }
+  if bytes == b"U" {
+    return Option<CharPrefix>.some(CharPrefix.Utf32)
+  }
+  return Option<CharPrefix>.none()
+}
+
+/// Returns the code-unit width in bytes (`1`, `2`, or `4`) for `prefix` on `target`.
+pub fn unitByteWidth(prefix: CharPrefix, target: &CTarget) -> u32 {
+  return match prefix {
+    CharPrefix.Plain => 1
+    CharPrefix.Utf8 => 1
+    CharPrefix.Utf16 => 2
+    CharPrefix.Utf32 => 4
+    CharPrefix.Wide => target.wcharLayout().size
+  }
+}
+
+fn isAtLeastC11(mode: LanguageMode) -> bool {
+  return match mode.standard {
+    CStandard.C11 => true
+    CStandard.C17 => true
+    CStandard.C23 => true
+    _ => false
+  }
+}
+
+fn isAtLeastC99(mode: LanguageMode) -> bool {
+  return match mode.standard {
+    CStandard.C90 => false
+    CStandard.C94 => false
+    _ => true
+  }
+}
+
+/// Returns whether `prefix` is permitted on a character constant in `mode` (`u`/`U` require C11+;
+/// `u8` character constants require C23).
+pub fn isCharPrefixAllowed(prefix: CharPrefix, mode: LanguageMode) -> bool {
+  return match prefix {
+    CharPrefix.Plain => true
+    CharPrefix.Wide => true
+    CharPrefix.Utf8 => mode.isC23()
+    CharPrefix.Utf16 => isAtLeastC11(mode)
+    CharPrefix.Utf32 => isAtLeastC11(mode)
+  }
+}
+
+/// Returns whether `prefix` is permitted on a string literal in `mode` (`u8`/`u`/`U` require
+/// C11+).
+pub fn isStringPrefixAllowed(prefix: CharPrefix, mode: LanguageMode) -> bool {
+  return match prefix {
+    CharPrefix.Plain => true
+    CharPrefix.Wide => true
+    CharPrefix.Utf8 => isAtLeastC11(mode)
+    CharPrefix.Utf16 => isAtLeastC11(mode)
+    CharPrefix.Utf32 => isAtLeastC11(mode)
+  }
+}
+
+/// Combines encoding prefixes during Phase 6 adjacent string literal concatenation (ISO C 6.4.5p5).
+/// Returns `None` when two distinct non-plain prefixes conflict (e.g. `L"a" u8"b"`).
+pub fn mergeStringPrefix(left: CharPrefix, right: CharPrefix) -> Option<CharPrefix> {
+  if left == CharPrefix.Plain {
+    return Option<CharPrefix>.some(right)
+  }
+  if right == CharPrefix.Plain || left == right {
+    return Option<CharPrefix>.some(left)
+  }
+  return Option<CharPrefix>.none()
+}
+
+fn maxUnitValue(unitBytes: u32) -> u64 {
+  if unitBytes == 1 {
+    return 0xff
+  }
+  if unitBytes == 2 {
+    return 0xffff
+  }
+  return 0xffffffff
+}
+
+fn hexDigit(b: u8) -> u8 {
+  if b >= '0' && b <= '9' {
+    return b - '0'
+  }
+  if b >= 'a' && b <= 'f' {
+    return (b - 'a') + 10
+  }
+  if b >= 'A' && b <= 'F' {
+    return (b - 'A') + 10
+  }
+  return 0xff
+}
+
+/// Decodes one escape sequence beginning at `backslashAt` in `bytes` (`LEX-9`).
+///
+/// `unitBytes` is the target code-unit width (`1`, `2`, or `4`) used to range-check octal and
+/// hexadecimal escapes.
+pub fn decodeEscape(
+  bytes: &[u8],
+  backslashAt: usize,
+  unitBytes: u32,
+  mode: LanguageMode,
+) -> DecodedEscape {
+  if backslashAt + 1 >= bytes.length || bytes[backslashAt] != '\\' {
+    return DecodedEscape.Error { kind: EscapeErrorKind.TrailingBackslash, next: bytes.length }
+  }
+  let esc = bytes[backslashAt + 1]
+  let after = backslashAt + 2
+  // Simple escape sequences (ISO C 6.4.4.4).
+  if esc == '\'' || esc == '"' || esc == '?' || esc == '\\' {
+    return DecodedEscape.Scalar { codepoint: u8.toU32(esc), next: after }
+  }
+  if esc == 'a' { return DecodedEscape.Scalar { codepoint: 0x07, next: after } }
+  if esc == 'b' { return DecodedEscape.Scalar { codepoint: 0x08, next: after } }
+  if esc == 'f' { return DecodedEscape.Scalar { codepoint: 0x0c, next: after } }
+  if esc == 'n' { return DecodedEscape.Scalar { codepoint: 0x0a, next: after } }
+  if esc == 'r' { return DecodedEscape.Scalar { codepoint: 0x0d, next: after } }
+  if esc == 't' { return DecodedEscape.Scalar { codepoint: 0x09, next: after } }
+  if esc == 'v' { return DecodedEscape.Scalar { codepoint: 0x0b, next: after } }
+  if esc == 'e' && mode.gnuExtensions {
+    return DecodedEscape.Scalar { codepoint: 0x1b, next: after }
+  }
+
+  // Octal escape: 1 to 3 octal digits (`0`..`7`).
+  if esc >= '0' && esc <= '7' {
+    let mut val: u64 = u8.toU64(esc - '0')
+    let mut pos = after
+    let mut count: usize = 1
+    while count < 3 && pos < bytes.length && bytes[pos] >= '0' && bytes[pos] <= '7' {
+      val = val * 8 + u8.toU64(bytes[pos] - '0')
+      pos = pos + usize.ONE
+      count = count + usize.ONE
+    }
+    if val > maxUnitValue(unitBytes) {
+      return DecodedEscape.Error { kind: EscapeErrorKind.NumericEscapeOutOfRange, next: pos }
+    }
+    return DecodedEscape.RawUnit { value: u64.toU32(val), next: pos }
+  }
+
+  // Hexadecimal escape: `\x` followed by one or more hex digits (unbounded length, range-checked).
+  if esc == 'x' {
+    let mut pos = after
+    if pos >= bytes.length || hexDigit(bytes[pos]) == 0xff {
+      return DecodedEscape.Error { kind: EscapeErrorKind.MissingHexDigits, next: pos }
+    }
+    let limit = maxUnitValue(unitBytes)
+    let mut val: u64 = 0
+    let mut overflowed = false
+    while pos < bytes.length {
+      let d = hexDigit(bytes[pos])
+      if d == 0xff {
+        break
+      }
+      if !overflowed {
+        let d64 = u8.toU64(d)
+        if val > (limit - d64) / 16 {
+          overflowed = true
+        } else {
+          val = val * 16 + d64
+        }
+      }
+      pos = pos + usize.ONE
+    }
+    if overflowed {
+      return DecodedEscape.Error { kind: EscapeErrorKind.NumericEscapeOutOfRange, next: pos }
+    }
+    return DecodedEscape.RawUnit { value: u64.toU32(val), next: pos }
+  }
+
+  // Universal character name (`\uXXXX` / `\UXXXXXXXX`, C99+).
+  if (esc == 'u' || esc == 'U') && isAtLeastC99(mode) {
+    return match Uax31.parseUcn(bytes, backslashAt, UcnContext.CharOrStringLiteral, mode) {
+      UcnResult.Scalar { codepoint, next } => DecodedEscape.Scalar { codepoint: codepoint, next: next }
+      UcnResult.Error { next, .. } => DecodedEscape.Error { kind: EscapeErrorKind.InvalidUcn, next: next }
+    }
+  }
+
+  return DecodedEscape.Error { kind: EscapeErrorKind.UnknownEscape, next: after }
+}
+
+fn signExtend8(b: u8) -> i64 {
+  if b >= 0x80 {
+    return u8.toI64(b) - 256
+  }
+  return u8.toI64(b)
+}
+
+fn signExtend16(v: u32) -> i64 {
+  if v >= 0x8000 {
+    return u32.toI64(v) - 65536
+  }
+  return u32.toI64(v)
+}
+
+fn signExtend32(v: u32) -> i64 {
+  let wide = u32.toU64(v)
+  if (v & 0x80000000) != 0 {
+    return -u64.toI64(u64.wrappingSubtract(0x100000000, wide))
+  }
+  return u64.toI64(wide)
+}
+
+fn signedToUnsignedBits(v: i64) -> u64 {
+  if v >= 0 {
+    return i64.toU64(v)
+  }
+  let mag = i64.toU64(-v)
+  return u64.wrappingSubtract(0, mag)
+}
+
+fn appendUtf8BytesToArray(buf: &mut [u8; 8], len: &mut usize, cp: u32) -> () {
+  if cp < 0x80 {
+    if len.* < 8 {
+      buf[len.*] = u32.toU8(cp)
+    }
+    len.* = len.* + usize.ONE
+  } else if cp < 0x800 {
+    if len.* + 2 <= 8 {
+      buf[len.*] = u32.toU8(0xc0 | u32.shiftRight(cp, 6))
+      buf[len.* + 1] = u32.toU8(0x80 | (cp & 0x3f))
+    }
+    len.* = len.* + 2
+  } else if cp < 0x10000 {
+    if len.* + 3 <= 8 {
+      buf[len.*] = u32.toU8(0xe0 | u32.shiftRight(cp, 12))
+      buf[len.* + 1] = u32.toU8(0x80 | (u32.shiftRight(cp, 6) & 0x3f))
+      buf[len.* + 2] = u32.toU8(0x80 | (cp & 0x3f))
+    }
+    len.* = len.* + 3
+  } else {
+    if len.* + 4 <= 8 {
+      buf[len.*] = u32.toU8(0xf0 | u32.shiftRight(cp, 18))
+      buf[len.* + 1] = u32.toU8(0x80 | (u32.shiftRight(cp, 12) & 0x3f))
+      buf[len.* + 2] = u32.toU8(0x80 | (u32.shiftRight(cp, 6) & 0x3f))
+      buf[len.* + 3] = u32.toU8(0x80 | (cp & 0x3f))
+    }
+    len.* = len.* + 4
+  }
+}
+
+/// Evaluates a Phase 5 C character constant (`TP-5`, `LEX-8`) from its prefix and unquoted content
+/// bytes, respecting target `char` and `wchar_t` width and signedness.
+pub fn evalCharConstant(
+  prefix: CharPrefix,
+  content: &[u8],
+  target: &CTarget,
+  mode: LanguageMode,
+) -> CharConstResult {
+  if !isCharPrefixAllowed(prefix, mode) {
+    return CharConstResult.Error { kind: CharConstErrorKind.UnsupportedPrefixInMode, offset: 0 }
+  }
+  if content.length == 0 {
+    return CharConstResult.Error { kind: CharConstErrorKind.EmptyConstant, offset: 0 }
+  }
+  let unitWidth = unitByteWidth(prefix, target)
+
+  // Plain character constants may contain multiple bytes (big-endian packed `int`, matching
+  // Clang/GCC) or a single byte sign/zero-extended according to `target.charSigned()`.
+  if prefix == CharPrefix.Plain {
+    let mut raw: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut byteCount = usize.ZERO
+    let mut at = usize.ZERO
+    while at < content.length {
+      if content[at] == '\\' {
+        match decodeEscape(content, at, 1, mode) {
+          DecodedEscape.RawUnit { value, next } => {
+            if byteCount < 8 {
+              raw[byteCount] = u32.toU8(value)
+            }
+            byteCount = byteCount + usize.ONE
+            at = next
+          }
+          DecodedEscape.Scalar { codepoint, next } => {
+            appendUtf8BytesToArray(&mut raw, &mut byteCount, codepoint)
+            at = next
+          }
+          DecodedEscape.Error { .. } => {
+            return CharConstResult.Error { kind: CharConstErrorKind.EscapeError, offset: at }
+          }
+        }
+      } else {
+        match Uax31.decodeUtf8(content, at) {
+          Utf8Decode.Scalar { codepoint, next } => {
+            appendUtf8BytesToArray(&mut raw, &mut byteCount, codepoint)
+            at = next
+          }
+          Utf8Decode.Invalid { offset, .. } => {
+            return CharConstResult.Error { kind: CharConstErrorKind.InvalidUtf8, offset: offset }
+          }
+        }
+      }
+      if byteCount > 4 {
+        return CharConstResult.Error { kind: CharConstErrorKind.MultiCharOverflow, offset: at }
+      }
+    }
+    if byteCount == 1 {
+      let s: i64 = if target.charSigned() {
+        signExtend8(raw[0])
+      } else {
+        u8.toI64(raw[0])
+      }
+      return CharConstResult.Value {
+        value: CharConstValue {
+          signedValue: s,
+          unsignedValue: signedToUnsignedBits(s),
+          isSigned: true,
+          intKind: IntKind.Int,
+          isMultiChar: false,
+        },
+      }
+    }
+    let mut packed: u32 = 0
+    let mut i = usize.ZERO
+    while i < byteCount {
+      packed = u32.shiftLeft(packed, 8) | u8.toU32(raw[i])
+      i = i + usize.ONE
+    }
+    let s = signExtend32(packed)
+    return CharConstResult.Value {
+      value: CharConstValue {
+        signedValue: s,
+        unsignedValue: signedToUnsignedBits(s),
+        isSigned: true,
+        intKind: IntKind.Int,
+        isMultiChar: true,
+      },
+    }
+  }
+
+  // Prefixed character constants (`u8`, `u`, `U`, `L`): decode exactly one character/escape.
+  let mut unitVal: u32 = 0
+  let mut isRaw = false
+  let nextPos: usize = if content[0] == '\\' {
+    match decodeEscape(content, 0, unitWidth, mode) {
+      DecodedEscape.RawUnit { value, next } => {
+        unitVal = value
+        isRaw = true
+        next
+      }
+      DecodedEscape.Scalar { codepoint, next } => {
+        unitVal = codepoint
+        next
+      }
+      DecodedEscape.Error { .. } => {
+        return CharConstResult.Error { kind: CharConstErrorKind.EscapeError, offset: 0 }
+      }
+    }
+  } else {
+    match Uax31.decodeUtf8(content, 0) {
+      Utf8Decode.Scalar { codepoint, next } => {
+        unitVal = codepoint
+        next
+      }
+      Utf8Decode.Invalid { offset, .. } => {
+        return CharConstResult.Error { kind: CharConstErrorKind.InvalidUtf8, offset: offset }
+      }
+    }
+  }
+
+  if nextPos < content.length {
+    return CharConstResult.Error { kind: CharConstErrorKind.MultiCharNotAllowed, offset: nextPos }
+  }
+
+  // Single-code-unit representability check for scalar values.
+  if !isRaw {
+    if prefix == CharPrefix.Utf8 && unitVal > 0x7f {
+      return CharConstResult.Error { kind: CharConstErrorKind.NonSingleCodeUnit, offset: 0 }
+    }
+    if (prefix == CharPrefix.Utf16 || (prefix == CharPrefix.Wide && unitWidth == 2))
+      && unitVal > 0xffff {
+      return CharConstResult.Error { kind: CharConstErrorKind.NonSingleCodeUnit, offset: 0 }
+    }
+  }
+
+  return match prefix {
+    CharPrefix.Utf8 => CharConstResult.Value {
+      value: CharConstValue {
+        signedValue: u32.toI64(unitVal),
+        unsignedValue: u32.toU64(unitVal),
+        isSigned: false,
+        intKind: IntKind.UnsignedChar,
+        isMultiChar: false,
+      },
+    }
+    CharPrefix.Utf16 => CharConstResult.Value {
+      value: CharConstValue {
+        signedValue: u32.toI64(unitVal),
+        unsignedValue: u32.toU64(unitVal),
+        isSigned: false,
+        intKind: IntKind.UnsignedShort,
+        isMultiChar: false,
+      },
+    }
+    CharPrefix.Utf32 => CharConstResult.Value {
+      value: CharConstValue {
+        signedValue: u32.toI64(unitVal),
+        unsignedValue: u32.toU64(unitVal),
+        isSigned: false,
+        intKind: IntKind.UnsignedInt,
+        isMultiChar: false,
+      },
+    }
+    CharPrefix.Wide => {
+      let signed = target.wcharSigned()
+      let s: i64 = if !signed {
+        u32.toI64(unitVal)
+      } else if unitWidth == 2 {
+        signExtend16(unitVal)
+      } else {
+        signExtend32(unitVal)
+      }
+      let u: u64 = if signed {
+        signedToUnsignedBits(s)
+      } else {
+        u32.toU64(unitVal)
+      }
+      CharConstResult.Value {
+        value: CharConstValue {
+          signedValue: s,
+          unsignedValue: u,
+          isSigned: signed,
+          intKind: target.wcharKind(),
+          isMultiChar: false,
+        },
+      }
+    }
+    CharPrefix.Plain => Intrinsic.trap("unreachable")
+  }
+}
+
+effect fn appendLe16(out: &mut Bytes, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let buf: [u8; 2] = [u32.toU8(v & 0xff), u32.toU8(u32.shiftRight(v, 8) & 0xff)]
+  run out.append(&buf)
+}
+
+effect fn appendLe32(out: &mut Bytes, v: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let buf: [u8; 4] = [
+    u32.toU8(v & 0xff),
+    u32.toU8(u32.shiftRight(v, 8) & 0xff),
+    u32.toU8(u32.shiftRight(v, 16) & 0xff),
+    u32.toU8(u32.shiftRight(v, 24) & 0xff),
+  ]
+  run out.append(&buf)
+}
+
+effect fn appendUnitRaw(out: &mut Bytes, value: u32, unitWidth: u32) -> usize
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if unitWidth == 1 {
+    let b: [u8; 1] = [u32.toU8(value & 0xff)]
+    run out.append(&b)
+  } else if unitWidth == 2 {
+    run appendLe16(&mut out.*, value)
+  } else {
+    run appendLe32(&mut out.*, value)
+  }
+  return usize.ONE
+}
+
+effect fn appendScalarEncoded(out: &mut Bytes, cp: u32, unitWidth: u32) -> usize
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if unitWidth == 1 {
+    let before = out.length()
+    let _ok = run Uax31.encodeUtf8(&mut out.*, cp)
+    return out.length() - before
+  }
+  if unitWidth == 2 {
+    if cp <= 0xffff {
+      run appendLe16(&mut out.*, cp)
+      return usize.ONE
+    }
+    // UTF-16 surrogate pair for supplementary plane scalars (> U+FFFF).
+    let adj = cp - 0x10000
+    let hi = 0xd800 + u32.shiftRight(adj, 10)
+    let lo = 0xdc00 + (adj & 0x3ff)
+    run appendLe16(&mut out.*, hi)
+    run appendLe16(&mut out.*, lo)
+    return 2
+  }
+  run appendLe32(&mut out.*, cp)
+  return usize.ONE
+}
+
+/// Appends one terminating NUL code unit (`1`, `2`, or `4` zero bytes) for `prefix` on `target`.
+pub effect fn appendNul(out: &mut Bytes, prefix: CharPrefix, target: &CTarget) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let _w = run appendUnitRaw(&mut out.*, 0, unitByteWidth(prefix, target))
+}
+
+/// Encodes one Phase 5 string literal's unquoted `content` into little-endian code units (`TP-5`,
+/// `LEX-10`) for `prefix` on `target`.
+pub effect fn encodeStringLiteral(
+  prefix: CharPrefix,
+  content: &[u8],
+  target: &CTarget,
+  mode: LanguageMode,
+) -> StringEncodeResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !isStringPrefixAllowed(prefix, mode) {
+    return StringEncodeResult.Error {
+      kind: CharConstErrorKind.UnsupportedPrefixInMode,
+      offset: 0,
+    }
+  }
+  let unitWidth = unitByteWidth(prefix, target)
+  let mut out = Bytes.make()
+  let mut unitCount = usize.ZERO
+  let mut at = usize.ZERO
+  while at < content.length {
+    if content[at] == '\\' {
+      match decodeEscape(content, at, unitWidth, mode) {
+        DecodedEscape.RawUnit { value, next } => {
+          unitCount = unitCount + (run appendUnitRaw(&mut out, value, unitWidth))
+          at = next
+        }
+        DecodedEscape.Scalar { codepoint, next } => {
+          unitCount = unitCount + (run appendScalarEncoded(&mut out, codepoint, unitWidth))
+          at = next
+        }
+        DecodedEscape.Error { .. } => {
+          return StringEncodeResult.Error { kind: CharConstErrorKind.EscapeError, offset: at }
+        }
+      }
+    } else {
+      match Uax31.decodeUtf8(content, at) {
+        Utf8Decode.Scalar { codepoint, next } => {
+          unitCount = unitCount + (run appendScalarEncoded(&mut out, codepoint, unitWidth))
+          at = next
+        }
+        Utf8Decode.Invalid { offset, .. } => {
+          return StringEncodeResult.Error { kind: CharConstErrorKind.InvalidUtf8, offset: offset }
+        }
+      }
+    }
+  }
+  return StringEncodeResult.Encoded {
+    encoded: EncodedString {
+      bytes: move out,
+      unitWidth: unitWidth,
+      unitCount: unitCount,
+    },
+  }
+}

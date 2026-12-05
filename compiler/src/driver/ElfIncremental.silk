@@ -1,0 +1,2227 @@
+//! Incremental in-place Linux x86-64 ELF64 linker (`ElfIncremental`).
+//!
+//! # When to use
+//! Call [`linkOrPatch`] in dev builds of Linux x86-64 PIE executables (`--backend direct`,
+//! `--optimization none`). On the initial build, `ElfLink` emits an incremental-ready ELF64
+//! executable with fixed-slot 8-byte Silk call thunks (`.silk.thunks`), 2x over-allocated
+//! `.text`/`.rodata` headroom, and a compact `<output>.elfstate` sidecar. On subsequent rebuilds:
+//! - If 0 Silk atoms and 0 native inputs changed, linking is skipped in under a millisecond.
+//! - If only Silk function bodies changed (or new Silk functions were added within headroom),
+//!   only the changed code/rodata bytes, their 5-byte `jmp rel32` thunk slots, and any moved
+//!   `.eh_frame` FDE / `silk_frames` entries are patched directly in place via POSIX `pwrite`
+//!   (with an automatic `ETXTBSY`-safe atomic copy/rename fallback if the executable is running),
+//!   skipping all C/C++ `.o`/`.a`/`.so` parsing and skipping rewriting untouched megabytes.
+//! - If native inputs, TLS, static data objects, dynamic imports, or segment headroom change,
+//!   [`linkOrPatch`] transparently falls back to a clean full [`ElfLink.linkWithOptions`] build
+//!   with fresh 2x headroom.
+
+import backend.FragmentIcf
+import backend.FragmentIcf {AddressSignificance}
+import backend.X86Encode
+import backend.X86Object
+import backend.X86Object {Function, Object, Pointer as ObjectPointer, RelocationKind, RodataJumpEntry}
+import driver.ElfDebug {DebugLineMap}
+import driver.ElfInput
+import driver.ElfInput {DynamicExport, LinkError, SharedLib}
+import driver.ElfLink
+import driver.ElfLink {
+  IncDataRela,
+  IncEhEntry,
+  IncFreeBlock,
+  IncFuncRecord,
+  IncGlobalRecord,
+  IncObjRecord,
+  IncrementalState,
+  LinkOptions,
+}
+import driver.HostRename
+import driver.HostRename {FilePatch, PatchOutcome}
+import driver.WasmNames {FunctionNames}
+import semantic.ContentHash {ContentHash}
+import semantic.InternIndex {InternIndex}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.collections.slice {Slice}
+import silk.core.effect {Effect}
+import silk.core.option {Option}
+import silk.core.ownership {Copy}
+import silk.core.result {Result}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.i64
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.system.filesystem {DirectoryInfo, FileError, FileInfo, FileSystem, Path}
+
+/// How [`linkOrPatch`] satisfied a Linux x86-64 direct link request.
+pub enum LinkMode {
+  /// Output binary and sidecar were already completely up to date (zero bytes written).
+  Skipped,
+  /// Only modified/added Silk functions were patched in place via `pwrite` (or atomic swap on `ETXTBSY`).
+  Patched,
+  /// Performed a full `ElfLink` build and wrote fresh incremental layout state.
+  Full,
+}
+
+/// Summary returned by [`linkOrPatch`].
+pub struct IncrementalResult {
+  /// Which link path ran (`Skipped`, `Patched`, or `Full`).
+  pub mode: LinkMode,
+  /// Number of Silk functions patched in place (non-zero when `mode == LinkMode.Patched`).
+  pub patchedCount: usize,
+}
+impl Copy for IncrementalResult {}
+
+// Internal helper for sorting `.eh_frame_hdr` entries when a Silk function moves.
+struct HdrPair {
+  funcVaddr: u64,
+  fdeVaddr: u64,
+}
+impl Copy for HdrPair {}
+
+// Queued newly allocated, moved, or in-place edited `.data` / pointer-bearing object awaiting pointer relocation.
+struct PendingPtrObj {
+  objInIdx: usize,
+  vaddr: u64,
+  fileOff: u64,
+  padSize: u64,
+  inPlace: bool,
+}
+impl Copy for PendingPtrObj {}
+
+// ---- Byte Utilities ----
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn startsWithBytes(haystack: &[u8], prefix: &[u8]) -> bool {
+  if haystack.length < prefix.length { return false }
+  let mut i = usize.ZERO
+  while i < prefix.length {
+    if haystack[i] != prefix[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+// Returns the byte index of `.constant.` inside `name` if `name` is a function-private constant
+// (`<fn>.constant.<N>`), or `None` otherwise.
+fn findPrivateConstantPrefix(name: &[u8]) -> Option<usize> {
+  let needle: &[u8] = b".constant."
+  if name.length <= needle.length { return Option<usize>.none() }
+  let limit = name.length - needle.length
+  let mut i = usize.ONE
+  while i <= limit {
+    let mut k = usize.ZERO
+    while k < needle.length && name[i + k] == needle[k] {
+      k = k + usize.ONE
+    }
+    if k == needle.length {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+fn alignUp(v: u64, align: u64) -> u64 {
+  if align <= 1 { return v }
+  let rem = v % align
+  if rem == 0 { return v }
+  return v + (align - rem)
+}
+
+fn maxU64(a: u64, b: u64) -> u64 {
+  if a > b { return a }
+  return b
+}
+
+fn chunkHashMix(high: u64, low: u64) -> u64 {
+  return high ^ u64.shiftLeft(low, 13) ^ u64.shiftRight(low, 7)
+}
+
+fn putU32Le(out: &mut Bytes, at: usize, v: u64) -> () {
+  let buf = Bytes.asMutSlice(&mut out.*)
+  buf[at] = u64.wrappingToU8(v & 255)
+  buf[at + 1] = u64.wrappingToU8(u64.shiftRight(v, 8) & 255)
+  buf[at + 2] = u64.wrappingToU8(u64.shiftRight(v, 16) & 255)
+  buf[at + 3] = u64.wrappingToU8(u64.shiftRight(v, 24) & 255)
+}
+
+fn putU64Le(out: &mut Bytes, at: usize, v: u64) -> () {
+  putU32Le(&mut out.*, at, v & 0xFFFFFFFF)
+  putU32Le(&mut out.*, at + 4, u64.shiftRight(v, 32))
+}
+
+fn readU32Le(data: &[u8], at: usize) -> u64 {
+  return u8.toU64(data[at])
+    | u64.shiftLeft(u8.toU64(data[at + 1]), 8)
+    | u64.shiftLeft(u8.toU64(data[at + 2]), 16)
+    | u64.shiftLeft(u8.toU64(data[at + 3]), 24)
+}
+
+fn readU64Le(data: &[u8], at: usize) -> u64 {
+  return readU32Le(data, at) | u64.shiftLeft(readU32Le(data, at + 4), 32)
+}
+
+// Scans raw concatenated `X86Object` chunks (`\0x86` magic `0x36387800`) without decoding and
+// appends each chunk's 128-bit `ContentHash`. Returns `false` if framing is malformed.
+effect fn collectChunkHashes(
+  fragments: &[u8],
+  outHigh: &mut List<u64>,
+  outLow: &mut List<u64>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut at = usize.ZERO
+  while at + 8 <= fragments.length {
+    if readU32Le(fragments, at) != 0x36387800 { return false }
+    let length = u64.toUsize(readU32Le(fragments, at + 4))
+    if length < 8 || at + length > fragments.length { return false }
+    let ch = ContentHash.of(Slice.view<u8>(fragments, at, length))
+    run List<u64>.append(&mut outHigh.*, ch.high)
+    run List<u64>.append(&mut outLow.*, ch.low)
+    at = at + length
+  }
+  return at == fragments.length
+}
+
+effect fn writeLenBytes(out: &mut Bytes, data: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run X86Encode.u32Le(&mut out.*, usize.toU64(data.length))
+  return run Bytes.append(&mut out.*, data)
+}
+
+effect fn readLenBytes(data: &[u8], pos: &mut usize) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  if pos.* + 4 > data.length { return Option<Bytes>.none() }
+  let len = u64.toUsize(readU32Le(data, pos.*))
+  pos.* = pos.* + 4
+  if pos.* + len > data.length { return Option<Bytes>.none() }
+  let out = run Bytes.copy(Slice.view<u8>(data, pos.*, len))
+  pos.* = pos.* + len
+  return Option<Bytes>.some(move out)
+}
+
+fn readU64Field(data: &[u8], pos: &mut usize) -> Option<u64> {
+  if pos.* + 8 > data.length { return Option<u64>.none() }
+  let v = readU64Le(data, pos.*)
+  pos.* = pos.* + 8
+  return Option<u64>.some(v)
+}
+
+// ---- Sidecar `<output>.elfstate` Path & Serialization ----
+
+/// Returns the sidecar incremental linker state path `<output>.elfstate`.
+pub effect fn statePathFor(output: &Path) -> Path ! FileError | OutOfMemoryError ? &mut Allocator {
+  let mut p = run Bytes.copy(Path.rawBytes(output))
+  run Bytes.append(&mut p, b".elfstate")
+  return run Path.fromBytes(Bytes.asSlice(&p))
+}
+
+/// Serializes an [`IncrementalState`] to its compact binary `<output>.elfstate` format.
+pub effect fn encodeState(st: &IncrementalState) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run Bytes.append(&mut out, b"SILKELF3")
+  run X86Encode.u32Le(&mut out, 3) // format version 3 (data, TLS, and dynamic import headroom)
+  run X86Encode.u64Le(&mut out, st.inputsHashHigh)
+  run X86Encode.u64Le(&mut out, st.inputsHashLow)
+  run X86Encode.u64Le(&mut out, st.binarySize)
+  run X86Encode.u64Le(&mut out, st.thunksVaddr)
+  run X86Encode.u64Le(&mut out, st.thunksFileOff)
+  run X86Encode.u64Le(&mut out, st.thunksCount)
+  run X86Encode.u64Le(&mut out, st.thunksCap)
+  run X86Encode.u64Le(&mut out, st.textCursorVaddr)
+  run X86Encode.u64Le(&mut out, st.textCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.textLimitVaddr)
+  run X86Encode.u64Le(&mut out, st.rodataCursorVaddr)
+  run X86Encode.u64Le(&mut out, st.rodataCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.rodataLimitVaddr)
+  run X86Encode.u64Le(&mut out, st.dataCursorVaddr)
+  run X86Encode.u64Le(&mut out, st.dataCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.dataLimitVaddr)
+  run X86Encode.u64Le(&mut out, st.relaCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.relaLimitFileOff)
+  run X86Encode.u64Le(&mut out, st.ehFrameHdrVaddr)
+  run X86Encode.u64Le(&mut out, st.ehFrameHdrFileOff)
+  run X86Encode.u64Le(&mut out, st.ehFrameHdrCount)
+  run X86Encode.u64Le(&mut out, st.tlsBlockSize)
+  run X86Encode.u64Le(&mut out, st.tdataCursorVaddr)
+  run X86Encode.u64Le(&mut out, st.tdataCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.tdataLimitVaddr)
+  run X86Encode.u64Le(&mut out, st.dynsymFileOff)
+  run X86Encode.u64Le(&mut out, st.dynsymCursorIdx)
+  run X86Encode.u64Le(&mut out, st.dynsymLimitIdx)
+  run X86Encode.u64Le(&mut out, st.dynstrFileOff)
+  run X86Encode.u64Le(&mut out, st.dynstrCursorOff)
+  run X86Encode.u64Le(&mut out, st.dynstrLimitOff)
+  run X86Encode.u64Le(&mut out, st.versymFileOff)
+  run X86Encode.u64Le(&mut out, st.gotCursorVaddr)
+  run X86Encode.u64Le(&mut out, st.gotCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.gotLimitVaddr)
+  run X86Encode.u64Le(&mut out, st.pltCursorVaddr)
+  run X86Encode.u64Le(&mut out, st.pltCursorFileOff)
+  run X86Encode.u64Le(&mut out, st.pltLimitVaddr)
+
+  let funcs = List<IncFuncRecord>.asSlice(&st.funcs)
+  run X86Encode.u64Le(&mut out, usize.toU64(funcs.length))
+  let mut i = usize.ZERO
+  while i < funcs.length {
+    let f = &funcs[i]
+    run writeLenBytes(&mut out, Bytes.asSlice(&f.symbol))
+    run writeLenBytes(&mut out, Bytes.asSlice(&f.exported))
+    run X86Encode.u64Le(&mut out, f.digestHigh)
+    run X86Encode.u64Le(&mut out, f.digestLow)
+    run X86Encode.u64Le(&mut out, f.bodyVaddr)
+    run X86Encode.u64Le(&mut out, f.bodyFileOff)
+    run X86Encode.u64Le(&mut out, f.bodySize)
+    run X86Encode.u64Le(&mut out, f.bodyCap)
+    run X86Encode.u64Le(&mut out, usize.toU64(f.thunkSlot))
+    run X86Encode.u64Le(&mut out, f.rodataVaddr)
+    run X86Encode.u64Le(&mut out, f.rodataFileOff)
+    run X86Encode.u64Le(&mut out, f.rodataSize)
+    run X86Encode.u64Le(&mut out, f.rodataCap)
+    run X86Encode.u64Le(&mut out, f.fdeFileOff)
+    run X86Encode.u64Le(&mut out, f.fdeVaddr)
+    run X86Encode.u64Le(&mut out, f.silkFrameFileOff)
+    run X86Encode.u64Le(&mut out, f.silkFrameRelaAddendFileOff)
+    i = i + usize.ONE
+  }
+
+  let objs = List<IncObjRecord>.asSlice(&st.objs)
+  run X86Encode.u64Le(&mut out, usize.toU64(objs.length))
+  i = usize.ZERO
+  while i < objs.length {
+    let o = &objs[i]
+    run writeLenBytes(&mut out, Bytes.asSlice(&o.symbol))
+    run X86Encode.u64Le(&mut out, o.digestHigh)
+    run X86Encode.u64Le(&mut out, o.digestLow)
+    run X86Encode.u64Le(&mut out, o.vaddr)
+    run X86Encode.u64Le(&mut out, o.fileOff)
+    run X86Encode.u64Le(&mut out, o.size)
+    let mut flags: u8 = 0
+    if o.isTls { flags = u8.bitOr(flags, 1) }
+    if o.isFramed { flags = u8.bitOr(flags, 2) }
+    if o.isSeen { flags = u8.bitOr(flags, 4) }
+    run X86Encode.byte(&mut out, flags)
+    i = i + usize.ONE
+  }
+
+  let globs = List<IncGlobalRecord>.asSlice(&st.globals)
+  run X86Encode.u64Le(&mut out, usize.toU64(globs.length))
+  i = usize.ZERO
+  while i < globs.length {
+    let g = &globs[i]
+    run writeLenBytes(&mut out, Bytes.asSlice(&g.name))
+    run X86Encode.u64Le(&mut out, g.vaddr)
+    run X86Encode.u64Le(&mut out, g.gotSlotVaddr)
+    run X86Encode.u64Le(&mut out, g.pltSlotVaddr)
+    run X86Encode.u64Le(&mut out, g.gotTpOffSlotVaddr)
+    let flags: u8 = u8.bitOr(if g.isDynamic { 1 } else { 0 }, if g.isTls { 2 } else { 0 })
+    run X86Encode.byte(&mut out, flags)
+    i = i + usize.ONE
+  }
+
+  let eh = List<IncEhEntry>.asSlice(&st.nativeEhEntries)
+  run X86Encode.u64Le(&mut out, usize.toU64(eh.length))
+  i = usize.ZERO
+  while i < eh.length {
+    run X86Encode.u64Le(&mut out, eh[i].funcVaddr)
+    run X86Encode.u64Le(&mut out, eh[i].fdeVaddr)
+    i = i + usize.ONE
+  }
+
+  let tf = List<IncFreeBlock>.asSlice(&st.textFreeList)
+  run X86Encode.u64Le(&mut out, usize.toU64(tf.length))
+  i = usize.ZERO
+  while i < tf.length {
+    run X86Encode.u64Le(&mut out, tf[i].vaddr)
+    run X86Encode.u64Le(&mut out, tf[i].fileOff)
+    run X86Encode.u64Le(&mut out, tf[i].cap)
+    i = i + usize.ONE
+  }
+
+  let rf = List<IncFreeBlock>.asSlice(&st.rodataFreeList)
+  run X86Encode.u64Le(&mut out, usize.toU64(rf.length))
+  i = usize.ZERO
+  while i < rf.length {
+    run X86Encode.u64Le(&mut out, rf[i].vaddr)
+    run X86Encode.u64Le(&mut out, rf[i].fileOff)
+    run X86Encode.u64Le(&mut out, rf[i].cap)
+    i = i + usize.ONE
+  }
+
+  let chHigh = List<u64>.asSlice(&st.chunkHashHigh)
+  let chLow = List<u64>.asSlice(&st.chunkHashLow)
+  let chCount = if chHigh.length < chLow.length { chHigh.length } else { chLow.length }
+  run X86Encode.u64Le(&mut out, usize.toU64(chCount))
+  i = usize.ZERO
+  while i < chCount {
+    run X86Encode.u64Le(&mut out, chHigh[i])
+    run X86Encode.u64Le(&mut out, chLow[i])
+    i = i + usize.ONE
+  }
+
+  let drs = List<IncDataRela>.asSlice(&st.dataRelas)
+  run X86Encode.u64Le(&mut out, usize.toU64(drs.length))
+  i = usize.ZERO
+  while i < drs.length {
+    run X86Encode.u64Le(&mut out, drs[i].ownerObjVaddr)
+    run X86Encode.u64Le(&mut out, drs[i].slotVaddr)
+    run X86Encode.u64Le(&mut out, drs[i].relaFileOff)
+    i = i + usize.ONE
+  }
+
+  return move out
+}
+
+/// Deserializes an [`IncrementalState`] from `<output>.elfstate` bytes; returns `None` on version
+/// mismatch or truncation so the caller safely falls back to a full link.
+pub effect fn decodeState(data: &[u8]) -> Option<IncrementalState> ! OutOfMemoryError ? &mut Allocator {
+  if data.length < 12 { return Option<IncrementalState>.none() }
+  if !sameBytes(Slice.view<u8>(data, usize.ZERO, 8), b"SILKELF3") { return Option<IncrementalState>.none() }
+  if readU32Le(data, 8) != 3 { return Option<IncrementalState>.none() }
+  let mut pos: usize = 12
+
+  if pos + 38 * 8 > data.length { return Option<IncrementalState>.none() }
+  let inputsHashHigh = readU64Le(data, pos)
+  pos = pos + 8
+  let inputsHashLow = readU64Le(data, pos)
+  pos = pos + 8
+  let binarySize = readU64Le(data, pos)
+  pos = pos + 8
+  let thunksVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let thunksFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let thunksCount = readU64Le(data, pos)
+  pos = pos + 8
+  let thunksCap = readU64Le(data, pos)
+  pos = pos + 8
+  let textCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let textCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let textLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let rodataCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let rodataCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let rodataLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let dataCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let dataCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let dataLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let relaCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let relaLimitFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let ehFrameHdrVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let ehFrameHdrFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let ehFrameHdrCount = readU64Le(data, pos)
+  pos = pos + 8
+  let tlsBlockSize = readU64Le(data, pos)
+  pos = pos + 8
+  let tdataCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let tdataCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let tdataLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let dynsymFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let dynsymCursorIdx = readU64Le(data, pos)
+  pos = pos + 8
+  let dynsymLimitIdx = readU64Le(data, pos)
+  pos = pos + 8
+  let dynstrFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let dynstrCursorOff = readU64Le(data, pos)
+  pos = pos + 8
+  let dynstrLimitOff = readU64Le(data, pos)
+  pos = pos + 8
+  let versymFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let gotCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let gotCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let gotLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let pltCursorVaddr = readU64Le(data, pos)
+  pos = pos + 8
+  let pltCursorFileOff = readU64Le(data, pos)
+  pos = pos + 8
+  let pltLimitVaddr = readU64Le(data, pos)
+  pos = pos + 8
+
+  let fnCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  let mut funcs = run List<IncFuncRecord>.makeWithCapacity(fnCount)
+  let mut i = usize.ZERO
+  while i < fnCount {
+    let sym = match move run readLenBytes(data, &mut pos) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+    }
+    let exp = match move run readLenBytes(data, &mut pos) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+    }
+    if pos + 15 * 8 > data.length { return Option<IncrementalState>.none() }
+    let dh = readU64Le(data, pos)
+    pos = pos + 8
+    let dl = readU64Le(data, pos)
+    pos = pos + 8
+    let bv = readU64Le(data, pos)
+    pos = pos + 8
+    let bf = readU64Le(data, pos)
+    pos = pos + 8
+    let bs = readU64Le(data, pos)
+    pos = pos + 8
+    let bc = readU64Le(data, pos)
+    pos = pos + 8
+    let ts = u64.toUsize(readU64Le(data, pos))
+    pos = pos + 8
+    let rv = readU64Le(data, pos)
+    pos = pos + 8
+    let rf = readU64Le(data, pos)
+    pos = pos + 8
+    let rs = readU64Le(data, pos)
+    pos = pos + 8
+    let rc = readU64Le(data, pos)
+    pos = pos + 8
+    let fdf = readU64Le(data, pos)
+    pos = pos + 8
+    let fdv = readU64Le(data, pos)
+    pos = pos + 8
+    let sff = readU64Le(data, pos)
+    pos = pos + 8
+    let sfr = readU64Le(data, pos)
+    pos = pos + 8
+    run List<IncFuncRecord>.append(&mut funcs, IncFuncRecord {
+      symbol: move sym, exported: move exp, digestHigh: dh, digestLow: dl,
+      bodyVaddr: bv, bodyFileOff: bf, bodySize: bs, bodyCap: bc, thunkSlot: ts,
+      rodataVaddr: rv, rodataFileOff: rf, rodataSize: rs, rodataCap: rc,
+      fdeFileOff: fdf, fdeVaddr: fdv, silkFrameFileOff: sff, silkFrameRelaAddendFileOff: sfr,
+    })
+    i = i + usize.ONE
+  }
+
+  let objCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  let mut objs = run List<IncObjRecord>.makeWithCapacity(objCount)
+  i = usize.ZERO
+  while i < objCount {
+    let sym = match move run readLenBytes(data, &mut pos) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+    }
+    if pos + 5 * 8 + 1 > data.length { return Option<IncrementalState>.none() }
+    let dh = readU64Le(data, pos)
+    pos = pos + 8
+    let dl = readU64Le(data, pos)
+    pos = pos + 8
+    let v = readU64Le(data, pos)
+    pos = pos + 8
+    let fo = readU64Le(data, pos)
+    pos = pos + 8
+    let sz = readU64Le(data, pos)
+    pos = pos + 8
+    let fl = data[pos]
+    pos = pos + usize.ONE
+    run List<IncObjRecord>.append(&mut objs, IncObjRecord {
+      symbol: move sym, digestHigh: dh, digestLow: dl, vaddr: v, fileOff: fo, size: sz,
+      isTls: u8.bitAnd(fl, 1) != 0, isFramed: u8.bitAnd(fl, 2) != 0, isSeen: u8.bitAnd(fl, 4) != 0,
+    })
+    i = i + usize.ONE
+  }
+
+  let globCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  let mut globals = run List<IncGlobalRecord>.makeWithCapacity(globCount)
+  i = usize.ZERO
+  while i < globCount {
+    let name = match move run readLenBytes(data, &mut pos) {
+      Option<Bytes>.Some {value} => move value
+      Option<Bytes>.None => { return Option<IncrementalState>.none() }
+    }
+    if pos + 4 * 8 + 1 > data.length { return Option<IncrementalState>.none() }
+    let v = readU64Le(data, pos)
+    pos = pos + 8
+    let gv = readU64Le(data, pos)
+    pos = pos + 8
+    let pv = readU64Le(data, pos)
+    pos = pos + 8
+    let tv = readU64Le(data, pos)
+    pos = pos + 8
+    let fl = data[pos]
+    pos = pos + usize.ONE
+    run List<IncGlobalRecord>.append(&mut globals, IncGlobalRecord {
+      name: move name, vaddr: v, gotSlotVaddr: gv, pltSlotVaddr: pv, gotTpOffSlotVaddr: tv,
+      isDynamic: u8.bitAnd(fl, 1) != 0, isTls: u8.bitAnd(fl, 2) != 0,
+    })
+    i = i + usize.ONE
+  }
+
+  let ehCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  if pos + ehCount * 16 > data.length { return Option<IncrementalState>.none() }
+  let mut nativeEh = run List<IncEhEntry>.makeWithCapacity(ehCount)
+  i = usize.ZERO
+  while i < ehCount {
+    let fv = readU64Le(data, pos)
+    pos = pos + 8
+    let ev = readU64Le(data, pos)
+    pos = pos + 8
+    run List<IncEhEntry>.append(&mut nativeEh, IncEhEntry {funcVaddr: fv, fdeVaddr: ev})
+    i = i + usize.ONE
+  }
+
+  let tfCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  if pos + tfCount * 24 > data.length { return Option<IncrementalState>.none() }
+  let mut textFree = run List<IncFreeBlock>.makeWithCapacity(tfCount)
+  i = usize.ZERO
+  while i < tfCount {
+    let v = readU64Le(data, pos)
+    pos = pos + 8
+    let fo = readU64Le(data, pos)
+    pos = pos + 8
+    let cp = readU64Le(data, pos)
+    pos = pos + 8
+    run List<IncFreeBlock>.append(&mut textFree, IncFreeBlock {vaddr: v, fileOff: fo, cap: cp})
+    i = i + usize.ONE
+  }
+
+  let rfCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  if pos + rfCount * 24 > data.length { return Option<IncrementalState>.none() }
+  let mut roFree = run List<IncFreeBlock>.makeWithCapacity(rfCount)
+  i = usize.ZERO
+  while i < rfCount {
+    let v = readU64Le(data, pos)
+    pos = pos + 8
+    let fo = readU64Le(data, pos)
+    pos = pos + 8
+    let cp = readU64Le(data, pos)
+    pos = pos + 8
+    run List<IncFreeBlock>.append(&mut roFree, IncFreeBlock {vaddr: v, fileOff: fo, cap: cp})
+    i = i + usize.ONE
+  }
+
+  let chCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  if pos + chCount * 16 > data.length { return Option<IncrementalState>.none() }
+  let mut chHigh = run List<u64>.makeWithCapacity(chCount)
+  let mut chLow = run List<u64>.makeWithCapacity(chCount)
+  i = usize.ZERO
+  while i < chCount {
+    let hi = readU64Le(data, pos)
+    pos = pos + 8
+    let lo = readU64Le(data, pos)
+    pos = pos + 8
+    run List<u64>.append(&mut chHigh, hi)
+    run List<u64>.append(&mut chLow, lo)
+    i = i + usize.ONE
+  }
+
+  let drCount = match readU64Field(data, &mut pos) {
+    Option<u64>.Some {value} => u64.toUsize(value)
+    Option<u64>.None => { return Option<IncrementalState>.none() }
+  }
+  if pos + drCount * 24 > data.length { return Option<IncrementalState>.none() }
+  let mut dataRelas = run List<IncDataRela>.makeWithCapacity(drCount)
+  i = usize.ZERO
+  while i < drCount {
+    let ov = readU64Le(data, pos)
+    pos = pos + 8
+    let sv = readU64Le(data, pos)
+    pos = pos + 8
+    let rf = readU64Le(data, pos)
+    pos = pos + 8
+    run List<IncDataRela>.append(&mut dataRelas, IncDataRela {
+      ownerObjVaddr: ov, slotVaddr: sv, relaFileOff: rf,
+    })
+    i = i + usize.ONE
+  }
+
+  return Option<IncrementalState>.some(IncrementalState {
+    inputsHashHigh: inputsHashHigh,
+    inputsHashLow: inputsHashLow,
+    binarySize: binarySize,
+    thunksVaddr: thunksVaddr,
+    thunksFileOff: thunksFileOff,
+    thunksCount: thunksCount,
+    thunksCap: thunksCap,
+    textCursorVaddr: textCursorVaddr,
+    textCursorFileOff: textCursorFileOff,
+    textLimitVaddr: textLimitVaddr,
+    rodataCursorVaddr: rodataCursorVaddr,
+    rodataCursorFileOff: rodataCursorFileOff,
+    rodataLimitVaddr: rodataLimitVaddr,
+    dataCursorVaddr: dataCursorVaddr,
+    dataCursorFileOff: dataCursorFileOff,
+    dataLimitVaddr: dataLimitVaddr,
+    relaCursorFileOff: relaCursorFileOff,
+    relaLimitFileOff: relaLimitFileOff,
+    ehFrameHdrVaddr: ehFrameHdrVaddr,
+    ehFrameHdrFileOff: ehFrameHdrFileOff,
+    ehFrameHdrCount: ehFrameHdrCount,
+    tlsBlockSize: tlsBlockSize,
+    tdataCursorVaddr: tdataCursorVaddr,
+    tdataCursorFileOff: tdataCursorFileOff,
+    tdataLimitVaddr: tdataLimitVaddr,
+    dynsymFileOff: dynsymFileOff,
+    dynsymCursorIdx: dynsymCursorIdx,
+    dynsymLimitIdx: dynsymLimitIdx,
+    dynstrFileOff: dynstrFileOff,
+    dynstrCursorOff: dynstrCursorOff,
+    dynstrLimitOff: dynstrLimitOff,
+    versymFileOff: versymFileOff,
+    gotCursorVaddr: gotCursorVaddr,
+    gotCursorFileOff: gotCursorFileOff,
+    gotLimitVaddr: gotLimitVaddr,
+    pltCursorVaddr: pltCursorVaddr,
+    pltCursorFileOff: pltCursorFileOff,
+    pltLimitVaddr: pltLimitVaddr,
+    funcs: move funcs,
+    objs: move objs,
+    globals: move globals,
+    nativeEhEntries: move nativeEh,
+    textFreeList: move textFree,
+    rodataFreeList: move roFree,
+    chunkHashHigh: move chHigh,
+    chunkHashLow: move chLow,
+    dataRelas: move dataRelas,
+  })
+}
+
+// ---- Native Input Fingerprinting ----
+
+effect fn fingerprintInputs(
+  options: &LinkOptions,
+  hasDebugLine: bool,
+) -> ContentHash ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut st = ContentHash.stream()
+  let mut flags: u64 = 0
+  if options.shared { flags = flags | 1 }
+  if options.includeStart { flags = flags | 2 }
+  if options.incremental { flags = flags | 4 }
+  if hasDebugLine { flags = flags | 8 }
+  ContentHash.appendWord(&mut st, flags, 1)
+  ContentHash.append(&mut st, Bytes.asSlice(&options.soname))
+  ContentHash.appendWord(&mut st, 0, 1)
+
+  let rpaths = List<Bytes>.asSlice(&options.rpaths)
+  ContentHash.appendWord(&mut st, usize.toU64(rpaths.length), 8)
+  let mut i = usize.ZERO
+  while i < rpaths.length {
+    ContentHash.append(&mut st, Bytes.asSlice(&rpaths[i]))
+    ContentHash.appendWord(&mut st, 0, 1)
+    i = i + usize.ONE
+  }
+
+  let search = List<Path>.asSlice(&options.searchPaths)
+  ContentHash.appendWord(&mut st, usize.toU64(search.length), 8)
+  i = usize.ZERO
+  while i < search.length {
+    ContentHash.append(&mut st, Path.rawBytes(&search[i]))
+    ContentHash.appendWord(&mut st, 0, 1)
+    i = i + usize.ONE
+  }
+
+  let libs = List<Bytes>.asSlice(&options.libraries)
+  ContentHash.appendWord(&mut st, usize.toU64(libs.length), 8)
+  i = usize.ZERO
+  while i < libs.length {
+    ContentHash.append(&mut st, Bytes.asSlice(&libs[i]))
+    ContentHash.appendWord(&mut st, 0, 1)
+    i = i + usize.ONE
+  }
+
+  // Hash native `.o` and `.a` contents when present (0 file reads for pure-Silk projects!).
+  let objs = List<Path>.asSlice(&options.objects)
+  ContentHash.appendWord(&mut st, usize.toU64(objs.length), 8)
+  i = usize.ZERO
+  while i < objs.length {
+    ContentHash.append(&mut st, Path.rawBytes(&objs[i]))
+    ContentHash.appendWord(&mut st, 0, 1)
+    let raw = run FileSystem.readFile(&objs[i])
+    ContentHash.appendWord(&mut st, usize.toU64(Bytes.length(&raw)), 8)
+    ContentHash.append(&mut st, Bytes.asSlice(&raw))
+    i = i + usize.ONE
+  }
+
+  let archs = List<Path>.asSlice(&options.archives)
+  ContentHash.appendWord(&mut st, usize.toU64(archs.length), 8)
+  i = usize.ZERO
+  while i < archs.length {
+    ContentHash.append(&mut st, Path.rawBytes(&archs[i]))
+    ContentHash.appendWord(&mut st, 0, 1)
+    let raw = run FileSystem.readFile(&archs[i])
+    ContentHash.appendWord(&mut st, usize.toU64(Bytes.length(&raw)), 8)
+    ContentHash.append(&mut st, Bytes.asSlice(&raw))
+    i = i + usize.ONE
+  }
+
+  return ContentHash.finish(move st)
+}
+
+// ---- Headroom & Free-List Allocator ----
+
+fn allocFromPool(
+  freeList: &mut List<IncFreeBlock>,
+  cursorVaddr: &mut u64,
+  cursorFileOff: &mut u64,
+  limitVaddr: u64,
+  needSize: u64,
+) -> Option<IncFreeBlock> {
+  let aligned = alignUp(if needSize == 0 { 16 } else { needSize }, 16)
+  // First-fit scan over free list.
+  let count = List<IncFreeBlock>.length(&freeList.*)
+  let mut i = usize.ZERO
+  while i < count {
+    let blk = List<IncFreeBlock>.get(&freeList.*, i)
+    if blk.cap >= aligned {
+      drop List<IncFreeBlock>.remove(&mut freeList.*, i)
+      return Option<IncFreeBlock>.some(blk)
+    }
+    i = i + usize.ONE
+  }
+  // Bump from segment headroom.
+  let startV = alignUp(cursorVaddr.*, 16)
+  let delta = startV - cursorVaddr.*
+  let startF = cursorFileOff.* + delta
+  if startV + aligned > limitVaddr {
+    return Option<IncFreeBlock>.none()
+  }
+  cursorVaddr.* = startV + aligned
+  cursorFileOff.* = startF + aligned
+  return Option<IncFreeBlock>.some(IncFreeBlock {vaddr: startV, fileOff: startF, cap: aligned})
+}
+
+fn allocFromDataBump(
+  cursorVaddr: &mut u64,
+  cursorFileOff: &mut u64,
+  limitVaddr: u64,
+  needSize: u64,
+  alignment: u64,
+) -> Option<IncFreeBlock> {
+  let align = maxU64(16, alignment)
+  let aligned = alignUp(if needSize == 0 { 16 } else { needSize }, 16)
+  let startV = alignUp(cursorVaddr.*, align)
+  let delta = startV - cursorVaddr.*
+  let startF = cursorFileOff.* + delta
+  if startV + aligned > limitVaddr {
+    return Option<IncFreeBlock>.none()
+  }
+  cursorVaddr.* = startV + aligned
+  cursorFileOff.* = startF + aligned
+  return Option<IncFreeBlock>.some(IncFreeBlock {vaddr: startV, fileOff: startF, cap: aligned})
+}
+
+// ---- Core In-Place Patch Engine ----
+
+effect fn applyPatchesFallbackAtomic(
+  output: &Path,
+  patches: &[FilePatch],
+) -> () ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut img = run FileSystem.readFile(output)
+  let buf = Bytes.asMutSlice(&mut img)
+  let mut pi = usize.ZERO
+  while pi < patches.length {
+    let off = u64.toUsize(patches[pi].offset)
+    let src = Bytes.asSlice(&patches[pi].bytes)
+    let mut k = usize.ZERO
+    while k < src.length {
+      buf[off + k] = src[k]
+      k = k + usize.ONE
+    }
+    pi = pi + usize.ONE
+  }
+  let mut pendingBytes = run Bytes.copy(Path.rawBytes(output))
+  run Bytes.append(&mut pendingBytes, b".elf-partial")
+  let pendingPath = run Path.fromBytes(Bytes.asSlice(&pendingBytes))
+  run FileSystem.writeFile(&pendingPath, Bytes.asSlice(&img))
+  drop run HostRename.makeExecutable(&pendingPath)
+  if !run HostRename.replaceFile(&pendingPath, output) {
+    run FileSystem.writeFile(output, Bytes.asSlice(&img))
+    drop run HostRename.makeExecutable(output)
+  }
+}
+
+// Checks whether `name` is exported by `libc.so.6` (which is always already in `DT_NEEDED` for
+// PIE executables) so a brand-new libc import can be patched in place into spare `.dynsym` /
+// `.dynstr` / `.got` / `.plt` / `.rela.dyn` slots without rewriting `DT_NEEDED`.
+effect fn lookupLibcExport(libs: &[SharedLib], name: &[u8]) -> Option<bool>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut li = usize.ZERO
+  while li < libs.length {
+    if sameBytes(Bytes.asSlice(&libs[li].soname), b"libc.so.6") {
+      let exports = List<DynamicExport>.asSlice(&libs[li].exports)
+      let h = InternIndex.hashBytes(0, name)
+      let mut slot = InternIndex.first(&libs[li].exportIndex, h)
+      while slot != usize.MAX {
+        if sameBytes(Bytes.asSlice(&exports[slot].name), name) {
+          return Option<bool>.some(exports[slot].isObject)
+        }
+        slot = InternIndex.after(&libs[li].exportIndex, slot)
+      }
+    }
+    li = li + usize.ONE
+  }
+  return Option<bool>.none()
+}
+
+// Allocates an 8-byte slot in `.got` headroom, returning `(slotVaddr, slotFileOff)`.
+fn allocGotSlot(state: &mut IncrementalState) -> Option<IncFreeBlock> {
+  if state.gotCursorVaddr + 8 > state.gotLimitVaddr {
+    return Option<IncFreeBlock>.none()
+  }
+  let v = state.gotCursorVaddr
+  let f = state.gotCursorFileOff
+  state.gotCursorVaddr = v + 8
+  state.gotCursorFileOff = f + 8
+  return Option<IncFreeBlock>.some(IncFreeBlock { vaddr: v, fileOff: f, cap: 8 })
+}
+
+// Allocates an 8-byte stub in `.plt` headroom and emits `FF 25 <rel32 to gotSlotVaddr> 66 90`.
+effect fn allocPltStub(
+  state: &mut IncrementalState,
+  gotSlotVaddr: u64,
+  patches: &mut List<FilePatch>,
+) -> Option<u64> ! OutOfMemoryError ? &mut Allocator {
+  if state.pltCursorVaddr + 8 > state.pltLimitVaddr {
+    return Option<u64>.none()
+  }
+  let stubVaddr = state.pltCursorVaddr
+  let stubFileOff = state.pltCursorFileOff
+  state.pltCursorVaddr = stubVaddr + 8
+  state.pltCursorFileOff = stubFileOff + 8
+  let rel = u64.wrappingToI64(gotSlotVaddr) - u64.wrappingToI64(stubVaddr + 6)
+  let mut stub = Bytes.make()
+  run X86Encode.byte(&mut stub, 0xFF)
+  run X86Encode.byte(&mut stub, 0x25)
+  run X86Encode.u32Le(&mut stub, i64.wrappingToU64(rel))
+  run X86Encode.byte(&mut stub, 0x66)
+  run X86Encode.byte(&mut stub, 0x90)
+  run List<FilePatch>.append(&mut patches.*, FilePatch { offset: stubFileOff, bytes: move stub })
+  return Option<u64>.some(stubVaddr)
+}
+
+// Emits a brand-new dynamic import into spare `.dynstr`, `.dynsym`, `.gnu.version`, `.got`,
+// `.rela.dyn` (`R_X86_64_GLOB_DAT`), and (for functions) `.plt` headroom in place.
+effect fn patchNewDynamicImport(
+  state: &mut IncrementalState,
+  globIdx: &mut InternIndex,
+  name: &[u8],
+  isObject: bool,
+  patches: &mut List<FilePatch>,
+) -> Option<usize> ! OutOfMemoryError ? &mut Allocator {
+  let nameBytesNeeded = usize.toU64(name.length) + 1
+  if state.dynsymCursorIdx >= state.dynsymLimitIdx
+    || state.dynstrCursorOff + nameBytesNeeded > state.dynstrLimitOff
+    || state.relaCursorFileOff + 24 > state.relaLimitFileOff {
+    return Option<usize>.none()
+  }
+  let gotBlk = match allocGotSlot(&mut state.*) {
+    Option<IncFreeBlock>.Some { value } => value
+    Option<IncFreeBlock>.None => { return Option<usize>.none() }
+  }
+  let dynsymIdx = state.dynsymCursorIdx
+  state.dynsymCursorIdx = dynsymIdx + 1
+  let nameOff = state.dynstrCursorOff
+  state.dynstrCursorOff = nameOff + nameBytesNeeded
+
+  // 1. Append `name\0` into `.dynstr` headroom.
+  let mut strPatch = run Bytes.copy(name)
+  run X86Encode.byte(&mut strPatch, 0)
+  run List<FilePatch>.append(&mut patches.*, FilePatch {
+    offset: state.dynstrFileOff + nameOff,
+    bytes: move strPatch,
+  })
+
+  // 2. Patch 24-byte `Elf64_Sym` into `.dynsym` spare slot (STB_GLOBAL = 1, STT_FUNC=2 / STT_OBJECT=1).
+  let symType: u8 = if isObject { 1 } else { 2 }
+  let stInfo = u8.bitOr(u8.shiftLeft(1, 4), symType)
+  let mut symPatch = Bytes.make()
+  run X86Encode.u32Le(&mut symPatch, nameOff)
+  run X86Encode.byte(&mut symPatch, stInfo)
+  run X86Encode.byte(&mut symPatch, 0)
+  run X86Encode.u16Le(&mut symPatch, 0)
+  run X86Encode.u64Le(&mut symPatch, 0)
+  run X86Encode.u64Le(&mut symPatch, 0)
+  run List<FilePatch>.append(&mut patches.*, FilePatch {
+    offset: state.dynsymFileOff + dynsymIdx * 24,
+    bytes: move symPatch,
+  })
+
+  // 3. Patch `.gnu.version` entry to `VER_NDX_GLOBAL` (1).
+  let mut verPatch = Bytes.make()
+  run X86Encode.u16Le(&mut verPatch, 1)
+  run List<FilePatch>.append(&mut patches.*, FilePatch {
+    offset: state.versymFileOff + dynsymIdx * 2,
+    bytes: move verPatch,
+  })
+
+  // 4. Patch `.rela.dyn` spare slot with `R_X86_64_GLOB_DAT` (6) targeting `gotBlk.vaddr`.
+  let mut relaPatch = Bytes.make()
+  run X86Encode.u64Le(&mut relaPatch, gotBlk.vaddr)
+  run X86Encode.u64Le(&mut relaPatch, u64.shiftLeft(dynsymIdx, 32) | ElfInput.rGlobDat())
+  run X86Encode.u64Le(&mut relaPatch, 0)
+  run List<FilePatch>.append(&mut patches.*, FilePatch {
+    offset: state.relaCursorFileOff,
+    bytes: move relaPatch,
+  })
+  state.relaCursorFileOff = state.relaCursorFileOff + 24
+
+  // 5. Allocate `.plt` stub for function imports.
+  let pltAddr: u64 = if !isObject {
+    match run allocPltStub(&mut state.*, gotBlk.vaddr, &mut patches.*) {
+      Option<u64>.Some { value } => value
+      Option<u64>.None => { return Option<usize>.none() }
+    }
+  } else {
+    0
+  }
+
+  let newIdx = List<IncGlobalRecord>.length(&state.globals)
+  run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
+    name: run Bytes.copy(name),
+    vaddr: 0,
+    gotSlotVaddr: gotBlk.vaddr,
+    pltSlotVaddr: pltAddr,
+    gotTpOffSlotVaddr: 0,
+    isDynamic: true,
+    isTls: false,
+  })
+  run InternIndex.record(&mut globIdx.*, InternIndex.hashBytes(0, name))
+  return Option<usize>.some(newIdx)
+}
+
+effect fn tryPatchInPlace(
+  output: &Path,
+  statePath: &Path,
+  state: &mut IncrementalState,
+  inputsHash: ContentHash,
+  fragments: &[u8],
+) -> Option<IncrementalResult> ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  // 1. Validate fingerprint and existing output binary length.
+  if state.inputsHashHigh != inputsHash.high || state.inputsHashLow != inputsHash.low {
+    return Option<IncrementalResult>.none()
+  }
+  let fileLen = match move run Effect.result(FileSystem.stat(output)) {
+    Result<FileInfo | DirectoryInfo, FileError>.Success {value} => match move value {
+      FileInfo file => usize.toU64(file.byteLength)
+      DirectoryInfo dir => {
+        drop dir
+        return Option<IncrementalResult>.none()
+      }
+    }
+    Result<FileInfo | DirectoryInfo, FileError>.Failure {error} => {
+      drop error
+      return Option<IncrementalResult>.none()
+    }
+  }
+  if fileLen != state.binarySize {
+    return Option<IncrementalResult>.none()
+  }
+
+  // 2. O(dirty) chunk filter: scan raw `X86Object` chunk boundaries without decoding and skip
+  //    any chunk whose 128-bit `ContentHash` matches the previous link.
+  let oldChHigh = List<u64>.asSlice(&state.chunkHashHigh)
+  let oldChLow = List<u64>.asSlice(&state.chunkHashLow)
+  let oldChLen = if oldChHigh.length < oldChLow.length { oldChHigh.length } else { oldChLow.length }
+  let mut oldChunkIdx = InternIndex.make()
+  let mut ci0 = usize.ZERO
+  while ci0 < oldChLen {
+    run InternIndex.record(&mut oldChunkIdx, chunkHashMix(oldChHigh[ci0], oldChLow[ci0]))
+    ci0 = ci0 + usize.ONE
+  }
+
+  let mut newChunkHigh = run List<u64>.makeWithCapacity(oldChLen)
+  let mut newChunkLow = run List<u64>.makeWithCapacity(oldChLen)
+  let mut dirtyBytes = Bytes.make()
+  let mut at = usize.ZERO
+  while at + 8 <= fragments.length {
+    if readU32Le(fragments, at) != 0x36387800 {
+      return Option<IncrementalResult>.none()
+    }
+    let length = u64.toUsize(readU32Le(fragments, at + 4))
+    if length < 8 || at + length > fragments.length {
+      return Option<IncrementalResult>.none()
+    }
+    let chunk = Slice.view<u8>(fragments, at, length)
+    let ch = ContentHash.of(chunk)
+    run List<u64>.append(&mut newChunkHigh, ch.high)
+    run List<u64>.append(&mut newChunkLow, ch.low)
+    let mut matchedChunk = false
+    let mut cSlot = InternIndex.first(&oldChunkIdx, chunkHashMix(ch.high, ch.low))
+    while cSlot != usize.MAX {
+      if oldChHigh[cSlot] == ch.high && oldChLow[cSlot] == ch.low {
+        matchedChunk = true
+        break
+      }
+      cSlot = InternIndex.after(&oldChunkIdx, cSlot)
+    }
+    if !matchedChunk {
+      run Bytes.append(&mut dirtyBytes, chunk)
+    }
+    at = at + length
+  }
+  if at != fragments.length {
+    return Option<IncrementalResult>.none()
+  }
+  if Bytes.length(&dirtyBytes) == usize.ZERO {
+    return Option<IncrementalResult>.some(IncrementalResult {
+      mode: LinkMode.Skipped,
+      patchedCount: usize.ZERO,
+    })
+  }
+
+  // 3. Decode ONLY the dirty `X86Object` chunks!
+  let mut decoded = run X86Object.decode(Bytes.asSlice(&dirtyBytes))
+  if List<Bytes>.length(&decoded.refused) > usize.ZERO {
+    return Option<IncrementalResult>.none()
+  }
+  let noAddrSig = AddressSignificance.none()
+  drop run FragmentIcf.foldX86Fragment(&mut decoded, &noAddrSig)
+
+  // 4. Build O(1) indices over `state.funcs`, `state.objs`, and `state.globals`.
+  let mut fnIdx = InternIndex.make()
+  let mut i = usize.ZERO
+  let existingFuncLen = List<IncFuncRecord>.length(&state.funcs)
+  while i < existingFuncLen {
+    let fSlice = List<IncFuncRecord>.asSlice(&state.funcs)
+    run InternIndex.record(&mut fnIdx, InternIndex.hashBytes(0, Bytes.asSlice(&fSlice[i].symbol)))
+    i = i + usize.ONE
+  }
+
+  let mut objIdx = InternIndex.make()
+  let existingObjLen = List<IncObjRecord>.length(&state.objs)
+  i = usize.ZERO
+  while i < existingObjLen {
+    let oSlice = List<IncObjRecord>.asSlice(&state.objs)
+    run InternIndex.record(&mut objIdx, InternIndex.hashBytes(0, Bytes.asSlice(&oSlice[i].symbol)))
+    i = i + usize.ONE
+  }
+
+  let mut globIdx = InternIndex.make()
+  let existingGlobLen = List<IncGlobalRecord>.length(&state.globals)
+  i = usize.ZERO
+  while i < existingGlobLen {
+    let gSlice = List<IncGlobalRecord>.asSlice(&state.globals)
+    run InternIndex.record(&mut globIdx, InternIndex.hashBytes(0, Bytes.asSlice(&gSlice[i].name)))
+    i = i + usize.ONE
+  }
+
+  // 5. Diff dirty Silk functions first and pre-assign thunk slots for any brand-new functions
+  //    so both mutually recursive new functions and newly allocated pointer-bearing objects can
+  //    resolve their thunk addresses immediately.
+  let inFuncs = List<Function>.asSlice(&decoded.functions)
+  let mut seenFnNames = List<Bytes>.make()
+  let mut seenFnIdx = InternIndex.make()
+  let mut changedInIdx = List<usize>.make()
+  let mut changedStateIdx = List<usize>.make()
+  let mut changedHashHigh = List<u64>.make()
+  let mut changedHashLow = List<u64>.make()
+
+  i = usize.ZERO
+  while i < inFuncs.length {
+    let f = &inFuncs[i]
+    let fName = Bytes.asSlice(&f.symbol)
+    let h = InternIndex.hashBytes(0, fName)
+    let mut dup = false
+    let mut s = InternIndex.first(&seenFnIdx, h)
+    let seenS = List<Bytes>.asSlice(&seenFnNames)
+    while s != usize.MAX {
+      if sameBytes(Bytes.asSlice(&seenS[s]), fName) {
+        dup = true
+        break
+      }
+      s = InternIndex.after(&seenFnIdx, s)
+    }
+    if !dup {
+      run List<Bytes>.append(&mut seenFnNames, run Bytes.copy(fName))
+      run InternIndex.record(&mut seenFnIdx, h)
+      let fh = ElfInput.hashFunction(f)
+      let fSlice = List<IncFuncRecord>.asSlice(&state.funcs)
+      let mut found = InternIndex.first(&fnIdx, h)
+      while found != usize.MAX && !sameBytes(Bytes.asSlice(&fSlice[found].symbol), fName) {
+        found = InternIndex.after(&fnIdx, found)
+      }
+      if found != usize.MAX {
+        if fSlice[found].digestHigh != fh.high || fSlice[found].digestLow != fh.low {
+          run List<usize>.append(&mut changedInIdx, i)
+          run List<usize>.append(&mut changedStateIdx, found)
+          run List<u64>.append(&mut changedHashHigh, fh.high)
+          run List<u64>.append(&mut changedHashLow, fh.low)
+        }
+      } else {
+        // Brand-new Silk function: pre-assign its thunk slot & register in `state.globals`.
+        if state.thunksCount >= state.thunksCap {
+          return Option<IncrementalResult>.none()
+        }
+        let slot = u64.toUsize(state.thunksCount)
+        state.thunksCount = state.thunksCount + 1
+        let thunkVaddr = state.thunksVaddr + usize.toU64(slot) * 8
+        let newStateIdx = List<IncFuncRecord>.length(&state.funcs)
+        let expName = Bytes.asSlice(&f.exported)
+        let mut expCopy = Bytes.make()
+        if expName.length > usize.ZERO && !sameBytes(expName, fName) {
+          expCopy = run Bytes.copy(expName)
+        }
+        run List<IncFuncRecord>.append(&mut state.funcs, IncFuncRecord {
+          symbol: run Bytes.copy(fName),
+          exported: move expCopy,
+          digestHigh: fh.high,
+          digestLow: fh.low,
+          bodyVaddr: 0, bodyFileOff: 0, bodySize: 0, bodyCap: 0,
+          thunkSlot: slot,
+          rodataVaddr: 0, rodataFileOff: 0, rodataSize: 0, rodataCap: 0,
+          fdeFileOff: 0, fdeVaddr: 0,
+          silkFrameFileOff: 0, silkFrameRelaAddendFileOff: 0,
+        })
+        run InternIndex.record(&mut fnIdx, h)
+        run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
+          name: run Bytes.copy(fName),
+          vaddr: thunkVaddr,
+          gotSlotVaddr: 0, pltSlotVaddr: 0, gotTpOffSlotVaddr: 0,
+          isDynamic: false, isTls: false,
+        })
+        run InternIndex.record(&mut globIdx, h)
+        if expName.length > usize.ZERO && !sameBytes(expName, fName) {
+          run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
+            name: run Bytes.copy(expName),
+            vaddr: thunkVaddr,
+            gotSlotVaddr: 0, pltSlotVaddr: 0, gotTpOffSlotVaddr: 0,
+            isDynamic: false, isTls: false,
+          })
+          run InternIndex.record(&mut globIdx, InternIndex.hashBytes(0, expName))
+        }
+        run List<usize>.append(&mut changedInIdx, i)
+        run List<usize>.append(&mut changedStateIdx, newStateIdx)
+        run List<u64>.append(&mut changedHashHigh, fh.high)
+        run List<u64>.append(&mut changedHashLow, fh.low)
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  // 6. Diff dirty Silk data objects:
+  //    - Pointer-free readonly `.rodata` objects use `.rodata` headroom.
+  //    - Mutable or pointer-bearing non-TLS, non-framed objects (`silk.string.*`, `.constant.*`,
+  //      vtables, trap sites) use bump-only `.data` headroom + spare `R_X86_64_NONE` slots in
+  //      `.rela.dyn` (patched to `R_X86_64_RELATIVE`).
+  //    - Existing 17-byte `silk_seen` records are updated in-place.
+  let mut patches = List<FilePatch>.make()
+  let mut changedObjs = usize.ZERO
+  let inObjs = List<Object>.asSlice(&decoded.objects)
+  let mut seenObjNames = List<Bytes>.make()
+  let mut seenObjIdx = InternIndex.make()
+  let mut pendingPtrObjs = List<PendingPtrObj>.make()
+  let mut movedConstPrefixes = List<Bytes>.make()
+
+  i = usize.ZERO
+  while i < inObjs.length {
+    let o = &inObjs[i]
+    let oName = Bytes.asSlice(&o.symbol)
+    let h = InternIndex.hashBytes(0, oName)
+    let mut dup = false
+    let mut s = InternIndex.first(&seenObjIdx, h)
+    let seenS = List<Bytes>.asSlice(&seenObjNames)
+    while s != usize.MAX {
+      if sameBytes(Bytes.asSlice(&seenS[s]), oName) {
+        dup = true
+        break
+      }
+      s = InternIndex.after(&seenObjIdx, s)
+    }
+    if !dup {
+      run List<Bytes>.append(&mut seenObjNames, run Bytes.copy(oName))
+      run InternIndex.record(&mut seenObjIdx, h)
+      let oh = ElfInput.hashObject(o)
+      let ptrCount = List<ObjectPointer>.length(&o.pointers)
+      let imgSlice = Bytes.asSlice(&o.image)
+      let imgSz = usize.toU64(imgSlice.length)
+      let mut found = InternIndex.first(&objIdx, h)
+      while found != usize.MAX {
+        let oSlice = List<IncObjRecord>.asSlice(&state.objs)
+        if sameBytes(Bytes.asSlice(&oSlice[found].symbol), oName) { break }
+        found = InternIndex.after(&objIdx, found)
+      }
+      if found == usize.MAX {
+        // Brand-new object.
+        if o.framed || o.seen {
+          return Option<IncrementalResult>.none()
+        }
+        if o.local {
+          // Brand-new Silk TLS object: allocate inside `.tdata` headroom + spare `GOTTPOFF` slot.
+          if ptrCount != usize.ZERO {
+            return Option<IncrementalResult>.none()
+          }
+          let blk = match allocFromDataBump(
+            &mut state.tdataCursorVaddr,
+            &mut state.tdataCursorFileOff,
+            state.tdataLimitVaddr,
+            imgSz,
+            o.alignment,
+          ) {
+            Option<IncFreeBlock>.Some {value} => value
+            Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+          }
+          let tpGot = match allocGotSlot(&mut state.*) {
+            Option<IncFreeBlock>.Some {value} => value
+            Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+          }
+          if imgSlice.length > usize.ZERO {
+            run List<FilePatch>.append(&mut patches, FilePatch {
+              offset: blk.fileOff,
+              bytes: run Bytes.copy(imgSlice),
+            })
+          }
+          let tpOff = u64.wrappingToI64(blk.vaddr) - u64.wrappingToI64(state.tlsBlockSize)
+          let mut tpPatch = Bytes.make()
+          run X86Encode.u64Le(&mut tpPatch, i64.wrappingToU64(tpOff))
+          run List<FilePatch>.append(&mut patches, FilePatch {
+            offset: tpGot.fileOff,
+            bytes: move tpPatch,
+          })
+          run List<IncObjRecord>.append(&mut state.objs, IncObjRecord {
+            symbol: run Bytes.copy(oName),
+            digestHigh: oh.high,
+            digestLow: oh.low,
+            vaddr: blk.vaddr,
+            fileOff: blk.fileOff,
+            size: blk.cap,
+            isTls: true,
+            isFramed: false,
+            isSeen: false,
+          })
+          run InternIndex.record(&mut objIdx, h)
+          run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
+            name: run Bytes.copy(oName),
+            vaddr: blk.vaddr,
+            gotSlotVaddr: 0, pltSlotVaddr: 0, gotTpOffSlotVaddr: tpGot.vaddr,
+            isDynamic: false, isTls: true,
+          })
+          run InternIndex.record(&mut globIdx, h)
+          changedObjs = changedObjs + usize.ONE
+        } else if o.readonly && ptrCount == usize.ZERO {
+          let blk = match allocFromPool(
+            &mut state.rodataFreeList,
+            &mut state.rodataCursorVaddr,
+            &mut state.rodataCursorFileOff,
+            state.rodataLimitVaddr,
+            imgSz,
+          ) {
+            Option<IncFreeBlock>.Some {value} => value
+            Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+          }
+          if imgSlice.length > usize.ZERO {
+            run List<FilePatch>.append(&mut patches, FilePatch {
+              offset: blk.fileOff,
+              bytes: run Bytes.copy(imgSlice),
+            })
+          }
+          run List<IncObjRecord>.append(&mut state.objs, IncObjRecord {
+            symbol: run Bytes.copy(oName),
+            digestHigh: oh.high,
+            digestLow: oh.low,
+            vaddr: blk.vaddr,
+            fileOff: blk.fileOff,
+            size: blk.cap,
+            isTls: false,
+            isFramed: false,
+            isSeen: false,
+          })
+          run InternIndex.record(&mut objIdx, h)
+          run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
+            name: run Bytes.copy(oName),
+            vaddr: blk.vaddr,
+            gotSlotVaddr: 0, pltSlotVaddr: 0, gotTpOffSlotVaddr: 0,
+            isDynamic: false, isTls: false,
+          })
+          run InternIndex.record(&mut globIdx, h)
+          changedObjs = changedObjs + usize.ONE
+        } else {
+          // Allocate in bump-only `.data` headroom so any `R_X86_64_RELATIVE` entries stay valid.
+          let blk = match allocFromDataBump(
+            &mut state.dataCursorVaddr,
+            &mut state.dataCursorFileOff,
+            state.dataLimitVaddr,
+            imgSz,
+            o.alignment,
+          ) {
+            Option<IncFreeBlock>.Some {value} => value
+            Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+          }
+          run List<IncObjRecord>.append(&mut state.objs, IncObjRecord {
+            symbol: run Bytes.copy(oName),
+            digestHigh: oh.high,
+            digestLow: oh.low,
+            vaddr: blk.vaddr,
+            fileOff: blk.fileOff,
+            size: blk.cap,
+            isTls: false,
+            isFramed: false,
+            isSeen: false,
+          })
+          run InternIndex.record(&mut objIdx, h)
+          run List<IncGlobalRecord>.append(&mut state.globals, IncGlobalRecord {
+            name: run Bytes.copy(oName),
+            vaddr: blk.vaddr,
+            gotSlotVaddr: 0, pltSlotVaddr: 0, gotTpOffSlotVaddr: 0,
+            isDynamic: false, isTls: false,
+          })
+          run InternIndex.record(&mut globIdx, h)
+          run List<PendingPtrObj>.append(&mut pendingPtrObjs, PendingPtrObj {
+            objInIdx: i,
+            vaddr: blk.vaddr,
+            fileOff: blk.fileOff,
+            padSize: imgSz,
+            inPlace: false,
+          })
+          changedObjs = changedObjs + usize.ONE
+        }
+      } else {
+        let oldIsTls = List<IncObjRecord>.asSlice(&state.objs)[found].isTls
+        let oldIsFramed = List<IncObjRecord>.asSlice(&state.objs)[found].isFramed
+        let oldIsSeen = List<IncObjRecord>.asSlice(&state.objs)[found].isSeen
+        let oldDh = List<IncObjRecord>.asSlice(&state.objs)[found].digestHigh
+        let oldDl = List<IncObjRecord>.asSlice(&state.objs)[found].digestLow
+        let oldVaddr = List<IncObjRecord>.asSlice(&state.objs)[found].vaddr
+        let oldSz = List<IncObjRecord>.asSlice(&state.objs)[found].size
+        let oldOff = List<IncObjRecord>.asSlice(&state.objs)[found].fileOff
+        if oldDh != oh.high || oldDl != oh.low {
+          if o.framed || oldIsFramed {
+            return Option<IncrementalResult>.none()
+          }
+          if o.local || oldIsTls {
+            // Existing TLS object edited in place (preserving TLS offset & `GOTTPOFF` slot).
+            if !o.local || !oldIsTls || ptrCount != usize.ZERO || imgSz > oldSz || oldOff == 0 {
+              return Option<IncrementalResult>.none()
+            }
+            let mut padded = run Bytes.copy(imgSlice)
+            let padTarget = u64.toUsize(oldSz)
+            while Bytes.length(&padded) < padTarget {
+              run X86Encode.byte(&mut padded, 0)
+            }
+            if Bytes.length(&padded) > usize.ZERO {
+              run List<FilePatch>.append(&mut patches, FilePatch {
+                offset: oldOff,
+                bytes: move padded,
+              })
+            }
+            let oMut = List<IncObjRecord>.asMutSlice(&mut state.objs)
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + usize.ONE
+          } else if o.seen || oldIsSeen {
+            if !o.seen || !oldIsSeen || ptrCount != usize.ZERO || imgSz > oldSz {
+              return Option<IncrementalResult>.none()
+            }
+            if imgSlice.length > usize.ZERO {
+              run List<FilePatch>.append(&mut patches, FilePatch {
+                offset: oldOff,
+                bytes: run Bytes.copy(imgSlice),
+              })
+            }
+            let oMut = List<IncObjRecord>.asMutSlice(&mut state.objs)
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + usize.ONE
+          } else if ptrCount == usize.ZERO && imgSz <= oldSz && oldOff != 0 {
+            let mut padded = run Bytes.copy(imgSlice)
+            let padTarget = u64.toUsize(oldSz)
+            while Bytes.length(&padded) < padTarget {
+              run X86Encode.byte(&mut padded, 0)
+            }
+            if Bytes.length(&padded) > usize.ZERO {
+              run List<FilePatch>.append(&mut patches, FilePatch {
+                offset: oldOff,
+                bytes: move padded,
+              })
+            }
+            // Clear any stale `R_X86_64_RELATIVE` entries if this object previously held pointers.
+            let drMut = List<IncDataRela>.asMutSlice(&mut state.dataRelas)
+            let mut dri = usize.ZERO
+            while dri < drMut.length {
+              if drMut[dri].ownerObjVaddr == oldVaddr && drMut[dri].relaFileOff != 0 {
+                let mut zeroRela = run Bytes.zeroed(24)
+                run List<FilePatch>.append(&mut patches, FilePatch {
+                  offset: drMut[dri].relaFileOff,
+                  bytes: move zeroRela,
+                })
+                drMut[dri].ownerObjVaddr = 0
+                drMut[dri].slotVaddr = 0
+              }
+              dri = dri + usize.ONE
+            }
+            let oMut = List<IncObjRecord>.asMutSlice(&mut state.objs)
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + usize.ONE
+          } else if imgSz <= oldSz && oldOff != 0 {
+            // Existing pointer-bearing `.data` object edited in place (preserving vaddr;
+            // re-patches bytes + updates/adds/clears `R_X86_64_RELATIVE` entries in `.rela.dyn`).
+            run List<PendingPtrObj>.append(&mut pendingPtrObjs, PendingPtrObj {
+              objInIdx: i,
+              vaddr: oldVaddr,
+              fileOff: oldOff,
+              padSize: oldSz,
+              inPlace: true,
+            })
+            let oMut = List<IncObjRecord>.asMutSlice(&mut state.objs)
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            changedObjs = changedObjs + usize.ONE
+          } else {
+            // An existing object grew past its slot capacity. Safe to relocate iff it is a
+            // function-private constant (`<fn>.constant.<N>`) whose owner is in `inFuncs`.
+            let prefLen = match findPrivateConstantPrefix(oName) {
+              Option<usize>.Some {value} => value
+              Option<usize>.None => { return Option<IncrementalResult>.none() }
+            }
+            let prefix = Slice.view<u8>(oName, usize.ZERO, prefLen)
+            let mut ownerPresent = false
+            let mut fi = usize.ZERO
+            while fi < inFuncs.length {
+              if startsWithBytes(Bytes.asSlice(&inFuncs[fi].symbol), prefix) {
+                ownerPresent = true
+                break
+              }
+              fi = fi + usize.ONE
+            }
+            if !ownerPresent {
+              return Option<IncrementalResult>.none()
+            }
+            let blk = if o.readonly && ptrCount == usize.ZERO {
+              match allocFromPool(
+                &mut state.rodataFreeList,
+                &mut state.rodataCursorVaddr,
+                &mut state.rodataCursorFileOff,
+                state.rodataLimitVaddr,
+                imgSz,
+              ) {
+                Option<IncFreeBlock>.Some {value} => value
+                Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+              }
+            } else {
+              match allocFromDataBump(
+                &mut state.dataCursorVaddr,
+                &mut state.dataCursorFileOff,
+                state.dataLimitVaddr,
+                imgSz,
+                o.alignment,
+              ) {
+                Option<IncFreeBlock>.Some {value} => value
+                Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+              }
+            }
+            if o.readonly && ptrCount == usize.ZERO {
+              if imgSlice.length > usize.ZERO {
+                run List<FilePatch>.append(&mut patches, FilePatch {
+                  offset: blk.fileOff,
+                  bytes: run Bytes.copy(imgSlice),
+                })
+              }
+            } else {
+              run List<PendingPtrObj>.append(&mut pendingPtrObjs, PendingPtrObj {
+                objInIdx: i,
+                vaddr: blk.vaddr,
+                fileOff: blk.fileOff,
+                padSize: imgSz,
+                inPlace: false,
+              })
+            }
+            let oMut = List<IncObjRecord>.asMutSlice(&mut state.objs)
+            oMut[found].digestHigh = oh.high
+            oMut[found].digestLow = oh.low
+            oMut[found].vaddr = blk.vaddr
+            oMut[found].fileOff = blk.fileOff
+            oMut[found].size = blk.cap
+            // Update `state.globals` entry for `oName` to point to `blk.vaddr`.
+            let gMut = List<IncGlobalRecord>.asMutSlice(&mut state.globals)
+            let mut gi = InternIndex.first(&globIdx, h)
+            while gi != usize.MAX && !sameBytes(Bytes.asSlice(&gMut[gi].name), oName) {
+              gi = InternIndex.after(&globIdx, gi)
+            }
+            if gi == usize.MAX {
+              return Option<IncrementalResult>.none()
+            }
+            gMut[gi].vaddr = blk.vaddr
+            run List<Bytes>.append(&mut movedConstPrefixes, run Bytes.copy(prefix))
+            changedObjs = changedObjs + usize.ONE
+          }
+        }
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  // Ensure any dirty function owning a moved `.constant.<N>` object is re-patched so its PC32
+  // relocation targets the new constant address even if its own code bytes did not change.
+  let movedPfx = List<Bytes>.asSlice(&movedConstPrefixes)
+  if movedPfx.length > usize.ZERO {
+    let mut fi = usize.ZERO
+    while fi < inFuncs.length {
+      let fSym = Bytes.asSlice(&inFuncs[fi].symbol)
+      let mut needsRepatch = false
+      let mut mi = usize.ZERO
+      while mi < movedPfx.length {
+        if startsWithBytes(fSym, Bytes.asSlice(&movedPfx[mi])) {
+          needsRepatch = true
+          break
+        }
+        mi = mi + usize.ONE
+      }
+      if needsRepatch {
+        let mut already = false
+        let chExisting = List<usize>.asSlice(&changedInIdx)
+        let mut ciCheck = usize.ZERO
+        while ciCheck < chExisting.length {
+          if chExisting[ciCheck] == fi {
+            already = true
+            break
+          }
+          ciCheck = ciCheck + usize.ONE
+        }
+        if !already {
+          let fh = ElfInput.hashFunction(&inFuncs[fi])
+          let fSlice = List<IncFuncRecord>.asSlice(&state.funcs)
+          let mut found = InternIndex.first(&fnIdx, InternIndex.hashBytes(0, fSym))
+          while found != usize.MAX && !sameBytes(Bytes.asSlice(&fSlice[found].symbol), fSym) {
+            found = InternIndex.after(&fnIdx, found)
+          }
+          if found != usize.MAX {
+            run List<usize>.append(&mut changedInIdx, fi)
+            run List<usize>.append(&mut changedStateIdx, found)
+            run List<u64>.append(&mut changedHashHigh, fh.high)
+            run List<u64>.append(&mut changedHashLow, fh.low)
+          }
+        }
+      }
+      fi = fi + usize.ONE
+    }
+  }
+
+  // Resolve all newly allocated, moved, or in-place edited `.data` and pointer-bearing objects
+  // against `state.globals`, reusing existing `.rela.dyn` slots when patching in place and
+  // allocating spare `R_X86_64_NONE` slots for new pointers.
+  let pendSlice = List<PendingPtrObj>.asSlice(&pendingPtrObjs)
+  let globsForObjs = List<IncGlobalRecord>.asSlice(&state.globals)
+  let mut pi = usize.ZERO
+  while pi < pendSlice.length {
+    let p = pendSlice[pi]
+    let o = &inObjs[p.objInIdx]
+    let mut patchedImg = run Bytes.copy(Bytes.asSlice(&o.image))
+    let padTarget = u64.toUsize(p.padSize)
+    while Bytes.length(&patchedImg) < padTarget {
+      run X86Encode.byte(&mut patchedImg, 0)
+    }
+
+    // Collect existing `.rela.dyn` slots owned by `p.vaddr` when patching in place.
+    let mut reusableRelaIndices = List<usize>.make()
+    if p.inPlace {
+      let drSlice = List<IncDataRela>.asSlice(&state.dataRelas)
+      let mut dri = usize.ZERO
+      while dri < drSlice.length {
+        if drSlice[dri].ownerObjVaddr == p.vaddr && drSlice[dri].relaFileOff != 0 {
+          run List<usize>.append(&mut reusableRelaIndices, dri)
+        }
+        dri = dri + usize.ONE
+      }
+    }
+    let reuseSlice = List<usize>.asSlice(&reusableRelaIndices)
+    let mut reusePos = usize.ZERO
+
+    let ptrs = List<ObjectPointer>.asSlice(&o.pointers)
+    let mut ri = usize.ZERO
+    while ri < ptrs.length {
+      let ptr = &ptrs[ri]
+      if ptr.size != 8 || ptr.offset + 8 > Bytes.length(&patchedImg) {
+        return Option<IncrementalResult>.none()
+      }
+      let tName = Bytes.asSlice(&ptr.symbol)
+      let th = InternIndex.hashBytes(0, tName)
+      let mut gIdx = InternIndex.first(&globIdx, th)
+      while gIdx != usize.MAX && !sameBytes(Bytes.asSlice(&globsForObjs[gIdx].name), tName) {
+        gIdx = InternIndex.after(&globIdx, gIdx)
+      }
+      if gIdx == usize.MAX {
+        return Option<IncrementalResult>.none()
+      }
+      let g = &globsForObjs[gIdx]
+      if g.isDynamic || g.isTls || g.vaddr == 0 {
+        return Option<IncrementalResult>.none()
+      }
+      let targetAddr = g.vaddr + ptr.addend
+      let slotVaddr = p.vaddr + usize.toU64(ptr.offset)
+      putU64Le(&mut patchedImg, ptr.offset, targetAddr)
+
+      let mut relaOff: u64 = 0
+      if reusePos < reuseSlice.length {
+        let drMut = List<IncDataRela>.asMutSlice(&mut state.dataRelas)
+        let drSlot = reuseSlice[reusePos]
+        relaOff = drMut[drSlot].relaFileOff
+        drMut[drSlot].slotVaddr = slotVaddr
+        reusePos = reusePos + usize.ONE
+      } else {
+        if state.relaCursorFileOff + 24 > state.relaLimitFileOff {
+          return Option<IncrementalResult>.none()
+        }
+        relaOff = state.relaCursorFileOff
+        state.relaCursorFileOff = state.relaCursorFileOff + 24
+        run List<IncDataRela>.append(&mut state.dataRelas, IncDataRela {
+          ownerObjVaddr: p.vaddr,
+          slotVaddr: slotVaddr,
+          relaFileOff: relaOff,
+        })
+      }
+
+      let mut relaPatch = Bytes.make()
+      run X86Encode.u64Le(&mut relaPatch, slotVaddr)
+      run X86Encode.u64Le(&mut relaPatch, ElfInput.rRelative()) // R_X86_64_RELATIVE = 8
+      run X86Encode.u64Le(&mut relaPatch, targetAddr)
+      run List<FilePatch>.append(&mut patches, FilePatch {
+        offset: relaOff,
+        bytes: move relaPatch,
+      })
+      ri = ri + usize.ONE
+    }
+    // Zero any surplus previously-owned `.rela.dyn` entries to `R_X86_64_NONE`.
+    while reusePos < reuseSlice.length {
+      let drMut = List<IncDataRela>.asMutSlice(&mut state.dataRelas)
+      let drSlot = reuseSlice[reusePos]
+      let mut zeroRela = run Bytes.zeroed(24)
+      run List<FilePatch>.append(&mut patches, FilePatch {
+        offset: drMut[drSlot].relaFileOff,
+        bytes: move zeroRela,
+      })
+      drMut[drSlot].ownerObjVaddr = 0
+      drMut[drSlot].slotVaddr = 0
+      reusePos = reusePos + usize.ONE
+    }
+    if Bytes.length(&patchedImg) > usize.ZERO {
+      run List<FilePatch>.append(&mut patches, FilePatch {
+        offset: p.fileOff,
+        bytes: move patchedImg,
+      })
+    }
+    pi = pi + usize.ONE
+  }
+
+  let chCount = List<usize>.length(&changedInIdx)
+  if chCount == usize.ZERO && changedObjs == usize.ZERO {
+    state.chunkHashHigh = move newChunkHigh
+    state.chunkHashLow = move newChunkLow
+    let encodedState = run encodeState(&state.*)
+    run FileSystem.writeFile(statePath, Bytes.asSlice(&encodedState))
+    return Option<IncrementalResult>.some(IncrementalResult {
+      mode: LinkMode.Skipped,
+      patchedCount: usize.ZERO,
+    })
+  }
+
+  // 7. Allocate blocks and build `FilePatch` spans for every changed/new function.
+  //    Lazily load `virtualGlibcLibraries()` only if a dirty function introduces a brand-new
+  //    external symbol so steady-state code/data/TLS patches do zero library table work.
+  let mut libcLibsLoaded = false
+  let mut libcLibs = List<SharedLib>.make()
+  let chInSlice = List<usize>.asSlice(&changedInIdx)
+  let chStMut = List<usize>.asMutSlice(&mut changedStateIdx)
+  let chHighSlice = List<u64>.asSlice(&changedHashHigh)
+  let chLowSlice = List<u64>.asSlice(&changedHashLow)
+  let mut anyMoved = false
+  let mut ci = usize.ZERO
+
+  ci = usize.ZERO
+  while ci < chCount {
+    let f = &inFuncs[chInSlice[ci]]
+    let stIdx = chStMut[ci]
+    let fSyms = List<Bytes>.asSlice(&f.symbols)
+    let rels = List<X86Object.Relocation>.asSlice(&f.relocations)
+
+    // Pre-check & lazily materialize any missing GOT / PLT / GOTTPOFF / `libc.so.6` dynamic import
+    // slots in place using incremental headroom.
+    let mut ri = usize.ZERO
+    while ri < rels.length {
+      let r = &rels[ri]
+      match r.kind {
+        RelocationKind.LocalRodataPc32 => {}
+        RelocationKind.Abs64 => {
+          return Option<IncrementalResult>.none()
+        }
+        _ => {
+          if r.target >= fSyms.length { return Option<IncrementalResult>.none() }
+          let tName = Bytes.asSlice(&fSyms[r.target])
+          let th = InternIndex.hashBytes(0, tName)
+          let mut gIdx = InternIndex.first(&globIdx, th)
+          while gIdx != usize.MAX {
+            let gs = List<IncGlobalRecord>.asSlice(&state.globals)
+            if sameBytes(Bytes.asSlice(&gs[gIdx].name), tName) { break }
+            gIdx = InternIndex.after(&globIdx, gIdx)
+          }
+          if gIdx == usize.MAX {
+            // Brand-new external symbol: check if `libc.so.6` exports it and patch in place!
+            if !libcLibsLoaded {
+              libcLibs = run ElfInput.virtualGlibcLibraries()
+              libcLibsLoaded = true
+            }
+            let isObj = match run lookupLibcExport(List<SharedLib>.asSlice(&libcLibs), tName) {
+              Option<bool>.Some { value } => value
+              Option<bool>.None => { return Option<IncrementalResult>.none() }
+            }
+            gIdx = match run patchNewDynamicImport(&mut state.*, &mut globIdx, tName, isObj, &mut patches) {
+              Option<usize>.Some { value } => value
+              Option<usize>.None => { return Option<IncrementalResult>.none() }
+            }
+          }
+          let gIsDyn = List<IncGlobalRecord>.asSlice(&state.globals)[gIdx].isDynamic
+          let gIsTls = List<IncGlobalRecord>.asSlice(&state.globals)[gIdx].isTls
+          let gVaddr = List<IncGlobalRecord>.asSlice(&state.globals)[gIdx].vaddr
+          let gGot = List<IncGlobalRecord>.asSlice(&state.globals)[gIdx].gotSlotVaddr
+          let gPlt = List<IncGlobalRecord>.asSlice(&state.globals)[gIdx].pltSlotVaddr
+          let gTp = List<IncGlobalRecord>.asSlice(&state.globals)[gIdx].gotTpOffSlotVaddr
+          match r.kind {
+            RelocationKind.GotPcRel => {
+              let canRelax = !gIsDyn && gVaddr != 0 && r.offset >= 2 && Bytes.asSlice(&f.code)[r.offset - 2] == 0x8B
+              if gGot == 0 && !canRelax {
+                if gIsDyn || gVaddr == 0 || state.relaCursorFileOff + 24 > state.relaLimitFileOff {
+                  return Option<IncrementalResult>.none()
+                }
+                let gotBlk = match allocGotSlot(&mut state.*) {
+                  Option<IncFreeBlock>.Some { value } => value
+                  Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+                }
+                let mut gotPatch = Bytes.make()
+                run X86Encode.u64Le(&mut gotPatch, gVaddr)
+                run List<FilePatch>.append(&mut patches, FilePatch { offset: gotBlk.fileOff, bytes: move gotPatch })
+                let mut relaPatch = Bytes.make()
+                run X86Encode.u64Le(&mut relaPatch, gotBlk.vaddr)
+                run X86Encode.u64Le(&mut relaPatch, ElfInput.rRelative())
+                run X86Encode.u64Le(&mut relaPatch, gVaddr)
+                run List<FilePatch>.append(&mut patches, FilePatch { offset: state.relaCursorFileOff, bytes: move relaPatch })
+                state.relaCursorFileOff = state.relaCursorFileOff + 24
+                let gMut = List<IncGlobalRecord>.asMutSlice(&mut state.globals)
+                gMut[gIdx].gotSlotVaddr = gotBlk.vaddr
+              }
+            }
+            RelocationKind.GotTpOff => {
+              if gTp == 0 {
+                if !gIsTls || gIsDyn { return Option<IncrementalResult>.none() }
+                let gotBlk = match allocGotSlot(&mut state.*) {
+                  Option<IncFreeBlock>.Some { value } => value
+                  Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+                }
+                let tpOff = u64.wrappingToI64(gVaddr) - u64.wrappingToI64(state.tlsBlockSize)
+                let mut tpPatch = Bytes.make()
+                run X86Encode.u64Le(&mut tpPatch, i64.wrappingToU64(tpOff))
+                run List<FilePatch>.append(&mut patches, FilePatch { offset: gotBlk.fileOff, bytes: move tpPatch })
+                let gMut = List<IncGlobalRecord>.asMutSlice(&mut state.globals)
+                gMut[gIdx].gotTpOffSlotVaddr = gotBlk.vaddr
+              }
+            }
+            RelocationKind.Plt32 => {
+              if gIsDyn && gPlt == 0 {
+                if gGot == 0 { return Option<IncrementalResult>.none() }
+                let pltAddr = match run allocPltStub(&mut state.*, gGot, &mut patches) {
+                  Option<u64>.Some { value } => value
+                  Option<u64>.None => { return Option<IncrementalResult>.none() }
+                }
+                let gMut = List<IncGlobalRecord>.asMutSlice(&mut state.globals)
+                gMut[gIdx].pltSlotVaddr = pltAddr
+              }
+            }
+            RelocationKind.Pc32 => {
+              if gIsDyn && gPlt == 0 {
+                if gGot == 0 { return Option<IncrementalResult>.none() }
+                let pltAddr = match run allocPltStub(&mut state.*, gGot, &mut patches) {
+                  Option<u64>.Some { value } => value
+                  Option<u64>.None => { return Option<IncrementalResult>.none() }
+                }
+                let gMut = List<IncGlobalRecord>.asMutSlice(&mut state.globals)
+                gMut[gIdx].pltSlotVaddr = pltAddr
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      ri = ri + usize.ONE
+    }
+    let globsNow = List<IncGlobalRecord>.asSlice(&state.globals)
+
+    // Read current record fields before allocating.
+    let oldBodyVaddr = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].bodyVaddr
+    let oldBodyFileOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].bodyFileOff
+    let oldBodySize = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].bodySize
+    let oldBodyCap = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].bodyCap
+    let thunkSlot = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].thunkSlot
+    let oldRoVaddr = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].rodataVaddr
+    let oldRoFileOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].rodataFileOff
+    let oldRoCap = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].rodataCap
+    let fdeFileOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].fdeFileOff
+    let fdeVaddr = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].fdeVaddr
+    let silkFrameFileOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].silkFrameFileOff
+    let silkFrameRelaOff = List<IncFuncRecord>.asSlice(&state.funcs)[stIdx].silkFrameRelaAddendFileOff
+
+    let codeSlice = Bytes.asSlice(&f.code)
+    let newCodeSize = usize.toU64(codeSlice.length)
+    let mut newBodyVaddr = oldBodyVaddr
+    let mut newBodyFileOff = oldBodyFileOff
+    let mut newBodyCap = oldBodyCap
+
+    if oldBodyVaddr == 0 || newCodeSize > oldBodyCap {
+      if oldBodyVaddr != 0 && oldBodyCap >= 16 {
+        run List<IncFreeBlock>.append(&mut state.textFreeList, IncFreeBlock {
+          vaddr: oldBodyVaddr, fileOff: oldBodyFileOff, cap: oldBodyCap,
+        })
+      }
+      let blk = match allocFromPool(
+        &mut state.textFreeList,
+        &mut state.textCursorVaddr,
+        &mut state.textCursorFileOff,
+        state.textLimitVaddr,
+        newCodeSize,
+      ) {
+        Option<IncFreeBlock>.Some {value} => value
+        Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+      }
+      newBodyVaddr = blk.vaddr
+      newBodyFileOff = blk.fileOff
+      newBodyCap = blk.cap
+    }
+
+    let roSlice = Bytes.asSlice(&f.rodata)
+    let newRoSize = usize.toU64(roSlice.length)
+    let mut newRoVaddr = oldRoVaddr
+    let mut newRoFileOff = oldRoFileOff
+    let mut newRoCap = oldRoCap
+    if newRoSize > 0 {
+      if oldRoVaddr == 0 || newRoSize > oldRoCap {
+        if oldRoVaddr != 0 && oldRoCap >= 16 {
+          run List<IncFreeBlock>.append(&mut state.rodataFreeList, IncFreeBlock {
+            vaddr: oldRoVaddr, fileOff: oldRoFileOff, cap: oldRoCap,
+          })
+        }
+        let blk = match allocFromPool(
+          &mut state.rodataFreeList,
+          &mut state.rodataCursorVaddr,
+          &mut state.rodataCursorFileOff,
+          state.rodataLimitVaddr,
+          newRoSize,
+        ) {
+          Option<IncFreeBlock>.Some {value} => value
+          Option<IncFreeBlock>.None => { return Option<IncrementalResult>.none() }
+        }
+        newRoVaddr = blk.vaddr
+        newRoFileOff = blk.fileOff
+        newRoCap = blk.cap
+      }
+    }
+
+    // Patch machine code bytes with all outgoing relocations.
+    let mut patchedCode = run Bytes.copy(codeSlice)
+    ri = usize.ZERO
+    while ri < rels.length {
+      let r = &rels[ri]
+      let pVaddr = newBodyVaddr + usize.toU64(r.offset)
+      match r.kind {
+        RelocationKind.LocalRodataPc32 => {
+          let delta = u64.wrappingToI64(newRoVaddr) + (r.addend - 4) - u64.wrappingToI64(pVaddr)
+          putU32Le(&mut patchedCode, r.offset, i64.wrappingToU64(delta))
+        }
+        _ => {
+          let tName = Bytes.asSlice(&fSyms[r.target])
+          let th = InternIndex.hashBytes(0, tName)
+          let mut gIdx = InternIndex.first(&globIdx, th)
+          while gIdx != usize.MAX && !sameBytes(Bytes.asSlice(&globsNow[gIdx].name), tName) {
+            gIdx = InternIndex.after(&globIdx, gIdx)
+          }
+          let g = &globsNow[gIdx]
+          let targetAddr: u64 = match r.kind {
+            RelocationKind.GotPcRel => if g.gotSlotVaddr != 0 {
+              g.gotSlotVaddr
+            } else {
+              // GOTPCRELX relaxation: `mov reg, [rip+sym@GOTPCREL]` (0x8B) -> `lea reg, [rip+sym]` (0x8D).
+              let pcBuf = Bytes.asMutSlice(&mut patchedCode)
+              pcBuf[r.offset - 2] = 0x8D
+              g.vaddr
+            }
+            RelocationKind.GotTpOff => g.gotTpOffSlotVaddr
+            RelocationKind.Plt32 => if g.isDynamic { g.pltSlotVaddr } else { g.vaddr }
+            RelocationKind.Pc32 => if g.isDynamic { g.pltSlotVaddr } else { g.vaddr }
+            _ => g.vaddr
+          }
+          let delta = u64.wrappingToI64(targetAddr) + r.addend - u64.wrappingToI64(pVaddr)
+          putU32Le(&mut patchedCode, r.offset, i64.wrappingToU64(delta))
+        }
+      }
+      ri = ri + usize.ONE
+    }
+    // Overwrite stale trailing bytes with `0xCC` (`int3`) when shrinking in place.
+    if newBodyVaddr == oldBodyVaddr && newCodeSize < oldBodySize {
+      let padEnd = u64.toUsize(if oldBodySize < newBodyCap { oldBodySize } else { newBodyCap })
+      while Bytes.length(&patchedCode) < padEnd {
+        run X86Encode.byte(&mut patchedCode, 0xCC)
+      }
+    }
+    run List<FilePatch>.append(&mut patches, FilePatch {offset: newBodyFileOff, bytes: move patchedCode})
+
+    // Patch local `.rodata` + PIC switch jump-table entries if present.
+    if newRoSize > 0 {
+      let mut patchedRo = run Bytes.copy(roSlice)
+      let jumps = List<RodataJumpEntry>.asSlice(&f.rodataJumps)
+      let mut ji = usize.ZERO
+      while ji < jumps.length {
+        let je = jumps[ji]
+        let pVaddr = newRoVaddr + usize.toU64(je.rodataOffset)
+        let targetVaddr = newBodyVaddr + usize.toU64(je.targetCodeOffset)
+        let addend = usize.toI64(je.rodataOffset) - usize.toI64(je.tableOffset)
+        let delta = u64.wrappingToI64(targetVaddr) + addend - u64.wrappingToI64(pVaddr)
+        putU32Le(&mut patchedRo, je.rodataOffset, i64.wrappingToU64(delta))
+        ji = ji + usize.ONE
+      }
+      run List<FilePatch>.append(&mut patches, FilePatch {offset: newRoFileOff, bytes: move patchedRo})
+    }
+
+    // Patch 8-byte fixed thunk slot (`E9 <rel32> CC CC CC`) whenever body address changed or is new.
+    let moved = newBodyVaddr != oldBodyVaddr
+    if moved {
+      anyMoved = true
+      let thunkVaddr = state.thunksVaddr + usize.toU64(thunkSlot) * 8
+      let thunkFileOff = state.thunksFileOff + usize.toU64(thunkSlot) * 8
+      let jmpRel = u64.wrappingToI64(newBodyVaddr) - u64.wrappingToI64(thunkVaddr + 5)
+      let mut thunkPatch = Bytes.make()
+      run X86Encode.byte(&mut thunkPatch, 0xE9)
+      run X86Encode.u32Le(&mut thunkPatch, i64.wrappingToU64(jmpRel))
+      run X86Encode.byte(&mut thunkPatch, 0xCC)
+      run X86Encode.byte(&mut thunkPatch, 0xCC)
+      run X86Encode.byte(&mut thunkPatch, 0xCC)
+      run List<FilePatch>.append(&mut patches, FilePatch {offset: thunkFileOff, bytes: move thunkPatch})
+
+      // Update `silk_frames` entry pointer + `.rela.dyn` addend when tracked.
+      if silkFrameFileOff != 0 {
+        let mut ptrPatch = Bytes.make()
+        run X86Encode.u64Le(&mut ptrPatch, newBodyVaddr)
+        run List<FilePatch>.append(&mut patches, FilePatch {offset: silkFrameFileOff, bytes: move ptrPatch})
+      }
+      if silkFrameRelaOff != 0 {
+        let mut relaPatch = Bytes.make()
+        run X86Encode.u64Le(&mut relaPatch, newBodyVaddr)
+        run List<FilePatch>.append(&mut patches, FilePatch {offset: silkFrameRelaOff, bytes: move relaPatch})
+      }
+    }
+
+    // Update `.eh_frame` FDE `initial_location` + `address_range` (8 bytes at `fdeFileOff + 8`).
+    if fdeFileOff != 0 && (moved || newCodeSize != oldBodySize) {
+      let pcRel = u64.wrappingToI64(newBodyVaddr) - u64.wrappingToI64(fdeVaddr + 8)
+      let mut fdePatch = Bytes.make()
+      run X86Encode.u32Le(&mut fdePatch, i64.wrappingToU64(pcRel))
+      run X86Encode.u32Le(&mut fdePatch, newCodeSize)
+      run List<FilePatch>.append(&mut patches, FilePatch {offset: fdeFileOff + 8, bytes: move fdePatch})
+    }
+
+    // Update the in-memory `IncFuncRecord`.
+    let funcsMut = List<IncFuncRecord>.asMutSlice(&mut state.funcs)
+    funcsMut[stIdx].digestHigh = chHighSlice[ci]
+    funcsMut[stIdx].digestLow = chLowSlice[ci]
+    funcsMut[stIdx].bodyVaddr = newBodyVaddr
+    funcsMut[stIdx].bodyFileOff = newBodyFileOff
+    funcsMut[stIdx].bodySize = newCodeSize
+    funcsMut[stIdx].bodyCap = newBodyCap
+    funcsMut[stIdx].rodataVaddr = newRoVaddr
+    funcsMut[stIdx].rodataFileOff = newRoFileOff
+    funcsMut[stIdx].rodataSize = newRoSize
+    funcsMut[stIdx].rodataCap = newRoCap
+
+    ci = ci + usize.ONE
+  }
+
+  // 8. If any tracked function with an FDE moved, re-sort and patch `.eh_frame_hdr` search table.
+  if anyMoved && state.ehFrameHdrCount > 0 {
+    let mut pairs = run List<HdrPair>.makeWithCapacity(u64.toUsize(state.ehFrameHdrCount))
+    let fSlice = List<IncFuncRecord>.asSlice(&state.funcs)
+    let mut k = usize.ZERO
+    while k < fSlice.length {
+      if fSlice[k].fdeVaddr != 0 {
+        run List<HdrPair>.append(&mut pairs, HdrPair {
+          funcVaddr: fSlice[k].bodyVaddr,
+          fdeVaddr: fSlice[k].fdeVaddr,
+        })
+      }
+      k = k + usize.ONE
+    }
+    let nSlice = List<IncEhEntry>.asSlice(&state.nativeEhEntries)
+    k = usize.ZERO
+    while k < nSlice.length {
+      run List<HdrPair>.append(&mut pairs, HdrPair {
+        funcVaddr: nSlice[k].funcVaddr,
+        fdeVaddr: nSlice[k].fdeVaddr,
+      })
+      k = k + usize.ONE
+    }
+    if usize.toU64(List<HdrPair>.length(&pairs)) == state.ehFrameHdrCount {
+      // Insertion sort (almost-sorted array, O(N) when 1 function moved!).
+      let pMut = List<HdrPair>.asMutSlice(&mut pairs)
+      let mut a = usize.ONE
+      while a < pMut.length {
+        let key = pMut[a]
+        let mut b = a
+        while b > usize.ZERO && pMut[b - usize.ONE].funcVaddr > key.funcVaddr {
+          pMut[b] = pMut[b - usize.ONE]
+          b = b - usize.ONE
+        }
+        pMut[b] = key
+        a = a + usize.ONE
+      }
+      let mut hdrTable = Bytes.make()
+      k = usize.ZERO
+      while k < pMut.length {
+        let fRel = u64.wrappingToI64(pMut[k].funcVaddr) - u64.wrappingToI64(state.ehFrameHdrVaddr)
+        let eRel = u64.wrappingToI64(pMut[k].fdeVaddr) - u64.wrappingToI64(state.ehFrameHdrVaddr)
+        run X86Encode.u32Le(&mut hdrTable, i64.wrappingToU64(fRel))
+        run X86Encode.u32Le(&mut hdrTable, i64.wrappingToU64(eRel))
+        k = k + usize.ONE
+      }
+      run List<FilePatch>.append(&mut patches, FilePatch {
+        offset: state.ehFrameHdrFileOff + 12,
+        bytes: move hdrTable,
+      })
+    }
+  }
+
+  // 9. Apply all patches in place via POSIX `pwrite` (atomic swap fallback on `ETXTBSY`).
+  let patchSlice = List<FilePatch>.asSlice(&patches)
+  match run HostRename.pwritePatches(output, patchSlice) {
+    PatchOutcome.Applied => {}
+    PatchOutcome.Busy => {
+      run applyPatchesFallbackAtomic(output, patchSlice)
+    }
+    PatchOutcome.Unsupported => {
+      return Option<IncrementalResult>.none()
+    }
+  }
+
+  // 10. Persist updated `<output>.elfstate` (including updated chunk hashes for O(dirty) skips).
+  state.chunkHashHigh = move newChunkHigh
+  state.chunkHashLow = move newChunkLow
+  let encodedState = run encodeState(&state.*)
+  run FileSystem.writeFile(statePath, Bytes.asSlice(&encodedState))
+
+  return Option<IncrementalResult>.some(IncrementalResult {
+    mode: LinkMode.Patched,
+    patchedCount: chCount,
+  })
+}
+
+/// Top-level incremental direct-link entry point: attempts in-place `pwrite` patching against an
+/// existing incremental-ready ELF64 binary and its `<output>.elfstate` sidecar, transparently
+/// falling back to a full [`ElfLink.linkWithOptions`] build whenever needed.
+pub effect fn linkOrPatch(
+  output: &Path,
+  fragments: &[u8],
+  options: &LinkOptions,
+  functionNames: &FunctionNames,
+  debugLines: &DebugLineMap,
+) -> IncrementalResult ! LinkError | FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let useInc = options.incremental && !options.shared
+  let hasDebug = !DebugLineMap.isEmpty(debugLines)
+  let mut inputsHash = ContentHash {high: 0, low: 0}
+  let statePath = run statePathFor(output)
+
+  if useInc {
+    inputsHash = run fingerprintInputs(options, hasDebug)
+    let rawState = match move run Effect.result(FileSystem.readFile(&statePath)) {
+      Result<Bytes, FileError | OutOfMemoryError>.Success {value} => Option<Bytes>.some(move value)
+      Result<Bytes, FileError | OutOfMemoryError>.Failure {error} => match move error {
+        FileError ignored => {
+          drop ignored
+          Option<Bytes>.none()
+        }
+        OutOfMemoryError oom => {
+          fail move oom
+        }
+      }
+    }
+    if let Option<Bytes>.Some {value: stateBytes} = move rawState {
+      if let Option<IncrementalState>.Some {value: decodedSt} = move run decodeState(Bytes.asSlice(&stateBytes)) {
+        let mut st = move decodedSt
+        if let Option<IncrementalResult>.Some {value: patched} = run tryPatchInPlace(
+          output,
+          &statePath,
+          &mut st,
+          inputsHash,
+          fragments,
+        ) {
+          return patched
+        }
+      }
+    }
+  }
+
+  // Full link fallback (with incremental 2x headroom + thunks when `useInc == true`).
+  let linked = run ElfLink.linkWithOptions(fragments, options, functionNames, debugLines)
+  if let Option<Path>.Some {value: parent} = move run Path.parent(output) {
+    run FileSystem.createDirectoriesRecursively(&parent)
+  }
+  let mut pendingBytes = run Bytes.copy(Path.rawBytes(output))
+  run Bytes.append(&mut pendingBytes, b".elf-partial")
+  let pendingPath = run Path.fromBytes(Bytes.asSlice(&pendingBytes))
+  run FileSystem.writeFile(&pendingPath, Bytes.asSlice(&linked.binary))
+  drop run HostRename.makeExecutable(&pendingPath)
+  if !run HostRename.replaceFile(&pendingPath, output) {
+    run FileSystem.writeFile(output, Bytes.asSlice(&linked.binary))
+    drop run HostRename.makeExecutable(output)
+  }
+
+  if let Option<IncrementalState>.Some {value: freshSt} = move linked.state {
+    let mut st = move freshSt
+    st.inputsHashHigh = inputsHash.high
+    st.inputsHashLow = inputsHash.low
+    drop run collectChunkHashes(fragments, &mut st.chunkHashHigh, &mut st.chunkHashLow)
+    let encoded = run encodeState(&st)
+    run FileSystem.writeFile(&statePath, Bytes.asSlice(&encoded))
+  }
+
+  return IncrementalResult {mode: LinkMode.Full, patchedCount: usize.ZERO}
+}
+
+/// Convenience wrapper over [`linkOrPatch`] for callers without Silk `FunctionNames` (such as
+/// `silk cc` direct ELF64 links and project sessions).
+pub effect fn linkOrPatchPlain(
+  output: &Path,
+  fragments: &[u8],
+  options: &LinkOptions,
+  debugLines: &DebugLineMap,
+) -> IncrementalResult ! LinkError | FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let names = FunctionNames.make()
+  return run linkOrPatch(output, fragments, options, &names, debugLines)
+}

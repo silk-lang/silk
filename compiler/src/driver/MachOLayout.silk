@@ -1,0 +1,361 @@
+//! Coalesces selected Mach-O input sections before final file and virtual addresses are assigned.
+
+import backend.AArch64Encode
+import driver.MachOBinary {same, word}
+import driver.MachOInput as Input {InputUnit, InputSection, InputReloc, InputSymbol, SectionKind, LinkError}
+import driver.MachOObjC {pointerStride}
+import semantic.InternIndex {InternIndex}
+import silk.collections.bytes {Bytes}
+import silk.collections.list {List}
+import silk.collections.slice {Slice}
+import silk.core.ownership {Copy}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.i64
+import silk.num.u64
+import silk.num.usize
+
+struct Placement { section: usize, base: u64 }
+impl Copy for Placement {}
+
+effect fn plus(left: u64, right: u64) -> u64 ! LinkError | OutOfMemoryError ? &mut Allocator {
+  if left > u64.MAX - right { return run Input.linkError(b"Mach-O section offset overflow") }
+  return left + right
+}
+
+effect fn aligned(offset: u64, alignment: u64) -> u64 ! LinkError | OutOfMemoryError ? &mut Allocator {
+  if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+    return run Input.linkError(b"invalid Mach-O section alignment")
+  }
+  let mask = alignment - 1
+  return run plus(offset, u64.wrappingSubtract(0, offset) & mask)
+}
+
+// Popping the returned stack transfers owned elements in declaration order, without shifting
+// an entire suffix for each one. Non-Copy fields (e.g. section bytes) never need cloning.
+effect fn tailStack<T>(list: &mut List<T>, keep: usize) -> List<T> ! OutOfMemoryError ? &mut Allocator {
+  let mut stack = run List<T>.makeWithCapacity(list.length() - keep)
+  let mut length = list.length()
+  while length > keep {
+    length = length - 1
+    run stack.append(list.remove(length))
+  }
+  return move stack
+}
+
+fn sectionHash(segment: &[u8], name: &[u8]) -> u64 {
+  return InternIndex.hashBytes(InternIndex.hashBytes(0, segment), name)
+}
+
+fn findSection(sections: &[InputSection], index: &InternIndex, segment: &[u8], name: &[u8], hash: u64) -> usize {
+  let mut p = index.first(hash)
+  while p != usize.MAX {
+    if same(sections[p].segment.asSlice(), segment) && same(sections[p].name.asSlice(), name) { return p }
+    p = index.after(p)
+  }
+  return usize.MAX
+}
+
+fn zeroFill(kind: u64) -> bool { return kind == 1 || kind == 12 || kind == 18 }
+
+// Coalesced is an object-file storage convention, not a different output record layout.
+fn sectionType(flags: u64) -> u64 {
+  let ty = flags & 255
+  if ty == 11 { return 0 }
+  return ty
+}
+
+fn recordStride(section: &InputSection) -> u64 {
+  let objc = pointerStride(section.name.asSlice())
+  if objc != 0 { return objc }
+  let ty = section.flags & 255
+  if ty == 19 { return 24 } // thread-local descriptors
+  if ty == 6 || ty == 7 || ty == 9 || ty == 10 || ty == 16 || ty == 20 || ty == 21 { return 8 }
+  if ty == 22 { return 4 } // S_INIT_FUNC_OFFSETS
+  if same(section.segment.asSlice(), b"__LD") && same(section.name.asSlice(), b"__compact_unwind") { return 32 }
+  return 0
+}
+
+effect fn pad(data: &mut Bytes, count: u64, code: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  if count == 0 { return }
+  let mut left = u64.toUsize(count)
+  run data.reserve(left)
+  if code && left % 4 == 0 {
+    while left > 0 {
+      run AArch64Encode.nop(&mut data.*)
+      left = left - 4
+    }
+  } else {
+    let zeros: [u8; 128] = [0; 128]
+    while left > 0 {
+      let n: usize = if left < 128 { left } else { 128 }
+      run data.append(Slice.view<u8>(&zeros, 0, n))
+      left = left - n
+    }
+  }
+}
+
+// A zero CFI record length terminates the whole table. When another object follows, make
+// the previous terminator and alignment gap part of its last CIE/FDE's DW_CFA_nop suffix.
+// No record moves: relative references to the CIE and relocated pc_begin fields stay valid.
+effect fn joinFrames(out: &mut InputSection, alignment: u64, previous: &mut usize) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let data = out.data.asSlice()
+  let mut at = previous.*
+  let mut last = usize.MAX
+  while at < data.length {
+    if data.length - at < 4 { return run Input.linkError(b"truncated __eh_frame length") }
+    let length = word(data, at)
+    if length == 0 {
+      while at < data.length {
+        if data[at] != 0 { return run Input.linkError(b"nonzero bytes after __eh_frame terminator") }
+        at = at + 1
+      }
+      break
+    }
+    if length < 4 || length == 0xFFFFFFFF || length > usize.toU64(data.length - at - 4) {
+      return run Input.linkError(b"invalid __eh_frame record extent")
+    }
+    last = at
+    at = at + 4 + u64.toUsize(length)
+  }
+  if last == usize.MAX {
+    // A lone terminator before the first real contribution has no frame to describe.
+    out.data.truncate(0)
+    out.memSize = 0
+    return 0
+  }
+  let base = run aligned(out.memSize, alignment)
+  let length = base - usize.toU64(last) - 4
+  if length >= 0xFFFFFFFF { return run Input.linkError(b"merged __eh_frame record exceeds 32 bits") }
+  AArch64Encode.patchU32(&mut out.data, last, length)
+  previous.* = last
+  return base
+}
+
+effect fn appendSection(out: &mut InputSection, contribution: InputSection, lastFrame: &mut usize) -> u64
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut inc = move contribution
+  let ty = sectionType(out.flags)
+  if ty != sectionType(inc.flags) { return run Input.linkError2(b"incompatible Mach-O section types: ", out.name.asSlice()) }
+  out.flags = ((out.flags | inc.flags) & 0xFFFFFF00) | ty
+  if inc.alignment > out.alignment { out.alignment = inc.alignment }
+  let stride = recordStride(&out.*)
+  if stride != 0 && (out.memSize % stride != 0 || inc.memSize % stride != 0) {
+    return run Input.linkError2(b"partial record in Mach-O section: ", out.name.asSlice())
+  }
+  // An empty, coalesced-away contribution must not leave trailing padding behind it.
+  let mut base = out.memSize
+  if inc.memSize != 0 && stride == 0 {
+    if same(out.segment.asSlice(), b"__TEXT") && same(out.name.asSlice(), b"__eh_frame") {
+      base = run joinFrames(&mut out.*, inc.alignment, &mut lastFrame.*)
+    } else {
+      base = run aligned(out.memSize, inc.alignment)
+    }
+  }
+  let end = run plus(base, inc.memSize)
+  if !zeroFill(ty) {
+    if usize.toU64(out.data.length()) != out.memSize || usize.toU64(inc.data.length()) != inc.memSize {
+      return run Input.linkError2(b"invalid file-backed section size: ", out.name.asSlice())
+    }
+    run pad(&mut out.data, base - out.memSize, (out.flags & 0x80000000) != 0)
+    if out.data.length() == 0 { out.data = move inc.data }
+    else { run out.data.append(inc.data.asSlice()) }
+  }
+  let rels = inc.relocs.asMutSlice()
+  let mut r = usize.ZERO
+  while r < rels.length {
+    rels[r].offset = run plus(base, rels[r].offset)
+    if rels[r].relType == Input.rJumpTable32() {
+      let table = run plus(base, i64.toU64(rels[r].addend))
+      if table > i64.toU64(i64.MAX) { return run Input.linkError(b"Mach-O jump table offset overflow") }
+      rels[r].addend = u64.toI64(table)
+    }
+    r = r + 1
+  }
+  if out.relocs.length() == 0 { out.relocs = move inc.relocs }
+  else { run out.relocs.appendList(move inc.relocs) }
+  out.memSize = end
+  return base
+}
+
+effect fn mapPosition(map: &[Placement], section: usize, offset: u64) -> Placement
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  if section >= map.length { return run Input.linkError(b"invalid Mach-O input section reference") }
+  return Placement { section: map[section].section, base: run plus(map[section].base, offset) }
+}
+
+effect fn mapTargets(sections: &mut [InputSection], map: &[Placement]) -> ()
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut i = usize.ZERO
+  while i < sections.length {
+    let rels = sections[i].relocs.asMutSlice()
+    let mut r = usize.ZERO
+    while r < rels.length {
+      let rel = &mut rels[r]
+      if rel.targetLocal {
+        let p = run mapPosition(map, rel.localSection, rel.localOffset)
+        rel.localSection = p.section
+        rel.localOffset = p.base
+      }
+      if rel.subtractLocalSection != usize.MAX {
+        let p = run mapPosition(map, rel.subtractLocalSection, rel.subtractLocalOffset)
+        rel.subtractLocalSection = p.section
+        rel.subtractLocalOffset = p.base
+      }
+      r = r + 1
+    }
+    i = i + 1
+  }
+}
+
+fn strength(symbol: &InputSymbol) -> u8 {
+  if symbol.common { return 0 }
+  if symbol.weak { return 1 }
+  return 2
+}
+
+// Keep the first weak at equal rank. Tentatives instead combine independent size/alignment
+// requirements. Input-local references already use section coordinates, not these names.
+effect fn resolveDefinitions(symbols: &mut List<InputSymbol>) -> () ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut names = InternIndex.make()
+  let mut winners = List<usize>.make()
+  let mut removed = Bytes.make()
+  let mut firstRemoved = symbols.length()
+  let mut i = usize.ZERO
+  while i < symbols.length() {
+    let at = i
+    i = i + 1
+    let sym = &symbols.asSlice()[at]
+    if sym.local { continue }
+    let name = sym.name.asSlice()
+    let hash = InternIndex.hashBytes(0, name)
+    let mut key = names.first(hash)
+    while key != usize.MAX {
+      let winner = winners.asSlice()[key]
+      if same(symbols.asSlice()[winner].name.asSlice(), name) { break }
+      key = names.after(key)
+    }
+    if key == usize.MAX {
+      run names.record(hash)
+      run winners.append(at)
+      continue
+    }
+    let previous = winners.asSlice()[key]
+    let rank = strength(sym)
+    let oldRank = strength(&symbols.asSlice()[previous])
+    if rank == 2 && oldRank == 2 { return run Input.linkError2(b"duplicate strong Mach-O definition: ", name) }
+    let mut loser = at
+    if rank > oldRank {
+      winners.set(key, at)
+      loser = previous
+    } else if rank == 0 && oldRank == 0 {
+      let size = sym.size
+      let alignment = sym.alignment
+      let keep = &mut symbols.asMutSlice()[previous]
+      if size > keep.size { keep.size = size }
+      if alignment > keep.alignment { keep.alignment = alignment }
+    }
+    if removed.length() == 0 { removed = run Bytes.zeroed(symbols.length()) }
+    let mask = removed.asMutSlice()
+    mask[loser] = 1
+    if loser < firstRemoved { firstRemoved = loser }
+  }
+  if removed.length() == 0 { return }
+  let mut tail = run tailStack<InputSymbol>(&mut symbols.*, firstRemoved)
+  i = firstRemoved
+  while tail.length() > 0 {
+    let last = tail.length() - 1
+    let sym = tail.remove(last)
+    if removed.asSlice()[i] == 0 { run symbols.append(move sym) }
+    i = i + 1
+  }
+}
+
+effect fn commonSection(unit: &mut InputUnit, index: &InternIndex) -> usize
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let hash = sectionHash(b"__DATA", b"__common")
+  let found = findSection(unit.sections.asSlice(), index, b"__DATA", b"__common", hash)
+  if found != usize.MAX {
+    if !zeroFill(sectionType(unit.sections.asSlice()[found].flags)) { return run Input.linkError(b"__common is not zerofill") }
+    return found
+  }
+  let slot = unit.sections.length()
+  run unit.sections.append(InputSection {
+    segment: run Bytes.copy(b"__DATA"), name: run Bytes.copy(b"__common"), flags: 1,
+    kind: SectionKind.Bss, alignment: 1, data: Bytes.make(), memSize: 0, relocs: List<InputReloc>.make(),
+  })
+  return slot
+}
+
+effect fn mapSymbols(unit: &mut InputUnit, map: &[Placement], index: &InternIndex) -> ()
+! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut common = usize.MAX
+  let mut i = usize.ZERO
+  while i < unit.symbols.length() {
+    if unit.symbols.asSlice()[i].common && unit.symbols.asSlice()[i].section == usize.MAX {
+      if common == usize.MAX { common = run commonSection(&mut unit.*, index) }
+      let section = &mut unit.sections.asMutSlice()[common]
+      let sym = &mut unit.symbols.asMutSlice()[i]
+      sym.offset = run aligned(section.memSize, sym.alignment)
+      sym.section = common
+      section.memSize = run plus(sym.offset, sym.size)
+      if sym.alignment > section.alignment { section.alignment = sym.alignment }
+    } else {
+      let sym = &mut unit.symbols.asMutSlice()[i]
+      let p = run mapPosition(map, sym.section, sym.offset)
+      sym.section = p.section
+      sym.offset = p.base
+    }
+    i = i + 1
+  }
+  let objs = unit.silkObjs.asMutSlice()
+  i = 0
+  while i < objs.length {
+    let p = run mapPosition(map, objs[i].section, objs[i].offset)
+    objs[i].section = p.section
+    objs[i].offset = p.base
+    i = i + 1
+  }
+  // SilkFuncMeta's textOff and rodataOff are already relative to slots 0 and 1. Those
+  // initial contributions stay at offset zero, so their function and line offsets do not move.
+}
+
+/// Coalesces a resolved unit by output segment and section, retaining the original six Silk
+/// slots, suffix declaration order, local relocation expressions and the alignment of each output.
+/// Chooses strong over weak over tentative definitions; combines surviving commons' storage
+/// requirements, allocating them in the zerofill tail without materializing their bytes.
+pub effect fn merge(unit: InputUnit) -> InputUnit ! LinkError | OutOfMemoryError ? &mut Allocator {
+  let mut out = move unit
+  if out.sections.length() < 6 { return run Input.linkError(b"missing canonical Silk sections") }
+  let mut placements = run List<Placement>.makeWithCapacity(out.sections.length())
+  let mut tail = run tailStack<InputSection>(&mut out.sections, 6)
+  let mut index = InternIndex.make()
+  let mut i = usize.ZERO
+  while i < 6 {
+    let section = &out.sections.asSlice()[i]
+    run index.record(sectionHash(section.segment.asSlice(), section.name.asSlice()))
+    run placements.append(Placement {section: i, base: 0})
+    i = i + 1
+  }
+  let mut lastFrame = usize.ZERO
+  while tail.length() != 0 {
+    let last = tail.length() - 1
+    let section = tail.remove(last)
+    let segment = section.segment.asSlice()
+    let name = section.name.asSlice()
+    let hash = sectionHash(segment, name)
+    let found = findSection(out.sections.asSlice(), &index, segment, name, hash)
+    if found == usize.MAX {
+      run placements.append(Placement {section: out.sections.length(), base: 0})
+      run index.record(hash)
+      run out.sections.append(move section)
+    } else {
+      let base = run appendSection(&mut out.sections.asMutSlice()[found], move section, &mut lastFrame)
+      run placements.append(Placement {section: found, base: base})
+    }
+  }
+  run mapTargets(out.sections.asMutSlice(), placements.asSlice())
+  run resolveDefinitions(&mut out.symbols)
+  run mapSymbols(&mut out, placements.asSlice(), &index)
+  return move out
+}

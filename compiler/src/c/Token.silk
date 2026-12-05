@@ -1,0 +1,1752 @@
+//! C89–C23 preprocessing lexer and context-free `TokenFile` cache (§3.3, §4.1).
+//!
+//! Each `Token` is 8 bytes (`kind u8, flags u8, length u16, start u32`) with a side table for
+//! long tokens. `TokenFile` holds the flat token stream, per-token identifier IDs, physical
+//! 1-based line & column numbers, context-free lex diagnostics (§4.0), a conditional directive
+//! jump index for O(1) skipped-group jumps, detected include guard macro, and `#pragma once`.
+//!
+//! The byte-scanning hot paths (`prescanClean`, `scanHSpace`, `scanIdentRun`, `scanQuotedBody`,
+//! `scanLineCommentBody`) delegate to `silk.simd.byte_scan` 16/32-byte SIMD block scanners,
+//! while UTF-8 decoding, UAX #31 identifier checks, and UCN validation delegate to `c.Uax31`.
+
+import c.Ident as Ident { IdentTable }
+import c.Loc as Loc { PpDiag }
+import c.Standard { CStandard, LanguageMode }
+import c.Uax31 as Uax31 { UcnContext, UcnResult, Utf8Decode }
+import semantic.ContentHash { ContentHash }
+import semantic.InternIndex { InternIndex }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.simd.byte_scan as ByteScan
+
+// Token kinds (`u8`).
+pub const TK_EOF: u8 = 0
+pub const TK_NEWLINE: u8 = 1
+pub const TK_IDENT: u8 = 2
+pub const TK_PP_NUMBER: u8 = 3
+pub const TK_STRING: u8 = 4
+pub const TK_CHAR: u8 = 5
+pub const TK_HEADER_ANGLE: u8 = 6
+pub const TK_HEADER_QUOTE: u8 = 7
+pub const TK_HASH: u8 = 8
+pub const TK_HASH_HASH: u8 = 9
+pub const TK_LPAREN: u8 = 10
+pub const TK_RPAREN: u8 = 11
+pub const TK_LBRACKET: u8 = 12
+pub const TK_RBRACKET: u8 = 13
+pub const TK_LBRACE: u8 = 14
+pub const TK_RBRACE: u8 = 15
+pub const TK_DOT: u8 = 16
+pub const TK_ARROW: u8 = 17
+pub const TK_PLUS_PLUS: u8 = 18
+pub const TK_MINUS_MINUS: u8 = 19
+pub const TK_AMP: u8 = 20
+pub const TK_STAR: u8 = 21
+pub const TK_PLUS: u8 = 22
+pub const TK_MINUS: u8 = 23
+pub const TK_TILDE: u8 = 24
+pub const TK_BANG: u8 = 25
+pub const TK_SLASH: u8 = 26
+pub const TK_PERCENT: u8 = 27
+pub const TK_LSHIFT: u8 = 28
+pub const TK_RSHIFT: u8 = 29
+pub const TK_LT: u8 = 30
+pub const TK_GT: u8 = 31
+pub const TK_LE: u8 = 32
+pub const TK_GE: u8 = 33
+pub const TK_EQ_EQ: u8 = 34
+pub const TK_BANG_EQ: u8 = 35
+pub const TK_CARET: u8 = 36
+pub const TK_PIPE: u8 = 37
+pub const TK_AMP_AMP: u8 = 38
+pub const TK_PIPE_PIPE: u8 = 39
+pub const TK_QUESTION: u8 = 40
+pub const TK_COLON: u8 = 41
+pub const TK_COLON_COLON: u8 = 42
+pub const TK_SEMI: u8 = 43
+pub const TK_ELLIPSIS: u8 = 44
+pub const TK_EQ: u8 = 45
+pub const TK_STAR_EQ: u8 = 46
+pub const TK_SLASH_EQ: u8 = 47
+pub const TK_PERCENT_EQ: u8 = 48
+pub const TK_PLUS_EQ: u8 = 49
+pub const TK_MINUS_EQ: u8 = 50
+pub const TK_LSHIFT_EQ: u8 = 51
+pub const TK_RSHIFT_EQ: u8 = 52
+pub const TK_AMP_EQ: u8 = 53
+pub const TK_CARET_EQ: u8 = 54
+pub const TK_PIPE_EQ: u8 = 55
+pub const TK_COMMA: u8 = 56
+pub const TK_OTHER: u8 = 57
+/// Lazy `#embed` byte run token (`PP-6`, §5); `PpToken.ident` indexes `EmbedPool.runs`.
+pub const TK_EMBED_RUN: u8 = 58
+/// Preserved `#pragma` / `_Pragma` directive token passed through to the parser (`PP-15`, `PP-16`).
+pub const TK_PRAGMA_TOKEN: u8 = 59
+/// Internal empty placemarker token for ISO C `##` token pasting (`PP-9`).
+pub const TK_PLACEMARKER: u8 = 60
+
+// Token flags (`u8`).
+pub const FLAG_NONE: u8 = 0
+pub const FLAG_SPACE: u8 = 1
+pub const FLAG_BOL: u8 = 2
+pub const FLAG_LONG: u8 = 4
+pub const FLAG_NO_EXPAND: u8 = 8
+
+// Lexing dialect bits (§4.1).
+pub const DIALECT_LINE_COMMENTS: u32 = 1
+pub const DIALECT_TRIGRAPHS: u32 = 2
+pub const DIALECT_DIGIT_SEPARATORS: u32 = 4
+pub const DIALECT_COLON_COLON: u32 = 8
+pub const DIALECT_U8_CHAR: u32 = 16
+pub const DIALECT_DIGRAPHS: u32 = 32
+pub const DIALECT_UNICODE_LITERALS: u32 = 64
+pub const DIALECT_UCN: u32 = 128
+
+pub const DIALECT_GNU11: u32 = 225
+pub const DIALECT_C23: u32 = 253
+
+/// Derives the §4.1 lexing dialect bitmask from `mode`. Modes with identical tokenization produce
+/// the exact same dialect mask and share `TokenFileCache` entries.
+pub fn dialectFromMode(mode: LanguageMode) -> u32 {
+  let mut bits: u32 = 0
+  if mode.hasLineComments() {
+    bits = u32.bitOr(bits, DIALECT_LINE_COMMENTS)
+  }
+  if mode.hasTrigraphs() {
+    bits = u32.bitOr(bits, DIALECT_TRIGRAPHS)
+  }
+  if mode.hasDigraphs() {
+    bits = u32.bitOr(bits, DIALECT_DIGRAPHS)
+  }
+  let hasUcn = match mode.standard {
+    CStandard.C90 => mode.gnuExtensions
+    CStandard.C94 => mode.gnuExtensions
+    _ => true
+  }
+  if hasUcn {
+    bits = u32.bitOr(bits, DIALECT_UCN)
+  }
+  let hasUnicodeLits = match mode.standard {
+    CStandard.C11 => true
+    CStandard.C17 => true
+    CStandard.C23 => true
+    _ => false
+  }
+  if hasUnicodeLits {
+    bits = u32.bitOr(bits, DIALECT_UNICODE_LITERALS)
+  }
+  if mode.isC23() {
+    bits = u32.bitOr(bits, DIALECT_DIGIT_SEPARATORS)
+    bits = u32.bitOr(bits, DIALECT_COLON_COLON)
+    bits = u32.bitOr(bits, DIALECT_U8_CHAR)
+  }
+  return bits
+}
+
+/// 8-byte C preprocessing token (§3.3).
+pub struct Token {
+  pub kind: u8,
+  pub flags: u8,
+  pub length: u16,
+  pub start: u32,
+}
+
+impl Copy for Token {}
+
+/// Context-free lexed representation of one source file under one lexing dialect (§4.1).
+pub struct TokenFile {
+  pub contentHash: ContentHash,
+  pub dialect: u32,
+  pub bytes: Bytes,
+  pub tokens: List<Token>,
+  pub tokenIdents: List<u32>,
+  pub tokenLines: List<u32>,
+  pub tokenCols: List<u32>,
+  pub longLengths: List<u32>,
+  /// Context-free lexing diagnostics (`TP-1`, `TP-2`, `TP-3`, `LEG-1`).
+  pub lexDiags: List<PpDiag>,
+  pub diagStrings: Bytes,
+  /// For every token index: if it is the `#` of a conditional directive (`#if`, `#ifdef`,
+  /// `#ifndef`, `#elif`, `#elifdef`, `#elifndef`, `#else`), holds the token index of the next
+  /// sibling branch (`#elif*`, `#else`, or `#endif`); otherwise `u32.MAX`.
+  pub branchNext: List<u32>,
+  /// For every token index: if it is the `#` of any conditional directive before `#endif`, holds
+  /// the token index of the matching `#endif`; otherwise `u32.MAX`.
+  pub branchEndif: List<u32>,
+  /// Detected classic `#ifndef GUARD / #define GUARD ... #endif` include guard macro ID, or
+  /// `Ident.NONE`.
+  pub includeGuard: u32,
+  /// Whether the file contains an unguarded top-level `#pragma once`.
+  pub hasPragmaOnce: bool,
+}
+
+/// Cache of `TokenFile` entries keyed by `(contentHash, dialect)` (§4.1).
+pub struct TokenFileCache {
+  pub files: List<TokenFile>,
+  index: InternIndex,
+  pub filesLexed: u64,
+  pub cacheHits: u64,
+}
+
+fn isIdentStartAscii(b: u8) -> bool {
+  return (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || b == 95
+    || b == 36
+}
+
+fn isIdentStart(b: u8) -> bool {
+  return isIdentStartAscii(b) || b >= 128
+}
+
+fn isIdentContinue(b: u8) -> bool {
+  return isIdentStart(b) || (b >= 48 && b <= 57)
+}
+
+fn isDigit(b: u8) -> bool {
+  return b >= 48 && b <= 57
+}
+
+fn isHexDigit(b: u8) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn isHSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 11 || b == 12
+}
+
+// --- SIMD-accelerated hot-path byte scanners (`silk.simd.byte_scan`, §5) ---
+
+fn modeFromDialect(dialect: u32) -> LanguageMode {
+  if u32.bitAnd(dialect, DIALECT_DIGIT_SEPARATORS) != 0 {
+    return LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+  }
+  if u32.bitAnd(dialect, DIALECT_UNICODE_LITERALS) != 0 {
+    return LanguageMode { standard: CStandard.C17, gnuExtensions: false }
+  }
+  if u32.bitAnd(dialect, DIALECT_LINE_COMMENTS) != 0 {
+    return LanguageMode { standard: CStandard.C99, gnuExtensions: false }
+  }
+  if u32.bitAnd(dialect, DIALECT_DIGRAPHS) != 0 {
+    return LanguageMode { standard: CStandard.C94, gnuExtensions: false }
+  }
+  return LanguageMode { standard: CStandard.C90, gnuExtensions: false }
+}
+
+/// Pre-scan (§5): returns `true` if `raw` is a clean ASCII file with no UTF-8 BOM, no `\r`, no
+/// non-ASCII bytes (`>= 0x80`), no backslash-newline splice, and (when enabled) no trigraphs.
+pub fn prescanClean(raw: &[u8], dialect: u32) -> bool {
+  let checkTrigraphs = u32.bitAnd(dialect, DIALECT_TRIGRAPHS) != 0
+  let scan = ByteScan.scanSource(raw)
+  if scan.hasCarriageReturn || scan.hasNonAscii {
+    return false
+  }
+  if !scan.hasBackslash && (!checkTrigraphs || !scan.hasTrigraphPrefix) {
+    return true
+  }
+  let mut at = usize.ZERO
+  while at < raw.length {
+    let b = raw[at]
+    if b == 92 {
+      if at + usize.ONE >= raw.length {
+        return false
+      }
+      let next = raw[at + usize.ONE]
+      if next == 10 || next == 13 || next == 32 || next == 9 {
+        return false
+      }
+    } else if checkTrigraphs && b == 63 && at + 2 < raw.length && raw[at + usize.ONE] == 63 {
+      let c = raw[at + 2]
+      if c == 61 || c == 40 || c == 47 || c == 41 || c == 39 || c == 60 || c == 33 || c == 62 || c == 45 {
+        return false
+      }
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+/// Advances from `start` past a run of horizontal whitespace bytes via SIMD block scanning.
+fn scanHSpace(src: &[u8], start: usize) -> usize {
+  return ByteScan.skipHorizontalWhitespace(src, start)
+}
+
+/// Advances from `start` past ASCII/UTF-8 UAX #31 identifier continuation bytes (stopping before `\`).
+fn scanIdentRun(src: &[u8], start: usize) -> usize {
+  let mut at = ByteScan.scanAsciiIdentDollar(src, start)
+  while at < src.length {
+    let b = src[at]
+    if b < 128 {
+      if isIdentContinue(b) {
+        at = ByteScan.scanAsciiIdentDollar(src, at)
+      } else {
+        break
+      }
+    } else {
+      match Uax31.decodeUtf8(src, at) {
+        Utf8Decode.Scalar { codepoint, next } => {
+          if Uax31.isCIdentifierContinue(codepoint) {
+            at = next
+          } else {
+            break
+          }
+        }
+        Utf8Decode.Invalid { .. } => {
+          break
+        }
+      }
+    }
+  }
+  return at
+}
+
+/// Advances from `start` (just after opening quote) to the closing `quote`, `\n`, or EOF.
+fn scanQuotedBody(src: &[u8], start: usize, quote: u8) -> usize {
+  let mut at = start
+  while at < src.length {
+    at = ByteScan.scanStringLiteral(src, at, quote)
+    if at >= src.length {
+      break
+    }
+    let b = src[at]
+    if b == quote || b == 10 {
+      break
+    }
+    if b == 92 && at + usize.ONE < src.length && src[at + usize.ONE] != 10 {
+      at = at + 2
+    } else {
+      at = at + usize.ONE
+    }
+  }
+  return at
+}
+
+/// Advances from `start` (just after `//`) to `\n` or EOF.
+fn scanLineCommentBody(src: &[u8], start: usize) -> usize {
+  let mut at = start
+  while at < src.length {
+    at = ByteScan.scanLineComment(src, at)
+    if at >= src.length || src[at] == 10 {
+      break
+    }
+    at = at + usize.ONE
+  }
+  return at
+}
+
+/// Checks for a UCN (`\uXXXX` or `\UXXXXXXXX`) at `src[at..]`, returning its length (6 or 10)
+/// or `0` if not a valid-syntax UCN.
+fn matchUcnLen(src: &[u8], at: usize) -> usize {
+  if at + 5 >= src.length || src[at] != 92 {
+    return usize.ZERO
+  }
+  let kind = src[at + usize.ONE]
+  let need: usize = if kind == 117 { 4 } else if kind == 85 { 8 } else { 0 }
+  if need == usize.ZERO || at + 2 + need > src.length {
+    return usize.ZERO
+  }
+  let mut k = usize.ZERO
+  while k < need {
+    if !isHexDigit(src[at + 2 + k]) {
+      return usize.ZERO
+    }
+    k = k + usize.ONE
+  }
+  return 2 + need
+}
+
+fn trigraphReplacement(c: u8) -> u8 {
+  if c == 61 { return 35 }   // ??= -> #
+  if c == 40 { return 91 }   // ??( -> [
+  if c == 47 { return 92 }   // ??/ -> \
+  if c == 41 { return 93 }   // ??) -> ]
+  if c == 39 { return 94 }   // ??' -> ^
+  if c == 60 { return 123 }  // ??< -> {
+  if c == 33 { return 124 }  // ??! -> |
+  if c == 62 { return 125 }  // ??> -> }
+  if c == 45 { return 126 }  // ??- -> ~
+  return 0
+}
+
+effect fn addLexDiag(
+  diags: &mut List<PpDiag>,
+  diagStrings: &mut Bytes,
+  code: u16,
+  group: u16,
+  severity: u8,
+  tokenIndex: u32,
+  line: u32,
+  col: u32,
+  message: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let start = usize.toU32(Bytes.length(&diagStrings.*))
+  run Bytes.append(&mut diagStrings.*, message)
+  run List<PpDiag>.append(
+    &mut diags.*,
+    PpDiag {
+      code: code,
+      warningGroup: group,
+      defaultSeverity: severity,
+      localPragmaOverride: Loc.PRAGMA_NONE,
+      fromSystemHeaderMacro: false,
+      inSystemHeader: false,
+      chunkInstance: 0,
+      tokenIndex: tokenIndex,
+      line: line,
+      col: col,
+      messageStart: start,
+      messageLen: usize.toU32(message.length),
+    },
+  )
+  return ()
+}
+
+struct SplicedSource {
+  bytes: Bytes,
+  /// Physical 1-based line and column for every byte offset in `bytes` (only populated when
+  /// phase 1/2 rewrites the file; empty for clean files where positions are tracked inline).
+  byteLines: List<u32>,
+  byteCols: List<u32>,
+}
+
+// Performs Phase 1 (BOM strip, UTF-8 validation, `\r\n` -> `\n`, optional trigraphs) and
+// Phase 2 (backslash-newline splicing, trailing newline / trailing splice diagnostics).
+effect fn runPhase12(
+  raw: &[u8],
+  dialect: u32,
+  diags: &mut List<PpDiag>,
+  diagStrings: &mut Bytes,
+) -> SplicedSource
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if prescanClean(raw, dialect) {
+    if raw.length > usize.ZERO && raw[raw.length - usize.ONE] != 10 {
+      // Count line for missing trailing newline warning (`TP-2`).
+      let mut lastLine: u32 = 1
+      let mut lastCol: u32 = 1
+      let mut k = usize.ZERO
+      while k < raw.length {
+        if raw[k] == 10 {
+          lastLine = lastLine + 1
+          lastCol = 1
+        } else {
+          lastCol = lastCol + 1
+        }
+        k = k + usize.ONE
+      }
+      run addLexDiag(
+        &mut diags.*,
+        &mut diagStrings.*,
+        Loc.DIAG_MISSING_NEWLINE_EOF,
+        Loc.GRP_NEWLINE_EOF,
+        Loc.SEV_WARNING,
+        0,
+        lastLine,
+        lastCol,
+        b"no newline at end of file",
+      )
+    }
+    return SplicedSource {
+      bytes: run Bytes.copy(raw),
+      byteLines: List<u32>.make(),
+      byteCols: List<u32>.make(),
+    }
+  }
+
+  let checkTrigraphs = u32.bitAnd(dialect, DIALECT_TRIGRAPHS) != 0
+  let mut phase1 = run Bytes.makeWithCapacity(raw.length)
+  let mut p1Lines = run List<u32>.makeWithCapacity(raw.length)
+  let mut p1Cols = run List<u32>.makeWithCapacity(raw.length)
+  let mut at = if Uax31.hasUtf8Bom(raw) { 3 } else { usize.ZERO }
+  let mut line: u32 = 1
+  let mut col: u32 = 1
+  let mut utf8Warned = false
+  while at < raw.length {
+    let b = raw[at]
+    if b >= 128 {
+      let mut ok = true
+      let mut nextPos = at + usize.ONE
+      match Uax31.decodeUtf8(raw, at) {
+        Utf8Decode.Scalar { next, .. } => {
+          ok = true
+          nextPos = next
+        }
+        Utf8Decode.Invalid { next, .. } => {
+          ok = false
+          nextPos = next
+        }
+      }
+      let step = nextPos - at
+      if !ok && !utf8Warned {
+        utf8Warned = true
+        run addLexDiag(
+          &mut diags.*,
+          &mut diagStrings.*,
+          Loc.DIAG_INVALID_UTF8,
+          Loc.GRP_INVALID_UTF8,
+          Loc.SEV_ERROR,
+          0,
+          line,
+          col,
+          b"invalid UTF-8 byte sequence in source file",
+        )
+      }
+      let mut s = usize.ZERO
+      while s < step {
+        let one: [u8; 1] = [raw[at + s]]
+        run Bytes.append(&mut phase1, &one)
+        run List<u32>.append(&mut p1Lines, line)
+        run List<u32>.append(&mut p1Cols, col)
+        s = s + usize.ONE
+      }
+      col = col + 1
+      at = nextPos
+      continue
+    }
+    if b == 13 {
+      if at + usize.ONE < raw.length && raw[at + usize.ONE] == 10 {
+        at = at + 2
+      } else {
+        at = at + usize.ONE
+      }
+      let one: [u8; 1] = [10]
+      run Bytes.append(&mut phase1, &one)
+      run List<u32>.append(&mut p1Lines, line)
+      run List<u32>.append(&mut p1Cols, col)
+      line = line + 1
+      col = 1
+    } else if checkTrigraphs && b == 63 && at + 2 < raw.length && raw[at + usize.ONE] == 63 {
+      let rep = trigraphReplacement(raw[at + 2])
+      if rep != 0 {
+        run addLexDiag(
+          &mut diags.*,
+          &mut diagStrings.*,
+          Loc.DIAG_TRIGRAPH_CONVERTED,
+          Loc.GRP_TRIGRAPHS,
+          Loc.SEV_WARNING,
+          0,
+          line,
+          col,
+          b"trigraph converted",
+        )
+        let one: [u8; 1] = [rep]
+        run Bytes.append(&mut phase1, &one)
+        run List<u32>.append(&mut p1Lines, line)
+        run List<u32>.append(&mut p1Cols, col)
+        at = at + 3
+        col = col + 3
+      } else {
+        let one: [u8; 1] = [b]
+        run Bytes.append(&mut phase1, &one)
+        run List<u32>.append(&mut p1Lines, line)
+        run List<u32>.append(&mut p1Cols, col)
+        at = at + usize.ONE
+        col = col + 1
+      }
+    } else {
+      let one: [u8; 1] = [b]
+      run Bytes.append(&mut phase1, &one)
+      run List<u32>.append(&mut p1Lines, line)
+      run List<u32>.append(&mut p1Cols, col)
+      if b == 10 {
+        line = line + 1
+        col = 1
+      } else {
+        col = col + 1
+      }
+      at = at + usize.ONE
+    }
+  }
+
+  let p1Slice = Bytes.asSlice(&phase1)
+  let p1LineSlice = List<u32>.asSlice(&p1Lines)
+  let p1ColSlice = List<u32>.asSlice(&p1Cols)
+  let mut out = run Bytes.makeWithCapacity(p1Slice.length)
+  let mut outLines = run List<u32>.makeWithCapacity(p1Slice.length)
+  let mut outCols = run List<u32>.makeWithCapacity(p1Slice.length)
+  let mut i = usize.ZERO
+  let mut endedInSplice = false
+  while i < p1Slice.length {
+    if p1Slice[i] == 92 {
+      let mut j = i + usize.ONE
+      while j < p1Slice.length && (p1Slice[j] == 32 || p1Slice[j] == 9) {
+        j = j + usize.ONE
+      }
+      if j < p1Slice.length && p1Slice[j] == 10 {
+        if j > i + usize.ONE {
+          run addLexDiag(
+            &mut diags.*,
+            &mut diagStrings.*,
+            Loc.DIAG_BACKSLASH_SPACE_NEWLINE,
+            Loc.GRP_BACKSLASH_NEWLINE_ESCAPE,
+            Loc.SEV_WARNING,
+            0,
+            p1LineSlice[i],
+            p1ColSlice[i],
+            b"backslash and newline separated by space",
+          )
+        }
+        i = j + usize.ONE
+        if i == p1Slice.length {
+          endedInSplice = true
+        }
+      } else if j == p1Slice.length {
+        endedInSplice = true
+        let one: [u8; 1] = [92]
+        run Bytes.append(&mut out, &one)
+        run List<u32>.append(&mut outLines, p1LineSlice[i])
+        run List<u32>.append(&mut outCols, p1ColSlice[i])
+        i = i + usize.ONE
+      } else {
+        let one: [u8; 1] = [92]
+        run Bytes.append(&mut out, &one)
+        run List<u32>.append(&mut outLines, p1LineSlice[i])
+        run List<u32>.append(&mut outCols, p1ColSlice[i])
+        i = i + usize.ONE
+      }
+    } else {
+      let one: [u8; 1] = [p1Slice[i]]
+      run Bytes.append(&mut out, &one)
+      run List<u32>.append(&mut outLines, p1LineSlice[i])
+      run List<u32>.append(&mut outCols, p1ColSlice[i])
+      i = i + usize.ONE
+    }
+  }
+  if endedInSplice {
+    run addLexDiag(
+      &mut diags.*,
+      &mut diagStrings.*,
+      Loc.DIAG_TRAILING_SPLICE,
+      Loc.GRP_NEWLINE_EOF,
+      Loc.SEV_WARNING,
+      0,
+      line,
+      col,
+      b"backslash-newline at end of file",
+    )
+  } else if Bytes.length(&out) > usize.ZERO {
+    let outSlice = Bytes.asSlice(&out)
+    if outSlice[outSlice.length - usize.ONE] != 10 {
+      run addLexDiag(
+        &mut diags.*,
+        &mut diagStrings.*,
+        Loc.DIAG_MISSING_NEWLINE_EOF,
+        Loc.GRP_NEWLINE_EOF,
+        Loc.SEV_WARNING,
+        0,
+        line,
+        col,
+        b"no newline at end of file",
+      )
+    }
+  }
+  drop p1Slice
+  drop p1LineSlice
+  drop p1ColSlice
+  return SplicedSource {
+    bytes: move out,
+    byteLines: move outLines,
+    byteCols: move outCols,
+  }
+}
+
+effect fn emitToken(
+  tokens: &mut List<Token>,
+  tokenIdents: &mut List<u32>,
+  tokenLines: &mut List<u32>,
+  tokenCols: &mut List<u32>,
+  longLengths: &mut List<u32>,
+  kind: u8,
+  flags: u8,
+  start: usize,
+  length: usize,
+  ident: u32,
+  line: u32,
+  col: u32,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut tokFlags = flags
+  let mut tokLen: u16 = 0
+  if length >= 65535 {
+    tokFlags = u8.bitOr(tokFlags, FLAG_LONG)
+    let longIdx = List<u32>.length(&longLengths.*)
+    run List<u32>.append(&mut longLengths.*, usize.toU32(length))
+    tokLen = usize.toU16(longIdx)
+  } else {
+    tokLen = usize.toU16(length)
+  }
+  run List<Token>.append(
+    &mut tokens.*,
+    Token {
+      kind: kind,
+      flags: tokFlags,
+      length: tokLen,
+      start: usize.toU32(start),
+    },
+  )
+  run List<u32>.append(&mut tokenIdents.*, ident)
+  run List<u32>.append(&mut tokenLines.*, line)
+  run List<u32>.append(&mut tokenCols.*, col)
+  return ()
+}
+
+// Checks whether the token at `hashIdx` starts a directive `# <dirIdent>` and returns its ident,
+// or `Ident.NONE` if not a directive.
+fn directiveIdentAt(tokens: &[Token], tokenIdents: &[u32], hashIdx: usize) -> u32 {
+  if hashIdx >= tokens.length {
+    return Ident.NONE
+  }
+  let tok = tokens[hashIdx]
+  if tok.kind != TK_HASH || u8.bitAnd(tok.flags, FLAG_BOL) == 0 {
+    return Ident.NONE
+  }
+  if hashIdx + usize.ONE >= tokens.length {
+    return Ident.NONE
+  }
+  let next = tokens[hashIdx + usize.ONE]
+  if next.kind == TK_IDENT && u8.bitAnd(next.flags, FLAG_BOL) == 0 {
+    return tokenIdents[hashIdx + usize.ONE]
+  }
+  return Ident.NONE
+}
+
+// Skips tokens from `at` until the end of the logical line (just past `TK_NEWLINE`, or `tokens.length`).
+fn nextLineStart(tokens: &[Token], at: usize) -> usize {
+  let mut i = at
+  while i < tokens.length {
+    if tokens[i].kind == TK_NEWLINE {
+      return i + usize.ONE
+    }
+    i = i + usize.ONE
+  }
+  return tokens.length
+}
+
+struct CondFrame {
+  lastBranchIdx: usize,
+  chainStart: usize,
+}
+
+impl Copy for CondFrame {}
+
+struct DirectiveScan {
+  branchNext: List<u32>,
+  branchEndif: List<u32>,
+  includeGuard: u32,
+  hasPragmaOnce: bool,
+}
+
+// Builds the conditional directive jump index (`branchNext`, `branchEndif`) and detects classic
+// include guards (`#ifndef GUARD / #define GUARD ... #endif`) and top-level `#pragma once`.
+effect fn scanDirectives(
+  tokens: &[Token],
+  tokenIdents: &[u32],
+  idents: &IdentTable,
+) -> DirectiveScan
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let n = tokens.length
+  let mut branchNext = run List<u32>.makeWithCapacity(n)
+  let mut branchEndif = run List<u32>.makeWithCapacity(n)
+  run List<u32>.appendRepeated(&mut branchNext, u32.MAX, n)
+  run List<u32>.appendRepeated(&mut branchEndif, u32.MAX, n)
+
+  let mut stack = List<CondFrame>.make()
+  let mut allChainBranches = List<usize>.make()
+  let mut hasPragmaOnce = false
+
+  let mut guardState: u8 = 0 // 0=start, 1=saw ifndef, 2=saw define, 3=saw matching endif, 4=invalid
+  let mut guardIdent: u32 = Ident.NONE
+  let mut guardEndifTok: usize = usize.MAX
+
+  let wk = &idents.wellKnown
+  let mut i = usize.ZERO
+  while i < n {
+    let tok = tokens[i]
+    if tok.kind == TK_NEWLINE || tok.kind == TK_EOF {
+      i = i + usize.ONE
+      continue
+    }
+    let dir = directiveIdentAt(tokens, tokenIdents, i)
+    if dir == Ident.NONE {
+      if guardState == 0 || guardState == 3 {
+        guardState = 4
+      }
+      i = nextLineStart(tokens, i)
+      continue
+    }
+
+    if dir == wk.kwPragma && List<CondFrame>.length(&stack) == usize.ZERO {
+      if i + 2 < n && tokens[i + 2].kind == TK_IDENT && u8.bitAnd(tokens[i + 2].flags, FLAG_BOL) == 0 {
+        if tokenIdents[i + 2] == wk.kwOnce {
+          hasPragmaOnce = true
+        }
+      }
+    }
+
+    if dir == wk.kwIf || dir == wk.kwIfdef || dir == wk.kwIfndef {
+      if guardState == 0 {
+        if dir == wk.kwIfndef
+          && i + 2 < n
+          && tokens[i + 2].kind == TK_IDENT
+          && u8.bitAnd(tokens[i + 2].flags, FLAG_BOL) == 0 {
+          if i + 3 >= n || tokens[i + 3].kind == TK_NEWLINE || tokens[i + 3].kind == TK_EOF {
+            guardIdent = tokenIdents[i + 2]
+            guardState = 1
+          } else {
+            guardState = 4
+          }
+        } else {
+          guardState = 4
+        }
+      } else if guardState == 3 {
+        guardState = 4
+      }
+      let chainStart = List<usize>.length(&allChainBranches)
+      run List<usize>.append(&mut allChainBranches, i)
+      run List<CondFrame>.append(&mut stack, CondFrame { lastBranchIdx: i, chainStart: chainStart })
+    } else if dir == wk.kwElif || dir == wk.kwElifdef || dir == wk.kwElifndef || dir == wk.kwElse {
+      let depth = List<CondFrame>.length(&stack)
+      if depth > usize.ZERO {
+        if depth == usize.ONE && (guardState == 1 || guardState == 2) {
+          guardState = 4
+        }
+        let top = List<CondFrame>.get(&stack, depth - usize.ONE)
+        List<u32>.set(&mut branchNext, top.lastBranchIdx, usize.toU32(i))
+        run List<usize>.append(&mut allChainBranches, i)
+        List<CondFrame>.set(
+          &mut stack,
+          depth - usize.ONE,
+          CondFrame { lastBranchIdx: i, chainStart: top.chainStart },
+        )
+      }
+    } else if dir == wk.kwEndif {
+      let depth = List<CondFrame>.length(&stack)
+      if depth > usize.ZERO {
+        let top = List<CondFrame>.get(&stack, depth - usize.ONE)
+        drop List<CondFrame>.pop(&mut stack)
+        List<u32>.set(&mut branchNext, top.lastBranchIdx, usize.toU32(i))
+        let mut b = top.chainStart
+        let chainEnd = List<usize>.length(&allChainBranches)
+        while b < chainEnd {
+          let branchTok = List<usize>.get(&allChainBranches, b)
+          List<u32>.set(&mut branchEndif, branchTok, usize.toU32(i))
+          b = b + usize.ONE
+        }
+        while List<usize>.length(&allChainBranches) > top.chainStart {
+          drop List<usize>.pop(&mut allChainBranches)
+        }
+        if depth == usize.ONE {
+          if guardState == 2 {
+            guardState = 3
+            guardEndifTok = i
+          } else if guardState == 1 {
+            guardState = 4
+          }
+        }
+      }
+    } else if dir == wk.kwDefine && guardState == 1 && List<CondFrame>.length(&stack) == usize.ONE {
+      if i + 2 < n
+        && tokens[i + 2].kind == TK_IDENT
+        && u8.bitAnd(tokens[i + 2].flags, FLAG_BOL) == 0
+        && tokenIdents[i + 2] == guardIdent {
+        let isFuncLike = i + 3 < n
+          && tokens[i + 3].kind == TK_LPAREN
+          && u8.bitAnd(tokens[i + 3].flags, FLAG_SPACE) == 0
+          && u8.bitAnd(tokens[i + 3].flags, FLAG_BOL) == 0
+        if !isFuncLike {
+          guardState = 2
+        } else {
+          guardState = 4
+        }
+      } else {
+        guardState = 4
+      }
+    } else if dir == wk.kwUndef && guardState == 2 {
+      // If the file `#undef`s its own guard macro, it is not a simple include guard.
+      if i + 2 < n && tokens[i + 2].kind == TK_IDENT && tokenIdents[i + 2] == guardIdent {
+        guardState = 4
+      }
+    } else if guardState == 3 {
+      guardState = 4
+    }
+
+    i = nextLineStart(tokens, i)
+  }
+
+  let finalGuard = if guardState == 3 && guardEndifTok != usize.MAX {
+    guardIdent
+  } else {
+    Ident.NONE
+  }
+  return DirectiveScan {
+    branchNext: move branchNext,
+    branchEndif: move branchEndif,
+    includeGuard: finalGuard,
+    hasPragmaOnce: hasPragmaOnce,
+  }
+}
+
+impl TokenFile {
+  /// Returns the byte slice spelling of token `index` in `self`.
+  pub fn tokenBytes(self: &Self, index: usize) -> &[u8] {
+    let tok = List<Token>.get(&self.tokens, index)
+    let start = u32.toUsize(tok.start)
+    let length = if u8.bitAnd(tok.flags, FLAG_LONG) != 0 {
+      u32.toUsize(List<u32>.get(&self.longLengths, u16.toUsize(tok.length)))
+    } else {
+      u16.toUsize(tok.length)
+    }
+    return Slice.view<u8>(Bytes.asSlice(&self.bytes), start, length)
+  }
+
+  /// Lexes `rawBytes` under `dialect` into a context-free `TokenFile` (§4.1).
+  pub effect fn lex(
+    rawBytes: &[u8],
+    contentHash: ContentHash,
+    dialect: u32,
+    idents: &mut IdentTable,
+  ) -> TokenFile
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut lexDiags = List<PpDiag>.make()
+    let mut diagStrings = Bytes.make()
+    let spliced = run runPhase12(rawBytes, dialect, &mut lexDiags, &mut diagStrings)
+    let src = Bytes.asSlice(&spliced.bytes)
+    let hasLineMap = List<u32>.length(&spliced.byteLines) > usize.ZERO
+    let lineMap = List<u32>.asSlice(&spliced.byteLines)
+    let colMap = List<u32>.asSlice(&spliced.byteCols)
+
+    let allowLineComments = u32.bitAnd(dialect, DIALECT_LINE_COMMENTS) != 0
+    let allowDigitSep = u32.bitAnd(dialect, DIALECT_DIGIT_SEPARATORS) != 0
+    let allowColonColon = u32.bitAnd(dialect, DIALECT_COLON_COLON) != 0
+    let allowU8Char = u32.bitAnd(dialect, DIALECT_U8_CHAR) != 0
+    let allowDigraphs = u32.bitAnd(dialect, DIALECT_DIGRAPHS) != 0
+    let allowUnicodeLits = u32.bitAnd(dialect, DIALECT_UNICODE_LITERALS) != 0
+    let allowUcn = u32.bitAnd(dialect, DIALECT_UCN) != 0
+
+    let estTokens = src.length / 6 + 16
+    let mut tokens = run List<Token>.makeWithCapacity(estTokens)
+    let mut tokenIdents = run List<u32>.makeWithCapacity(estTokens)
+    let mut tokenLines = run List<u32>.makeWithCapacity(estTokens)
+    let mut tokenCols = run List<u32>.makeWithCapacity(estTokens)
+    let mut longLengths = List<u32>.make()
+
+    let wkInclude = idents.wellKnown.kwInclude
+    let wkIncludeNext = idents.wellKnown.kwIncludeNext
+    let wkEmbed = idents.wellKnown.kwEmbed
+    let wkHasInclude = idents.wellKnown.opHasInclude
+    let wkHasIncludeNext = idents.wellKnown.opHasIncludeNext
+    let wkHasEmbed = idents.wellKnown.opHasEmbed
+
+    let mut at = usize.ZERO
+    let mut curLine: u32 = 1
+    let mut lineStartOffset = usize.ZERO
+    let mut atBol = true
+    let mut hadSpace = false
+    // Tracks when header-name tokens `<...>` / `"..."` are lexically active (`LEX-13`):
+    // 0 = normal, 1 = saw `#` at BOL, 2 = saw `#include`/`#include_next`/`#embed`,
+    // 3 = saw `__has_include*`/`__has_embed`, 4 = saw `(` after `__has_include*`/`__has_embed`.
+    let mut headerState: u8 = 0
+
+    while at < src.length {
+      let b = src[at]
+
+      // Horizontal whitespace.
+      if isHSpace(b) {
+        hadSpace = true
+        at = scanHSpace(src, at + usize.ONE)
+        continue
+      }
+
+      // Newline.
+      if b == 10 {
+        let lineNo = if hasLineMap { lineMap[at] } else { curLine }
+        let colNo = if hasLineMap { colMap[at] } else { usize.toU32(at - lineStartOffset) + 1 }
+        run emitToken(
+          &mut tokens,
+          &mut tokenIdents,
+          &mut tokenLines,
+          &mut tokenCols,
+          &mut longLengths,
+          TK_NEWLINE,
+          FLAG_NONE,
+          at,
+          usize.ONE,
+          Ident.NONE,
+          lineNo,
+          colNo,
+        )
+        at = at + usize.ONE
+        curLine = curLine + 1
+        lineStartOffset = at
+        atBol = true
+        hadSpace = false
+        headerState = 0
+        continue
+      }
+
+      // Comments (`//` and `/* ... */`) become a single space (`TP-3`, `LEX-15`).
+      if b == 47 && at + usize.ONE < src.length {
+        let next = src[at + usize.ONE]
+        if allowLineComments && next == 47 {
+          hadSpace = true
+          at = scanLineCommentBody(src, at + 2)
+          continue
+        }
+        if next == 42 {
+          let cLine = if hasLineMap { lineMap[at] } else { curLine }
+          let cCol = if hasLineMap { colMap[at] } else { usize.toU32(at - lineStartOffset) + 1 }
+          hadSpace = true
+          at = at + 2
+          let mut closed = false
+          while at < src.length {
+            if src[at] == 42 && at + usize.ONE < src.length && src[at + usize.ONE] == 47 {
+              at = at + 2
+              closed = true
+              break
+            }
+            if src[at] == 10 {
+              curLine = curLine + 1
+              lineStartOffset = at + usize.ONE
+            }
+            at = at + usize.ONE
+          }
+          if !closed {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_UNTERMINATED_COMMENT,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              cLine,
+              cCol,
+              b"unterminated /* comment",
+            )
+          }
+          continue
+        }
+      }
+
+      let start = at
+      let lineNo = if hasLineMap { lineMap[start] } else { curLine }
+      let colNo = if hasLineMap { colMap[start] } else { usize.toU32(start - lineStartOffset) + 1 }
+      let mut flags = FLAG_NONE
+      if hadSpace {
+        flags = u8.bitOr(flags, FLAG_SPACE)
+      }
+      if atBol {
+        flags = u8.bitOr(flags, FLAG_BOL)
+      }
+      atBol = false
+      hadSpace = false
+
+      // Header name `<...>` or `"..."` after `#include`, `#include_next`, `#embed`, or `__has_include*(`.
+      if headerState == 2 || headerState == 4 {
+        if b == 60 {
+          at = at + usize.ONE
+          while at < src.length && src[at] != 62 && src[at] != 10 {
+            at = at + usize.ONE
+          }
+          if at < src.length && src[at] == 62 {
+            at = at + usize.ONE
+          } else {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_UNTERMINATED_HEADER,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"missing terminating '>' character in header name",
+            )
+          }
+          run emitToken(
+            &mut tokens,
+            &mut tokenIdents,
+            &mut tokenLines,
+            &mut tokenCols,
+            &mut longLengths,
+            TK_HEADER_ANGLE,
+            flags,
+            start,
+            at - start,
+            Ident.NONE,
+            lineNo,
+            colNo,
+          )
+          headerState = 0
+          continue
+        }
+        if b == 34 {
+          at = at + usize.ONE
+          while at < src.length && src[at] != 34 && src[at] != 10 {
+            at = at + usize.ONE
+          }
+          if at < src.length && src[at] == 34 {
+            at = at + usize.ONE
+          } else {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_UNTERMINATED_HEADER,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"missing terminating '\"' character in header name",
+            )
+          }
+          run emitToken(
+            &mut tokens,
+            &mut tokenIdents,
+            &mut tokenLines,
+            &mut tokenCols,
+            &mut longLengths,
+            TK_HEADER_QUOTE,
+            flags,
+            start,
+            at - start,
+            Ident.NONE,
+            lineNo,
+            colNo,
+          )
+          headerState = 0
+          continue
+        }
+        headerState = 0
+      }
+
+      // Prefixed string / char literals:
+      // `L"..."`, `L'...'` (all modes), `u`/`U`/`u8"..."` (C11+), `u8'...'` (C23+).
+      let mut literalPrefixLen = usize.ZERO
+      if b == 76 && at + usize.ONE < src.length && (src[at + usize.ONE] == 34 || src[at + usize.ONE] == 39) {
+        literalPrefixLen = usize.ONE
+      } else if allowUnicodeLits
+        && b == 117
+        && at + 2 < src.length
+        && src[at + usize.ONE] == 56
+        && (src[at + 2] == 34 || (allowU8Char && src[at + 2] == 39)) {
+        literalPrefixLen = 2
+      } else if allowUnicodeLits
+        && (b == 117 || b == 85)
+        && at + usize.ONE < src.length
+        && (src[at + usize.ONE] == 34 || src[at + usize.ONE] == 39) {
+        literalPrefixLen = usize.ONE
+      }
+      if literalPrefixLen > usize.ZERO || b == 34 || b == 39 {
+        let quote = src[at + literalPrefixLen]
+        at = scanQuotedBody(src, at + literalPrefixLen + usize.ONE, quote)
+        if at < src.length && src[at] == quote {
+          at = at + usize.ONE
+          if quote == 39 && at == start + literalPrefixLen + 2 {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_EMPTY_CHAR,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"empty character constant",
+            )
+          }
+        } else {
+          let diagCode = if quote == 34 { Loc.DIAG_UNTERMINATED_STRING } else { Loc.DIAG_UNTERMINATED_CHAR }
+          let diagMsg = if quote == 34 {
+            b"missing terminating '\"' character"
+          } else {
+            b"missing terminating ''' character"
+          }
+          run addLexDiag(
+            &mut lexDiags,
+            &mut diagStrings,
+            diagCode,
+            Loc.GRP_COMMENT,
+            Loc.SEV_WARNING,
+            usize.toU32(List<Token>.length(&tokens)),
+            lineNo,
+            colNo,
+            diagMsg,
+          )
+        }
+        let kind = if quote == 34 { TK_STRING } else { TK_CHAR }
+        run emitToken(
+          &mut tokens,
+          &mut tokenIdents,
+          &mut tokenLines,
+          &mut tokenCols,
+          &mut longLengths,
+          kind,
+          flags,
+          start,
+          at - start,
+          Ident.NONE,
+          lineNo,
+          colNo,
+        )
+        headerState = 0
+        continue
+      }
+
+      // Identifier (ASCII, UTF-8 UAX #31 `XID_Start`/`XID_Continue`, or UCN in C99+).
+      let startUcn = if allowUcn { matchUcnLen(src, at) } else { usize.ZERO }
+      let mut utf8StartNext = usize.ZERO
+      if b >= 128 {
+        if let Utf8Decode.Scalar { codepoint, next } = Uax31.decodeUtf8(src, at) {
+          if Uax31.isCIdentifierStart(codepoint) {
+            utf8StartNext = next
+          }
+        }
+      }
+      if isIdentStartAscii(b) || utf8StartNext > usize.ZERO || startUcn > usize.ZERO {
+        let lexMode = modeFromDialect(dialect)
+        let mut hasUcn = false
+        if startUcn > usize.ZERO {
+          hasUcn = true
+          if let UcnResult.Error { .. } = Uax31.parseUcn(src, at, UcnContext.IdentifierStart, lexMode) {
+            run addLexDiag(
+              &mut lexDiags,
+              &mut diagStrings,
+              Loc.DIAG_INVALID_UCN,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<Token>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"invalid universal character name in identifier",
+            )
+          }
+          at = at + startUcn
+        } else if utf8StartNext > usize.ZERO {
+          at = scanIdentRun(src, utf8StartNext)
+        } else {
+          at = scanIdentRun(src, at + usize.ONE)
+        }
+        while at < src.length {
+          if src[at] < 128 && isIdentContinue(src[at]) {
+            at = scanIdentRun(src, at + usize.ONE)
+            continue
+          }
+          if src[at] >= 128 {
+            if let Utf8Decode.Scalar { codepoint, next } = Uax31.decodeUtf8(src, at) {
+              if Uax31.isCIdentifierContinue(codepoint) {
+                at = scanIdentRun(src, next)
+                continue
+              }
+            }
+          }
+          if allowUcn {
+            let uLen = matchUcnLen(src, at)
+            if uLen > usize.ZERO {
+              hasUcn = true
+              if let UcnResult.Error { .. } = Uax31.parseUcn(src, at, UcnContext.IdentifierContinue, lexMode) {
+                run addLexDiag(
+                  &mut lexDiags,
+                  &mut diagStrings,
+                  Loc.DIAG_INVALID_UCN,
+                  Loc.GRP_NONE,
+                  Loc.SEV_ERROR,
+                  usize.toU32(List<Token>.length(&tokens)),
+                  lineNo,
+                  colNo,
+                  b"invalid universal character name in identifier",
+                )
+              }
+              at = at + uLen
+              continue
+            }
+          }
+          break
+        }
+        let id = if !hasUcn {
+          run IdentTable.intern(&mut idents.*, Slice.view<u8>(src, start, at - start))
+        } else {
+          let mut canon = Bytes.make()
+          let mut p = start
+          while p < at {
+            let uLen = matchUcnLen(src, p)
+            if uLen > usize.ZERO {
+              let ctx = if p == start { UcnContext.IdentifierStart } else { UcnContext.IdentifierContinue }
+              match Uax31.parseUcn(src, p, ctx, lexMode) {
+                UcnResult.Scalar { codepoint, .. } => {
+                  drop run Uax31.encodeUtf8(&mut canon, codepoint)
+                }
+                UcnResult.Error { .. } => {
+                  run Bytes.append(&mut canon, Slice.view<u8>(src, p, uLen))
+                }
+              }
+              p = p + uLen
+            } else {
+              let one: [u8; 1] = [src[p]]
+              run Bytes.append(&mut canon, &one)
+              p = p + usize.ONE
+            }
+          }
+          run IdentTable.intern(&mut idents.*, Bytes.asSlice(&canon))
+        }
+        run emitToken(
+          &mut tokens,
+          &mut tokenIdents,
+          &mut tokenLines,
+          &mut tokenCols,
+          &mut longLengths,
+          TK_IDENT,
+          flags,
+          start,
+          at - start,
+          id,
+          lineNo,
+          colNo,
+        )
+        if headerState == 1 && (id == wkInclude || id == wkIncludeNext || id == wkEmbed) {
+          headerState = 2
+        } else if id == wkHasInclude || id == wkHasIncludeNext || id == wkHasEmbed {
+          headerState = 3
+        } else {
+          headerState = 0
+        }
+        continue
+      }
+
+      // Preprocessing number (`LEX-14`): digit, or `.` followed by digit.
+      if isDigit(b) || (b == 46 && at + usize.ONE < src.length && isDigit(src[at + usize.ONE])) {
+        at = at + usize.ONE
+        while at < src.length {
+          let c = src[at]
+          if (c == 101 || c == 69 || c == 112 || c == 80) && at + usize.ONE < src.length {
+            let s = src[at + usize.ONE]
+            if s == 43 || s == 45 {
+              at = at + 2
+              continue
+            }
+          }
+          if allowDigitSep && c == 39 && at + usize.ONE < src.length {
+            if isIdentContinue(src[at + usize.ONE]) {
+              at = at + 2
+              continue
+            }
+            if src[at + usize.ONE] == 39 && at + 2 < src.length && isIdentContinue(src[at + 2]) {
+              run addLexDiag(
+                &mut lexDiags,
+                &mut diagStrings,
+                Loc.DIAG_INVALID_DIGIT_SEP,
+                Loc.GRP_NONE,
+                Loc.SEV_ERROR,
+                usize.toU32(List<Token>.length(&tokens)),
+                lineNo,
+                colNo,
+                b"adjacent digit separators in numeric constant",
+              )
+              at = at + 3
+              continue
+            }
+          }
+          if isIdentContinue(c) || c == 46 {
+            at = at + usize.ONE
+            continue
+          }
+          if allowUcn {
+            let uLen = matchUcnLen(src, at)
+            if uLen > usize.ZERO {
+              at = at + uLen
+              continue
+            }
+          }
+          break
+        }
+        run emitToken(
+          &mut tokens,
+          &mut tokenIdents,
+          &mut tokenLines,
+          &mut tokenCols,
+          &mut longLengths,
+          TK_PP_NUMBER,
+          flags,
+          start,
+          at - start,
+          Ident.NONE,
+          lineNo,
+          colNo,
+        )
+        headerState = 0
+        continue
+      }
+
+      // Punctuators (maximal munch, dialect-gated digraphs and `::`).
+      let mut kind = TK_OTHER
+      let rem = src.length - at
+      if b == 35 {
+        if rem >= 2 && src[at + usize.ONE] == 35 {
+          kind = TK_HASH_HASH
+          at = at + 2
+        } else {
+          kind = TK_HASH
+          at = at + usize.ONE
+        }
+      } else if b == 40 {
+        kind = TK_LPAREN
+        at = at + usize.ONE
+      } else if b == 41 {
+        kind = TK_RPAREN
+        at = at + usize.ONE
+      } else if b == 91 {
+        kind = TK_LBRACKET
+        at = at + usize.ONE
+      } else if b == 93 {
+        kind = TK_RBRACKET
+        at = at + usize.ONE
+      } else if b == 123 {
+        kind = TK_LBRACE
+        at = at + usize.ONE
+      } else if b == 125 {
+        kind = TK_RBRACE
+        at = at + usize.ONE
+      } else if b == 46 {
+        if rem >= 3 && src[at + usize.ONE] == 46 && src[at + 2] == 46 {
+          kind = TK_ELLIPSIS
+          at = at + 3
+        } else {
+          kind = TK_DOT
+          at = at + usize.ONE
+        }
+      } else if b == 45 {
+        if rem >= 2 && src[at + usize.ONE] == 62 {
+          kind = TK_ARROW
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 45 {
+          kind = TK_MINUS_MINUS
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_MINUS_EQ
+          at = at + 2
+        } else {
+          kind = TK_MINUS
+          at = at + usize.ONE
+        }
+      } else if b == 43 {
+        if rem >= 2 && src[at + usize.ONE] == 43 {
+          kind = TK_PLUS_PLUS
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_PLUS_EQ
+          at = at + 2
+        } else {
+          kind = TK_PLUS
+          at = at + usize.ONE
+        }
+      } else if b == 38 {
+        if rem >= 2 && src[at + usize.ONE] == 38 {
+          kind = TK_AMP_AMP
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_AMP_EQ
+          at = at + 2
+        } else {
+          kind = TK_AMP
+          at = at + usize.ONE
+        }
+      } else if b == 42 {
+        if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_STAR_EQ
+          at = at + 2
+        } else {
+          kind = TK_STAR
+          at = at + usize.ONE
+        }
+      } else if b == 126 {
+        kind = TK_TILDE
+        at = at + usize.ONE
+      } else if b == 33 {
+        if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_BANG_EQ
+          at = at + 2
+        } else {
+          kind = TK_BANG
+          at = at + usize.ONE
+        }
+      } else if b == 47 {
+        if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_SLASH_EQ
+          at = at + 2
+        } else {
+          kind = TK_SLASH
+          at = at + usize.ONE
+        }
+      } else if b == 37 {
+        // Digraphs `%:%:`, `%:`, `%>` (C94+ only), and `%=`.
+        if allowDigraphs && rem >= 4 && src[at + usize.ONE] == 58 && src[at + 2] == 37 && src[at + 3] == 58 {
+          kind = TK_HASH_HASH
+          at = at + 4
+        } else if allowDigraphs && rem >= 2 && src[at + usize.ONE] == 58 {
+          kind = TK_HASH
+          at = at + 2
+        } else if allowDigraphs && rem >= 2 && src[at + usize.ONE] == 62 {
+          kind = TK_RBRACE
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_PERCENT_EQ
+          at = at + 2
+        } else {
+          kind = TK_PERCENT
+          at = at + usize.ONE
+        }
+      } else if b == 60 {
+        // `<<=`, `<<`, `<=`, digraphs `<:` `[`, `<%` `{` (C94+ only).
+        if rem >= 3 && src[at + usize.ONE] == 60 && src[at + 2] == 61 {
+          kind = TK_LSHIFT_EQ
+          at = at + 3
+        } else if rem >= 2 && src[at + usize.ONE] == 60 {
+          kind = TK_LSHIFT
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_LE
+          at = at + 2
+        } else if allowDigraphs && rem >= 2 && src[at + usize.ONE] == 58 {
+          kind = TK_LBRACKET
+          at = at + 2
+        } else if allowDigraphs && rem >= 2 && src[at + usize.ONE] == 37 {
+          kind = TK_LBRACE
+          at = at + 2
+        } else {
+          kind = TK_LT
+          at = at + usize.ONE
+        }
+      } else if b == 62 {
+        if rem >= 3 && src[at + usize.ONE] == 62 && src[at + 2] == 61 {
+          kind = TK_RSHIFT_EQ
+          at = at + 3
+        } else if rem >= 2 && src[at + usize.ONE] == 62 {
+          kind = TK_RSHIFT
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_GE
+          at = at + 2
+        } else {
+          kind = TK_GT
+          at = at + usize.ONE
+        }
+      } else if b == 61 {
+        if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_EQ_EQ
+          at = at + 2
+        } else {
+          kind = TK_EQ
+          at = at + usize.ONE
+        }
+      } else if b == 94 {
+        if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_CARET_EQ
+          at = at + 2
+        } else {
+          kind = TK_CARET
+          at = at + usize.ONE
+        }
+      } else if b == 124 {
+        if rem >= 2 && src[at + usize.ONE] == 124 {
+          kind = TK_PIPE_PIPE
+          at = at + 2
+        } else if rem >= 2 && src[at + usize.ONE] == 61 {
+          kind = TK_PIPE_EQ
+          at = at + 2
+        } else {
+          kind = TK_PIPE
+          at = at + usize.ONE
+        }
+      } else if b == 63 {
+        kind = TK_QUESTION
+        at = at + usize.ONE
+      } else if b == 58 {
+        if allowDigraphs && rem >= 2 && src[at + usize.ONE] == 62 {
+          kind = TK_RBRACKET
+          at = at + 2
+        } else if allowColonColon && rem >= 2 && src[at + usize.ONE] == 58 {
+          kind = TK_COLON_COLON
+          at = at + 2
+        } else {
+          kind = TK_COLON
+          at = at + usize.ONE
+        }
+      } else if b == 59 {
+        kind = TK_SEMI
+        at = at + usize.ONE
+      } else if b == 44 {
+        kind = TK_COMMA
+        at = at + usize.ONE
+      } else {
+        kind = TK_OTHER
+        at = at + usize.ONE
+      }
+
+      run emitToken(
+        &mut tokens,
+        &mut tokenIdents,
+        &mut tokenLines,
+        &mut tokenCols,
+        &mut longLengths,
+        kind,
+        flags,
+        start,
+        at - start,
+        Ident.NONE,
+        lineNo,
+        colNo,
+      )
+      if kind == TK_HASH && u8.bitAnd(flags, FLAG_BOL) != 0 {
+        headerState = 1
+      } else if kind == TK_LPAREN && headerState == 3 {
+        headerState = 4
+      } else {
+        headerState = 0
+      }
+    }
+
+    drop src
+    drop lineMap
+    drop colMap
+
+    let tokSlice = List<Token>.asSlice(&tokens)
+    let idSlice = List<u32>.asSlice(&tokenIdents)
+    let scan = run scanDirectives(tokSlice, idSlice, &idents.*)
+    drop tokSlice
+    drop idSlice
+
+    return TokenFile {
+      contentHash: contentHash,
+      dialect: dialect,
+      bytes: move spliced.bytes,
+      tokens: move tokens,
+      tokenIdents: move tokenIdents,
+      tokenLines: move tokenLines,
+      tokenCols: move tokenCols,
+      longLengths: move longLengths,
+      lexDiags: move lexDiags,
+      diagStrings: move diagStrings,
+      branchNext: move scan.branchNext,
+      branchEndif: move scan.branchEndif,
+      includeGuard: scan.includeGuard,
+      hasPragmaOnce: scan.hasPragmaOnce,
+    }
+  }
+}
+
+fn tokenFileKeyHash(contentHash: ContentHash, dialect: u32) -> u64 {
+  return u64.bitXor(
+    contentHash.high,
+    u64.bitXor(contentHash.low, u64.wrappingMultiply(u32.toU64(dialect), 11400714819323198485)),
+  )
+}
+
+impl TokenFileCache {
+  /// Creates an empty `TokenFile` cache.
+  pub fn make() -> TokenFileCache {
+    return TokenFileCache {
+      files: List<TokenFile>.make(),
+      index: InternIndex.make(),
+      filesLexed: 0,
+      cacheHits: 0,
+    }
+  }
+
+  /// Inserts a pre-decoded `TokenFile` (loaded from persistent `DiskCache`, §4.5) into this
+  /// in-memory cache as a cache hit without incrementing `filesLexed`.
+  pub effect fn insertDecoded(self: &mut Self, file: TokenFile) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let keyHash = tokenFileKeyHash(file.contentHash, file.dialect)
+    let filesSlice = List<TokenFile>.asSlice(&self.files)
+    let mut probe = InternIndex.first(&self.index, keyHash)
+    while probe != usize.MAX {
+      let existing = &filesSlice[probe]
+      if existing.dialect == file.dialect && ContentHash.equals(existing.contentHash, file.contentHash) {
+        self.cacheHits = self.cacheHits + 1
+        return probe
+      }
+      probe = InternIndex.after(&self.index, probe)
+    }
+    drop filesSlice
+    self.cacheHits = self.cacheHits + 1
+    let idx = List<TokenFile>.length(&self.files)
+    run List<TokenFile>.append(&mut self.files, move file)
+    run InternIndex.record(&mut self.index, keyHash)
+    return idx
+  }
+
+  /// Looks up `(contentHash, dialect)` in memory without lexing.
+  pub fn findCached(self: &Self, contentHash: ContentHash, dialect: u32) -> usize {
+    let keyHash = tokenFileKeyHash(contentHash, dialect)
+    let filesSlice = List<TokenFile>.asSlice(&self.files)
+    let mut probe = InternIndex.first(&self.index, keyHash)
+    while probe != usize.MAX {
+      let existing = &filesSlice[probe]
+      if existing.dialect == dialect && ContentHash.equals(existing.contentHash, contentHash) {
+        return probe
+      }
+      probe = InternIndex.after(&self.index, probe)
+    }
+    return usize.MAX
+  }
+
+  /// Looks up or lexes the `TokenFile` for `(contentHash, dialect)`, returning its index in `files`.
+  /// When `bypassCache` is `true` (`--differential` mode), always lexes fresh without lookup.
+  pub effect fn getOrLexMode(
+    self: &mut Self,
+    rawBytes: &[u8],
+    contentHash: ContentHash,
+    dialect: u32,
+    idents: &mut IdentTable,
+    bypassCache: bool,
+  ) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let keyHash = tokenFileKeyHash(contentHash, dialect)
+    if !bypassCache {
+      let filesSlice = List<TokenFile>.asSlice(&self.files)
+      let mut probe = InternIndex.first(&self.index, keyHash)
+      while probe != usize.MAX {
+        let existing = &filesSlice[probe]
+        if existing.dialect == dialect && ContentHash.equals(existing.contentHash, contentHash) {
+          self.cacheHits = self.cacheHits + 1
+          return probe
+        }
+        probe = InternIndex.after(&self.index, probe)
+      }
+      drop filesSlice
+    }
+    let lexed = run TokenFile.lex(rawBytes, contentHash, dialect, &mut idents.*)
+    self.filesLexed = self.filesLexed + 1
+    let idx = List<TokenFile>.length(&self.files)
+    run List<TokenFile>.append(&mut self.files, move lexed)
+    run InternIndex.record(&mut self.index, keyHash)
+    return idx
+  }
+
+  /// Looks up or lexes the `TokenFile` for `(contentHash, dialect)`, returning its index in `files`.
+  pub effect fn getOrLex(
+    self: &mut Self,
+    rawBytes: &[u8],
+    contentHash: ContentHash,
+    dialect: u32,
+    idents: &mut IdentTable,
+  ) -> usize
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run TokenFileCache.getOrLexMode(&mut self.*, rawBytes, contentHash, dialect, &mut idents.*, false)
+  }
+}

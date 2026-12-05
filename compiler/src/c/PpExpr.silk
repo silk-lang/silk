@@ -1,0 +1,624 @@
+//! C89–C23 `#if` / `#elif` constant expression evaluator (`PP-3`, `LEG-14`, §4.0).
+//!
+//! Evaluates macro-expanded preprocessor expressions in `intmax_t`/`uintmax_t` (64-bit) in C99+,
+//! or `long`/`unsigned long` (`32`- or `64`-bit per `CTarget`) in C90/C94 (`LEG-14`), with
+//! target-accurate `char`/`wchar_t` signedness for character constants, C23-gated `true`/`false`,
+//! genuine short-circuiting for `&&`, `||`, `?:`, and division-by-zero / syntax diagnostics.
+
+import c.CharSet as CharSet { CharConstResult, CharPrefix }
+import c.Ident { IdentTable }
+import c.Loc as Loc
+import c.MacroTable as MT { PpToken }
+import c.Standard { CStandard, LanguageMode }
+import c.Token as Tok
+import semantic.CTarget { CTarget, IntKind }
+import semantic.Target { Id, Target }
+import silk.collections.slice { Slice }
+import silk.core.ownership { Copy }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Target- and standard-dependent configuration for `#if` expression evaluation (§4.0).
+pub struct PpExprConfig {
+  pub isC23: bool,
+  pub evalBits: u8,
+  pub charSigned: bool,
+  pub wcharSigned: bool,
+  pub wcharBits: u8,
+  pub allowBinaryLiterals: bool,
+  pub allowDigitSep: bool,
+  pub target: CTarget,
+  pub mode: LanguageMode,
+}
+
+impl Copy for PpExprConfig {}
+
+impl PpExprConfig {
+  /// Builds `#if` evaluation configuration from `mode` and `target`.
+  pub fn fromModeAndTarget(mode: LanguageMode, target: &CTarget) -> PpExprConfig {
+    let isC90OrC94 = match mode.standard {
+      CStandard.C90 => !mode.gnuExtensions
+      CStandard.C94 => !mode.gnuExtensions
+      _ => false
+    }
+    let longBits = u32.toU8(target.intLayout(IntKind.Long).size * 8)
+    let wcharBits = u32.toU8(target.wcharLayout().size * 8)
+    let evalBits: u8 = if isC90OrC94 { longBits } else { 64 }
+    return PpExprConfig {
+      isC23: mode.isC23(),
+      evalBits: evalBits,
+      charSigned: target.charSigned(),
+      wcharSigned: target.wcharSigned(),
+      wcharBits: wcharBits,
+      allowBinaryLiterals: mode.isC23() || mode.gnuExtensions,
+      allowDigitSep: mode.isC23(),
+      target: target.*,
+      mode: mode,
+    }
+  }
+
+  /// Default C23 64-bit signed-char configuration.
+  pub fn defaultC23() -> PpExprConfig {
+    let target = CTarget.forTarget(Target.forId(Id.Aarch64AppleDarwin))
+    return PpExprConfig {
+      isC23: true,
+      evalBits: 64,
+      charSigned: true,
+      wcharSigned: true,
+      wcharBits: 32,
+      allowBinaryLiterals: true,
+      allowDigitSep: true,
+      target: target,
+      mode: LanguageMode.default(),
+    }
+  }
+}
+
+/// One evaluated `#if` integer value with its signedness.
+pub struct PpVal {
+  pub bits: u64,
+  pub isUnsigned: bool,
+}
+
+impl Copy for PpVal {}
+
+/// Result of evaluating a `#if` / `#elif` / `#embed limit(...)` constant expression.
+pub struct PpExprResult {
+  pub value: PpVal,
+  pub truthy: bool,
+  pub hasError: bool,
+  pub errorCode: u16,
+}
+
+impl Copy for PpExprResult {}
+
+struct ExprCursor<'a> {
+  tokens: &'a [PpToken],
+  text: &'a [u8],
+  idents: &'a IdentTable,
+  cfg: PpExprConfig,
+  pos: usize,
+  hasError: bool,
+  errorCode: u16,
+}
+
+const MASK32: u64 = 4294967295
+const SIGN32: u64 = 2147483648
+const EXT32: u64 = 18446744069414584320
+const MAX_I32: u64 = 2147483647
+const MAX_I64: u64 = 9223372036854775807
+
+fn normalize(v: PpVal, bits: u8) -> PpVal {
+  if bits == 32 {
+    let low = u64.bitAnd(v.bits, MASK32)
+    if v.isUnsigned {
+      return PpVal { bits: low, isUnsigned: true }
+    }
+    if u64.bitAnd(low, SIGN32) != 0 {
+      return PpVal { bits: u64.bitOr(low, EXT32), isUnsigned: false }
+    }
+    return PpVal { bits: low, isUnsigned: false }
+  }
+  return v
+}
+
+fn signedVal(v: i64, bits: u8) -> PpVal {
+  return normalize(PpVal { bits: i64.wrappingToU64(v), isUnsigned: false }, bits)
+}
+
+fn unsignedVal(v: u64, bits: u8) -> PpVal {
+  return normalize(PpVal { bits: v, isUnsigned: true }, bits)
+}
+
+fn boolVal(b: bool) -> PpVal {
+  return PpVal { bits: if b { 1 } else { 0 }, isUnsigned: false }
+}
+
+fn isTrue(v: PpVal) -> bool {
+  return v.bits != 0
+}
+
+fn setError<'a>(c: &mut ExprCursor<'a>, code: u16) -> () {
+  if !c.hasError {
+    c.hasError = true
+    c.errorCode = code
+  }
+  return ()
+}
+
+fn hexDigitVal(b: u8) -> i64 {
+  if b >= 48 && b <= 57 { return u8.toI64(b - 48) }
+  if b >= 65 && b <= 70 { return u8.toI64(b - 65) + 10 }
+  if b >= 97 && b <= 102 { return u8.toI64(b - 97) + 10 }
+  return -1
+}
+
+// Parses a C preprocessing integer literal into a `PpVal`, validating syntax and suffixes.
+fn parseIntLiteral<'a>(c: &mut ExprCursor<'a>, bytes: &[u8], active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  if bytes.length == usize.ZERO {
+    return signedVal(0, bits)
+  }
+  let mut at = usize.ZERO
+  let mut base: u64 = 10
+  if bytes[0] == 48 && bytes.length > usize.ONE {
+    let second = bytes[usize.ONE]
+    if second == 120 || second == 88 {
+      base = 16
+      at = 2
+    } else if second == 98 || second == 66 {
+      if active && !c.cfg.allowBinaryLiterals {
+        setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+      }
+      base = 2
+      at = 2
+    } else if second == 46 {
+      if active {
+        setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+      }
+      return signedVal(0, bits)
+    } else {
+      base = 8
+      at = usize.ONE
+    }
+  }
+  let mut acc: u64 = 0
+  let mut sawDigit = base == 8
+  while at < bytes.length {
+    let b = bytes[at]
+    if b == 39 {
+      if active && !c.cfg.allowDigitSep {
+        setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+      }
+      at = at + usize.ONE
+      continue
+    }
+    if b == 46 {
+      // Floating-point constant in `#if` is invalid (`PP-3`).
+      if active {
+        setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+      }
+      return signedVal(0, bits)
+    }
+    let d = hexDigitVal(b)
+    if d < 0 || i64.toU64(d) >= base {
+      break
+    }
+    sawDigit = true
+    acc = u64.wrappingAdd(u64.wrappingMultiply(acc, base), i64.toU64(d))
+    at = at + usize.ONE
+  }
+  if !sawDigit && active {
+    setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+  }
+  let mut hasUnsigned = false
+  let mut validSuffix = true
+  while at < bytes.length {
+    let b = bytes[at]
+    if b == 117 || b == 85 {
+      hasUnsigned = true
+    } else if b == 108 || b == 76 || b == 119 || b == 87 || b == 98 || b == 66 {
+      // `l`/`L`/`ll`/`LL`/`wb`/`WB`
+    } else {
+      validSuffix = false
+    }
+    at = at + usize.ONE
+  }
+  if !validSuffix && active {
+    setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+  }
+  let signedMax = if bits == 32 { MAX_I32 } else { MAX_I64 }
+  let isUnsigned = hasUnsigned || acc > signedMax
+  return normalize(PpVal { bits: acc, isUnsigned: isUnsigned }, bits)
+}
+
+// Parses a C character constant `'a'`, `'\xff'`, `L'...'`, `u8'...'`, `u'...'`, `U'...'`
+// through `c.CharSet.evalCharConstant`, honoring target `char` and `wchar_t` signedness/width (§4.0, `PP-3`).
+fn parseCharLiteral(bytes: &[u8], cfg: PpExprConfig) -> PpVal {
+  let mut prefix = CharPrefix.Plain
+  let mut at = usize.ZERO
+  if bytes.length >= 2 && bytes[0] == 76 && bytes[usize.ONE] == 39 {
+    prefix = CharPrefix.Wide
+    at = usize.ONE
+  } else if bytes.length >= 3 && bytes[0] == 117 && bytes[usize.ONE] == 56 && bytes[2] == 39 {
+    prefix = CharPrefix.Utf8
+    at = 2
+  } else if bytes.length >= 2 && bytes[0] == 117 && bytes[usize.ONE] == 39 {
+    prefix = CharPrefix.Utf16
+    at = usize.ONE
+  } else if bytes.length >= 2 && bytes[0] == 85 && bytes[usize.ONE] == 39 {
+    prefix = CharPrefix.Utf32
+    at = usize.ONE
+  } else {
+    while at < bytes.length && bytes[at] != 39 {
+      at = at + usize.ONE
+    }
+  }
+  if at >= bytes.length || bytes[at] != 39 {
+    return signedVal(0, cfg.evalBits)
+  }
+  let contentStart = at + usize.ONE
+  let mut contentEnd = bytes.length
+  if contentEnd > contentStart && bytes[contentEnd - usize.ONE] == 39 {
+    contentEnd = contentEnd - usize.ONE
+  }
+  let content = Slice.view<u8>(bytes, contentStart, contentEnd - contentStart)
+  match CharSet.evalCharConstant(prefix, content, &cfg.target, cfg.mode) {
+    CharConstResult.Value { value } => {
+      if value.isSigned {
+        return signedVal(value.signedValue, cfg.evalBits)
+      }
+      return unsignedVal(value.unsignedValue, cfg.evalBits)
+    }
+    CharConstResult.Error { .. } => {
+      return signedVal(0, cfg.evalBits)
+    }
+  }
+}
+
+fn peekKind<'a>(c: &ExprCursor<'a>) -> u8 {
+  if c.pos >= c.tokens.length {
+    return Tok.TK_EOF
+  }
+  return c.tokens[c.pos].kind
+}
+
+fn evalPrimary<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  if c.pos >= c.tokens.length {
+    if active {
+      setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+    }
+    return signedVal(0, bits)
+  }
+  let tok = c.tokens[c.pos]
+  if tok.kind == Tok.TK_LPAREN {
+    c.pos = c.pos + usize.ONE
+    let val = evalComma(&mut c.*, active)
+    if peekKind(&c.*) == Tok.TK_RPAREN {
+      c.pos = c.pos + usize.ONE
+    } else if active {
+      setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+    }
+    return val
+  }
+  if tok.kind == Tok.TK_PP_NUMBER {
+    c.pos = c.pos + usize.ONE
+    let bytes = MT.ppTokenBytes(tok, c.text, c.idents)
+    return parseIntLiteral(&mut c.*, bytes, active)
+  }
+  if tok.kind == Tok.TK_CHAR {
+    c.pos = c.pos + usize.ONE
+    let bytes = MT.ppTokenBytes(tok, c.text, c.idents)
+    return parseCharLiteral(bytes, c.cfg)
+  }
+  if tok.kind == Tok.TK_IDENT {
+    c.pos = c.pos + usize.ONE
+    // C23 6.10.2: `true` evaluates to 1 only in C23; before C23 it is an undefined ident -> 0.
+    if c.cfg.isC23 && tok.ident == c.idents.wellKnown.kwTrue {
+      return signedVal(1, bits)
+    }
+    return signedVal(0, bits)
+  }
+  if active {
+    setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+  }
+  c.pos = c.pos + usize.ONE
+  return signedVal(0, bits)
+}
+
+fn evalUnary<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let k = peekKind(&c.*)
+  if k == Tok.TK_PLUS {
+    c.pos = c.pos + usize.ONE
+    return evalUnary(&mut c.*, active)
+  }
+  if k == Tok.TK_MINUS {
+    c.pos = c.pos + usize.ONE
+    let v = evalUnary(&mut c.*, active)
+    return normalize(PpVal { bits: u64.wrappingSubtract(0, v.bits), isUnsigned: v.isUnsigned }, bits)
+  }
+  if k == Tok.TK_TILDE {
+    c.pos = c.pos + usize.ONE
+    let v = evalUnary(&mut c.*, active)
+    return normalize(PpVal { bits: u64.bitNot(v.bits), isUnsigned: v.isUnsigned }, bits)
+  }
+  if k == Tok.TK_BANG {
+    c.pos = c.pos + usize.ONE
+    let v = evalUnary(&mut c.*, active)
+    return boolVal(!isTrue(v))
+  }
+  return evalPrimary(&mut c.*, active)
+}
+
+fn evalMul<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalUnary(&mut c.*, active)
+  while true {
+    let k = peekKind(&c.*)
+    if k != Tok.TK_STAR && k != Tok.TK_SLASH && k != Tok.TK_PERCENT {
+      break
+    }
+    c.pos = c.pos + usize.ONE
+    let right = evalUnary(&mut c.*, active)
+    let uns = left.isUnsigned || right.isUnsigned
+    if k == Tok.TK_STAR {
+      left = normalize(PpVal { bits: u64.wrappingMultiply(left.bits, right.bits), isUnsigned: uns }, bits)
+    } else if right.bits == 0 {
+      if active {
+        setError(&mut c.*, Loc.DIAG_IF_DIV_ZERO)
+      }
+      left = PpVal { bits: 0, isUnsigned: uns }
+    } else if uns {
+      let lu = if bits == 32 { u64.bitAnd(left.bits, MASK32) } else { left.bits }
+      let ru = if bits == 32 { u64.bitAnd(right.bits, MASK32) } else { right.bits }
+      if k == Tok.TK_SLASH {
+        left = unsignedVal(lu / ru, bits)
+      } else {
+        left = unsignedVal(lu % ru, bits)
+      }
+    } else {
+      let ls = u64.wrappingToI64(left.bits)
+      let rs = u64.wrappingToI64(right.bits)
+      if ls == i64.MIN && rs == -1 {
+        left = if k == Tok.TK_SLASH { signedVal(i64.MIN, bits) } else { signedVal(0, bits) }
+      } else if k == Tok.TK_SLASH {
+        left = signedVal(ls / rs, bits)
+      } else {
+        left = signedVal(ls % rs, bits)
+      }
+    }
+  }
+  return left
+}
+
+fn evalAdd<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalMul(&mut c.*, active)
+  while true {
+    let k = peekKind(&c.*)
+    if k != Tok.TK_PLUS && k != Tok.TK_MINUS {
+      break
+    }
+    c.pos = c.pos + usize.ONE
+    let right = evalMul(&mut c.*, active)
+    let uns = left.isUnsigned || right.isUnsigned
+    if k == Tok.TK_PLUS {
+      left = normalize(PpVal { bits: u64.wrappingAdd(left.bits, right.bits), isUnsigned: uns }, bits)
+    } else {
+      left = normalize(PpVal { bits: u64.wrappingSubtract(left.bits, right.bits), isUnsigned: uns }, bits)
+    }
+  }
+  return left
+}
+
+fn evalShift<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let maxShift: u64 = u8.toU64(bits)
+  let mut left = evalAdd(&mut c.*, active)
+  while true {
+    let k = peekKind(&c.*)
+    if k != Tok.TK_LSHIFT && k != Tok.TK_RSHIFT {
+      break
+    }
+    c.pos = c.pos + usize.ONE
+    let right = evalAdd(&mut c.*, active)
+    if right.bits >= maxShift {
+      if k == Tok.TK_RSHIFT && !left.isUnsigned && u64.wrappingToI64(left.bits) < 0 {
+        left = signedVal(-1, bits)
+      } else {
+        left = PpVal { bits: 0, isUnsigned: left.isUnsigned }
+      }
+    } else if k == Tok.TK_LSHIFT {
+      left = normalize(PpVal { bits: u64.shiftLeft(left.bits, right.bits), isUnsigned: left.isUnsigned }, bits)
+    } else if left.isUnsigned {
+      let lu = if bits == 32 { u64.bitAnd(left.bits, MASK32) } else { left.bits }
+      left = unsignedVal(u64.shiftRight(lu, right.bits), bits)
+    } else {
+      left = signedVal(i64.shiftRight(u64.wrappingToI64(left.bits), u64.wrappingToI64(right.bits)), bits)
+    }
+  }
+  return left
+}
+
+fn evalRel<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalShift(&mut c.*, active)
+  while true {
+    let k = peekKind(&c.*)
+    if k != Tok.TK_LT && k != Tok.TK_LE && k != Tok.TK_GT && k != Tok.TK_GE {
+      break
+    }
+    c.pos = c.pos + usize.ONE
+    let right = evalShift(&mut c.*, active)
+    let uns = left.isUnsigned || right.isUnsigned
+    let res = if uns {
+      let lu = if bits == 32 { u64.bitAnd(left.bits, MASK32) } else { left.bits }
+      let ru = if bits == 32 { u64.bitAnd(right.bits, MASK32) } else { right.bits }
+      if k == Tok.TK_LT { lu < ru }
+      else if k == Tok.TK_LE { lu <= ru }
+      else if k == Tok.TK_GT { lu > ru }
+      else { lu >= ru }
+    } else {
+      let ls = u64.wrappingToI64(left.bits)
+      let rs = u64.wrappingToI64(right.bits)
+      if k == Tok.TK_LT { ls < rs }
+      else if k == Tok.TK_LE { ls <= rs }
+      else if k == Tok.TK_GT { ls > rs }
+      else { ls >= rs }
+    }
+    left = boolVal(res)
+  }
+  return left
+}
+
+fn evalEq<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalRel(&mut c.*, active)
+  while true {
+    let k = peekKind(&c.*)
+    if k != Tok.TK_EQ_EQ && k != Tok.TK_BANG_EQ {
+      break
+    }
+    c.pos = c.pos + usize.ONE
+    let right = evalRel(&mut c.*, active)
+    let lb = if bits == 32 { u64.bitAnd(left.bits, MASK32) } else { left.bits }
+    let rb = if bits == 32 { u64.bitAnd(right.bits, MASK32) } else { right.bits }
+    let res = if k == Tok.TK_EQ_EQ { lb == rb } else { lb != rb }
+    left = boolVal(res)
+  }
+  return left
+}
+
+fn evalBitAnd<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalEq(&mut c.*, active)
+  while peekKind(&c.*) == Tok.TK_AMP {
+    c.pos = c.pos + usize.ONE
+    let right = evalEq(&mut c.*, active)
+    left = normalize(PpVal { bits: u64.bitAnd(left.bits, right.bits), isUnsigned: left.isUnsigned || right.isUnsigned }, bits)
+  }
+  return left
+}
+
+fn evalBitXor<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalBitAnd(&mut c.*, active)
+  while peekKind(&c.*) == Tok.TK_CARET {
+    c.pos = c.pos + usize.ONE
+    let right = evalBitAnd(&mut c.*, active)
+    left = normalize(PpVal { bits: u64.bitXor(left.bits, right.bits), isUnsigned: left.isUnsigned || right.isUnsigned }, bits)
+  }
+  return left
+}
+
+fn evalBitOr<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let mut left = evalBitXor(&mut c.*, active)
+  while peekKind(&c.*) == Tok.TK_PIPE {
+    c.pos = c.pos + usize.ONE
+    let right = evalBitXor(&mut c.*, active)
+    left = normalize(PpVal { bits: u64.bitOr(left.bits, right.bits), isUnsigned: left.isUnsigned || right.isUnsigned }, bits)
+  }
+  return left
+}
+
+fn evalLogAnd<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let mut left = evalBitOr(&mut c.*, active)
+  while peekKind(&c.*) == Tok.TK_AMP_AMP {
+    c.pos = c.pos + usize.ONE
+    let rightActive = active && isTrue(left)
+    let right = evalBitOr(&mut c.*, rightActive)
+    left = boolVal(isTrue(left) && isTrue(right))
+  }
+  return left
+}
+
+fn evalLogOr<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let mut left = evalLogAnd(&mut c.*, active)
+  while peekKind(&c.*) == Tok.TK_PIPE_PIPE {
+    c.pos = c.pos + usize.ONE
+    let rightActive = active && !isTrue(left)
+    let right = evalLogAnd(&mut c.*, rightActive)
+    left = boolVal(isTrue(left) || isTrue(right))
+  }
+  return left
+}
+
+fn evalCond<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let bits = c.cfg.evalBits
+  let cond = evalLogOr(&mut c.*, active)
+  if peekKind(&c.*) != Tok.TK_QUESTION {
+    return cond
+  }
+  c.pos = c.pos + usize.ONE
+  let condTrue = isTrue(cond)
+  let thenVal = evalComma(&mut c.*, active && condTrue)
+  if peekKind(&c.*) == Tok.TK_COLON {
+    c.pos = c.pos + usize.ONE
+  } else if active {
+    setError(&mut c.*, Loc.DIAG_IF_EXPR_INVALID)
+  }
+  let elseVal = evalCond(&mut c.*, active && !condTrue)
+  let uns = thenVal.isUnsigned || elseVal.isUnsigned
+  if condTrue {
+    return normalize(PpVal { bits: thenVal.bits, isUnsigned: uns }, bits)
+  }
+  return normalize(PpVal { bits: elseVal.bits, isUnsigned: uns }, bits)
+}
+
+fn evalComma<'a>(c: &mut ExprCursor<'a>, active: bool) -> PpVal {
+  let mut val = evalCond(&mut c.*, active)
+  while peekKind(&c.*) == Tok.TK_COMMA {
+    c.pos = c.pos + usize.ONE
+    val = evalCond(&mut c.*, active)
+  }
+  return val
+}
+
+/// Evaluates an already macro-expanded `#if` / `#elif` / `#embed limit(...)` token sequence under
+/// `cfg`, returning the value, truthiness, and any error code (such as division by zero).
+pub fn evalExpr(
+  tokens: &[PpToken],
+  text: &[u8],
+  idents: &IdentTable,
+  cfg: PpExprConfig,
+) -> PpExprResult {
+  if tokens.length == usize.ZERO {
+    return PpExprResult {
+      value: signedVal(0, cfg.evalBits),
+      truthy: false,
+      hasError: true,
+      errorCode: Loc.DIAG_IF_EXPR_INVALID,
+    }
+  }
+  let mut cursor = ExprCursor {
+    tokens: tokens,
+    text: text,
+    idents: idents,
+    cfg: cfg,
+    pos: usize.ZERO,
+    hasError: false,
+    errorCode: 0,
+  }
+  let val = evalComma(&mut cursor, true)
+  if cursor.pos < tokens.length {
+    setError(&mut cursor, Loc.DIAG_IF_EXPR_INVALID)
+  }
+  return PpExprResult {
+    value: val,
+    truthy: isTrue(val),
+    hasError: cursor.hasError,
+    errorCode: cursor.errorCode,
+  }
+}
+
+/// Convenience wrapper evaluating a `#if` condition with default C23 configuration.
+pub fn evalCondition(tokens: &[PpToken], text: &[u8], idents: &IdentTable) -> bool {
+  return evalExpr(tokens, text, idents, PpExprConfig.defaultC23()).truthy
+}
