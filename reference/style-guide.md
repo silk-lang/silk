@@ -1,13 +1,8 @@
 # Language style guide
 
-This guide records source conventions for readable and discoverable Silk APIs. Its rules do not
-change whether a program is valid. The compiler treats a type according to its declaration and use,
-never according to its name.
-
-Public source documentation follows the separate
-[doc comment style guide](documentation-style-guide.md). That guide defines comment coverage,
-structure, examples, links, and ASD-STE100 writing rules. This page defines naming, API shape, and
-source-usage conventions.
+This guide records naming, API-shape, and source-usage conventions for readable Silk APIs. Its
+rules do not change whether a program is valid. Doc comments follow the
+[doc comment style guide](documentation-style-guide.md).
 
 ## STYLE-001 — Nominal error types use the `Error` suffix
 
@@ -45,16 +40,10 @@ ordinary type—including `string` and `i32`—may be used as a failure type wit
 A nominal type that primarily represents ordinary domain data does not gain the suffix merely
 because one API may fail with it. Name the type for its dominant meaning.
 
-**Tooling:** The compiler does not enforce this convention. Language tooling may offer a
-non-blocking style warning or rename action when a public nominal type is introduced primarily as a
-failure type. Such tooling must not imply that the name changes the type's semantics.
-
-**Current standard library:** Consistent. Public error payloads include `FileError`,
-`ProcessError`, `ParseError`, `HostInputError`, `StreamReadError`, `WriterError`,
-`OutOfMemoryError`, `StalledError`, and `TaskIdExhaustedError`. The `Result<A, F>.Failure` variant
-keeps its existing name because it is ordinary result data rather than an error declaration, and
-the fiber `Cancelled` outcome keeps its name for the same reason: it is the third arm of `Outcome`
-alongside `Success` and `Failure`, not an error payload type.
+**Current standard library:** Mostly consistent, as `FileError`, `ParseError`, and
+`OutOfMemoryError` show; `SchemaErrors`, `UnknownProperty`, and `DestinationFailure` are failure
+payloads that still lack the suffix. `Result<A, F>.Failure` and the fiber `Cancelled` outcome keep
+their names because they are outcome variants, not error payload types.
 
 **Evidence:** [ordinary failure values](typed-failures.md#fail-001--any-concrete-lifetime-valid-value-may-be-a-typed-failure).
 
@@ -121,37 +110,14 @@ or service, not to collect functions. When a contract operation is also a useful
 declare it as an inherent member and map the conformance operation to it; an inline conformance
 body remains valid when no separately callable operation is useful.
 
-Only the module declaring a nominal type may declare its inherent impls. A conformance belongs to
-the provider's module or, for an interface, to the interface's module or the module declaring the
-interface application's first type argument, as
+Another module adds behavior for an existing public type as a free function, never as a member:
+inherent impls stay in the type's module, and conformances in the modules
 [IMPL-004](generics-interfaces-and-specialization.md#impl-004--an-interface-or-its-nominal-provider-may-own-a-conformance)
-defines.
-Another module adds behavior for an existing public type as a free function qualified by the
-module that defines it—or imported directly—never by injecting a member into the owner. Modules and
-nominal types are not reopenable namespaces. If two imported modules or selected functions would
-introduce the same local name, the import is a collision and the caller must alias at least one of
-them. Silk does not select by import order or form an overload set.
+permits.
 
 **Boundary:** This is an API convention, not a validity rule. A member may place another argument
 first when its domain meaning calls for that order, and a valid inline conformance is not rejected
-for lacking a mapped member. A receiver method is also callable as `counter.increment(1)`; that
-spelling resolves to the same member as `Counter.increment(counter, 1)` and
-`counter |> Counter.increment(1)`, with the receiver's ownership taken from the declared `self`
-parameter (`Self` consumes, `&Self` borrows, `&mut Self` borrows exclusively). Only a member whose
-first parameter is `self` is callable through a value; an associated function such as
-`Counter.zero()` is not, and `counter.increment` without a call is not a callable value. The
-receiver-first contract described here is what lets all three spellings share one member without a
-second calling convention.
-
-Extension functions do not retroactively make an external type conform to an interface or service;
-a third-party type/interface combination requires an owned adapter type. This coherence boundary is
-independent from the ability to add ordinary functions anywhere.
-
-**Tooling:** The compiler does not require an operation to be a member or a free function. Language
-tooling and API documentation present a member under its owner, label it a method when parameter
-zero is a `self` receiver of the owner type and an associated function otherwise, and may show the
-direct and pipeline forms together. Reopening another module or type remains an invalid language
-boundary, not a style warning.
+for lacking a mapped member.
 
 **Evidence:** inherent member index,
 callable pipeline specification,
@@ -200,7 +166,8 @@ fn id(user: &User) -> i32 {
 }
 ```
 
-Use canonical names without aliases. Standard-library operation modules provide a public owner,
+Use canonical names without aliases in every example, including inline snippets and comments.
+Standard-library operation modules provide a public owner,
 using a zero-data scope struct when there is no principal data type. Import that owner selectively,
 for example `import silk.core.static_sequence { StaticSequence }` or `import silk.mem.pointer { Pointer }`.
 Primitive modules keep their lowercase names: `import silk.num.usize` makes `usize.ZERO` available.
@@ -218,16 +185,9 @@ UserAudit.record(&user)
 ```
 
 **Boundary:** This is a documentation and API-style preference, not a compiler restriction.
-Namespace imports, member aliases, and hybrid imports have their ordinary language meaning. A
-reference page specifically documenting those forms should show them directly even though general
-examples prefer the owner import. A root type declared beside an owner is not an associated item of
-that owner: select `ParseError` directly with `import silk.text.format { Format, ParseError }` rather
-than writing `Format.ParseError`. A conformance still belongs to the module IMPL-004 permits,
-whichever type an example imports.
-
-**Tooling:** Formatters do not rewrite between namespace and selective imports. Documentation lint
-may prefer qualification in general examples but must permit selective imports where the example is
-teaching that syntax or naming an imported type directly.
+Namespace imports, member aliases, and hybrid imports have their ordinary language meaning, and a
+reference page documenting those forms shows them directly. Select a root type declared beside an
+owner, such as `ParseError` beside `Format`, directly.
 
 **Evidence:** [nominal qualifiers](modules-names-and-visibility.md#name-005--a-nominal-qualifier-exposes-only-its-associated-items),
 [namespace imports](modules-names-and-visibility.md#import-001--a-namespace-import-binds-the-targets-final-path-segment),
