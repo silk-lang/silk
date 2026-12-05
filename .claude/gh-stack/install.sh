@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Installs the `gh stack` extension (github/gh-stack) in Claude Code cloud
-# sessions. Those sessions block GitHub GraphQL and release downloads from
-# github.com, so it is built from the Go module proxy with rest-api.patch,
-# which ports its GraphQL calls to REST.
-#
-# Run from the SessionStart hook. It returns at once: a wrapper is installed
-# first and the build runs in the background. `gh stack` waits for the build
-# if it is still running (about a minute on a cold container).
+# Installs `gh stack` in Claude Code cloud sessions. Those sessions block
+# GitHub GraphQL and release downloads, so it is built from the Go module
+# proxy with rest-api.patch, which ports its GraphQL calls to REST.
 set -euo pipefail
 
 [ "${CLAUDE_CODE_REMOTE:-}" = true ] || exit 0

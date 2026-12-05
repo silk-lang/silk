@@ -5,7 +5,6 @@ description: Verify current remote main, run a deep parallel Silk maintenance sw
 
 # Claude entrypoint for Silk discovery
 
-Read `../../../.codex/skills/silk-discover/SKILL.md` completely and follow it as the canonical skill.
-Resolve every relative path in that file from its `.codex/skills/silk-discover/` directory, not from
-this wrapper. When the canonical workflow requires subagents or a visible plan, use Claude Code's
-corresponding agent and task-tracking facilities while preserving the same coordinator boundaries.
+Read `../../../.codex/skills/silk-discover/SKILL.md` completely and follow it, resolving its relative
+paths from that file's directory. Where it asks for subagents or a visible plan, use Claude Code's
+agents and task list with the same coordinator boundaries.

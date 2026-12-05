@@ -1,6 +1,6 @@
 # Designing a stack
 
-How to decide what goes in each layer. Read this before running `gh stack init`.
+How to decide what goes in each layer.
 
 ## Contents
 
@@ -13,9 +13,8 @@ How to decide what goes in each layer. Read this before running `gh stack init`.
 ## Plan the layers before writing code
 
 A stack is a dependency chain. If code in one layer depends on code in another, the dependency must
-live in the same branch or a lower one. That constraint is much cheaper to satisfy by planning than
-by restructuring later, because there is no non-interactive in-place reorder — fixing the order
-means`unstack` and `init` again.
+live in the same branch or a lower one. Plan the order up front: fixing it later means rebuilding
+the stack ([Restructuring a stack](troubleshooting.md#restructuring-a-stack)).
 
 Decide the layers first, then write code into them:
 
@@ -30,9 +29,6 @@ Decide the layers first, then write code into them:
 
 This is illustrative. Infer the stack topic and layer names from the actual task; do not reuse
 `todo-app` or these layer names literally.
-
-The failure mode to avoid is writing everything on one branch and trying to split it afterwards.
-If a task is large enough to warrant a stack, create the stack at the start.
 
 ## Branch naming
 
@@ -66,9 +62,6 @@ git commit -m "Add user API routes"
 Multiple commits per branch are fine. What matters is that every commit in a branch serves the same
 concern, and that a change belonging to a different concern goes in a different branch.
 
-Note that `gh stack add <branch>` without `-Am` does not touch the working tree, so uncommitted
-changes carry over to the new branch. Commit or stash first if you want the new layer to start clean.
-
 ## When to add a layer
 
 Add a branch when you start a **different concern that depends on what you have built so far**.
@@ -83,7 +76,8 @@ A layer that cannot be described in one sentence is usually two layers.
 ## One stack, one story
 
 A stack should read as a coherent progression: a reviewer walks the PRs bottom to top and sees the
-feature being built.
+feature being built. Stacks are strictly linear (one parent, at most one child), so parallel work
+needs separate stacks.
 
 **Use a single stack** when every branch serves the same feature or project, even if the layers span
 different concerns.

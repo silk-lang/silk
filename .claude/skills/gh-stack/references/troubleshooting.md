@@ -7,14 +7,14 @@
 - [Local and remote stacks have diverged](#local-and-remote-stacks-have-diverged)
 - [Restructuring a stack](#restructuring-a-stack)
 - [Branch belongs to several stacks (exit 6)](#branch-belongs-to-several-stacks-exit-6)
-- [Driving stacks from another tool or worktree](#driving-stacks-from-another-tool-or-worktree)
 - [Stack file is locked (exit 8)](#stack-file-is-locked-exit-8)
 - [An interrupted modify session (exit 10)](#an-interrupted-modify-session-exit-10)
 
 ## Rebase conflicts (exit 3)
 
 `rebase` and `sync` both exit 3 on conflict. `sync` restores every branch to its pre-rebase state
-first, so a failed `sync` leaves nothing half-applied; a failed `rebase` stops mid-flight and waits.
+first, so a failed `sync` leaves nothing half-applied; run `gh stack rebase` to recreate the
+conflict. A failed `rebase` stops mid-flight and waits:
 
 ```bash
 gh stack rebase
@@ -25,10 +25,8 @@ gh stack rebase --continue     # repeat if the next branch also conflicts
 
 `gh stack rebase --abort` restores every branch in the stack, not just the current one.
 
-Because `init` enables `git rerere`, a conflict you resolve once is replayed automatically the next
-time the same conflict appears — which is common, since a change low in the stack is rebased through
-every branch above it. Without `rerere`, repeated conflicts may need manual resolution on each
-affected layer.
+With `rerere.enabled` set (`init` does not set it without a TTY), a conflict you resolve once is
+replayed when a lower change is rebased through the layers above it.
 
 ## After a squash merge
 
@@ -53,9 +51,8 @@ merged PRs.
 Divergence means the local stack and the stack on GitHub changed in different ways — for example
 branches were added locally while a PR was added to the stack on github.com.
 
-When non-interactive, `sync` prints both chains, changes nothing, and exits **0** with
-`Sync aborted`. Success here does not mean the sync happened; check for that message, or re-run
-`gh stack view --json` and compare.
+Non-interactive `sync` then changes nothing and exits **0** with `Sync aborted`, so check for that
+message after every `sync`.
 
 Two resolution paths:
 
@@ -74,8 +71,6 @@ Two resolution paths:
   ```
 
 Neither path deletes pull requests or branches.
-Remote unstacking leaves PRs that are merging (auto-merge enabled) or are queued (in a merge queue)
-stacked. If needed, clear that state before retrying.
 
 ## Restructuring a stack
 
@@ -124,46 +119,10 @@ gh stack checkout <a-branch-unique-to-the-intended-stack>
 Then rerun. Commands that take an explicit stack number (`merge 7`, `unstack 7`) sidestep the
 problem entirely, since they do not infer the stack from the current branch.
 
-## Driving stacks from another tool or worktree
-
-`gh stack link` creates and updates stacks purely through the API, with no local tracking state.
-Use it when branches are managed by jj, Sapling, git-town, or another external workflow that does
-not use gh-stack's local catalog. Linked worktrees themselves are supported: they share
-`<common-dir>/gh-stack` and do not require `link`.
-
-```bash
-gh stack link branch-a branch-b branch-c        # bottom to top
-gh stack link --base develop --open a b c       # non-default trunk, ready for review
-gh stack link 10 20 30                          # by PR number
-gh stack link 7 feature-d                       # append to existing stack #7
-```
-
-Because `link` writes no local state, the local navigation commands (`up`, `down`, `top`, `bottom`)
-will not work on the result. Use `gh stack checkout <stack-number>` if you later want local tracking.
-
-Git 2.36+ is required. Legacy worktree catalogs are consolidated automatically only when their
-definitions agree or are disjoint; originals are preserved. On migration conflicts, reconcile the
-reported source definitions rather than choosing the newest file. Finish legacy operations in
-their original worktree first, and do not mix old and new gh-stack writers in one clone.
-
-Navigation does not take over another worktree's checkout. Use `--print-path` with an explicit
-target, check the exit status, and change directory to the quoted output. Only affected clean
-owners are updated by rebase/sync; commit or stash manually when those owners are dirty. gh-stack
-does not automatically stash or create/remove worktrees.
-
-For `git init --separate-git-dir` repositories, main invocation and existing absolute/relative
-`core.worktree` backlinks are supported, including settings in the main `config.worktree`. The
-discovery caveat is only linked invocation without a main-worktree backlink. A required unresolved
-main owner produces actionable guidance to run from the main worktree or supply the backlink;
-unaffected worktrees continue. Never navigate to an administration directory or guess its checkout.
-Existing backlinks are read without adding a private registry or changing Git configuration.
-
 ## Stack file is locked (exit 8)
 
-Another `gh stack` process holds either the short catalog lock (`<common-dir>/gh-stack.lock`) or
-the clone-wide mutation lock (`<common-dir>/gh-stack-operation.lock`). Wait and retry; read-only
-views remain available. Do not delete lock files to bypass coordination. Paused operations are
-also guarded by shared recovery journals after their process lock has been released.
+Another `gh stack` process holds a lock. Wait about 5 s and retry; read-only views still work.
+Never delete lock files.
 
 ## An interrupted modify session (exit 10)
 
@@ -174,13 +133,5 @@ this state by someone else, restore it:
 gh stack modify --abort
 ```
 
-Related: `submit` also detects a pending modify state, and under a TTY asks before overwriting the
-matching stack on GitHub with local state. An unrelated stack cannot consume or clear that journal.
-
-Modify supports stacks distributed across worktrees, but agents must still not launch its TUI.
-Renames, fold-down cherry-picks, and rebases execute in the appropriate clean owners; only the
-origin switches for unoccupied branches. Drop/fold sources and their worktrees remain intact.
-Resolve and stage in the worktree reported by the conflict, then invoke `modify --continue` from
-any linked worktree. A later conflict can be in a different owner. Abort reverses owner-local
-renames, restores only operation-touched refs, and deletes only proven operation-created refs,
-never worktrees. Missing owners, externally changed refs, or save failures retain the journal.
+`submit` also detects a pending modify state. On a modify conflict, resolve and stage in the
+worktree the diagnostic names, never the caller's tree, then run `modify --continue` or `--abort`.
