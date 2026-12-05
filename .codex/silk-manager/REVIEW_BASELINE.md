@@ -1,8 +1,5 @@
 # Linear issue review baselines
 
-Read this reference whenever a `silk-*` workflow creates an issue or technically reviews an existing
-one.
-
 ## Two different baselines
 
 Keep provenance and currentness separate:
@@ -45,12 +42,11 @@ perform the comparison required below or the one-time full legacy review describ
 
 Before changing the section:
 
-1. Read the existing Source and Review baselines.
-2. Resolve the exact commit appropriate to the stage. Discovery uses its verified remote-main SHA;
+1. Resolve the exact commit appropriate to the stage. Discovery uses its verified remote-main SHA;
    triage and work admission use the reviewed checkout or verified work base; implementation
    handoff uses the exact committed PR head; sync uses the exact main, PR-head, or merged commit that
    supports its conclusion.
-3. Compare the previous review commit with the target commit. Start with changed relevant paths and
+2. Compare the previous review commit with the target commit. Start with changed relevant paths and
    commit history, then inspect the affected symbols, docs, tests, issues, and PRs
    needed to answer:
 
@@ -61,8 +57,8 @@ Before changing the section:
    - Does another issue, branch, or PR now own or supersede the work?
    - Do the acceptance criteria still describe the smallest correct remaining change?
 
-4. Apply the resulting specification, relation, gate, priority, or status correction first.
-5. Only after the issue reflects that conclusion, replace Review baseline with the target commit and
+3. Apply the resulting specification, relation, gate, priority, or status correction first.
+4. Only after the issue reflects that conclusion, replace Review baseline with the target commit and
    read the issue back.
 
 Do not advance the baseline merely because an agent opened the issue, observed a newer commit, or
@@ -76,5 +72,4 @@ record that the historical commit delta was unavailable, and then establish the 
 baseline at the target commit. This is a from-scratch review, not a presumed no-change bump.
 
 When the delta changes the conclusion, add a dated Linear comment naming the previous and new full
-SHAs, the relevant changed paths, and the effect on the issue. Keep the description as the current
-specification rather than a review log.
+SHAs, the relevant changed paths, and the effect on the issue.

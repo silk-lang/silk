@@ -6,5 +6,4 @@ description: 'Author, review, and audit Silk tests and CI checks: source-written
 # Claude entrypoint for the test and CI audit
 
 Read `../../../.agents/skills/test-audit/SKILL.md` completely and follow it as the canonical skill.
-For a whole-subsystem or whole-CI campaign, also read `../../../.agents/skills/test-audit/CAMPAIGN.md`.
 Resolve every relative path in those files from the `.agents/skills/test-audit/` directory.

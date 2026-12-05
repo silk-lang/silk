@@ -10,15 +10,14 @@ Linear is the only ticket store for the `silk-*` workflow.
 - Native Triage status id: `e46e2b85-b03f-4504-b1a6-c1ae410b4a1b`
 - Canonical project id: `077633f0-eb65-4d72-a034-a70615821203`
 - Current project name: `Silk`
-- Repository: `julia-script/silk`
+- Repository: `silk-lang/silk`
 
 Resolve the project by its canonical ID. The display name is user-editable and MUST NOT be used as
 identity. Never create a replacement project because the name changed, the project lookup failed,
 or a similarly named project exists. If the canonical ID is inaccessible, trashed, or belongs to a
 different team, stop and report the exact mismatch.
 
-Never create, rename, archive, cancel, or delete a Linear project as part of these workflows. Project
-administration is outside issue discovery, demand, triage, work, and synchronization.
+Never create, rename, archive, cancel, or delete a Linear project in these workflows.
 
 ## Status mapping
 
@@ -71,9 +70,8 @@ oldest creation time. Todo is Julia's explicit queue and always outranks Backlog
 Backlog only when Todo contains zero issues, not merely zero unblocked issues. If Todo is nonempty
 but every issue is blocked, stop and report that the manual queue has no eligible item. When Todo is
 empty, select unblocked Backlog issues ordered the same way. A Backlog issue is eligible only when
-its description records `Triage disposition: queue-ready`; this durable marker survives later Review
-baseline stages and prevents legacy or accidentally misplaced intake from bypassing triage. An
-explicitly named queue-ready Backlog issue or a Todo issue overrides automatic selection. A named
+its description records `Triage disposition: queue-ready`, so misplaced intake cannot bypass
+triage. An explicitly named queue-ready Backlog issue or a Todo issue overrides automatic selection. A named
 Triage issue must pass `silk-triage` before `silk-work` may claim it.
 
 Triage places validated work in Backlog and never promotes it to Todo. Only Julia manually curates
@@ -96,10 +94,7 @@ scheduling, not this research gate.
 Re-read an issue immediately before changing its state or specification. Preserve fields unrelated
 to the current workflow decision. After a write, read the issue back and verify the intended state.
 
-Follow `REVIEW_BASELINE.md` for issue provenance and currentness. Every newly created issue has a
-Source baseline and Review baseline. Every completed technical review updates Review baseline only
-after the old-to-new commit delta has been inspected and its conclusion is reflected in the issue.
-A field-only mutation, intake comment, or observation of a newer SHA does not advance it.
+Follow `REVIEW_BASELINE.md` for issue provenance and currentness.
 
 Do not delete issues. Mark confirmed duplicates as Duplicate and link the survivor. Mark failed
 triage as Canceled with a short comment naming the failed claim and the evidence that would reopen

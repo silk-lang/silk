@@ -1,7 +1,6 @@
 # Test and CI audit campaign
 
-Use this mode only for an explicitly requested audit of a whole subsystem's tests or of Selfhost CI
-as a whole. [SKILL.md](SKILL.md)'s budgets, authoring gate, proof tiers, offense table, and LOUD
+[SKILL.md](SKILL.md)'s budgets, authoring gate, proof tiers, offense table, and LOUD
 GAPS rules apply throughout. Cover the requested surface; do not expand into unrelated cleanup.
 Each step ends with a completion criterion; do not start the next step early.
 
@@ -50,10 +49,8 @@ Done when every item has a mark, or an explicit not-checked entry with its reaso
 
 ## 4. Plan
 
-For each contract that moves, name its keeper and the assertions it absorbs. Choose structured
-analysis for semantics, the static evaluator for compile-time execution, the shared corpus for
-runtime behavior, structural or C-fixture evidence for lowering and ABI, and `ci` tasks for process
-behavior. Compute the time each change saves on its job and on the critical path, and the new
+For each contract that moves, name its keeper, at the cheapest adequate tier, and the assertions it
+absorbs. Compute the time each change saves on its job and on the critical path, and the new
 critical path. Have independent reviewers try to refute the plan through three lenses before any
 edit: coverage (which regression would now reach main), soundness (Actions semantics, cache keys,
 judge independence), and timing (does it actually fit the budget, cold and warm).
@@ -65,7 +62,7 @@ Done when every removal has a keeper or an obsolete contract, and the timing mod
 Edit one owner at a time; serialize changes to shared harnesses, `ci/src/tasks.silk`, and the
 workflows through one coordinator. Move retained assertions before deleting old locations; remove
 obsolete paths, scripts, and their tests together. Recheck root imports, filters, corpus selection,
-count guards, and workflow routing. Run the affected focused checks locally, then on CI.
+count guards, and workflow routing.
 
 Done when the accepted edits are applied and checked, with unverified scope explicit.
 
@@ -87,7 +84,7 @@ commit, with a control that fails without the fix. Record unrelated discrepancie
 ## 8. Reconcile and hand off
 
 Merge `main` rather than rebase a long campaign. When `main` changed a check the campaign deleted,
-keep the deletion and port the new assertion to the keeper. Rerun only the touched checks.
+keep the deletion and port the new assertion to the keeper.
 
 Report: the baseline and final critical path and per-job times from CI on the exact head; the
 failure classes the campaign removed; lanes, keepers, and retired checks; non-Silk lines removed

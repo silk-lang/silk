@@ -16,7 +16,7 @@ system beside Linear. The lifecycle is:
 
 For one direct request that Julia wants implemented immediately, `silk-now` composes demand,
 triage, and work into a single run. It still records each Linear transition, performs the required
-independent triage and implementation review, and finishes with the draft-PR handoff. Immediate
+independent triage and implementation review, and finishes with the pull-request handoff. Immediate
 selection does not bypass triage or change the issue's intrinsic priority.
 
 There is no separate observe or apply phase. Explicit invocation of a mutating skill authorizes
@@ -26,25 +26,13 @@ its scoped Linear writes. It does not authorize unrelated repository, GitHub, or
 
 Except for discovery, use this repository and its current checkout as the working truth. Discovery
 uses the current remote `main` commit and follows the exact freshness gate in `DISCOVERY.md`.
-Follow `REVIEW_BASELINE.md` whenever creating or technically reviewing an issue. Record:
-
-- the full `HEAD` commit;
-- whether the working tree was dirty;
-- the exact relevant paths;
-- the observation time when it affects the finding.
-
-The Source baseline is immutable provenance. The Review baseline is the moving currentness marker.
-Advance it only after comparing the previous reviewed commit with the new context and revalidating
-the issue; merely seeing a newer commit is not a review.
+Record provenance and currentness under `REVIEW_BASELINE.md` whenever creating or technically
+reviewing an issue.
 
 Do not fetch, switch branches, discard changes, or edit source during discovery or triage. Discovery
 queries the remote ref with `git ls-remote`; that is a read, not a fetch. Treat
 uncommitted changes as Julia's work. If a finding overlaps them, verify the claim at `HEAD` and in
 the working tree. File it only when the evidence remains clear; otherwise report it as uncertain.
-
-Use the codebase knowledge graph before text search for symbols, callers, dependencies, dead-code
-candidates, and architectural seams. Text search remains appropriate for prose, configuration,
-TODO markers, suppressions, disabled tests, and literal diagnostics.
 
 ## Evidence and authority
 
@@ -83,10 +71,9 @@ For prioritization, **stabilization work means all five themes above**, not only
 theme. Features are new capabilities whose primary value is additive behavior rather than making
 the current system more correct, truthful, simple, or maintainable.
 
-Prefer deletion and one clean design over compatibility layers. Do not file speculative taste as
-work. Every issue must name a concrete cost or risk, explain how the observed condition causes it,
-and give a bounded way to prove completion. A proposed refactor, outcome, or acceptance list is not
-a justification by itself.
+Do not file speculative taste as work. Every issue must name a concrete cost or risk, explain how
+the observed condition causes it, and give a bounded way to prove completion. A proposed refactor,
+outcome, or acceptance list is not a justification by itself.
 
 ## Triage intake bar
 
@@ -178,13 +165,7 @@ difference.>
 
 ## Review baseline
 
-- Commit: `<full SHA>` | unknown (legacy only)
-- Context: remote main | checkout HEAD | PR `<number>` head | merged commit | legacy source (unresolved) | legacy source (unknown)
-- Stage: legacy source (depth unknown) | demand intake | discovery intake | triage | work admission | implementation handoff | sync
-- Outcome: intake only | confirmed current | specification revised | implementation ready | implementation complete | delivered | terminal
-- Working tree: clean | dirty | not applicable | unknown (legacy only)
-- Relevant paths: `<paths or repository-wide>`
-- Reviewed at: `<ISO-8601 timestamp>` | unknown (legacy only)
+<Fields in the shape given by REVIEW_BASELINE.md.>
 
 ## Gate
 
@@ -200,8 +181,8 @@ explains why the condition deserves attention.
 Use paired `Current state` and `Desired behavior` snippets whenever they make the issue materially
 easier to understand. This normally applies to API-shape changes, incorrect lowering or generated
 output, duplicated implementations, stale documentation examples, configuration changes, and
-diagnostic behavior. The current snippet must be an exact, minimal excerpt from the stated Review
-baseline and name its path and symbol. The desired snippet must be concrete and syntactically valid
+diagnostic behavior. The current snippet is an exact, minimal excerpt from the Review baseline
+commit, naming its path and symbol. The desired snippet must be concrete and syntactically valid
 when practical; prefer a public call site, input/output example, or externally observable result
 over prescribing internal implementation details. Label a discovery-stage desired snippet as
 provisional when triage has not selected the mechanism.
@@ -214,47 +195,35 @@ snippet, include that side and explain the other in prose. Triage verifies or re
 snippets, and every later technical review refreshes or removes snippets made stale by the reviewed
 commit delta.
 
-`Source baseline` remains the issue's origin. `Review baseline` tells the next agent exactly which
-commit and repository context last supported the current issue state. The advancement rules in
-`REVIEW_BASELINE.md` are part of the issue quality bar.
-
-The `Area label` line records the Linear Area classification for future readers; it does not replace
-the actual label. Follow `LINEAR.md` and use exactly one only for a clear primary owning surface.
-Write `none` and leave the Linear Area field empty when none applies. Triage and later technical
-reviews keep the line and Linear label synchronized with the current scope.
+The `Area label` line mirrors the Linear Area label chosen under `LINEAR.md`; write `none` when
+that field is empty, and keep the line and the label in sync whenever either changes.
 
 `Triage disposition` is the durable admission marker, independent of the moving Review baseline.
 Demand and discovery write `intake`; an inconclusive triage writes `needs-more-investigation`; a
 validated issue writes `queue-ready`; and a Duplicate or Canceled verdict writes `terminal`. Later
-work-admission and sync reviews preserve `queue-ready` while advancing the Review baseline. Only a
-Backlog issue with `Triage disposition: queue-ready` is eligible for automatic work selection.
+work-admission and sync reviews preserve `queue-ready` while advancing the Review baseline.
 
 Use Linear comments for dated discovery additions, implementation reports, and reconciliation
 history. Keep the description as the current specification rather than an activity log.
 
 ## Pull request quality bar
 
-Prefer creating the draft PR during implementation, as soon as a coherent issue-scoped commit can
-be published, so CI can start while implementation and review continue. Run focused development
-checks where they give useful feedback. Before the final push, finish every repository mutation,
-including generated artifacts, then audit the staged
-changes and complete branch diff. Required pull-request CI on the exact intended head and reviewer
-approval gate handoff. Do not duplicate the complete CI-covered suite locally as ceremony; use
-broader local runs only for change-specific evidence, CI diagnosis, or an explicit request.
+Before the final push, finish every repository mutation, including generated artifacts, then audit
+the staged changes and complete branch diff.
 
 An early draft describes the current implementation and explicitly marks remaining work, focused
-local checks, CI, and reviews as pending where appropriate. After the final push, wait for required
-CI to pass on that exact head. If it fails, fix the cause, run affected focused checks, push the new
-head, and wait again. Keep the Linear issue In Progress until the required implementation, CI, and
-reviews are complete; merely opening a draft does not justify In Review or advancing the Review
-baseline to implementation complete.
+local checks, CI, and reviews as pending where appropriate. Handoff requires required CI passing on
+the exact final head and the required reviews complete; then mark the PR ready for review
+(`gh pr ready`) and move the Linear issue to In Review. Until then keep the issue In Progress;
+opening a draft does not justify In Review or advancing the Review baseline to implementation
+complete.
 
 CI, review, PR updates, and handoff are workflow gates, not implementation tasks. Never
 add a task-list item whose sole action is running or recording checks, obtaining approval, waiting
 for CI, or reporting the handoff. Complete all implementation-task checkboxes before the final
 push. A passing gate must not cause a follow-up repository edit or empty push.
 
-A draft PR must be understandable to a reviewer who has not read the agent conversation. Give it a
+A PR must be understandable to a reviewer who has not read the agent conversation. Give it a
 specific outcome-oriented title. In the body, explain the problem and why it mattered, summarize
 the delivered behavior and meaningful design choices, link the Linear issue, and report verification, test-economics evidence, risks, and deferred work truthfully.
 
@@ -302,16 +271,14 @@ Use Linear priority as the queue order:
 - Low: bounded cleanup with demonstrated value but little current risk.
 - No priority: untriaged Triage intake, or a Todo issue Julia deliberately leaves unranked.
 
-Unless Julia explicitly gives a different current priority, validated stabilization work ranks
-above feature work within the triaged Backlog. Encode that default in Linear: stabilization is at
-least Medium and ordinary feature work is at most Low. Within stabilization, prefer correctness and
-safety, then broken documentation or public contracts, then simplification, dead code, and other
-debt. A feature may outrank stabilization only when Julia names it as the current focus or its
-concrete urgency is greater. Todo is a separate manual tier and always outranks Backlog; do not
-change Todo priorities or membership to normalize the automated queue. Do not reprioritize work
-already In Progress or In Review merely to normalize the queue.
+Unless Julia gives a different current priority, triaged stabilization work is at least Medium and
+ordinary feature work at most Low. Within stabilization, prefer correctness and safety, then broken
+documentation or public contracts, then simplification, dead code, and other debt. A feature may
+outrank stabilization only when Julia names it as the current focus or its concrete urgency is
+greater. Do not change Todo priorities, or reprioritize work In Progress or In Review, merely to
+normalize the queue.
 
-Use estimates as relative size: `1` small and mechanical, `2` or `3` medium, `5` or `8` large.
+Estimates are relative size: `1` small and mechanical, `2` or `3` medium, `5` or `8` large.
 Split an issue when independently useful slices can ship separately. Do not split merely to make
 the estimate smaller.
 
