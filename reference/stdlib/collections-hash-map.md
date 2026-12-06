@@ -161,36 +161,6 @@ Returns an empty map that uses `seed` for each hash. This function does not allo
 
 The seed and the sequence of operations decide the bucket order.
 
-<a id="HashMap.impl.makeWithCapacity"></a>
-
-### Associated function `makeWithCapacity`
-
-```silk
-pub effect fn makeWithCapacity(seed: HashSeed, capacity: usize) -> HashMap<K, V>
-  ! OutOfMemoryError
-  ? &mut Allocator
-```
-
-Returns an empty map that uses `seed` for each hash, with buckets for at least `capacity`
-entries before the first rebuild.
-
-#### When to use
-
-Use `makeWithCapacity` when the number of entries is known or can be estimated before the
-inserts, so that the table allocates once instead of growing step by step.
-
-#### Details
-
-The length is 0. Inserts of up to `capacity` entries do not allocate. The bucket count is the
-smallest of 8, 16, 32, and so on that keeps `capacity` entries under three quarters of the
-buckets. A `capacity` of 0 does not allocate and gives the same map as [`HashMap.make`](#HashMap.impl.make). The
-seed and the sequence of operations decide the bucket order.
-
-#### Errors
-
-- `OutOfMemoryError` if the bucket count overflows `usize`, or the `Allocator` cannot supply
-  the storage.
-
 <a id="HashMap.impl.length"></a>
 
 ### Method `length`
@@ -222,34 +192,6 @@ pub fn occupiedAt(self: &Self, index: usize) -> bool
 
 Returns `true` if the bucket at `index` holds an entry. Returns `false` for an index out of
 range.
-
-<a id="HashMap.impl.reserve"></a>
-
-### Method `reserve`
-
-```silk
-pub effect fn reserve(self: &mut Self, additional: usize) -> () ! OutOfMemoryError ? &mut Allocator
-```
-
-Makes sure that at least `additional` more entries fit before the next rebuild.
-
-#### When to use
-
-Use `reserve` before a run of inserts whose count is known, so that the table grows at most
-once.
-
-#### Details
-
-If the buckets already hold `additional` more entries under three quarters of the bucket
-count, this function does nothing. Otherwise, it rebuilds the table once, with the smallest
-bucket count, doubling from the current one or from 8, that holds the length plus `additional`
-entries. The rebuild also reclaims the buckets of removed entries. The length does not change.
-An `additional` of 0 does nothing.
-
-#### Errors
-
-- `OutOfMemoryError` if the length plus `additional` overflows `usize`, the bucket count
-  overflows `usize`, or the `Allocator` cannot supply the storage. The map does not change.
 
 <a id="HashMap.impl.clear"></a>
 
@@ -297,6 +239,64 @@ eight buckets again, as on a map from [`HashMap.make`](#HashMap.impl.make). The 
 ```silk
 impl<K: HashKey, V> HashMap<K, V>
 ```
+
+<a id="HashMap.impl.makeWithCapacity"></a>
+
+### Associated function `makeWithCapacity`
+
+```silk
+pub effect fn makeWithCapacity(seed: HashSeed, capacity: usize) -> HashMap<K, V>
+  ! OutOfMemoryError
+  ? &mut Allocator
+```
+
+Returns an empty map that uses `seed` for each hash, with buckets for at least `capacity`
+entries before the first rebuild.
+
+#### When to use
+
+Use `makeWithCapacity` when the number of entries is known or can be estimated before the
+inserts, so that the table allocates once instead of growing step by step.
+
+#### Details
+
+The length is 0. Inserts of up to `capacity` entries do not allocate. The bucket count is the
+smallest of 8, 16, 32, and so on that keeps `capacity` entries under three quarters of the
+buckets. A `capacity` of 0 does not allocate and gives the same map as [`HashMap.make`](#HashMap.impl.make). The
+seed and the sequence of operations decide the bucket order.
+
+#### Errors
+
+- `OutOfMemoryError` if the bucket count overflows `usize`, or the `Allocator` cannot supply
+  the storage.
+
+<a id="HashMap.impl.reserve"></a>
+
+### Method `reserve`
+
+```silk
+pub effect fn reserve(self: &mut Self, additional: usize) -> () ! OutOfMemoryError ? &mut Allocator
+```
+
+Makes sure that at least `additional` more entries fit before the next rebuild.
+
+#### When to use
+
+Use `reserve` before a run of inserts whose count is known, so that the table grows at most
+once.
+
+#### Details
+
+If the buckets already hold `additional` more entries under three quarters of the bucket
+count, this function does nothing. Otherwise, it rebuilds the table once, with the smallest
+bucket count, doubling from the current one or from 8, that holds the length plus `additional`
+entries. The rebuild also reclaims the buckets of removed entries. The length does not change.
+An `additional` of 0 does nothing.
+
+#### Errors
+
+- `OutOfMemoryError` if the length plus `additional` overflows `usize`, the bucket count
+  overflows `usize`, or the `Allocator` cannot supply the storage. The map does not change.
 
 <a id="HashMap.impl.insert"></a>
 

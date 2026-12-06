@@ -781,6 +781,37 @@ reported statically before bounds behavior is relevant.
 **Evidence:** runtime-slice specification,
 slice semantic tests.
 
+### BORROW-010 — A method's `&mut` receiver is reserved until its arguments are evaluated
+
+**Status:** Confirmed
+
+When a method call lends its receiver as `&mut Self` without an explicit `&mut`, the receiver's
+exclusive loan starts after the call's other arguments are evaluated. Until then the receiver's
+place is only reserved: the arguments may read it, or lend it shared for their own evaluation.
+
+```silk
+struct Holder { current: u32 }
+
+impl Holder {
+  fn take(self: &mut Self, value: u32) -> () { self.current = value }
+
+  fn again(self: &mut Self) -> () {
+    self.take(self.current)
+  }
+}
+```
+
+**Boundary:** An argument that writes, moves, drops or exclusively borrows a place overlapping the
+reserved receiver is still refused, and a shared loan an argument returns that is still live at the
+call conflicts with the receiver's loan. An explicit `&mut` argument, such as
+`replace(&mut values, values.length - 1)`, is not reserved: it borrows when it is evaluated
+(BORROW-004).
+
+**Diagnostics:** An argument that changes the reserved place reports `OWN0011` at that access, and
+one that borrows it exclusively reports `OWN0010`; each relates the receiver.
+
+**Evidence:** ownership region checker, method receiver tests.
+
 ## Batch 3 — Boundaries and control flow
 
 ### CALL-001 — Parameter types determine ownership transfer or borrowing

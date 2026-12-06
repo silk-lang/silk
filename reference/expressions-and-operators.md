@@ -521,6 +521,9 @@ range. `/` and `%` trap on a zero right operand. Signed division and remainder a
 minimum value is combined with `-1`, because the quotient or mandated operation is not
 representable. Unary negation traps on the minimum signed value.
 
+A build whose profile sets `safety = "unchecked"` makes `+`, `-`, `*` and unary negation wrap
+instead (PROFILE-012). Division and remainder trap in every build.
+
 Signed division truncates toward zero. Signed remainder takes the dividend's sign:
 
 ```silk
@@ -955,9 +958,21 @@ fn setFirst(values: &mut [i32], value: i32) {
 }
 ```
 
+A call that returns a `&mut` reference or slice names storage that outlives the call, so an
+element, field or referent reached through its result is a writable place:
+
+```silk
+fn firstOf(values: &mut [i32]) -> &mut [i32] { return move values }
+
+fn reset(values: &mut [i32]) {
+  firstOf(move values)[0] = 0
+}
+```
+
 **Boundary:** `mut` makes a local root writable; it does not override an active loan. A shared
 reference or slice is not writable. Assignment cannot target a literal, temporary result, function,
-namespace, or other expression that does not denote one writable place.
+namespace, or other expression that does not denote one writable place: a field of a value a call
+returns, as `makeCounter().value = 1`, is part of a temporary and is refused.
 
 **Diagnostics:** Assignment through an immutable root reports `SEM0035`. A structurally invalid or
 non-exclusive destination reports `SEM0036`. An incompatible replacement reports `SEM0037` at the

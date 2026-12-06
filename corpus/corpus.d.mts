@@ -12,6 +12,7 @@ export interface Profile {
   readonly name: string
   readonly optimization: 'none' | 'speed'
   readonly debug: boolean
+  readonly safety?: 'checked' | 'unchecked'
 }
 
 /** One runtime capability a program binds to its own declarations. */

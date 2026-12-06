@@ -41,7 +41,7 @@ The file is canonical JSON: keys sorted, two-space indentation, one trailing new
 | `schemaVersion`    | yes      | `1`.                                                                                                                                                                                           |
 | `expected`         | yes      | `{"kind": "completes", "exitCode": N}`, `{"kind": "trap"}`, or, under `invalid/` only, `{"kind": "rejected", "diagnostics": [{"code": "SEM0051", "span": "2:31-2:54"}]}` (see below).          |
 | `runs`             | no       | Separate runs of the one executable: `[{"arguments": ["a"], "closeStderr": true}]`. Each run must produce the expected outcome and output. One run without arguments otherwise.                |
-| `profiles`         | no       | Native profiles the contract must hold under: `[{"debug": true, "name": "debug", "optimization": "none"}]`.                                                                                    |
+| `profiles`         | no       | Native profiles the contract must hold under: `[{"debug": true, "name": "debug", "optimization": "none"}]`; `"safety": "unchecked"` makes integer arithmetic wrap (PROFILE-012). |
 | `dynamicLibraries` | no       | System libraries to link, such as `["m"]`.                                                                                                                                                     |
 | `components`       | no       | Runtime components bound to program declarations: `[{"bindings": [{"declaration": "refuse", "module": "test/refusing_storage", "operation": "acquire"}], "capability": "execution-storage"}]`. |
 
