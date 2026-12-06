@@ -25,7 +25,7 @@ import backend.AArch64Asm {AsmCallReloc, Constraint, ConstraintKind, OperandBind
 import backend.AArch64Encode
 import backend.AArch64Encode {ExtendKind, PairMode, ShiftKind}
 import backend.AArch64Frame
-import backend.AArch64Frame {FramePlan}
+import backend.AArch64Frame {FramePlan, HoistedSymbol, MemFuse}
 import backend.AArch64Object
 import backend.AArch64Object {Function, Relocation, RelocationKind, RodataJumpEntry, UnwindInfo, Unsupported}
 import backend.SsaFunction {
@@ -120,7 +120,17 @@ struct Emitter {
   unwind: UnwindInfo,
   symbol: Bytes,
   currentBlock: usize,
+  switchTableOffs: List<usize>,
 }
+
+struct BaseOff {
+  ok: bool,
+  isFp: bool,
+  baseVal: u64,
+  disp: i64,
+}
+
+impl Copy for BaseOff {}
 
 struct GpMove {
   // 0 = physical GPR (`srcReg`), 1 = stack slot (`[fp + srcOff]`), 2 = constant (`srcVal`),
@@ -200,13 +210,16 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
 
   let blockCount = function.blockCount()
   let mut blockOffsets = run List<usize>.makeWithCapacity(blockCount)
+  let mut switchTableOffs = run List<usize>.makeWithCapacity(blockCount)
   let mut b = usize.ZERO
   while b < blockCount {
     run List<usize>.append(&mut blockOffsets, usize.ZERO)
+    run List<usize>.append(&mut switchTableOffs, usize.MAX)
     b = b + usize.ONE
   }
   let naked = isNakedFunction(function)
-  let spFixed = !naked && !frame.hasDynamicSlot
+  let frameless = !naked && frame.isFramelessLeaf
+  let spFixed = !naked && !frameless && !frame.hasDynamicSlot
   let frameSpDelta = u64.toI64(savedGpBytesOf(&frame) + savedFpBytesOf(&frame) + frame.subSpBytes)
   let mut em = Emitter {
     code: Bytes.make(),
@@ -228,13 +241,19 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     unwind: UnwindInfo.frameOnly(),
     symbol: run Bytes.copy(symbol),
     currentBlock: usize.ZERO,
+    switchTableOffs: move switchTableOffs,
   }
 
   if naked {
     em.unwind = UnwindInfo.naked()
   } else {
-    run emitPrologue(&mut em, function)
+    if frameless {
+      em.unwind = UnwindInfo.naked()
+    } else {
+      run emitPrologue(&mut em, function)
+    }
     run emitIncomingParams(&mut em, function)
+    run emitHoistedInits(&mut em, function)
     if seenSymbol.length > usize.ZERO {
       run emitSeenProbe(&mut em, seenSymbol)
     }
@@ -256,14 +275,15 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     if blk.startPlace != 0 {
       run recordLocation(&mut em, blk.startPlace)
     }
-    let fusedNot = findFusedNotInst(&em, function, b)
-    let fusedCmp = findFusedCompareInst(&em, function, b, fusedNot)
-    let fusedBitTest = findFusedBitTestInst(&em, function, b, fusedCmp)
-    run emitBlockInstructions(&mut em, function, b, fusedNot, fusedCmp, fusedBitTest)
+    let fusedNot = List<usize>.asSlice(&em.frame.blockFusedNot)[b]
+    let fusedCmp = List<usize>.asSlice(&em.frame.blockFusedCmp)[b]
+    let fusedBitTest = List<usize>.asSlice(&em.frame.blockFusedBitTest)[b]
+    let tailCallInst = findTailCallInst(&em, function, b, naked)
+    run emitBlockInstructions(&mut em, function, b, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
     if blk.place != 0 {
       run recordLocation(&mut em, blk.place)
     }
-    run emitExit(&mut em, function, b, nextBlk, naked, fusedNot, fusedCmp, fusedBitTest)
+    run emitExit(&mut em, function, b, nextBlk, naked, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
     ordIdx = ordIdx + usize.ONE
   }
 
@@ -318,136 +338,143 @@ fn fusedNotOperand(function: &SsaFunction, instIdx: usize) -> u64 {
   return none()
 }
 
-fn findFusedNotInst(em: &Emitter, function: &SsaFunction, blockIdx: usize) -> usize {
-  let blk = function.block(blockIdx)
-  if blk.exit != Exit.Branch || blk.value == none() { return usize.MAX }
-  let uses = List<usize>.asSlice(&em.frame.valueUses)
-  let condIdx = u64.toUsize(blk.value)
-  if condIdx >= uses.length || uses[condIdx] != usize.ONE { return usize.MAX }
-  let insts = List<usize>.asSlice(&blk.instructions)
-  let mut k = insts.length
-  while k > usize.ZERO {
-    k = k - usize.ONE
-    let instIdx = insts[k]
-    let inst = function.instruction(instIdx)
-    if !inst.removed {
-      if inst.result != blk.value { return usize.MAX }
-      if let Operation.Binary {operation} = inst.operation {
-        if operation == Binary.Xor && !inst.kind.isVector() && inst.kind.bits == 1 {
-          if fusedNotOperand(function, instIdx) != none() {
-            return instIdx
-          }
-        }
+fn callHasOutgoingStackOrByval(
+  function: &SsaFunction,
+  indirect: bool,
+  fixed: usize,
+  abiIdx: usize,
+  ops: &[u64],
+) -> bool {
+  let argStart = if indirect { usize.ONE } else { usize.ZERO }
+  let argCount = ops.length - argStart
+  let hasAbi = abiIdx != usize.MAX
+  let pAbis = if hasAbi { function.callParameterAbisOf(abiIdx) } else { &[] }
+  let mut gpCount = usize.ZERO
+  let mut fpCount = usize.ZERO
+  let mut a = usize.ZERO
+  while a < argCount {
+    let opVal = ops[argStart + a]
+    let k = function.value(opVal).kind
+    let pAbi = if hasAbi && a < pAbis.length { pAbis[a] } else { ParameterAbi.plain() }
+    let isVariadicTail = fixed != usize.MAX && a >= fixed
+    if pAbi.sret {
+      a = a + usize.ONE
+    } else if pAbi.byvalSize > 0 || isVariadicTail {
+      return true
+    } else if pAbi.groupRemaining > 0 {
+      let groupN = u8.toUsize(pAbi.groupRemaining)
+      let isFpBank = k.isFloat() || k.isVector()
+      if isFpBank {
+        if fpCount + groupN > 8 { return true }
+        fpCount = fpCount + groupN
+      } else {
+        if gpCount + groupN > 8 { return true }
+        gpCount = gpCount + groupN
       }
-      return usize.MAX
+      a = a + groupN
+    } else if k.isVector() {
+      let sz = k.storeSize()
+      if sz <= 16 && fpCount < 8 {
+        fpCount = fpCount + usize.ONE
+      } else {
+        return true
+      }
+      a = a + usize.ONE
+    } else if k.isFloat() {
+      if fpCount < 8 {
+        fpCount = fpCount + usize.ONE
+      } else {
+        return true
+      }
+      a = a + usize.ONE
+    } else if k.bits > 64 {
+      if function.callParameterValueClass(abiIdx, a) == AbiValueClass.VectorRegister {
+        if fpCount < 8 {
+          fpCount = fpCount + usize.ONE
+        } else {
+          return true
+        }
+      } else if gpCount + 2 <= 8 {
+        gpCount = gpCount + 2
+      } else {
+        return true
+      }
+      a = a + usize.ONE
+    } else {
+      if gpCount < 8 {
+        gpCount = gpCount + usize.ONE
+      } else {
+        return true
+      }
+      a = a + usize.ONE
     }
   }
-  return usize.MAX
+  return false
 }
 
-fn findFusedCompareInst(em: &Emitter, function: &SsaFunction, blockIdx: usize, fusedNot: usize) -> usize {
+fn findTailCallInst(em: &Emitter, function: &SsaFunction, blockIdx: usize, naked: bool) -> usize {
+  if naked || em.frame.hasUsedSlot || em.frame.hasDynamicSlot || em.frame.hasVaStart { return usize.MAX }
   let blk = function.block(blockIdx)
-  if blk.exit != Exit.Branch || blk.value == none() { return usize.MAX }
-  let targetVal = if fusedNot != usize.MAX { fusedNotOperand(function, fusedNot) } else { blk.value }
-  if targetVal == none() { return usize.MAX }
-  let uses = List<usize>.asSlice(&em.frame.valueUses)
-  let condIdx = u64.toUsize(targetVal)
-  if condIdx >= uses.length || uses[condIdx] != usize.ONE { return usize.MAX }
+  if blk.exit != Exit.Return { return usize.MAX }
   let insts = List<usize>.asSlice(&blk.instructions)
+  let skipSlice = List<u8>.asSlice(&em.frame.instFusedSkip)
   let mut k = insts.length
   while k > usize.ZERO {
     k = k - usize.ONE
-    let instIdx = insts[k]
-    if instIdx == fusedNot { continue }
-    let inst = function.instruction(instIdx)
-    if !inst.removed {
-      if inst.result != targetVal { return usize.MAX }
-      if let Operation.Compare {predicate} = inst.operation {
-        let ops = function.operandsOf(instIdx)
-        if ops.length >= 2 {
-          let opKind = function.value(ops[0]).kind
-          let cmpOk = !opKind.isVector() && (if opKind.isFloat() {
-            predicate != Predicate.One && predicate != Predicate.Ueq
-          } else {
-            opKind.bits <= 64
-          })
-          if cmpOk {
-            return instIdx
-          }
-        }
+    let idx = insts[k]
+    let inst = function.instruction(idx)
+    if inst.removed || skipSlice[idx] != 0 { continue }
+    let mut indirect = false
+    let mut fixed = usize.MAX
+    let mut abiIdx = usize.MAX
+    match inst.operation {
+      Operation.Call {fixed: f, abi: a, ..} => {
+        fixed = f
+        abiIdx = a
       }
-      return usize.MAX
+      Operation.CallIndirect {fixed: f, abi: a, ..} => {
+        indirect = true
+        fixed = f
+        abiIdx = a
+      }
+      _ => { return usize.MAX }
     }
-  }
-  return usize.MAX
-}
-
-fn findFusedBitTestInst(em: &Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize) -> usize {
-  if fusedCmp == usize.MAX { return usize.MAX }
-  let cmpInst = function.instruction(fusedCmp)
-  let pred = match cmpInst.operation {
-    Operation.Compare {predicate} => predicate
-    _ => { return usize.MAX }
-  }
-  if pred != Predicate.Eq && pred != Predicate.Ne { return usize.MAX }
-  let cmpOps = function.operandsOf(fusedCmp)
-  if cmpOps.length < 2 { return usize.MAX }
-  let lhs = cmpOps[0]
-  let rhs = cmpOps[1]
-  let lhsKind = function.value(lhs).kind
-  if lhsKind.isFloat() || lhsKind.isVector() { return usize.MAX }
-  let mut tested = none()
-  if function.isBits(rhs) && maskBits(function.constantOf(rhs).low, lhsKind.bits) == 0 {
-    tested = lhs
-  } else if function.isBits(lhs) && maskBits(function.constantOf(lhs).low, function.value(rhs).kind.bits) == 0 {
-    tested = rhs
-  } else {
-    return usize.MAX
-  }
-  let uses = List<usize>.asSlice(&em.frame.valueUses)
-  let testedIdx = u64.toUsize(tested)
-  if testedIdx >= uses.length || uses[testedIdx] != usize.ONE { return usize.MAX }
-  let blk = function.block(blockIdx)
-  let insts = List<usize>.asSlice(&blk.instructions)
-  let mut seenCmp = false
-  let mut k = insts.length
-  while k > usize.ZERO {
-    k = k - usize.ONE
-    let instIdx = insts[k]
-    if instIdx == fusedCmp {
-      seenCmp = true
-    } else if seenCmp {
-      let inst = function.instruction(instIdx)
-      if !inst.removed {
-        if inst.result != tested { return usize.MAX }
-        if let Operation.Binary {operation} = inst.operation {
-          if operation == Binary.And && !inst.kind.isVector() && inst.kind.bits <= 64 {
-            let andOps = function.operandsOf(instIdx)
-            if andOps.length >= 2 {
-              let hasConst = function.isBits(andOps[1]) || function.isBits(andOps[0])
-              if hasConst {
-                let maskConst = if function.isBits(andOps[1]) {
-                  maskBits(function.constantOf(andOps[1]).low, inst.kind.bits)
-                } else {
-                  maskBits(function.constantOf(andOps[0]).low, inst.kind.bits)
-                }
-                if maskConst != 0 && (maskConst & (maskConst - 1)) == 0 {
-                  return instIdx
-                }
-                if (inst.kind.bits == 32 || inst.kind.bits == 64) && maskConst != 0 {
-                  if let Option<u32>.Some {..} = AArch64Encode.encodeLogicalImm(inst.kind.bits == 64, maskConst) {
-                    return instIdx
-                  }
-                }
-              } else if inst.kind.bits == 32 || inst.kind.bits == 64 {
-                return instIdx
-              }
-            }
-          }
-        }
+    if inst.operation.isReturnsTwice() { return usize.MAX }
+    let callAbi = if abiIdx != usize.MAX {
+      function.callAbi(abiIdx)
+    } else {
+      CallAbi {
+        callingConvention: CallingConvention.Silk,
+        resultExtension: AbiExtension.None,
+        resultClass: AbiValueClass.Default,
+        parameterStart: usize.ZERO,
+        parameterCount: usize.ZERO,
+      }
+    }
+    let rc = inst.resultCount()
+    if rc == usize.ZERO {
+      if blk.value != none() || !function.result.isUnit() { return usize.MAX }
+    } else if rc == usize.ONE {
+      if blk.value != inst.result || blk.secondValue != none() { return usize.MAX }
+      if !inst.kind.equals(function.result) { return usize.MAX }
+      if callAbi.resultClass != function.resultClass || callAbi.resultExtension != function.resultExtension {
         return usize.MAX
       }
+    } else {
+      return usize.MAX
     }
+    let ops = function.operandsOf(idx)
+    let mut oi = usize.ZERO
+    while oi < ops.length {
+      if ops[oi] != none() && function.isConstant(ops[oi]) && function.constantOf(ops[oi]).form == ConstantForm.ThreadLocal {
+        return usize.MAX
+      }
+      oi = oi + usize.ONE
+    }
+    if callHasOutgoingStackOrByval(function, indirect, fixed, abiIdx, ops) {
+      return usize.MAX
+    }
+    return idx
   }
   return usize.MAX
 }
@@ -910,6 +937,52 @@ fn savedFpBytesOf(frame: &FramePlan) -> u64 {
   return usize.toU64(((frame.savedFpCount + usize.ONE) / 2) * 16)
 }
 
+effect fn emitHoistedInits(em: &mut Emitter, function: &SsaFunction) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  // Materialize loop-invariant `ConstantForm.Symbol` addresses once at function entry.
+  let hsCount = List<HoistedSymbol>.length(&em.frame.hoistedSymbols)
+  let mut i = usize.ZERO
+  while i < hsCount {
+    let hs = List<HoistedSymbol>.asSlice(&em.frame.hoistedSymbols)[i]
+    let c = function.constantOf(hs.value)
+    let k = function.value(hs.value).kind
+    run loadConstantGp(&mut em.*, function, c, k, hs.reg)
+    i = i + usize.ONE
+  }
+
+  // Pre-allocate `.rodata` dense jump tables and hoist their base addresses for looped switches.
+  let blockCount = function.blockCount()
+  let mut b = usize.ZERO
+  while b < blockCount {
+    let swReg = List<u8>.asSlice(&em.frame.switchTableReg)[b]
+    if swReg != AArch64Frame.regNone() {
+      let blk = function.block(b)
+      let valKind = function.value(blk.value).kind
+      let cases = List<u64>.asSlice(&blk.cases)
+      let mut minCase = u64.MAX
+      let mut maxCase: u64 = 0
+      let mut c = usize.ZERO
+      while c < cases.length {
+        let cv = maskBits(cases[c], valKind.bits)
+        if cv < minCase { minCase = cv }
+        if cv > maxCase { maxCase = cv }
+        c = c + usize.ONE
+      }
+      let spanU = u64.toUsize(maxCase - minCase + 1)
+      let tableBytes = run Bytes.zeroed(spanU * 4)
+      let tableOff = run addRodata16(&mut em.*, Bytes.asSlice(&tableBytes))
+      let swOffMut = List<usize>.asMutSlice(&mut em.switchTableOffs)
+      swOffMut[b] = tableOff
+      let pAt = run AArch64Encode.adrp(&mut em.code, swReg)
+      let oAt = Bytes.length(&em.code)
+      run AArch64Encode.addImm(&mut em.code, true, swReg, swReg, 0, false)
+      run addLocalRodataReloc(&mut em.*, pAt, RelocationKind.LocalRodataPage21, tableOff)
+      run addLocalRodataReloc(&mut em.*, oAt, RelocationKind.LocalRodataPageOff12, tableOff)
+    }
+    b = b + usize.ONE
+  }
+  return ()
+}
+
 effect fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> () ! OutOfMemoryError ? &mut Allocator {
   let start = Bytes.length(&em.code)
   let fp = AArch64Encode.fp()
@@ -917,11 +990,6 @@ effect fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> () ! OutOfMe
   let sp = AArch64Encode.sp()
   let xzr = AArch64Encode.xzr()
 
-  run AArch64Encode.stpGp(&mut em.code, true, PairMode.PreIndex, fp, lr, sp, -16)
-  run AArch64Encode.movSp64(&mut em.code, fp, sp)
-  let prologueEnd = u64.wrappingToU8(usize.toU64(Bytes.length(&em.code) - start))
-
-  // Save callee-saved GPRs (`x19..x28`) in ascending pairs.
   let gpMask = em.frame.savedCalleeMask
   let mut gpRegs: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   let mut gpLen = usize.ZERO
@@ -933,16 +1001,7 @@ effect fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> () ! OutOfMe
     }
     r = r + 1
   }
-  let mut idx = usize.ZERO
-  while idx + usize.ONE < gpLen {
-    run AArch64Encode.stpGp(&mut em.code, true, PairMode.PreIndex, gpRegs[idx], gpRegs[idx + usize.ONE], sp, -16)
-    idx = idx + 2
-  }
-  if idx < gpLen {
-    run AArch64Encode.stpGp(&mut em.code, true, PairMode.PreIndex, gpRegs[idx], xzr, sp, -16)
-  }
 
-  // Save callee-saved scalar FPRs (`d8..d15`) in ascending pairs.
   let fpMask = em.frame.savedFpMask
   let mut fpRegs: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
   let mut fpLen = usize.ZERO
@@ -954,20 +1013,104 @@ effect fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> () ! OutOfMe
     }
     r = r + 1
   }
-  idx = usize.ZERO
-  while idx + usize.ONE < fpLen {
-    run AArch64Encode.stpFp(&mut em.code, 8, PairMode.PreIndex, fpRegs[idx], fpRegs[idx + usize.ONE], sp, -16)
-    idx = idx + 2
-  }
-  if idx < fpLen {
-    run AArch64Encode.subImm(&mut em.code, true, sp, sp, 16, false)
-    run AArch64Encode.strFpImm(&mut em.code, 8, fpRegs[idx], sp, 0)
+
+  let gpBytes = savedGpBytesOf(&em.frame)
+  let fpBytes = savedFpBytesOf(&em.frame)
+  let savedBytes = gpBytes + fpBytes
+  let frameDelta = savedBytes + em.frame.subSpBytes
+  let frameBytes = 16 + frameDelta
+  let mut prologueEnd: u8 = 0
+
+  if savedBytes == 0 && em.frame.subSpBytes == 0 {
+    // Minimal 2-instruction frame setup for zero-local call-making functions.
+    run AArch64Encode.stpGp(&mut em.code, true, PairMode.PreIndex, fp, lr, sp, -16)
+    run AArch64Encode.movSp64(&mut em.code, fp, sp)
+    prologueEnd = u64.wrappingToU8(usize.toU64(Bytes.length(&em.code) - start))
+  } else if frameBytes <= 512 && !em.frame.hasDynamicSlot {
+    // Flat single-`sub sp` prologue with independent offset stores (no serial `sp` chain).
+    run AArch64Encode.subImm(&mut em.code, true, sp, sp, u64.wrappingToU16(frameBytes), false)
+    run AArch64Encode.stpGp(&mut em.code, true, PairMode.SignedOffset, fp, lr, sp, u64.wrappingToI32(frameDelta))
+    run AArch64Encode.addImm(&mut em.code, true, fp, sp, u64.wrappingToU16(frameDelta), false)
+    prologueEnd = u64.wrappingToU8(usize.toU64(Bytes.length(&em.code) - start))
+
+    let mut idx = usize.ZERO
+    while idx + usize.ONE < gpLen {
+      let spOff = frameDelta - usize.toU64((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.stpGp(&mut em.code, true, PairMode.SignedOffset, gpRegs[idx], gpRegs[idx + usize.ONE], sp, u64.wrappingToI32(spOff))
+      idx = idx + 2
+    }
+    if idx < gpLen {
+      let spOff = frameDelta - usize.toU64((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.str64Imm(&mut em.code, gpRegs[idx], sp, spOff)
+    }
+
+    idx = usize.ZERO
+    while idx + usize.ONE < fpLen {
+      let spOff = frameDelta - gpBytes - usize.toU64((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.stpFp(&mut em.code, 8, PairMode.SignedOffset, fpRegs[idx], fpRegs[idx + usize.ONE], sp, u64.wrappingToI32(spOff))
+      idx = idx + 2
+    }
+    if idx < fpLen {
+      let spOff = frameDelta - gpBytes - usize.toU64((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.strFpImm(&mut em.code, 8, fpRegs[idx], sp, spOff)
+    }
+  } else {
+    // Large frame or dynamic stack slot: flat `fp`-relative callee saves with single `sp` bump.
+    run AArch64Encode.stpGp(&mut em.code, true, PairMode.PreIndex, fp, lr, sp, -16)
+    run AArch64Encode.movSp64(&mut em.code, fp, sp)
+    prologueEnd = u64.wrappingToU8(usize.toU64(Bytes.length(&em.code) - start))
+
+    if em.frame.subSpBytes <= 16384 {
+      if frameDelta > 0 {
+        run subU64FromReg(&mut em.code, sp, sp, frameDelta)
+      }
+    } else if savedBytes > 0 {
+      run subU64FromReg(&mut em.code, sp, sp, savedBytes)
+    }
+
+    let mut idx = usize.ZERO
+    while idx + usize.ONE < gpLen {
+      let fpOff = 0 - usize.toI32((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.stpGp(&mut em.code, true, PairMode.SignedOffset, gpRegs[idx], gpRegs[idx + usize.ONE], fp, fpOff)
+      idx = idx + 2
+    }
+    if idx < gpLen {
+      let fpOff = 0 - usize.toI32((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.stur64(&mut em.code, gpRegs[idx], fp, fpOff)
+    }
+
+    idx = usize.ZERO
+    while idx + usize.ONE < fpLen {
+      let fpOff = 0 - u64.wrappingToI32(gpBytes) - usize.toI32((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.stpFp(&mut em.code, 8, PairMode.SignedOffset, fpRegs[idx], fpRegs[idx + usize.ONE], fp, fpOff)
+      idx = idx + 2
+    }
+    if idx < fpLen {
+      let fpOff = 0 - u64.wrappingToI32(gpBytes) - usize.toI32((idx / 2 + usize.ONE) * 16)
+      run AArch64Encode.sturFp(&mut em.code, 8, fpRegs[idx], fp, fpOff)
+    }
+
+    if em.frame.subSpBytes > 16384 {
+      // Probe every 16 KiB page (Darwin arm64 page size) so large frames cannot leapfrog the OS
+      // guard page. Uses `x15` (`scratchGpVal`), which is never an incoming ABI argument.
+      let pageSize: u64 = 16384
+      let pages = em.frame.subSpBytes / pageSize
+      let rem = em.frame.subSpBytes % pageSize
+      let cntReg = AArch64Frame.scratchGpVal()
+      run AArch64Encode.movImm64(&mut em.code, cntReg, pages)
+      let probeLoop = Bytes.length(&em.code)
+      run AArch64Encode.subImm(&mut em.code, true, sp, sp, 4, true)
+      run AArch64Encode.ldr64Imm(&mut em.code, xzr, sp, 0)
+      run AArch64Encode.subsImm(&mut em.code, true, cntReg, cntReg, 1, false)
+      let back = run emitBCond(&mut em.*, AArch64Encode.ccNe())
+      patchTo(&mut em.*, back, probeLoop)
+      if rem > 0 {
+        run subU64FromReg(&mut em.code, sp, sp, rem)
+      }
+    }
   }
 
   let savesEnd = u64.wrappingToU8(usize.toU64(Bytes.length(&em.code) - start))
-  let gpBytes = savedGpBytesOf(&em.frame)
-  let fpBytes = savedFpBytesOf(&em.frame)
-  let frameBytes = 16 + gpBytes + fpBytes + em.frame.subSpBytes
   em.unwind = UnwindInfo {
     hasFramePointer: true,
     prologueEnd: prologueEnd,
@@ -976,32 +1119,14 @@ effect fn emitPrologue(em: &mut Emitter, function: &SsaFunction) -> () ! OutOfMe
     savedFpMask: fpMask,
     frameBytes: frameBytes,
   }
-
-  if em.frame.subSpBytes > 16384 {
-    // Probe every 16 KiB page (Darwin arm64 page size) so large frames cannot leapfrog the OS
-    // guard page. Uses `x15` (`scratchGpVal`), which is never an incoming ABI argument.
-    let pageSize: u64 = 16384
-    let pages = em.frame.subSpBytes / pageSize
-    let rem = em.frame.subSpBytes % pageSize
-    let cntReg = AArch64Frame.scratchGpVal()
-    run AArch64Encode.movImm64(&mut em.code, cntReg, pages)
-    let probeLoop = Bytes.length(&em.code)
-    run AArch64Encode.subImm(&mut em.code, true, sp, sp, 4, true)
-    run AArch64Encode.ldr64Imm(&mut em.code, xzr, sp, 0)
-    run AArch64Encode.subsImm(&mut em.code, true, cntReg, cntReg, 1, false)
-    let back = run emitBCond(&mut em.*, AArch64Encode.ccNe())
-    patchTo(&mut em.*, back, probeLoop)
-    if rem > 0 {
-      run subU64FromReg(&mut em.code, sp, sp, rem)
-    }
-  } else if em.frame.subSpBytes > 0 {
-    run subU64FromReg(&mut em.code, sp, sp, em.frame.subSpBytes)
-  }
   drop function
   return ()
 }
 
-effect fn emitEpilogue(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocator {
+effect fn emitEpilogueNoRet(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocator {
+  if em.frame.isFramelessLeaf {
+    return ()
+  }
   let fp = AArch64Encode.fp()
   let lr = AArch64Encode.lr()
   let sp = AArch64Encode.sp()
@@ -1010,19 +1135,13 @@ effect fn emitEpilogue(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocat
   let gpBytes = savedGpBytesOf(&em.frame)
   let fpBytes = savedFpBytesOf(&em.frame)
   let savedBytes = gpBytes + fpBytes
+  let frameDelta = savedBytes + em.frame.subSpBytes
+  let frameBytes = 16 + frameDelta
 
-  if savedBytes == 0 {
-    if em.frame.subSpBytes > 0 || em.frame.hasDynamicSlot {
-      run AArch64Encode.movSp64(&mut em.code, sp, fp)
-    }
-    run AArch64Encode.ldpGp(&mut em.code, true, PairMode.PostIndex, fp, lr, sp, 16)
-    return run AArch64Encode.ret(&mut em.code)
+  if savedBytes == 0 && em.frame.subSpBytes == 0 && !em.frame.hasDynamicSlot {
+    return run AArch64Encode.ldpGp(&mut em.code, true, PairMode.PostIndex, fp, lr, sp, 16)
   }
 
-  // Rewind `sp` to the bottom of the callee-save area below `fp`.
-  run AArch64Encode.subImm(&mut em.code, true, sp, fp, u64.wrappingToU16(savedBytes), false)
-
-  // Restore `d8..d15` in reverse order of prologue pushes.
   let mut fpRegs: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
   let mut fpLen = usize.ZERO
   let mut r: u8 = 8
@@ -1033,19 +1152,7 @@ effect fn emitEpilogue(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocat
     }
     r = r + 1
   }
-  if fpLen > usize.ZERO {
-    if (fpLen & usize.ONE) != usize.ZERO {
-      run AArch64Encode.ldrFpImm(&mut em.code, 8, fpRegs[fpLen - usize.ONE], sp, 0)
-      run AArch64Encode.addImm(&mut em.code, true, sp, sp, 16, false)
-    }
-    let mut pairEnd = (fpLen / 2) * 2
-    while pairEnd >= 2 {
-      pairEnd = pairEnd - 2
-      run AArch64Encode.ldpFp(&mut em.code, 8, PairMode.PostIndex, fpRegs[pairEnd], fpRegs[pairEnd + usize.ONE], sp, 16)
-    }
-  }
 
-  // Restore `x19..x28` in reverse order of prologue pushes (never `ldp reg, xzr`).
   let mut gpRegs: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   let mut gpLen = usize.ZERO
   r = 19
@@ -1056,19 +1163,71 @@ effect fn emitEpilogue(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocat
     }
     r = r + 1
   }
+
+  if frameBytes <= 512 && !em.frame.hasDynamicSlot {
+    if fpLen > usize.ZERO {
+      if (fpLen & usize.ONE) != usize.ZERO {
+        let oddIdx = fpLen - usize.ONE
+        let spOff = frameDelta - gpBytes - usize.toU64((oddIdx / 2 + usize.ONE) * 16)
+        run AArch64Encode.ldrFpImm(&mut em.code, 8, fpRegs[oddIdx], sp, spOff)
+      }
+      let mut pairEnd = (fpLen / 2) * 2
+      while pairEnd >= 2 {
+        pairEnd = pairEnd - 2
+        let spOff = frameDelta - gpBytes - usize.toU64((pairEnd / 2 + usize.ONE) * 16)
+        run AArch64Encode.ldpFp(&mut em.code, 8, PairMode.SignedOffset, fpRegs[pairEnd], fpRegs[pairEnd + usize.ONE], sp, u64.wrappingToI32(spOff))
+      }
+    }
+    if gpLen > usize.ZERO {
+      if (gpLen & usize.ONE) != usize.ZERO {
+        let oddIdx = gpLen - usize.ONE
+        let spOff = frameDelta - usize.toU64((oddIdx / 2 + usize.ONE) * 16)
+        run AArch64Encode.ldr64Imm(&mut em.code, gpRegs[oddIdx], sp, spOff)
+      }
+      let mut pairEnd = (gpLen / 2) * 2
+      while pairEnd >= 2 {
+        pairEnd = pairEnd - 2
+        let spOff = frameDelta - usize.toU64((pairEnd / 2 + usize.ONE) * 16)
+        run AArch64Encode.ldpGp(&mut em.code, true, PairMode.SignedOffset, gpRegs[pairEnd], gpRegs[pairEnd + usize.ONE], sp, u64.wrappingToI32(spOff))
+      }
+    }
+    run AArch64Encode.ldpGp(&mut em.code, true, PairMode.SignedOffset, fp, lr, sp, u64.wrappingToI32(frameDelta))
+    return run AArch64Encode.addImm(&mut em.code, true, sp, sp, u64.wrappingToU16(frameBytes), false)
+  }
+
+  // Large frame or dynamic stack slot: restore via `fp`-relative offsets, then `mov sp, fp`.
+  if fpLen > usize.ZERO {
+    if (fpLen & usize.ONE) != usize.ZERO {
+      let oddIdx = fpLen - usize.ONE
+      let fpOff = 0 - u64.wrappingToI32(gpBytes) - usize.toI32((oddIdx / 2 + usize.ONE) * 16)
+      run AArch64Encode.ldurFp(&mut em.code, 8, fpRegs[oddIdx], fp, fpOff)
+    }
+    let mut pairEnd = (fpLen / 2) * 2
+    while pairEnd >= 2 {
+      pairEnd = pairEnd - 2
+      let fpOff = 0 - u64.wrappingToI32(gpBytes) - usize.toI32((pairEnd / 2 + usize.ONE) * 16)
+      run AArch64Encode.ldpFp(&mut em.code, 8, PairMode.SignedOffset, fpRegs[pairEnd], fpRegs[pairEnd + usize.ONE], fp, fpOff)
+    }
+  }
   if gpLen > usize.ZERO {
     if (gpLen & usize.ONE) != usize.ZERO {
-      run AArch64Encode.ldr64Imm(&mut em.code, gpRegs[gpLen - usize.ONE], sp, 0)
-      run AArch64Encode.addImm(&mut em.code, true, sp, sp, 16, false)
+      let oddIdx = gpLen - usize.ONE
+      let fpOff = 0 - usize.toI32((oddIdx / 2 + usize.ONE) * 16)
+      run AArch64Encode.ldur64(&mut em.code, gpRegs[oddIdx], fp, fpOff)
     }
     let mut pairEnd = (gpLen / 2) * 2
     while pairEnd >= 2 {
       pairEnd = pairEnd - 2
-      run AArch64Encode.ldpGp(&mut em.code, true, PairMode.PostIndex, gpRegs[pairEnd], gpRegs[pairEnd + usize.ONE], sp, 16)
+      let fpOff = 0 - usize.toI32((pairEnd / 2 + usize.ONE) * 16)
+      run AArch64Encode.ldpGp(&mut em.code, true, PairMode.SignedOffset, gpRegs[pairEnd], gpRegs[pairEnd + usize.ONE], fp, fpOff)
     }
   }
+  run AArch64Encode.movSp64(&mut em.code, sp, fp)
+  return run AArch64Encode.ldpGp(&mut em.code, true, PairMode.PostIndex, fp, lr, sp, 16)
+}
 
-  run AArch64Encode.ldpGp(&mut em.code, true, PairMode.PostIndex, fp, lr, sp, 16)
+effect fn emitEpilogue(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocator {
+  run emitEpilogueNoRet(&mut em.*)
   return run AArch64Encode.ret(&mut em.code)
 }
 
@@ -1680,8 +1839,7 @@ fn dstFpOrScratch(em: &Emitter, val: u64, scratch: u8) -> u8 {
 
 effect fn regOrLoad(em: &mut Emitter, function: &SsaFunction, value: u64, scratch: u8) -> u8
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
-  let info = function.value(value)
-  if info.definition != Definition.Constant && valSlotBase(&em.*, value) == 0 {
+  if valSlotBase(&em.*, value) == 0 {
     let r = valReg(&em.*, value)
     if r != AArch64Frame.regNone() { return r }
   }
@@ -1702,6 +1860,13 @@ effect fn fpRegOrLoad(em: &mut Emitter, function: &SsaFunction, value: u64, scra
 
 effect fn loadGp(em: &mut Emitter, function: &SsaFunction, value: u64, dstReg: u8) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let reg = valReg(&em.*, value)
+  if reg != AArch64Frame.regNone() {
+    if reg != dstReg {
+      return run AArch64Encode.movRr64(&mut em.code, dstReg, reg)
+    }
+    return ()
+  }
   let info = function.value(value)
   if info.definition == Definition.Constant {
     let c = function.constantOf(value)
@@ -1710,13 +1875,6 @@ effect fn loadGp(em: &mut Emitter, function: &SsaFunction, value: u64, dstReg: u
   let sb = valSlotBase(&em.*, value)
   if sb != 0 {
     return run addDisp64(&mut em.code, dstReg, AArch64Encode.fp(), sb)
-  }
-  let reg = valReg(&em.*, value)
-  if reg != AArch64Frame.regNone() {
-    if reg != dstReg {
-      return run AArch64Encode.movRr64(&mut em.code, dstReg, reg)
-    }
-    return ()
   }
   let off = valOff(&em.*, value)
   if off == 0 {
@@ -1917,11 +2075,22 @@ fn isConstantZeroBits(function: &SsaFunction, value: u64, bits: usize) -> bool {
 
 // ---- Instruction Dispatch & Peephole Fusions ----
 
-fn nextActiveInst(function: &SsaFunction, insts: &[usize], after: usize, fusedNot: usize, fusedCmp: usize, fusedBitTest: usize) -> usize {
+fn nextActiveInst(
+  em: &Emitter,
+  function: &SsaFunction,
+  insts: &[usize],
+  after: usize,
+  fusedNot: usize,
+  fusedCmp: usize,
+  fusedBitTest: usize,
+  tailCallInst: usize,
+) -> usize {
+  let skipFused = List<u8>.asSlice(&em.frame.instFusedSkip)
   let mut k = after + usize.ONE
   while k < insts.length {
     let idx = insts[k]
-    if idx != fusedNot && idx != fusedCmp && idx != fusedBitTest && !function.instruction(idx).removed {
+    if idx != fusedNot && idx != fusedCmp && idx != fusedBitTest && idx != tailCallInst
+      && skipFused[idx] == 0 && !function.instruction(idx).removed {
       return k
     }
     k = k + usize.ONE
@@ -1929,20 +2098,238 @@ fn nextActiveInst(function: &SsaFunction, insts: &[usize], after: usize, fusedNo
   return usize.MAX
 }
 
-fn log2MemWidth(widthBytes: usize) -> u64 {
-  if widthBytes == 1 { return 0 }
-  if widthBytes == 2 { return 1 }
-  if widthBytes == 4 { return 2 }
-  if widthBytes == 8 { return 3 }
-  return u64.MAX
+fn memFuseExtendKind(code: u8) -> ExtendKind {
+  if code == 1 { return ExtendKind.Uxtw }
+  if code == 2 { return ExtendKind.Sxtw }
+  return ExtendKind.Uxtx
 }
 
-fn isStandardScalarWidth(kind: Kind) -> bool {
-  if kind.isVector() || kind.isUnit() { return false }
-  if kind.isFloat() { return kind.bits == 32 || kind.bits == 64 }
-  if kind.bits > 64 { return false }
-  let b = kind.elementBytes()
-  return b == 1 || b == 2 || b == 4 || b == 8
+fn pairDispFits(disp: i64, widthBytes: usize) -> bool {
+  let w = usize.toI64(widthBytes)
+  return disp % w == 0 && disp >= -64 * w && disp <= 63 * w
+}
+
+fn resolveMemBaseOff(em: &Emitter, function: &SsaFunction, instIdx: usize) -> BaseOff {
+  let mfIdx = List<usize>.asSlice(&em.frame.instMemFuse)[instIdx]
+  if mfIdx != usize.MAX {
+    let mf = List<MemFuse>.asSlice(&em.frame.memFuses)[mfIdx]
+    if mf.isRegOff {
+      return BaseOff {ok: false, isFp: false, baseVal: none(), disp: 0}
+    }
+    let sb = valSlotBase(em, mf.base)
+    if sb != 0 {
+      return BaseOff {ok: true, isFp: true, baseVal: none(), disp: sb + u64.toI64(mf.offset)}
+    }
+    return BaseOff {ok: true, isFp: false, baseVal: mf.base, disp: u64.toI64(mf.offset)}
+  }
+  let inst = function.instruction(instIdx)
+  let ops = function.operandsOf(instIdx)
+  let mut addrVal = none()
+  let mut off: u64 = 0
+  if let Operation.Load {offset, ..} = inst.operation {
+    if ops.length < usize.ONE { return BaseOff {ok: false, isFp: false, baseVal: none(), disp: 0} }
+    addrVal = ops[0]
+    off = offset
+  } else if let Operation.Store {offset, ..} = inst.operation {
+    if ops.length < 2 { return BaseOff {ok: false, isFp: false, baseVal: none(), disp: 0} }
+    addrVal = ops[1]
+    off = offset
+  } else {
+    return BaseOff {ok: false, isFp: false, baseVal: none(), disp: 0}
+  }
+  if off > 0x7FFFFFFFFFFFFFFF {
+    return BaseOff {ok: false, isFp: false, baseVal: none(), disp: 0}
+  }
+  let sb = valSlotBase(em, addrVal)
+  if sb != 0 {
+    return BaseOff {ok: true, isFp: true, baseVal: none(), disp: sb + u64.toI64(off)}
+  }
+  return BaseOff {ok: true, isFp: false, baseVal: addrVal, disp: u64.toI64(off)}
+}
+
+effect fn tryEmitPairedLoad(em: &mut Emitter, function: &SsaFunction, idx1: usize, idx2: usize) -> bool
+! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let i1 = function.instruction(idx1)
+  let i2 = function.instruction(idx2)
+  if i1.operation.isVolatile() || i2.operation.isVolatile() { return false }
+  let isL1 = match i1.operation { Operation.Load {..} => true _ => false }
+  let isL2 = match i2.operation { Operation.Load {..} => true _ => false }
+  if !isL1 || !isL2 { return false }
+  if !i1.kind.equals(i2.kind) || i1.result == none() || i2.result == none() || i1.result == i2.result { return false }
+  let k = i1.kind
+  let mut w = usize.ZERO
+  let mut isFp = false
+  let mut isVec = false
+  if AArch64Frame.isVec128(k) {
+    if valVec(&em.*, i1.result) == AArch64Frame.regNone() || valVec(&em.*, i2.result) == AArch64Frame.regNone() {
+      return false
+    }
+    w = 16
+    isFp = true
+    isVec = true
+  } else if !k.isVector() && k.isFloat() && (k.bits == 32 || k.bits == 64) {
+    w = k.bits / 8
+    isFp = true
+  } else if !k.isVector() && !k.isFloat() && (k.bits == 32 || k.bits == 64) {
+    w = k.bits / 8
+  } else {
+    return false
+  }
+  let bo1 = resolveMemBaseOff(&em.*, function, idx1)
+  let bo2 = resolveMemBaseOff(&em.*, function, idx2)
+  if !bo1.ok || !bo2.ok || bo1.isFp != bo2.isFp { return false }
+  if !bo1.isFp && (bo1.baseVal != bo2.baseVal || bo1.baseVal == i1.result) { return false }
+  let wi = usize.toI64(w)
+  let mut loRes = i1.result
+  let mut hiRes = i2.result
+  let mut baseDisp = bo1.disp
+  if bo2.disp == bo1.disp + wi {
+    loRes = i1.result
+    hiRes = i2.result
+    baseDisp = bo1.disp
+  } else if bo1.disp == bo2.disp + wi {
+    loRes = i2.result
+    hiRes = i1.result
+    baseDisp = bo2.disp
+  } else {
+    return false
+  }
+  let mut finalBase = AArch64Encode.fp()
+  let mut finalDisp = baseDisp
+  if bo1.isFp {
+    let spDisp = em.frameSpDelta + em.spAdjust + baseDisp
+    if em.spFixed && pairDispFits(spDisp, w) {
+      finalBase = AArch64Encode.sp()
+      finalDisp = spDisp
+    } else if pairDispFits(baseDisp, w) {
+      finalBase = AArch64Encode.fp()
+      finalDisp = baseDisp
+    } else {
+      return false
+    }
+  } else {
+    if !pairDispFits(baseDisp, w) { return false }
+  }
+  if isFp {
+    let dLo = dstFpOrScratch(&em.*, loRes, AArch64Frame.scratchVecPair0())
+    let dHi = dstFpOrScratch(&em.*, hiRes, AArch64Frame.scratchVecPair1())
+    // ARM64 `ldp` forbids identical destination registers (`UNPREDICTABLE`).
+    if dLo == dHi { return false }
+    if i1.place != 0 { run recordLocation(&mut em.*, i1.place) }
+    if !bo1.isFp {
+      finalBase = run regOrLoad(&mut em.*, function, bo1.baseVal, AArch64Frame.scratchGpAddr())
+    }
+    run AArch64Encode.ldpFp(&mut em.code, w, PairMode.SignedOffset, dLo, dHi, finalBase, i64.wrappingToI32(finalDisp))
+    if !isVec {
+      run storeFloat(&mut em.*, loRes, dLo, w == 8)
+      run storeFloat(&mut em.*, hiRes, dHi, w == 8)
+    }
+    return true
+  }
+  let dLo = dstRegOrScratch(&em.*, loRes, AArch64Frame.scratchGpVal())
+  let dHi = dstRegOrScratch(&em.*, hiRes, AArch64Frame.scratchGpCycle())
+  if dLo == dHi { return false }
+  if i1.place != 0 { run recordLocation(&mut em.*, i1.place) }
+  if !bo1.isFp {
+    finalBase = run regOrLoad(&mut em.*, function, bo1.baseVal, AArch64Frame.scratchGpAddr())
+  }
+  run AArch64Encode.ldpGp(&mut em.code, w == 8, PairMode.SignedOffset, dLo, dHi, finalBase, i64.wrappingToI32(finalDisp))
+  run storeGp(&mut em.*, loRes, dLo)
+  run storeGp(&mut em.*, hiRes, dHi)
+  return true
+}
+
+effect fn tryEmitPairedStore(em: &mut Emitter, function: &SsaFunction, idx1: usize, idx2: usize) -> bool
+! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let i1 = function.instruction(idx1)
+  let i2 = function.instruction(idx2)
+  if i1.operation.isVolatile() || i2.operation.isVolatile() { return false }
+  let isS1 = match i1.operation { Operation.Store {..} => true _ => false }
+  let isS2 = match i2.operation { Operation.Store {..} => true _ => false }
+  if !isS1 || !isS2 { return false }
+  let ops1 = function.operandsOf(idx1)
+  let ops2 = function.operandsOf(idx2)
+  if ops1.length < 2 || ops2.length < 2 { return false }
+  let k = function.value(ops1[0]).kind
+  if !k.equals(function.value(ops2[0]).kind) { return false }
+  let mut w = usize.ZERO
+  let mut isFp = false
+  let mut isVec = false
+  if AArch64Frame.isVec128(k) {
+    if valVec(&em.*, ops1[0]) == AArch64Frame.regNone() || valVec(&em.*, ops2[0]) == AArch64Frame.regNone() {
+      return false
+    }
+    w = 16
+    isFp = true
+    isVec = true
+  } else if !k.isVector() && k.isFloat() && (k.bits == 32 || k.bits == 64) {
+    w = k.bits / 8
+    isFp = true
+  } else if !k.isVector() && !k.isFloat() && (k.bits == 32 || k.bits == 64) {
+    w = k.bits / 8
+  } else {
+    return false
+  }
+  let bo1 = resolveMemBaseOff(&em.*, function, idx1)
+  let bo2 = resolveMemBaseOff(&em.*, function, idx2)
+  if !bo1.ok || !bo2.ok || bo1.isFp != bo2.isFp { return false }
+  if !bo1.isFp && bo1.baseVal != bo2.baseVal { return false }
+  let wi = usize.toI64(w)
+  let mut loVal = ops1[0]
+  let mut hiVal = ops2[0]
+  let mut baseDisp = bo1.disp
+  if bo2.disp == bo1.disp + wi {
+    loVal = ops1[0]
+    hiVal = ops2[0]
+    baseDisp = bo1.disp
+  } else if bo1.disp == bo2.disp + wi {
+    loVal = ops2[0]
+    hiVal = ops1[0]
+    baseDisp = bo2.disp
+  } else {
+    return false
+  }
+  let mut finalBase = AArch64Encode.fp()
+  let mut finalDisp = baseDisp
+  if bo1.isFp {
+    let spDisp = em.frameSpDelta + em.spAdjust + baseDisp
+    if em.spFixed && pairDispFits(spDisp, w) {
+      finalBase = AArch64Encode.sp()
+      finalDisp = spDisp
+    } else if pairDispFits(baseDisp, w) {
+      finalBase = AArch64Encode.fp()
+      finalDisp = baseDisp
+    } else {
+      return false
+    }
+  } else {
+    if !pairDispFits(baseDisp, w) { return false }
+  }
+  if i1.place != 0 { run recordLocation(&mut em.*, i1.place) }
+  if isFp {
+    let vLo = if isVec { valVec(&em.*, loVal) } else { run fpRegOrLoad(&mut em.*, function, loVal, AArch64Frame.scratchVecPair0(), AArch64Frame.scratchGpVal()) }
+    let vHi = if isVec { valVec(&em.*, hiVal) } else { run fpRegOrLoad(&mut em.*, function, hiVal, AArch64Frame.scratchVecPair1(), AArch64Frame.scratchGpCycle()) }
+    if !bo1.isFp {
+      finalBase = run regOrLoad(&mut em.*, function, bo1.baseVal, AArch64Frame.scratchGpAddr())
+    }
+    run AArch64Encode.stpFp(&mut em.code, w, PairMode.SignedOffset, vLo, vHi, finalBase, i64.wrappingToI32(finalDisp))
+    return true
+  }
+  let rLo = if isConstantZeroBits(function, loVal, k.bits) {
+    AArch64Encode.xzr()
+  } else {
+    run regOrLoad(&mut em.*, function, loVal, AArch64Frame.scratchGpVal())
+  }
+  let rHi = if isConstantZeroBits(function, hiVal, k.bits) {
+    AArch64Encode.xzr()
+  } else {
+    run regOrLoad(&mut em.*, function, hiVal, AArch64Frame.scratchGpCycle())
+  }
+  if !bo1.isFp {
+    finalBase = run regOrLoad(&mut em.*, function, bo1.baseVal, AArch64Frame.scratchGpAddr())
+  }
+  run AArch64Encode.stpGp(&mut em.code, w == 8, PairMode.SignedOffset, rLo, rHi, finalBase, i64.wrappingToI32(finalDisp))
+  return true
 }
 
 fn matchShiftConst(function: &SsaFunction, val: u64, wantOp: Binary, wantAmt: u64) -> u64 {
@@ -2347,17 +2734,21 @@ effect fn emitBlockInstructions(
   fusedNot: usize,
   fusedCmp: usize,
   fusedBitTest: usize,
+  tailCallInst: usize,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   em.currentBlock = blockIdx
   let blk = function.block(blockIdx)
   let insts = List<usize>.asSlice(&blk.instructions)
+  let skipFusedLen = List<u8>.length(&em.frame.instFusedSkip)
 
   // Fast pre-scan for `bswap64` / `bswap32` (`u64.byteSwap` / `u32.byteSwap`) -> single `rev`!
   let mut hasBswap = false
   let mut scanI = usize.ZERO
   while scanI < insts.length {
-    let sInst = function.instruction(insts[scanI])
-    if !sInst.removed && sInst.result != none() && !sInst.kind.isVector() && !sInst.kind.isFloat() && (sInst.kind.bits == 32 || sInst.kind.bits == 64) {
+    let sIdx = insts[scanI]
+    let sInst = function.instruction(sIdx)
+    if !sInst.removed && (sIdx >= skipFusedLen || List<u8>.asSlice(&em.frame.instFusedSkip)[sIdx] == 0)
+      && sInst.result != none() && !sInst.kind.isVector() && !sInst.kind.isFloat() && (sInst.kind.bits == 32 || sInst.kind.bits == 64) {
       if let Operation.Binary {operation: bOp} = sInst.operation {
         if (bOp == Binary.Or && sInst.kind.bits == 64 && matchBswap64(function, sInst.result).src != none())
           || ((bOp == Binary.Or || bOp == Binary.Xor) && sInst.kind.bits == 32 && matchBswap32(function, sInst.result) != none()) {
@@ -2388,7 +2779,8 @@ effect fn emitBlockInstructions(
       if skipMut[k] != 0 { continue }
       let candIdx = insts[k]
       let candInst = function.instruction(candIdx)
-      if candInst.removed || candInst.result == none() || candIdx == fusedNot || candIdx == fusedCmp || candIdx == fusedBitTest { continue }
+      if candInst.removed || candInst.result == none() || candIdx == fusedNot || candIdx == fusedCmp || candIdx == fusedBitTest
+        || (candIdx < skipFusedLen && List<u8>.asSlice(&em.frame.instFusedSkip)[candIdx] != 0) { continue }
       if candInst.kind.isVector() || candInst.kind.isFloat() { continue }
       if candInst.kind.bits != 64 && candInst.kind.bits != 32 { continue }
       if let Operation.Binary {operation: bOp} = candInst.operation {
@@ -2437,6 +2829,7 @@ effect fn emitBlockInstructions(
   let skipSlice = List<u8>.asSlice(&skipList)
   let bswapSlice = List<u64>.asSlice(&bswapSrcList)
 
+  let mut activeSelCc: u8 = AArch64Encode.ccEq()
   let mut i = usize.ZERO
   while i < insts.length {
     if hasBswap && skipSlice[i] != 0 {
@@ -2445,7 +2838,8 @@ effect fn emitBlockInstructions(
     }
     let instIdx = insts[i]
     let inst = function.instruction(instIdx)
-    if !inst.removed && instIdx != fusedNot && instIdx != fusedCmp && instIdx != fusedBitTest {
+    let isFrameSkipped = instIdx < skipFusedLen && List<u8>.asSlice(&em.frame.instFusedSkip)[instIdx] != 0
+    if !inst.removed && !isFrameSkipped && instIdx != fusedNot && instIdx != fusedCmp && instIdx != fusedBitTest && instIdx != tailCallInst {
       if hasBswap && bswapSlice[i] != none() {
         if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
         let sReg = run regOrLoad(&mut em.*, function, bswapSlice[i], AArch64Frame.scratchGpVal())
@@ -2456,62 +2850,98 @@ effect fn emitBlockInstructions(
         continue
       }
 
-      let nextI = nextActiveInst(function, insts, i, fusedNot, fusedCmp, fusedBitTest)
+      // A. Def-use fused `Compare -> Select` (1..4 `Select`s sharing NZCV flags, plus `csinc`/`csneg`/`csinv`).
+      let selCmp = List<usize>.asSlice(&em.frame.selFusedCmp)[instIdx]
+      if selCmp != usize.MAX {
+        let doEmitCmp = List<u8>.asSlice(&em.frame.selEmitCmp)[instIdx] != 0
+        if doEmitCmp {
+          let cmpInst = function.instruction(selCmp)
+          if cmpInst.place != 0 { run recordLocation(&mut em.*, cmpInst.place) }
+          let cmpOps = function.operandsOf(selCmp)
+          let pred = match cmpInst.operation {
+            Operation.Compare {predicate} => predicate
+            _ => Predicate.Eq
+          }
+          activeSelCc = run emitCmpFlagsForSelect(&mut em.*, function, pred, cmpOps[0], cmpOps[1])
+        }
+        if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+        let sOps = function.operandsOf(instIdx)
+        let modK = List<u8>.asSlice(&em.frame.selModKind)[instIdx]
+        let modS = List<u64>.asSlice(&em.frame.selModSrc)[instIdx]
+        run emitSelectWithCc(&mut em.*, function, inst.kind, activeSelCc, sOps[1], sOps[2], inst.result, modK, modS)
+        i = i + usize.ONE
+        continue
+      }
+
+      let nextI = nextActiveInst(&em.*, function, insts, i, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
+
+      // B. Adjacent `Load` + `Load` -> `ldp`, and `Store` + `Store` -> `stp` (works with def-use `MemFuse` offsets!).
+      if nextI != usize.MAX && (!hasBswap || (skipSlice[nextI] == 0 && bswapSlice[nextI] == none())) {
+        let nextIdx = insts[nextI]
+        if run tryEmitPairedLoad(&mut em.*, function, instIdx, nextIdx) {
+          i = nextI + usize.ONE
+          continue
+        }
+        if run tryEmitPairedStore(&mut em.*, function, instIdx, nextIdx) {
+          i = nextI + usize.ONE
+          continue
+        }
+      }
+
+      // C. Def-use fused addressing mode (`MemFuse`) on `Load`/`Store` (+ optional adjacent `Cast.SExt`).
+      let mfIdx = List<usize>.asSlice(&em.frame.instMemFuse)[instIdx]
+      if mfIdx != usize.MAX {
+        let mf = List<MemFuse>.asSlice(&em.frame.memFuses)[mfIdx]
+        if let Operation.Load {..} = inst.operation {
+          // Check adjacent single-use `Cast.SExt` (`ldrsb`/`ldrsh`/`ldrsw` with reg-off or base+off).
+          if nextI != usize.MAX && (!hasBswap || (skipSlice[nextI] == 0 && bswapSlice[nextI] == none()))
+            && !inst.kind.isVector() && !inst.kind.isFloat() && (inst.kind.bits == 8 || inst.kind.bits == 16 || inst.kind.bits == 32)
+            && inst.result != none() && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
+            let nextIdx = insts[nextI]
+            let nextInst = function.instruction(nextIdx)
+            if let Operation.Cast {operation: Cast.SExt} = nextInst.operation {
+              let nOps = function.operandsOf(nextIdx)
+              if nOps.length >= usize.ONE && nOps[0] == inst.result && !nextInst.kind.isVector() && (nextInst.kind.bits == 32 || nextInst.kind.bits == 64) {
+                if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+                else if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
+                if mf.isRegOff {
+                  let idxReg = run regOrLoad(&mut em.*, function, mf.idx, AArch64Frame.scratchGpCycle())
+                  let baseReg = run regOrLoad(&mut em.*, function, mf.base, AArch64Frame.scratchGpAddr())
+                  let dst = dstRegOrScratch(&em.*, nextInst.result, AArch64Frame.scratchGpVal())
+                  run AArch64Encode.ldrRegOff(&mut em.code, inst.kind.bits / 8, true, nextInst.kind.bits == 64, dst, baseReg, idxReg, memFuseExtendKind(mf.ext), mf.scaled)
+                  run storeGp(&mut em.*, nextInst.result, dst)
+                } else {
+                  run emitSignedExtLoad(&mut em.*, function, mf.base, mf.offset, inst.kind.bits / 8, nextInst.kind.bits == 64, nextInst.result)
+                }
+                i = nextI + usize.ONE
+                continue
+              }
+            }
+          }
+          if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+          if mf.isRegOff {
+            run emitScaledRegOffLoad(&mut em.*, function, mf.base, mf.idx, memFuseExtendKind(mf.ext), mf.scaled, inst.kind, inst.result)
+          } else {
+            run emitLoad(&mut em.*, function, mf.base, mf.offset, inst.kind, inst.result)
+          }
+          i = i + usize.ONE
+          continue
+        } else if let Operation.Store {..} = inst.operation {
+          let sOps = function.operandsOf(instIdx)
+          if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+          if mf.isRegOff {
+            run emitScaledRegOffStore(&mut em.*, function, sOps[0], mf.base, mf.idx, memFuseExtendKind(mf.ext), mf.scaled)
+          } else {
+            run emitStore(&mut em.*, function, sOps[0], mf.base, mf.offset)
+          }
+          i = i + usize.ONE
+          continue
+        }
+      }
+
       if nextI != usize.MAX && (!hasBswap || (skipSlice[nextI] == 0 && bswapSlice[nextI] == none())) {
         let nextIdx = insts[nextI]
         let nextInst = function.instruction(nextIdx)
-
-        // 0. Fused `Offset(base, off1)` or `Index(base, const64)` + `Load`/`Store { offset: off2 }` -> `[base, #(off1+off2)]`.
-        if inst.result != none() && valSlotBase(&em.*, inst.result) == 0 && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
-          let mut hasConstPtrOff = false
-          let mut ptrBase = none()
-          let mut ptrOff: u64 = 0
-          if let Operation.Offset {offset: off1} = inst.operation {
-            let pOps = function.operandsOf(instIdx)
-            if pOps.length >= usize.ONE && off1 <= 0x7FFFFFFFFFFFFFFF {
-              hasConstPtrOff = true
-              ptrBase = pOps[0]
-              ptrOff = off1
-            }
-          } else if let Operation.Index = inst.operation {
-            let pOps = function.operandsOf(instIdx)
-            if pOps.length >= 2 && function.value(pOps[1]).kind.bits == 64 && function.isBits(pOps[1]) {
-              let c = function.constantOf(pOps[1])
-              if c.high == 0 && c.low <= 0x7FFFFFFFFFFFFFFF {
-                hasConstPtrOff = true
-                ptrBase = pOps[0]
-                ptrOff = c.low
-              }
-            }
-          }
-          if hasConstPtrOff {
-            if let Operation.Load {offset: off2, ..} = nextInst.operation {
-              let nOps = function.operandsOf(nextIdx)
-              if nOps.length >= usize.ONE && nOps[0] == inst.result {
-                if let Option<u64>.Some {value: totalOff} = u64.checkedAdd(ptrOff, off2) {
-                  if totalOff <= 0x7FFFFFFFFFFFFFFF {
-                    if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
-                    run emitLoad(&mut em.*, function, ptrBase, totalOff, nextInst.kind, nextInst.result)
-                    i = nextI + usize.ONE
-                    continue
-                  }
-                }
-              }
-            } else if let Operation.Store {offset: off2, ..} = nextInst.operation {
-              let nOps = function.operandsOf(nextIdx)
-              if nOps.length >= 2 && nOps[1] == inst.result && nOps[0] != inst.result {
-                if let Option<u64>.Some {value: totalOff} = u64.checkedAdd(ptrOff, off2) {
-                  if totalOff <= 0x7FFFFFFFFFFFFFFF {
-                    if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
-                    run emitStore(&mut em.*, function, nOps[0], ptrBase, totalOff)
-                    i = nextI + usize.ONE
-                    continue
-                  }
-                }
-              }
-            }
-          }
-        }
 
         // 1. Fused integer `Mul` + `Add`/`Sub` -> `madd` / `msub`.
         if let Operation.Binary {operation: mulOp} = inst.operation {
@@ -2696,198 +3126,6 @@ effect fn emitBlockInstructions(
             }
           }
         }
-
-        // 2. Fused `Compare` + `Select` -> `csel` / `fcsel` / `cset`.
-        if let Operation.Compare {predicate} = inst.operation {
-          if inst.result != none() && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
-            if let Operation.Select = nextInst.operation {
-              let nOps = function.operandsOf(nextIdx)
-              let cOps = function.operandsOf(instIdx)
-              let cmpKind = function.value(cOps[0]).kind
-              let cmpEligible = !cmpKind.isVector() && (if cmpKind.isFloat() { predicate != Predicate.One && predicate != Predicate.Ueq } else { cmpKind.bits <= 64 })
-              let selEligible = !nextInst.kind.isVector() && (nextInst.kind.isFloat() || nextInst.kind.bits <= 64)
-              if cmpEligible && selEligible && nOps[0] == inst.result && nOps[1] != inst.result && nOps[2] != inst.result {
-                if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
-                else if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
-                run emitFusedCompareSelect(&mut em.*, function, predicate, cOps[0], cOps[1], nextInst.kind, nOps[1], nOps[2], nextInst.result)
-                i = nextI + usize.ONE
-                continue
-              }
-            }
-          }
-        }
-
-        // 3. Fused `Index(base, idx)` + `Load`/`Store { offset: 0 }` -> `[base, idx, ...]`.
-        if let Operation.Index = inst.operation {
-          if inst.result != none() && valSlotBase(&em.*, inst.result) == 0 && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
-            let idxOps = function.operandsOf(instIdx)
-            let idxVal = idxOps[1]
-            let idxKind = function.value(idxVal).kind
-            if !idxKind.isVector() && (idxKind.bits == 32 || idxKind.bits == 64) && !function.isBits(idxVal) {
-              let ext = if idxKind.bits == 32 { ExtendKind.Uxtw } else { ExtendKind.Uxtx }
-              if AArch64Encode.isValidRegOffExtend(ext) {
-                if let Operation.Load {offset, ..} = nextInst.operation {
-                  let nOps = function.operandsOf(nextIdx)
-                  if offset == 0 && nOps[0] == inst.result && isStandardScalarWidth(nextInst.kind) {
-                    if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
-                    run emitScaledRegOffLoad(&mut em.*, function, idxOps[0], idxVal, ext, false, nextInst.kind, nextInst.result)
-                    i = nextI + usize.ONE
-                    continue
-                  }
-                } else if let Operation.Store {offset, ..} = nextInst.operation {
-                  let nOps = function.operandsOf(nextIdx)
-                  if offset == 0 && nOps[1] == inst.result && nOps[0] != inst.result {
-                    let valKind = function.value(nOps[0]).kind
-                    if isStandardScalarWidth(valKind) {
-                      if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
-                      run emitScaledRegOffStore(&mut em.*, function, nOps[0], idxOps[0], idxVal, ext, false)
-                      i = nextI + usize.ONE
-                      continue
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // 4. Fused 3-op (`Shl` / `ZExt` / `SExt`) + `Index` + `Load`/`Store { offset: 0 }`.
-        let next2I = nextActiveInst(function, insts, nextI, fusedNot, fusedCmp, fusedBitTest)
-        if next2I != usize.MAX && inst.result != none() && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
-          let next2Idx = insts[next2I]
-          let next2Inst = function.instruction(next2Idx)
-          if let Operation.Index = nextInst.operation {
-            if nextInst.result != none() && valSlotBase(&em.*, nextInst.result) == 0 && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(nextInst.result)] == usize.ONE {
-              let idxOps = function.operandsOf(nextIdx)
-              if idxOps[1] == inst.result && idxOps[0] != inst.result {
-                let mut memKind = Kind.unit()
-                let mut isStore = false
-                let mut storeVal = none()
-                let mut memOk = false
-                if let Operation.Load {offset, ..} = next2Inst.operation {
-                  let n2Ops = function.operandsOf(next2Idx)
-                  if offset == 0 && n2Ops[0] == nextInst.result && isStandardScalarWidth(next2Inst.kind) {
-                    memKind = next2Inst.kind
-                    memOk = true
-                  }
-                } else if let Operation.Store {offset, ..} = next2Inst.operation {
-                  let n2Ops = function.operandsOf(next2Idx)
-                  if offset == 0 && n2Ops[1] == nextInst.result && n2Ops[0] != nextInst.result && n2Ops[0] != inst.result {
-                    let vk = function.value(n2Ops[0]).kind
-                    if isStandardScalarWidth(vk) {
-                      memKind = vk
-                      isStore = true
-                      storeVal = n2Ops[0]
-                      memOk = true
-                    }
-                  }
-                }
-                if memOk {
-                  let wBytes = if memKind.isFloat() { memKind.bits / 8 } else { memKind.elementBytes() }
-                  let wantScale = log2MemWidth(wBytes)
-                  let mut matched = false
-                  let mut baseIdxVal = none()
-                  let mut extKind = ExtendKind.Uxtx
-                  let mut doScale = false
-                  if let Operation.Binary {operation: shOp} = inst.operation {
-                    let sOps = function.operandsOf(instIdx)
-                    if shOp == Binary.Shl && !inst.kind.isVector() && inst.kind.bits == 64 && function.isBits(sOps[1]) {
-                      let shAmt = function.constantOf(sOps[1]).low
-                      if shAmt == wantScale && wantScale > 0 {
-                        matched = true
-                        baseIdxVal = sOps[0]
-                        extKind = ExtendKind.Uxtx
-                        doScale = true
-                      }
-                    }
-                  } else if let Operation.Cast {operation: castOp} = inst.operation {
-                    let cOps = function.operandsOf(instIdx)
-                    let srcK = function.value(cOps[0]).kind
-                    if (castOp == Cast.ZExt || castOp == Cast.SExt) && !srcK.isVector() && srcK.bits == 32 && inst.kind.bits == 64 {
-                      matched = true
-                      baseIdxVal = cOps[0]
-                      extKind = if castOp == Cast.ZExt { ExtendKind.Uxtw } else { ExtendKind.Sxtw }
-                      doScale = false
-                    }
-                  }
-                  if matched && AArch64Encode.isValidRegOffExtend(extKind) {
-                    if next2Inst.place != 0 { run recordLocation(&mut em.*, next2Inst.place) }
-                    if isStore {
-                      run emitScaledRegOffStore(&mut em.*, function, storeVal, idxOps[0], baseIdxVal, extKind, doScale)
-                    } else {
-                      run emitScaledRegOffLoad(&mut em.*, function, idxOps[0], baseIdxVal, extKind, doScale, memKind, next2Inst.result)
-                    }
-                    i = next2I + usize.ONE
-                    continue
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // 5. Fused 4-op `Cast(SExt/ZExt, 32->64)` + `Shl(log2(w))` + `Index` + `Load`/`Store { offset: 0 }`
-        //    -> single `[base, wIdx, sxtw/uxtw #scale]` (directly eliminates `sxtw; lsl #3` in `dot_i64` & `matmul_f64`).
-        if next2I != usize.MAX && inst.result != none() && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
-          let next3I = nextActiveInst(function, insts, next2I, fusedNot, fusedCmp, fusedBitTest)
-          if next3I != usize.MAX && (!hasBswap || (skipSlice[next2I] == 0 && skipSlice[next3I] == 0 && bswapSlice[next3I] == none())) {
-            if let Operation.Cast {operation: castOp} = inst.operation {
-              let cOps = function.operandsOf(instIdx)
-              if (castOp == Cast.ZExt || castOp == Cast.SExt) && cOps.length >= usize.ONE && inst.kind.bits == 64 {
-                let srcK = function.value(cOps[0]).kind
-                if !srcK.isVector() && !srcK.isFloat() && srcK.bits == 32 {
-                  if let Operation.Binary {operation: Binary.Shl} = nextInst.operation {
-                    let sOps = function.operandsOf(nextIdx)
-                    if nextInst.result != none() && !nextInst.kind.isVector() && nextInst.kind.bits == 64
-                      && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(nextInst.result)] == usize.ONE
-                      && sOps.length >= 2 && sOps[0] == inst.result && function.isBits(sOps[1]) {
-                      let next2Idx = insts[next2I]
-                      let next2Inst = function.instruction(next2Idx)
-                      if let Operation.Index = next2Inst.operation {
-                        if next2Inst.result != none() && valSlotBase(&em.*, next2Inst.result) == 0
-                          && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(next2Inst.result)] == usize.ONE {
-                          let idxOps = function.operandsOf(next2Idx)
-                          if idxOps[1] == nextInst.result && idxOps[0] != nextInst.result && idxOps[0] != inst.result {
-                            let next3Idx = insts[next3I]
-                            let next3Inst = function.instruction(next3Idx)
-                            let shAmt = function.constantOf(sOps[1]).low
-                            let extKind = if castOp == Cast.ZExt { ExtendKind.Uxtw } else { ExtendKind.Sxtw }
-                            if let Operation.Load {offset, ..} = next3Inst.operation {
-                              let n3Ops = function.operandsOf(next3Idx)
-                              if offset == 0 && n3Ops[0] == next2Inst.result && isStandardScalarWidth(next3Inst.kind) {
-                                let wBytes = if next3Inst.kind.isFloat() { next3Inst.kind.bits / 8 } else { next3Inst.kind.elementBytes() }
-                                if shAmt == log2MemWidth(wBytes) && shAmt > 0 {
-                                  if next3Inst.place != 0 { run recordLocation(&mut em.*, next3Inst.place) }
-                                  run emitScaledRegOffLoad(&mut em.*, function, idxOps[0], cOps[0], extKind, true, next3Inst.kind, next3Inst.result)
-                                  i = next3I + usize.ONE
-                                  continue
-                                }
-                              }
-                            } else if let Operation.Store {offset, ..} = next3Inst.operation {
-                              let n3Ops = function.operandsOf(next3Idx)
-                              if offset == 0 && n3Ops[1] == next2Inst.result && n3Ops[0] != next2Inst.result && n3Ops[0] != nextInst.result && n3Ops[0] != inst.result {
-                                let vk = function.value(n3Ops[0]).kind
-                                if isStandardScalarWidth(vk) {
-                                  let wBytes = if vk.isFloat() { vk.bits / 8 } else { vk.elementBytes() }
-                                  if shAmt == log2MemWidth(wBytes) && shAmt > 0 {
-                                    if next3Inst.place != 0 { run recordLocation(&mut em.*, next3Inst.place) }
-                                    run emitScaledRegOffStore(&mut em.*, function, n3Ops[0], idxOps[0], cOps[0], extKind, true)
-                                    i = next3I + usize.ONE
-                                    continue
-                                  }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
       }
 
       if inst.place != 0 {
@@ -3013,19 +3251,14 @@ effect fn emitSignedExtLoad(
   return run storeGp(&mut em.*, result, dst)
 }
 
-effect fn emitFusedCompareSelect(
+effect fn emitCmpFlagsForSelect(
   em: &mut Emitter,
   function: &SsaFunction,
   pred: Predicate,
   cmpL: u64,
   cmpR: u64,
-  selKind: Kind,
-  yes: u64,
-  no: u64,
-  result: u64,
-) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+) -> u8 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let cmpKind = function.value(cmpL).kind
-  let mut cc = AArch64Encode.ccEq()
   if cmpKind.isFloat() {
     let doubleCmp = cmpKind.bits == 64
     let vL = run fpRegOrLoad(&mut em.*, function, cmpL, AArch64Frame.scratchVecPair0(), AArch64Frame.scratchGpVal())
@@ -3035,11 +3268,22 @@ effect fn emitFusedCompareSelect(
       let vR = run fpRegOrLoad(&mut em.*, function, cmpR, AArch64Frame.scratchVecPair1(), AArch64Frame.scratchGpCycle())
       run AArch64Encode.fcmp(&mut em.code, doubleCmp, vL, vR)
     }
-    cc = floatSinglePredCc(pred)
-  } else {
-    cc = run emitScalarIntCmpFlags(&mut em.*, function, pred, cmpL, cmpR)
+    return floatSinglePredCc(pred)
   }
+  return run emitScalarIntCmpFlags(&mut em.*, function, pred, cmpL, cmpR)
+}
 
+effect fn emitSelectWithCc(
+  em: &mut Emitter,
+  function: &SsaFunction,
+  selKind: Kind,
+  cc: u8,
+  yes: u64,
+  no: u64,
+  result: u64,
+  modKind: u8,
+  modSrc: u64,
+) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   if selKind.isFloat() {
     let doubleSel = selKind.bits == 64
     let vYes = run fpRegOrLoad(&mut em.*, function, yes, AArch64Frame.scratchVecMask(), AArch64Frame.scratchGpVal())
@@ -3050,15 +3294,50 @@ effect fn emitFusedCompareSelect(
   }
 
   let dst = dstRegOrScratch(&em.*, result, AArch64Frame.scratchGpVal())
+  if modKind != 0 {
+    // 1/2 = csinc (yes/no), 3/4 = csneg (yes/no), 5/6 = csinv (yes/no).
+    let wide64 = selKind.bits == 64
+    let isYesMod = (modKind & 1) == 1
+    let plainVal = if isYesMod { no } else { yes }
+    let useCc = if isYesMod { AArch64Encode.invertCc(cc) } else { cc }
+    let onTrueReg = if isConstantZeroBits(function, plainVal, selKind.bits) {
+      AArch64Encode.xzr()
+    } else {
+      run regOrLoad(&mut em.*, function, plainVal, AArch64Frame.scratchGpVal())
+    }
+    let onFalseReg = if isConstantZeroBits(function, modSrc, selKind.bits) {
+      AArch64Encode.xzr()
+    } else {
+      run regOrLoad(&mut em.*, function, modSrc, AArch64Frame.scratchGpCycle())
+    }
+    if modKind <= 2 {
+      run AArch64Encode.csinc(&mut em.code, wide64, dst, onTrueReg, onFalseReg, useCc)
+    } else if modKind <= 4 {
+      run AArch64Encode.csneg(&mut em.code, wide64, dst, onTrueReg, onFalseReg, useCc)
+    } else {
+      run AArch64Encode.csinv(&mut em.code, wide64, dst, onTrueReg, onFalseReg, useCc)
+    }
+    return run storeGp(&mut em.*, result, dst)
+  }
+
   if function.isBits(yes) && function.isBits(no) {
     let yv = maskBits(function.constantOf(yes).low, selKind.bits)
     let nv = maskBits(function.constantOf(no).low, selKind.bits)
+    let allOnes = maskBits(u64.MAX, selKind.bits)
     if yv == 1 && nv == 0 {
       run AArch64Encode.cset(&mut em.code, true, dst, cc)
       return run storeGp(&mut em.*, result, dst)
     }
     if yv == 0 && nv == 1 {
       run AArch64Encode.cset(&mut em.code, true, dst, AArch64Encode.invertCc(cc))
+      return run storeGp(&mut em.*, result, dst)
+    }
+    if (selKind.bits == 32 || selKind.bits == 64) && yv == allOnes && nv == 0 {
+      run AArch64Encode.csetm(&mut em.code, selKind.bits == 64, dst, cc)
+      return run storeGp(&mut em.*, result, dst)
+    }
+    if (selKind.bits == 32 || selKind.bits == 64) && yv == 0 && nv == allOnes {
+      run AArch64Encode.csetm(&mut em.code, selKind.bits == 64, dst, AArch64Encode.invertCc(cc))
       return run storeGp(&mut em.*, result, dst)
     }
   }
@@ -3236,7 +3515,9 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
       return run emitCompare(&mut em.*, function, predicate, ops[0], ops[1], inst.result)
     }
     Operation.Select => {
-      return run emitSelect(&mut em.*, function, inst.kind, ops[0], ops[1], ops[2], inst.result)
+      let modK = List<u8>.asSlice(&em.frame.selModKind)[instIdx]
+      let modS = List<u64>.asSlice(&em.frame.selModSrc)[instIdx]
+      return run emitSelect(&mut em.*, function, inst.kind, ops[0], ops[1], ops[2], inst.result, modK, modS)
     }
     Operation.Cast {operation} => {
       return run emitCast(&mut em.*, function, operation, inst.kind, ops[0], inst.result)
@@ -3285,10 +3566,10 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
       return run emitInlineAsm(&mut em.*, function, index, inst.kind, ops, inst.result)
     }
     Operation.Call {symbol, fixed, abi, ..} => {
-      return run emitCall(&mut em.*, function, symbol, false, fixed, abi, inst, ops)
+      return run emitCall(&mut em.*, function, symbol, false, fixed, abi, inst, ops, false)
     }
     Operation.CallIndirect {fixed, abi, ..} => {
-      return run emitCall(&mut em.*, function, usize.MAX, true, fixed, abi, inst, ops)
+      return run emitCall(&mut em.*, function, usize.MAX, true, fixed, abi, inst, ops, false)
     }
     Operation.AtomicLoad => {
       return run emitAtomicLoad(&mut em.*, function, inst.kind, ops[0], inst.result, inst.atomicOrdering)
@@ -4599,23 +4880,21 @@ effect fn emitI128CompareRegs(em: &mut Emitter, pred: Predicate) -> () ! OutOfMe
   return patchHere(&mut em.*, done)
 }
 
-effect fn emitSelect(em: &mut Emitter, function: &SsaFunction, kind: Kind, cond: u64, yes: u64, no: u64, result: u64) -> ()
-! Unsupported | OutOfMemoryError ? &mut Allocator {
+effect fn emitSelect(
+  em: &mut Emitter,
+  function: &SsaFunction,
+  kind: Kind,
+  cond: u64,
+  yes: u64,
+  no: u64,
+  result: u64,
+  modKind: u8,
+  modSrc: u64,
+) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   if kind.isVector() {
     return run emitVectorSelect(&mut em.*, function, kind, cond, yes, no, result)
   }
-  if kind.isFloat() {
-    let double = kind.bits == 64
-    let condReg = run regOrLoad(&mut em.*, function, cond, AArch64Frame.scratchGpVal())
-    let vYes = run fpRegOrLoad(&mut em.*, function, yes, AArch64Frame.scratchVecPair0(), AArch64Frame.scratchGpCycle())
-    let vNo = run fpRegOrLoad(&mut em.*, function, no, AArch64Frame.scratchVecPair1(), AArch64Frame.scratchGpAddr())
-    let dstV = dstFpOrScratch(&em.*, result, AArch64Frame.scratchVecTmp())
-    let ignored = run AArch64Encode.tryTstImm(&mut em.code, true, condReg, 1)
-    drop ignored
-    run AArch64Encode.fcsel(&mut em.code, double, dstV, vYes, vNo, AArch64Encode.ccNe())
-    return run storeFloat(&mut em.*, result, dstV, double)
-  }
-  if kind.bits > 64 {
+  if kind.bits > 64 && !kind.isFloat() {
     run loadGp(&mut em.*, function, cond, AArch64Encode.x4())
     run loadPair(&mut em.*, function, yes, AArch64Encode.x0(), AArch64Encode.x1())
     run loadPair(&mut em.*, function, no, AArch64Encode.x2(), AArch64Encode.x3())
@@ -4625,22 +4904,10 @@ effect fn emitSelect(em: &mut Emitter, function: &SsaFunction, kind: Kind, cond:
     run AArch64Encode.csel(&mut em.code, true, AArch64Encode.x1(), AArch64Encode.x1(), AArch64Encode.x3(), AArch64Encode.ccNe())
     return run storePair(&mut em.*, result, AArch64Encode.x0(), AArch64Encode.x1())
   }
-  let yesReg = if isConstantZeroBits(function, yes, kind.bits) {
-    AArch64Encode.xzr()
-  } else {
-    run regOrLoad(&mut em.*, function, yes, AArch64Frame.scratchGpVal())
-  }
-  let noReg = if isConstantZeroBits(function, no, kind.bits) {
-    AArch64Encode.xzr()
-  } else {
-    run regOrLoad(&mut em.*, function, no, AArch64Frame.scratchGpCycle())
-  }
   let condReg = run regOrLoad(&mut em.*, function, cond, AArch64Frame.scratchGpAddr())
-  let dst = dstRegOrScratch(&em.*, result, AArch64Frame.scratchGpVal())
   let ignored = run AArch64Encode.tryTstImm(&mut em.code, true, condReg, 1)
   drop ignored
-  run AArch64Encode.csel(&mut em.code, true, dst, yesReg, noReg, AArch64Encode.ccNe())
-  return run storeGp(&mut em.*, result, dst)
+  return run emitSelectWithCc(&mut em.*, function, kind, AArch64Encode.ccNe(), yes, no, result, modKind, modSrc)
 }
 
 // ---- Casts (All 12 Cast Operations) ----
@@ -5976,6 +6243,7 @@ effect fn emitCall(
   abiIdx: usize,
   inst: Instruction,
   ops: &[u64],
+  isTail: bool,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let argStart = if indirect { usize.ONE } else { usize.ZERO }
   let argCount = ops.length - argStart
@@ -6244,7 +6512,16 @@ effect fn emitCall(
     a = a + usize.ONE
   }
 
-  // Emit `bl` / `blr`.
+  // Emit tail call (`epilogue; b`/`br`) or normal call (`bl`/`blr`).
+  if isTail {
+    run emitEpilogueNoRet(&mut em.*)
+    if indirect {
+      return run AArch64Encode.br(&mut em.code, AArch64Encode.x9())
+    }
+    let sym = function.symbolName(symbolIdx)
+    let bAt = run AArch64Encode.b(&mut em.code)
+    return run addReloc(&mut em.*, bAt, RelocationKind.Branch26, sym, 0)
+  }
   if indirect {
     run AArch64Encode.blr(&mut em.code, AArch64Encode.x9())
   } else {
@@ -6377,6 +6654,7 @@ effect fn emitExit(
   fusedNot: usize,
   fusedCmp: usize,
   fusedBitTest: usize,
+  tailCallInst: usize,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   em.currentBlock = blockIdx
   let blk = function.block(blockIdx)
@@ -6582,16 +6860,28 @@ effect fn emitExit(
         run AArch64Encode.cmpImm(&mut em.code, true, idxReg, u64.wrappingToU16(span), false)
         let defaultBr = run emitBCond(&mut em.*, AArch64Encode.ccHs())
 
-        let mut tableBytes = run Bytes.zeroed(spanU * 4)
-        let tableOff = run addRodata16(&mut em.*, Bytes.asSlice(&tableBytes))
-        let pAt = run AArch64Encode.adrp(&mut em.code, tblReg)
-        let oAt = Bytes.length(&em.code)
-        run AArch64Encode.addImm(&mut em.code, true, tblReg, tblReg, 0, false)
-        run addLocalRodataReloc(&mut em.*, pAt, RelocationKind.LocalRodataPage21, tableOff)
-        run addLocalRodataReloc(&mut em.*, oAt, RelocationKind.LocalRodataPageOff12, tableOff)
-        run AArch64Encode.ldrRegOff(&mut em.code, 4, true, true, idxReg, tblReg, idxReg, ExtendKind.Uxtx, true)
-        run AArch64Encode.addReg(&mut em.code, true, tblReg, tblReg, idxReg, ShiftKind.Lsl, 0)
-        run AArch64Encode.br(&mut em.code, tblReg)
+        let hoistedOff = List<usize>.asSlice(&em.switchTableOffs)[blockIdx]
+        let hoistedReg = List<u8>.asSlice(&em.frame.switchTableReg)[blockIdx]
+        let tableOff = if hoistedOff != usize.MAX {
+          hoistedOff
+        } else {
+          let tableBytes = run Bytes.zeroed(spanU * 4)
+          run addRodata16(&mut em.*, Bytes.asSlice(&tableBytes))
+        }
+        if hoistedOff != usize.MAX && hoistedReg != AArch64Frame.regNone() {
+          run AArch64Encode.ldrRegOff(&mut em.code, 4, true, true, idxReg, hoistedReg, idxReg, ExtendKind.Uxtx, true)
+          run AArch64Encode.addReg(&mut em.code, true, tblReg, hoistedReg, idxReg, ShiftKind.Lsl, 0)
+          run AArch64Encode.br(&mut em.code, tblReg)
+        } else {
+          let pAt = run AArch64Encode.adrp(&mut em.code, tblReg)
+          let oAt = Bytes.length(&em.code)
+          run AArch64Encode.addImm(&mut em.code, true, tblReg, tblReg, 0, false)
+          run addLocalRodataReloc(&mut em.*, pAt, RelocationKind.LocalRodataPage21, tableOff)
+          run addLocalRodataReloc(&mut em.*, oAt, RelocationKind.LocalRodataPageOff12, tableOff)
+          run AArch64Encode.ldrRegOff(&mut em.code, 4, true, true, idxReg, tblReg, idxReg, ExtendKind.Uxtx, true)
+          run AArch64Encode.addReg(&mut em.code, true, tblReg, tblReg, idxReg, ShiftKind.Lsl, 0)
+          run AArch64Encode.br(&mut em.code, tblReg)
+        }
 
         patchHere(&mut em.*, defaultBr)
         let defaultStubOff = Bytes.length(&em.code)
@@ -6670,6 +6960,20 @@ effect fn emitExit(
       return ()
     }
     Exit.Return => {
+      if tailCallInst != usize.MAX {
+        let tcInst = function.instruction(tailCallInst)
+        if tcInst.place != 0 { run recordLocation(&mut em.*, tcInst.place) }
+        let tcOps = function.operandsOf(tailCallInst)
+        match tcInst.operation {
+          Operation.Call {symbol, fixed, abi, ..} => {
+            return run emitCall(&mut em.*, function, symbol, false, fixed, abi, tcInst, tcOps, true)
+          }
+          Operation.CallIndirect {fixed, abi, ..} => {
+            return run emitCall(&mut em.*, function, usize.MAX, true, fixed, abi, tcInst, tcOps, true)
+          }
+          _ => {}
+        }
+      }
       if blk.value != none() {
         run emitReturnValues(&mut em.*, function, blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue)
       }
