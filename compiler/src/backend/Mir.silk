@@ -66,6 +66,7 @@ import semantic.TypedBody {
   NodeId as BodyNodeId,
   NodeKind as BodyNodeKind,
   Origin,
+  ReceiverPass as BodyReceiverPass,
   TypedBody,
  AggregateData, CallableCallData, CallableData, DirectCallData, ForeignCallData, InterfaceCallData, StagedCallableData}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
@@ -1375,6 +1376,8 @@ struct Builder {
   // Whether the profile's `safety` is `unchecked`: integer `+`, `-`, `*` and negation wrap
   // instead of trapping on overflow (PROFILE-012).
   wrapping: bool,
+  // The `+` nodes a counted loop proves cannot overflow (`boundedSteps`), which lower unchecked.
+  boundedSteps: List<usize>,
   // The remaining children of each partial consuming site, keyed by body node.
   remainders: List<Remainder>,
   // Which typed-body locals and node values need cleanup, answered by semantic analysis.
@@ -5816,6 +5819,18 @@ effect fn expression(builder: &mut Builder, body: &Shared<TypedBody>, hir: &Modu
       return Operand.Copy {place: place(output)}
     }
     View.Infix {operation, left, right, ty, origin} => {
+      if operation == InfixOperator.Add && listHas(&builder.boundedSteps, id.index) {
+        let lhs = run expression(&mut builder.*, body, hir, left)
+        let rhs = run expression(&mut builder.*, body, hir, right)
+        let output = run temporary(&mut builder.*, &ty, origin)
+        run assign(
+          &mut builder.*,
+          place(output),
+          Rvalue.ScalarBinary {operation: ScalarBinary.WrappingAdd, left: move lhs, right: move rhs},
+          origin,
+        )
+        return Operand.Copy {place: place(output)}
+      }
       if operation == InfixOperator.And || operation == InfixOperator.Or {
         return run shortCircuit(&mut builder.*, body, hir, operation, left, right, &ty, origin)
       }
@@ -7801,6 +7816,349 @@ fn takeStorage(builder: &mut Builder, node: BodyNodeId) -> Option<StoragePlan> {
   return Option<StoragePlan>.none()
 }
 
+// Bounded steps (#3440). A loop `while i < limit { ... i = i + 1 }` that counts with `c = c + 1`
+// keeps `c <= i` when `c` starts at 0, so neither `+ 1` can overflow: `i < limit` holds at each
+// increment, so `i + 1` fits `i`'s type, and `c + 1 <= i + 1` fits a type at least as wide. The
+// overflow checks of those two additions cannot fire, and they keep a loop from vectorizing.
+//
+// The proof reads the typed body's shape and accepts only what it can see whole:
+// - the loop is not inside another loop, and the function has no `continue`;
+// - the condition is `i < limit` with `i` an unsigned local;
+// - `i` is assigned once in the whole function, by `i = i + 1` as a statement of the loop body;
+// - `c` is bound once, to the literal 0, outside every loop, and assigned once in the whole
+//   function, by `c = c + 1` inside the loop body and not inside a loop nested in it;
+// - `c` is unsigned and at least as wide as `i`;
+// - neither is borrowed or assigned through a place anywhere in the function.
+// Each `+ 1` it proves is returned by the index of its `+` node.
+
+// One node's kind and the operands the proof reads.
+struct StepShape {
+  kind: usize,
+  local: usize,
+  first: usize,
+  second: usize,
+  third: usize,
+}
+
+impl Copy for StepShape {}
+
+const SHAPE_OTHER: usize = 0
+const SHAPE_LOCAL: usize = 1
+const SHAPE_BORROW: usize = 2
+const SHAPE_ASSIGN: usize = 3
+const SHAPE_BIND: usize = 4
+const SHAPE_WHILE: usize = 5
+const SHAPE_CONTINUE: usize = 6
+const SHAPE_BLOCK: usize = 7
+const SHAPE_BRANCH: usize = 8
+const SHAPE_ADD: usize = 9
+const SHAPE_LESS: usize = 10
+const SHAPE_INTEGER: usize = 11
+const SHAPE_PLACE_ASSIGN: usize = 12
+const SHAPE_CALLABLE: usize = 13
+
+fn shapeOf(kind: usize, local: usize, first: usize, second: usize, third: usize) -> StepShape {
+  return StepShape {kind: kind, local: local, first: first, second: second, third: third}
+}
+
+fn stepShape(body: &Shared<TypedBody>, index: usize) -> StepShape {
+  return Shared<TypedBody>.with<StepShape>(body, |value: &TypedBody| -> StepShape {
+    let none = usize.MAX
+    let nodes = TypedBody.nodeSlice(value)
+    return match &nodes[index].kind {
+      BodyNodeKind.Expression {form, ..} => match &form {
+        BodyExpression.Local {local} => shapeOf(SHAPE_LOCAL, local.index, none, none, none)
+        BodyExpression.Borrow {value: borrowed, ..} => shapeOf(SHAPE_BORROW, none, borrowed.index, none, none)
+        BodyExpression.Integer {literal} => shapeOf(SHAPE_INTEGER, none, literal, none, none)
+        BodyExpression.ConcreteInfix {operator, left, right} => shapeOf(infixShape(operator), none, left.index, right.index, none)
+        BodyExpression.Callable {..} => shapeOf(SHAPE_CALLABLE, none, none, none, none)
+        // A `&mut self` receiver is lent without a written borrow.
+        BodyExpression.DirectCall {data: _bx} => receiverShape(&_bx.get().receiverPass, &_bx.get().arguments)
+        BodyExpression.InterfaceCall {data: _bx} => receiverShape(&_bx.get().receiverPass, &_bx.get().arguments)
+        _ => shapeOf(SHAPE_OTHER, none, none, none, none)
+      }
+      BodyNodeKind.Assignment {local, value: assigned} => shapeOf(SHAPE_ASSIGN, local.index, assigned.index, none, none)
+      // A whole mutable local is replaced through a place whose target is the local itself.
+      BodyNodeKind.PlaceAssignment {target, value: assigned} => match &nodes[target.index].kind {
+        BodyNodeKind.Expression {form: BodyExpression.Local {local}, ..} => shapeOf(SHAPE_ASSIGN, local.index, assigned.index, none, none)
+        _ => shapeOf(SHAPE_PLACE_ASSIGN, none, target.index, none, none)
+      }
+      BodyNodeKind.MutableBinding {local, initializer} => shapeOf(SHAPE_BIND, local.index, initializer.index, none, none)
+      BodyNodeKind.LocalBinding {local, initializer} => shapeOf(SHAPE_BIND, local.index, initializer.index, none, none)
+      BodyNodeKind.While {condition, body: looped} => shapeOf(SHAPE_WHILE, none, condition.index, looped.index, none)
+      BodyNodeKind.Continue => shapeOf(SHAPE_CONTINUE, none, none, none, none)
+      BodyNodeKind.Block {statements, ..} => shapeOf(SHAPE_BLOCK, none, List<BodyNodeId>.length(&statements), none, none)
+      BodyNodeKind.Branch {thenBranch, elseBranch, condition, ..} => match &elseBranch {
+        Option<BodyNodeId>.Some {value: taken} => shapeOf(SHAPE_BRANCH, none, condition.index, thenBranch.index, taken.index)
+        Option<BodyNodeId>.None => shapeOf(SHAPE_BRANCH, none, condition.index, thenBranch.index, none)
+      }
+      _ => shapeOf(SHAPE_OTHER, none, none, none, none)
+    }
+  })
+}
+
+fn receiverShape(pass: &Option<BodyReceiverPass>, arguments: &List<BodyNodeId>) -> StepShape {
+  let none = usize.MAX
+  if let Option<BodyReceiverPass>.Some {value: BodyReceiverPass.Mutable} = &pass.* {
+    if List<BodyNodeId>.length(arguments) != usize.ZERO {
+      return shapeOf(SHAPE_BORROW, none, List<BodyNodeId>.get(arguments, usize.ZERO).index, none, none)
+    }
+  }
+  return shapeOf(SHAPE_OTHER, none, none, none, none)
+}
+
+fn infixShape(operator: InfixOperator) -> usize {
+  if operator == InfixOperator.Add { return SHAPE_ADD }
+  if operator == InfixOperator.LessThan { return SHAPE_LESS }
+  return SHAPE_OTHER
+}
+
+// The bits of an unsigned local's type, or 0 for any other type. `usize` counts as 64 bits on the
+// side that must be narrower (`wide`) and as 32 on the side that must be wider, so the comparison
+// holds on every target.
+fn unsignedBits(body: &Shared<TypedBody>, local: usize, wide: bool) -> usize {
+  return Shared<TypedBody>.with<usize>(body, |value: &TypedBody| -> usize {
+    let locals = TypedBody.localSlice(value)
+    if local >= locals.length { return usize.ZERO }
+    return Interned<Type>.with<usize>(&locals[local].ty, |ty: &Type| -> usize {
+      if let Type.Primitive {name} = &ty.* {
+        let text = Bytes.asSlice(&name)
+        if text.length == 5 && text[usize.ZERO] == 117 && text[usize.ONE] == 115 {
+          if wide { return 64 }
+          return 32
+        }
+        if text.length >= 2 && text[usize.ZERO] == 117 {
+          let mut bits = usize.ZERO
+          let mut at = usize.ONE
+          while at < text.length {
+            if text[at] < 48 || text[at] > 57 { return usize.ZERO }
+            bits = bits * 10 + u8.toUsize(text[at] - 48)
+            at = at + usize.ONE
+          }
+          return bits
+        }
+      }
+      return usize.ZERO
+    })
+  })
+}
+
+// Whether node `index` is the literal `expected`, written without a sign.
+fn literalIs(body: &Shared<TypedBody>, hir: &Module, anchor: &Anchor, index: usize, expected: u64) -> bool {
+  let shape = stepShape(body, index)
+  if shape.kind != SHAPE_INTEGER { return false }
+  return match Module.node(hir, Anchor.hir(anchor, shape.first)) {
+    HirNode.IntegerLiteral {sign, magnitude, ..} => sign != Sign.Negative && parseDecimalMagnitude(Module.text(hir, magnitude)) == expected
+    _ => false
+  }
+}
+
+// Whether node `index` reads local `local`.
+fn readsLocal(body: &Shared<TypedBody>, index: usize, local: usize) -> bool {
+  let shape = stepShape(body, index)
+  return shape.kind == SHAPE_LOCAL && shape.local == local
+}
+
+// The `+` node of `local = local + 1` when node `index` is that assignment, else `usize.MAX`.
+fn unitStep(body: &Shared<TypedBody>, hir: &Module, anchor: &Anchor, index: usize, local: usize) -> usize {
+  let shape = stepShape(body, index)
+  if shape.kind != SHAPE_ASSIGN || shape.local != local { return usize.MAX }
+  let sum = stepShape(body, shape.first)
+  if sum.kind != SHAPE_ADD || !readsLocal(body, sum.first, local) || !literalIs(body, hir, anchor, sum.second, 1) {
+    return usize.MAX
+  }
+  return shape.first
+}
+
+// A statement the structural walk reached, with the number of loops around it.
+struct Reached {
+  node: usize,
+  loops: usize,
+}
+
+impl Copy for Reached {}
+
+// Collects the statements reachable from `root` through blocks and `if` arms, each with the number
+// of loops around it; a loop's own body counts one more. Expressions are not entered: a statement
+// the walk does not reach makes the proof give up.
+effect fn reachStatements(body: &Shared<TypedBody>, root: usize, output: &mut List<Reached>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut pending = List<Reached>.make()
+  run pending.append(Reached {node: root, loops: usize.ZERO})
+  while List<Reached>.length(&pending) != usize.ZERO {
+    let next = match move List<Reached>.pop(&mut pending) {
+      Option<Reached>.Some {value} => value
+      Option<Reached>.None => Reached {node: root, loops: usize.ZERO}
+    }
+    run output.append(next)
+    let shape = stepShape(body, next.node)
+    if shape.kind == SHAPE_BLOCK {
+      let mut at = usize.ZERO
+      while at < shape.first {
+        if let Option<BodyNodeId>.Some {value: child} = move childAt(body, BodyNodeId {index: next.node}, at) {
+          run pending.append(Reached {node: child.index, loops: next.loops})
+        }
+        at = at + usize.ONE
+      }
+    } else if shape.kind == SHAPE_BRANCH {
+      run pending.append(Reached {node: shape.second, loops: next.loops})
+      if shape.third != usize.MAX { run pending.append(Reached {node: shape.third, loops: next.loops}) }
+    } else if shape.kind == SHAPE_WHILE {
+      run pending.append(Reached {node: shape.second, loops: next.loops + usize.ONE})
+    }
+  }
+  return ()
+}
+
+effect fn boundedSteps(body: &Shared<TypedBody>, hir: &Module, anchor: &Anchor) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  let mut proven = List<usize>.make()
+  let count = Shared<TypedBody>.with<usize>(body, |value: &TypedBody| -> usize { return TypedBody.nodeSlice(value).length })
+  // A cheap first pass gives up at once on a body with `continue`, a closure (which can step a
+  // captured counter where this walk cannot see it) or fewer than two assignments.
+  let mut assignments = usize.ZERO
+  let mut at = usize.ZERO
+  while at < count {
+    let shape = stepShape(body, at)
+    if shape.kind == SHAPE_CONTINUE || shape.kind == SHAPE_CALLABLE { return move proven }
+    if shape.kind == SHAPE_ASSIGN { assignments = assignments + usize.ONE }
+    at = at + usize.ONE
+  }
+  if assignments < 2 { return move proven }
+  let mut reached = List<Reached>.make()
+  run reachStatements(body, bodyRoot(body).index, &mut reached)
+  let places = List<Reached>.asSlice(&reached)
+  let mut candidate = usize.ZERO
+  while candidate < places.length {
+    let header = places[candidate]
+    candidate = candidate + usize.ONE
+    let shape = stepShape(body, header.node)
+    if shape.kind != SHAPE_WHILE || header.loops != usize.ZERO { continue }
+    let test = stepShape(body, shape.first)
+    if test.kind != SHAPE_LESS { continue }
+    let index = stepShape(body, test.first)
+    if index.kind != SHAPE_LOCAL { continue }
+    let indexBits = unsignedBits(body, index.local, true)
+    if indexBits == usize.ZERO || borrowedOrPlaced(body, count, index.local) { continue }
+    let mut inner = List<Reached>.make()
+    run reachStatements(body, shape.second, &mut inner)
+    let looped = List<Reached>.asSlice(&inner)
+    let statements = stepShape(body, shape.second)
+    if statements.kind != SHAPE_BLOCK { continue }
+    let mut indexStep = usize.MAX
+    at = usize.ZERO
+    while at < looped.length {
+      let found = unitStep(body, hir, anchor, looped[at].node, index.local)
+      if found != usize.MAX && looped[at].loops == usize.ZERO && directChild(body, shape.second, statements.first, looped[at].node) {
+        indexStep = found
+      }
+      at = at + usize.ONE
+    }
+    if indexStep == usize.MAX || !onlyAssignment(body, count, index.local, indexStep) { continue }
+    run proven.append(indexStep)
+    // Every other local stepped by one in this loop, outside loops nested in it, is a counter.
+    at = usize.ZERO
+    while at < looped.length {
+      let assigned = stepShape(body, looped[at].node)
+      if assigned.kind == SHAPE_ASSIGN && assigned.local != index.local && looped[at].loops == usize.ZERO {
+        let counter = assigned.local
+        let step = unitStep(body, hir, anchor, looped[at].node, counter)
+        if step != usize.MAX
+          && unsignedBits(body, counter, false) >= indexBits
+          && onlyAssignment(body, count, counter, step)
+          && startsAtZeroOutsideLoops(body, hir, anchor, count, counter, places)
+          && !borrowedOrPlaced(body, count, counter) {
+          run proven.append(step)
+        }
+      }
+      at = at + usize.ONE
+    }
+  }
+  return move proven
+}
+
+// Whether `values` holds `wanted`.
+fn listHas(values: &List<usize>, wanted: usize) -> bool {
+  let mut at = usize.ZERO
+  while at < List<usize>.length(values) {
+    if List<usize>.get(values, at) == wanted { return true }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Whether `node` is one of the `count` statements of the block `block`.
+fn directChild(body: &Shared<TypedBody>, block: usize, count: usize, node: usize) -> bool {
+  let mut at = usize.ZERO
+  while at < count {
+    if let Option<BodyNodeId>.Some {value: child} = move childAt(body, BodyNodeId {index: block}, at) {
+      if child.index == node { return true }
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Whether the one assignment to `local` in the whole body is the unit step whose `+` node is `step`.
+fn onlyAssignment(body: &Shared<TypedBody>, count: usize, local: usize, step: usize) -> bool {
+  let mut assignments = usize.ZERO
+  let mut at = usize.ZERO
+  while at < count {
+    let shape = stepShape(body, at)
+    if shape.kind == SHAPE_ASSIGN && shape.local == local {
+      assignments = assignments + usize.ONE
+      if shape.first != step { return false }
+    }
+    at = at + usize.ONE
+  }
+  return assignments == usize.ONE
+}
+
+// Whether `local` is bound once, to the literal 0, by a statement the walk reached outside every
+// loop.
+fn startsAtZeroOutsideLoops(body: &Shared<TypedBody>, hir: &Module, anchor: &Anchor, count: usize, local: usize, places: &[Reached]) -> bool {
+  let mut bindings = usize.ZERO
+  let mut at = usize.ZERO
+  while at < count {
+    let shape = stepShape(body, at)
+    if shape.kind == SHAPE_BIND && shape.local == local {
+      bindings = bindings + usize.ONE
+      if !literalIs(body, hir, anchor, shape.first, 0) { return false }
+      let mut seen = false
+      let mut walked = usize.ZERO
+      while walked < places.length {
+        if places[walked].node == at && places[walked].loops == usize.ZERO { seen = true }
+        walked = walked + usize.ONE
+      }
+      if !seen { return false }
+    }
+    at = at + usize.ONE
+  }
+  return bindings == usize.ONE
+}
+
+// Whether any node borrows `local` or assigns through a place rooted at it.
+fn borrowedOrPlaced(body: &Shared<TypedBody>, count: usize, local: usize) -> bool {
+  let mut at = usize.ZERO
+  while at < count {
+    let shape = stepShape(body, at)
+    if (shape.kind == SHAPE_BORROW || shape.kind == SHAPE_PLACE_ASSIGN) && rootedAt(body, shape.first, local) {
+      return true
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+// Whether node `index` reads `local`, or a field or element of it.
+fn rootedAt(body: &Shared<TypedBody>, index: usize, local: usize) -> bool {
+  let mut link = placeLink(body, BodyNodeId {index: index})
+  let mut node = index
+  while link.parent != usize.MAX {
+    node = link.parent
+    link = placeLink(body, BodyNodeId {index: node})
+  }
+  return readsLocal(body, node, local)
+}
+
 // An integer scalar, whose `+`, `-`, `*` and negation wrap in an `unchecked` build (PROFILE-012).
 fn wrappableInteger(value: &Type) -> bool {
   if let Type.Primitive {name} = &value.* {
@@ -8562,7 +8920,7 @@ effect fn helperBuilder(creator: &Builder, key: InstanceKey, result: &Interned<T
     failure: usize.MAX, plans: List<NodePlan>.make(), storage: List<StoragePlan>.make(), carriers: List<CarrierPlan>.make(),
     providers: List<usize>.make(), diagnostics: move diagnostics, sites: Option<SiteText>.none(), named: List<ModuleId>.make(), anchor: Anchor.copy(&creator.anchor),
     witnessIntrinsics: List<WitnessIntrinsic>.make(), helpers: List<MirFunction>.make(),
-    exits: List<ExitStep>.make(), left: List<LeftExit>.make(), forwards: List<ForwardBlock>.make(), forward: usize.MAX, forwardSite: usize.MAX, slots: 0, caught: List<CaughtSlot>.make(), shareCaught: creator.shareCaught, wrapping: creator.wrapping, suspending: Option<List<InstanceKey>>.none(),
+    exits: List<ExitStep>.make(), left: List<LeftExit>.make(), forwards: List<ForwardBlock>.make(), forward: usize.MAX, forwardSite: usize.MAX, slots: 0, caught: List<CaughtSlot>.make(), shareCaught: creator.shareCaught, wrapping: creator.wrapping, boundedSteps: List<usize>.make(), suspending: Option<List<InstanceKey>>.none(),
     cancelEveryCall: cancellable,
     held: List<HeldFailure>.make(),
     cancelScopes: List<CancelScope>.make(),
@@ -12651,6 +13009,7 @@ impl MirFunction {
       caught: List<CaughtSlot>.make(),
       shareCaught: unoptimized,
       wrapping: wrapping,
+      boundedSteps: run boundedSteps(body, hir, anchor),
       remainders: move remainders,
       needs: move needs,
       failure: failureLocal,
