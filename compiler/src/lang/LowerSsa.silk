@@ -483,6 +483,61 @@ fn isLocallyDefinedFunc(symIdent: u32, unitDecls: &[TypedDecl]) -> bool {
   return false
 }
 
+/// Returns `true` if `ex` has a pointer, array, `nullptr_t`, or null-pointer-constant type
+/// suitable as a `dst`/`src` argument to `memcpy`/`memset`/`memmove`.
+fn isPointerLikeArg(ex: TypedExpr, types: &TypeArena) -> bool {
+  let uq = types.unqualified(ex.ty)
+  if types.isPointer(uq) || types.isNullPtrT(uq) || ex.isNullPtrConst {
+    return true
+  }
+  return types.node(uq).kind == TypeKind.Array
+}
+
+/// Extracts a pure compile-time integer constant expression value in `[0, maxVal]` (guaranteed
+/// side-effect-free via `ex.isIntConstExpr`). Rejects negative signed values and values > `maxVal`.
+fn constSmallSizeArg(ex: TypedExpr, session: &DeclSession, maxVal: u64) -> Option<u64> {
+  if !ex.isIntConstExpr || ex.constValIdx == NO_CONST {
+    return Option<u64>.none()
+  }
+  if !session.types.isInteger(ex.ty) {
+    return Option<u64>.none()
+  }
+  return match &session.getConstVal(ex.constValIdx).* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+      let lo = if isSigned { signedVal.lo } else { unsignedVal.lo }
+      let hi = if isSigned { signedVal.hi } else { unsignedVal.hi }
+      if hi == 0 && lo <= maxVal {
+        Option<u64>.some(lo)
+      } else {
+        Option<u64>.none()
+      }
+    }
+    _ => Option<u64>.none()
+  }
+}
+
+/// Fallback constant-size check on an already-lowered SSA integer value (for `lowerBuiltinCall`).
+/// Because `maxVal <= 64 < 128`, any `8..=64`-bit integer constant with `high == 0 && low <= maxVal`
+/// is non-negative in both signed and unsigned two's complement.
+fn constSsaSmallSize(f: &SsaFunction, val: u64, ty: TypeId, types: &TypeArena, maxVal: u64) -> Option<u64> {
+  if val == none() || !types.isInteger(ty) || !f.isBits(val) {
+    return Option<u64>.none()
+  }
+  let k = f.kindOf(val)
+  if !k.isInteger() || k.isVector() || k.bits < 8 || k.bits > 64 {
+    return Option<u64>.none()
+  }
+  let c = f.constantOf(val)
+  if c.high == 0 && c.low <= maxVal {
+    return Option<u64>.some(c.low)
+  }
+  return Option<u64>.none()
+}
+
+fn isScalarMemmoveSize(n: u64) -> bool {
+  return n == 0 || n == 1 || n == 2 || n == 4 || n == 8
+}
+
 /// Returns `true` if `symIdent` names a `returns_twice` function (`setjmp`/`_setjmp`/`sigsetjmp`/
 /// `__sigsetjmp` or a declaration carrying `__attribute__((returns_twice))`, `HDR-12`).
 fn isReturnsTwiceTarget(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) -> bool {
@@ -3717,6 +3772,74 @@ impl SsaLowerer {
     return resParam
   }
 
+  /// Emits inline SSA for constant-size `memcpy` (`memKind == 0`, `0 <= sizeBytes <= 64`),
+  /// `memset` (`memKind == 1`, `0 <= sizeBytes <= 64`), or `memmove` (`memKind == 2`,
+  /// `sizeBytes in {0, 1, 2, 4, 8}`). Callers have already evaluated `(dstRaw, arg1Raw)` once.
+  effect fn emitConstMemIntrinsic(
+    self: &mut Self,
+    memKind: u8,
+    dstRaw: u64,
+    dstTy: TypeId,
+    arg1Raw: u64,
+    arg1Ty: TypeId,
+    retTy: TypeId,
+    sizeBytes: u64,
+    types: &TypeArena,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let dstAddr = if dstRaw == none() {
+      run self.f.null()
+    } else {
+      run SsaLowerer.convertValue(&mut self.*, dstRaw, dstTy, retTy, types)
+    }
+    if sizeBytes == 0 || !self.f.isOpen() {
+      return dstAddr
+    }
+    if memKind == 0 {
+      // `memcpy(dst, src, N)` (`1 <= N <= 64`): emit `CopyBytes` so `SsaMemory.expandCopies`
+      // + `SsaPromotion` lower `memcpy(&v, p, 4)` into a single unaligned scalar `Load`.
+      let srcAddr = if arg1Raw == none() {
+        run self.f.null()
+      } else {
+        run SsaLowerer.convertValue(&mut self.*, arg1Raw, arg1Ty, retTy, types)
+      }
+      run self.f.copyBytes(dstAddr, srcAddr, sizeBytes)
+      return dstAddr
+    }
+    if memKind == 1 {
+      // `memset(dst, val, N)` (`1 <= N <= 64`): constant byte -> `Operation.Fill`; dynamic byte
+      // -> `Store(i8)` (`N == 1`) or `Operation.FillCounted` (`2 <= N <= 64`).
+      if arg1Raw != none() && self.f.isBits(arg1Raw) {
+        let fillByte = u64.wrappingToU8(self.f.constantOf(arg1Raw).low)
+        run self.f.fill(dstAddr, fillByte, sizeBytes)
+      } else {
+        let byte8 = if arg1Raw == none() {
+          run self.f.integer(8, 0)
+        } else {
+          run SsaLowerer.convertValue(&mut self.*, arg1Raw, arg1Ty, types.scalar(ScalarKind.UnsignedChar), types)
+        }
+        if sizeBytes == 1 {
+          run self.f.store(byte8, dstAddr, 0, usize.ONE)
+        } else {
+          let cntV = run self.f.word(sizeBytes)
+          run self.f.fillCounted(dstAddr, byte8, cntV)
+        }
+      }
+      return dstAddr
+    }
+    // `memmove(dst, src, N)` (`N in {1, 2, 4, 8}`): load all bytes before storing so arbitrary
+    // overlapping `src`/`dst` regions are 100% overlap-safe.
+    let srcAddr = if arg1Raw == none() {
+      run self.f.null()
+    } else {
+      run SsaLowerer.convertValue(&mut self.*, arg1Raw, arg1Ty, retTy, types)
+    }
+    let loadVal = run self.f.load(Kind.integer(u64.toUsize(sizeBytes) * 8), srcAddr, 0, usize.ONE)
+    run self.f.store(loadVal, dstAddr, 0, usize.ONE)
+    return dstAddr
+  }
+
   /// Lowers a direct or indirect C function call with full `backend.CAbiClassifier` marshalling
   /// (`sret`, coerced register structs/HFAs, `byval`/indirect structs, narrow extensions, and
   /// variadic default argument promotions!).
@@ -3775,6 +3898,62 @@ impl SsaLowerer {
           let argRaw = run SsaLowerer.lowerExpr(&mut self.*, argId, body, unitDecls, session, embedPool, idents)
           let argConv = run SsaLowerer.convertValue(&mut self.*, argRaw, argEx.ty, uqRet, &session.types)
           return run self.f.squareRoot(argConv)
+        }
+      }
+    }
+    // Lower direct calls to standard `memcpy` / `memset` (`0 <= N <= 64`) and `memmove`
+    // (`N in {0, 1, 2, 4, 8}`) with compile-time constant size directly to SSA `CopyBytes` /
+    // `Fill` / `FillCounted` / scalar `Load`+`Store`, eliminating libc calls and enabling
+    // `SsaMemory.expandCopies` + `SsaPromotion` to promote `memcpy(&v, p, 4)` to a single load.
+    if isDirect && u32.toUsize(ex.extra) == 3 && session.types.isPointer(retTy)
+      && fnNode.kind == TypeKind.Function && !isVariadic
+      && (fixedParamCount == usize.ZERO || fixedParamCount == 3) {
+      let symBytes = Bytes.asSlice(&directSym)
+      let memKind: u8 = if sameBytesSsa(symBytes, b"memcpy") {
+        0
+      } else if sameBytesSsa(symBytes, b"memset") {
+        1
+      } else if sameBytesSsa(symBytes, b"memmove") {
+        2
+      } else {
+        255
+      }
+      if memKind != 255 && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls) {
+        let aStart = u32.toUsize(ex.rhs)
+        let cArgs = List<u32>.asSlice(&body.typed.callArgs)
+        if aStart + 3 <= cArgs.length {
+          let a0Id = cArgs[aStart]
+          let a1Id = cArgs[aStart + usize.ONE]
+          let a2Id = cArgs[aStart + 2]
+          let a0Ex = body.typed.getExpr(a0Id)
+          let a1Ex = body.typed.getExpr(a1Id)
+          let a2Ex = body.typed.getExpr(a2Id)
+          let arg0Ok = isPointerLikeArg(a0Ex, &session.types)
+          let arg1Ok = if memKind == 1 {
+            session.types.isInteger(a1Ex.ty) && !isWideBitIntCType(&session.types, a1Ex.ty)
+          } else {
+            isPointerLikeArg(a1Ex, &session.types)
+          }
+          let maxSize: u64 = if memKind == 2 { 8 } else { 64 }
+          if arg0Ok && arg1Ok {
+            if let Option<u64>.Some { value: szBytes } = constSmallSizeArg(a2Ex, session, maxSize) {
+              if memKind != 2 || isScalarMemmoveSize(szBytes) {
+                let dstRaw = run SsaLowerer.lowerExpr(&mut self.*, a0Id, body, unitDecls, session, embedPool, idents)
+                let arg1Raw = run SsaLowerer.lowerExpr(&mut self.*, a1Id, body, unitDecls, session, embedPool, idents)
+                return run SsaLowerer.emitConstMemIntrinsic(
+                  &mut self.*,
+                  memKind,
+                  dstRaw,
+                  a0Ex.ty,
+                  arg1Raw,
+                  a1Ex.ty,
+                  retTy,
+                  szBytes,
+                  &session.types,
+                )
+              }
+            }
+          }
         }
       }
     }
@@ -5809,6 +5988,49 @@ impl SsaLowerer {
       BuiltinKind.Memcpy | BuiltinKind.Memmove | BuiltinKind.Memset | BuiltinKind.Memcmp
       | BuiltinKind.Strlen | BuiltinKind.Strcmp | BuiltinKind.Strcpy | BuiltinKind.Strncpy
       | BuiltinKind.Strcat | BuiltinKind.Strncat => {
+        if (ex.builtinKind == BuiltinKind.Memcpy || ex.builtinKind == BuiltinKind.Memset
+          || ex.builtinKind == BuiltinKind.Memmove)
+          && vSlice.length >= 3 && argStart + 3 <= callArgs.length
+          && session.types.isPointer(ex.ty) {
+          let memKind: u8 = if ex.builtinKind == BuiltinKind.Memcpy {
+            0
+          } else if ex.builtinKind == BuiltinKind.Memset {
+            1
+          } else {
+            2
+          }
+          let a0Ex = body.typed.getExpr(callArgs[argStart])
+          let a1Ex = body.typed.getExpr(callArgs[argStart + usize.ONE])
+          let a2Ex = body.typed.getExpr(callArgs[argStart + 2])
+          let arg0Ok = isPointerLikeArg(a0Ex, &session.types)
+          let arg1Ok = if memKind == 1 {
+            session.types.isInteger(tSlice[1]) && !isWideBitIntCType(&session.types, tSlice[1])
+          } else {
+            isPointerLikeArg(a1Ex, &session.types)
+          }
+          let maxSize: u64 = if memKind == 2 { 8 } else { 64 }
+          if arg0Ok && arg1Ok {
+            let szOpt = match constSmallSizeArg(a2Ex, session, maxSize) {
+              Option<u64>.Some { value } => Option<u64>.some(value)
+              Option<u64>.None => constSsaSmallSize(&self.f, vSlice[2], tSlice[2], &session.types, maxSize)
+            }
+            if let Option<u64>.Some { value: szBytes } = szOpt {
+              if memKind != 2 || isScalarMemmoveSize(szBytes) {
+                return run SsaLowerer.emitConstMemIntrinsic(
+                  &mut self.*,
+                  memKind,
+                  vSlice[0],
+                  tSlice[0],
+                  vSlice[1],
+                  tSlice[1],
+                  ex.ty,
+                  szBytes,
+                  &session.types,
+                )
+              }
+            }
+          }
+        }
         let sym = match ex.builtinKind {
           BuiltinKind.Memcpy => b"memcpy"
           BuiltinKind.Memmove => b"memmove"
