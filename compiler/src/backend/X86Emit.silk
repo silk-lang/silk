@@ -105,6 +105,7 @@ struct LatchInPlace {
   imm: i32,
   is64: bool,
   branchSide: u8,
+  selfLoopPreInc: bool,
 }
 
 impl Copy for LatchInPlace {}
@@ -121,6 +122,7 @@ struct Emitter {
   rodataF32Offs: List<usize>,
   rodataJumps: List<RodataJumpEntry>,
   hoistedSwitchDispAt: usize,
+  firstEpilogueOff: usize,
   jumpRefs: List<JumpEntryRef>,
   locations: List<u64>,
   blockOffsets: List<usize>,
@@ -204,6 +206,7 @@ pub effect fn emitWithSlots(
     rodataF32Offs: List<usize>.make(),
     rodataJumps: List<RodataJumpEntry>.make(),
     hoistedSwitchDispAt: usize.MAX,
+    firstEpilogueOff: usize.MAX,
     jumpRefs: List<JumpEntryRef>.make(),
     locations: List<u64>.make(),
     blockOffsets: move blockOffsets,
@@ -262,7 +265,7 @@ pub effect fn emitWithSlots(
       let slowCc = if leafSide == 0 { X86Encode.invertCc(trueCc) } else { trueCc }
       let jumpSlow = run emitJcc(&mut em, slowCc)
       let leafRet = findFusedReturnInst(&em, function, shrinkLeafBlk, false)
-      let emptyLatch = LatchInPlace {instIdx: usize.MAX, resVal: none(), aluOp: Alu.Add, dstReg: X86Frame.regNone(), imm: 0, is64: false, branchSide: 255}
+      let emptyLatch = LatchInPlace {instIdx: usize.MAX, resVal: none(), aluOp: Alu.Add, dstReg: X86Frame.regNone(), imm: 0, is64: false, branchSide: 255, selfLoopPreInc: false}
       run emitBlockInstructions(&mut em, function, shrinkLeafBlk, usize.MAX, leafRet, usize.MAX, emptyLatch)
       let leafBlkObj = function.block(shrinkLeafBlk)
       if leafRet == usize.MAX && leafBlkObj.value != none() {
@@ -966,12 +969,66 @@ fn foldedLoadClashesReg(em: &Emitter, function: &SsaFunction, loadVal: u64, reg:
   return !function.isConstant(addrVal) && valReg(em, addrVal) == reg
 }
 
+// Conservative check: returns true when `inst` could clobber caller-saved GPR `reg` (preventing
+// sinking an IV `Add/Sub` past a call or fixed-register `rdx`/`rcx` instruction).
+fn instCouldClobberReg(inst: Instruction, reg: u8) -> bool {
+  let isCaller = reg == 8 || reg == 9 || reg == 6 || reg == 7 || reg == 2 || reg == 1
+  if !isCaller { return false }
+  return match inst.operation {
+    Operation.Call {..} => true
+    Operation.CallIndirect {..} => true
+    Operation.InlineAsm {..} => true
+    Operation.VaStart => true
+    Operation.CopyBytes {..} => true
+    Operation.Fill {..} => true
+    Operation.CopyCounted => true
+    Operation.FillCounted => true
+    Operation.FusedMultiplyAdd => true
+    Operation.CompareExchange => true
+    Operation.DynamicSlot {..} => reg == 1
+    Operation.Binary {operation} => {
+      if inst.kind.isVector() || inst.kind.bits > 64 { return true }
+      if inst.kind.isFloat() { return operation == Binary.URem || operation == Binary.SRem }
+      if reg == 2 || reg == 1 {
+        return operation == Binary.UDiv || operation == Binary.SDiv || operation == Binary.URem || operation == Binary.SRem
+          || operation == Binary.UMulHi || operation == Binary.SMulHi
+          || operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr
+      }
+      return false
+    }
+    Operation.Rotate {..} => reg == 1 || inst.kind.isVector() || inst.kind.bits > 64
+    Operation.Count {..} => reg == 2 || inst.kind.isVector() || inst.kind.bits > 64
+    Operation.Overflow {..} => reg == 2 || inst.kind.isVector() || inst.kind.bits > 64
+    Operation.Compare {..} => reg == 2
+    _ => inst.kind.isVector() || inst.kind.bits > 64
+  }
+}
+
+// Returns true when `cmpInstId` (a fused branch `Compare`/`Overflow`/`Reduce`) reads GPR `reg`
+// either directly or through a folded load's base/index registers.
+fn fusedCmpReadsReg(em: &Emitter, function: &SsaFunction, cmpInstId: usize, reg: u8) -> bool {
+  if cmpInstId == usize.MAX || reg == X86Frame.regNone() { return false }
+  let ops = function.operandsOf(cmpInstId)
+  let mut oi = usize.ZERO
+  while oi < ops.length {
+    let ov = ops[oi]
+    if ov != none() && !function.isConstant(ov) {
+      if valReg(em, ov) == reg { return true }
+      if isFoldedMemLoad(em, ov) && foldedLoadClashesReg(em, function, ov, reg) { return true }
+    }
+    oi = oi + usize.ONE
+  }
+  return false
+}
+
 // Detects a loop-latch `Exit.Jump` or `Exit.Branch` block with a single-use `next = Add/Sub(iv,
 // imm32)` feeding one target parameter in the same GPR `dstReg` as `iv` (with no aliasing edge
 // reads/writes), allowing a single in-place `add/sub $imm, dstReg` (`04_quicksort`, `08_mandelbrot`,
-// `12_fib_tree`) instead of `lea + mov`.
+// `10_vm`, `12_fib_tree`) instead of `lea + mov`. For single-block `Exit.Branch` self-loops where
+// `fusedCmp` does not read `dstReg`, pre-increments `dstReg` before `cmp` so the loop runs with
+// a single backward `jcc` and restores `dstReg` once on the cold exit fallthrough!
 fn findLatchInPlaceAdd(em: &Emitter, function: &SsaFunction, blockIdx: usize, fusedCmp: usize) -> LatchInPlace {
-  let empty = LatchInPlace {instIdx: usize.MAX, resVal: none(), aluOp: Alu.Add, dstReg: X86Frame.regNone(), imm: 0, is64: false, branchSide: 255}
+  let empty = LatchInPlace {instIdx: usize.MAX, resVal: none(), aluOp: Alu.Add, dstReg: X86Frame.regNone(), imm: 0, is64: false, branchSide: 255, selfLoopPreInc: false}
   if em.frame.level == Level.None { return empty }
   let blk = function.block(blockIdx)
   let edges = List<Edge>.asSlice(&blk.edges)
@@ -989,67 +1046,84 @@ fn findLatchInPlaceAdd(em: &Emitter, function: &SsaFunction, blockIdx: usize, fu
       k = k - usize.ONE
       let instIdx = insts[k]
       let inst = function.instruction(instIdx)
-      if !inst.removed {
-        if let Operation.SlotStart {..} = inst.operation { continue }
-        if let Operation.SlotEnd {..} = inst.operation { continue }
-        if inst.result == none() || inst.kind.isVector() || inst.kind.isFloat() || (inst.kind.bits != 32 && inst.kind.bits != 64) {
-          return empty
-        }
+      if !inst.removed && inst.result != none() && !inst.kind.isVector() && !inst.kind.isFloat() && (inst.kind.bits == 32 || inst.kind.bits == 64) {
         let rIdx = u64.toUsize(inst.result)
-        if rIdx >= uses.length || uses[rIdx] != usize.ONE { return empty }
-        if foldedAddrKind(em, inst.result) != 0 || isFoldedRmwBin(em, inst.result) { return empty }
-        if let Operation.Binary {operation} = inst.operation {
-          if operation != Binary.Add && operation != Binary.Sub { return empty }
-          let ops = function.operandsOf(instIdx)
-          if ops.length < 2 { return empty }
-          let bits = inst.kind.bits
-          let mut ivVal = ops[0]
-          let mut imm = constBitsImm32(function, ops[1], bits)
-          let aluOp = if operation == Binary.Add { Alu.Add } else { Alu.Sub }
-          if !imm.ok && operation == Binary.Add {
-            let lImm = constBitsImm32(function, ops[0], bits)
-            if lImm.ok {
-              ivVal = ops[1]
-              imm = lImm
+        if rIdx < uses.length && uses[rIdx] == usize.ONE && foldedAddrKind(em, inst.result) == 0 && !isFoldedRmwBin(em, inst.result) {
+          if let Operation.Binary {operation} = inst.operation {
+            if operation == Binary.Add || operation == Binary.Sub {
+              let ops = function.operandsOf(instIdx)
+              if ops.length >= 2 {
+                let bits = inst.kind.bits
+                let mut ivVal = ops[0]
+                let mut imm = constBitsImm32(function, ops[1], bits)
+                let aluOp = if operation == Binary.Add { Alu.Add } else { Alu.Sub }
+                if !imm.ok && operation == Binary.Add {
+                  let lImm = constBitsImm32(function, ops[0], bits)
+                  if lImm.ok {
+                    ivVal = ops[1]
+                    imm = lImm
+                  }
+                }
+                if imm.ok && !function.isConstant(ivVal) && valSlotBase(em, ivVal) == 0 {
+                  let srcReg = valReg(em, ivVal)
+                  if srcReg != X86Frame.regNone() && valReg(em, inst.result) != srcReg {
+                    // Verify `srcReg` is never overwritten or clobbered by any instruction after `k` in this block.
+                    let mut regSafe = true
+                    let mut j = k + usize.ONE
+                    while j < insts.length && regSafe {
+                      let jInst = function.instruction(insts[j])
+                      if !jInst.removed {
+                        if (jInst.result != none() && valReg(em, jInst.result) == srcReg) || instCouldClobberReg(jInst, srcReg) {
+                          regSafe = false
+                        }
+                      }
+                      j = j + usize.ONE
+                    }
+                    if regSafe {
+                      let mut matchArg = usize.MAX
+                      let mut ai = usize.ZERO
+                      while ai < args.length {
+                        if args[ai] == inst.result {
+                          if matchArg != usize.MAX { matchArg = usize.MAX break }
+                          matchArg = ai
+                        }
+                        ai = ai + usize.ONE
+                      }
+                      if matchArg != usize.MAX {
+                        let dstParam = params[matchArg]
+                        let dstK = function.value(dstParam).kind
+                        if valReg(em, dstParam) == srcReg && !dstK.isVector() && !dstK.isFloat() && dstK.bits == bits {
+                          let mut okEdge = true
+                          ai = usize.ZERO
+                          while ai < args.length && okEdge {
+                            if ai != matchArg {
+                              if args[ai] == ivVal || (!function.isConstant(args[ai]) && valReg(em, args[ai]) == srcReg) || valReg(em, params[ai]) == srcReg {
+                                okEdge = false
+                              }
+                            }
+                            ai = ai + usize.ONE
+                          }
+                          if okEdge {
+                            return LatchInPlace {
+                              instIdx: instIdx,
+                              resVal: inst.result,
+                              aluOp: aluOp,
+                              dstReg: srcReg,
+                              imm: imm.value,
+                              is64: bits == 64,
+                              branchSide: 255,
+                              selfLoopPreInc: false,
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
-          }
-          if !imm.ok || function.isConstant(ivVal) || valSlotBase(em, ivVal) != 0 { return empty }
-          let srcReg = valReg(em, ivVal)
-          if srcReg == X86Frame.regNone() || valReg(em, inst.result) == srcReg { return empty }
-          let mut matchArg = usize.MAX
-          let mut ai = usize.ZERO
-          while ai < args.length {
-            if args[ai] == inst.result {
-              if matchArg != usize.MAX { return empty }
-              matchArg = ai
-            }
-            ai = ai + usize.ONE
-          }
-          if matchArg == usize.MAX { return empty }
-          let dstParam = params[matchArg]
-          if valReg(em, dstParam) != srcReg { return empty }
-          let dstK = function.value(dstParam).kind
-          if dstK.isVector() || dstK.isFloat() || dstK.bits != bits { return empty }
-          ai = usize.ZERO
-          while ai < args.length {
-            if ai != matchArg {
-              if args[ai] == ivVal { return empty }
-              if !function.isConstant(args[ai]) && valReg(em, args[ai]) == srcReg { return empty }
-              if valReg(em, params[ai]) == srcReg { return empty }
-            }
-            ai = ai + usize.ONE
-          }
-          return LatchInPlace {
-            instIdx: instIdx,
-            resVal: inst.result,
-            aluOp: aluOp,
-            dstReg: srcReg,
-            imm: imm.value,
-            is64: bits == 64,
-            branchSide: 255,
           }
         }
-        return empty
       }
     }
     return empty
@@ -1082,13 +1156,15 @@ fn findLatchInPlaceAdd(em: &Emitter, function: &SsaFunction, blockIdx: usize, fu
                 if imm.ok && !function.isConstant(ivVal) && valSlotBase(em, ivVal) == 0 {
                   let srcReg = valReg(em, ivVal)
                   if srcReg != X86Frame.regNone() && valReg(em, inst.result) != srcReg {
-                    // Verify `srcReg` is never overwritten after `k` in this block.
+                    // Verify `srcReg` is never overwritten or clobbered after `k` in this block.
                     let mut regSafe = true
                     let mut j = k + usize.ONE
                     while j < insts.length && regSafe {
                       let jInst = function.instruction(insts[j])
-                      if !jInst.removed && jInst.result != none() && valReg(em, jInst.result) == srcReg {
-                        regSafe = false
+                      if !jInst.removed && insts[j] != fusedCmp {
+                        if (jInst.result != none() && valReg(em, jInst.result) == srcReg) || instCouldClobberReg(jInst, srcReg) {
+                          regSafe = false
+                        }
                       }
                       j = j + usize.ONE
                     }
@@ -1112,16 +1188,23 @@ fn findLatchInPlaceAdd(em: &Emitter, function: &SsaFunction, blockIdx: usize, fu
                           let dstK = function.value(dstParam).kind
                           if valReg(em, dstParam) == srcReg && !dstK.isVector() && !dstK.isFloat() && dstK.bits == bits {
                             let mut okEdge = true
+                            let mut otherCopies = false
                             ai = usize.ZERO
                             while ai < args.length && ai < params.length && okEdge {
                               if ai != matchArg {
                                 if args[ai] == ivVal || (!function.isConstant(args[ai]) && valReg(em, args[ai]) == srcReg) || valReg(em, params[ai]) == srcReg {
                                   okEdge = false
                                 }
+                                let pR = valReg(em, params[ai])
+                                let aR = if !function.isConstant(args[ai]) { valReg(em, args[ai]) } else { X86Frame.regNone() }
+                                if pR == X86Frame.regNone() || pR != aR {
+                                  otherCopies = true
+                                }
                               }
                               ai = ai + usize.ONE
                             }
                             if okEdge {
+                              let preInc = edge.block == blockIdx && !otherCopies && imm.value != -2147483648 && !fusedCmpReadsReg(em, function, fusedCmp, srcReg)
                               return LatchInPlace {
                                 instIdx: instIdx,
                                 resVal: inst.result,
@@ -1130,6 +1213,7 @@ fn findLatchInPlaceAdd(em: &Emitter, function: &SsaFunction, blockIdx: usize, fu
                                 imm: imm.value,
                                 is64: bits == 64,
                                 branchSide: usize.toU8(side),
+                                selfLoopPreInc: preInc,
                               }
                             }
                           }
@@ -2068,6 +2152,17 @@ effect fn emitEpilogueNoRet(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Al
 }
 
 effect fn emitEpilogue(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Allocator {
+  let shareable = em.frame.level != Level.None && !em.frame.hasInlineAsm
+    && (em.frame.savedCount >= 2 || (!em.frame.omitFramePointer && em.frame.subRspBytes > 0))
+  if shareable {
+    if em.firstEpilogueOff != usize.MAX {
+      let targetOff = em.firstEpilogueOff
+      let brIdx = run emitJmp(&mut em.*)
+      patchTo(&mut em.*, brIdx, targetOff)
+      return ()
+    }
+    em.firstEpilogueOff = Bytes.length(&em.code)
+  }
   if em.frame.usesYmm {
     run X86Encode.vzeroupper(&mut em.code)
   }
@@ -3374,16 +3469,6 @@ effect fn emitBlockInstructions(
         em.lastXmm0Val = none()
       } else if instIdx == latchAdd.instIdx {
         activeSelCond = none()
-        if latchAdd.branchSide == 255 {
-          em.flagsVal = none()
-          em.r11CacheVal = none()
-          em.lastXmm0Val = none()
-          if latchAdd.is64 {
-            run X86Encode.aluRi64(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
-          } else {
-            run X86Encode.aluRi32(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
-          }
-        }
       } else if hasBswap && bswapSlice[i] != none() {
         activeSelCond = none()
         em.flagsVal = none()
@@ -3455,6 +3540,16 @@ effect fn emitBlockInstructions(
       }
     }
     i = i + usize.ONE
+  }
+  if latchAdd.instIdx != usize.MAX && latchAdd.selfLoopPreInc {
+    em.flagsVal = none()
+    em.r11CacheVal = none()
+    em.lastXmm0Val = none()
+    if latchAdd.is64 {
+      run X86Encode.aluRi64(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
+    } else {
+      run X86Encode.aluRi32(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
+    }
   }
   return ()
 }
@@ -5079,6 +5174,13 @@ effect fn emitVexFloatBinaryRhs(em: &mut Emitter, function: &SsaFunction, op: Bi
   return run emitVexFloatBinaryOpRr(&mut em.*, op, double, workDst, lhsReg, 1)
 }
 
+fn isConstFloatTwo(function: &SsaFunction, val: u64, double: bool) -> bool {
+  if val == none() || function.value(val).definition != Definition.Constant { return false }
+  let c = function.constantOf(val)
+  if c.form != ConstantForm.Bits { return false }
+  return if double { c.low == 0x4000000000000000 } else { c.low == 0x40000000 }
+}
+
 effect fn emitFloatBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, double: bool, left: u64, right: u64, result: u64) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   if op == Binary.URem || op == Binary.SRem {
@@ -5088,6 +5190,19 @@ effect fn emitFloatBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, 
     return run storeFloat(&mut em.*, result, 0, double)
   }
   let rDst = valXmm(&em.*, result)
+  if op == Binary.Mul && (isConstFloatTwo(function, right, double) || isConstFloatTwo(function, left, double)) {
+    // IEEE-754 exact `2.0 * x == x + x` (`addsd`/`addss`): zero `.rodata` load!
+    let xVal = if isConstFloatTwo(function, right, double) { left } else { right }
+    let workDst = if rDst != X86Frame.regNone() { rDst } else { 0 }
+    if hasFeat(&em.*, X86Frame.featAvx()) {
+      let xReg = run xmmOrLoadFloat(&mut em.*, function, xVal, 0)
+      run X86Encode.vaddFloatRr(&mut em.code, double, workDst, xReg, xReg)
+    } else {
+      run loadFloat(&mut em.*, function, xVal, workDst, X86Encode.rax())
+      run X86Encode.addFloat(&mut em.code, double, workDst, workDst)
+    }
+    return run storeFloat(&mut em.*, result, workDst, double)
+  }
   let lXmm = if function.value(left).definition != Definition.Constant { valXmm(&em.*, left) } else { X86Frame.regNone() }
   let rXmm = if function.value(right).definition != Definition.Constant { valXmm(&em.*, right) } else { X86Frame.regNone() }
   let isComm = op == Binary.Add || op == Binary.Mul
@@ -10222,6 +10337,26 @@ effect fn emitReduce(em: &mut Emitter, function: &SsaFunction, which: Reduction,
     run X86Encode.movzxRr8(&mut em.code, X86Encode.rax(), X86Encode.rax())
     return run storeGp(&mut em.*, result, X86Encode.rax())
   }
+  // Fast baseline SSE2 horizontal byte-sum for `v16xi8` `Reduction.Add` via `psadbw`:
+  // `psadbw xmm0, src` with `xmm0 == 0` produces `sum(b0..b7)` in word 0 and `sum(b8..b15)` in
+  // word 4; `pshufd` + `paddd` + `movd` + `movzx` finishes the exact wrapping `i8` sum in 6 insts.
+  if initVal == none() && !isFloat && which == Reduction.Add
+    && vecKind.isVector() && vecKind.isInteger() && vecKind.bits == 8 && vecKind.elements == 16
+    && kind.bits == 8 {
+    let mut srcXmm = valXmm(&em.*, vecVal)
+    if srcXmm == X86Frame.regNone() {
+      run loadVec128(&mut em.*, function, vecVal, 1)
+      srcXmm = 1
+    }
+    run X86Encode.pxor(&mut em.code, 0, 0)
+    run X86Encode.psadbw(&mut em.code, 0, srcXmm)
+    run X86Encode.pshufd(&mut em.code, 1, 0, 0xEE)
+    run X86Encode.padd(&mut em.code, 4, 0, 1)
+    let dst = dstRegOrScratch(&em.*, result, X86Encode.rax())
+    run X86Encode.movdFromXmm(&mut em.code, dst, 0)
+    run X86Encode.movzxRr8(&mut em.code, dst, dst)
+    return run storeGp(&mut em.*, result, dst)
+  }
   let double = kind.bits == 64
   run X86Encode.aluRi64(&mut em.code, Alu.Sub, X86Encode.rsp(), 32)
   run vectorAddr(&mut em.*, function, vecVal, X86Encode.rsi())
@@ -10495,6 +10630,13 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
   match blk.exit {
     Exit.Jump => {
       run emitEdgeCopies(&mut em.*, function, &edges[0])
+      if latchAdd.instIdx != usize.MAX && latchAdd.branchSide == 255 {
+        if latchAdd.is64 {
+          run X86Encode.aluRi64(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
+        } else {
+          run X86Encode.aluRi32(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
+        }
+      }
       if edges[0].block != nextBlk {
         run emitJmpBlock(&mut em.*, edges[0].block)
       }
@@ -10550,6 +10692,23 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
         }
       }
       let falseCc = X86Encode.invertCc(trueCc)
+      if latchAdd.instIdx != usize.MAX && latchAdd.selfLoopPreInc {
+        let backSide = latchAdd.branchSide
+        let exitSide: usize = if backSide == 0 { usize.ONE } else { usize.ZERO }
+        let backCc = if backSide == 0 { trueCc } else { falseCc }
+        let invAlu = if latchAdd.aluOp == Alu.Add { Alu.Sub } else { Alu.Add }
+        run emitJccBlock(&mut em.*, backCc, blockIdx)
+        if latchAdd.is64 {
+          run X86Encode.aluRi64(&mut em.code, invAlu, latchAdd.dstReg, latchAdd.imm)
+        } else {
+          run X86Encode.aluRi32(&mut em.code, invAlu, latchAdd.dstReg, latchAdd.imm)
+        }
+        run emitEdgeCopies(&mut em.*, function, &edges[exitSide])
+        if edges[exitSide].block != nextBlk {
+          run emitJmpBlock(&mut em.*, edges[exitSide].block)
+        }
+        return ()
+      }
       let trueHasCopies = hasEffectiveEdgeCopies(&em.*, function, &edges[0]) || (latchAdd.instIdx != usize.MAX && latchAdd.branchSide == 0)
       let falseHasCopies = hasEffectiveEdgeCopies(&em.*, function, &edges[1]) || (latchAdd.instIdx != usize.MAX && latchAdd.branchSide == 1)
       if !trueHasCopies && !falseHasCopies && edges[0].block == nextBlk {

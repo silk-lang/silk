@@ -772,9 +772,13 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
                 } else if !ck.isVector() && !ck.isFloat() && (ck.bits == 8 || ck.bits == 16 || ck.bits == 32 || ck.bits == 64) {
                   let maskedVal = maskBitsFrame(c.low, ck.bits)
                   if maskedVal != 0 {
+                    let isPow2 = (maskedVal & (maskedVal - 1)) == 0
                     let needsRegConst = match inst.operation {
                       Operation.Store {..} => opIdx == usize.ZERO
-                      Operation.Binary {operation} => operation == Binary.Mul || operation == Binary.SDiv || operation == Binary.UDiv || operation == Binary.SRem || operation == Binary.URem
+                      Operation.Binary {operation} => (operation == Binary.Mul && !isPow2)
+                        || operation == Binary.SDiv
+                        || operation == Binary.SRem
+                        || ((operation == Binary.UDiv || operation == Binary.URem) && !isPow2)
                       _ => false
                     }
                     if needsRegConst {
@@ -1143,6 +1147,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     orderSlice,
     bStart,
     bExit,
+    loopDepthSlice,
     List<usize>.asSlice(&valUses),
     List<usize>.asSlice(&valSlotIdx),
     List<usize>.asSlice(&instBlock),
@@ -2294,6 +2299,33 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
       ci = ci + usize.ONE
     }
   }
+
+  // Post-regalloc block-local `Exit.Jump` edge-arg coalescing (`10_vm` switch arms):
+  // When `blk.exit == Exit.Jump` passes an in-block defined value `aVal` into target parameter
+  // `pVal` whose live interval covers `[defPt, bExit[b]]` and `pVal` is dead after `defPos`,
+  // re-home `aVal` directly into `pVal`'s register to eliminate back-edge `mov`s.
+  coalesceJumpEdgeArgs(
+    function,
+    orderSlice,
+    bStart,
+    bExit,
+    valIvSlice,
+    valUsesSlice,
+    valSizeSlice,
+    List<usize>.asSlice(&instBlock),
+    List<usize>.asSlice(&instPos),
+    List<u8>.asSlice(&instFusedSkip),
+    List<usize>.asSlice(&selFusedCmp),
+    List<u64>.asSlice(&selModSrc),
+    List<usize>.asSlice(&addFusedCmp),
+    List<u64>.asSlice(&addFusedAcc),
+    List<usize>.asSlice(&instFmaMul),
+    List<usize>.asSlice(&instMemFuse),
+    List<MemFuse>.asSlice(&memFuses),
+    List<usize>.asSlice(&instPairLoadPartner),
+    &mut valRegsMut,
+    &mut valVecsMut,
+  )
 
   // Post-regalloc post-index addressing detection (`Load/Store(p, 0)` + `p_next = Offset(p, imm9)`
   // when `valUses[p] == 2`, `valReg[p] == valReg[p_next] != regNone()`, and `dst/src != pReg`).
@@ -3754,11 +3786,75 @@ fn matchShiftOrMulScale64(function: &SsaFunction, instIdx: usize, wantScale: u64
   return none()
 }
 
+fn isTightFpReductionAcc(
+  function: &SsaFunction,
+  b: usize,
+  startVal: u64,
+  instBlock: &[usize],
+  loopDepth: &[usize],
+) -> bool {
+  let mut cur = startVal
+  let mut steps = usize.ZERO
+  while steps < 8 && cur != none() {
+    let info = function.value(cur)
+    if info.definition == Definition.Parameter {
+      return info.owner < loopDepth.length && loopDepth[info.owner] >= loopDepth[b]
+    }
+    if info.definition != Definition.Result { return false }
+    let prod = info.owner
+    if prod >= instBlock.length || instBlock[prod] != b { return false }
+    let pInst = function.instruction(prod)
+    if let Operation.Binary {operation: op} = pInst.operation {
+      if op != Binary.Add && op != Binary.Sub { return false }
+      let pOps = function.operandsOf(prod)
+      if pOps.length < 2 { return false }
+      let o0 = pOps[0]
+      let o1 = pOps[1]
+      if o0 != none() {
+        let i0 = function.value(o0)
+        if i0.definition == Definition.Parameter && i0.owner < loopDepth.length && loopDepth[i0.owner] >= loopDepth[b] {
+          return true
+        }
+      }
+      if o1 != none() {
+        let i1 = function.value(o1)
+        if i1.definition == Definition.Parameter && i1.owner < loopDepth.length && loopDepth[i1.owner] >= loopDepth[b] {
+          return true
+        }
+      }
+      let mut next = none()
+      if o0 != none() && function.value(o0).definition == Definition.Result {
+        let p0 = function.value(o0).owner
+        if p0 < instBlock.length && instBlock[p0] == b {
+          if let Operation.Binary {operation: op0} = function.instruction(p0).operation {
+            if op0 == Binary.Add || op0 == Binary.Sub { next = o0 }
+          }
+        }
+      }
+      if next == none() && o1 != none() && function.value(o1).definition == Definition.Result {
+        let p1 = function.value(o1).owner
+        if p1 < instBlock.length && instBlock[p1] == b {
+          if let Operation.Binary {operation: op1} = function.instruction(p1).operation {
+            if op1 == Binary.Add || op1 == Binary.Sub { next = o1 }
+          }
+        }
+      }
+      if next == none() { return false }
+      cur = next
+    } else {
+      return false
+    }
+    steps = steps + usize.ONE
+  }
+  return false
+}
+
 effect fn analyzeDefUseFusions(
   function: &SsaFunction,
   orderSlice: &[usize],
   bStart: &[usize],
   bExit: &[usize],
+  loopDepth: &[usize],
   valUses: &[usize],
   valSlotIdx: &[usize],
   instBlock: &[usize],
@@ -4394,7 +4490,31 @@ effect fn analyzeDefUseFusions(
     }
 
     // 6. Def-use (non-adjacent) scalar FP `Mul` + `Add`/`Sub` -> `fmadd`/`fmsub`/`fnmsub` (when `!strictFloat`, `09_nbody`!).
+    //    On Apple Silicon, `fmadd` has 4-cycle accumulator latency vs 3-cycle `fadd`, so suppress
+    //    FMA contraction on tight loop-carried FP reduction chains (e.g. `03_matmul_f64`) while
+    //    keeping `fmadd`/`fmsub` everywhere else (e.g. `09_nbody`, `08_mandelbrot`).
     if !function.isStrictFloat() {
+      let mut isTightFpLoop = b < loopDepth.length && loopDepth[b] > usize.ZERO
+      if isTightFpLoop {
+        let mut scanK = usize.ZERO
+        while scanK < insts.length {
+          let sInst = function.instruction(insts[scanK])
+          if !sInst.removed {
+            let slowOp = match sInst.operation {
+              Operation.Call {..} => true
+              Operation.CallIndirect {..} => true
+              Operation.SquareRoot => true
+              Operation.Binary {operation} => operation == Binary.SDiv || operation == Binary.UDiv
+              _ => false
+            }
+            if slowOp {
+              isTightFpLoop = false
+              break
+            }
+          }
+          scanK = scanK + usize.ONE
+        }
+      }
       k = usize.ZERO
       while k < insts.length {
         let fIdx = insts[k]
@@ -4412,7 +4532,8 @@ effect fn analyzeDefUseFusions(
                     let candVal = fOps[side]
                     let otherVal = fOps[usize.ONE - side]
                     let cU = u64.toUsize(candVal)
-                    if candVal != none() && otherVal != none() && candVal != otherVal && cU < valueCount && valUses[cU] == usize.ONE {
+                    let suppressForLatency = isTightFpLoop && isTightFpReductionAcc(function, b, otherVal, instBlock, loopDepth)
+                    if !suppressForLatency && candVal != none() && otherVal != none() && candVal != otherVal && cU < valueCount && valUses[cU] == usize.ONE {
                       let mProd = function.producerOf(candVal)
                       if mProd < instCount && instBlock[mProd] == b && skipMut[mProd] == 0 {
                         let mPos = instPos[mProd]
@@ -4603,6 +4724,212 @@ fn chainFitsRanges(slice: &[Range], chain: &[usize; 8], len: usize, ivs: &[Inter
     i = i + usize.ONE
   }
   return true
+}
+
+fn instUsesValueFused(
+  function: &SsaFunction,
+  uIdx: usize,
+  target: u64,
+  selFusedCmp: &[usize],
+  selModSrc: &[u64],
+  addFusedCmp: &[usize],
+  addFusedAcc: &[u64],
+  instFmaMul: &[usize],
+  instMemFuse: &[usize],
+  memFuses: &[MemFuse],
+  instPairLoadPartner: &[usize],
+) -> bool {
+  let ops = function.operandsOf(uIdx)
+  let mut oi = usize.ZERO
+  while oi < ops.length {
+    if ops[oi] == target { return true }
+    oi = oi + usize.ONE
+  }
+  if uIdx < selFusedCmp.length && selFusedCmp[uIdx] != usize.MAX {
+    let cOps = function.operandsOf(selFusedCmp[uIdx])
+    oi = usize.ZERO
+    while oi < cOps.length {
+      if cOps[oi] == target { return true }
+      oi = oi + usize.ONE
+    }
+  }
+  if uIdx < selModSrc.length && selModSrc[uIdx] == target { return true }
+  if uIdx < addFusedCmp.length && addFusedCmp[uIdx] != usize.MAX {
+    if addFusedAcc[uIdx] == target { return true }
+    let cOps = function.operandsOf(addFusedCmp[uIdx])
+    oi = usize.ZERO
+    while oi < cOps.length {
+      if cOps[oi] == target { return true }
+      oi = oi + usize.ONE
+    }
+  }
+  if uIdx < instFmaMul.length && instFmaMul[uIdx] != usize.MAX {
+    let mOps = function.operandsOf(instFmaMul[uIdx])
+    oi = usize.ZERO
+    while oi < mOps.length {
+      if mOps[oi] == target { return true }
+      oi = oi + usize.ONE
+    }
+  }
+  if uIdx < instMemFuse.length && instMemFuse[uIdx] != usize.MAX {
+    let mf = memFuses[instMemFuse[uIdx]]
+    if mf.base == target || (mf.isRegOff && mf.idx == target) { return true }
+  }
+  if uIdx < instPairLoadPartner.length && instPairLoadPartner[uIdx] != usize.MAX {
+    let pIdx = instPairLoadPartner[uIdx]
+    let pOps = function.operandsOf(pIdx)
+    oi = usize.ZERO
+    while oi < pOps.length {
+      if pOps[oi] == target { return true }
+      oi = oi + usize.ONE
+    }
+    if pIdx < instMemFuse.length && instMemFuse[pIdx] != usize.MAX {
+      let mf = memFuses[instMemFuse[pIdx]]
+      if mf.base == target || (mf.isRegOff && mf.idx == target) { return true }
+    }
+  }
+  return false
+}
+
+fn coalesceJumpEdgeArgs(
+  function: &SsaFunction,
+  orderSlice: &[usize],
+  bStart: &[usize],
+  bExit: &[usize],
+  valIv: &[Interval],
+  valUses: &[usize],
+  valSize: &[usize],
+  instBlock: &[usize],
+  instPos: &[usize],
+  instFusedSkip: &[u8],
+  selFusedCmp: &[usize],
+  selModSrc: &[u64],
+  addFusedCmp: &[usize],
+  addFusedAcc: &[u64],
+  instFmaMul: &[usize],
+  instMemFuse: &[usize],
+  memFuses: &[MemFuse],
+  instPairLoadPartner: &[usize],
+  valRegs: &mut [u8],
+  valVecs: &mut [u8],
+) -> () {
+  let valueCount = valUses.length
+  let instCount = instBlock.length
+  let mut rpoIdx = usize.ZERO
+  while rpoIdx < orderSlice.length {
+    let b = orderSlice[rpoIdx]
+    let blk = function.block(b)
+    let edges = List<Edge>.asSlice(&blk.edges)
+    if blk.exit == Exit.Jump && edges.length == usize.ONE {
+      let edgeArgs = List<u64>.asSlice(&edges[0].arguments)
+      let targetParams = List<u64>.asSlice(&function.block(edges[0].block).parameters)
+      if edgeArgs.length > usize.ZERO && targetParams.length > usize.ZERO {
+        let insts = List<usize>.asSlice(&blk.instructions)
+        let entryPt = bStart[b]
+        let exitPt = bExit[b]
+        let mut claimedGpMask: u64 = 0
+        let mut claimedFpMask: u64 = 0
+        let mut a = usize.ZERO
+        while a < edgeArgs.length && a < targetParams.length {
+          let aVal = edgeArgs[a]
+          let pVal = targetParams[a]
+          if aVal != none() && pVal != none() && aVal != pVal && !function.isConstant(aVal) {
+            let aU = u64.toUsize(aVal)
+            let pU = u64.toUsize(pVal)
+            if aU < valueCount && pU < valueCount && valSize[aU] == 8 && valSize[pU] == 8 {
+              let ak = function.value(aVal).kind
+              let pk = function.value(pVal).kind
+              let isGp = !ak.isFloat() && !ak.isVector() && !ak.isUnit() && ak.bits <= 64
+                && !pk.isFloat() && !pk.isVector() && !pk.isUnit() && pk.bits <= 64
+              let isFp = ak.isFloat() && !ak.isVector() && (ak.bits == 32 || ak.bits == 64)
+                && pk.isFloat() && !pk.isVector() && (pk.bits == 32 || pk.bits == 64)
+              if isGp || isFp {
+                let aReg = if isGp { valRegs[aU] } else { valVecs[aU] }
+                let pReg = if isGp { valRegs[pU] } else { valVecs[pU] }
+                let pBit = if pReg < 64 { u64.shiftLeft(1, u8.toU64(pReg)) } else { 0 }
+                let alreadyClaimed = if isGp { (claimedGpMask & pBit) != 0 } else { (claimedFpMask & pBit) != 0 }
+                if aReg != regNone() && pReg != regNone() && aReg != pReg && !alreadyClaimed {
+                  let defIdx = function.producerOf(aVal)
+                  if defIdx < instCount && instBlock[defIdx] == b && instFusedSkip[defIdx] == 0
+                    && instPairLoadPartner[defIdx] == usize.MAX {
+                    let defInst = function.instruction(defIdx)
+                    if !defInst.removed && defInst.resultCount() == usize.ONE && !instMayCallHelper(function, defIdx) {
+                      let defPos = instPos[defIdx]
+                      let defPt = entryPt + defPos
+                      // Require `pVal`'s allocated interval to cover `[defPt, exitPt]`: since
+                      // regalloc intervals for `pReg` are pairwise disjoint, NO other value
+                      // occupies `pReg` on `(defPt, exitPt]`, and `pVal` itself is overwritten at `exitPt`.
+                      let pIv = valIv[pU]
+                      if pIv.start <= defPt && pIv.end >= exitPt {
+                        let mut ok = true
+                        // Ensure `pVal` is not passed for any other parameter on this jump edge.
+                        let mut ea = usize.ZERO
+                        let mut aEdgeUses = usize.ZERO
+                        while ea < edgeArgs.length {
+                          if ea != a && edgeArgs[ea] == pVal { ok = false break }
+                          if edgeArgs[ea] == aVal { aEdgeUses = aEdgeUses + usize.ONE }
+                          ea = ea + usize.ONE
+                        }
+                        if ok {
+                          let isCallerReg = if isGp { pReg < 19 } else { pReg < 8 || pReg >= 16 }
+                          let mut aInBlkUses = usize.ZERO
+                          let mut j = defPos + usize.ONE
+                          while j < insts.length && ok {
+                            let uIdx = insts[j]
+                            let uInst = function.instruction(uIdx)
+                            if !uInst.removed {
+                              if isCallerReg {
+                                if isGp && instClobbersCallerGp(function, uIdx) { ok = false break }
+                                if !isGp && instClobbersCallerFp(function, uIdx) { ok = false break }
+                              }
+                              if instUsesValueFused(
+                                function,
+                                uIdx,
+                                pVal,
+                                selFusedCmp,
+                                selModSrc,
+                                addFusedCmp,
+                                addFusedAcc,
+                                instFmaMul,
+                                instMemFuse,
+                                memFuses,
+                                instPairLoadPartner,
+                              ) {
+                                ok = false
+                                break
+                              }
+                              let uOps = function.operandsOf(uIdx)
+                              let mut oi = usize.ZERO
+                              while oi < uOps.length {
+                                if uOps[oi] == aVal { aInBlkUses = aInBlkUses + usize.ONE }
+                                oi = oi + usize.ONE
+                              }
+                            }
+                            j = j + usize.ONE
+                          }
+                          if ok && aInBlkUses + aEdgeUses == valUses[aU] {
+                            if isGp {
+                              valRegs[aU] = pReg
+                              claimedGpMask = claimedGpMask | pBit
+                            } else {
+                              valVecs[aU] = pReg
+                              claimedFpMask = claimedFpMask | pBit
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          a = a + usize.ONE
+        }
+      }
+    }
+    rpoIdx = rpoIdx + usize.ONE
+  }
 }
 
 effect fn detectPostIndexOps(
