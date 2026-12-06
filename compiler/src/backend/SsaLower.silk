@@ -17,16 +17,18 @@
 import CompilerBug
 import semantic.Types {Types}
 import semantic.ForeignContract {ForeignContract}
+import backend.Bitcode
 import backend.CAbi
 import backend.CAbiClassifier {Extension as CExtension, Passing as CPassing, Piece as CPiece, RegisterClass}
-import backend.Coroutine {Coroutine, Extent, Facts, FrameSlot, State, requireCancelExits}
+import backend.Coroutine {Coroutine, Extent, Facts, Facts as CoroutineFacts, FrameSlot, State, requireCancelExits}
 import backend.InstanceKey {HelperRole, InstanceKey}
 import backend.InstanceIdentity {InstanceIdentity}
-import backend.Layout {Abi, Metrics, Tagged as TaggedFacts, TypeLayout}
+import backend.Layout {Abi, Field, Layout, Metrics, Slice as SliceFacts, Storage, Tagged as TaggedFacts, TypeLayout}
 import backend.TypeLayouts {DataSpan, TypeLayouts}
 import backend.Gap {Code as GapCode, Gap, Source as GapSource}
 import backend.LoweringPlan
 import backend.LoweringPlan {
+  CopyLeaves,
   Callable,
   Lane,
   Step,
@@ -34,6 +36,7 @@ import backend.LoweringPlan {
   Representation,
   booleanRepresentation,
   cExport,
+  copyLeaves,
   diagnosticLocal,
   failureLocal,
   fieldFact,
@@ -55,6 +58,7 @@ import backend.LoweringPlan {
   variantFieldFact,
 }
 import backend.Mir
+import backend.MirCoalesce
 import backend.MirWalk
 import backend.Mir {
   AggregateField,
@@ -78,11 +82,15 @@ import backend.Mir {
   SwitchCase,
   Terminator,
   TrapSite,
- CallTerminator}
+  CallTerminator,
+  Inlining,
+  Variable,
+}
 import backend.SsaControlFlow
 import backend.SsaData {DataObject, DataPointer, Lowered, LoweredFunction, contentName, lowerConstantSwitches, writeWord}
 import backend.SsaFunction {
   AbiExtension,
+  AbiValueClass,
   ArchOperation,
   AtomicOrdering,
   Binary,
@@ -98,16 +106,29 @@ import backend.SsaFunction {
   Predicate,
   Reduction,
   SsaFunction,
+  attributeAlwaysInline,
+  attributeCold,
+  attributeFramePointerNonLeaf,
+  attributeInlineHint,
+  attributeMinSize,
+  attributeNoInline,
+  attributeNoUnwind,
+  attributeOptimizeForSize,
   expectFalse,
   expectTrue,
   masked,
   none,
   singleBits,
 }
+import backend.SsaGraph {SsaGraph}
+import backend.SsaLifetimes
 import backend.SsaPipeline
 import backend.SsaPipeline {Level, Pass, Skipped}
+import backend.SsaPromotion
 import backend.SsaVerification
 import hir.Hir {Access, InfixOperator, PrefixOperator}
+import semantic.ContentHash {ContentHash}
+import semantic.ModuleId {ModuleId}
 import semantic.SourceLocations {Location}
 import semantic.DeclarationId {DeclarationId}
 import semantic.Intrinsic as CheckedIntrinsic
@@ -118,6 +139,7 @@ import semantic.StaticValue
 import semantic.StaticValue {ErasedBorrowParts, Sign as StaticSign, Value as StaticData}
 import semantic.SealedCore {CFunction, Field as CoreField, Lifecycle}
 import semantic.Target {Target}
+import semantic.TypeText
 import semantic.Type {Argument, ArrayShape, Type}
 import semantic.TypedBody {Origin}
 import silk.mem.box {Box}
@@ -270,6 +292,22 @@ struct Writer {
   /// When true, `endBody` skips `SsaPipeline.prepare` so a two-stage caller can run `SsaInline`
   /// across the lowered SSA pool before calling `finishLowered` (§6.4).
   deferPipeline: bool,
+  /// Whether this lowering targets LLVM bitcode (`lowerForLlvm`) rather than direct backends.
+  forLlvm: bool,
+  /// Whether `lowerForLlvm` is compiling in fast-path (`-O0`) mode.
+  fastPath: bool,
+  /// Whether the function being lowered retains a foreign unwind guard on a native target.
+  guarded: bool,
+  /// Name of the coverage `.seen` data object for `markSeen`, or empty when coverage is inactive.
+  seenObject: Bytes,
+  /// Whether this instance's `.word` hidden global has already been defined.
+  wordDefined: bool,
+  /// Call destination local coalesced directly into a named binding (`MirCoalesce.directBindings`), per MIR block.
+  direct: List<usize>,
+  /// Statement index skipped in a MIR block because `direct` already wrote it.
+  skippedStatements: List<usize>,
+  /// Fresh out-slot per MIR block for calls whose destination local is also written by statements.
+  results: List<u64>,
 }
 
 /// An observed trap's report inputs: the observer and selected-cause local addresses, the site
@@ -314,6 +352,8 @@ effect fn writerFor(target: &Target, shared: bool) -> Writer ! OutOfMemoryError 
     extras: List<u64>.make(), providers: List<u64>.make(), out: none(), failure: none(), context: none(), observer: none(),
     cause: none(), site: none(), transfer: none(), frame: none(), variadic: none(), steps: none(), level: Level.None,
     skipped: Skipped.none(), verify: false, wasmTarget: isWasm(target), packBytes: isWasm(target), deferPipeline: false,
+    forLlvm: false, fastPath: false, guarded: false, seenObject: Bytes.make(), wordDefined: false,
+    direct: List<usize>.make(), skippedStatements: List<usize>.make(), results: List<u64>.make(),
     callScopedRefs: List<bool>.make()}
 }
 
@@ -365,6 +405,10 @@ fn resetFunction(writer: &mut Writer) -> () {
   writer.frame = none()
   writer.variadic = none()
   writer.steps = none()
+  writer.wordDefined = false
+  List<usize>.clear(&mut writer.*.direct)
+  List<usize>.clear(&mut writer.*.skippedStatements)
+  List<u64>.clear(&mut writer.*.results)
   return ()
 }
 
@@ -391,6 +435,9 @@ fn isWasm(target: &Target) -> bool {
 // Starts the function `symbol`; its parameters and result follow.
 effect fn beginBody(writer: &mut Writer, symbol: &[u8]) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   writer.function = run SsaFunction.make(symbol, writer.pointerBits)
+  if writer.forLlvm {
+    writer.function.inboundsIndex = true
+  }
   return ()
 }
 
@@ -680,7 +727,11 @@ effect fn copyCall(writer: &mut Writer, destination: u64, alignment: usize, sour
   if size == usize.ZERO { return () }
   run SsaFunction.copyBytes(&mut writer.*.function, destination, source, usize.toU64(size))
   let emitted = writer.function.instructionCount()
-  if emitted != usize.ZERO { writer.function.markNonTrappingLoad(emitted - usize.ONE) }
+  if emitted != usize.ZERO {
+    writer.function.markNonTrappingLoad(emitted - usize.ONE)
+    if distinct { writer.function.markNonOverlappingCopy(emitted - usize.ONE) }
+    if alignment != usize.ZERO { writer.function.setInstructionAlignment(emitted - usize.ONE, alignment) }
+  }
   return ()
 }
 
@@ -688,7 +739,12 @@ effect fn copyCall(writer: &mut Writer, destination: u64, alignment: usize, sour
 effect fn fillCall(writer: &mut Writer, destination: u64, alignment: usize, byte: u8, size: usize) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   if size == usize.ZERO { return () }
-  return run SsaFunction.fill(&mut writer.*.function, destination, byte, usize.toU64(size))
+  run SsaFunction.fill(&mut writer.*.function, destination, byte, usize.toU64(size))
+  let emitted = writer.function.instructionCount()
+  if emitted != usize.ZERO && alignment != usize.ZERO {
+    writer.function.setInstructionAlignment(emitted - usize.ONE, alignment)
+  }
+  return ()
 }
 
 // Objects.
@@ -702,14 +758,33 @@ effect fn privateName(writer: &mut Writer, stem: &[u8]) -> Bytes ! Unsupported |
   return move name
 }
 
-// Adds the object `symbol` to the lowered unit.
-effect fn defineObject(writer: &mut Writer, symbol: &[u8], alignment: usize, image: Bytes, pointers: List<DataPointer>, framed: bool,
-  local: bool, readonly: bool) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+// Adds the object `symbol` to the lowered unit with full visibility/section metadata.
+effect fn defineObjectFull(
+  writer: &mut Writer,
+  symbol: &[u8],
+  alignment: usize,
+  image: Bytes,
+  pointers: List<DataPointer>,
+  framed: bool,
+  local: bool,
+  readonly: bool,
+  exported: bool,
+  section: Bytes,
+  hidden: bool,
+  unnamed: bool,
+) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let mut aligned = alignment
   if aligned == usize.ZERO { aligned = usize.ONE }
   return run List<DataObject>.append(&mut writer.*.lowered.objects, DataObject {symbol: run Bytes.copy(symbol), alignment: usize.toU64(aligned),
-    image: move image, pointers: move pointers, framed: framed, local: local, readonly: readonly, exported: false,
-    section: Bytes.make(), hidden: false, unnamed: false})
+    image: move image, pointers: move pointers, framed: framed, local: local, readonly: readonly, exported: exported,
+    section: move section, hidden: hidden, unnamed: unnamed})
+}
+
+// Adds the object `symbol` to the lowered unit.
+effect fn defineObject(writer: &mut Writer, symbol: &[u8], alignment: usize, image: Bytes, pointers: List<DataPointer>, framed: bool,
+  local: bool, readonly: bool) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  return run defineObjectFull(&mut writer.*, symbol, alignment, move image, move pointers, framed, local, readonly,
+    false, Bytes.make(), false, false)
 }
 
 // The address of the object or function `symbol`.
@@ -726,7 +801,9 @@ effect fn definedAddressOf(writer: &mut Writer, symbol: &[u8]) -> u64 ! Unsuppor
 // bytes; answers its name.
 effect fn bytesObject(writer: &mut Writer, bytes: &[u8]) -> Bytes ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let name = run contentName(b"silk.bytes.", bytes)
-  run defineObject(&mut writer.*, Bytes.asSlice(&name), usize.ONE, run Bytes.copy(bytes), List<DataPointer>.make(), false, false, true)
+  let forLlvm = writer.forLlvm
+  run defineObjectFull(&mut writer.*, Bytes.asSlice(&name), usize.ONE, run Bytes.copy(bytes), List<DataPointer>.make(),
+    false, false, true, false, Bytes.make(), false, forLlvm)
   return move name
 }
 
@@ -746,7 +823,9 @@ effect fn stringObject(writer: &mut Writer, bytes: &[u8], bits: usize) -> Bytes 
   let mut pointers = List<DataPointer>.make()
   run List<DataPointer>.append(&mut pointers, DataPointer {offset: usize.ZERO, symbol: move data, addend: 0, size: word, blockTag: 0})
   let name = run contentName(b"silk.string.", bytes)
-  run defineObject(&mut writer.*, Bytes.asSlice(&name), word, move image, move pointers, false, false, false)
+  let forLlvm = writer.forLlvm
+  run defineObjectFull(&mut writer.*, Bytes.asSlice(&name), word, move image, move pointers,
+    false, false, forLlvm, false, Bytes.make(), false, forLlvm)
   return move name
 }
 
@@ -1675,13 +1754,85 @@ effect fn callStepChain(writer: &mut Writer, walk: u64) -> () ! Unsupported | Ou
 // there.
 fn frameLimit() -> usize { return 64 }
 
+// The section of the frame table, and the symbols the linker defines at its bounds.
+fn framesSection(target: &Target) -> &'static [u8] {
+  if same(Target.objectFormat(target), b"macho") {
+    return b"__DATA,__silk_frames"
+  }
+  if same(Target.objectFormat(target), b"coff") {
+    return b".silk$M"
+  }
+  return b"silk_frames"
+}
+
+// The section of the table of executed functions of a test runner build. Only ELF and Mach-O
+// targets have one.
+fn seenSection(target: &Target) -> Option<&'static [u8]> {
+  if same(Target.objectFormat(target), b"elf") {
+    return Option<&'static [u8]>.some(b"silk_seen")
+  }
+  if same(Target.objectFormat(target), b"macho") {
+    return Option<&'static [u8]>.some(b"__DATA,__silk_seen")
+  }
+  return Option<&'static [u8]>.none()
+}
+
+// Defines the function's 17-byte `.seen` coverage record in `seenSection(target)`.
+effect fn seenRecord(writer: &mut Writer, target: &Target, digest: &ContentHash) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let named = match move seenSection(target) {
+    Option<&'static [u8]>.Some {value} => value
+    Option<&'static [u8]>.None => { return () }
+  }
+  let mut bytes = Bytes.make()
+  run Bytes.append(&mut bytes, &[0])
+  let words = [digest.high, digest.low]
+  let mut word = usize.ZERO
+  while word < 2 {
+    let mut shift: u64 = 56
+    while true {
+      run Bytes.append(&mut bytes, &[u64.toU8(u64.bitAnd(u64.shiftRight(words[word], shift), 255))])
+      if shift == 0 { break }
+      shift = shift - 8
+    }
+    word = word + usize.ONE
+  }
+  let mut name = run Bytes.copy(Bytes.asSlice(&writer.symbol))
+  run Bytes.append(&mut name, b".seen")
+  run defineObjectFull(
+    &mut writer.*,
+    Bytes.asSlice(&name),
+    usize.ONE,
+    move bytes,
+    List<DataPointer>.make(),
+    false,
+    false,
+    false,
+    true,
+    run Bytes.copy(named),
+    true,
+    false,
+  )
+  writer.seenObject = move name
+  return ()
+}
+
+// Marks the function executed in a test runner build: stores `1` to its `.seen` record.
+effect fn markSeen(writer: &mut Writer) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  if Bytes.length(&writer.seenObject) == usize.ZERO { return () }
+  let seenSym = run Bytes.copy(Bytes.asSlice(&writer.seenObject))
+  let record = run definedAddressOf(&mut writer.*, Bytes.asSlice(&seenSym))
+  let one = run integerOf(&mut writer.*, 8, 1)
+  return run storeOf(&mut writer.*, one, record, usize.ONE)
+}
+
 // Adds the entry `{defined, name}` of a function that has a frame name to the frame table the
 // fatal helper's walk reads (`defineFrameName`). `suffix` follows the function's symbol in the
 // defined function's, as `$step` does for the frame's step. Only an unoptimized build lists its
 // functions, since only its fatal helper walks the table.
 effect fn frameEntry(writer: &mut Writer, function: &MirFunction, target: &Target, suffix: &[u8]) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
-  if writer.level != Level.None || Bytes.length(&function.frame) == usize.ZERO { return () }
+  let wantFrame = if writer.forLlvm { writer.fastPath } else { writer.level == Level.None }
+  if !wantFrame || Bytes.length(&function.frame) == usize.ZERO { return () }
   let word = wordSize(target)
   let label = run stringObject(&mut writer.*, Bytes.asSlice(&function.frame), word * 8)
   let mut defined = run Bytes.copy(Bytes.asSlice(&writer.symbol))
@@ -1691,7 +1842,10 @@ effect fn frameEntry(writer: &mut Writer, function: &MirFunction, target: &Targe
   let mut pointers = List<DataPointer>.make()
   run List<DataPointer>.append(&mut pointers, DataPointer {offset: usize.ZERO, symbol: move defined, addend: 0, size: word, blockTag: 0})
   run List<DataPointer>.append(&mut pointers, DataPointer {offset: word, symbol: move label, addend: 0, size: word, blockTag: 0})
-  return run defineObject(&mut writer.*, Bytes.asSlice(&name), word, run Bytes.zeroed(word * 2), move pointers, true, false, false)
+  let forLlvm = writer.forLlvm
+  let section = if forLlvm { run Bytes.copy(framesSection(target)) } else { Bytes.make() }
+  return run defineObjectFull(&mut writer.*, Bytes.asSlice(&name), word, run Bytes.zeroed(word * 2), move pointers,
+    true, false, false, forLlvm, move section, forLlvm, false)
 }
 
 // Branches to a trap when `condition` holds. Under an observer, the trap first reports `reason` at
@@ -2451,6 +2605,14 @@ effect fn emitScalarUnary(writer: &mut Writer, function: &MirFunction, target: &
     return Value {scalar: input.scalar, value: run SsaFunction.squareRoot(&mut writer.*.function, input.value)}
   }
   if operation == ScalarUnary.Abs {
+    if writer.forLlvm {
+      let mut name = b"llvm.fabs.f64"
+      if input.scalar.bits == 32 { name = b"llvm.fabs.f32" }
+      let ty = run typeOf(&mut writer.*, input.scalar)
+      let operands = [input.value]
+      let magnitude = run callNamed(&mut writer.*, name, ty, &operands)
+      return Value {scalar: input.scalar, value: run canonicalNaN(&mut writer.*, magnitude, input.scalar)}
+    }
     let integer = integerRepresentation(input.scalar.bits, false)
     let raw = run castOf(&mut writer.*, Cast.Bitcast, &input, integer)
     let mut mask: u64 = 9223372036854775807
@@ -2721,8 +2883,37 @@ effect fn emitVector(
   }
   let lowered = List<Value>.asSlice(&values)
   let kind = scalar(ty, target)
-  // An architecture operation lowers to `Operation.ArchIntrinsic` on matching native targets (SIMD-007).
+  // An architecture operation lowers to `Operation.ArchIntrinsic` on matching native targets (SIMD-007),
+  // or directly to the LLVM intrinsic call when targeting LLVM bitcode.
   let arch = CheckedIntrinsic.archForResult(primitive, ty)
+  if writer.forLlvm && arch.arity != usize.ZERO && arch.lane != usize.MAX {
+    let index = run integerOf(&mut writer.*, 32, usize.toU64(arch.lane))
+    let mut args = run List<u64>.makeWithCapacity(lowered.length)
+    let mut operand = usize.ZERO
+    while operand < lowered.length {
+      let element = run SsaFunction.extractElement(&mut writer.*.function, lowered[operand].value, index)
+      run List<u64>.append(&mut args, element)
+      operand = operand + usize.ONE
+    }
+    let bytesKind = Kind.vector(Kind.integer(8), 16)
+    let product = run callNamed(&mut writer.*, arch.llvm, bytesKind, List<u64>.asSlice(&args))
+    let resultKind = run typeOf(&mut writer.*, kind)
+    let vector = run castTo(&mut writer.*, Cast.Bitcast, product, resultKind)
+    return Value {scalar: kind, value: vector}
+  }
+  if writer.forLlvm && arch.arity != usize.ZERO {
+    let mut args = run List<u64>.makeWithCapacity(lowered.length + usize.ONE)
+    let mut operand = usize.ZERO
+    while operand < lowered.length {
+      run List<u64>.append(&mut args, lowered[operand].value)
+      operand = operand + usize.ONE
+    }
+    if arch.immediate != usize.MAX {
+      run List<u64>.append(&mut args, run integerOf(&mut writer.*, 8, usize.toU64(arch.immediate)))
+    }
+    let resultKind = run typeOf(&mut writer.*, kind)
+    return Value {scalar: kind, value: run callNamed(&mut writer.*, arch.llvm, resultKind, List<u64>.asSlice(&args))}
+  }
   if arch.arity != usize.ZERO {
     if (!isWasm(target) || !writer.packBytes) && same(arch.architecture, Target.architecture(target)) {
       if let Option<ArchOperation>.Some {value: op} = archOperation(primitive, kind.signed) {
@@ -2880,7 +3071,9 @@ fn reductionName(primitive: IntrinsicPrimitive, input: Representation) -> Option
 // target's NaN payloads.
 effect fn canonicalNaN(writer: &mut Writer, value: u64, kind: Representation) -> u64 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let unordered = run compareOf(&mut writer.*, Predicate.Uno, value, value)
-  let quiet = run floatOf(&mut writer.*, kind, 0x7FF8000000000000)
+  let mut bits: u64 = 0x7FF8000000000000
+  if kind.bits == 32 { bits = 0x7FC00000 }
+  let quiet = run floatOf(&mut writer.*, kind, bits)
   return run selectOf(&mut writer.*, unordered, quiet, value)
 }
 
@@ -3002,6 +3195,9 @@ effect fn emitAtomic(
       succOrder,
       failOrder,
     )
+    if primitive == IntrinsicPrimitive.AtomicCompareExchangeWeak {
+      writer.*.function.markWeakCompareExchange(writer.*.function.instructionCount() - usize.ONE)
+    }
     run storeOf(&mut writer.*, pair.value, expected, kind.bits / 8)
     return Value {scalar: booleanRepresentation(), value: pair.overflow}
   }
@@ -3090,7 +3286,7 @@ effect fn emitAssembly(writer: &mut Writer, function: &MirFunction, target: &Tar
     at = at + usize.ONE
   }
   let result = scalar(&fragment.ty, target)
-  if !isWasm(target) {
+  if !isWasm(target) || writer.forLlvm {
     let resultKind = run typeOf(&mut writer.*, result)
     let made = run writer.function.inlineAsm(
       Bytes.asSlice(&fragment.template),
@@ -3230,26 +3426,48 @@ effect fn emitScalarRvalue(
     Rvalue.ProcessWord => {
       let mut name = run Bytes.copy(Bytes.asSlice(&writer.symbol))
       run Bytes.append(&mut name, b".word")
-      run defineObject(&mut writer.*, Bytes.asSlice(&name), 8, run Bytes.zeroed(8), List<DataPointer>.make(), false, false, false)
+      if !writer.wordDefined {
+        let forLlvm = writer.forLlvm
+        run defineObjectFull(&mut writer.*, Bytes.asSlice(&name), 8, run Bytes.zeroed(8), List<DataPointer>.make(),
+          false, false, false, forLlvm, Bytes.make(), forLlvm, false)
+        writer.wordDefined = true
+      }
       return Value {scalar: pointerRepresentation(target), value: run definedAddressOf(&mut writer.*, Bytes.asSlice(&name))}
     }
     // A shared-memory module addresses thread slots relative to each worker's TLS base.
     // A single-threaded module only needs one copy.
     Rvalue.ProcessSlot {element, site, thread} => {
-      let local = thread && writer.shared
+      let local = thread && (writer.shared || writer.forLlvm)
       let facts = run layoutOf(layouts, &element, function, span)
       let mut size = facts.size
       if size == usize.ZERO { size = usize.ONE }
       let mut name = run Bytes.copy(Bytes.asSlice(&writer.symbol))
       if thread { run Bytes.append(&mut name, b".threadSlot") } else { run Bytes.append(&mut name, b".slot") }
       run appendDecimal(&mut name, u32.toU64(site))
-      run defineObject(&mut writer.*, Bytes.asSlice(&name), facts.alignment, run Bytes.zeroed(size), List<DataPointer>.make(), false, local, false)
+      let forLlvm = writer.forLlvm
+      run defineObjectFull(&mut writer.*, Bytes.asSlice(&name), facts.alignment, run Bytes.zeroed(size), List<DataPointer>.make(),
+        false, local, false, forLlvm, Bytes.make(), forLlvm, false)
       return Value {scalar: pointerRepresentation(target), value: run writer.function.definedSymbolAddress(Bytes.asSlice(&name), 0, local)}
     }
     Rvalue.Wasm {primitive, operands} => run emitWasm(&mut writer.*, function, target, layouts, primitive, &operands, span)
-    // WebAssembly has no prefetch instruction, and the hint has no other effect.
-    Rvalue.Prefetch {..} => Value {scalar: Representation {aggregate: false, size: usize.ZERO, bits: usize.ZERO, signed: false,
-      unit: true, pointer: false, floating: false, lanes: usize.ZERO, unionAlignment: usize.ZERO, head: usize.ZERO}, value: none()}
+    // On LLVM targets, lowers to `llvm.prefetch.p0(address, rw, locality, cache)`; direct backends
+    // drop the hint.
+    Rvalue.Prefetch {address, write, locality, instruction} => {
+      if writer.forLlvm {
+        let pointer = run emitOperand(&mut writer.*, function, target, layouts, &address)
+        let access: u64 = if write { 1 } else { 0 }
+        let cache: u64 = if instruction { 0 } else { 1 }
+        let arguments = [
+          pointer.value,
+          run integerOf(&mut writer.*, 32, access),
+          run integerOf(&mut writer.*, 32, u32.toU64(locality)),
+          run integerOf(&mut writer.*, 32, cache),
+        ]
+        drop run callNamed(&mut writer.*, b"llvm.prefetch.p0", Kind.unit(), &arguments)
+      }
+      return Value {scalar: Representation {aggregate: false, size: usize.ZERO, bits: usize.ZERO, signed: false,
+        unit: true, pointer: false, floating: false, lanes: usize.ZERO, unionAlignment: usize.ZERO, head: usize.ZERO}, value: none()}
+    }
     // A dynamic stack allocation, which the function's return releases. The byte count traps when
     // it does not fit the target word.
     Rvalue.StackAllocate {count, element} => {
@@ -3444,6 +3662,78 @@ effect fn storeValue(writer: &mut Writer, address: &Address, value: &Value) -> (
   return run storeCopy(&mut writer.*, address, value, false)
 }
 
+effect fn storeCopyWith(
+  writer: &mut Writer,
+  function: &MirFunction,
+  target: &Target,
+  layouts: &TypeLayouts,
+  address: &Address,
+  value: &Value,
+  distinct: bool,
+) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  if writer.forLlvm && !writer.fastPath && address.representation.aggregate
+    && address.representation.unionAlignment == usize.ZERO {
+    let facts = run layoutOf(layouts, &address.ty, function, Location.generated())
+    if facts.size == address.representation.size {
+      let plan = run copyLeaves(layouts, &address.ty, facts, target, function, Location.generated())
+      if plan.count != usize.ZERO {
+        return run storeLeaves(&mut writer.*, address, value, facts.alignment, &plan)
+      }
+    }
+  }
+  return run storeCopy(&mut writer.*, address, value, distinct)
+}
+
+fn pairedWord(lane: Representation) -> bool {
+  return !lane.pointer && !lane.floating && lane.bits == 64
+}
+
+effect fn storeLeaves(
+  writer: &mut Writer,
+  address: &Address,
+  value: &Value,
+  alignment: usize,
+  plan: &CopyLeaves,
+) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let wide = integerRepresentation(128, false)
+  let mut lanes = plan.lanes
+  let mut offsets = plan.offsets
+  let mut count = usize.ZERO
+  let mut at = usize.ZERO
+  while at < plan.count {
+    lanes[count] = plan.lanes[at]
+    offsets[count] = plan.offsets[at]
+    if at + usize.ONE < plan.count && pairedWord(plan.lanes[at])
+      && pairedWord(plan.lanes[at + usize.ONE])
+      && plan.offsets[at + usize.ONE] == plan.offsets[at] + 8 {
+      lanes[count] = wide
+      at = at + usize.ONE
+    }
+    count = count + usize.ONE
+    at = at + usize.ONE
+  }
+  let mut loaded: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+  at = usize.ZERO
+  while at < count {
+    let mut source = value.value
+    if offsets[at] != usize.ZERO {
+      source = run byteOffset(&mut writer.*, value.value, offsets[at])
+    }
+    loaded[at] = run loadOf(&mut writer.*, lanes[at], source, offsetAlignment(alignment, offsets[at]))
+    at = at + usize.ONE
+  }
+  at = usize.ZERO
+  while at < count {
+    let mut destination = address.value
+    if offsets[at] != usize.ZERO {
+      destination = run byteOffset(&mut writer.*, address.value, offsets[at])
+    }
+    run storeOf(&mut writer.*, loaded[at], destination, offsetAlignment(address.alignment, offsets[at]))
+    at = at + usize.ONE
+  }
+  return ()
+}
+
 // `distinct` says the value's bytes never overlap the address; a wasm copy allows overlap anyway.
 effect fn storeCopy(writer: &mut Writer, address: &Address, value: &Value, distinct: bool) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
@@ -3463,18 +3753,16 @@ effect fn storeCopy(writer: &mut Writer, address: &Address, value: &Value, disti
 }
 
 // A 16-byte union (a tag and a word, like an optional word or an interpreter's value cell) copies
-// as one i128 instead of an `llvm.memmove`. LLVM turns a whole-size copy of at most a word into an
-// integer copy itself, but leaves a 16-byte one as bytes, so SROA keeps the padding after the tag
-// as its own slice and every copy through a stack slot reloads and stores it. One i128, not two
-// words: LLVM merges a copy's two adjacent word loads and stores into one 16-byte vector move,
-// while a value built in registers still stores as two words, so the next whole-value load of
-// that slot (an interpreter popping what it just pushed) stalls on store forwarding. The load
-// precedes the store, so overlapping places stay correct, and both places hold the union, so
-// both have its alignment.
+// as one i128 instead of an `llvm.memmove`.
 effect fn storePackedUnion(writer: &mut Writer, address: &Address, value: &Value) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let mut alignment = address.representation.unionAlignment
   if address.alignment < alignment { alignment = address.alignment }
+  if writer.forLlvm && !writer.fastPath {
+    let wide = integerRepresentation(128, false)
+    let loaded = run loadOf(&mut writer.*, wide, value.value, alignment)
+    return run storeOf(&mut writer.*, loaded, address.value, alignment)
+  }
   // The two words copy as an unoptimized LLVM build copies them, both loads before both stores.
   return run storeWordPair(&mut writer.*, address, value, alignment)
 }
@@ -3642,7 +3930,9 @@ effect fn tryEmitConstantAggregate(
   let mut align = whole.alignment
   if align < 16 { align = 16 }
   let name = run contentName(b"silk.rodata.", Bytes.asSlice(&image))
-  run defineObject(&mut writer.*, Bytes.asSlice(&name), align, move image, List<DataPointer>.make(), false, false, true)
+  let forLlvm = writer.forLlvm
+  run defineObjectFull(&mut writer.*, Bytes.asSlice(&name), align, move image, List<DataPointer>.make(),
+    false, false, true, false, Bytes.make(), false, forLlvm)
   let roAddr = run definedAddressOf(&mut writer.*, Bytes.asSlice(&name))
   run copyCall(&mut writer.*, address.value, address.alignment, roAddr, whole.size, true)
   return true
@@ -3670,7 +3960,7 @@ effect fn emitAssign(
       let selectedField = run projectField(&mut writer.*, function, target, layouts,
         &address, operands[fieldAt].index, span)
       let operand = run emitOperand(&mut writer.*, function, target, layouts, &operands[fieldAt].value)
-      run storeCopy(&mut writer.*, &selectedField, &operand, separate(destination, &operands[fieldAt].value, ordinary))
+      run storeCopyWith(&mut writer.*, function, target, layouts, &selectedField, &operand, separate(destination, &operands[fieldAt].value, ordinary))
       fieldAt = fieldAt + usize.ONE
     }
     return ()
@@ -3691,7 +3981,7 @@ effect fn emitAssign(
     let whole = run layoutOf(layouts, &address.ty, function, span)
     let room = whole.size - facts.payloadOffset
     if run storeWidened(&mut writer.*, &slot, &operand, room) { return () }
-    run storeCopy(&mut writer.*, &slot, &operand, separate(destination, &member, ordinary))
+    run storeCopyWith(&mut writer.*, function, target, layouts, &slot, &operand, separate(destination, &member, ordinary))
     return ()
   }
   if let Rvalue.Variant {tag, fields} = &value.* {
@@ -3722,7 +4012,7 @@ effect fn emitAssign(
         widened = run storeWidened(&mut writer.*, &slot, &operand, room)
       }
       if !widened {
-        run storeCopy(&mut writer.*, &slot, &operand, separate(destination, &operands[fieldAt].value, ordinary))
+        run storeCopyWith(&mut writer.*, function, target, layouts, &slot, &operand, separate(destination, &operands[fieldAt].value, ordinary))
       }
       fieldAt = fieldAt + usize.ONE
     }
@@ -3761,7 +4051,7 @@ effect fn emitAssign(
     Rvalue.Use {value: used} => separate(destination, &used, ordinary)
     _ => false
   }
-  run storeCopy(&mut writer.*, &address, &selected, distinct)
+  run storeCopyWith(&mut writer.*, function, target, layouts, &address, &selected, distinct)
   return ()
 }
 
@@ -3850,13 +4140,13 @@ effect fn emitReturn(
   if fallible {
     let output = Address {ty: Interned<Type>.clone(&function.result), value: writer.out,
       alignment: resultLayout.alignment, representation: kind}
-    run storeCopy(&mut writer.*, &output, &value, true)
+    run storeCopyWith(&mut writer.*, function, target, layouts, &output, &value, true)
     return run returnStatus(&mut writer.*, false)
   }
   if kind.aggregate || (!cExport(function) && passedIndirectly(kind)) {
     let output = Address {ty: Interned<Type>.clone(&function.result), value: writer.out,
       alignment: resultLayout.alignment, representation: kind}
-    run storeCopy(&mut writer.*, &output, &value, true)
+    run storeCopyWith(&mut writer.*, function, target, layouts, &output, &value, true)
     return run returnVoid(&mut writer.*)
   }
   return run returnValue(&mut writer.*, value.value)
@@ -4002,7 +4292,7 @@ effect fn emitFail(writer: &mut Writer, function: &MirFunction, target: &Target,
     let value = run emitOperand(&mut writer.*, function, target, layouts, &failed)
     let output = Address {ty: Interned<Type>.clone(&locals[local].ty), value: writer.failure,
       alignment: failureLayout.alignment, representation: kind}
-    run storeCopy(&mut writer.*, &output, &value, true)
+    run storeCopyWith(&mut writer.*, function, target, layouts, &output, &value, true)
   }
   if writer.ordinaryReturn.active { return run returnInternal(&mut writer.*, none(), usize.ONE, true, true) }
   return run returnStatus(&mut writer.*, true)
@@ -4080,6 +4370,57 @@ fn guardedReclaim(function: &MirFunction, callee: &Callee) -> bool {
     Callee.NativeIndirect {..} => true
     _ => false
   }
+}
+
+// Each admitted C call or exported entry retains a frame whose personality terminates during
+// either unwind phase. Calls of sealed C allocator functions never unwind and need no guard.
+fn foreignGuard(function: &MirFunction) -> bool {
+  if InstanceKey.cEntry(&function.key) {
+    return true
+  }
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let mut at = usize.ZERO
+  while at < blocks.length {
+    if let Terminator.Call {call} = &blocks[at].terminator {
+      let CallTerminator {callee, ..} = &call.get().*
+      if let Callee.Extern {..} = &callee {
+        if let Option<CFunction>.None = sealedCall(&callee) {
+          return true
+        }
+      }
+      if let Callee.NativeIndirect {..} = &callee {
+        if !guardedReclaim(function, &callee) {
+          return true
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  return false
+}
+
+effect fn emitWindowsHeapCall(writer: &mut Writer, selected: CFunction, passed: &[u64]) -> u64
+! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let pointer = run pointerType(&mut writer.*)
+  let int32 = run integerType(&mut writer.*, 32)
+  let heap = run callNamed(&mut writer.*, b"GetProcessHeap", pointer, &[])
+  let flags = run integerOf(&mut writer.*, 32, 0)
+  if selected == CFunction.Malloc {
+    return run callNamed(&mut writer.*, b"HeapAlloc", pointer, &[heap, flags, passed[0]])
+  }
+  if selected == CFunction.Realloc {
+    return run callNamed(&mut writer.*, b"HeapReAlloc", pointer, &[heap, flags, passed[0], passed[1]])
+  }
+  let null = run nullOf(&mut writer.*)
+  let absent = run compareOf(&mut writer.*, Predicate.Eq, passed[0], null)
+  let held = run labelled(&mut writer.*, b"free.held")
+  let done = run labelled(&mut writer.*, b"free.done")
+  run branchIf(&mut writer.*, absent, done, held)
+  run startBlock(&mut writer.*, held)
+  drop run callNamed(&mut writer.*, b"HeapFree", int32, &[heap, flags, passed[0]])
+  run branch(&mut writer.*, done)
+  run startBlock(&mut writer.*, done)
+  return none()
 }
 
 effect fn nativeSignature(function: &MirFunction, target: &Target, layouts: &TypeLayouts,
@@ -4294,30 +4635,61 @@ effect fn emitCCall(writer: &mut Writer, function: &MirFunction, target: &Target
   // A wasm target never unwinds, so no call needs a guard; an adopted allocation's reclaim call
   // still goes through `__silk_guarded_reclaim`, as on every target.
   let mut result = none()
-  if guardedReclaim(function, callee) {
+  let mut windowsHeap = false
+  if writer.forLlvm && same(Target.operatingSystem(target), b"windows") {
+    if let Option<CFunction>.Some {value: selected} = sealedCall(callee) {
+      if selected == CFunction.Malloc || selected == CFunction.Free || selected == CFunction.Realloc {
+        result = run emitWindowsHeapCall(&mut writer.*, selected, List<u64>.asSlice(&passed))
+        windowsHeap = true
+      }
+    }
+  }
+  if windowsHeap {
+    // Result already produced by Windows process-heap call.
+  } else if guardedReclaim(function, callee) {
     if List<u64>.length(&passed) != usize.ONE || hasResult { return CompilerBug.panic(b"a C call passed check with a lane its classified C signature does not pass") }
     let helperArguments = [address, List<u64>.get(&passed, usize.ZERO)]
     drop run callNamed(&mut writer.*, b"__silk_guarded_reclaim", Kind.unit(), &helperArguments)
   } else if address != none() {
-    let callAbi = run writer.function.addCallAbi(CallingConvention.C, abiExtension(returned.extension), List<ParameterAbi>.asSlice(&paramAbis))
+    let callAbi = run writer.function.addCallAbiWithClass(CallingConvention.C, abiExtension(returned.extension), cResultClass(returned), List<ParameterAbi>.asSlice(&paramAbis))
+    if returned.passing == CPassing.Indirect {
+      writer.function.setCallSret(callAbi, usize.toU64(returned.layout.size), returned.layout.alignment)
+    }
     result = run writer.function.callIndirectWithAbi4(
       address, List<u64>.asSlice(&passed),
       resultKinds.first, resultKinds.second, resultKinds.third, resultKinds.fourth, callAbi,
     )
+    if writer.guarded {
+      writer.function.markGuardedCall(writer.function.instructionCount() - usize.ONE)
+    }
   } else if signature.variadic {
-    let callAbi = run writer.function.addCallAbi(CallingConvention.C, abiExtension(returned.extension), List<ParameterAbi>.asSlice(&paramAbis))
+    let callAbi = run writer.function.addCallAbiWithClass(CallingConvention.C, abiExtension(returned.extension), cResultClass(returned), List<ParameterAbi>.asSlice(&paramAbis))
+    if returned.passing == CPassing.Indirect {
+      writer.function.setCallSret(callAbi, usize.toU64(returned.layout.size), returned.layout.alignment)
+    }
     result = run writer.function.callVariadicWithAbi4(
       Bytes.asSlice(&signature.symbol), List<u64>.asSlice(&passed), List<u64>.asSlice(&trailing),
       resultKinds.first, resultKinds.second, resultKinds.third, resultKinds.fourth, callAbi,
     )
+    if writer.guarded {
+      writer.function.markGuardedCall(writer.function.instructionCount() - usize.ONE)
+    }
   } else {
     result = run bulkMemoryCall(&mut writer.*, callee, List<u64>.asSlice(&passed))
     if result == none() {
-      let callAbi = run writer.function.addCallAbi(CallingConvention.C, abiExtension(returned.extension), List<ParameterAbi>.asSlice(&paramAbis))
+      let callAbi = run writer.function.addCallAbiWithClass(CallingConvention.C, abiExtension(returned.extension), cResultClass(returned), List<ParameterAbi>.asSlice(&paramAbis))
+      if returned.passing == CPassing.Indirect {
+        writer.function.setCallSret(callAbi, usize.toU64(returned.layout.size), returned.layout.alignment)
+      }
       result = run writer.function.callWithAbi4(
         Bytes.asSlice(&signature.symbol), List<u64>.asSlice(&passed),
         resultKinds.first, resultKinds.second, resultKinds.third, resultKinds.fourth, callAbi,
       )
+      if writer.guarded {
+        if let Option<CFunction>.None = sealedCall(callee) {
+          writer.function.markGuardedCall(writer.function.instructionCount() - usize.ONE)
+        }
+      }
     }
   }
   if returned.passing == CPassing.Coerce {
@@ -4378,8 +4750,9 @@ effect fn emitCall(
     return run emitCCall(&mut writer.*, function, target, layouts, &foreign[index], callee, arguments,
       providers, diagnostics, destination, normal, failure, span, block)
   }
+  let slot = resultSlot(&writer.*, block)
   return run emitCallInner(&mut writer.*, function, target, layouts, identities,
-    callee, arguments, providers, diagnostics, destination, normal, failure, span, block)
+    callee, arguments, providers, diagnostics, destination, normal, failure, span, block, slot)
 }
 
 // Appends one argument lane passing `value`.
@@ -4660,8 +5033,10 @@ effect fn emitCallInner(
   failure: &Option<FailureEdge>,
   span: Location,
   block: usize,
+  slot: u64,
 ) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
   let output = run emitPlace(&mut writer.*, function, target, layouts, destination)
+  let written = if slot != none() { slot } else { output.value }
   let kind = output.representation
   // A fallible callee takes success and failure out-addresses after its arguments and returns a
   // status: 0 continues at `normal`, 1 at the failure edge (D3).
@@ -4796,7 +5171,7 @@ effect fn emitCallInner(
       Lane.Site => { run appendLane(&mut passed, addressed[hidden.length + 2]) }
       Lane.Result => {
         let pos = List<u64>.length(&passed)
-        run appendLane(&mut passed, output.value)
+        run appendLane(&mut passed, written)
         if isDirectSilkCall {
           noCaptureMask = u64.bitOr(noCaptureMask, callMaskBit(pos))
           outSlotMask = u64.bitOr(outSlotMask, callMaskBit(pos))
@@ -4813,7 +5188,14 @@ effect fn emitCallInner(
         }
       }
       Lane.Context => {
-        if context != none() { run appendLane(&mut passed, context) }
+        if context != none() {
+          let pos = List<u64>.length(&passed)
+          run appendLane(&mut passed, context)
+          if isDirectSilkCall {
+            noCaptureMask = u64.bitOr(noCaptureMask, callMaskBit(pos))
+            outSlotMask = u64.bitOr(outSlotMask, callMaskBit(pos))
+          }
+        }
       }
       Lane.Transfer => {}
     }
@@ -4826,21 +5208,31 @@ effect fn emitCallInner(
     }
   }
   let mut returned = none()
+  let guardSilkCall = writer.forLlvm && !isWasm(target) && InstanceKey.cEntry(&function.key)
+  let fallibleAbi = if fallible && writer.fastPath {
+    run writer.function.addCallAbi(CallingConvention.Silk, AbiExtension.Unsigned, &[])
+  } else {
+    usize.MAX
+  }
   if transport.active {
     let kinds = run internalKinds(&mut writer.*, &transport, fallible)
     if let Callee.Instance {key} = &callee.* {
       let symbol = run InstanceIdentity.name(identities, &key)
       returned = run writer.function.callWithAbi4(Bytes.asSlice(&symbol), List<u64>.asSlice(&passed),
-        kinds[0], kinds[1], kinds[2], kinds[3], usize.MAX)
+        kinds[0], kinds[1], kinds[2], kinds[3], fallibleAbi)
       let callInst = writer.function.instructionCount() - usize.ONE
       if noCaptureMask != 0 { writer.function.markCallNoCapture(callInst, noCaptureMask) }
       if outSlotMask != 0 { writer.function.markCallOutSlot(callInst, outSlotMask) }
       if !fallible && isPureCallBlock(function, block) {
         writer.function.markPureCall(callInst)
       }
+      if guardSilkCall { writer.function.markGuardedCall(callInst) }
     } else {
       returned = run writer.function.callIndirectWithAbi4(indirect, List<u64>.asSlice(&passed),
-        kinds[0], kinds[1], kinds[2], kinds[3], usize.MAX)
+        kinds[0], kinds[1], kinds[2], kinds[3], fallibleAbi)
+      if guardSilkCall {
+        writer.function.markGuardedCall(writer.function.instructionCount() - usize.ONE)
+      }
     }
     let mut first = returned
     if fallible {
@@ -4865,26 +5257,67 @@ effect fn emitCallInner(
   }
   if let Callee.Instance {key} = &callee.* {
     let symbol = run InstanceIdentity.name(identities, &key)
-    returned = run callNamed(&mut writer.*, Bytes.asSlice(&symbol), resultType, List<u64>.asSlice(&passed))
+    if fallibleAbi != usize.MAX {
+      returned = run writer.function.callWithAbi4(Bytes.asSlice(&symbol), List<u64>.asSlice(&passed),
+        resultType, Kind.unit(), Kind.unit(), Kind.unit(), fallibleAbi)
+    } else {
+      returned = run callNamed(&mut writer.*, Bytes.asSlice(&symbol), resultType, List<u64>.asSlice(&passed))
+    }
     let callInst = writer.function.instructionCount() - usize.ONE
     if noCaptureMask != 0 { writer.function.markCallNoCapture(callInst, noCaptureMask) }
     if outSlotMask != 0 { writer.function.markCallOutSlot(callInst, outSlotMask) }
     if !outward && !fallible && isPureCallBlock(function, block) {
       writer.function.markPureCall(callInst)
     }
+    if guardSilkCall { writer.function.markGuardedCall(callInst) }
   } else {
-    returned = run callAddress(&mut writer.*, indirect, List<u64>.asSlice(&passed), resultType)
+    if fallibleAbi != usize.MAX {
+      returned = run writer.function.callIndirectWithAbi4(indirect, List<u64>.asSlice(&passed),
+        resultType, Kind.unit(), Kind.unit(), Kind.unit(), fallibleAbi)
+    } else {
+      returned = run callAddress(&mut writer.*, indirect, List<u64>.asSlice(&passed), resultType)
+    }
+    if guardSilkCall {
+      writer.function.markGuardedCall(writer.function.instructionCount() - usize.ONE)
+    }
   }
   if fallible {
     let onFailure = blockAt(&writer.*, handler)
     let onSuccess = blockAt(&writer.*, normal)
+    if slot != none() {
+      let storeSuccess = run labelled(&mut writer.*, b"result.success")
+      run branchIf(&mut writer.*, returned, onFailure, storeSuccess)
+      run startBlock(&mut writer.*, storeSuccess)
+      run copyResult(&mut writer.*, function, target, layouts, &output, slot)
+      return run branch(&mut writer.*, onSuccess)
+    }
     return run branchIf(&mut writer.*, returned, onFailure, onSuccess)
   }
-  if !kind.unit && !outward {
+  if slot != none() {
+    run copyResult(&mut writer.*, function, target, layouts, &output, slot)
+  } else if !kind.unit && !outward {
     run storeValue(&mut writer.*, &output, &Value {scalar: kind, value: returned})
   }
   let next = blockAt(&writer.*, normal)
   return run branch(&mut writer.*, next)
+}
+
+effect fn copyResult(
+  writer: &mut Writer,
+  function: &MirFunction,
+  target: &Target,
+  layouts: &TypeLayouts,
+  output: &Address,
+  slot: u64,
+) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let source = Address {
+    ty: Interned<Type>.clone(&output.ty),
+    value: slot,
+    alignment: output.alignment,
+    representation: output.representation,
+  }
+  let value = run loadAddress(&mut writer.*, &source)
+  return run storeCopyWith(&mut writer.*, function, target, layouts, output, &value, true)
 }
 
 // Appends the current observer, selected cause and site addresses an observed callee takes.
@@ -5331,6 +5764,9 @@ effect fn emitBlock(
   let mut at = usize.ZERO
   while at < limit {
     run locate(&mut writer.*, Mir.statementOrigin(&statements[at]))
+    let skipped = index < List<usize>.length(&writer.skippedStatements)
+      && List<usize>.get(&writer.skippedStatements, index) == at
+    if !skipped {
     match & statements[at] {
       Statement.Assign {destination, value, origin} => {
         match &value {
@@ -5384,6 +5820,7 @@ effect fn emitBlock(
         run storeOf(&mut writer.*, handle.value, slot, usize.ZERO)
       }
     }
+    }
     at = at + usize.ONE
   }
   if dispatchIndex != usize.MAX {
@@ -5431,6 +5868,12 @@ effect fn emitBlock(
             &callee, &arguments, &providers, &diagnostics, &destination, normal, &failure, origin.location)
         }
       } else {
+        let binding = directBinding(&writer.*, index)
+        let written = if binding == usize.MAX {
+          run Mir.copyPlace(&destination)
+        } else {
+          Place {local: binding, projections: List<Projection>.make()}
+        }
         run emitCall(
           &mut writer.*,
           function,
@@ -5442,7 +5885,7 @@ effect fn emitBlock(
           &arguments,
           &providers,
           &diagnostics,
-          &destination,
+          &written,
           normal,
           &failure,
           origin.location,
@@ -5491,7 +5934,7 @@ effect fn emitBlock(
       Option<Suspended>.Some {value: stepping} => run emitPop(&mut writer.*, target, &stepping, Option<bool>.none())
       Option<Suspended>.None => run trapHere(&mut writer.*)
     }
-    Terminator.Unreachable {..} => run trapHere(&mut writer.*)
+    Terminator.Unreachable {..} => run SsaFunction.unreachable(&mut writer.*.function)
     // An unoptimized build's switch tests its cases in order, as an unoptimized LLVM build's
     // does; an optimized one with enough cases is a switch, which the body emits as a table when
     // its cases are dense (`tableSwitch`).
@@ -5557,6 +6000,9 @@ effect fn emitEntrySlots(
 ) -> () ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
   run emitSlots(&mut writer.*, function, target, layouts, &Option<Suspended>.none())
   run emitCCopySlots(&mut writer.*, function, target, layouts, foreign)
+  if writer.forLlvm && !writer.fastPath {
+    run emitResultSlots(&mut writer.*, function, target, layouts)
+  }
   let locals = List<Local>.asSlice(&function.locals)
   let parameters = List<Interned<Type>>.asSlice(&function.parameters)
   let mut cParameters = List<CAbi.Lane>.make()
@@ -5609,7 +6055,7 @@ effect fn emitEntrySlots(
     }
     let address = Address {ty: Interned<Type>.clone(&parameters[local]), value: slot,
       alignment: parameterLayout.alignment, representation: kind}
-    run storeCopy(&mut writer.*, &address, &Value {scalar: kind, value: input}, true)
+    run storeCopyWith(&mut writer.*, function, target, layouts, &address, &Value {scalar: kind, value: input}, true)
     local = local + usize.ONE
   }
   return run emitHiddenStores(&mut writer.*, function, layouts)
@@ -5713,6 +6159,230 @@ effect fn emitSlots(
     List<u64>.set(&mut writer.*.companions, owned[companionAt], address)
     List<usize>.set(&mut writer.*.companionSlotIds, owned[companionAt], companionSlot)
     companionAt = companionAt + usize.ONE
+  }
+  if writer.forLlvm && List<Variable>.length(&function.variables) > usize.ZERO {
+    if let Option<Suspended>.None = &suspended.* {
+      run emitDebugVariables(&mut writer.*, function, target, layouts)
+    }
+  }
+  return ()
+}
+
+// How a debugger reads a value of a type with no layout of its own to describe.
+struct DebugShape {
+  // 0 unknown, 1 a DWARF base type of `encoding`, 2 a pointer to `inner`, 3 a string.
+  kind: usize,
+  encoding: u64,
+  inner: Option<Interned<Type>>,
+}
+
+fn debugShape(ty: &Interned<Type>) -> DebugShape {
+  return Interned<Type>.with<DebugShape>(
+    ty,
+    |value: &Type| -> DebugShape {
+      return match &value.* {
+        Type.Reference {referent, ..} => DebugShape {
+          kind: 2,
+          encoding: 0,
+          inner: Option<Interned<Type>>.some(Interned<Type>.clone(&referent)),
+        }
+        Type.Pointer {pointee, ..} => DebugShape {
+          kind: 2,
+          encoding: 0,
+          inner: Option<Interned<Type>>.some(Interned<Type>.clone(&pointee)),
+        }
+        Type.String {..} => DebugShape {
+          kind: 3,
+          encoding: 0,
+          inner: Option<Interned<Type>>.none(),
+        }
+        Type.Primitive {name} => {
+          let word = Bytes.asSlice(&name)
+          // DW_ATE_boolean, DW_ATE_UTF, DW_ATE_float, DW_ATE_signed and DW_ATE_unsigned.
+          let mut encoding: u64 = 0
+          if same(word, b"bool") {
+            encoding = 2
+          } else if same(word, b"char") {
+            encoding = 16
+          } else if word.length > usize.ZERO && word[usize.ZERO] == 102 {
+            encoding = 4
+          } else if word.length > usize.ZERO && word[usize.ZERO] == 105 {
+            encoding = 5
+          } else if word.length > usize.ZERO && word[usize.ZERO] == 117 {
+            encoding = 7
+          }
+          if encoding == 0 {
+            return DebugShape {kind: 0, encoding: 0, inner: Option<Interned<Type>>.none()}
+          }
+          return DebugShape {kind: 1, encoding: encoding, inner: Option<Interned<Type>>.none()}
+        }
+        _ => DebugShape {kind: 0, encoding: 0, inner: Option<Interned<Type>>.none()}
+      }
+    },
+  )
+}
+
+// Appends the debug type words of `ty` (`Bitcode.Module.variable`), spelled as `viewer` reads it,
+// following at most `depth` levels of members and pointees and describing at most `budget` members
+// in all.
+effect fn debugType(
+  words: &mut List<u64>,
+  ty: &Interned<Type>,
+  layouts: &TypeLayouts,
+  target: &Target,
+  viewer: &ModuleId,
+  depth: usize,
+  budget: &mut usize,
+) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let found = run TypeLayouts.firstMatching(layouts, ty)
+  if depth == usize.ZERO || found == usize.MAX {
+    return run List<u64>.append(&mut words.*, 0)
+  }
+  let listed = TypeLayouts.list(layouts)
+  let layout = Interned<Layout>.clone(&listed[found].layout)
+  let metrics = Interned<Layout>.with<Metrics>(&layout, Layout.metrics)
+  let mut name = Bytes.make()
+  if let Option<Bytes>.Some {value} = run TypeText.displayRuntime(ty, viewer) {
+    name = move value
+  }
+  let bits = usize.toU64(metrics.size * 8)
+  let pointerBits = u32.toU64(Target.pointerBits(target))
+  let shape = debugShape(ty)
+  if shape.kind == 1 {
+    let basic: [u64; 3] = [1, shape.encoding, bits]
+    run List<u64>.appendSlice(&mut words.*, &basic)
+    return run Bitcode.appendName(&mut words.*, Bytes.asSlice(&name))
+  }
+  if shape.kind == 2 && metrics.abi == Abi.Pointer {
+    let pointer: [u64; 2] = [2, pointerBits]
+    run List<u64>.appendSlice(&mut words.*, &pointer)
+    if let Option<Interned<Type>>.Some {value: inner} = &shape.inner {
+      return run debugType(&mut words.*, &inner, layouts, target, viewer, depth - usize.ONE, &mut budget.*)
+    }
+    return run List<u64>.append(&mut words.*, 0)
+  }
+  let header: [u64; 3] = [3, bits, usize.toU64(metrics.alignment * 8)]
+  if shape.kind == 3 || Interned<Layout>.with<bool>(&layout, |value: &Layout| -> bool {
+    return match &value.storage {
+      Storage.Slice {..} => true
+      _ => false
+    }
+  }) {
+    let mut lengthOffset = pointerBits / 8
+    if let Option<SliceFacts>.Some {value: facts} = Interned<Layout>.with<Option<SliceFacts>>(&layout, Layout.sliceFacts) {
+      lengthOffset = usize.toU64(facts.lengthOffset)
+    }
+    run List<u64>.appendSlice(&mut words.*, &header)
+    run Bitcode.appendName(&mut words.*, Bytes.asSlice(&name))
+    run List<u64>.append(&mut words.*, 2)
+    run Bitcode.appendName(&mut words.*, b"pointer")
+    let pointer: [u64; 3] = [0, 2, pointerBits]
+    run List<u64>.appendSlice(&mut words.*, &pointer)
+    if shape.kind == 3 {
+      let byte: [u64; 3] = [1, 7, 8]
+      run List<u64>.appendSlice(&mut words.*, &byte)
+      run Bitcode.appendName(&mut words.*, b"u8")
+    } else if let Option<SliceFacts>.Some {value: facts} = Interned<Layout>.with<Option<SliceFacts>>(&layout, Layout.sliceFacts) {
+      run debugType(&mut words.*, &facts.element, layouts, target, viewer, depth - usize.ONE, &mut budget.*)
+    } else {
+      run List<u64>.append(&mut words.*, 0)
+    }
+    run Bitcode.appendName(&mut words.*, b"length")
+    let length: [u64; 4] = [lengthOffset * 8, 1, 7, pointerBits]
+    run List<u64>.appendSlice(&mut words.*, &length)
+    return run Bitcode.appendName(&mut words.*, b"usize")
+  }
+  if let Option<TaggedFacts>.Some {value: tagged} = Interned<Layout>.with<Option<TaggedFacts>>(&layout, Layout.taggedFacts) {
+    run List<u64>.appendSlice(&mut words.*, &header)
+    run Bitcode.appendName(&mut words.*, Bytes.asSlice(&name))
+    run List<u64>.append(&mut words.*, 1)
+    run Bitcode.appendName(&mut words.*, b"tag")
+    let tag: [u64; 4] = [0, 1, 7, usize.toU64(tagged.tagSize * 8)]
+    run List<u64>.appendSlice(&mut words.*, &tag)
+    return run Bitcode.appendName(&mut words.*, b"")
+  }
+  let count = Interned<Layout>.with<usize>(&layout, Layout.fieldCount)
+  if count == usize.ZERO && metrics.abi == Abi.Integer && metrics.size > usize.ZERO {
+    let tag: [u64; 3] = [1, 7, bits]
+    run List<u64>.appendSlice(&mut words.*, &tag)
+    return run Bitcode.appendName(&mut words.*, Bytes.asSlice(&name))
+  }
+  if count == usize.ZERO {
+    run List<u64>.appendSlice(&mut words.*, &header)
+    run Bitcode.appendName(&mut words.*, Bytes.asSlice(&name))
+    return run List<u64>.append(&mut words.*, 0)
+  }
+  let sequence = Interned<Layout>.with<bool>(&layout, |value: &Layout| -> bool {
+    return match &value.storage {
+      Storage.Sequence {..} => true
+      _ => false
+    }
+  })
+  let mut shown = count
+  if shown > 64 { shown = 64 }
+  if shown > budget.* { shown = budget.* }
+  budget.* = budget.* - shown
+  run List<u64>.appendSlice(&mut words.*, &header)
+  run Bitcode.appendName(&mut words.*, Bytes.asSlice(&name))
+  run List<u64>.append(&mut words.*, usize.toU64(shown))
+  let mut index = usize.ZERO
+  while index < shown {
+    let mut label = Bytes.make()
+    if sequence { run Bytes.append(&mut label, b"[") }
+    run appendDecimal(&mut label, usize.toU64(index))
+    if sequence { run Bytes.append(&mut label, b"]") }
+    run Bitcode.appendName(&mut words.*, Bytes.asSlice(&label))
+    let field = Interned<Layout>.with<Option<Field>>(&layout, |value: &Layout| -> Option<Field> {
+      return Layout.fieldAt(value, index)
+    })
+    if let Option<Field>.Some {value: member} = move field {
+      run List<u64>.append(&mut words.*, usize.toU64(member.offset * 8))
+      run debugType(&mut words.*, &member.ty, layouts, target, viewer, depth - usize.ONE, &mut budget.*)
+    } else {
+      let unknown: [u64; 2] = [0, 0]
+      run List<u64>.appendSlice(&mut words.*, &unknown)
+    }
+    index = index + usize.ONE
+  }
+  return ()
+}
+
+effect fn emitDebugVariables(
+  writer: &mut Writer,
+  function: &MirFunction,
+  target: &Target,
+  layouts: &TypeLayouts,
+) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let locals = List<Local>.asSlice(&function.locals)
+  let variables = List<Variable>.asSlice(&function.variables)
+  let owner = InstanceKey.identity(&function.key)
+  let viewer = Interned<DeclarationId>.with<ModuleId>(&owner, |id: &DeclarationId| -> ModuleId {
+    return ModuleId.copy(id.moduleId())
+  })
+  let mut at = usize.ZERO
+  while at < variables.length {
+    let local = variables[at].local
+    let mut slotId = usize.MAX
+    if local < List<usize>.length(&writer.slotIds) {
+      slotId = List<usize>.get(&writer.slotIds, local)
+    }
+    if slotId != usize.MAX && local < locals.length {
+      let mut words = List<u64>.make()
+      let mut budget: usize = 256
+      run debugType(&mut words, &locals[local].ty, layouts, target, &viewer, 4, &mut budget)
+      let place = variables[at].place
+      let line = u64.shiftRight(place, 24)
+      let column = u64.bitAnd(place, 16777215)
+      run writer.function.addDebugVariable(
+        Bytes.asSlice(&variables[at].name),
+        slotId,
+        line,
+        column,
+        variables[at].argument,
+        List<u64>.asSlice(&words),
+      )
+    }
+    at = at + usize.ONE
   }
   return ()
 }
@@ -6048,7 +6718,65 @@ pub effect fn lower(
   verify: bool,
   simd128: bool,
 ) -> Lowered ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
-  return run lowerInternal(function, target, supplied, foreign, identities, suspension, shared, hostExport, level, skipped, verify, simd128, false)
+  return run lowerInternal(function, target, supplied, foreign, identities, suspension, shared, hostExport, level, skipped, verify, simd128, false, false, false, &Option<ContentHash>.none())
+}
+
+/// Lowers one MIR definition into SSA functions and static data objects prepared for LLVM bitcode
+/// emission (`SsaLlvm`), preserving LLVM attributes, foreign unwind guards, `.seen` coverage probes,
+/// `-O0` `.frame` entries, and DWARF debug variables.
+///
+/// # Errors
+///
+/// - `Gap` if lowering encounters an incomplete or invalid MIR layout, type, or location.
+/// - `Unsupported` if `function` uses an unsupported construct on `target`.
+/// - `OutOfMemoryError` if allocation fails.
+pub effect fn lowerForLlvm(
+  function: &MirFunction,
+  target: &Target,
+  supplied: &[TypeLayout],
+  foreign: &[CAbi.Signature],
+  identities: &[InstanceIdentity],
+  suspension: &Option<CoroutineFacts>,
+  fastPath: bool,
+  hostExport: bool,
+  seen: &Option<ContentHash>,
+  verify: bool,
+) -> Lowered ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let level = if fastPath { Level.None } else { Level.Speed }
+  let skipped = Skipped.none()
+  let mut lowered = run lowerInternal(
+    function,
+    target,
+    supplied,
+    foreign,
+    identities,
+    suspension,
+    false,
+    hostExport,
+    level,
+    &skipped,
+    verify,
+    true,
+    true,
+    true,
+    fastPath,
+    seen,
+  )
+  let count = List<LoweredFunction>.length(&lowered.functions)
+  let fns = List<LoweredFunction>.asMutSlice(&mut lowered.functions)
+  let mut at = usize.ZERO
+  while at < count {
+    run SsaPromotion.promoteScalars(&mut fns[at].function)
+    if !fastPath {
+      let graph = run SsaGraph.of(&fns[at].function)
+      drop run SsaLifetimes.insert(&mut fns[at].function, &graph)
+    }
+    if verify {
+      run SsaVerification.verify(&fns[at].function, b"llvm lowering")
+    }
+    at = at + usize.ONE
+  }
+  return move lowered
 }
 
 /// Stage-1 lowering for two-stage SSA inlining (§6.4): lowers one MIR definition into finished,
@@ -6068,7 +6796,7 @@ pub effect fn lowerRaw(
   verify: bool,
   simd128: bool,
 ) -> Lowered ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
-  return run lowerInternal(function, target, supplied, foreign, identities, suspension, shared, hostExport, level, skipped, verify, simd128, true)
+  return run lowerInternal(function, target, supplied, foreign, identities, suspension, shared, hostExport, level, skipped, verify, simd128, true, false, false, &Option<ContentHash>.none())
 }
 
 /// Stage-2 preparation after two-stage SSA inlining (§6.4): runs `SsaPipeline.prepare` and
@@ -6112,6 +6840,9 @@ effect fn lowerInternal(
   verify: bool,
   simd128: bool,
   deferPipeline: bool,
+  forLlvm: bool,
+  fastPath: bool,
+  seen: &Option<ContentHash>,
 ) -> Lowered ! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
   // The lookup index lives only while this instance's code is built.
   let indexed = run TypeLayouts.copyOf(supplied)
@@ -6122,6 +6853,9 @@ effect fn lowerInternal(
   writer.verify = verify
   writer.packBytes = writer.wasmTarget && !simd128
   writer.deferPipeline = deferPipeline
+  writer.forLlvm = forLlvm
+  writer.fastPath = fastPath
+  writer.guarded = forLlvm && !isWasm(target) && foreignGuard(function)
   run List<u64>.appendSlice(&mut writer.lines, List<u64>.asSlice(&function.lines))
   let locals = List<Local>.asSlice(&function.locals)
   let resultFacts = run layoutOf(layouts, &function.result, function, locals[usize.ZERO].origin.location)
@@ -6133,7 +6867,7 @@ effect fn lowerInternal(
   let exported = InstanceKey.cEntry(&function.key)
   let symbol = run InstanceIdentity.name(identities, &function.key)
   writer.symbol = move symbol
-  if function.variadic && isWasm(target) { run unsupported(b"a variadic C export", Bytes.asSlice(&writer.symbol)) }
+  if function.variadic && isWasm(target) && !writer.forLlvm { run unsupported(b"a variadic C export", Bytes.asSlice(&writer.symbol)) }
   let mut cResult = Option<CAbi.Lane>.none()
   let mut cParameters = List<CAbi.Lane>.make()
   if exported {
@@ -6148,6 +6882,7 @@ effect fn lowerInternal(
   let mut fourthResultType = Kind.unit()
   let mut resultExtension = AbiExtension.None
   let mut outward = result.aggregate || passedIndirectly(result)
+  let mut resultClass = AbiValueClass.Default
   if let Option<CAbi.Lane>.Some {value: returned} = &cResult {
     outward = returned.passing == CPassing.Indirect
     let kinds = run cResultKinds(&returned, writer.pointerBits, !isWasm(target), Bytes.asSlice(&writer.symbol))
@@ -6156,10 +6891,16 @@ effect fn lowerInternal(
     thirdResultType = kinds.third
     fourthResultType = kinds.fourth
     resultExtension = abiExtension(returned.extension)
+    resultClass = cResultClass(&returned)
   } else if fallible {
     resultType = Kind.flag()
+    if writer.fastPath { resultExtension = AbiExtension.Unsigned }
   } else if !outward {
     resultType = run typeOf(&mut writer, result)
+    if writer.fastPath && !result.aggregate && !result.pointer && !result.unit && !result.floating
+      && result.lanes == usize.ZERO && result.bits == usize.ONE {
+      resultExtension = AbiExtension.Unsigned
+    }
   }
   if !exported {
     writer.ordinaryReturn = run internalReturn(target, layouts, &function.result, result, function, locals[usize.ZERO].origin.location, fallible)
@@ -6175,8 +6916,53 @@ effect fn lowerInternal(
   let base = run Bytes.copy(Bytes.asSlice(&writer.symbol))
   run beginFunction(&mut writer, Bytes.asSlice(&base))
   run writer.function.setFeatures(Bytes.asSlice(&function.features))
+  if writer.forLlvm {
+    if InstanceKey.fixedLinkage(&function.key) && hostExport && isWasm(target)
+      && !same(Bytes.asSlice(&writer.symbol), b"main") {
+      run writer.function.setWasmExportName(Bytes.asSlice(&writer.symbol))
+    }
+    if exported && hostExport && same(Target.operatingSystem(target), b"windows") {
+      writer.function.dllExport = true
+    }
+    let inliningFlag: u8 = match function.inlining {
+      Inlining.Default => 0
+      Inlining.Hint => attributeInlineHint
+      Inlining.Always => attributeAlwaysInline
+      Inlining.Never => attributeNoInline
+      Inlining.Cold => attributeCold
+    }
+    let inlinedGuard = writer.guarded && !exported
+      && (function.inlining == Inlining.Always || function.inlining == Inlining.Hint)
+    let mut cAttrs: u8 = 0
+    if inlinedGuard {
+      cAttrs = u8.bitOr(attributeNoUnwind, inliningFlag)
+    } else if writer.guarded {
+      cAttrs = u8.bitOr(attributeNoInline, attributeNoUnwind)
+    } else if inliningFlag != 0 {
+      cAttrs = inliningFlag
+      if function.inlining == Inlining.Cold {
+        cAttrs = u8.bitOr(cAttrs, attributeNoInline)
+      }
+    }
+    if function.optimizeSize && !writer.guarded {
+      cAttrs = u8.bitOr(cAttrs, u8.bitOr(attributeOptimizeForSize, attributeMinSize))
+    }
+    if same(Target.operatingSystem(target), b"darwin") {
+      cAttrs = u8.bitOr(cAttrs, attributeFramePointerNonLeaf)
+    }
+    writer.function.cAttributes = cAttrs
+    if writer.guarded {
+      run writer.function.setPersonality(b"__silk_foreign_personality")
+    }
+    if let Option<ContentHash>.Some {value: digest} = &seen.* {
+      run seenRecord(&mut writer, target, &digest)
+    }
+  }
   if exported {
     writer.function.setCallingConvention(CallingConvention.C, function.variadic, resultExtension)
+    writer.function.setResultClass(resultClass)
+  } else if resultExtension != AbiExtension.None {
+    writer.function.setCallingConvention(CallingConvention.Silk, false, resultExtension)
   }
   writer.function.setResults4(resultType, secondResultType, thirdResultType, fourthResultType)
   let shape = run LoweringPlan.ordinaryShape(LoweringPlan.callable(function), (outward || fallible) && !writer.ordinaryReturn.active)
@@ -6188,6 +6974,10 @@ effect fn lowerInternal(
         writer.out = run parameterOf(&mut writer, pointer)
         if exported {
           writer.function.setArgumentAbi(writer.out, ParameterAbi {extension: AbiExtension.None, byvalSize: 0, byvalAlignment: usize.ZERO, sret: true, groupRemaining: 0, stackAlignment: usize.ZERO})
+          if let Option<CAbi.Lane>.Some {value: returned} = &cResult {
+            writer.function.setArgumentSretSize(writer.out, usize.toU64(returned.layout.size))
+            writer.function.setArgumentAlignment(writer.out, returned.layout.alignment)
+          }
         } else {
           // A Silk caller's destination is a fresh temporary.
           run writer.function.setExclusive(writer.out)
@@ -6226,6 +7016,9 @@ effect fn lowerInternal(
             if (split.count == usize.ZERO && LoweringPlan.exclusiveParameter(facts, lane)) || LoweringPlan.exclusiveBorrow(&parameters[at]) {
               run writer.function.setExclusive(added)
             }
+            if split.count == usize.ZERO && LoweringPlan.exclusiveParameter(facts, lane) {
+              writer.function.setArgumentAlignment(added, facts.alignment)
+            }
             // A by-value aggregate's whole storage is there, and a reference's whole referent.
             let mut reach = run LoweringPlan.referenceReach(layouts, &parameters[at])
             if split.count == usize.ZERO && LoweringPlan.exclusiveParameter(facts, lane) { reach = facts.size }
@@ -6258,8 +7051,11 @@ effect fn lowerInternal(
     writer.variadic = run parameterOf(&mut writer, pointer)
   }
   // A host export names the fixed-linkage C exports except target support symbols and `main`.
+  // When targeting LLVM bitcode, each unit fragment exports its Silk symbol so `Module.mergeAll`,
+  // `ReleaseUnits`, and `Bitcode.compileUnit` can resolve cross-fragment calls and internalize
+  // unexported definitions.
   let mut exportName = Bytes.make()
-  if InstanceKey.fixedLinkage(&function.key) && hostExport && !same(Bytes.asSlice(&writer.symbol), b"main") {
+  if writer.forLlvm || (InstanceKey.fixedLinkage(&function.key) && hostExport && !same(Bytes.asSlice(&writer.symbol), b"main")) {
     exportName = run Bytes.copy(Bytes.asSlice(&writer.symbol))
   }
   if let Option<Facts>.Some {value: facts} = &suspension.* {
@@ -6296,6 +7092,9 @@ effect fn lowerInternal(
   if hasExpect(function) {
     writer.expected = run expectedLocals(function)
   }
+  if writer.forLlvm && !writer.fastPath {
+    run directBindings(&mut writer, function, layouts)
+  }
   let mut at = usize.ZERO
   while at < blocks.length {
     if hasSkipped && List<bool>.get(&observerPlan.skipped, at) {
@@ -6305,6 +7104,7 @@ effect fn lowerInternal(
     let handle = blockAt(&writer, at)
     run startBlock(&mut writer, handle)
     if at == usize.ZERO {
+      run markSeen(&mut writer)
       run emitEntrySlots(&mut writer, function, target, layouts, foreign)
       run emitDropCopySlots(&mut writer, function, target, layouts)
       if function.variadic && exported {
@@ -6339,6 +7139,10 @@ effect fn defineThreadStart(writer: &mut Writer, entry: &[u8]) -> () ! Unsupport
   let pointer = run pointerType(&mut writer.*)
   let int32 = run integerType(&mut writer.*, 32)
   run beginFunction(&mut writer.*, b"wasi_thread_start")
+  if writer.forLlvm {
+    writer.function.cAttributes = attributeNoUnwind
+    run writer.function.setWasmExportName(b"wasi_thread_start")
+  }
   drop run parameterOf(&mut writer.*, int32)
   let handle = run parameterOf(&mut writer.*, pointer)
   let start = run labelled(&mut writer.*, b"entry")
@@ -6358,7 +7162,20 @@ effect fn defineThreadStart(writer: &mut Writer, entry: &[u8]) -> () ! Unsupport
   let stackWord = run binaryOf(&mut writer.*, Binary.And, blockWord, sixteen)
   let block = run castTo(&mut writer.*, Cast.IntToPtr, blockWord, pointer)
   let stack = run castTo(&mut writer.*, Cast.IntToPtr, stackWord, pointer)
-  run SsaFunction.globalSet(&mut writer.*.function, usize.ZERO, stack)
+  if writer.forLlvm {
+    drop run writer.function.inlineAsm(
+      b"local.get $0\nglobal.set __stack_pointer",
+      b"r",
+      b"",
+      MemoryEffect.Write,
+      true,
+      false,
+      &[stack],
+      Kind.unit(),
+    )
+  } else {
+    run SsaFunction.globalSet(&mut writer.*.function, usize.ZERO, stack)
+  }
   let blockArguments = [block]
   drop run callNamed(&mut writer.*, b"__wasm_init_tls", Kind.unit(), &blockArguments)
   let entryArguments = [handle]
@@ -6639,7 +7456,11 @@ effect fn threadPointer(writer: &mut Writer, word: usize, symbol: &[u8]) -> u64 
     if same(Bytes.asSlice(&objects[at].symbol), symbol) { defined = true }
     at = at + usize.ONE
   }
-  if !defined { run defineObject(&mut writer.*, symbol, word, run Bytes.zeroed(word), List<DataPointer>.make(), false, true, false) }
+  if !defined {
+    let forLlvm = writer.forLlvm
+    run defineObjectFull(&mut writer.*, symbol, word, run Bytes.zeroed(word), List<DataPointer>.make(),
+      false, true, false, false, Bytes.make(), forLlvm, false)
+  }
   return run writer.function.symbolAddress(symbol, 0, true)
 }
 
@@ -6678,6 +7499,7 @@ effect fn emitDriver(writer: &mut Writer, function: &MirFunction, target: &Targe
   if packageStart(function) { return run emitPackageDriver(&mut writer.*, function, target, layouts, stepping, symbol) }
   let entry = run labelled(&mut writer.*, b"entry")
   run startBlock(&mut writer.*, entry)
+  run markSeen(&mut writer.*)
   let steps = run stepRecord(&mut writer.*, word)
   let transfer = run allocaOf(&mut writer.*, word * 4, word)
   let null = run nullOf(&mut writer.*)
@@ -6749,6 +7571,7 @@ effect fn emitPackageDriver(writer: &mut Writer, function: &MirFunction, target:
   let word = wordSize(target)
   let entry = run labelled(&mut writer.*, b"entry")
   run startBlock(&mut writer.*, entry)
+  run markSeen(&mut writer.*)
   let steps = run stepRecord(&mut writer.*, word)
   let header = List<u64>.get(&writer.parameters, usize.ZERO)
   let transfer = run byteOffset(&mut writer.*, header, usize.ZERO)
@@ -6796,6 +7619,7 @@ effect fn emitEnter(writer: &mut Writer, function: &MirFunction, target: &Target
   let pointer = run pointerType(&mut writer.*)
   let entry = run labelled(&mut writer.*, b"entry")
   run startBlock(&mut writer.*, entry)
+  run markSeen(&mut writer.*)
   let current = run loadPointer(&mut writer.*, transfer, usize.ZERO)
   let missing = run isNull(&mut writer.*, current)
   let create = run labelled(&mut writer.*, b"create")
@@ -6915,7 +7739,8 @@ effect fn emitEnter(writer: &mut Writer, function: &MirFunction, target: &Target
   }
   run storeWordAt(&mut writer.*, frame, transfer, Coroutine.transferTop(word))
   run returnVoid(&mut writer.*)
-  return run endBody(&mut writer.*, b"")
+  let enterExport = if writer.forLlvm { Bytes.asSlice(&name) } else { b"" }
+  return run endBody(&mut writer.*, enterExport)
 }
 
 // Copies one state's saved locals between their stack slots and the frame.
@@ -6945,6 +7770,10 @@ effect fn emitStep(writer: &mut Writer, function: &MirFunction, target: &Target,
   run frameEntry(&mut writer.*, function, target, b"$step")
   run beginFunction(&mut writer.*, Bytes.asSlice(&name))
   run writer.function.setFeatures(Bytes.asSlice(&function.features))
+  if writer.forLlvm && writer.guarded {
+    writer.function.cAttributes = u8.bitOr(attributeNoInline, attributeNoUnwind)
+    run writer.function.setPersonality(b"__silk_foreign_personality")
+  }
   writer.transfer = run parameterOf(&mut writer.*, pointer)
   writer.frame = run parameterOf(&mut writer.*, pointer)
   writer.function.setResult(int32)
@@ -7102,7 +7931,8 @@ effect fn emitStep(writer: &mut Writer, function: &MirFunction, target: &Target,
     }
     at = at + usize.ONE
   }
-  return run endBody(&mut writer.*, b"")
+  let stepExport = if writer.forLlvm { Bytes.asSlice(&name) } else { b"" }
+  return run endBody(&mut writer.*, stepExport)
 }
 
 // Completes the frame on top: records whether it failed, pops it, releases it to its storage
@@ -7311,6 +8141,142 @@ effect fn emitSuspendingCall(
     return run branchIf(&mut writer.*, taken, onFailure, onSuccess)
   }
   return run branch(&mut writer.*, onSuccess)
+}
+
+fn cResultClass(lane: &CAbi.Lane) -> AbiValueClass {
+  if lane.passing == CPassing.Coerce && lane.grouped && List<CPiece>.length(&lane.pieces) > usize.ONE {
+    return AbiValueClass.GroupedArray
+  }
+  return AbiValueClass.Default
+}
+
+fn directMinimumSize() -> usize { return 128 }
+
+fn directBinding(writer: &Writer, index: usize) -> usize {
+  if index < List<usize>.length(&writer.direct) {
+    return List<usize>.get(&writer.direct, index)
+  }
+  return usize.MAX
+}
+
+fn resultSlot(writer: &Writer, index: usize) -> u64 {
+  if index < List<u64>.length(&writer.results) {
+    return List<u64>.get(&writer.results, index)
+  }
+  return none()
+}
+
+fn writesLocal(place: &Place) -> bool {
+  let steps = List<Projection>.asSlice(&place.projections)
+  let mut at = usize.ZERO
+  while at < steps.length {
+    if let Projection.Deref = &steps[at] { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn directBindings(writer: &mut Writer, function: &MirFunction, layouts: &TypeLayouts) -> ()
+! Gap | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let candidates = run MirCoalesce.directBindings(function)
+  let single = List<usize>.asSlice(&candidates.single)
+  let found = List<MirCoalesce.JoinBinding>.asSlice(&candidates.joins)
+  if single.length == usize.ZERO && found.length == usize.ZERO { return () }
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let locals = List<Local>.asSlice(&function.locals)
+  let mut result = run List<usize>.makeWithCapacity(blocks.length)
+  run List<usize>.appendRepeated(&mut result, usize.MAX, blocks.length)
+  let mut skipped = run List<usize>.makeWithCapacity(blocks.length)
+  run List<usize>.appendRepeated(&mut skipped, usize.MAX, blocks.length)
+  let mut at = usize.ZERO
+  while at < single.length {
+    let binding = single[at]
+    if binding != usize.MAX {
+      let facts = run layoutOf(layouts, &locals[binding].ty, function, locals[binding].origin.location)
+      if facts.size >= directMinimumSize() {
+        if let Terminator.Call {call} = &blocks[at].terminator {
+          let CallTerminator {normal, ..} = &call.get().*
+          List<usize>.set(&mut result, at, binding)
+          List<usize>.set(&mut skipped, normal, usize.ZERO)
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  let mut join = usize.ZERO
+  while join < found.length {
+    let candidate = &found[join]
+    join = join + usize.ONE
+    if List<usize>.get(&skipped, candidate.block) != usize.MAX { continue }
+    let calls = List<usize>.asSlice(&candidate.calls)
+    let mut free = true
+    let mut call = usize.ZERO
+    while call < calls.length {
+      if List<usize>.get(&result, calls[call]) != usize.MAX { free = false }
+      call = call + usize.ONE
+    }
+    if !free { continue }
+    let facts = run layoutOf(layouts, &locals[candidate.binding].ty, function, locals[candidate.binding].origin.location)
+    if facts.size < directMinimumSize() { continue }
+    call = usize.ZERO
+    while call < calls.length {
+      List<usize>.set(&mut result, calls[call], candidate.binding)
+      call = call + usize.ONE
+    }
+    List<usize>.set(&mut skipped, candidate.block, candidate.index)
+  }
+  writer.direct = move result
+  writer.skippedStatements = move skipped
+  return ()
+}
+
+effect fn emitResultSlots(writer: &mut Writer, function: &MirFunction, target: &Target, layouts: &TypeLayouts) -> ()
+! Gap | Unsupported | OutOfMemoryError ? &mut Allocator | &mut Types {
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let locals = List<Local>.asSlice(&function.locals)
+  let mut stated = run List<bool>.makeWithCapacity(locals.length)
+  run List<bool>.appendRepeated(&mut stated, false, locals.length)
+  let mut calls = false
+  let mut block = usize.ZERO
+  while block < blocks.length {
+    let statements = List<Statement>.asSlice(&blocks[block].statements)
+    let mut at = usize.ZERO
+    while at < statements.length {
+      if let Statement.Assign {destination, ..} = &statements[at] {
+        if writesLocal(&destination) { List<bool>.set(&mut stated, destination.local, true) }
+      }
+      at = at + usize.ONE
+    }
+    if let Terminator.Call {..} = &blocks[block].terminator { calls = true }
+    block = block + usize.ONE
+  }
+  if !calls { return () }
+  let mut results = run List<u64>.makeWithCapacity(blocks.length)
+  run List<u64>.appendRepeated(&mut results, none(), blocks.length)
+  block = usize.ZERO
+  while block < blocks.length {
+    if let Terminator.Call {call} = &blocks[block].terminator {
+      let CallTerminator {callee, destination, ..} = &call.get().*
+      let silk = match &callee {
+        Callee.Extern {..} => false
+        Callee.NativeIndirect {..} => false
+        _ => true
+      }
+      let local = destination.local
+      if silk && List<Projection>.length(&destination.projections) == usize.ZERO
+        && directBinding(&writer.*, block) == usize.MAX && List<bool>.get(&stated, local) {
+        let facts = run layoutOf(layouts, &locals[local].ty, function, locals[local].origin.location)
+        let kind = storageRepresentation(&locals[local].ty, target, facts)
+        if (kind.aggregate || passedIndirectly(kind)) && facts.size < directMinimumSize() {
+          let address = run allocaOf(&mut writer.*, facts.size, facts.alignment)
+          List<u64>.set(&mut results, block, address)
+        }
+      }
+    }
+    block = block + usize.ONE
+  }
+  writer.results = move results
+  return ()
 }
 
 fn abiExtension(extension: CExtension) -> AbiExtension {
@@ -7592,6 +8558,10 @@ effect fn locate(writer: &mut Writer, origin: Option<Origin>) -> () ! Unsupporte
       break
     }
     if found < wanted { low = middle + usize.ONE } else { high = middle }
+  }
+  if writer.forLlvm {
+    writer.function.setPlaceAndPosition(place, wanted)
+    return ()
   }
   if place == 0 { return () }
   writer.function.locate(place)

@@ -1,0 +1,2018 @@
+//! LLVM bitcode unit lowering and module-level fragment helpers.
+//!
+//! # When to use
+//! Call [`emit`] to lower one MIR instance through `SsaLower.lowerForLlvm` and `SsaLlvm`,
+//! [`unitHead`] and [`runtimeUnit`] to emit the shared runtime declarations and definitions,
+//! [`foreignDeclarations`] and [`exportedObject`] for C FFI imports and exported statics,
+//! [`retained`] for `@llvm.used`, and [`seenSection`] for coverage-table section discovery.
+
+import CompilerBug
+import backend.Bitcode
+import backend.Bitcode { Module }
+import backend.CAbi
+import backend.CAbiClassifier {
+  Extension as CExtension,
+  Passing as CPassing,
+  Piece as CPiece,
+  RegisterClass,
+}
+import backend.Coroutine { Coroutine, Facts }
+import backend.Gap { Gap }
+import backend.InstanceIdentity { InstanceIdentity }
+import backend.Layout { Abi, TypeLayout }
+import backend.LoweringPlan { Representation }
+import backend.Mir { MirFunction }
+import backend.SsaData { Lowered }
+import backend.SsaLlvm
+import backend.SsaLlvm { EmitOptions, Unsupported as SsaLlvmUnsupported }
+import backend.SsaLower
+import backend.SsaLower { Unsupported as SsaLowerUnsupported }
+import semantic.ContentHash { ContentHash }
+import semantic.Target { Target }
+import semantic.Type { Type }
+import semantic.Types { Types }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.interned { Interned }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u32
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import silk.text.string { String }
+
+struct Writer {
+  module: Module,
+  coff: bool,
+}
+
+struct Signature {
+  types: List<u64>,
+  names: List<u64>,
+  /// `[position, length, encoding...]` runs.
+  attributes: List<u64>,
+}
+
+/// One deduplicated foreign declaration candidate owned by an instance answer; `text` is its
+/// serialized bitcode fragment.
+pub struct Declaration {
+  /// Stable serialized contract bytes of the declared C signature.
+  pub contract: Bytes,
+  /// Target symbol name of the declared function or global object.
+  pub symbol: Bytes,
+  /// Serialized `SLKF` bitcode fragment declaring this symbol.
+  pub text: Bytes,
+  /// The source declaration of `symbol`, as `DeclarationId` content, and the byte offsets its
+  /// header starts and ends at, so a conflict between two candidates can name both declarations.
+  /// The semantic store fills them in; they are empty until it does.
+  pub origin: Bytes,
+  /// Byte offset where the declaration header begins in `origin`, or `0` when unfilled.
+  pub start: usize,
+  /// Byte offset where the declaration header ends in `origin`, or `0` when unfilled.
+  pub end: usize,
+}
+
+impl Declaration {
+  /// Deep-copies this declaration candidate, duplicating its owned `Bytes` buffers.
+  pub effect fn copy(self: &Self) -> Declaration
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return Declaration {
+      contract: run Bytes.copy(Bytes.asSlice(&self.contract)),
+      symbol: run Bytes.copy(Bytes.asSlice(&self.symbol)),
+      text: run Bytes.copy(Bytes.asSlice(&self.text)),
+      origin: run Bytes.copy(Bytes.asSlice(&self.origin)),
+      start: self.start,
+      end: self.end,
+    }
+  }
+}
+
+/// One statically evaluated C scalar that initializes an exported C object.
+pub union ObjectConstant {
+  /// Two's complement integer value, negated when `negative` is `true`.
+  Integer {
+    /// Whether the integer value is negative.
+    pub negative: bool,
+    /// Unsigned magnitude of the integer value.
+    pub magnitude: u64,
+  },
+  /// Floating-point bit pattern: binary32 bits in the low 32 bits when `single`, else binary64.
+  Float {
+    /// Raw IEEE-754 bit pattern.
+    pub bits: u64,
+    /// Whether `bits` represents a 32-bit `float` rather than a 64-bit `double`.
+    pub single: bool,
+  },
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut at = usize.ZERO
+  while at < a.length {
+    if a[at] != b[at] {
+      return false
+    }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn writerFor(target: &Target) -> Writer
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut writer = writerEmpty()
+  writer.coff = same(Target.objectFormat(target), b"coff")
+  run Module.reserveCode(&mut writer.module, 1024, 256)
+  return move writer
+}
+
+fn writerEmpty() -> Writer {
+  return Writer {
+    module: Module.make(),
+    coff: false,
+  }
+}
+
+fn wordSize(target: &Target) -> usize {
+  return u32.toUsize(Target.pointerBits(target)) / 8
+}
+
+fn unwinds(target: &Target) -> bool {
+  return !same(Target.objectFormat(target), b"wasm")
+}
+
+fn frameLimit() -> usize {
+  return 64
+}
+
+fn companionHandleOffset(target: &Target) -> usize {
+  return wordSize(target) * 4
+}
+
+fn framesStart(target: &Target) -> &'static [u8] {
+  if same(Target.objectFormat(target), b"macho") {
+    return b"\x01section$start$__DATA$__silk_frames"
+  }
+  return b"__start_silk_frames"
+}
+
+fn framesStop(target: &Target) -> &'static [u8] {
+  if same(Target.objectFormat(target), b"macho") {
+    return b"\x01section$end$__DATA$__silk_frames"
+  }
+  return b"__stop_silk_frames"
+}
+
+effect fn integerType(writer: &mut Writer, bits: usize) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.integer(&mut writer.*.module, bits)
+}
+
+effect fn pointerType(writer: &mut Writer) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.pointer(&mut writer.*.module)
+}
+
+effect fn voidType(writer: &mut Writer) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.void(&mut writer.*.module)
+}
+
+effect fn addressOnlyType(writer: &mut Writer) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  return run functionType(&mut writer.*, void, &[])
+}
+
+effect fn laneTypeOf(writer: &mut Writer, value: Representation) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value.floating {
+    return run Module.floating(&mut writer.*.module, value.bits)
+  }
+  return run Module.integer(&mut writer.*.module, value.bits)
+}
+
+effect fn typeOf(writer: &mut Writer, value: Representation) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if value.aggregate {
+    let byte = run Module.integer(&mut writer.*.module, 8)
+    return run Module.array(&mut writer.*.module, value.size, byte)
+  }
+  if value.pointer {
+    return run pointerType(&mut writer.*)
+  }
+  if value.unit {
+    return run voidType(&mut writer.*)
+  }
+  let lane = run laneTypeOf(&mut writer.*, value)
+  if value.lanes != usize.ZERO {
+    return run Module.vector(&mut writer.*.module, value.lanes, lane)
+  }
+  return lane
+}
+
+effect fn functionType(writer: &mut Writer, result: u64, parameters: &[u64]) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.function(&mut writer.*.module, result, parameters, false)
+}
+
+effect fn integerOf(writer: &mut Writer, bits: usize, value: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ty = run integerType(&mut writer.*, bits)
+  return run Module.int(&mut writer.*.module, ty, value)
+}
+
+effect fn nullOf(writer: &mut Writer) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ty = run pointerType(&mut writer.*)
+  return run Module.zero(&mut writer.*.module, ty)
+}
+
+fn freshName(writer: &mut Writer, prefix: u64) -> u64 {
+  return Bitcode.named(prefix, Module.fresh(&mut writer.*.module))
+}
+
+effect fn labelled(writer: &mut Writer, prefix: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.newBlock(&mut writer.*.module, Bitcode.plain(prefix))
+}
+
+fn startBlock(writer: &mut Writer, handle: u64) -> () {
+  return Module.startBlock(&mut writer.*.module, handle)
+}
+
+effect fn binaryOf(writer: &mut Writer, op: u64, left: u64, right: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.binary(&mut writer.*.module, op, left, right, 0)
+}
+
+effect fn compareOf(writer: &mut Writer, predicate: u64, left: u64, right: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.compare(&mut writer.*.module, predicate, left, right, 0)
+}
+
+effect fn selectOf(writer: &mut Writer, condition: u64, chosen: u64, otherwise: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.select(&mut writer.*.module, condition, chosen, otherwise)
+}
+
+effect fn loadPointer(writer: &mut Writer, address: u64, alignment: usize) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ty = run pointerType(&mut writer.*)
+  return run Module.load(&mut writer.*.module, ty, address, usize.toU64(alignment), false)
+}
+
+effect fn loadWordAt(writer: &mut Writer, base: u64, offset: usize) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let address = run byteOffset(&mut writer.*, base, offset)
+  return run loadPointer(&mut writer.*, address, usize.ZERO)
+}
+
+effect fn byteOffset(writer: &mut Writer, base: u64, offset: usize) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.byteGep(&mut writer.*.module, base, usize.toU64(offset))
+}
+
+effect fn indexedOffset(writer: &mut Writer, base: u64, index: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let byte = run integerType(&mut writer.*, 8)
+  let indices = [index]
+  return run Module.gep(&mut writer.*.module, 0, byte, base, &indices)
+}
+
+effect fn callNamed(
+  writer: &mut Writer,
+  name: &[u8],
+  result: u64,
+  parameters: &[u64],
+  arguments: &[u64],
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ty = run functionType(&mut writer.*, result, parameters)
+  return run Module.callNamed(&mut writer.*.module, name, ty, arguments)
+}
+
+effect fn trapHere(writer: &mut Writer) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  let _none = run callNamed(&mut writer.*, b"llvm.trap", void, &[], &[])
+  return run Module.unreachable(&mut writer.*.module)
+}
+
+effect fn branch(writer: &mut Writer, target: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.br(&mut writer.*.module, target)
+}
+
+effect fn branchIf(writer: &mut Writer, condition: u64, onTrue: u64, onFalse: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run Module.condBr(&mut writer.*.module, condition, onTrue, onFalse)
+}
+
+fn signature() -> Signature {
+  return Signature {
+    types: List<u64>.make(),
+    names: List<u64>.make(),
+    attributes: List<u64>.make(),
+  }
+}
+
+effect fn addParameter(signature: &mut Signature, ty: u64, name: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let index = List<u64>.length(&signature.types)
+  run List<u64>.append(&mut signature.*.types, ty)
+  run List<u64>.append(&mut signature.*.names, name)
+  return Bitcode.local(index)
+}
+
+effect fn addAttributes(signature: &mut Signature, position: u64, encoding: &[u64]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if encoding.length == usize.ZERO {
+    return ()
+  }
+  run List<u64>.append(&mut signature.*.attributes, position)
+  run List<u64>.append(&mut signature.*.attributes, usize.toU64(encoding.length))
+  let mut at = usize.ZERO
+  while at < encoding.length {
+    run List<u64>.append(&mut signature.*.attributes, encoding[at])
+    at = at + usize.ONE
+  }
+  return ()
+}
+
+effect fn attributeList(writer: &mut Writer, signature: &Signature) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let words = List<u64>.asSlice(&signature.attributes)
+  Module.beginAttributes(&mut writer.*.module)
+  let mut at = usize.ZERO
+  while at < words.length {
+    let length = u64.toUsize(words[at + usize.ONE])
+    let mut encoding = List<u64>.make()
+    let mut item = usize.ZERO
+    while item < length {
+      run List<u64>.append(&mut encoding, words[at + 2 + item])
+      item = item + usize.ONE
+    }
+    run Module.attributeGroup(&mut writer.*.module, words[at], List<u64>.asSlice(&encoding))
+    at = at + 2 + length
+  }
+  return run Module.endAttributes(&mut writer.*.module)
+}
+
+effect fn appendStringAttribute(encoding: &mut List<u64>, key: &[u8], value: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run List<u64>.append(&mut encoding.*, 4)
+  let mut at = usize.ZERO
+  while at < key.length {
+    run List<u64>.append(&mut encoding.*, u8.toU64(key[at]))
+    at = at + usize.ONE
+  }
+  run List<u64>.append(&mut encoding.*, 0)
+  at = usize.ZERO
+  while at < value.length {
+    run List<u64>.append(&mut encoding.*, u8.toU64(value[at]))
+    at = at + usize.ONE
+  }
+  return run List<u64>.append(&mut encoding.*, 0)
+}
+
+effect fn guardAttributes(encoding: &mut List<u64>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run List<u64>.append(&mut encoding.*, 0)
+  run List<u64>.append(&mut encoding.*, Bitcode.attrNoInline())
+  run List<u64>.append(&mut encoding.*, 0)
+  return run List<u64>.append(&mut encoding.*, Bitcode.attrNoUnwind())
+}
+
+effect fn guard(writer: &mut Writer, target: &Target, defined: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let int32 = run integerType(&mut writer.*, 32)
+  let parameters = run foreignPersonalitySignature(&mut writer.*, target)
+  let ty = run functionType(&mut writer.*, int32, List<u64>.asSlice(&parameters.types))
+  let personality = run Module.functionRef(&mut writer.*.module, b"__silk_foreign_personality", ty)
+  return Module.setPersonality(&mut writer.*.module, defined, personality)
+}
+
+effect fn invokeGuarded(
+  writer: &mut Writer,
+  functionTy: u64,
+  callee: u64,
+  arguments: &[u64],
+  attributes: u64,
+) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let resumedName = freshName(&mut writer.*, Bitcode.prefixValue)
+  let resumed = run Module.newBlock(&mut writer.*.module, resumedName)
+  let unwoundName = freshName(&mut writer.*, Bitcode.prefixValue)
+  let unwound = run Module.newBlock(&mut writer.*.module, unwoundName)
+  let result = run Module.invoke(
+    &mut writer.*.module,
+    functionTy,
+    callee,
+    arguments,
+    attributes,
+    resumed,
+    unwound,
+  )
+  startBlock(&mut writer.*, unwound)
+  let pointer = run pointerType(&mut writer.*)
+  let int32 = run integerType(&mut writer.*, 32)
+  let landing = run Module.pair(&mut writer.*.module, pointer, int32)
+  let _pad = run Module.landingPad(&mut writer.*.module, landing)
+  run trapHere(&mut writer.*)
+  startBlock(&mut writer.*, resumed)
+  return result
+}
+
+effect fn threadPointer(writer: &mut Writer, word: usize, symbol: &[u8]) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let pointer = run pointerType(&mut writer.*)
+  let null = run nullOf(&mut writer.*)
+  let active = run Module.defineObject(
+    &mut writer.*.module,
+    symbol,
+    pointer,
+    Bitcode.linkLinkOnceOdr(),
+    false,
+    null,
+  )
+  Module.setHidden(&mut writer.*.module, active)
+  Module.setThreadLocal(&mut writer.*.module, active, 1)
+  if writer.coff {
+    Module.setComdat(&mut writer.*.module, active)
+  }
+  Module.setAlignment(&mut writer.*.module, active, usize.toU64(word))
+  return active
+}
+
+/// Shared per-unit module head: hidden external declarations for the foreign personality and
+/// runtime helpers defined once by [`runtimeUnit`].
+pub effect fn unitHead(target: &Target) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut writer = run writerFor(target)
+  run declareForeignPersonality(&mut writer, target)
+  run declareFatalDispatch(&mut writer)
+  run declareGuardedReclaim(&mut writer)
+  return run Module.serialize(&writer.module)
+}
+
+/// Shared runtime helper definitions, emitted once per program: the coalesced foreign personality,
+/// the fatal trap dispatch helper, the guarded reclaim helper, and, for an unoptimized build
+/// (`fastPath`) that populates the frame table, the internal frame-walk helpers.
+pub effect fn runtimeUnit(target: &Target, fastPath: bool) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut writer = run writerFor(target)
+  run defineForeignPersonality(&mut writer, target)
+  run defineFatalDispatch(&mut writer, target, fastPath)
+  if fastPath {
+    run defineFrameName(&mut writer, target)
+    run defineFrameReport(&mut writer, target)
+    run defineStepChain(&mut writer, target)
+    if unwinds(target) {
+      run defineFrameStep(&mut writer, target)
+    }
+    if same(Target.operatingSystem(target), b"windows") {
+      run defineWindowsFrameWalk(&mut writer)
+    }
+  }
+  run defineGuardedReclaim(&mut writer, target)
+  return run Module.serialize(&writer.module)
+}
+
+effect fn declareFatalDispatch(writer: &mut Writer) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer, pointer, pointer, pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.declareFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.fatal",
+    ty,
+    attributes,
+  )
+  Module.setHidden(&mut writer.*.module, function)
+  return ()
+}
+
+effect fn declareGuardedReclaim(writer: &mut Writer) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer, pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let mut encoding = List<u64>.make()
+  run guardAttributes(&mut encoding)
+  Module.beginAttributes(&mut writer.*.module)
+  run Module.attributeGroup(
+    &mut writer.*.module,
+    Bitcode.positionFunction(),
+    List<u64>.asSlice(&encoding),
+  )
+  let attributes = run Module.endAttributes(&mut writer.*.module)
+  let function = run Module.declareFunction(
+    &mut writer.*.module,
+    b"__silk_guarded_reclaim",
+    ty,
+    attributes,
+  )
+  Module.setHidden(&mut writer.*.module, function)
+  return ()
+}
+
+effect fn defineGuardedReclaim(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer, pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let mut encoding = List<u64>.make()
+  run guardAttributes(&mut encoding)
+  Module.beginAttributes(&mut writer.*.module)
+  run Module.attributeGroup(
+    &mut writer.*.module,
+    Bitcode.positionFunction(),
+    List<u64>.asSlice(&encoding),
+  )
+  let attributes = run Module.endAttributes(&mut writer.*.module)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"__silk_guarded_reclaim",
+    ty,
+    Bitcode.linkExternal(),
+    attributes,
+  )
+  Module.setHidden(&mut writer.*.module, function)
+  run guard(&mut writer.*, target, function)
+  let names = [Bitcode.plain(Bitcode.prefixNone), Bitcode.plain(Bitcode.prefixContext)]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let _entry = run Module.block(&mut writer.*.module, Bitcode.plain(Bitcode.prefixEntry))
+  let reclaimParameters = [pointer]
+  let reclaimTy = run functionType(&mut writer.*, void, &reclaimParameters)
+  let arguments = [Bitcode.local(1)]
+  drop run invokeGuarded(&mut writer.*, reclaimTy, Bitcode.local(0), &arguments, 0)
+  run Module.retVoid(&mut writer.*.module)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn foreignPersonalitySignature(writer: &mut Writer, target: &Target) -> Signature
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut parameters = signature()
+  let int32 = run integerType(&mut writer.*, 32)
+  let int64 = run integerType(&mut writer.*, 64)
+  let pointer = run pointerType(&mut writer.*)
+  if same(Target.operatingSystem(target), b"windows") {
+    drop run addParameter(&mut parameters, pointer, Bitcode.plain(Bitcode.prefixException))
+    drop run addParameter(&mut parameters, int64, Bitcode.plain(Bitcode.prefixFrame))
+    drop run addParameter(&mut parameters, pointer, Bitcode.plain(Bitcode.prefixContext))
+    drop run addParameter(&mut parameters, pointer, Bitcode.plain(Bitcode.prefixDispatch))
+  } else {
+    drop run addParameter(&mut parameters, int32, Bitcode.plain(Bitcode.prefixVersion))
+    drop run addParameter(&mut parameters, int32, Bitcode.plain(Bitcode.prefixActions))
+    drop run addParameter(&mut parameters, int64, Bitcode.plain(Bitcode.prefixClass))
+    drop run addParameter(&mut parameters, pointer, Bitcode.plain(Bitcode.prefixException))
+    drop run addParameter(&mut parameters, pointer, Bitcode.plain(Bitcode.prefixContext))
+  }
+  return move parameters
+}
+
+effect fn declareForeignPersonality(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let int32 = run integerType(&mut writer.*, 32)
+  let parameters = run foreignPersonalitySignature(&mut writer.*, target)
+  let ty = run functionType(&mut writer.*, int32, List<u64>.asSlice(&parameters.types))
+  Module.beginAttributes(&mut writer.*.module)
+  let encoding: [u64; 6] = [
+    0,
+    Bitcode.attrNoInline(),
+    0,
+    Bitcode.attrNoUnwind(),
+    0,
+    Bitcode.attrNoReturn(),
+  ]
+  run Module.attributeGroup(&mut writer.*.module, Bitcode.positionFunction(), &encoding)
+  let attributes = run Module.endAttributes(&mut writer.*.module)
+  let function = run Module.declareFunction(
+    &mut writer.*.module,
+    b"__silk_foreign_personality",
+    ty,
+    attributes,
+  )
+  Module.setHidden(&mut writer.*.module, function)
+  return ()
+}
+
+effect fn defineForeignPersonality(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let int32 = run integerType(&mut writer.*, 32)
+  let parameters = run foreignPersonalitySignature(&mut writer.*, target)
+  let ty = run functionType(&mut writer.*, int32, List<u64>.asSlice(&parameters.types))
+  Module.beginAttributes(&mut writer.*.module)
+  let encoding: [u64; 6] = [
+    0,
+    Bitcode.attrNoInline(),
+    0,
+    Bitcode.attrNoUnwind(),
+    0,
+    Bitcode.attrNoReturn(),
+  ]
+  run Module.attributeGroup(&mut writer.*.module, Bitcode.positionFunction(), &encoding)
+  let attributes = run Module.endAttributes(&mut writer.*.module)
+  let windows = same(Target.operatingSystem(target), b"windows")
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"__silk_foreign_personality",
+    ty,
+    Bitcode.linkLinkOnceOdr(),
+    attributes,
+  )
+  Module.setHidden(&mut writer.*.module, function)
+  if windows {
+    Module.setComdat(&mut writer.*.module, function)
+  }
+  run Module.beginBody(
+    &mut writer.*.module,
+    function,
+    List<u64>.asSlice(&parameters.types),
+    List<u64>.asSlice(&parameters.names),
+  )
+  let _entry = run Module.block(&mut writer.*.module, Bitcode.plain(Bitcode.prefixEntry))
+  if windows {
+    let void = run voidType(&mut writer.*)
+    let arguments = [run integerOf(&mut writer.*, 32, 7)]
+    let fastFailType = run functionType(&mut writer.*, void, &[int32])
+    let fastFail = run Module.inlineAssembly(
+      &mut writer.*.module,
+      fastFailType,
+      b"int $$0x29",
+      b"{cx}",
+      1,
+    )
+    drop run Module.call(&mut writer.*.module, fastFailType, fastFail, &arguments, 0, false)
+    run Module.unreachable(&mut writer.*.module)
+  } else {
+    run trapHere(&mut writer.*)
+  }
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn defineFatalDispatch(writer: &mut Writer, target: &Target, frames: bool) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let bits = word * 8
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let wordTy = run integerType(&mut writer.*, bits)
+  let byte = run integerType(&mut writer.*, 8)
+  let parameters = [pointer, pointer, pointer, pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.fatal",
+    ty,
+    Bitcode.linkExternal(),
+    attributes,
+  )
+  Module.setHidden(&mut writer.*.module, function)
+  let names = [
+    Bitcode.plain(Bitcode.prefixObserver),
+    Bitcode.plain(Bitcode.prefixCause),
+    Bitcode.plain(Bitcode.prefixReason),
+    Bitcode.plain(Bitcode.prefixOrigin),
+  ]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let observer = Bitcode.local(0)
+  let cause = Bitcode.local(1)
+  let reason = Bitcode.local(2)
+  let origin = Bitcode.local(3)
+  let entry = run labelled(&mut writer.*, Bitcode.prefixEntry)
+  let find = run labelled(&mut writer.*, Bitcode.prefixFind)
+  let report = run labelled(&mut writer.*, Bitcode.prefixReport)
+  let forward = run labelled(&mut writer.*, Bitcode.prefixForward)
+  let deliver = run labelled(&mut writer.*, Bitcode.prefixDeliver)
+  let selection = run labelled(&mut writer.*, Bitcode.prefixSelection)
+  let call = run labelled(&mut writer.*, Bitcode.prefixCall)
+  let done = run labelled(&mut writer.*, Bitcode.prefixDone)
+  let null = run nullOf(&mut writer.*)
+  startBlock(&mut writer.*, entry)
+  run branch(&mut writer.*, find)
+  startBlock(&mut writer.*, find)
+  let next = run Module.reserve(&mut writer.*.module)
+  let recordIncoming = [observer, entry, next, forward]
+  let record = run Module.phi(&mut writer.*.module, pointer, &recordIncoming)
+  Module.setName(&mut writer.*.module, record, Bitcode.plain(Bitcode.prefixRecord))
+  let heldIncoming = [cause, entry, null, forward]
+  let held = run Module.phi(&mut writer.*.module, pointer, &heldIncoming)
+  Module.setName(&mut writer.*.module, held, Bitcode.plain(Bitcode.prefixHeld))
+  let absent = run compareOf(&mut writer.*, Bitcode.intEq(), record, null)
+  Module.setName(&mut writer.*.module, absent, Bitcode.plain(Bitcode.prefixAbsent))
+  run branchIf(&mut writer.*, absent, done, report)
+  startBlock(&mut writer.*, report)
+  let callback = run loadPointer(&mut writer.*, record, usize.ZERO)
+  Module.setName(&mut writer.*.module, callback, Bitcode.plain(Bitcode.prefixCallback))
+  let stateAddress = run byteOffset(&mut writer.*, record, word)
+  Module.setName(&mut writer.*.module, stateAddress, Bitcode.plain(Bitcode.prefixStateAddress))
+  let adapterless = run compareOf(&mut writer.*, Bitcode.intEq(), callback, null)
+  Module.setName(&mut writer.*.module, adapterless, Bitcode.plain(Bitcode.prefixAdapterless))
+  run branchIf(&mut writer.*, adapterless, forward, deliver)
+  startBlock(&mut writer.*, forward)
+  let forwarded = run loadPointer(&mut writer.*, stateAddress, usize.ZERO)
+  Module.setName(&mut writer.*.module, forwarded, Bitcode.plain(Bitcode.prefixNext))
+  Module.bind(&mut writer.*.module, next, forwarded)
+  run branch(&mut writer.*, find)
+  startBlock(&mut writer.*, deliver)
+  let state = run loadPointer(&mut writer.*, stateAddress, usize.ZERO)
+  Module.setName(&mut writer.*.module, state, Bitcode.plain(Bitcode.prefixState))
+  let callableAddress = run byteOffset(&mut writer.*, record, word * 2)
+  Module.setName(
+    &mut writer.*.module,
+    callableAddress,
+    Bitcode.plain(Bitcode.prefixCallableAddress),
+  )
+  let callable = run loadPointer(&mut writer.*, callableAddress, usize.ZERO)
+  Module.setName(&mut writer.*.module, callable, Bitcode.plain(Bitcode.prefixCallable))
+  let selected = run compareOf(&mut writer.*, Bitcode.intNe(), held, null)
+  Module.setName(&mut writer.*.module, selected, Bitcode.plain(Bitcode.prefixSelected))
+  run branchIf(&mut writer.*, selected, selection, call)
+  startBlock(&mut writer.*, selection)
+  let handleAddress = run byteOffset(&mut writer.*, held, companionHandleOffset(target))
+  Module.setName(
+    &mut writer.*.module,
+    handleAddress,
+    Bitcode.plain(Bitcode.prefixHandleAddress),
+  )
+  let handle = run Module.load(&mut writer.*.module, wordTy, handleAddress, 0, false)
+  Module.setName(&mut writer.*.module, handle, Bitcode.plain(Bitcode.prefixHandle))
+  run branch(&mut writer.*, call)
+  startBlock(&mut writer.*, call)
+  let zero = run Module.zero(&mut writer.*.module, wordTy)
+  let firstIncoming = [zero, deliver, handle, selection]
+  let first = run Module.phi(&mut writer.*.module, wordTy, &firstIncoming)
+  Module.setName(&mut writer.*.module, first, Bitcode.plain(Bitcode.prefixFirst))
+  let reasonData = run loadPointer(&mut writer.*, reason, usize.ZERO)
+  let reasonLengthAddress = run byteOffset(&mut writer.*, reason, word)
+  let reasonLength = run Module.load(&mut writer.*.module, wordTy, reasonLengthAddress, 0, false)
+  let originData = run loadPointer(&mut writer.*, origin, usize.ZERO)
+  let originLengthAddress = run byteOffset(&mut writer.*, origin, word)
+  let originLength = run Module.load(&mut writer.*.module, wordTy, originLengthAddress, 0, false)
+  let callbackParameters = [
+    pointer,
+    pointer,
+    byte,
+    wordTy,
+    wordTy,
+    pointer,
+    wordTy,
+    pointer,
+    wordTy,
+    pointer,
+    pointer,
+    pointer,
+  ]
+  let callbackType = run functionType(&mut writer.*, wordTy, &callbackParameters)
+  let event = run Module.int(&mut writer.*.module, byte, 6)
+  let mut reported = first
+  if frames {
+    reported = zero
+  }
+  let arguments = [
+    callable,
+    state,
+    event,
+    reported,
+    zero,
+    reasonData,
+    reasonLength,
+    originData,
+    originLength,
+    null,
+    null,
+    null,
+  ]
+  let answer = run Module.call(&mut writer.*.module, callbackType, callback, &arguments, 0, false)
+  Module.setName(&mut writer.*.module, answer, Bitcode.plain(Bitcode.prefixAnswer))
+  if frames {
+    let walkType = run Module.structure(
+      &mut writer.*.module,
+      &[pointer, pointer, pointer, wordTy, pointer, wordTy, pointer, wordTy, wordTy],
+    )
+    let walk = run Module.alloca(&mut writer.*.module, walkType, usize.toU64(word))
+    Module.setName(&mut writer.*.module, walk, Bitcode.plain(Bitcode.prefixNone))
+    run Module.store(&mut writer.*.module, callback, walk, usize.toU64(word), false)
+    let callableSlot = run byteOffset(&mut writer.*, walk, word)
+    run Module.store(&mut writer.*.module, callable, callableSlot, usize.toU64(word), false)
+    let stateSlot = run byteOffset(&mut writer.*, walk, word * 2)
+    run Module.store(&mut writer.*.module, state, stateSlot, usize.toU64(word), false)
+    let siteSlot = run byteOffset(&mut writer.*, walk, word * 4)
+    run Module.store(&mut writer.*.module, originData, siteSlot, usize.toU64(word), false)
+    let siteLengthSlot = run byteOffset(&mut writer.*, walk, word * 5)
+    run Module.store(&mut writer.*.module, originLength, siteLengthSlot, usize.toU64(word), false)
+    let skipSlot = run byteOffset(&mut writer.*, walk, word * 7)
+    run Module.store(&mut writer.*.module, zero, skipSlot, usize.toU64(word), false)
+    let active = run threadPointer(&mut writer.*, word, b"__silk_active_steps")
+    let innermost = run loadPointer(&mut writer.*, active, word)
+    let one = run Module.int(&mut writer.*.module, wordTy, 1)
+    run walkFrames(&mut writer.*, target, walk, innermost, one)
+    run walkFrames(&mut writer.*, target, walk, innermost, zero)
+    let causeBlock = run labelled(&mut writer.*, Bitcode.prefixNone)
+    let caused = run compareOf(&mut writer.*, Bitcode.intNe(), first, zero)
+    run branchIf(&mut writer.*, caused, causeBlock, done)
+    startBlock(&mut writer.*, causeBlock)
+    let causeEvent = run Module.int(&mut writer.*.module, byte, 9)
+    let causeArguments = [
+      callable,
+      state,
+      causeEvent,
+      first,
+      zero,
+      null,
+      zero,
+      null,
+      zero,
+      null,
+      null,
+      null,
+    ]
+    let _causeAnswer = run Module.call(
+      &mut writer.*.module,
+      callbackType,
+      callback,
+      &causeArguments,
+      0,
+      false,
+    )
+  }
+  run branch(&mut writer.*, done)
+  startBlock(&mut writer.*, done)
+  run Module.retVoid(&mut writer.*.module)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn walkFrames(
+  writer: &mut Writer,
+  target: &Target,
+  walk: u64,
+  innermost: u64,
+  searching: u64,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let wordTy = run integerType(&mut writer.*, word * 8)
+  let pointer = run pointerType(&mut writer.*)
+  let null = run nullOf(&mut writer.*)
+  let zero = run Module.zero(&mut writer.*.module, wordTy)
+  let countSlot = run byteOffset(&mut writer.*, walk, word * 3)
+  run Module.store(&mut writer.*.module, zero, countSlot, usize.toU64(word), false)
+  let stepsSlot = run byteOffset(&mut writer.*, walk, word * 6)
+  run Module.store(&mut writer.*.module, innermost, stepsSlot, usize.toU64(word), false)
+  let searchingSlot = run byteOffset(&mut writer.*, walk, word * 8)
+  run Module.store(&mut writer.*.module, searching, searchingSlot, usize.toU64(word), false)
+  if same(Target.operatingSystem(target), b"windows") {
+    let void = run voidType(&mut writer.*)
+    let walkParameters = [pointer]
+    let walkArguments = [walk]
+    drop run callNamed(
+      &mut writer.*,
+      b"silk.diagnostic.windows.walk",
+      void,
+      &walkParameters,
+      &walkArguments,
+    )
+    return ()
+  }
+  if unwinds(target) {
+    let int32 = run integerType(&mut writer.*, 32)
+    let stepParameters = [pointer, pointer]
+    let stepType = run functionType(&mut writer.*, int32, &stepParameters)
+    let step = run Module.functionRef(&mut writer.*.module, b"silk.diagnostic.frame", stepType)
+    let walkParameters = [pointer, pointer]
+    let walkArguments = [step, walk]
+    let _walked = run callNamed(
+      &mut writer.*,
+      b"_Unwind_Backtrace",
+      int32,
+      &walkParameters,
+      &walkArguments,
+    )
+    return ()
+  }
+  let records = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let stepped = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let walked = run labelled(&mut writer.*, Bitcode.prefixNone)
+  run branch(&mut writer.*, records)
+  startBlock(&mut writer.*, records)
+  let steps = run loadPointer(&mut writer.*, stepsSlot, word)
+  let unstepped = run compareOf(&mut writer.*, Bitcode.intEq(), steps, null)
+  run branchIf(&mut writer.*, unstepped, walked, stepped)
+  startBlock(&mut writer.*, stepped)
+  let top = run loadPointer(&mut writer.*, steps, word)
+  let resume = run loadWordAt(&mut writer.*, top, Coroutine.resumeOffset(word))
+  let named = run callFrameName(&mut writer.*, resume)
+  run callFrameReport(&mut writer.*, walk, named)
+  run callStepChain(&mut writer.*, walk)
+  let count = run Module.load(&mut writer.*.module, wordTy, countSlot, usize.toU64(word), false)
+  let limit = run Module.int(&mut writer.*.module, wordTy, usize.toU64(frameLimit()))
+  let exhausted = run compareOf(&mut writer.*, Bitcode.intUgt(), count, limit)
+  run branchIf(&mut writer.*, exhausted, walked, records)
+  startBlock(&mut writer.*, walked)
+  return ()
+}
+
+effect fn defineFrameStep(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let bits = word * 8
+  let pointer = run pointerType(&mut writer.*)
+  let wordTy = run integerType(&mut writer.*, bits)
+  let int32 = run integerType(&mut writer.*, 32)
+  let parameters = [pointer, pointer]
+  let ty = run functionType(&mut writer.*, int32, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.frame",
+    ty,
+    Bitcode.linkInternal(),
+    attributes,
+  )
+  let names = [Bitcode.plain(Bitcode.prefixContext), Bitcode.plain(Bitcode.prefixNone)]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let context = Bitcode.local(0)
+  let walk = Bitcode.local(1)
+  let entry = run labelled(&mut writer.*, Bitcode.prefixEntry)
+  let lookup = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let stepped = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let own = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let reportStep = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let chain = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let report = run labelled(&mut writer.*, Bitcode.prefixReport)
+  let next = run labelled(&mut writer.*, Bitcode.prefixNext)
+  let stop = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let null = run nullOf(&mut writer.*)
+  startBlock(&mut writer.*, entry)
+  let countAddress = run byteOffset(&mut writer.*, walk, word * 3)
+  let count = run Module.load(&mut writer.*.module, wordTy, countAddress, usize.toU64(word), false)
+  let limit = run Module.int(&mut writer.*.module, wordTy, usize.toU64(frameLimit()))
+  let exhausted = run compareOf(&mut writer.*, Bitcode.intUgt(), count, limit)
+  run branchIf(&mut writer.*, exhausted, stop, lookup)
+  startBlock(&mut writer.*, lookup)
+  let mut code = context
+  if same(Target.objectFormat(target), b"macho") {
+    code = run machOFrameStart(&mut writer.*, target, context)
+  } else if !same(Target.operatingSystem(target), b"windows") {
+    let startParameters = [pointer]
+    let startArguments = [context]
+    let start = run callNamed(
+      &mut writer.*,
+      b"_Unwind_GetRegionStart",
+      wordTy,
+      &startParameters,
+      &startArguments,
+    )
+    code = run Module.cast(&mut writer.*.module, Bitcode.castIntToPtr(), start, pointer)
+  }
+  Module.setName(&mut writer.*.module, code, Bitcode.plain(Bitcode.prefixNone))
+  let named = run callFrameName(&mut writer.*, code)
+  let stepsSlot = run byteOffset(&mut writer.*, walk, word * 6)
+  let steps = run loadPointer(&mut writer.*, stepsSlot, word)
+  let unstepped = run compareOf(&mut writer.*, Bitcode.intEq(), steps, null)
+  run branchIf(&mut writer.*, unstepped, report, stepped)
+  startBlock(&mut writer.*, stepped)
+  let top = run loadPointer(&mut writer.*, steps, word)
+  let resume = run loadWordAt(&mut writer.*, top, Coroutine.resumeOffset(word))
+  let stepping = run compareOf(&mut writer.*, Bitcode.intEq(), resume, code)
+  run branchIf(&mut writer.*, stepping, own, report)
+  startBlock(&mut writer.*, own)
+  let parent = run loadPointer(&mut writer.*, top, word)
+  let bottom = run compareOf(&mut writer.*, Bitcode.intEq(), parent, null)
+  run branchIf(&mut writer.*, bottom, chain, reportStep)
+  startBlock(&mut writer.*, reportStep)
+  run callFrameReport(&mut writer.*, walk, named)
+  run branch(&mut writer.*, chain)
+  startBlock(&mut writer.*, chain)
+  run callStepChain(&mut writer.*, walk)
+  run branch(&mut writer.*, next)
+  startBlock(&mut writer.*, report)
+  run callFrameReport(&mut writer.*, walk, named)
+  run branch(&mut writer.*, next)
+  startBlock(&mut writer.*, next)
+  let continuing = run Module.int(&mut writer.*.module, int32, 0)
+  run Module.ret(&mut writer.*.module, continuing)
+  startBlock(&mut writer.*, stop)
+  let ended = run Module.int(&mut writer.*.module, int32, 5)
+  run Module.ret(&mut writer.*.module, ended)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn machOFrameStart(writer: &mut Writer, target: &Target, context: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let pointer = run pointerType(&mut writer.*)
+  let wordTy = run integerType(&mut writer.*, word * 8)
+  let int32 = run integerType(&mut writer.*, 32)
+  let null = run nullOf(&mut writer.*)
+  let ipParameters = [pointer]
+  let ipArguments = [context]
+  let ip = run callNamed(&mut writer.*, b"_Unwind_GetIP", wordTy, &ipParameters, &ipArguments)
+  let one = run Module.int(&mut writer.*.module, wordTy, 1)
+  let call = run binaryOf(&mut writer.*, Bitcode.opSub(), ip, one)
+  let address = run Module.cast(&mut writer.*.module, Bitcode.castIntToPtr(), call, pointer)
+  let infoType = run Module.structure(&mut writer.*.module, &[pointer, pointer, pointer, pointer])
+  let info = run Module.alloca(&mut writer.*.module, infoType, usize.toU64(word))
+  let symbolSlot = run byteOffset(&mut writer.*, info, word * 3)
+  run Module.store(&mut writer.*.module, null, symbolSlot, usize.toU64(word), false)
+  let lookupParameters = [pointer, pointer]
+  let lookupArguments = [address, info]
+  let found = run callNamed(&mut writer.*, b"dladdr", int32, &lookupParameters, &lookupArguments)
+  let symbol = run loadPointer(&mut writer.*, symbolSlot, word)
+  let failed = run Module.zero(&mut writer.*.module, int32)
+  let resolved = run compareOf(&mut writer.*, Bitcode.intNe(), found, failed)
+  return run selectOf(&mut writer.*, resolved, symbol, null)
+}
+
+effect fn defineWindowsFrameWalk(writer: &mut Writer) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let pointer = run pointerType(&mut writer.*)
+  let word = run integerType(&mut writer.*, 64)
+  let int32 = run integerType(&mut writer.*, 32)
+  let int16 = run integerType(&mut writer.*, 16)
+  let void = run voidType(&mut writer.*)
+  let parameters = [pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.windows.walk",
+    ty,
+    Bitcode.linkInternal(),
+    attributes,
+  )
+  let names = [Bitcode.plain(Bitcode.prefixNone)]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let walk = Bitcode.local(0)
+  let entry = run labelled(&mut writer.*, Bitcode.prefixEntry)
+  let scan = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let lookup = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let report = run labelled(&mut writer.*, Bitcode.prefixReport)
+  let advance = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let done = run labelled(&mut writer.*, Bitcode.prefixDone)
+  startBlock(&mut writer.*, entry)
+  let array = run Module.array(&mut writer.*.module, 256, pointer)
+  let frames = run Module.alloca(&mut writer.*.module, array, 8)
+  let baseSlot = run Module.alloca(&mut writer.*.module, word, 8)
+  let zero = run Module.zero(&mut writer.*.module, word)
+  let one = run Module.int(&mut writer.*.module, word, 1)
+  let null = run nullOf(&mut writer.*)
+  let skip = run Module.int(&mut writer.*.module, int32, 1)
+  let capacity = run Module.int(&mut writer.*.module, int32, 256)
+  let captureParameters = [int32, int32, pointer, pointer]
+  let captureArguments = [skip, capacity, frames, null]
+  let captured = run callNamed(
+    &mut writer.*,
+    b"RtlCaptureStackBackTrace",
+    int16,
+    &captureParameters,
+    &captureArguments,
+  )
+  let count = run Module.cast(&mut writer.*.module, Bitcode.castZExt(), captured, word)
+  run branch(&mut writer.*, scan)
+  startBlock(&mut writer.*, scan)
+  let following = run Module.reserve(&mut writer.*.module)
+  let incoming = [zero, entry, following, advance]
+  let index = run Module.phi(&mut writer.*.module, word, &incoming)
+  let more = run compareOf(&mut writer.*, Bitcode.intUlt(), index, count)
+  run branchIf(&mut writer.*, more, lookup, done)
+  startBlock(&mut writer.*, lookup)
+  let indices = [index]
+  let slot = run Module.gep(&mut writer.*.module, 0, pointer, frames, &indices)
+  let address = run Module.load(&mut writer.*.module, word, slot, 8, false)
+  let pc = run binaryOf(&mut writer.*, Bitcode.opSub(), address, one)
+  let lookupParameters = [word, pointer, pointer]
+  let lookupArguments = [pc, baseSlot, null]
+  let runtimeFunction = run callNamed(
+    &mut writer.*,
+    b"RtlLookupFunctionEntry",
+    pointer,
+    &lookupParameters,
+    &lookupArguments,
+  )
+  let known = run compareOf(&mut writer.*, Bitcode.intNe(), runtimeFunction, null)
+  run branchIf(&mut writer.*, known, report, advance)
+  startBlock(&mut writer.*, report)
+  let relative = run Module.load(&mut writer.*.module, int32, runtimeFunction, 4, false)
+  let offset = run Module.cast(&mut writer.*.module, Bitcode.castZExt(), relative, word)
+  let base = run Module.load(&mut writer.*.module, word, baseSlot, 8, false)
+  let absolute = run binaryOf(&mut writer.*, Bitcode.opAdd(), base, offset)
+  let code = run Module.cast(&mut writer.*.module, Bitcode.castIntToPtr(), absolute, pointer)
+  let stepParameters = [pointer, pointer]
+  let stepArguments = [code, walk]
+  let result = run callNamed(
+    &mut writer.*,
+    b"silk.diagnostic.frame",
+    int32,
+    &stepParameters,
+    &stepArguments,
+  )
+  let success = run Module.zero(&mut writer.*.module, int32)
+  let continuing = run compareOf(&mut writer.*, Bitcode.intEq(), result, success)
+  run branchIf(&mut writer.*, continuing, advance, done)
+  startBlock(&mut writer.*, advance)
+  let after = run binaryOf(&mut writer.*, Bitcode.opAdd(), index, one)
+  Module.bind(&mut writer.*.module, following, after)
+  run branch(&mut writer.*, scan)
+  startBlock(&mut writer.*, done)
+  run Module.retVoid(&mut writer.*.module)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn diagnosticAttributes(writer: &mut Writer) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  Module.beginAttributes(&mut writer.*.module)
+  let encoding: [u64; 4] = [0, Bitcode.attrNoInline(), 0, Bitcode.attrCold()]
+  run Module.attributeGroup(&mut writer.*.module, Bitcode.positionFunction(), &encoding)
+  return run Module.endAttributes(&mut writer.*.module)
+}
+
+effect fn defineFrameName(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer]
+  let ty = run functionType(&mut writer.*, pointer, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.name",
+    ty,
+    Bitcode.linkInternal(),
+    attributes,
+  )
+  let names = [Bitcode.plain(Bitcode.prefixNone)]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let code = Bitcode.local(0)
+  let entry = run labelled(&mut writer.*, Bitcode.prefixEntry)
+  let scan = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let test = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let advance = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let found = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let missing = run labelled(&mut writer.*, Bitcode.prefixNone)
+  startBlock(&mut writer.*, entry)
+  let entryType = run Module.pair(&mut writer.*.module, pointer, pointer)
+  let mut first: u64 = 0
+  let mut last: u64 = 0
+  if same(Target.objectFormat(target), b"coff") {
+    first = run Module.declareObject(&mut writer.*.module, framesStart(target), entryType)
+    last = run Module.declareObject(&mut writer.*.module, framesStop(target), entryType)
+  } else {
+    first = run Module.declareWeakObject(&mut writer.*.module, framesStart(target), entryType)
+    last = run Module.declareWeakObject(&mut writer.*.module, framesStop(target), entryType)
+  }
+  run branch(&mut writer.*, scan)
+  startBlock(&mut writer.*, scan)
+  let following = run Module.reserve(&mut writer.*.module)
+  let atIncoming = [first, entry, following, advance]
+  let at = run Module.phi(&mut writer.*.module, pointer, &atIncoming)
+  Module.setName(&mut writer.*.module, at, Bitcode.plain(Bitcode.prefixNone))
+  let more = run compareOf(&mut writer.*, Bitcode.intUlt(), at, last)
+  run branchIf(&mut writer.*, more, test, missing)
+  startBlock(&mut writer.*, test)
+  let listed = run loadPointer(&mut writer.*, at, word)
+  let hit = run compareOf(&mut writer.*, Bitcode.intEq(), listed, code)
+  run branchIf(&mut writer.*, hit, found, advance)
+  startBlock(&mut writer.*, advance)
+  let after = run byteOffset(&mut writer.*, at, word * 2)
+  Module.bind(&mut writer.*.module, following, after)
+  run branch(&mut writer.*, scan)
+  startBlock(&mut writer.*, found)
+  let nameAddress = run byteOffset(&mut writer.*, at, word)
+  let name = run loadPointer(&mut writer.*, nameAddress, word)
+  run Module.ret(&mut writer.*.module, name)
+  startBlock(&mut writer.*, missing)
+  let null = run nullOf(&mut writer.*)
+  run Module.ret(&mut writer.*.module, null)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn callFrameName(writer: &mut Writer, code: u64) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer]
+  let arguments = [code]
+  let named = run callNamed(
+    &mut writer.*,
+    b"silk.diagnostic.name",
+    pointer,
+    &parameters,
+    &arguments,
+  )
+  Module.setName(&mut writer.*.module, named, Bitcode.plain(Bitcode.prefixNone))
+  return named
+}
+
+effect fn defineFrameReport(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let bits = word * 8
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let wordTy = run integerType(&mut writer.*, bits)
+  let byte = run integerType(&mut writer.*, 8)
+  let int32 = run integerType(&mut writer.*, 32)
+  let parameters = [pointer, pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.report",
+    ty,
+    Bitcode.linkInternal(),
+    attributes,
+  )
+  let names = [Bitcode.plain(Bitcode.prefixNone), Bitcode.plain(Bitcode.prefixNone)]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let walk = Bitcode.local(0)
+  let name = Bitcode.local(1)
+  let entry = run labelled(&mut writer.*, Bitcode.prefixEntry)
+  let listed = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let search = run labelled(&mut writer.*, Bitcode.prefixFind)
+  let unfound = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let compare = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let space = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let found = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let decide = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let report = run labelled(&mut writer.*, Bitcode.prefixReport)
+  let done = run labelled(&mut writer.*, Bitcode.prefixDone)
+  let null = run nullOf(&mut writer.*)
+  let zero = run Module.zero(&mut writer.*.module, wordTy)
+  let one = run Module.int(&mut writer.*.module, wordTy, 1)
+  startBlock(&mut writer.*, entry)
+  let unlisted = run compareOf(&mut writer.*, Bitcode.intEq(), name, null)
+  run branchIf(&mut writer.*, unlisted, done, listed)
+  startBlock(&mut writer.*, listed)
+  let countAddress = run byteOffset(&mut writer.*, walk, word * 3)
+  let count = run Module.load(&mut writer.*.module, wordTy, countAddress, usize.toU64(word), false)
+  Module.setName(&mut writer.*.module, count, Bitcode.plain(Bitcode.prefixNone))
+  let counted = run binaryOf(&mut writer.*, Bitcode.opAdd(), count, one)
+  run Module.store(&mut writer.*.module, counted, countAddress, usize.toU64(word), false)
+  let nameData = run loadPointer(&mut writer.*, name, word)
+  let nameLengthAddress = run byteOffset(&mut writer.*, name, word)
+  let nameLength = run Module.load(
+    &mut writer.*.module,
+    wordTy,
+    nameLengthAddress,
+    usize.toU64(word),
+    false,
+  )
+  let skipAddress = run byteOffset(&mut writer.*, walk, word * 7)
+  let searchingAddress = run byteOffset(&mut writer.*, walk, word * 8)
+  let searching = run Module.load(
+    &mut writer.*.module,
+    wordTy,
+    searchingAddress,
+    usize.toU64(word),
+    false,
+  )
+  let seeking = run compareOf(&mut writer.*, Bitcode.intNe(), searching, zero)
+  run branchIf(&mut writer.*, seeking, search, decide)
+  startBlock(&mut writer.*, search)
+  let recorded = run Module.load(
+    &mut writer.*.module,
+    wordTy,
+    skipAddress,
+    usize.toU64(word),
+    false,
+  )
+  let unset = run compareOf(&mut writer.*, Bitcode.intEq(), recorded, zero)
+  run branchIf(&mut writer.*, unset, unfound, done)
+  startBlock(&mut writer.*, unfound)
+  let siteSlot = run byteOffset(&mut writer.*, walk, word * 4)
+  let site = run loadPointer(&mut writer.*, siteSlot, word)
+  let siteLengthSlot = run byteOffset(&mut writer.*, walk, word * 5)
+  let siteLength = run Module.load(
+    &mut writer.*.module,
+    wordTy,
+    siteLengthSlot,
+    usize.toU64(word),
+    false,
+  )
+  let shorter = run compareOf(&mut writer.*, Bitcode.intUlt(), nameLength, siteLength)
+  run branchIf(&mut writer.*, shorter, compare, done)
+  startBlock(&mut writer.*, compare)
+  let compareParameters = [pointer, pointer, wordTy]
+  let compareArguments = [nameData, site, nameLength]
+  let compared = run callNamed(
+    &mut writer.*,
+    b"memcmp",
+    int32,
+    &compareParameters,
+    &compareArguments,
+  )
+  let int32Zero = run Module.zero(&mut writer.*.module, int32)
+  let leading = run compareOf(&mut writer.*, Bitcode.intEq(), compared, int32Zero)
+  run branchIf(&mut writer.*, leading, space, done)
+  startBlock(&mut writer.*, space)
+  let afterName = run indexedOffset(&mut writer.*, site, nameLength)
+  let nextByte = run Module.load(&mut writer.*.module, byte, afterName, 1, false)
+  let blank = run Module.int(&mut writer.*.module, byte, 32)
+  let siteNamed = run compareOf(&mut writer.*, Bitcode.intEq(), nextByte, blank)
+  run branchIf(&mut writer.*, siteNamed, found, done)
+  startBlock(&mut writer.*, found)
+  run Module.store(&mut writer.*.module, counted, skipAddress, usize.toU64(word), false)
+  run branch(&mut writer.*, done)
+  startBlock(&mut writer.*, decide)
+  let skip = run Module.load(&mut writer.*.module, wordTy, skipAddress, usize.toU64(word), false)
+  let skipped = run compareOf(&mut writer.*, Bitcode.intUlt(), count, skip)
+  run branchIf(&mut writer.*, skipped, done, report)
+  startBlock(&mut writer.*, report)
+  let callback = run loadPointer(&mut writer.*, walk, word)
+  let callableSlot = run byteOffset(&mut writer.*, walk, word)
+  let callable = run loadPointer(&mut writer.*, callableSlot, word)
+  let stateSlot = run byteOffset(&mut writer.*, walk, word * 2)
+  let state = run loadPointer(&mut writer.*, stateSlot, word)
+  let callbackParameters = [
+    pointer,
+    pointer,
+    byte,
+    wordTy,
+    wordTy,
+    pointer,
+    wordTy,
+    pointer,
+    wordTy,
+    pointer,
+    pointer,
+    pointer,
+  ]
+  let callbackType = run functionType(&mut writer.*, wordTy, &callbackParameters)
+  let event = run Module.int(&mut writer.*.module, byte, 8)
+  let arguments = [
+    callable,
+    state,
+    event,
+    zero,
+    zero,
+    nameData,
+    nameLength,
+    null,
+    zero,
+    null,
+    null,
+    null,
+  ]
+  let _answer = run Module.call(&mut writer.*.module, callbackType, callback, &arguments, 0, false)
+  run branch(&mut writer.*, done)
+  startBlock(&mut writer.*, done)
+  run Module.retVoid(&mut writer.*.module)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn callFrameReport(writer: &mut Writer, walk: u64, named: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer, pointer]
+  let arguments = [walk, named]
+  let _none = run callNamed(&mut writer.*, b"silk.diagnostic.report", void, &parameters, &arguments)
+  return ()
+}
+
+effect fn defineStepChain(writer: &mut Writer, target: &Target) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let word = wordSize(target)
+  let bits = word * 8
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let wordTy = run integerType(&mut writer.*, bits)
+  let parameters = [pointer]
+  let ty = run functionType(&mut writer.*, void, &parameters)
+  let attributes = run diagnosticAttributes(&mut writer.*)
+  let function = run Module.defineFunction(
+    &mut writer.*.module,
+    b"silk.diagnostic.chain",
+    ty,
+    Bitcode.linkInternal(),
+    attributes,
+  )
+  let names = [Bitcode.plain(Bitcode.prefixNone)]
+  run Module.beginBody(&mut writer.*.module, function, &parameters, &names)
+  let walk = Bitcode.local(0)
+  let entry = run labelled(&mut writer.*, Bitcode.prefixEntry)
+  let stepped = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let parents = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let check = run labelled(&mut writer.*, Bitcode.prefixNone)
+  let report = run labelled(&mut writer.*, Bitcode.prefixReport)
+  let done = run labelled(&mut writer.*, Bitcode.prefixDone)
+  let null = run nullOf(&mut writer.*)
+  startBlock(&mut writer.*, entry)
+  let stepsSlot = run byteOffset(&mut writer.*, walk, word * 6)
+  let steps = run loadPointer(&mut writer.*, stepsSlot, word)
+  let unstepped = run compareOf(&mut writer.*, Bitcode.intEq(), steps, null)
+  run branchIf(&mut writer.*, unstepped, done, stepped)
+  startBlock(&mut writer.*, stepped)
+  let top = run loadPointer(&mut writer.*, steps, word)
+  let outer = run loadWordAt(&mut writer.*, steps, word)
+  run Module.store(&mut writer.*.module, outer, stepsSlot, usize.toU64(word), false)
+  let caller = run loadPointer(&mut writer.*, top, word)
+  let enclosing = run labelled(&mut writer.*, Bitcode.prefixEnclosing)
+  let begin = run labelled(&mut writer.*, Bitcode.prefixBegin)
+  let nested = run compareOf(&mut writer.*, Bitcode.intNe(), outer, null)
+  run branchIf(&mut writer.*, nested, enclosing, begin)
+  startBlock(&mut writer.*, enclosing)
+  let outerTop = run loadPointer(&mut writer.*, outer, word)
+  run branch(&mut writer.*, begin)
+  startBlock(&mut writer.*, begin)
+  let stopIncoming = [null, stepped, outerTop, enclosing]
+  let stop = run Module.phi(&mut writer.*.module, pointer, &stopIncoming)
+  Module.setName(&mut writer.*.module, stop, Bitcode.plain(Bitcode.prefixNone))
+  run branch(&mut writer.*, parents)
+  startBlock(&mut writer.*, parents)
+  let following = run Module.reserve(&mut writer.*.module)
+  let frameIncoming = [caller, begin, following, report]
+  let frame = run Module.phi(&mut writer.*.module, pointer, &frameIncoming)
+  Module.setName(&mut writer.*.module, frame, Bitcode.plain(Bitcode.prefixFrame))
+  let zero = run Module.zero(&mut writer.*.module, wordTy)
+  let walked = run Module.reserve(&mut writer.*.module)
+  let depthIncoming = [zero, begin, walked, report]
+  let depth = run Module.phi(&mut writer.*.module, wordTy, &depthIncoming)
+  Module.setName(&mut writer.*.module, depth, Bitcode.plain(Bitcode.prefixNone))
+  let absent = run compareOf(&mut writer.*, Bitcode.intEq(), frame, null)
+  let reached = run compareOf(&mut writer.*, Bitcode.intEq(), frame, stop)
+  let ended = run binaryOf(&mut writer.*, Bitcode.opOr(), absent, reached)
+  run branchIf(&mut writer.*, ended, done, check)
+  startBlock(&mut writer.*, check)
+  let parent = run loadPointer(&mut writer.*, frame, word)
+  Module.setName(&mut writer.*.module, parent, Bitcode.plain(Bitcode.prefixNone))
+  if unwinds(target) {
+    let last = run compareOf(&mut writer.*, Bitcode.intEq(), parent, null)
+    run branchIf(&mut writer.*, last, done, report)
+  } else {
+    run branch(&mut writer.*, report)
+  }
+  startBlock(&mut writer.*, report)
+  let resume = run loadWordAt(&mut writer.*, frame, Coroutine.resumeOffset(word))
+  let named = run callFrameName(&mut writer.*, resume)
+  run callFrameReport(&mut writer.*, walk, named)
+  Module.bind(&mut writer.*.module, following, parent)
+  let one = run Module.int(&mut writer.*.module, wordTy, 1)
+  let deeper = run binaryOf(&mut writer.*, Bitcode.opAdd(), depth, one)
+  Module.bind(&mut writer.*.module, walked, deeper)
+  let countAddress = run byteOffset(&mut writer.*, walk, word * 3)
+  let count = run Module.load(&mut writer.*.module, wordTy, countAddress, usize.toU64(word), false)
+  let limit = run Module.int(&mut writer.*.module, wordTy, usize.toU64(frameLimit()))
+  let exhausted = run compareOf(&mut writer.*, Bitcode.intUgt(), count, limit)
+  let deep = run compareOf(&mut writer.*, Bitcode.intUgt(), deeper, limit)
+  let ending = run binaryOf(&mut writer.*, Bitcode.opOr(), exhausted, deep)
+  run branchIf(&mut writer.*, ending, done, parents)
+  startBlock(&mut writer.*, done)
+  run Module.retVoid(&mut writer.*.module)
+  return run Module.endBody(&mut writer.*.module)
+}
+
+effect fn callStepChain(writer: &mut Writer, walk: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let void = run voidType(&mut writer.*)
+  let pointer = run pointerType(&mut writer.*)
+  let parameters = [pointer]
+  let arguments = [walk]
+  let _none = run callNamed(&mut writer.*, b"silk.diagnostic.chain", void, &parameters, &arguments)
+  return ()
+}
+
+/// Returns the section name holding executed-function coverage records for `target`, or `None` on
+/// targets without a supported section (`elf` -> `"silk_seen"`, `macho` -> `"__DATA,__silk_seen"`).
+pub fn seenSection(target: &Target) -> Option<&'static [u8]> {
+  if same(Target.objectFormat(target), b"elf") {
+    return Option<&'static [u8]>.some(b"silk_seen")
+  }
+  if same(Target.objectFormat(target), b"macho") {
+    return Option<&'static [u8]>.some(b"__DATA,__silk_seen")
+  }
+  return Option<&'static [u8]>.none()
+}
+
+/// Lowers `function` through `SsaLower.lowerForLlvm` and emits an `SLKF` LLVM bitcode fragment
+/// through `SsaLlvm.emitUnitFragment`.
+///
+/// Panics via `CompilerBug.panic` if `SsaLower.lowerForLlvm` or `SsaLlvm.emitUnitFragment` reports
+/// an unsupported construct.
+pub effect fn emit(
+  function: &MirFunction,
+  target: &Target,
+  supplied: &[TypeLayout],
+  foreign: &[CAbi.Signature],
+  identities: &[InstanceIdentity],
+  suspension: &Option<Facts>,
+  fastPath: bool,
+  hostExport: bool,
+  seen: &Option<ContentHash>,
+) -> Bytes
+  ! Gap | OutOfMemoryError
+  ? &mut Allocator | &mut Types {
+  let lowerRes = run Effect.result(SsaLower.lowerForLlvm(
+    function,
+    target,
+    supplied,
+    foreign,
+    identities,
+    suspension,
+    fastPath,
+    hostExport,
+    seen,
+    false,
+  ))
+  let lowered = match move lowerRes {
+    Result<Lowered, Gap | SsaLowerUnsupported | OutOfMemoryError>.Success { value } => move value
+    Result<Lowered, Gap | SsaLowerUnsupported | OutOfMemoryError>.Failure { error } => match move error {
+      Gap g => { fail move g }
+      OutOfMemoryError oom => { fail move oom }
+      SsaLowerUnsupported u => { return CompilerBug.panic(Bytes.asSlice(&u.detail)) }
+    }
+  }
+  let arch = Target.architecture(target)
+  let isWasm = same(arch, b"wasm32") || same(arch, b"wasm64")
+  let mut opts = EmitOptions.plain()
+  opts.allowStrictFloat = !isWasm
+  opts.dsoLocalInternal = false
+  opts.silkLocations = true
+  opts.noStringBuiltins = same(Target.operatingSystem(target), b"windows")
+  let fragRes = run Effect.result(SsaLlvm.emitUnitFragment(
+    &lowered,
+    u32.toUsize(Target.pointerBits(target)),
+    &opts,
+  ))
+  return match move fragRes {
+    Result<Bytes, SsaLlvmUnsupported | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, SsaLlvmUnsupported | OutOfMemoryError>.Failure { error } => match move error {
+      SsaLlvmUnsupported u => CompilerBug.panic(String.utf8Bytes(u.reason))
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+effect fn appendAttribute(encoding: &mut List<u64>, kind: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run List<u64>.append(&mut encoding.*, 0)
+  return run List<u64>.append(&mut encoding.*, kind)
+}
+
+effect fn appendValueAttribute(encoding: &mut List<u64>, kind: u64, value: usize) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run List<u64>.append(&mut encoding.*, 1)
+  run List<u64>.append(&mut encoding.*, kind)
+  return run List<u64>.append(&mut encoding.*, usize.toU64(value))
+}
+
+effect fn appendTypeAttribute(encoding: &mut List<u64>, kind: u64, ty: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  run List<u64>.append(&mut encoding.*, 6)
+  run List<u64>.append(&mut encoding.*, kind)
+  return run List<u64>.append(&mut encoding.*, ty)
+}
+
+effect fn appendExtension(encoding: &mut List<u64>, rule: CExtension) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match rule {
+    CExtension.None => ()
+    CExtension.Signed => run appendAttribute(&mut encoding.*, Bitcode.attrSignExt())
+    CExtension.Unsigned => run appendAttribute(&mut encoding.*, Bitcode.attrZeroExt())
+  }
+}
+
+effect fn cLaneType(writer: &mut Writer, lane: &CAbi.Lane) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if lane.passing == CPassing.Ignore || lane.passing == CPassing.Indirect {
+    return run voidType(&mut writer.*)
+  }
+  if lane.passing == CPassing.Coerce {
+    return run coercionType(&mut writer.*, lane)
+  }
+  match lane.layout.abi {
+    Abi.Unit => {
+      return run voidType(&mut writer.*)
+    }
+    Abi.Pointer => {
+      return run pointerType(&mut writer.*)
+    }
+    Abi.Floating => {
+      if lane.layout.size == 4 {
+        return run Module.floating(&mut writer.*.module, 32)
+      }
+      return run Module.floating(&mut writer.*.module, 64)
+    }
+    Abi.Integer => {}
+    Abi.Indirect => {
+      return CompilerBug.panic(b"a C record lane passed check without a C register class")
+    }
+    Abi.Vector => {
+      let bits = Interned<Type>.with<usize>(&lane.ty, CAbi.vectorLaneBits)
+      if bits == usize.ZERO {
+        return CompilerBug.panic(b"a C record lane passed check without a C register class")
+      }
+      let mut element = run integerType(&mut writer.*, bits)
+      if Interned<Type>.with<bool>(&lane.ty, CAbi.vectorFloating) {
+        element = run Module.floating(&mut writer.*.module, bits)
+      }
+      return run Module.vector(
+        &mut writer.*.module,
+        Interned<Type>.with<usize>(&lane.ty, CAbi.vectorBits) / bits,
+        element,
+      )
+    }
+  }
+  return run integerType(&mut writer.*, lane.layout.size * 8)
+}
+
+fn pieceRepresentation(piece: CPiece) -> Representation {
+  return Representation {
+    aggregate: false,
+    size: usize.ZERO,
+    bits: piece.bits,
+    signed: false,
+    unit: false,
+    pointer: piece.class == RegisterClass.Pointer,
+    floating: piece.class == RegisterClass.Floating,
+    lanes: piece.lanes,
+    unionAlignment: usize.ZERO,
+    head: usize.ZERO,
+  }
+}
+
+effect fn coercionType(writer: &mut Writer, lane: &CAbi.Lane) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let parts = List<CPiece>.asSlice(&lane.pieces)
+  let first = run typeOf(&mut writer.*, pieceRepresentation(parts[usize.ZERO]))
+  if lane.grouped {
+    return run Module.array(&mut writer.*.module, parts.length, first)
+  }
+  if parts.length == usize.ONE {
+    return first
+  }
+  let mut fields = run List<u64>.makeWithCapacity(parts.length)
+  let mut at = usize.ZERO
+  while at < parts.length {
+    run List<u64>.append(&mut fields, run typeOf(&mut writer.*, pieceRepresentation(parts[at])))
+    at = at + usize.ONE
+  }
+  return run Module.structure(&mut writer.*.module, List<u64>.asSlice(&fields))
+}
+
+effect fn cStorageType(writer: &mut Writer, lane: &CAbi.Lane) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let byte = run integerType(&mut writer.*, 8)
+  return run Module.array(&mut writer.*.module, lane.layout.size, byte)
+}
+
+effect fn cSretEncoding(writer: &mut Writer, lane: &CAbi.Lane) -> List<u64>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let storage = run cStorageType(&mut writer.*, lane)
+  let mut encoding = List<u64>.make()
+  run appendTypeAttribute(&mut encoding, Bitcode.attrStructRet(), storage)
+  run appendValueAttribute(&mut encoding, Bitcode.attrAlign(), lane.layout.alignment)
+  return move encoding
+}
+
+fn cParameterCount(lane: &CAbi.Lane) -> usize {
+  if lane.passing == CPassing.Ignore {
+    return usize.ZERO
+  }
+  if lane.passing == CPassing.Coerce && !lane.grouped {
+    return List<CPiece>.length(&lane.pieces)
+  }
+  return usize.ONE
+}
+
+effect fn cParameterType(writer: &mut Writer, lane: &CAbi.Lane, part: usize) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if lane.passing == CPassing.Indirect {
+    return run pointerType(&mut writer.*)
+  }
+  if lane.passing == CPassing.Coerce {
+    if lane.grouped {
+      return run coercionType(&mut writer.*, lane)
+    }
+    return run typeOf(&mut writer.*, pieceRepresentation(List<CPiece>.asSlice(&lane.pieces)[part]))
+  }
+  if lane.layout.abi == Abi.Vector {
+    return run typeOf(
+      &mut writer.*,
+      Representation {
+        aggregate: false,
+        size: usize.ZERO,
+        bits: Interned<Type>.with<usize>(&lane.ty, CAbi.vectorLaneBits),
+        signed: false,
+        unit: false,
+        pointer: false,
+        floating: Interned<Type>.with<bool>(&lane.ty, CAbi.vectorFloating),
+        lanes: Interned<Type>.with<usize>(&lane.ty, CAbi.vectorBits)
+          / Interned<Type>.with<usize>(&lane.ty, CAbi.vectorLaneBits),
+        unionAlignment: usize.ZERO,
+        head: usize.ZERO,
+      },
+    )
+  }
+  return run typeOf(
+    &mut writer.*,
+    Representation {
+      aggregate: false,
+      size: usize.ZERO,
+      bits: lane.layout.size * 8,
+      signed: false,
+      unit: lane.layout.abi == Abi.Unit,
+      pointer: lane.layout.abi == Abi.Pointer,
+      floating: lane.layout.abi == Abi.Floating,
+      lanes: usize.ZERO,
+      unionAlignment: usize.ZERO,
+      head: usize.ZERO,
+    },
+  )
+}
+
+effect fn cParameterEncoding(writer: &mut Writer, lane: &CAbi.Lane) -> List<u64>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut encoding = List<u64>.make()
+  if lane.passing == CPassing.Indirect {
+    if lane.byval {
+      let storage = run cStorageType(&mut writer.*, lane)
+      run appendTypeAttribute(&mut encoding, Bitcode.attrByVal(), storage)
+      run appendValueAttribute(&mut encoding, Bitcode.attrAlign(), lane.stackAlignment)
+    }
+    return move encoding
+  }
+  if lane.passing == CPassing.Coerce {
+    if lane.grouped && lane.stackAlignment != usize.ZERO {
+      run appendValueAttribute(&mut encoding, Bitcode.attrAlignStack(), lane.stackAlignment)
+    }
+    return move encoding
+  }
+  if lane.passing == CPassing.Direct {
+    run appendExtension(&mut encoding, lane.extension)
+  }
+  return move encoding
+}
+
+effect fn cFunctionType(writer: &mut Writer, called: &CAbi.Signature) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let result = run cLaneType(&mut writer.*, &called.result)
+  let mut types = List<u64>.make()
+  if called.result.passing == CPassing.Indirect {
+    run List<u64>.append(&mut types, run pointerType(&mut writer.*))
+  }
+  let parameters = List<CAbi.Lane>.asSlice(&called.parameters)
+  let mut at = usize.ZERO
+  while at < parameters.length {
+    let mut part = usize.ZERO
+    while part < cParameterCount(&parameters[at]) {
+      run List<u64>.append(&mut types, run cParameterType(&mut writer.*, &parameters[at], part))
+      part = part + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return run Module.function(
+    &mut writer.*.module,
+    result,
+    List<u64>.asSlice(&types),
+    called.variadic,
+  )
+}
+
+effect fn cAttributes(writer: &mut Writer, called: &CAbi.Signature, declaration: bool) -> u64
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut lanes = signature()
+  let mut encoding = List<u64>.make()
+  run appendExtension(&mut encoding, called.result.extension)
+  run addAttributes(&mut lanes, Bitcode.positionResult(), List<u64>.asSlice(&encoding))
+  let mut position: u64 = 1
+  if called.result.passing == CPassing.Indirect {
+    let sret = run cSretEncoding(&mut writer.*, &called.result)
+    run addAttributes(&mut lanes, position, List<u64>.asSlice(&sret))
+    position = position + 1
+  }
+  let parameters = List<CAbi.Lane>.asSlice(&called.parameters)
+  let mut at = usize.ZERO
+  while at < parameters.length {
+    let mut part = usize.ZERO
+    while part < cParameterCount(&parameters[at]) {
+      let parameter = run cParameterEncoding(&mut writer.*, &parameters[at])
+      run addAttributes(&mut lanes, position, List<u64>.asSlice(&parameter))
+      position = position + 1
+      part = part + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  if declaration && Bytes.length(&called.importModule) > usize.ZERO {
+    let mut imported = List<u64>.make()
+    run appendStringAttribute(
+      &mut imported,
+      b"wasm-import-module",
+      Bytes.asSlice(&called.importModule),
+    )
+    run appendStringAttribute(&mut imported, b"wasm-import-name", Bytes.asSlice(&called.importName))
+    run addAttributes(&mut lanes, Bitcode.positionFunction(), List<u64>.asSlice(&imported))
+  }
+  return run attributeList(&mut writer.*, &lanes)
+}
+
+fn binary64(bits: u64, single: bool) -> u64 {
+  if single {
+    return f64.toBits(f32.toF64(f32.fromBits(u64.toU32(bits))))
+  }
+  return bits
+}
+
+fn twosComplement(negative: bool, magnitude: u64) -> u64 {
+  if negative {
+    return u64.wrappingSubtract(0, magnitude)
+  }
+  return magnitude
+}
+
+/// Defines one exported C object as an `SLKF` bitcode fragment: a global of its value lane under
+/// `signature.symbol`, initialized by `constant`.
+pub effect fn exportedObject(signature: &CAbi.Signature, constant: &ObjectConstant) -> Bytes
+  ! Gap | OutOfMemoryError
+  ? &mut Allocator {
+  let pointer = match signature.result.layout.abi {
+    Abi.Pointer => true
+    _ => false
+  }
+  if pointer {
+    return CompilerBug.panic(
+      b"a C static passed check without a C object emission can read or define",
+    )
+  }
+  let mut writer = writerEmpty()
+  let ty = run cLaneType(&mut writer, &signature.result)
+  let initializer = match &constant.* {
+    ObjectConstant.Integer { negative, magnitude } => run Module.int(
+      &mut writer.module,
+      ty,
+      twosComplement(negative, magnitude),
+    )
+    ObjectConstant.Float { bits, single } => run Module.float(
+      &mut writer.module,
+      ty,
+      binary64(bits, single),
+    )
+  }
+  let _defined = run Module.defineObject(
+    &mut writer.module,
+    Bytes.asSlice(&signature.symbol),
+    ty,
+    Bitcode.linkExternal(),
+    false,
+    initializer,
+  )
+  return run Module.serialize(&writer.module)
+}
+
+/// Declares each C FFI signature in `foreign` as its own serialized `SLKF` bitcode fragment inside
+/// a [`Declaration`] entry.
+pub effect fn foreignDeclarations(foreign: &[CAbi.Signature]) -> List<Declaration>
+  ! Gap | OutOfMemoryError
+  ? &mut Allocator {
+  let mut output = List<Declaration>.make()
+  let mut at = usize.ZERO
+  while at < foreign.length {
+    let signature = &foreign[at]
+    if signature.variadic
+      && (signature.global || List<CAbi.Lane>.length(&signature.parameters) == usize.ZERO) {
+      return CompilerBug.panic(
+        b"a C variadic call passed check with a tail its C promotion does not cover",
+      )
+    }
+    let mut writer = writerEmpty()
+    if signature.global {
+      let ty = run cLaneType(&mut writer, &signature.result)
+      let _declared = run Module.declareObject(
+        &mut writer.module,
+        Bytes.asSlice(&signature.symbol),
+        ty,
+      )
+    } else {
+      let ty = run cFunctionType(&mut writer, signature)
+      let attributes = run cAttributes(&mut writer, signature, true)
+      let _declared = run Module.declareFunction(
+        &mut writer.module,
+        Bytes.asSlice(&signature.symbol),
+        ty,
+        attributes,
+      )
+    }
+    run List<Declaration>.append(
+      &mut output,
+      Declaration {
+        contract: run CAbi.identity(signature),
+        symbol: run Bytes.copy(Bytes.asSlice(&signature.symbol)),
+        text: run Module.serialize(&writer.module),
+        origin: Bytes.make(),
+        start: usize.ZERO,
+        end: usize.ZERO,
+      },
+    )
+    at = at + usize.ONE
+  }
+  return move output
+}
+
+/// Emits an `SLKF` fragment marking the functions `symbols` as retained (`@llvm.used` in the
+/// `llvm.metadata` section) so neither optimization nor linker dead-code elimination drops them.
+pub effect fn retained(symbols: &[Bytes]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut writer = writerEmpty()
+  let ty = run addressOnlyType(&mut writer)
+  let mut elements = run List<u64>.makeWithCapacity(symbols.length)
+  let mut at = usize.ZERO
+  while at < symbols.length {
+    run List<u64>.append(
+      &mut elements,
+      run Module.functionRef(&mut writer.module, Bytes.asSlice(&symbols[at]), ty),
+    )
+    at = at + usize.ONE
+  }
+  let pointer = run pointerType(&mut writer)
+  let array = run Module.array(&mut writer.module, symbols.length, pointer)
+  let initializer = run Module.aggregate(&mut writer.module, array, List<u64>.asSlice(&elements))
+  let used = run Module.defineObject(
+    &mut writer.module,
+    b"llvm.used",
+    array,
+    Bitcode.linkAppending(),
+    false,
+    initializer,
+  )
+  let section = run Module.section(&mut writer.module, b"llvm.metadata")
+  Module.setSection(&mut writer.module, used, section)
+  return run Module.serialize(&writer.module)
+}
