@@ -51,7 +51,7 @@ The profile separates these domains:
 | Relocation            | static or position independent                                        |
 | Optimization          | none, speed or size                                                   |
 | Debug information     | enabled or disabled                                                   |
-| Safety                | checked or unchecked library policy                                   |
+| Safety                | checked or unchecked integer arithmetic (PROFILE-012)                 |
 | Threading             | single or multi library policy                                        |
 | Sanitizers            | an unordered set of address, thread and undefined requests            |
 | Unwind                | none or native                                                        |
@@ -522,3 +522,18 @@ next-steps = [
   { run = "silk test" },
 ]
 ```
+
+## PROFILE-012 — Unchecked integer arithmetic
+
+**Status:** Confirmed
+
+`safety` is `checked` by default: integer `+`, `-`, `*` and unary negation trap when the result is
+out of range (OP-004). `safety = "unchecked"` makes them wrap to the type's range instead, as the
+`wrapping*` functions do, so an optimized build drops the overflow checks without source changes.
+A compilation request sets it in its `profile` table, and a build graph with `Compilation.safety`.
+
+**Boundary:** Only those four operators change. Division and remainder still trap on a zero
+divisor and on the minimum signed value divided by `-1`, conversions and indexing still check,
+and static evaluation still refuses an overflow. An unchecked build has no undefined behavior
+(SAFETY-001): an overflow gives the wrapped value. A library can read the setting as the profile
+fact `safety`.

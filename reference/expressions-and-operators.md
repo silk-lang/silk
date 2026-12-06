@@ -521,6 +521,9 @@ range. `/` and `%` trap on a zero right operand. Signed division and remainder a
 minimum value is combined with `-1`, because the quotient or mandated operation is not
 representable. Unary negation traps on the minimum signed value.
 
+A build whose profile sets `safety = "unchecked"` makes `+`, `-`, `*` and unary negation wrap
+instead (PROFILE-012). Division and remainder trap in every build.
+
 Signed division truncates toward zero. Signed remainder takes the dividend's sign:
 
 ```silk
