@@ -106,6 +106,16 @@ pub struct HoistedSymbol {
 
 impl Copy for HoistedSymbol {}
 
+/// One loop-invariant non-zero integer constant hoisted to function entry in a dedicated GPR.
+pub struct HoistedIntConst {
+  /// Constant SSA value ID whose integer value is materialized at function entry.
+  pub value: u64,
+  /// Dedicated GPR holding the constant across the function.
+  pub reg: u8,
+}
+
+impl Copy for HoistedIntConst {}
+
 /// One loop-invariant scalar FP constant (`f32`/`f64`) hoisted to function entry in a dedicated FP reg.
 pub struct HoistedFpConst {
   /// Constant SSA value ID whose value is materialized at function entry.
@@ -203,6 +213,8 @@ pub struct FramePlan {
   pub memFuses: List<MemFuse>,
   /// Loop-invariant `ConstantForm.Symbol` constants materialized once at function entry.
   pub hoistedSymbols: List<HoistedSymbol>,
+  /// Loop-invariant non-zero integer constants (for `Store`/`Mul`/`Div`) materialized at entry.
+  pub hoistedIntConsts: List<HoistedIntConst>,
   /// Loop-invariant non-`fmovImm8` scalar FP constants materialized once at function entry.
   pub hoistedFpConsts: List<HoistedFpConst>,
   /// Per-block hoisted GPR holding a dense loop `Exit.Switch` jump-table base, or `regNone()`.
@@ -217,6 +229,10 @@ pub struct FramePlan {
   pub instFmaMul: List<usize>,
   /// Per-instruction post-index byte increment (`-256..255`, `0` = none) for `Load`/`Store`.
   pub instPostIdxOff: List<i64>,
+  /// Early-return shrink-wrapped pure leaf block (`usize.MAX` when disabled).
+  pub shrinkLeafBlock: usize,
+  /// Slow-path block where prologue/incoming-params/hoisted-inits execute when `shrinkLeafBlock != usize.MAX`.
+  pub shrinkSlowBlock: usize,
 }
 
 struct Interval {
@@ -567,6 +583,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
   let mut valNoVec = run List<u8>.makeWithCapacity(valueCount)
   let mut valFused = run List<u8>.makeWithCapacity(valueCount)
   let mut symConstWeight = run List<u64>.makeWithCapacity(valueCount)
+  let mut intConstWeight = run List<u64>.makeWithCapacity(valueCount)
   let mut fpConstWeight = run List<u64>.makeWithCapacity(valueCount)
   let mut valTrapCallArg = run List<u8>.makeWithCapacity(valueCount)
   let mut valSlotIdx = run List<usize>.makeWithCapacity(valueCount)
@@ -597,6 +614,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     run List<u8>.append(&mut valNoVec, 0)
     run List<u8>.append(&mut valFused, 0)
     run List<u64>.append(&mut symConstWeight, 0)
+    run List<u64>.append(&mut intConstWeight, 0)
     run List<u64>.append(&mut fpConstWeight, 0)
     run List<u8>.append(&mut valTrapCallArg, 0)
     run List<usize>.append(&mut valSlotIdx, usize.MAX)
@@ -686,6 +704,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
   let instBlockMut = List<usize>.asMutSlice(&mut instBlock)
   let instPosMut = List<usize>.asMutSlice(&mut instPos)
   let symConstWMut = List<u64>.asMutSlice(&mut symConstWeight)
+  let intConstWMut = List<u64>.asMutSlice(&mut intConstWeight)
   let fpConstWMut = List<u64>.asMutSlice(&mut fpConstWeight)
   let mut rpoIdx = usize.ZERO
   while rpoIdx < orderSlice.length {
@@ -748,6 +767,18 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
                   if rawBits != 0 {
                     if let Option<u8>.None = AArch64Encode.encodeFmovImm(ck.bits == 64, rawBits) {
                       fpConstWMut[cIdx] = fpConstWMut[cIdx] + blkWeight
+                    }
+                  }
+                } else if !ck.isVector() && !ck.isFloat() && (ck.bits == 8 || ck.bits == 16 || ck.bits == 32 || ck.bits == 64) {
+                  let maskedVal = maskBitsFrame(c.low, ck.bits)
+                  if maskedVal != 0 {
+                    let needsRegConst = match inst.operation {
+                      Operation.Store {..} => opIdx == usize.ZERO
+                      Operation.Binary {operation} => operation == Binary.Mul || operation == Binary.SDiv || operation == Binary.UDiv || operation == Binary.SRem || operation == Binary.URem
+                      _ => false
+                    }
+                    if needsRegConst {
+                      intConstWMut[cIdx] = intConstWMut[cIdx] + blkWeight
                     }
                   }
                 }
@@ -1629,9 +1660,10 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     }
   }
 
-  // Hoist loop-invariant `ConstantForm.Symbol` addresses and dense loop `Exit.Switch` jump-table
-  // bases into completely unused GPRs (caller-saved first if zero GP clobbers, else callee-saved).
+  // Hoist loop-invariant `ConstantForm.Symbol` addresses, hot loop-stored/multiplied integer
+  // constants (`01_sieve` `mov #1`), and dense loop `Exit.Switch` jump-table bases into unused GPRs.
   let mut hoistedSymbols = List<HoistedSymbol>.make()
+  let mut hoistedIntConsts = List<HoistedIntConst>.make()
   if !hasReturnsTwice && !hasInlineAsm && totalPoints > usize.ZERO {
     let noFullGpClob = !hasPointInRange(clobGpSlice, usize.ZERO, totalPoints)
     // 1. Loop-used `ConstantForm.Symbol` constants (up to 4 unique symbol+addend entries).
@@ -1769,6 +1801,92 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
         }
       }
       rpoIdx = rpoIdx + usize.ONE
+    }
+
+    // 3. Hot loop-used non-zero integer constants for `Store`/`Mul`/`Div` (up to 2 per function, e.g. `#1` in `01_sieve`).
+    let intWSlice = List<u64>.asSlice(&intConstWeight)
+    let mut intCands = List<usize>.make()
+    v = usize.ZERO
+    while v < valueCount {
+      if intWSlice[v] >= 8 {
+        run List<usize>.append(&mut intCands, v)
+      }
+      v = v + usize.ONE
+    }
+    let icMut = List<usize>.asMutSlice(&mut intCands)
+    si = usize.ONE
+    while si < icMut.length {
+      let key = icMut[si]
+      let keyW = intWSlice[key]
+      let mut sj = si
+      while sj > usize.ZERO && intWSlice[icMut[sj - usize.ONE]] < keyW {
+        icMut[sj] = icMut[sj - usize.ONE]
+        sj = sj - usize.ONE
+      }
+      icMut[sj] = key
+      si = si + usize.ONE
+    }
+    let mut intHoisted = usize.ZERO
+    ci = usize.ZERO
+    while ci < icMut.length && intHoisted < 2 {
+      let cv = icMut[ci]
+      let ck = function.value(usize.toU64(cv)).kind
+      let cVal = maskBitsFrame(function.constantOf(usize.toU64(cv)).low, ck.bits)
+      let mut existingReg = regNone()
+      let hiSlice = List<HoistedIntConst>.asSlice(&hoistedIntConsts)
+      let mut hi = usize.ZERO
+      while hi < hiSlice.length {
+        let hk = function.value(hiSlice[hi].value).kind
+        if maskBitsFrame(function.constantOf(hiSlice[hi].value).low, hk.bits) == cVal {
+          existingReg = hiSlice[hi].reg
+          break
+        }
+        hi = hi + usize.ONE
+      }
+      if existingReg != regNone() {
+        valRegsMut[cv] = existingReg
+      } else {
+        let mut hReg = regNone()
+        if noFullGpClob {
+          let mut slot = usize.ZERO
+          while slot < 15 {
+            if List<Range>.length(&callerGpMut[slot]) == usize.ZERO {
+              if run tryAssignRegTouch(&mut callerGpMut[slot], usize.ZERO, totalPoints, false) {
+                hReg = callerGpRegs[slot]
+                break
+              }
+            }
+            slot = slot + usize.ONE
+          }
+        }
+        if hReg == regNone() && intWSlice[cv] >= 64 {
+          let mut slot = usize.ZERO
+          while slot < 10 {
+            let reg = calleeGpRegs[slot]
+            let bit = u64.shiftLeft(1, u8.toU64(reg))
+            if (reservedCalleeMask & bit) == 0 && (gpSlotCount[slot] == usize.ZERO || (rejectMask & bit) != 0) {
+              if (rejectMask & bit) != 0 {
+                calleeGpMut[slot] = List<Range>.make()
+                gpSlotCount[slot] = usize.ZERO
+                rejectMask = rejectMask & (~bit)
+              }
+              if run tryAssignRegTouch(&mut calleeGpMut[slot], usize.ZERO, totalPoints, false) {
+                hReg = reg
+                calleeMask = calleeMask | bit
+                gpSlotCount[slot] = usize.ONE
+                break
+              }
+            }
+            slot = slot + usize.ONE
+          }
+        }
+        if hReg != regNone() {
+          valRegsMut[cv] = hReg
+          run List<HoistedIntConst>.append(&mut hoistedIntConsts, HoistedIntConst {value: usize.toU64(cv), reg: hReg})
+          intHoisted = intHoisted + usize.ONE
+        }
+      }
+      ci = ci + usize.ONE
     }
   }
 
@@ -2412,6 +2530,59 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     && function.secondResultKind.isUnit()
     && !hasIncomingStackArgs(function)
 
+  // Early-return leaf shrink-wrapping (`12_fib_tree`'s `tree_sum`):
+  // When entry block 0 branches to a pure single-pred leaf `Exit.Return` block (`leafBlk`) vs a
+  // single-pred slow path (`slowBlk`), emit block 0 + `leafBlk` BEFORE `emitPrologue` so leaf
+  // calls pay zero stack/callee-save overhead!
+  let mut shrinkLeafBlock = usize.MAX
+  let mut shrinkSlowBlock = usize.MAX
+  if !isFramelessLeaf && !frameOverflow && !hasDynamicSlot && !hasVaStart && !hasInlineAsm
+    && !hasReturnsTwice && blockCount >= 3 && function.secondResultKind.isUnit() {
+    let blk0 = function.block(usize.ZERO)
+    let edges0 = List<Edge>.asSlice(&blk0.edges)
+    if blk0.exit == Exit.Branch && edges0.length == 2
+      && List<u64>.length(&blk0.parameters) == usize.ZERO
+      && List<usize>.length(&List<List<usize>>.asSlice(&preds)[usize.ZERO]) == usize.ZERO {
+      let predsRo = List<List<usize>>.asSlice(&preds)
+      let mut side = usize.ZERO
+      while side < 2 && shrinkLeafBlock == usize.MAX {
+        let leafCand = edges0[side].block
+        let slowCand = edges0[usize.ONE - side].block
+        if leafCand > usize.ZERO && slowCand > usize.ZERO && leafCand < blockCount && slowCand < blockCount
+          && leafCand != slowCand
+          && List<usize>.length(&predsRo[leafCand]) == usize.ONE
+          && List<usize>.length(&predsRo[slowCand]) == usize.ONE
+          && List<u64>.length(&edges0[side].arguments) == usize.ZERO
+          && List<u64>.length(&edges0[usize.ONE - side].arguments) == usize.ZERO {
+          let leafBlk = function.block(leafCand)
+          let slowBlk = function.block(slowCand)
+          if leafBlk.exit == Exit.Return && slowBlk.exit != Exit.Trap && slowBlk.exit != Exit.Unreachable
+            && List<u64>.length(&leafBlk.parameters) == usize.ZERO {
+            if isShrinkWrapEligible(
+              function,
+              leafCand,
+              bExit[usize.ZERO],
+              valIvSlice,
+              valFusedSlice,
+              valSlotBaseSlice,
+              List<i64>.asSlice(&valueOffsets),
+              List<u8>.asSlice(&valueRegs),
+              List<u8>.asSlice(&valueVecs),
+              argAbiGpSlice,
+              argAbiFpSlice,
+              List<usize>.asSlice(&instBlock),
+              List<u8>.asSlice(&instFusedSkip),
+            ) {
+              shrinkLeafBlock = leafCand
+              shrinkSlowBlock = slowCand
+            }
+          }
+        }
+        side = side + usize.ONE
+      }
+    }
+  }
+
   return FramePlan {
     slotOffsets: move slotOffsets,
     valueOffsets: move valueOffsets,
@@ -2444,6 +2615,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     instMemFuse: move instMemFuse,
     memFuses: move memFuses,
     hoistedSymbols: move hoistedSymbols,
+    hoistedIntConsts: move hoistedIntConsts,
     hoistedFpConsts: move hoistedFpConsts,
     switchTableReg: move switchTableReg,
     instPairLoadPartner: move instPairLoadPartner,
@@ -2451,6 +2623,8 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     addFusedAcc: move addFusedAcc,
     instFmaMul: move instFmaMul,
     instPostIdxOff: move instPostIdxOff,
+    shrinkLeafBlock: shrinkLeafBlock,
+    shrinkSlowBlock: shrinkSlowBlock,
   }
 }
 
@@ -4314,7 +4488,7 @@ effect fn analyzeDefUseFusions(
                 let wi = usize.toI64(wBytes)
                 let mut activeSeen = usize.ZERO
                 let mut j = k + usize.ONE
-                while j < insts.length && activeSeen < 8 {
+                while j < insts.length && activeSeen < 12 {
                   let uIdx = insts[j]
                   let uInst = function.instruction(uIdx)
                   if !uInst.removed && skipMut[uIdx] == 0 {
@@ -4533,4 +4707,152 @@ effect fn detectPostIndexOps(
     rpoIdx = rpoIdx + usize.ONE
   }
   return ()
+}
+
+fn shrinkValOk(
+  function: &SsaFunction,
+  val: u64,
+  leafBlk: usize,
+  valSlotBase: &[i64],
+  valOffsets: &[i64],
+  valRegs: &[u8],
+  valVecs: &[u8],
+  argAbiGp: &[u8],
+  argAbiFp: &[u8],
+  instBlock: &[usize],
+) -> bool {
+  if val == none() { return true }
+  let vU = u64.toUsize(val)
+  let info = function.value(val)
+  if info.definition == Definition.Constant {
+    // Reject any constant that was hoisted to `emitHoistedInits` (which runs on `slowBlk`).
+    return valRegs[vU] == regNone() && valVecs[vU] == regNone()
+  }
+  if valSlotBase[vU] != 0 || valOffsets[vU] != 0 { return false }
+  let gReg = valRegs[vU]
+  let fReg = valVecs[vU]
+  if gReg >= 19 && gReg <= 28 { return false }
+  if fReg >= 8 && fReg <= 15 { return false }
+  if info.definition == Definition.Argument {
+    if argAbiGp[vU] != regNone() {
+      return gReg == argAbiGp[vU]
+    }
+    if argAbiFp[vU] != regNone() {
+      return fReg == argAbiFp[vU]
+    }
+    return false
+  }
+  if info.definition == Definition.Result {
+    let prod = info.owner
+    return prod < instBlock.length && (instBlock[prod] == usize.ZERO || instBlock[prod] == leafBlk)
+  }
+  return false
+}
+
+fn isShrinkWrapEligible(
+  function: &SsaFunction,
+  leafBlk: usize,
+  b0Exit: usize,
+  valIv: &[Interval],
+  valFused: &[u8],
+  valSlotBase: &[i64],
+  valOffsets: &[i64],
+  valRegs: &[u8],
+  valVecs: &[u8],
+  argAbiGp: &[u8],
+  argAbiFp: &[u8],
+  instBlock: &[usize],
+  instFusedSkip: &[u8],
+) -> bool {
+  // Check entry block 0: no calls/helpers, no stack/callee-saved regs, no clobbering of incoming
+  // ABI regs (`x0..x8`/`v0..v7`), and every non-fused def dies by `b0Exit`.
+  let blk0 = function.block(usize.ZERO)
+  if blk0.value != none() && valFused[u64.toUsize(blk0.value)] == 0 {
+    if !shrinkValOk(function, blk0.value, leafBlk, valSlotBase, valOffsets, valRegs, valVecs, argAbiGp, argAbiFp, instBlock) {
+      return false
+    }
+  }
+  let insts0 = List<usize>.asSlice(&blk0.instructions)
+  let mut i = usize.ZERO
+  while i < insts0.length {
+    let idx = insts0[i]
+    let inst = function.instruction(idx)
+    if !inst.removed {
+      if instMayCallHelper(function, idx) { return false }
+      if let Operation.SlotAddress {..} = inst.operation { return false }
+      let ops = function.operandsOf(idx)
+      let mut o = usize.ZERO
+      while o < ops.length {
+        if ops[o] != none() && valFused[u64.toUsize(ops[o])] == 0 {
+          if !shrinkValOk(function, ops[o], leafBlk, valSlotBase, valOffsets, valRegs, valVecs, argAbiGp, argAbiFp, instBlock) {
+            return false
+          }
+        }
+        o = o + usize.ONE
+      }
+      if inst.result != none() && instFusedSkip[idx] == 0 {
+        let rc = inst.resultCount()
+        let mut r = usize.ZERO
+        while r < rc {
+          let rv = u64.toUsize(inst.result) + r
+          if valFused[rv] == 0 {
+            if valSlotBase[rv] != 0 || valOffsets[rv] != 0 { return false }
+            let gReg = valRegs[rv]
+            let fReg = valVecs[rv]
+            // Block 0 must not clobber incoming ABI regs (`x0..x8`/`v0..v7`) or callee-saved regs.
+            if gReg != regNone() && (gReg <= 8 || (gReg >= 19 && gReg <= 28)) { return false }
+            if fReg != regNone() && (fReg <= 7 || (fReg >= 8 && fReg <= 15)) { return false }
+            if valIv[rv].end > b0Exit { return false }
+          }
+          r = r + usize.ONE
+        }
+      }
+    }
+    i = i + usize.ONE
+  }
+
+  // Check leaf return block: pure, zero calls/helpers, zero stack/callee-saved regs.
+  let lblk = function.block(leafBlk)
+  if lblk.value != none() && valFused[u64.toUsize(lblk.value)] == 0 {
+    if !shrinkValOk(function, lblk.value, leafBlk, valSlotBase, valOffsets, valRegs, valVecs, argAbiGp, argAbiFp, instBlock) {
+      return false
+    }
+  }
+  let lInsts = List<usize>.asSlice(&lblk.instructions)
+  i = usize.ZERO
+  while i < lInsts.length {
+    let idx = lInsts[i]
+    let inst = function.instruction(idx)
+    if !inst.removed {
+      if instMayCallHelper(function, idx) { return false }
+      if let Operation.SlotAddress {..} = inst.operation { return false }
+      let ops = function.operandsOf(idx)
+      let mut o = usize.ZERO
+      while o < ops.length {
+        if ops[o] != none() && valFused[u64.toUsize(ops[o])] == 0 {
+          if !shrinkValOk(function, ops[o], leafBlk, valSlotBase, valOffsets, valRegs, valVecs, argAbiGp, argAbiFp, instBlock) {
+            return false
+          }
+        }
+        o = o + usize.ONE
+      }
+      if inst.result != none() && instFusedSkip[idx] == 0 {
+        let rc = inst.resultCount()
+        let mut r = usize.ZERO
+        while r < rc {
+          let rv = u64.toUsize(inst.result) + r
+          if valFused[rv] == 0 {
+            if valSlotBase[rv] != 0 || valOffsets[rv] != 0 { return false }
+            let gReg = valRegs[rv]
+            let fReg = valVecs[rv]
+            if gReg >= 19 && gReg <= 28 { return false }
+            if fReg >= 8 && fReg <= 15 { return false }
+          }
+          r = r + usize.ONE
+        }
+      }
+    }
+    i = i + usize.ONE
+  }
+  return true
 }

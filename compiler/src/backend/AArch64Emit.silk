@@ -25,7 +25,7 @@ import backend.AArch64Asm {AsmCallReloc, Constraint, ConstraintKind, OperandBind
 import backend.AArch64Encode
 import backend.AArch64Encode {ExtendKind, PairMode, ShiftKind}
 import backend.AArch64Frame
-import backend.AArch64Frame {FramePlan, HoistedFpConst, HoistedSymbol, MemFuse}
+import backend.AArch64Frame {FramePlan, HoistedFpConst, HoistedIntConst, HoistedSymbol, MemFuse}
 import backend.AArch64Object
 import backend.AArch64Object {Function, Relocation, RelocationKind, RodataJumpEntry, UnwindInfo, Unsupported}
 import backend.SsaFunction {
@@ -131,6 +131,17 @@ struct BaseOff {
 }
 
 impl Copy for BaseOff {}
+
+struct SelfLoopIv {
+  ivInstIdx: usize,
+  backEdgeIdx: usize,
+  pReg: u8,
+  wide64: bool,
+  isSub: bool,
+  step: u16,
+}
+
+impl Copy for SelfLoopIv {}
 
 struct GpMove {
   // 0 = physical GPR (`srcReg`), 1 = stack slot (`[fp + srcOff]`), 2 = constant (`srcVal`),
@@ -244,9 +255,10 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     switchTableOffs: move switchTableOffs,
   }
 
+  let shrinkWrap = !naked && !frameless && em.frame.shrinkLeafBlock != usize.MAX && seenSymbol.length == usize.ZERO
   if naked {
     em.unwind = UnwindInfo.naked()
-  } else {
+  } else if !shrinkWrap {
     if frameless {
       em.unwind = UnwindInfo.naked()
     } else {
@@ -271,6 +283,11 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     let off = Bytes.length(&em.code)
     let bOffMut = List<usize>.asMutSlice(&mut em.blockOffsets)
     bOffMut[b] = off
+    if shrinkWrap && b == em.frame.shrinkSlowBlock {
+      run emitPrologue(&mut em, function)
+      run emitIncomingParams(&mut em, function)
+      run emitHoistedInits(&mut em, function)
+    }
     let blk = function.block(b)
     if blk.startPlace != 0 {
       run recordLocation(&mut em, blk.startPlace)
@@ -278,12 +295,14 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     let fusedNot = List<usize>.asSlice(&em.frame.blockFusedNot)[b]
     let fusedCmp = List<usize>.asSlice(&em.frame.blockFusedCmp)[b]
     let fusedBitTest = List<usize>.asSlice(&em.frame.blockFusedBitTest)[b]
-    let tailCallInst = findTailCallInst(&em, function, b, naked)
-    run emitBlockInstructions(&mut em, function, b, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
+    let isShrinkLeaf = shrinkWrap && b == em.frame.shrinkLeafBlock
+    let tailCallInst = if isShrinkLeaf { usize.MAX } else { findTailCallInst(&em, function, b, naked) }
+    let selfLoopIv = findSelfLoopInPlaceIv(&em, function, b, fusedNot, fusedCmp, fusedBitTest)
+    run emitBlockInstructions(&mut em, function, b, fusedNot, fusedCmp, fusedBitTest, tailCallInst, selfLoopIv)
     if blk.place != 0 {
       run recordLocation(&mut em, blk.place)
     }
-    run emitExit(&mut em, function, b, nextBlk, naked, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
+    run emitExit(&mut em, function, b, nextBlk, naked, isShrinkLeaf, fusedNot, fusedCmp, fusedBitTest, tailCallInst, selfLoopIv)
     ordIdx = ordIdx + usize.ONE
   }
 
@@ -946,6 +965,17 @@ effect fn emitHoistedInits(em: &mut Emitter, function: &SsaFunction) -> () ! Uns
     let c = function.constantOf(hs.value)
     let k = function.value(hs.value).kind
     run loadConstantGp(&mut em.*, function, c, k, hs.reg)
+    i = i + usize.ONE
+  }
+
+  // Materialize loop-invariant non-zero integer constants (`Store`/`Mul`/`Div`, e.g. `#1` in `01_sieve`).
+  let hiCount = List<HoistedIntConst>.length(&em.frame.hoistedIntConsts)
+  i = usize.ZERO
+  while i < hiCount {
+    let hi = List<HoistedIntConst>.asSlice(&em.frame.hoistedIntConsts)[i]
+    let c = function.constantOf(hi.value)
+    let k = function.value(hi.value).kind
+    run AArch64Encode.movImm64(&mut em.code, hi.reg, maskBits(c.low, k.bits))
     i = i + usize.ONE
   }
 
@@ -2746,6 +2776,158 @@ fn instHasFrameFusion(em: &Emitter, idx: usize) -> bool {
     || List<i64>.asSlice(&em.frame.instPostIdxOff)[idx] != 0
 }
 
+fn instOperandsContain(function: &SsaFunction, instIdx: usize, target: u64) -> bool {
+  if instIdx == usize.MAX { return false }
+  let ops = function.operandsOf(instIdx)
+  let mut o = usize.ZERO
+  while o < ops.length {
+    if ops[o] == target { return true }
+    o = o + usize.ONE
+  }
+  return false
+}
+
+fn findSelfLoopInPlaceIv(
+  em: &Emitter,
+  function: &SsaFunction,
+  blockIdx: usize,
+  fusedNot: usize,
+  fusedCmp: usize,
+  fusedBitTest: usize,
+) -> SelfLoopIv {
+  let empty = SelfLoopIv {ivInstIdx: usize.MAX, backEdgeIdx: usize.ZERO, pReg: 255, wide64: false, isSub: false, step: 0}
+  let blk = function.block(blockIdx)
+  if blk.exit != Exit.Branch { return empty }
+  let edges = List<Edge>.asSlice(&blk.edges)
+  if edges.length != 2 { return empty }
+  let backEdgeIdx = if edges[0].block == blockIdx && edges[1].block != blockIdx {
+    usize.ZERO
+  } else if edges[1].block == blockIdx && edges[0].block != blockIdx {
+    usize.ONE
+  } else {
+    return empty
+  }
+  let edgeArgs = List<u64>.asSlice(&edges[backEdgeIdx].arguments)
+  let targetParams = List<u64>.asSlice(&blk.parameters)
+  if edgeArgs.length != targetParams.length { return empty }
+
+  // Require EXACTLY ONE real back-edge register copy `pVal <- aVal`.
+  let mut copyIdx = usize.MAX
+  let mut copyCount = usize.ZERO
+  let mut a = usize.ZERO
+  while a < edgeArgs.length {
+    let src = edgeArgs[a]
+    let dst = targetParams[a]
+    if src != dst {
+      let dk = function.value(dst).kind
+      let sameHome = if dk.isUnit() {
+        true
+      } else if !dk.isFloat() && !dk.isVector() && dk.bits <= 64 {
+        let sr = valReg(em, src)
+        let dr = valReg(em, dst)
+        sr != AArch64Frame.regNone() && sr == dr
+      } else if dk.isFloat() && !dk.isVector() {
+        let sv = valVec(em, src)
+        let dv = valVec(em, dst)
+        sv != AArch64Frame.regNone() && sv == dv
+      } else {
+        false
+      }
+      if !sameHome {
+        copyIdx = a
+        copyCount = copyCount + usize.ONE
+      }
+    }
+    a = a + usize.ONE
+  }
+  if copyCount != usize.ONE || copyIdx == usize.MAX { return empty }
+
+  let pVal = targetParams[copyIdx]
+  let aVal = edgeArgs[copyIdx]
+  if pVal == none() || aVal == none() || pVal == aVal || function.isConstant(aVal) { return empty }
+  // Ensure `pVal` is not copied to any other parameter on this back-edge.
+  a = usize.ZERO
+  while a < edgeArgs.length {
+    if a != copyIdx && edgeArgs[a] == pVal { return empty }
+    a = a + usize.ONE
+  }
+  let pReg = valReg(em, pVal)
+  if pReg == AArch64Frame.regNone() { return empty }
+  let pKind = function.value(pVal).kind
+  if pKind.isFloat() || pKind.isVector() || (pKind.bits != 32 && pKind.bits != 64) { return empty }
+  let uses = List<usize>.asSlice(&em.frame.valueUses)
+  let aU = u64.toUsize(aVal)
+  if aU >= uses.length || uses[aU] != usize.ONE { return empty }
+
+  let ivIdx = function.producerOf(aVal)
+  if ivIdx == usize.MAX || List<u8>.asSlice(&em.frame.instFusedSkip)[ivIdx] != 0 || instHasFrameFusion(em, ivIdx) {
+    return empty
+  }
+  let insts = List<usize>.asSlice(&blk.instructions)
+  let mut ivPos = usize.MAX
+  let mut k = usize.ZERO
+  while k < insts.length {
+    if insts[k] == ivIdx {
+      ivPos = k
+      break
+    }
+    k = k + usize.ONE
+  }
+  if ivPos == usize.MAX { return empty }
+
+  let ivInst = function.instruction(ivIdx)
+  if ivInst.removed || !ivInst.kind.equals(pKind) { return empty }
+  let ivOps = function.operandsOf(ivIdx)
+  if ivOps.length < 2 { return empty }
+  let mut isSub = false
+  let mut stepVal: u64 = 0
+  if let Operation.Binary {operation} = ivInst.operation {
+    if operation == Binary.Add {
+      if ivOps[0] == pVal && function.isBits(ivOps[1]) {
+        stepVal = maskBits(function.constantOf(ivOps[1]).low, pKind.bits)
+      } else if ivOps[1] == pVal && function.isBits(ivOps[0]) {
+        stepVal = maskBits(function.constantOf(ivOps[0]).low, pKind.bits)
+      } else {
+        return empty
+      }
+    } else if operation == Binary.Sub {
+      if ivOps[0] == pVal && function.isBits(ivOps[1]) {
+        isSub = true
+        stepVal = maskBits(function.constantOf(ivOps[1]).low, pKind.bits)
+      } else {
+        return empty
+      }
+    } else {
+      return empty
+    }
+  } else {
+    return empty
+  }
+  if stepVal == 0 || stepVal > 4095 { return empty }
+
+  // Ensure NO instruction after `ivPos` in this block (nor fused exit ops / `blk.value`) reads `pVal`.
+  if blk.value == pVal || instOperandsContain(function, fusedNot, pVal)
+    || instOperandsContain(function, fusedCmp, pVal) || instOperandsContain(function, fusedBitTest, pVal) {
+    return empty
+  }
+  k = ivPos + usize.ONE
+  while k < insts.length {
+    let laterIdx = insts[k]
+    if !function.instruction(laterIdx).removed && instOperandsContain(function, laterIdx, pVal) {
+      return empty
+    }
+    k = k + usize.ONE
+  }
+  return SelfLoopIv {
+    ivInstIdx: ivIdx,
+    backEdgeIdx: backEdgeIdx,
+    pReg: pReg,
+    wide64: pKind.bits == 64,
+    isSub: isSub,
+    step: u64.wrappingToU16(stepVal),
+  }
+}
+
 effect fn emitBlockInstructions(
   em: &mut Emitter,
   function: &SsaFunction,
@@ -2754,6 +2936,7 @@ effect fn emitBlockInstructions(
   fusedCmp: usize,
   fusedBitTest: usize,
   tailCallInst: usize,
+  selfLoopIv: SelfLoopIv,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   em.currentBlock = blockIdx
   let blk = function.block(blockIdx)
@@ -2867,6 +3050,18 @@ effect fn emitBlockInstructions(
         let dst = dstRegOrScratch(&em.*, inst.result, AArch64Frame.scratchGpVal())
         run AArch64Encode.rev(&mut em.code, inst.kind.bits == 64, dst, sReg)
         run storeGp(&mut em.*, inst.result, dst)
+        i = i + usize.ONE
+        continue
+      }
+
+      // A0. Self-loop in-place IV update (`add/sub pReg, pReg, #step` with exit compensation).
+      if instIdx == selfLoopIv.ivInstIdx {
+        if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+        if selfLoopIv.isSub {
+          run AArch64Encode.subImm(&mut em.code, selfLoopIv.wide64, selfLoopIv.pReg, selfLoopIv.pReg, selfLoopIv.step, false)
+        } else {
+          run AArch64Encode.addImm(&mut em.code, selfLoopIv.wide64, selfLoopIv.pReg, selfLoopIv.pReg, selfLoopIv.step, false)
+        }
         i = i + usize.ONE
         continue
       }
@@ -3074,6 +3269,7 @@ effect fn emitBlockInstructions(
       }
 
       if nextI != usize.MAX && (!hasBswap || (skipSlice[nextI] == 0 && bswapSlice[nextI] == none()))
+        && insts[nextI] != selfLoopIv.ivInstIdx
         && !instHasFrameFusion(&em.*, insts[nextI]) {
         let nextIdx = insts[nextI]
         let nextInst = function.instruction(nextIdx)
@@ -3234,6 +3430,50 @@ effect fn emitBlockInstructions(
             if sOps.length >= 2 && function.isBits(sOps[1]) {
               let rawAmt = function.constantOf(sOps[1]).low & usize.toU64(inst.kind.bits - usize.ONE)
               if rawAmt > 0 {
+                if mulOp == Binary.Shl && (inst.kind.bits == 32 || inst.kind.bits == 64) {
+                  // 1c0. Fused 3-op `Shl(x, #k)` + `Sub(shl, x)` + `Add(r, sub)` -> `sub tmp, r, x; add dst, tmp, x, lsl #k`
+                  // (`12_fib_tree`'s `l * 31 + r` drops from 3 insts to 2, matching LLVM!).
+                  if let Operation.Binary {operation: Binary.Sub} = nextInst.operation {
+                    if nextInst.kind.equals(inst.kind) && nextInst.result != none()
+                      && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(nextInst.result)] == usize.ONE {
+                      let subOps = function.operandsOf(nextIdx)
+                      if subOps.length >= 2 && subOps[0] == inst.result && subOps[1] == sOps[0] {
+                        let next2I = nextActiveInst(&em.*, function, insts, nextI, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
+                        if next2I != usize.MAX && (!hasBswap || (skipSlice[next2I] == 0 && bswapSlice[next2I] == none()))
+                          && insts[next2I] != selfLoopIv.ivInstIdx && !instHasFrameFusion(&em.*, insts[next2I]) {
+                          let next2Idx = insts[next2I]
+                          let next2Inst = function.instruction(next2Idx)
+                          if let Operation.Binary {operation: Binary.Add} = next2Inst.operation {
+                            if next2Inst.kind.equals(inst.kind) {
+                              let aOps = function.operandsOf(next2Idx)
+                              let rVal = if aOps[0] == nextInst.result && aOps[1] != nextInst.result && aOps[1] != inst.result {
+                                aOps[1]
+                              } else if aOps[1] == nextInst.result && aOps[0] != nextInst.result && aOps[0] != inst.result {
+                                aOps[0]
+                              } else {
+                                none()
+                              }
+                              if rVal != none() && !function.isConstant(rVal) {
+                                if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+                                else if next2Inst.place != 0 { run recordLocation(&mut em.*, next2Inst.place) }
+                                let wide = inst.kind.bits == 64
+                                let rReg = run regOrLoad(&mut em.*, function, rVal, AArch64Frame.scratchGpVal())
+                                let xReg = run regOrLoad(&mut em.*, function, sOps[0], AArch64Frame.scratchGpCycle())
+                                let tmp = AArch64Frame.scratchGpAddr()
+                                let dst = dstRegOrScratch(&em.*, next2Inst.result, AArch64Frame.scratchGpVal())
+                                run AArch64Encode.subReg(&mut em.code, wide, tmp, rReg, xReg, ShiftKind.Lsl, 0)
+                                run AArch64Encode.addReg(&mut em.code, wide, dst, tmp, xReg, ShiftKind.Lsl, u64.wrappingToU8(rawAmt))
+                                run storeGp(&mut em.*, next2Inst.result, dst)
+                                i = next2I + usize.ONE
+                                continue
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
                 if mulOp == Binary.Shl && inst.kind.bits == 64 {
                   if let Operation.Index = nextInst.operation {
                     let nOps = function.operandsOf(nextIdx)
@@ -6898,10 +7138,12 @@ effect fn emitExit(
   blockIdx: usize,
   nextBlk: usize,
   naked: bool,
+  isShrinkLeaf: bool,
   fusedNot: usize,
   fusedCmp: usize,
   fusedBitTest: usize,
   tailCallInst: usize,
+  selfLoopIv: SelfLoopIv,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   em.currentBlock = blockIdx
   let blk = function.block(blockIdx)
@@ -7035,6 +7277,24 @@ effect fn emitExit(
         let inv = invertBrKind(brKind, brImm)
         brKind = inv.brKind
         brImm = inv.imm
+      }
+
+      if selfLoopIv.ivInstIdx != usize.MAX {
+        // In-place IV self-loop: single conditional branch back to `blockIdx`, then undo the
+        // pre-applied IV step ONCE on the cold exit fallthrough before exit edge copies!
+        let backIdx = selfLoopIv.backEdgeIdx
+        let exitIdx = usize.ONE - backIdx
+        drop run emitBranchCondForExit(&mut em.*, brKind, brReg, brImm, brWide64, backIdx == usize.ONE, blockIdx)
+        if selfLoopIv.isSub {
+          run AArch64Encode.addImm(&mut em.code, selfLoopIv.wide64, selfLoopIv.pReg, selfLoopIv.pReg, selfLoopIv.step, false)
+        } else {
+          run AArch64Encode.subImm(&mut em.code, selfLoopIv.wide64, selfLoopIv.pReg, selfLoopIv.pReg, selfLoopIv.step, false)
+        }
+        run emitEdgeCopies(&mut em.*, function, &edges[exitIdx])
+        if edges[exitIdx].block != nextBlk {
+          run emitBBlock(&mut em.*, edges[exitIdx].block)
+        }
+        return ()
       }
 
       let trueHasCopies = edgeHasRealCopies(&em.*, function, &edges[0])
@@ -7231,6 +7491,9 @@ effect fn emitExit(
       }
       if blk.value != none() {
         run emitReturnValues(&mut em.*, function, blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue)
+      }
+      if isShrinkLeaf {
+        return run AArch64Encode.ret(&mut em.code)
       }
       if !naked {
         return run emitEpilogue(&mut em.*)
