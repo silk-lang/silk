@@ -25,7 +25,7 @@ import backend.AArch64Asm {AsmCallReloc, Constraint, ConstraintKind, OperandBind
 import backend.AArch64Encode
 import backend.AArch64Encode {ExtendKind, PairMode, ShiftKind}
 import backend.AArch64Frame
-import backend.AArch64Frame {FramePlan, HoistedFpConst, HoistedIntConst, HoistedSlotAddr, HoistedSymbol, MemFuse, VecFuse}
+import backend.AArch64Frame {FramePlan, HoistedFpConst, HoistedIntConst, HoistedSlotAddr, HoistedSymbol, HoistedVecByte, MemFuse, VecFuse}
 import backend.AArch64Object
 import backend.AArch64Object {Function, Relocation, RelocationKind, RodataJumpEntry, UnwindInfo, Unsupported}
 import backend.SsaFunction {
@@ -108,6 +108,18 @@ struct ColdEdgeStub {
 
 impl Copy for ColdEdgeStub {}
 
+struct CompactSwitchRef {
+  adrAt: usize,
+  ldrAt: usize,
+  ldrOffReg: u8,
+  ldrTblReg: u8,
+  ldrIdxReg: u8,
+  rodataOffset: usize,
+  spanU: usize,
+  slotBlocks: List<usize>,
+  defaultStubOff: usize,
+}
+
 struct Emitter {
   code: Bytes,
   relocations: List<Relocation>,
@@ -115,9 +127,12 @@ struct Emitter {
   rodata: Bytes,
   rodataJumps: List<RodataJumpEntry>,
   jumpRefs: List<JumpEntryRef>,
+  compactSwitches: List<CompactSwitchRef>,
   coldEdgeStubs: List<ColdEdgeStub>,
   locations: List<u64>,
   blockOffsets: List<usize>,
+  predCounts: List<usize>,
+  ccmpSkipBlk: List<u8>,
   localBranches: List<LocalBranch>,
   frame: FramePlan,
   spFixed: bool,
@@ -236,10 +251,28 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
   let blockCount = function.blockCount()
   let mut blockOffsets = run List<usize>.makeWithCapacity(blockCount)
   let mut switchTableOffs = run List<usize>.makeWithCapacity(blockCount)
+  let mut predCounts = run List<usize>.makeWithCapacity(blockCount)
+  let mut ccmpSkipBlk = run List<u8>.makeWithCapacity(blockCount)
   let mut b = usize.ZERO
   while b < blockCount {
     run List<usize>.append(&mut blockOffsets, usize.ZERO)
     run List<usize>.append(&mut switchTableOffs, usize.MAX)
+    run List<usize>.append(&mut predCounts, usize.ZERO)
+    run List<u8>.append(&mut ccmpSkipBlk, 0)
+    b = b + usize.ONE
+  }
+  let predMutInit = List<usize>.asMutSlice(&mut predCounts)
+  b = usize.ZERO
+  while b < blockCount {
+    let bEdges = List<Edge>.asSlice(&function.block(b).edges)
+    let mut ei = usize.ZERO
+    while ei < bEdges.length {
+      let dstB = bEdges[ei].block
+      if dstB < blockCount {
+        predMutInit[dstB] = predMutInit[dstB] + usize.ONE
+      }
+      ei = ei + usize.ONE
+    }
     b = b + usize.ONE
   }
   let naked = isNakedFunction(function)
@@ -253,9 +286,12 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     rodata: Bytes.make(),
     rodataJumps: List<RodataJumpEntry>.make(),
     jumpRefs: List<JumpEntryRef>.make(),
+    compactSwitches: List<CompactSwitchRef>.make(),
     coldEdgeStubs: List<ColdEdgeStub>.make(),
     locations: List<u64>.make(),
     blockOffsets: move blockOffsets,
+    predCounts: move predCounts,
+    ccmpSkipBlk: move ccmpSkipBlk,
     localBranches: List<LocalBranch>.make(),
     frame: move frame,
     spFixed: spFixed,
@@ -295,8 +331,19 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
   let mut ordIdx = usize.ZERO
   while ordIdx < orderLen {
     b = List<usize>.asSlice(&em.frame.blockOrder)[ordIdx]
+    if List<u8>.asSlice(&em.ccmpSkipBlk)[b] != 0 {
+      let bOffMutSkip = List<usize>.asMutSlice(&mut em.blockOffsets)
+      bOffMutSkip[b] = Bytes.length(&em.code)
+      ordIdx = ordIdx + usize.ONE
+      continue
+    }
     let nextBlk = if ordIdx + usize.ONE < orderLen {
       List<usize>.asSlice(&em.frame.blockOrder)[ordIdx + usize.ONE]
+    } else {
+      usize.MAX
+    }
+    let nextBlk2 = if ordIdx + 2 < orderLen {
+      List<usize>.asSlice(&em.frame.blockOrder)[ordIdx + 2]
     } else {
       usize.MAX
     }
@@ -322,7 +369,7 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
     if blk.place != 0 {
       run recordLocation(&mut em, blk.place)
     }
-    run emitExit(&mut em, function, b, nextBlk, naked, isShrinkLeaf, fusedNot, fusedCmp, fusedBitTest, tailCallInst, selfLoopIv)
+    run emitExit(&mut em, function, b, nextBlk, nextBlk2, naked, isShrinkLeaf, fusedNot, fusedCmp, fusedBitTest, tailCallInst, selfLoopIv)
     ordIdx = ordIdx + usize.ONE
   }
 
@@ -357,6 +404,53 @@ pub effect fn emitWithSeen(function: &SsaFunction, symbol: &[u8], exported: &[u8
       targetCodeOffset: targetOff,
     })
     p = p + usize.ONE
+  }
+
+  // Resolve compact 1-byte / 2-byte relative switch jump tables using post-relaxation offsets.
+  let csSlice = List<CompactSwitchRef>.asSlice(&em.compactSwitches)
+  let mut csi = usize.ZERO
+  while csi < csSlice.length {
+    let cs = &csSlice[csi]
+    let slots = List<usize>.asSlice(&cs.slotBlocks)
+    let mut minOff = usize.MAX
+    let mut maxOff = usize.ZERO
+    let mut s = usize.ZERO
+    while s < cs.spanU {
+      let tOff = if slots[s] != usize.MAX { bOffs[slots[s]] } else { cs.defaultStubOff }
+      if tOff < minOff { minOff = tOff }
+      if tOff > maxOff { maxOff = tOff }
+      s = s + usize.ONE
+    }
+    AArch64Encode.patchAdr21(&mut em.code, cs.adrAt, minOff)
+    let spanWords = (maxOff - minOff) / 4
+    if spanWords <= 255 {
+      let roMut = Bytes.asMutSlice(&mut em.rodata)
+      s = usize.ZERO
+      while s < cs.spanU {
+        let tOff = if slots[s] != usize.MAX { bOffs[slots[s]] } else { cs.defaultStubOff }
+        roMut[cs.rodataOffset + s] = usize.toU8((tOff - minOff) / 4)
+        s = s + usize.ONE
+      }
+    } else {
+      let mut tmpLdr = Bytes.make()
+      run AArch64Encode.ldrRegOff(&mut tmpLdr, 2, false, false, cs.ldrOffReg, cs.ldrTblReg, cs.ldrIdxReg, ExtendKind.Uxtx, true)
+      let tmpBytes = Bytes.asSlice(&tmpLdr)
+      let codeMut = Bytes.asMutSlice(&mut em.code)
+      codeMut[cs.ldrAt] = tmpBytes[0]
+      codeMut[cs.ldrAt + usize.ONE] = tmpBytes[1]
+      codeMut[cs.ldrAt + 2] = tmpBytes[2]
+      codeMut[cs.ldrAt + 3] = tmpBytes[3]
+      let roMut = Bytes.asMutSlice(&mut em.rodata)
+      s = usize.ZERO
+      while s < cs.spanU {
+        let tOff = if slots[s] != usize.MAX { bOffs[slots[s]] } else { cs.defaultStubOff }
+        let w = (tOff - minOff) / 4
+        roMut[cs.rodataOffset + s * 2] = usize.toU8(w & 255)
+        roMut[cs.rodataOffset + s * 2 + usize.ONE] = usize.toU8((w / 256) & 255)
+        s = s + usize.ONE
+      }
+    }
+    csi = csi + usize.ONE
   }
 
   // Pad `.rodata` to 16-byte alignment to match `AArch64Object.Function` contract.
@@ -943,6 +1037,14 @@ effect fn relaxBranches(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Alloca
     }
     i = i + usize.ONE
   }
+  let csMut = List<CompactSwitchRef>.asMutSlice(&mut em.compactSwitches)
+  i = usize.ZERO
+  while i < csMut.length {
+    csMut[i].adrAt = mapOldOffset(csMut[i].adrAt, brs, abSlice)
+    csMut[i].ldrAt = mapOldOffset(csMut[i].ldrAt, brs, abSlice)
+    csMut[i].defaultStubOff = mapOldOffset(csMut[i].defaultStubOff, brs, abSlice)
+    i = i + usize.ONE
+  }
   let relsMut = List<Relocation>.asMutSlice(&mut em.relocations)
   i = usize.ZERO
   while i < relsMut.length {
@@ -1031,6 +1133,15 @@ effect fn emitHoistedInits(em: &mut Emitter, function: &SsaFunction) -> () ! Uns
     i = i + usize.ONE
   }
 
+  // Materialize loop-invariant NEON byte immediates once at function entry (`22_image_blur`).
+  let hvbCount = List<HoistedVecByte>.length(&em.frame.hoistedVecBytes)
+  i = usize.ZERO
+  while i < hvbCount {
+    let hvb = List<HoistedVecByte>.asSlice(&em.frame.hoistedVecBytes)[i]
+    run AArch64Encode.moviByte(&mut em.code, hvb.reg, hvb.byteVal)
+    i = i + usize.ONE
+  }
+
   // Materialize hot loop-used `SlotAddress` dynamic-index bases once after prologue (`10_vm`).
   let hsaCount = List<HoistedSlotAddr>.length(&em.frame.hoistedSlotAddrs)
   i = usize.ZERO
@@ -1061,7 +1172,8 @@ effect fn emitHoistedInits(em: &mut Emitter, function: &SsaFunction) -> () ! Uns
         c = c + usize.ONE
       }
       let spanU = u64.toUsize(maxCase - minCase + 1)
-      let tableBytes = run Bytes.zeroed(spanU * 4)
+      let entryBytes: usize = if useCompactSwitchTable(function, &em.frame) { 2 } else { 4 }
+      let tableBytes = run Bytes.zeroed(spanU * entryBytes)
       let tableOff = run addRodata16(&mut em.*, Bytes.asSlice(&tableBytes))
       let swOffMut = List<usize>.asMutSlice(&mut em.switchTableOffs)
       swOffMut[b] = tableOff
@@ -3962,10 +4074,22 @@ effect fn emitVecFuse(
   }
   if vf.kind == 4 {
     // `umlal.8h dst, vByte.8b, vImm.8b` (`dst = vAcc + (u16)vByte * (u16)vf.aux`)
-    let vImm = AArch64Frame.scratchVecMask()
-    if em.lastMoviByteImm != u8.toU16(vf.aux) {
-      run AArch64Encode.moviByte(&mut em.code, vImm, vf.aux)
-      em.lastMoviByteImm = u8.toU16(vf.aux)
+    let mut vImm = AArch64Frame.regNone()
+    let hvbSlice = List<HoistedVecByte>.asSlice(&em.frame.hoistedVecBytes)
+    let mut hi = usize.ZERO
+    while hi < hvbSlice.length {
+      if hvbSlice[hi].byteVal == vf.aux {
+        vImm = hvbSlice[hi].reg
+        break
+      }
+      hi = hi + usize.ONE
+    }
+    if vImm == AArch64Frame.regNone() {
+      vImm = AArch64Frame.scratchVecMask()
+      if em.lastMoviByteImm != u8.toU16(vf.aux) {
+        run AArch64Encode.moviByte(&mut em.code, vImm, vf.aux)
+        em.lastMoviByteImm = u8.toU16(vf.aux)
+      }
     }
     let vByte = run vecRegOrLoad128(&mut em.*, function, vf.op1, AArch64Frame.scratchVecPair0())
     let vAcc = run vecRegOrLoad128(&mut em.*, function, vf.op0, AArch64Frame.scratchVecTmp())
@@ -7880,6 +8004,7 @@ effect fn tryEmitCcmpBranch(
   function: &SsaFunction,
   blockIdx: usize,
   nextBlk: usize,
+  nextBlk2: usize,
   cc1: u8,
 ) -> bool ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let blk = function.block(blockIdx)
@@ -7979,19 +8104,29 @@ effect fn tryEmitCcmpBranch(
                       } else {
                         run AArch64Encode.ccmpReg(&mut em.code, wide, l2Reg, r2Reg, nzcv, condRunCmp2)
                       }
+                      // If `b2` is the immediate next block and has no other predecessors, skip emitting dead `b2`
+                      // so our branch can fall straight through to `nextBlk2` (`16_json_parse` string loop!).
+                      let mut effNextBlk = nextBlk
+                      if b2 == nextBlk && b2 != usize.ZERO
+                        && b2 != em.frame.shrinkLeafBlock && b2 != em.frame.shrinkSlowBlock
+                        && List<usize>.asSlice(&em.predCounts)[b2] == usize.ONE {
+                        let skipB = List<u8>.asMutSlice(&mut em.ccmpSkipBlk)
+                        skipB[b2] = 1
+                        effNextBlk = nextBlk2
+                      }
                       // Emit final 2-way branch on `cc2` using `b2`'s edges.
                       let tCopies = edgeHasRealCopies(&em.*, function, &edges2[0])
                       let fCopies = edgeHasRealCopies(&em.*, function, &edges2[1])
-                      if !tCopies && !fCopies && edges2[0].block == nextBlk {
+                      if !tCopies && !fCopies && edges2[0].block == effNextBlk {
                         drop run emitBranchCondForExit(&mut em.*, 2, 0, cc2, false, true, edges2[1].block)
                         return true
                       }
-                      if !fCopies && tCopies && edges2[1].block == nextBlk && edges2[0].block != nextBlk && edges2[0].block != blockIdx {
+                      if !fCopies && tCopies && edges2[1].block == effNextBlk && edges2[0].block != effNextBlk && edges2[0].block != blockIdx {
                         let brIdx = run emitBranchCondForExit(&mut em.*, 2, 0, cc2, false, false, usize.MAX)
                         run List<ColdEdgeStub>.append(&mut em.coldEdgeStubs, ColdEdgeStub {brIndex: brIdx, blockIdx: b2, edgeIdx: usize.ZERO})
                         return true
                       }
-                      if !tCopies && fCopies && edges2[0].block == nextBlk && edges2[1].block != nextBlk && edges2[1].block != blockIdx {
+                      if !tCopies && fCopies && edges2[0].block == effNextBlk && edges2[1].block != effNextBlk && edges2[1].block != blockIdx {
                         let brIdx = run emitBranchCondForExit(&mut em.*, 2, 0, cc2, false, true, usize.MAX)
                         run List<ColdEdgeStub>.append(&mut em.coldEdgeStubs, ColdEdgeStub {brIndex: brIdx, blockIdx: b2, edgeIdx: usize.ONE})
                         return true
@@ -7999,13 +8134,13 @@ effect fn tryEmitCcmpBranch(
                       if !tCopies {
                         drop run emitBranchCondForExit(&mut em.*, 2, 0, cc2, false, false, edges2[0].block)
                         run emitEdgeCopies(&mut em.*, function, &edges2[1])
-                        if edges2[1].block != nextBlk { run emitBBlock(&mut em.*, edges2[1].block) }
+                        if edges2[1].block != effNextBlk { run emitBBlock(&mut em.*, edges2[1].block) }
                         return true
                       }
                       if !fCopies {
                         drop run emitBranchCondForExit(&mut em.*, 2, 0, cc2, false, true, edges2[1].block)
                         run emitEdgeCopies(&mut em.*, function, &edges2[0])
-                        if edges2[0].block != nextBlk { run emitBBlock(&mut em.*, edges2[0].block) }
+                        if edges2[0].block != effNextBlk { run emitBBlock(&mut em.*, edges2[0].block) }
                         return true
                       }
                       let takeFalse = run emitBranchCondForExit(&mut em.*, 2, 0, cc2, false, true, usize.MAX)
@@ -8013,7 +8148,7 @@ effect fn tryEmitCcmpBranch(
                       run emitBBlock(&mut em.*, edges2[0].block)
                       patchHere(&mut em.*, takeFalse)
                       run emitEdgeCopies(&mut em.*, function, &edges2[1])
-                      if edges2[1].block != nextBlk { run emitBBlock(&mut em.*, edges2[1].block) }
+                      if edges2[1].block != effNextBlk { run emitBBlock(&mut em.*, edges2[1].block) }
                       return true
                     }
                   }
@@ -8029,11 +8164,16 @@ effect fn tryEmitCcmpBranch(
   return false
 }
 
+fn useCompactSwitchTable(function: &SsaFunction, frame: &FramePlan) -> bool {
+  return function.instructionCount() <= 2000 && !frame.hasInlineAsm
+}
+
 effect fn emitExit(
   em: &mut Emitter,
   function: &SsaFunction,
   blockIdx: usize,
   nextBlk: usize,
+  nextBlk2: usize,
   naked: bool,
   isShrinkLeaf: bool,
   fusedNot: usize,
@@ -8231,7 +8371,7 @@ effect fn emitExit(
       }
 
       if brKind == 2 && !isShrinkLeaf && (em.frame.shrinkLeafBlock == usize.MAX || blockIdx != usize.ZERO)
-        && run tryEmitCcmpBranch(&mut em.*, function, blockIdx, nextBlk, brImm) {
+        && run tryEmitCcmpBranch(&mut em.*, function, blockIdx, nextBlk, nextBlk2, brImm) {
         return ()
       }
 
@@ -8333,13 +8473,34 @@ effect fn emitExit(
 
         let hoistedOff = List<usize>.asSlice(&em.switchTableOffs)[blockIdx]
         let hoistedReg = List<u8>.asSlice(&em.frame.switchTableReg)[blockIdx]
+        let compactSw = useCompactSwitchTable(function, &em.frame)
+        let entryBytes: usize = if compactSw { 2 } else { 4 }
         let tableOff = if hoistedOff != usize.MAX {
           hoistedOff
         } else {
-          let tableBytes = run Bytes.zeroed(spanU * 4)
+          let tableBytes = run Bytes.zeroed(spanU * entryBytes)
           run addRodata16(&mut em.*, Bytes.asSlice(&tableBytes))
         }
-        if hoistedOff != usize.MAX && hoistedReg != AArch64Frame.regNone() {
+        let mut csAdrAt = usize.ZERO
+        let mut csLdrAt = usize.ZERO
+        let mut csTblReg = AArch64Frame.scratchGpAddr()
+        if compactSw {
+          if hoistedOff != usize.MAX && hoistedReg != AArch64Frame.regNone() {
+            csTblReg = hoistedReg
+          } else {
+            csTblReg = AArch64Frame.scratchGpAddr()
+            let pAt = run AArch64Encode.adrp(&mut em.code, csTblReg)
+            let oAt = Bytes.length(&em.code)
+            run AArch64Encode.addImm(&mut em.code, true, csTblReg, csTblReg, 0, false)
+            run addLocalRodataReloc(&mut em.*, pAt, RelocationKind.LocalRodataPage21, tableOff)
+            run addLocalRodataReloc(&mut em.*, oAt, RelocationKind.LocalRodataPageOff12, tableOff)
+          }
+          csAdrAt = run AArch64Encode.adr(&mut em.code, tblReg)
+          csLdrAt = Bytes.length(&em.code)
+          run AArch64Encode.ldrRegOff(&mut em.code, 1, false, false, offReg, csTblReg, idxReg, ExtendKind.Uxtx, false)
+          run AArch64Encode.addReg(&mut em.code, true, tblReg, tblReg, offReg, ShiftKind.Lsl, 2)
+          run AArch64Encode.br(&mut em.code, tblReg)
+        } else if hoistedOff != usize.MAX && hoistedReg != AArch64Frame.regNone() {
           run AArch64Encode.ldrRegOff(&mut em.code, 4, true, true, offReg, hoistedReg, idxReg, ExtendKind.Uxtx, true)
           run AArch64Encode.addReg(&mut em.code, true, tblReg, hoistedReg, offReg, ShiftKind.Lsl, 0)
           run AArch64Encode.br(&mut em.code, tblReg)
@@ -8376,15 +8537,29 @@ effect fn emitExit(
           let cv = maskBits(cases[c], valKind.bits)
           sbMut[u64.toUsize(cv - minCase)] = edges[c + usize.ONE].block
         }
-        s = usize.ZERO
-        while s < spanU {
-          run List<JumpEntryRef>.append(&mut em.jumpRefs, JumpEntryRef {
-            rodataOffset: tableOff + s * 4,
-            tableOffset: tableOff,
-            targetBlock: sbMut[s],
-            targetOldOffset: if sbMut[s] == usize.MAX { defaultStubOff } else { usize.ZERO },
+        if compactSw {
+          run List<CompactSwitchRef>.append(&mut em.compactSwitches, CompactSwitchRef {
+            adrAt: csAdrAt,
+            ldrAt: csLdrAt,
+            ldrOffReg: offReg,
+            ldrTblReg: csTblReg,
+            ldrIdxReg: idxReg,
+            rodataOffset: tableOff,
+            spanU: spanU,
+            slotBlocks: move slotBlocks,
+            defaultStubOff: defaultStubOff,
           })
-          s = s + usize.ONE
+        } else {
+          s = usize.ZERO
+          while s < spanU {
+            run List<JumpEntryRef>.append(&mut em.jumpRefs, JumpEntryRef {
+              rodataOffset: tableOff + s * 4,
+              tableOffset: tableOff,
+              targetBlock: sbMut[s],
+              targetOldOffset: if sbMut[s] == usize.MAX { defaultStubOff } else { usize.ZERO },
+            })
+            s = s + usize.ONE
+          }
         }
         return ()
       }
