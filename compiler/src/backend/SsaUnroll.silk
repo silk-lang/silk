@@ -32,12 +32,14 @@
 //! every iteration runs in the order it did. Blocks are only added after the others, in the
 //! loop's own order, so the result depends only on the function.
 
-import backend.SsaFunction {Binary, Edge, Exit, Operation, Predicate, SsaFunction, masked, none}
+import backend.SsaFolding
+import backend.SsaFunction {Binary, Definition, Edge, Exit, Kind, Operation, Predicate, SsaFunction, masked, none}
 import backend.SsaGraph {SsaGraph}
 import backend.SsaInduction
 import backend.SsaInduction {Counter}
 import silk.collections.list {List}
 import silk.core.option {Option}
+import silk.core.ownership {Copy}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.u64
 import silk.num.usize
@@ -54,7 +56,8 @@ pub fn loops() -> usize { return 16 }
 /// Unrolls up to `budget` loops of `function` with small constant trip counts and returns how many it unrolled.
 pub effect fn unroll(function: &mut SsaFunction, budget: usize) -> usize ! OutOfMemoryError ? &mut Allocator {
   let mut done = usize.ZERO
-  while done < budget {
+  let mut remainingGrowth: usize = 1024
+  while done < budget && remainingGrowth > usize.ZERO {
     // A copy changes the blocks, so the loops are found again after each.
     let graph = run SsaGraph.of(&function.*)
     let sequence = graph.reversePostorder()
@@ -63,7 +66,7 @@ pub effect fn unroll(function: &mut SsaFunction, budget: usize) -> usize ! OutOf
     let mut step = sequence.length
     while step > usize.ZERO && !unrolled {
       step = step - usize.ONE
-      unrolled = run unrollLoop(&mut function.*, &graph, sequence[step], &mut unrolledOuter)
+      unrolled = run unrollLoop(&mut function.*, &graph, sequence[step], &mut unrolledOuter, &mut remainingGrowth)
     }
     if !unrolled { break }
     drop run function.compact()
@@ -122,7 +125,7 @@ fn holds(predicate: Predicate, left: u64, right: u64, bits: usize) -> usize {
 
 // Unrolls the loop whose header is `header`, when it is one and fits the module's conditions;
 // answers whether it did.
-effect fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize, unrolledOuter: &mut bool) -> bool ! OutOfMemoryError ? &mut Allocator {
+effect fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize, unrolledOuter: &mut bool, remainingGrowth: &mut usize) -> bool ! OutOfMemoryError ? &mut Allocator {
   // The entry and the back edge's source.
   let incoming = graph.predecessorsOf(header)
   let mut entry = usize.MAX
@@ -258,7 +261,13 @@ effect fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize
     if adds { value = masked(u64.wrappingAdd(value, amount), kind.bits) } else { value = masked(u64.wrappingSubtract(value, amount), kind.bits) }
   }
   let runs = List<u64>.length(&counters) - usize.ONE
-  let maxGrowth = if hasInnerLoop { 1280 } else { growth() }
+  let mut maxGrowth = if hasInnerLoop { 1280 } else { growth() }
+  // Avoid exploding high-trip multi-phi loops (e.g. 4x16 MD5 rounds) into I-cache/spill bloat,
+  // and enforce a cumulative per-function full-unroll budget while preserving small-trip unrolls.
+  if runs > 8 && List<u64>.length(&head.parameters) >= 3 && maxGrowth > 256 {
+    maxGrowth = 256
+  }
+  if maxGrowth > remainingGrowth.* { maxGrowth = remainingGrowth.* }
   if runs == 0 || size > maxGrowth / runs { return false }
   // Nothing outside the loop reads a value the loop defines, except through an edge that leaves
   // it, a value of the header where only the header's leaving edge leads, or inside a dedicated
@@ -573,6 +582,8 @@ effect fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize
     }
     copy = copy + 1
   }
+  let added = size * runs
+  remainingGrowth.* = if added >= remainingGrowth.* { usize.ZERO } else { remainingGrowth.* - added }
   unrolledOuter.* = hasInnerLoop
   return true
 }
@@ -631,13 +642,17 @@ pub effect fn pairIterations(f: &mut SsaFunction, graph: &SsaGraph) -> bool ! Ou
     let head = f.block(header)
     if List<usize>.length(&head.instructions) != usize.ONE { continue }
     let c = match SsaInduction.find(&f.*, graph, header) { Option<Counter>.Some {value} => value _ => { continue } }
-    let trips = (f.constantOf(c.limit).low - f.constantOf(c.initial).low) / c.step
+    let cBits = f.kindOf(c.value).bits
+    let span = masked(u64.wrappingSubtract(f.constantOf(c.limit).low, f.constantOf(c.initial).low), cBits)
+    let trips = span / c.step
     if trips < 2 || trips % 2 != 0 { continue }
     let body = c.latch
     if List<Edge>.asSlice(&head.edges)[c.arm].block != body || f.block(body).exit != Exit.Jump || List<u64>.length(&f.block(body).parameters) != usize.ZERO { continue }
     let list = List<usize>.asSlice(&f.block(body).instructions)
     let size = list.length
     if size > 48 || size > budget { continue }
+    // Defer tight unit-step loops with `trips >= 8` divisible by 4 to `unrollRuntime4x`.
+    if c.step == 1 && trips >= 8 && trips % 4 == 0 && size <= 28 { continue }
     let mut memory = false
     let mut i = usize.ZERO
     while i < size {
@@ -682,4 +697,508 @@ pub effect fn pairIterations(f: &mut SsaFunction, graph: &SsaGraph) -> bool ! Ou
     budget = budget - size
   }
   return budget < 128
+}
+
+fn unrollCountEdgesTo(f: &SsaFunction, from: usize, target: usize) -> usize {
+  let edges = List<Edge>.asSlice(&f.block(from).edges)
+  let mut count = usize.ZERO
+  let mut i = usize.ZERO
+  while i < edges.length {
+    if edges[i].block == target { count = count + usize.ONE }
+    i = i + usize.ONE
+  }
+  return count
+}
+
+fn unrollBeforeHeader(f: &SsaFunction, graph: &SsaGraph, value: u64, header: usize) -> bool {
+  let info = f.value(value)
+  if info.definition == Definition.Constant || info.definition == Definition.Argument { return true }
+  if info.definition == Definition.Parameter { return info.owner != header && graph.dominates(info.owner, header) }
+  let prod = f.producerOf(value)
+  if prod == usize.MAX { return true }
+  let blk = f.instruction(prod).block
+  return blk != header && graph.dominates(blk, header)
+}
+
+effect fn noDirectUsesOutsideHeader(f: &SsaFunction, header: usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let vc = f.valueCount()
+  let mut inH = run List<bool>.makeWithCapacity(vc)
+  run List<bool>.appendRepeated(&mut inH, false, vc)
+  let hParams = List<u64>.asSlice(&f.block(header).parameters)
+  let mut i = usize.ZERO
+  while i < hParams.length {
+    List<bool>.set(&mut inH, u64.toUsize(hParams[i]), true)
+    i = i + usize.ONE
+  }
+  let hInsts = List<usize>.asSlice(&f.block(header).instructions)
+  i = usize.ZERO
+  while i < hInsts.length {
+    let inst = f.instruction(hInsts[i])
+    if !inst.removed && inst.result != none() {
+      let rc = inst.resultCount()
+      let mut r = usize.ZERO
+      while r < rc {
+        List<bool>.set(&mut inH, u64.toUsize(inst.result) + r, true)
+        r = r + usize.ONE
+      }
+    }
+    i = i + usize.ONE
+  }
+  let inHSlice = List<bool>.asSlice(&inH)
+  let bc = f.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    if b != header {
+      let blk = f.block(b)
+      if blk.value != none() && inHSlice[u64.toUsize(blk.value)] { return false }
+      if blk.secondValue != none() && inHSlice[u64.toUsize(blk.secondValue)] { return false }
+      if blk.thirdValue != none() && inHSlice[u64.toUsize(blk.thirdValue)] { return false }
+      if blk.fourthValue != none() && inHSlice[u64.toUsize(blk.fourthValue)] { return false }
+      let insts = List<usize>.asSlice(&blk.instructions)
+      let mut ii = usize.ZERO
+      while ii < insts.length {
+        if !f.instruction(insts[ii]).removed {
+          let ops = f.operandsOf(insts[ii])
+          let mut oi = usize.ZERO
+          while oi < ops.length {
+            if ops[oi] != none() && inHSlice[u64.toUsize(ops[oi])] { return false }
+            oi = oi + usize.ONE
+          }
+        }
+        ii = ii + usize.ONE
+      }
+      let edges = List<Edge>.asSlice(&blk.edges)
+      let mut ei = usize.ZERO
+      while ei < edges.length {
+        let args = List<u64>.asSlice(&edges[ei].arguments)
+        let mut ai = usize.ZERO
+        while ai < args.length {
+          if args[ai] != none() && inHSlice[u64.toUsize(args[ai])] { return false }
+          ai = ai + usize.ONE
+        }
+        ei = ei + usize.ONE
+      }
+    }
+    b = b + usize.ONE
+  }
+  return true
+}
+
+struct SplitAcc {
+  paramIdx: usize,
+  op: Binary,
+}
+
+impl Copy for SplitAcc {}
+
+/// Unrolls tight rotated single-block counted loops (`step == 1`, strict `<u`/`<s`, body `<= 28`
+/// instructions) by 4×, emitting either a zero-epilogue loop (when constant trip count is a
+/// multiple of 4 and `>= 8`) or a runtime overflow-free 4× main loop with the original scalar
+/// loop as epilogue (`0..3` tail). Splits up to 2 associative integer reduction accumulators
+/// (`Add`/`Xor`/`Or`/`And`) into independent dual accumulators and combines them on loop exit.
+fn hasSelfLoopBlock(f: &SsaFunction) -> bool {
+  let bc = f.blockCount()
+  let mut b = usize.ONE
+  while b < bc {
+    let blk = f.block(b)
+    let pc = List<u64>.length(&blk.parameters)
+    if blk.exit == Exit.Branch && pc >= usize.ONE && pc <= 8 {
+      let edges = List<Edge>.asSlice(&blk.edges)
+      if edges.length == 2 && (edges[usize.ZERO].block == b || edges[usize.ONE].block == b) {
+        return true
+      }
+    }
+    b = b + usize.ONE
+  }
+  return false
+}
+
+pub effect fn unrollRuntime4x(f: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if !hasSelfLoopBlock(&f.*) { return false }
+  let mut skipHeader = List<bool>.make()
+  let mut instBudget: usize = 256
+  let mut loopsDone = usize.ZERO
+  let mut changed = false
+  while loopsDone < 4 && instBudget >= 12 {
+    while List<bool>.length(&skipHeader) < f.blockCount() {
+      run List<bool>.append(&mut skipHeader, false)
+    }
+    let graph = run SsaGraph.of(&f.*)
+    let uses = run f.useCounts()
+    let order = graph.reversePostorder()
+    let mut didOne = false
+    let mut oi = order.length
+    while oi > usize.ZERO && !didOne {
+      oi = oi - usize.ONE
+      let header = order[oi]
+      if header == usize.ZERO || List<bool>.get(&skipHeader, header) { continue }
+      let head = f.block(header)
+      let paramCount = List<u64>.length(&head.parameters)
+      if head.exit != Exit.Branch || paramCount == usize.ZERO || paramCount > 8 { continue }
+      let before = graph.predecessorsOf(header)
+      if before.length != 2 || before[usize.ZERO] == before[usize.ONE] { continue }
+      if !graph.reaches(before[usize.ZERO]) || !graph.reaches(before[usize.ONE]) { continue }
+      let mut entry = usize.MAX
+      if before[usize.ZERO] == header { entry = before[usize.ONE] }
+      else if before[usize.ONE] == header { entry = before[usize.ZERO] }
+      else { continue }
+      if graph.dominates(header, entry) { continue }
+      if unrollCountEdgesTo(&f.*, entry, header) != usize.ONE || unrollCountEdgesTo(&f.*, header, header) != usize.ONE { continue }
+      let hEdges = List<Edge>.asSlice(&head.edges)
+      let arm = if hEdges[usize.ZERO].block == header { usize.ZERO } else { usize.ONE }
+      if hEdges[arm].block != header || hEdges[usize.ONE - arm].block == header { continue }
+      let exit = hEdges[usize.ONE - arm].block
+      let test = f.producerOf(head.value)
+      if test == usize.MAX || f.instruction(test).block != header { continue }
+      if List<usize>.get(&uses, u64.toUsize(head.value)) != usize.ONE { continue }
+      let predicate = match f.instruction(test).operation {
+        Operation.Compare {predicate: found} => found
+        _ => { continue }
+      }
+      // Validate body size and allowed operations.
+      let rawInsts = List<usize>.asSlice(&head.instructions)
+      let mut activeCount = usize.ZERO
+      let mut loadCount = usize.ZERO
+      let mut storeCount = usize.ZERO
+      let mut hasWork = false
+      let mut okBody = true
+      let mut bi = usize.ZERO
+      while bi < rawInsts.length {
+        let id = rawInsts[bi]
+        bi = bi + usize.ONE
+        if id == test { continue }
+        let inst = f.instruction(id)
+        if inst.removed { continue }
+        activeCount = activeCount + usize.ONE
+        if activeCount > 28 { okBody = false break }
+        match inst.operation {
+          Operation.Load {isVolatile, ..} => { if isVolatile { okBody = false break } loadCount = loadCount + usize.ONE hasWork = true }
+          Operation.Store {isVolatile, ..} => { if isVolatile { okBody = false break } storeCount = storeCount + usize.ONE hasWork = true }
+          Operation.Binary {..} => { hasWork = true }
+          _ => { if !inst.operation.isPure() { okBody = false break } }
+        }
+      }
+      if storeCount >= 3 && loadCount + storeCount >= 7 { okBody = false }
+      // Avoid 4x-unrolling heavy serial multi-phi state loops (e.g. 5-phi MD5/crypto rounds)
+      // where unrolling yields zero cross-iteration ILP while bloating code size.
+      if paramCount >= 5 && activeCount >= 18 { okBody = false }
+      if !okBody || !hasWork || activeCount < 2 || activeCount * 4 > instBudget { continue }
+      // Identify unit-step counted induction variable `next = counter + 1`, `next < limit`.
+      let tOps = f.operandsOf(test)
+      if tOps.length != 2 { continue }
+      let backArgsSlice = List<u64>.asSlice(&hEdges[arm].arguments)
+      let hParamsSlice = List<u64>.asSlice(&head.parameters)
+      let startEdge = f.block(entry).edgeTo(header)
+      let entryArgsSlice = List<u64>.asSlice(&List<Edge>.asSlice(&f.block(entry).edges)[startEdge].arguments)
+      let mut cIdx = usize.MAX
+      let mut nextVal = none()
+      let mut limitVal = none()
+      let mut isSigned = false
+      let mut side = usize.ZERO
+      while side < 2 && cIdx == usize.MAX {
+        let candNext = tOps[side]
+        let candLim = tOps[usize.ONE - side]
+        let ck = f.kindOf(candNext)
+        if ck.isInteger() && !ck.isVector() && (ck.bits == 32 || ck.bits == 64) && unrollBeforeHeader(&f.*, &graph, candLim, header) {
+          let mut expectArm = usize.MAX
+          let mut signedPred = false
+          if side == usize.ZERO {
+            if predicate == Predicate.Ult { expectArm = usize.ZERO }
+            else if predicate == Predicate.Uge { expectArm = usize.ONE }
+            else if predicate == Predicate.Slt { expectArm = usize.ZERO signedPred = true }
+            else if predicate == Predicate.Sge { expectArm = usize.ONE signedPred = true }
+          } else {
+            if predicate == Predicate.Ugt { expectArm = usize.ZERO }
+            else if predicate == Predicate.Ule { expectArm = usize.ONE }
+            else if predicate == Predicate.Sgt { expectArm = usize.ZERO signedPred = true }
+            else if predicate == Predicate.Sle { expectArm = usize.ONE signedPred = true }
+          }
+          if expectArm == arm {
+            let mut k = usize.ZERO
+            while k < backArgsSlice.length {
+              if backArgsSlice[k] == candNext {
+                let prod = f.producerOf(candNext)
+                if prod != usize.MAX && f.instruction(prod).block == header {
+                  if let Operation.Binary {operation: Binary.Add} = f.instruction(prod).operation {
+                    let sOps = f.operandsOf(prod)
+                    let counter = hParamsSlice[k]
+                    let isUnit = (sOps[usize.ZERO] == counter && f.isBits(sOps[usize.ONE]) && masked(f.constantOf(sOps[usize.ONE]).low, ck.bits) == 1)
+                      || (sOps[usize.ONE] == counter && f.isBits(sOps[usize.ZERO]) && masked(f.constantOf(sOps[usize.ZERO]).low, ck.bits) == 1)
+                    if isUnit && unrollBeforeHeader(&f.*, &graph, entryArgsSlice[k], header) {
+                      cIdx = k
+                      nextVal = candNext
+                      limitVal = candLim
+                      isSigned = signedPred
+                      break
+                    }
+                  }
+                }
+              }
+              k = k + usize.ONE
+            }
+          }
+        }
+        side = side + usize.ONE
+      }
+      if cIdx == usize.MAX { continue }
+      if !(run noDirectUsesOutsideHeader(&f.*, header)) { continue }
+      let cKind = f.kindOf(hParamsSlice[cIdx])
+      let initVal = entryArgsSlice[cIdx]
+      let ltPred = if isSigned { Predicate.Slt } else { Predicate.Ult }
+      let lePred = if isSigned { Predicate.Sle } else { Predicate.Ule }
+      let mut isConstExact4 = false
+      if f.isBits(initVal) && f.isBits(limitVal) {
+        let initBits = masked(f.constantOf(initVal).low, cKind.bits)
+        let limBits = masked(f.constantOf(limitVal).low, cKind.bits)
+        if !SsaFolding.holds(ltPred, initBits, limBits, cKind.bits) { continue }
+        let rem = masked(u64.wrappingSubtract(limBits, initBits), cKind.bits)
+        if rem < 8 { continue }
+        if rem % 4 == 0 { isConstExact4 = true }
+      }
+      // Identify up to 2 associative integer reduction accumulators for dual-accumulator ILP.
+      let exitArgsSlice = List<u64>.asSlice(&hEdges[usize.ONE - arm].arguments)
+      let mut splitSlot = run List<usize>.makeWithCapacity(paramCount)
+      run List<usize>.appendRepeated(&mut splitSlot, usize.MAX, paramCount)
+      let mut splits = List<SplitAcc>.make()
+      let mut pk = usize.ZERO
+      while pk < paramCount && List<SplitAcc>.length(&splits) < 2 {
+        if pk != cIdx {
+          let pVal = hParamsSlice[pk]
+          let pKind = f.kindOf(pVal)
+          if pKind.isInteger() && !pKind.isVector() && pKind.bits <= 64
+            && List<usize>.get(&uses, u64.toUsize(pVal)) == usize.ONE {
+            let bArg = backArgsSlice[pk]
+            let rProd = f.producerOf(bArg)
+            if rProd != usize.MAX && f.instruction(rProd).block == header {
+              let mut isAssoc = false
+              let mut assocOp = Binary.Add
+              if let Operation.Binary {operation: candOp} = f.instruction(rProd).operation {
+                if candOp == Binary.Add || candOp == Binary.Xor || candOp == Binary.Or || candOp == Binary.And {
+                  isAssoc = true
+                  assocOp = candOp
+                }
+              }
+              if isAssoc {
+                let rOps = f.operandsOf(rProd)
+                if (rOps[usize.ZERO] == pVal && rOps[usize.ONE] != pVal) || (rOps[usize.ONE] == pVal && rOps[usize.ZERO] != pVal) {
+                  let mut exitHits = usize.ZERO
+                  let mut ei = usize.ZERO
+                  while ei < exitArgsSlice.length {
+                    if exitArgsSlice[ei] == bArg { exitHits = exitHits + usize.ONE }
+                    ei = ei + usize.ONE
+                  }
+                  let mut dupBack = false
+                  let mut bk = usize.ZERO
+                  while bk < paramCount {
+                    if bk != pk && backArgsSlice[bk] == bArg { dupBack = true break }
+                    bk = bk + usize.ONE
+                  }
+                  if !dupBack && List<usize>.get(&uses, u64.toUsize(bArg)) == usize.ONE + exitHits {
+                    List<usize>.set(&mut splitSlot, pk, List<SplitAcc>.length(&splits))
+                    run List<SplitAcc>.append(&mut splits, SplitAcc {paramIdx: pk, op: assocOp})
+                  }
+                }
+              }
+            }
+          }
+        }
+        pk = pk + usize.ONE
+      }
+      // Snapshot header metadata before mutating `f`.
+      let origValueCount = f.valueCount()
+      let place = head.place
+      let mut origBody = run List<usize>.makeWithCapacity(activeCount)
+      bi = usize.ZERO
+      while bi < rawInsts.length {
+        let id = rawInsts[bi]
+        if id != test && !f.instruction(id).removed {
+          run List<usize>.append(&mut origBody, id)
+        }
+        bi = bi + usize.ONE
+      }
+      let mut origParams = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut origParams, hParamsSlice)
+      let mut origEntryArgs = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut origEntryArgs, entryArgsSlice)
+      let mut origBackArgs = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut origBackArgs, backArgsSlice)
+      let mut origExitArgs = run List<u64>.makeWithCapacity(exitArgsSlice.length)
+      run List<u64>.appendSlice(&mut origExitArgs, exitArgsSlice)
+      let splitCount = List<SplitAcc>.length(&splits)
+      // Build `H4` and `post4` (and `pre` when runtime-bounded).
+      let h4 = run f.addJumpBlock(exit, &[], place)
+      let post4 = run f.addJumpBlock(exit, &[], place)
+      let mut h4Params = run List<u64>.makeWithCapacity(paramCount)
+      let mut h4EntryArgs = run List<u64>.makeWithCapacity(paramCount + splitCount)
+      pk = usize.ZERO
+      while pk < paramCount {
+        let pKind = f.kindOf(List<u64>.get(&origParams, pk))
+        run List<u64>.append(&mut h4Params, run f.addParameter(h4, pKind))
+        run List<u64>.append(&mut h4EntryArgs, List<u64>.get(&origEntryArgs, pk))
+        pk = pk + usize.ONE
+      }
+      let mut accBParams = run List<u64>.makeWithCapacity(splitCount)
+      let mut si = usize.ZERO
+      while si < splitCount {
+        let sa = List<SplitAcc>.get(&splits, si)
+        let aKind = f.kindOf(List<u64>.get(&origParams, sa.paramIdx))
+        run List<u64>.append(&mut accBParams, run f.addParameter(h4, aKind))
+        let identBits = if sa.op == Binary.And { masked(u64.MAX, aKind.bits) } else { 0 }
+        let identVal = run f.constant(aKind, identBits)
+        run List<u64>.append(&mut h4EntryArgs, identVal)
+        si = si + usize.ONE
+      }
+      let c4Const = run f.constant(cKind, 4)
+      let mut limit4 = none()
+      if isConstExact4 {
+        let lim4Bits = masked(u64.wrappingSubtract(f.constantOf(limitVal).low, 4), cKind.bits)
+        limit4 = run f.constant(cKind, lim4Bits)
+        run f.setEdge(entry, startEdge, h4, List<u64>.asSlice(&h4EntryArgs))
+      } else {
+        let pre = run f.addJumpBlock(header, &[], place)
+        run f.setEdge(entry, startEdge, pre, &[])
+        let okLt = run f.insertInstruction(pre, usize.ZERO, Operation.Compare {predicate: ltPred}, Kind.flag(), &[initVal, limitVal], place)
+        let remVal = run f.insertInstruction(pre, usize.ONE, Operation.Binary {operation: Binary.Sub}, cKind, &[limitVal, initVal], place)
+        let ok4 = run f.insertInstruction(pre, 2, Operation.Compare {predicate: Predicate.Uge}, Kind.flag(), &[remVal, c4Const], place)
+        let enter4 = run f.insertInstruction(pre, 3, Operation.Binary {operation: Binary.And}, Kind.flag(), &[okLt, ok4], place)
+        limit4 = run f.insertInstruction(pre, 4, Operation.Binary {operation: Binary.Sub}, cKind, &[limitVal, c4Const], place)
+        run f.setBranch(pre, enter4, h4, List<u64>.asSlice(&h4EntryArgs), header, List<u64>.asSlice(&origEntryArgs))
+      }
+      // Clone body 4 times into `h4`, routing even copies to `accA` and odd copies to `accB`.
+      let mut curParams = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut curParams, List<u64>.asSlice(&h4Params))
+      let mut accA = run List<u64>.makeWithCapacity(splitCount)
+      let mut accB = run List<u64>.makeWithCapacity(splitCount)
+      si = usize.ZERO
+      while si < splitCount {
+        let sa = List<SplitAcc>.get(&splits, si)
+        run List<u64>.append(&mut accA, List<u64>.get(&h4Params, sa.paramIdx))
+        run List<u64>.append(&mut accB, List<u64>.get(&accBParams, si))
+        si = si + usize.ONE
+      }
+      let mut map = run List<u64>.makeWithCapacity(origValueCount)
+      run List<u64>.appendRepeated(&mut map, none(), origValueCount)
+      let bodyLen = List<usize>.length(&origBody)
+      let mut copyIdx = usize.ZERO
+      while copyIdx < 4 {
+        let mut mi = usize.ZERO
+        while mi < origValueCount {
+          List<u64>.set(&mut map, mi, none())
+          mi = mi + usize.ONE
+        }
+        pk = usize.ZERO
+        while pk < paramCount {
+          let sSlot = List<usize>.get(&splitSlot, pk)
+          let inVal = if sSlot != usize.MAX {
+            if copyIdx % 2 == usize.ZERO { List<u64>.get(&accA, sSlot) } else { List<u64>.get(&accB, sSlot) }
+          } else {
+            List<u64>.get(&curParams, pk)
+          }
+          List<u64>.set(&mut map, u64.toUsize(List<u64>.get(&origParams, pk)), inVal)
+          pk = pk + usize.ONE
+        }
+        let mut ci = usize.ZERO
+        while ci < bodyLen {
+          let endPos = List<usize>.length(&f.block(h4).instructions)
+          run cloneInstruction(&mut f.*, &mut map, List<usize>.get(&origBody, ci), h4, endPos)
+          ci = ci + usize.ONE
+        }
+        pk = usize.ZERO
+        while pk < paramCount {
+          let outVal = mapped(&map, List<u64>.get(&origBackArgs, pk))
+          let sSlot = List<usize>.get(&splitSlot, pk)
+          if sSlot != usize.MAX {
+            if copyIdx % 2 == usize.ZERO {
+              List<u64>.set(&mut accA, sSlot, outVal)
+            } else {
+              List<u64>.set(&mut accB, sSlot, outVal)
+            }
+          } else {
+            List<u64>.set(&mut curParams, pk, outVal)
+          }
+          pk = pk + usize.ONE
+        }
+        copyIdx = copyIdx + usize.ONE
+      }
+      let c4Val = mapped(&map, nextVal)
+      let h4End = List<usize>.length(&f.block(h4).instructions)
+      let again = run f.insertInstruction(h4, h4End, Operation.Compare {predicate: lePred}, Kind.flag(), &[c4Val, limit4], place)
+      let mut h4BackArgs = run List<u64>.makeWithCapacity(paramCount + splitCount)
+      pk = usize.ZERO
+      while pk < paramCount {
+        let sSlot = List<usize>.get(&splitSlot, pk)
+        if sSlot != usize.MAX {
+          run List<u64>.append(&mut h4BackArgs, List<u64>.get(&accA, sSlot))
+        } else {
+          run List<u64>.append(&mut h4BackArgs, List<u64>.get(&curParams, pk))
+        }
+        pk = pk + usize.ONE
+      }
+      si = usize.ZERO
+      while si < splitCount {
+        run List<u64>.append(&mut h4BackArgs, List<u64>.get(&accB, si))
+        si = si + usize.ONE
+      }
+      run f.setBranch(h4, again, h4, List<u64>.asSlice(&h4BackArgs), post4, &[])
+      // Combine split accumulators in `post4` and dispatch to scalar epilogue or exit.
+      let mut combVals = run List<u64>.makeWithCapacity(splitCount)
+      si = usize.ZERO
+      while si < splitCount {
+        let sa = List<SplitAcc>.get(&splits, si)
+        let aKind = f.kindOf(List<u64>.get(&origParams, sa.paramIdx))
+        let pEnd = List<usize>.length(&f.block(post4).instructions)
+        let comb = run f.insertInstruction(post4, pEnd, Operation.Binary {operation: sa.op}, aKind, &[List<u64>.get(&accA, si), List<u64>.get(&accB, si)], place)
+        run List<u64>.append(&mut combVals, comb)
+        si = si + usize.ONE
+      }
+      let mut directExitArgs = run List<u64>.makeWithCapacity(List<u64>.length(&origExitArgs))
+      let mut ei = usize.ZERO
+      while ei < List<u64>.length(&origExitArgs) {
+        let ea = List<u64>.get(&origExitArgs, ei)
+        let mut chosen = none()
+        si = usize.ZERO
+        while si < splitCount {
+          let sa = List<SplitAcc>.get(&splits, si)
+          if ea == List<u64>.get(&origBackArgs, sa.paramIdx) {
+            chosen = List<u64>.get(&combVals, si)
+            break
+          }
+          si = si + usize.ONE
+        }
+        if chosen == none() { chosen = mapped(&map, ea) }
+        run List<u64>.append(&mut directExitArgs, chosen)
+        ei = ei + usize.ONE
+      }
+      if isConstExact4 {
+        run f.setJump(post4, exit, List<u64>.asSlice(&directExitArgs))
+      } else {
+        let mut scalarArgs = run List<u64>.makeWithCapacity(paramCount)
+        pk = usize.ZERO
+        while pk < paramCount {
+          let sSlot = List<usize>.get(&splitSlot, pk)
+          if sSlot != usize.MAX {
+            run List<u64>.append(&mut scalarArgs, List<u64>.get(&combVals, sSlot))
+          } else {
+            run List<u64>.append(&mut scalarArgs, List<u64>.get(&curParams, pk))
+          }
+          pk = pk + usize.ONE
+        }
+        let pEnd = List<usize>.length(&f.block(post4).instructions)
+        let more = run f.insertInstruction(post4, pEnd, Operation.Compare {predicate: ltPred}, Kind.flag(), &[c4Val, limitVal], place)
+        run f.setBranch(post4, more, header, List<u64>.asSlice(&scalarArgs), exit, List<u64>.asSlice(&directExitArgs))
+      }
+      while List<bool>.length(&skipHeader) < f.blockCount() {
+        run List<bool>.append(&mut skipHeader, false)
+      }
+      List<bool>.set(&mut skipHeader, header, true)
+      List<bool>.set(&mut skipHeader, h4, true)
+      instBudget = instBudget - activeCount * 4
+      loopsDone = loopsDone + usize.ONE
+      changed = true
+      didOne = true
+    }
+    if !didOne { break }
+  }
+  if changed { drop run f.compact() }
+  return changed
 }

@@ -45,7 +45,7 @@
 //! depends only on the function.
 
 import backend.SsaDeadCode
-import backend.SsaFunction {Binary, Definition, Edge, Exit, Kind, Operation, Predicate, SsaFunction, masked, none}
+import backend.SsaFunction {Binary, Cast, Definition, Edge, Exit, Kind, Operation, Predicate, SsaFunction, masked, none}
 import backend.SsaGraph {SsaGraph}
 import backend.SsaIdioms
 import backend.SsaMemory
@@ -70,29 +70,119 @@ fn beforeHeader(function: &SsaFunction, graph: &SsaGraph, value: u64, header: us
   return block != header && graph.dominates(block, header)
 }
 
-// Split base + (row + column) * width at a loop parameter. All operations wrap
-// at address width, so reassociation is exact even when the original sum wraps.
-effect fn factorIndex(function: &mut SsaFunction, graph: &SsaGraph, uses: &[usize], block: usize, position: usize, id: usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+// Split base + (row + column) * width (or << shift, or unscaled base + (row + column) for
+// byte arrays) at a loop parameter, including `SExt64(Add32(row, col))` for C 32-bit indexed
+// array accesses (`a[i*n + k]`). Sets `didFactor.* = true` when `id` is rewritten and returns
+// the number of instructions inserted before `id` in `block`.
+effect fn factorIndex(function: &mut SsaFunction, graph: &SsaGraph, uses: &[usize], block: usize, position: usize, id: usize, didFactor: &mut bool) -> usize ! OutOfMemoryError ? &mut Allocator {
   let input = function.operandsOf(id)
   let base = input[usize.ZERO]
-  let product = function.producerOf(input[usize.ONE])
-  if product == usize.MAX { return false }
-  if let Operation.Binary {operation: Binary.Mul} = function.instruction(product).operation {} else { return false }
-  let factors = function.operandsOf(product)
-  let mut width = factors[usize.ZERO]
-  let mut sum = factors[usize.ONE]
-  if !function.isBits(width) { width = factors[usize.ONE] sum = factors[usize.ZERO] }
+  let idxVal = input[usize.ONE]
+  let product = function.producerOf(idxVal)
+  if product == usize.MAX { return usize.ZERO }
+  let mut unscaled = false
+  let mut isShift = false
+  let mut width = none()
+  let mut sum = none()
+  match function.instruction(product).operation {
+    Operation.Binary {operation: Binary.Mul} => {
+      let factors = function.operandsOf(product)
+      width = factors[usize.ZERO]
+      sum = factors[usize.ONE]
+      if !function.isBits(width) { width = factors[usize.ONE] sum = factors[usize.ZERO] }
+    }
+    Operation.Binary {operation: Binary.Shl} => {
+      let factors = function.operandsOf(product)
+      sum = factors[usize.ZERO]
+      width = factors[usize.ONE]
+      if !function.isBits(width) || function.constantOf(width).low >= usize.toU64(function.addressBits) { return usize.ZERO }
+      isShift = true
+    }
+    Operation.Binary {operation: Binary.Add} => {
+      unscaled = true
+      sum = idxVal
+    }
+    _ => { return usize.ZERO }
+  }
   let kind = function.kindOf(sum)
-  if !function.isBits(width) || !kind.isInteger() || kind.isVector() || kind.bits != function.addressBits { return false }
+  if (!unscaled && !function.isBits(width)) || !kind.isInteger() || kind.isVector() || kind.bits != function.addressBits { return usize.ZERO }
   let added = function.producerOf(sum)
-  if added == usize.MAX { return false }
-  if let Operation.Binary {operation: Binary.Add} = function.instruction(added).operation {} else { return false }
-  let parts = function.operandsOf(added)
+  if added == usize.MAX { return usize.ZERO }
+  let mut narrowSext = false
+  let mut addId = added
+  if let Operation.Binary {operation: Binary.Add} = function.instruction(added).operation {
+  } else if let Operation.Cast {operation: Cast.SExt} = function.instruction(added).operation {
+    let narrowVal = function.operandsOf(added)[usize.ZERO]
+    let narrowKind = function.kindOf(narrowVal)
+    if !narrowKind.isInteger() || narrowKind.isVector() || narrowKind.bits != 32 { return usize.ZERO }
+    let narrowProd = function.producerOf(narrowVal)
+    if narrowProd == usize.MAX { return usize.ZERO }
+    if let Operation.Binary {operation: Binary.Add} = function.instruction(narrowProd).operation {
+      narrowSext = true
+      addId = narrowProd
+    } else {
+      return usize.ZERO
+    }
+  } else {
+    return usize.ZERO
+  }
+  // For narrow `SExt64(Add32(row, col))`, only factor real memory accesses (`Load`/`Store` user in `block`).
+  let root = function.instruction(id).result
+  if narrowSext {
+    let mut hasMemUse = false
+    let bInsts = List<usize>.asSlice(&function.block(block).instructions)
+    let mut ui = position + usize.ONE
+    while ui < bInsts.length {
+      let uInst = function.instruction(bInsts[ui])
+      if !uInst.removed {
+        match uInst.operation {
+          Operation.Load {..} => { if function.operandsOf(bInsts[ui])[usize.ZERO] == root { hasMemUse = true break } }
+          Operation.Store {..} => { if function.operandsOf(bInsts[ui])[usize.ONE] == root { hasMemUse = true break } }
+          _ => {}
+        }
+      }
+      ui = ui + usize.ONE
+    }
+    if !hasMemUse { return usize.ZERO }
+  }
+  // Match direct `Add(row, column)` as well as nested `Add(Add(row1, column), row2)` (e.g.
+  // `re[i + k + half]` in radix-2 FFT butterflies) where `row1` and `row2` are both invariant.
+  let parts = function.operandsOf(addId)
+  let rowKind = function.instruction(addId).kind
+  let mut candCols: [u64; 6] = [none(), none(), none(), none(), none(), none()]
+  let mut candRow1: [u64; 6] = [none(), none(), none(), none(), none(), none()]
+  let mut candRow2: [u64; 6] = [none(), none(), none(), none(), none(), none()]
+  let mut candCount = usize.ZERO
   let mut side = usize.ZERO
   while side < 2 {
-    let column = parts[side]
-    let row = parts[usize.ONE - side]
+    candCols[candCount] = parts[side]
+    candRow1[candCount] = parts[usize.ONE - side]
+    candRow2[candCount] = none()
+    candCount = candCount + usize.ONE
+    let innerProd = function.producerOf(parts[side])
+    if innerProd != usize.MAX {
+      if let Operation.Binary {operation: Binary.Add} = function.instruction(innerProd).operation {
+        let iParts = function.operandsOf(innerProd)
+        if iParts.length == 2 {
+          candCols[candCount] = iParts[usize.ZERO]
+          candRow1[candCount] = iParts[usize.ONE]
+          candRow2[candCount] = parts[usize.ONE - side]
+          candCount = candCount + usize.ONE
+          candCols[candCount] = iParts[usize.ONE]
+          candRow1[candCount] = iParts[usize.ZERO]
+          candRow2[candCount] = parts[usize.ONE - side]
+          candCount = candCount + usize.ONE
+        }
+      }
+    }
     side = side + usize.ONE
+  }
+  let mut ci = usize.ZERO
+  while ci < candCount {
+    let column = candCols[ci]
+    let row1 = candRow1[ci]
+    let row2 = candRow2[ci]
+    ci = ci + usize.ONE
     let v = function.value(column)
     if v.definition != Definition.Parameter { continue }
     let header = v.owner
@@ -103,15 +193,51 @@ effect fn factorIndex(function: &mut SsaFunction, graph: &SsaGraph, uses: &[usiz
     let mut latch = edges[usize.ONE]
     if graph.dominates(header, preheader) { preheader = edges[usize.ONE] latch = edges[usize.ZERO] }
     if graph.dominates(header, preheader) || !graph.dominates(header, latch) || !graph.dominates(preheader, header) { continue }
-    if !beforeHeader(&function.*, graph, base, header) || !beforeHeader(&function.*, graph, row, header) { continue }
-    let end = List<usize>.length(&function.block(preheader).instructions)
+    if !beforeHeader(&function.*, graph, base, header) || !beforeHeader(&function.*, graph, row1, header) { continue }
+    if row2 != none() && !beforeHeader(&function.*, graph, row2, header) { continue }
+    if narrowSext {
+      // Require `column` to be a unit-step non-negative counted IV (`init == 0`, `next == column + 1`).
+      let pIdx = v.index
+      let startEdge = function.block(preheader).edgeTo(header)
+      let stepEdge = function.block(latch).edgeTo(header)
+      if startEdge == usize.MAX || stepEdge == usize.MAX { continue }
+      let initVal = List<u64>.get(&List<Edge>.asSlice(&function.block(preheader).edges)[startEdge].arguments, pIdx)
+      if !function.isBits(initVal) || masked(function.constantOf(initVal).low, 32) != 0 { continue }
+      let nextVal = List<u64>.get(&List<Edge>.asSlice(&function.block(latch).edges)[stepEdge].arguments, pIdx)
+      let stepProd = function.producerOf(nextVal)
+      if stepProd == usize.MAX { continue }
+      if let Operation.Binary {operation: Binary.Add} = function.instruction(stepProd).operation {
+        let sOps = function.operandsOf(stepProd)
+        let okStep = (sOps[usize.ZERO] == column && function.isBits(sOps[usize.ONE]) && masked(function.constantOf(sOps[usize.ONE]).low, 32) == 1)
+          || (sOps[usize.ONE] == column && function.isBits(sOps[usize.ZERO]) && masked(function.constantOf(sOps[usize.ZERO]).low, 32) == 1)
+        if !okStep { continue }
+      } else {
+        continue
+      }
+    }
+    let mut end = List<usize>.length(&function.block(preheader).instructions)
     let at = function.instruction(id).place
     let pointer = function.kindOf(base)
-    let scaled = run function.insertInstruction(preheader, end, Operation.Binary {operation: Binary.Mul}, kind, &[row, width], at)
-    let mut line = run function.insertInstruction(preheader, end + usize.ONE, Operation.Index, pointer, &[base, scaled], at)
+    let scaleOp = if isShift { Operation.Binary {operation: Binary.Shl} } else { Operation.Binary {operation: Binary.Mul} }
+    let mut row = row1
+    if row2 != none() {
+      row = run function.insertInstruction(preheader, end, Operation.Binary {operation: Binary.Add}, rowKind, &[row1, row2], at)
+      end = end + usize.ONE
+    }
+    let mut rowWide = row
+    if narrowSext {
+      rowWide = run function.insertInstruction(preheader, end, Operation.Cast {operation: Cast.SExt}, kind, &[row], at)
+      end = end + usize.ONE
+    }
+    let mut scaled = rowWide
+    if !unscaled {
+      scaled = run function.insertInstruction(preheader, end, scaleOp, kind, &[rowWide, width], at)
+      end = end + usize.ONE
+    }
+    let mut line = run function.insertInstruction(preheader, end, Operation.Index, pointer, &[base, scaled], at)
+    end = end + usize.ONE
     // Move a sole fixed displacement into the row address too. A group of loads
     // may all use the same biased address with different memory immediates.
-    let root = function.instruction(id).result
     if u64.toUsize(root) < uses.length && uses[u64.toUsize(root)] == usize.ONE {
       let mut cursor = position + usize.ONE
       let count = List<usize>.length(&function.block(block).instructions)
@@ -119,7 +245,7 @@ effect fn factorIndex(function: &mut SsaFunction, graph: &SsaGraph, uses: &[usiz
         let user = List<usize>.get(&function.block(block).instructions, cursor)
         if let Operation.Offset {offset} = function.instruction(user).operation {
           if function.operandsOf(user)[usize.ZERO] == root {
-            line = run function.insertInstruction(preheader, end + 2, Operation.Offset {offset: offset}, pointer, &[line], at)
+            line = run function.insertInstruction(preheader, end, Operation.Offset {offset: offset}, pointer, &[line], at)
             function.setOperation(user, Operation.Offset {offset: 0})
             break
           }
@@ -127,15 +253,26 @@ effect fn factorIndex(function: &mut SsaFunction, graph: &SsaGraph, uses: &[usiz
         cursor = cursor + usize.ONE
       }
     }
-    let cell = run function.insertInstruction(block, position, Operation.Binary {operation: Binary.Mul}, kind, &[column, width], at)
+    let mut inserted = usize.ZERO
+    let mut colWide = column
+    if narrowSext {
+      colWide = run function.insertInstruction(block, position, Operation.Cast {operation: Cast.SExt}, kind, &[column], at)
+      inserted = inserted + usize.ONE
+    }
+    let mut cell = colWide
+    if !unscaled {
+      cell = run function.insertInstruction(block, position + inserted, scaleOp, kind, &[colWide, width], at)
+      inserted = inserted + usize.ONE
+    }
     function.setOperand(id, usize.ZERO, line)
     function.setOperand(id, usize.ONE, cell)
-    return true
+    didFactor.* = true
+    return inserted
   }
-  return false
+  return usize.ZERO
 }
 
-/// Separates an invariant row address from a scaled loop index.
+/// Separates an invariant row address from a scaled or unscaled loop index.
 pub effect fn factorIndices(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
   let uses = run function.useCounts()
   let mut changed = false
@@ -147,7 +284,10 @@ pub effect fn factorIndices(function: &mut SsaFunction, graph: &SsaGraph) -> boo
     while at < List<usize>.length(&function.block(block).instructions) {
       let id = List<usize>.get(&function.block(block).instructions, at)
       if let Operation.Index = function.instruction(id).operation {
-        if run factorIndex(&mut function.*, graph, List<usize>.asSlice(&uses), block, at, id) { changed = true at = at + usize.ONE }
+        let mut didFactor = false
+        let inserted = run factorIndex(&mut function.*, graph, List<usize>.asSlice(&uses), block, at, id, &mut didFactor)
+        if didFactor { changed = true }
+        if inserted > usize.ZERO { at = at + inserted }
       }
       at = at + usize.ONE
     }
@@ -326,13 +466,50 @@ effect fn promoteFields(function: &mut SsaFunction, graph: &SsaGraph, escaped: &
     }
     block = block + usize.ONE
   }
-  // The fields: stored in the loop, within an argument's reach, and alone on their bytes.
+  // The fields: stored in the loop, within an argument's reach (or stored unconditionally in the
+  // loop header before any non-load trap), and alone on their bytes.
+  let mut headerSafeBeforeStore = List<bool>.make()
+  let headerInsts = List<usize>.asSlice(&function.block(header).instructions)
+  let mut headerQuiet = true
+  let mut hi = usize.ZERO
+  while hi < headerInsts.length {
+    let hid = headerInsts[hi]
+    let hInst = function.instruction(hid)
+    let isNonVolLoad = match hInst.operation {
+      Operation.Load {isVolatile, ..} => !isVolatile
+      _ => false
+    }
+    if !isNonVolLoad && (hInst.operation.hasSideEffects() || function.mayTrap(hid) || function.isStrictFloatOp(hid)) {
+      let isNonVolStore = match hInst.operation {
+        Operation.Store {isVolatile, ..} => !isVolatile
+        _ => false
+      }
+      if !isNonVolStore { headerQuiet = false }
+    }
+    run List<bool>.append(&mut headerSafeBeforeStore, headerQuiet)
+    hi = hi + usize.ONE
+  }
   let all = List<Access>.asSlice(&accesses)
   let mut chosen = List<Access>.make()
   at = usize.ZERO
   while at < all.length && List<Access>.length(&chosen) < fields() {
     let field = all[at]
-    let mut fits = field.instruction != usize.MAX && field.writes && !field.kind.isVector() && field.kind.bits <= 64 && SsaMemory.withinReach(&function.*, field.place, field.size)
+    let baseIsValue = field.place.known
+      && (field.place.form == BaseForm.Argument || field.place.form == BaseForm.Exclusive || field.place.form == BaseForm.Value)
+      && beforeHeader(&function.*, graph, field.place.base, header)
+    let mut unconditionalHeaderStore = false
+    if baseIsValue && field.instruction != usize.MAX && field.writes && function.instruction(field.instruction).block == header {
+      let mut hPos = usize.ZERO
+      while hPos < headerInsts.length {
+        if headerInsts[hPos] == field.instruction {
+          unconditionalHeaderStore = List<bool>.get(&headerSafeBeforeStore, hPos)
+          break
+        }
+        hPos = hPos + usize.ONE
+      }
+    }
+    let mut fits = field.instruction != usize.MAX && field.writes && !field.kind.isVector() && field.kind.bits <= 64
+      && (SsaMemory.withinReach(&function.*, field.place, field.size) || unconditionalHeaderStore)
     let mut earlier = usize.ZERO
     while fits && earlier < List<Access>.length(&chosen) {
       if samePlace(List<Access>.get(&chosen, earlier).place, field.place) { fits = false }
@@ -514,8 +691,15 @@ effect fn hoistLoop(function: &mut SsaFunction, graph: &SsaGraph, escaped: &[boo
         && movable(&function.*, instruction, quiet, clobbered, escaped, captured, List<Place>.asSlice(&writes), List<u64>.asSlice(&writeSizes)) {
         List<bool>.set(&mut moved, instruction, true)
         run List<usize>.append(&mut chosen, instruction)
-      } else if function.instruction(instruction).operation.hasSideEffects() || function.mayTrap(instruction) || function.isStrictFloatOp(instruction) {
-        quiet = false
+      } else {
+        let curInst = function.instruction(instruction)
+        let isNonVolLoad = match curInst.operation {
+          Operation.Load {isVolatile, ..} => !isVolatile
+          _ => false
+        }
+        if curInst.operation.hasSideEffects() || function.isStrictFloatOp(instruction) || (!isNonVolLoad && function.mayTrap(instruction)) {
+          quiet = false
+        }
       }
       position = position + usize.ONE
     }
@@ -565,7 +749,27 @@ fn movable(function: &SsaFunction, instruction: usize, quiet: bool, clobbered: b
   let found = function.instruction(instruction)
   if found.result == none() { return false }
   if function.isStrictFloatOp(instruction) { return false }
-  if found.operation.isPure() { return !function.mayTrap(instruction) }
+  if found.operation.isPure() {
+    if function.mayTrap(instruction) { return false }
+    // Never hoist comparisons or scalar flags (`i1`): they fuse with branches/selects and
+    // hoisting forces flag materialization + live-across-call spills. Also keep zero-cost casts
+    // and slot addresses in place.
+    if found.kind.isInteger() && !found.kind.isVector() && found.kind.bits == usize.ONE { return false }
+    match found.operation {
+      Operation.Compare {..} => { return false }
+      Operation.SlotAddress {..} => { return false }
+      Operation.Cast {operation} => {
+        if operation == Cast.Trunc || operation == Cast.Bitcast || operation == Cast.PtrToInt || operation == Cast.IntToPtr {
+          return false
+        }
+        if clobbered && (operation == Cast.SExt || operation == Cast.ZExt) {
+          return false
+        }
+      }
+      _ => {}
+    }
+    return true
+  }
   let offset = match found.operation {
     Operation.Load {offset, isVolatile, ..} => { if isVolatile { return false } offset }
     _ => { return false }
@@ -1270,4 +1474,208 @@ pub effect fn unswitchEmptyGuards(function: &mut SsaFunction) -> bool ! OutOfMem
     return true
   }
   return false
+}
+
+// Finds the first instruction index in `block` that references `val`, or `usize.MAX` if only the
+// block's exit/edges reference `val` (returning `instructions.length` when exit/edges use it).
+fn firstUsePosInBlock(function: &SsaFunction, block: usize, val: u64) -> usize {
+  let blk = function.block(block)
+  let insts = List<usize>.asSlice(&blk.instructions)
+  let mut i = usize.ZERO
+  while i < insts.length {
+    if !function.instruction(insts[i]).removed {
+      let ops = function.operandsOf(insts[i])
+      let mut j = usize.ZERO
+      while j < ops.length {
+        if ops[j] == val { return i }
+        j = j + usize.ONE
+      }
+    }
+    i = i + usize.ONE
+  }
+  if blk.value == val || blk.secondValue == val || blk.thirdValue == val || blk.fourthValue == val {
+    return insts.length
+  }
+  let edges = List<Edge>.asSlice(&blk.edges)
+  i = usize.ZERO
+  while i < edges.length {
+    let args = List<u64>.asSlice(&edges[i].arguments)
+    let mut j = usize.ZERO
+    while j < args.length {
+      if args[j] == val { return insts.length }
+      j = j + usize.ONE
+    }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+/// Rematerializes cheap loop-computed `Index` addresses (`[SExt/ZExt] + [Shl] + Index`) at
+/// post-loop exit uses so the in-loop `Index` drops to a single memory-op use and fuses into
+/// scaled register-offset addressing (`ldr [base, idx, sxtw #2]` / `mov (%r, %i, 4)`), e.g.
+/// `04_quicksort`'s scan loops where `&a[i]` is also used by the post-loop swap.
+pub effect fn rematerializeExitAddresses(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  let sequence = graph.reversePostorder()
+  let mut changed = false
+  let mut step = usize.ZERO
+  while step < sequence.length {
+    let header = sequence[step]
+    step = step + usize.ONE
+    if !isHeader(&function.*, graph, header) { continue }
+    let mut inLoop = run List<bool>.makeWithCapacity(count)
+    run List<bool>.appendRepeated(&mut inLoop, false, count)
+    List<bool>.set(&mut inLoop, header, true)
+    let mut stack = List<usize>.make()
+    let incoming = graph.predecessorsOf(header)
+    let mut at = usize.ZERO
+    while at < incoming.length {
+      if graph.dominates(header, incoming[at]) && !List<bool>.get(&inLoop, incoming[at]) {
+        List<bool>.set(&mut inLoop, incoming[at], true)
+        run List<usize>.append(&mut stack, incoming[at])
+      }
+      at = at + usize.ONE
+    }
+    while let Option<usize>.Some {value: blk} = List<usize>.pop(&mut stack) {
+      let before = graph.predecessorsOf(blk)
+      let mut e = usize.ZERO
+      while e < before.length {
+        if !List<bool>.get(&inLoop, before[e]) && graph.reaches(before[e]) {
+          List<bool>.set(&mut inLoop, before[e], true)
+          run List<usize>.append(&mut stack, before[e])
+        }
+        e = e + usize.ONE
+      }
+    }
+    let inLoopSlice = List<bool>.asSlice(&inLoop)
+    // Inspect `Index` instructions in `header` (the hot loop block).
+    let hInstCount = List<usize>.length(&function.block(header).instructions)
+    let mut hIdx = usize.ZERO
+    while hIdx < hInstCount {
+      let id = List<usize>.get(&function.block(header).instructions, hIdx)
+      hIdx = hIdx + usize.ONE
+      let inst = function.instruction(id)
+      if inst.removed { continue }
+      if let Operation.Index = inst.operation {} else { continue }
+      let addrVal = inst.result
+      let base = function.operandsOf(id)[usize.ZERO]
+      let off = function.operandsOf(id)[usize.ONE]
+      // Require an in-loop `Load`/`Store` use and at least one outside-loop use, with no edge-arg
+      // use leaving `inLoop` for `addrVal`.
+      let mut hasInLoopMem = false
+      let mut hasExitEdgeUse = false
+      let mut b = usize.ZERO
+      while b < count {
+        if inLoopSlice[b] {
+          let bInsts = List<usize>.asSlice(&function.block(b).instructions)
+          let mut ii = usize.ZERO
+          while ii < bInsts.length {
+            let u = function.instruction(bInsts[ii])
+            if !u.removed {
+              match u.operation {
+                Operation.Load {..} => { if function.operandsOf(bInsts[ii])[usize.ZERO] == addrVal { hasInLoopMem = true } }
+                Operation.Store {..} => { if function.operandsOf(bInsts[ii])[usize.ONE] == addrVal { hasInLoopMem = true } }
+                _ => {}
+              }
+            }
+            ii = ii + usize.ONE
+          }
+          let bEdges = List<Edge>.asSlice(&function.block(b).edges)
+          let mut ei = usize.ZERO
+          while ei < bEdges.length {
+            let args = List<u64>.asSlice(&bEdges[ei].arguments)
+            let mut ai = usize.ZERO
+            while ai < args.length {
+              if args[ai] == addrVal { hasExitEdgeUse = true }
+              ai = ai + usize.ONE
+            }
+            ei = ei + usize.ONE
+          }
+        }
+        b = b + usize.ONE
+      }
+      if !hasInLoopMem || hasExitEdgeUse { continue }
+      // Decompose `off` into optional `Shl(const)`/`Mul(const)` + optional `SExt/ZExt(rawIdx)` where `rawIdx` is a header param.
+      let mut hasScale = false
+      let mut scaleOp = Operation.Binary {operation: Binary.Shl}
+      let mut scaleAmt = none()
+      let mut scaleKind = function.kindOf(off)
+      let mut preScale = off
+      let offProd = function.producerOf(off)
+      if offProd != usize.MAX && function.instruction(offProd).block == header {
+        match function.instruction(offProd).operation {
+          Operation.Binary {operation: Binary.Shl} => {
+            let sOps = function.operandsOf(offProd)
+            if function.isBits(sOps[usize.ONE]) {
+              hasScale = true
+              scaleOp = Operation.Binary {operation: Binary.Shl}
+              preScale = sOps[usize.ZERO]
+              scaleAmt = sOps[usize.ONE]
+              scaleKind = function.instruction(offProd).kind
+            }
+          }
+          Operation.Binary {operation: Binary.Mul} => {
+            let sOps = function.operandsOf(offProd)
+            if function.isBits(sOps[usize.ONE]) {
+              hasScale = true
+              scaleOp = Operation.Binary {operation: Binary.Mul}
+              preScale = sOps[usize.ZERO]
+              scaleAmt = sOps[usize.ONE]
+              scaleKind = function.instruction(offProd).kind
+            } else if function.isBits(sOps[usize.ZERO]) {
+              hasScale = true
+              scaleOp = Operation.Binary {operation: Binary.Mul}
+              preScale = sOps[usize.ONE]
+              scaleAmt = sOps[usize.ZERO]
+              scaleKind = function.instruction(offProd).kind
+            }
+          }
+          _ => {}
+        }
+      }
+      let mut hasExt = false
+      let mut extOp = Cast.SExt
+      let mut extKind = function.kindOf(preScale)
+      let mut rawIdx = preScale
+      let extProd = function.producerOf(preScale)
+      if extProd != usize.MAX && function.instruction(extProd).block == header {
+        if let Operation.Cast {operation} = function.instruction(extProd).operation {
+          if operation == Cast.SExt || operation == Cast.ZExt {
+            hasExt = true
+            extOp = operation
+            extKind = function.instruction(extProd).kind
+            rawIdx = function.operandsOf(extProd)[usize.ZERO]
+          }
+        }
+      }
+      let rDef = function.value(rawIdx)
+      if rDef.definition != Definition.Parameter || rDef.owner != header { continue }
+      // Rematerialize in every outside block that references `addrVal`.
+      let addrKind = inst.kind
+      let place = inst.place
+      let mut ub = usize.ZERO
+      while ub < count {
+        if !inLoopSlice[ub] && graph.reaches(ub) {
+          let pos = firstUsePosInBlock(&function.*, ub, addrVal)
+          if pos != usize.MAX {
+            let mut cur = rawIdx
+            let mut ins = usize.ZERO
+            if hasExt {
+              cur = run function.insertInstruction(ub, pos + ins, Operation.Cast {operation: extOp}, extKind, &[cur], place)
+              ins = ins + usize.ONE
+            }
+            if hasScale {
+              cur = run function.insertInstruction(ub, pos + ins, scaleOp, scaleKind, &[cur, scaleAmt], place)
+              ins = ins + usize.ONE
+            }
+            let cloned = run function.insertInstruction(ub, pos + ins, Operation.Index, addrKind, &[base, cur], place)
+            function.replaceInBlock(ub, addrVal, cloned)
+            changed = true
+          }
+        }
+        ub = ub + usize.ONE
+      }
+    }
+  }
+  return changed
 }

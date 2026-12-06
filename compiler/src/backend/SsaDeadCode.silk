@@ -14,12 +14,13 @@
 //! from a stack slot or from the frame, at a constant offset, cannot trap, so an unused one goes.
 //! Every other instruction and every parameter that is not live is removed.
 
-import backend.SsaFunction {Definition, Edge, Operation, SsaFunction, none}
+import backend.SsaFunction {Binary, Cast, Definition, Edge, Operation, SsaFunction, masked, none}
 import backend.SsaGraph {SsaGraph}
 import silk.collections.list {List}
 import silk.core.option {Option}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.u64
+import silk.num.u8
 import silk.num.usize
 
 /// Removes the instructions and block parameters of `function` that nothing observable needs;
@@ -31,6 +32,7 @@ pub effect fn eliminate(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! 
   let mut kept = run List<bool>.makeWithCapacity(function.instructionCount())
   run List<bool>.appendRepeated(&mut kept, false, function.instructionCount())
   let mut work = List<u64>.make()
+  let mut hasTrunc = false
   let blocks = function.blockCount()
   let mut block = usize.ZERO
   while block < blocks {
@@ -38,6 +40,9 @@ pub effect fn eliminate(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! 
     let mut at = usize.ZERO
     while at < listed.length {
       let instruction = listed[at]
+      if let Operation.Cast {operation: Cast.Trunc} = function.instruction(instruction).operation {
+        hasTrunc = true
+      }
       if observable(&function.*, instruction) {
         List<bool>.set(&mut kept, instruction, true)
         run markOperands(&function.*, instruction, &mut live, &mut work)
@@ -106,7 +111,143 @@ pub effect fn eliminate(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! 
     }
     block = block + usize.ONE
   }
+  if hasTrunc && function.instructionCount() <= 4096 {
+    if run simplifyDemandedLowBits(&mut function.*, graph) { changed = true }
+  }
   if changed { function.sweep() }
+  return changed
+}
+
+fn bumpDemanded(demanded: &mut List<u8>, value: u64, bits: u8) -> () {
+  if value == none() { return () }
+  let idx = u64.toUsize(value)
+  if idx >= List<u8>.length(&demanded.*) { return () }
+  let cur = List<u8>.get(&demanded.*, idx)
+  if bits > cur { List<u8>.set(&mut demanded.*, idx, bits) }
+}
+
+// Single-pass reverse-RPO demanded-low-bits cleanup: eliminates redundant `ZExt(Trunc(x -> mid))`
+// and `And(x, lowMask)` instructions whose result is only ever consumed through low-bit-preserving
+// integer ops (`Add`/`Sub`/`Mul`/`And`/`Or`/`Xor`) feeding `Cast.Trunc` (e.g. AES `xtime` bytes).
+effect fn simplifyDemandedLowBits(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let values = function.valueCount()
+  let mut demanded = run List<u8>.makeWithCapacity(values)
+  run List<u8>.appendRepeated(&mut demanded, 0, values)
+  let full: u8 = 128
+  let rpo = graph.reversePostorder()
+  // Every exit value and edge argument demands full width (ensuring back-edges & phis stay sound).
+  let mut ri = usize.ZERO
+  while ri < rpo.length {
+    let blk = function.block(rpo[ri])
+    bumpDemanded(&mut demanded, blk.value, full)
+    bumpDemanded(&mut demanded, blk.secondValue, full)
+    bumpDemanded(&mut demanded, blk.thirdValue, full)
+    bumpDemanded(&mut demanded, blk.fourthValue, full)
+    let edges = List<Edge>.asSlice(&blk.edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let args = List<u64>.asSlice(&edges[ei].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        bumpDemanded(&mut demanded, args[ai], full)
+        ai = ai + usize.ONE
+      }
+      ei = ei + usize.ONE
+    }
+    ri = ri + usize.ONE
+  }
+  // Walk blocks in reverse RPO and instructions in reverse order so every use is visited before its def.
+  let mut changed = false
+  ri = rpo.length
+  while ri > usize.ZERO {
+    ri = ri - usize.ONE
+    let blkId = rpo[ri]
+    let mut at = List<usize>.length(&function.block(blkId).instructions)
+    while at > usize.ZERO {
+      at = at - usize.ONE
+      let id = List<usize>.get(&function.block(blkId).instructions, at)
+      let inst = function.instruction(id)
+      if inst.removed { continue }
+      let res = inst.result
+      let dem: u8 = if res != none() && u64.toUsize(res) < values { List<u8>.get(&demanded, u64.toUsize(res)) } else { full }
+      let kind = inst.kind
+      let opKind = inst.operation
+      let resCount = inst.resultCount()
+      let mut handled = false
+      if !kind.isVector() && kind.isInteger() && kind.bits <= 64 && res != none() && resCount == usize.ONE {
+        let kBits = usize.toU8(kind.bits)
+        let opSlice = function.operandsOf(id)
+        let opCount = opSlice.length
+        let op0 = if opCount >= usize.ONE { opSlice[usize.ZERO] } else { none() }
+        let op1 = if opCount >= 2 { opSlice[usize.ONE] } else { none() }
+        match opKind {
+          Operation.Cast {operation: Cast.Trunc} => {
+            if opCount == usize.ONE {
+              let need: u8 = if dem > 0 && dem < kBits { dem } else { kBits }
+              bumpDemanded(&mut demanded, op0, need)
+              handled = true
+            }
+          }
+          Operation.Cast {operation: Cast.ZExt} => {
+            if opCount == usize.ONE && dem > 0 && dem < kBits {
+              let sk = function.kindOf(op0)
+              if !sk.isVector() && sk.isInteger() && sk.bits <= 64 && dem <= usize.toU8(sk.bits) {
+                let sProd = function.producerOf(op0)
+                if sProd != usize.MAX && !function.instruction(sProd).removed {
+                  if let Operation.Cast {operation: Cast.Trunc} = function.instruction(sProd).operation {
+                    let orig = function.operandsOf(sProd)[usize.ZERO]
+                    if function.kindOf(orig).equals(kind) {
+                      bumpDemanded(&mut demanded, orig, dem)
+                      run function.replaceAllUses(res, orig)
+                      function.remove(id)
+                      changed = true
+                      handled = true
+                    }
+                  }
+                }
+              }
+            }
+          }
+          Operation.Binary {operation} => {
+            if opCount == 2 && dem > 0 && dem < kBits
+              && (operation == Binary.Add || operation == Binary.Sub || operation == Binary.Mul
+                || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor) {
+              if operation == Binary.And {
+                let demMask = masked(u64.MAX, u8.toUsize(dem))
+                let mut passthrough = none()
+                if function.isBits(op1) && (masked(function.constantOf(op1).low, kind.bits) & demMask) == demMask {
+                  passthrough = op0
+                } else if function.isBits(op0) && (masked(function.constantOf(op0).low, kind.bits) & demMask) == demMask {
+                  passthrough = op1
+                }
+                if passthrough != none() {
+                  bumpDemanded(&mut demanded, passthrough, dem)
+                  run function.replaceAllUses(res, passthrough)
+                  function.remove(id)
+                  changed = true
+                  handled = true
+                }
+              }
+              if !handled {
+                bumpDemanded(&mut demanded, op0, dem)
+                bumpDemanded(&mut demanded, op1, dem)
+                handled = true
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      if !handled {
+        let ops = function.operandsOf(id)
+        let mut oi = usize.ZERO
+        while oi < ops.length {
+          bumpDemanded(&mut demanded, ops[oi], full)
+          oi = oi + usize.ONE
+        }
+      }
+    }
+  }
   return changed
 }
 
