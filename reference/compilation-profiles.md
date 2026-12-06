@@ -442,7 +442,10 @@ one.
 A template adjusts the new project with `[[post-init]]` entries in its `silk.toml`. `run` is the
 command line: the program, then its arguments, where a
 program with a `/` is a path below the template's directory and a bare name is searched on `PATH`.
-`arguments = true` also passes the entry every argument given after `--`.
+`version = true` passes the entry the release of the compiler running `silk init`, such as
+`0.1.0-dev.50+e1a2bc7cec4a`, as one argument right after its own. `arguments = true` then passes it
+every argument given after `--`, so the release always sits at a fixed position, ahead of anything
+the developer typed.
 
 ```toml
 [[post-init]]
@@ -450,6 +453,7 @@ run = ["git", "init", "--quiet"]
 
 [[post-init]]
 run = ["scripts/post-init.sh"]
+version = true
 arguments = true
 ```
 
@@ -458,14 +462,15 @@ in the project directory after every file is written, in the sandbox `build.silk
 (Landlock on Linux 6.7 and later, `sandbox-exec` on macOS): an entry reads the system's programs
 and libraries and the new project, writes only the new project and a scratch `HOME`, and opens no
 TCP connection. Its environment is only `PATH` (`/usr/local/bin:/usr/bin:/bin`, where a bare
-program name is searched), `HOME` and `TMPDIR` (the scratch directory) and `SILK_VERSION`, this
-compiler's release (such as `0.1.0-dev.50+e1a2bc7cec4a`). A template therefore cannot read your
+program name is searched), and `HOME` and `TMPDIR` (the scratch directory). It sets no
+`SILK_VERSION`, so a `silk` command the entry runs selects its version as it would anywhere else;
+an entry that needs the release asks for it with `version = true`. A template therefore cannot read your
 files, reach the network or change anything outside the project it creates. A host with no
 sandbox refuses a template with entries unless `--unsandboxed-post-init` is given, which runs them
 with the caller's environment and full access after a warning.
 
-An entry gets only its own arguments unless it sets `arguments = true`: then
-`silk init app -t ui -- --dark` runs `scripts/post-init.sh --dark`. Arguments after `--` for a
+An entry gets only its own arguments unless it sets `version = true` or `arguments = true`: with
+both, `silk init app -t ui -- --dark` runs `scripts/post-init.sh 0.1.0-dev.50+e1a2bc7cec4a --dark`. Arguments after `--` for a
 template with no such entry are refused before anything is written. A failing
 entry stops the rest, and `silk init` then removes every file and directory it created, restores a
 `.gitignore` it changed and exits 1. A template it cannot fetch or use also exits 1, and a failed fetch prints git's reason and

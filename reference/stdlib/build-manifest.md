@@ -1137,6 +1137,17 @@ pub arguments: bool
 
 Whether to append arguments passed to `silk init` after `--`.
 
+<a id="PostInit.version"></a>
+
+### Field `version`
+
+```silk
+pub version: bool
+```
+
+Whether to pass the release of the compiler running `silk init`, such as
+`0.1.0-dev.50+e1a2bc7cec4a`, as one argument right after the entry's own.
+
 <a id="PostInit.impl.Schema"></a>
 
 ## Implementation `Schema for PostInit`
