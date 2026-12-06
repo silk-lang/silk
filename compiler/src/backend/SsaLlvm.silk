@@ -28,6 +28,7 @@ import backend.Bitcode {Module}
 import backend.SsaData {DataObject, DataPointer, Lowered, LoweredFunction}
 import backend.SsaGraph {SsaGraph}
 import backend.SsaFunction {
+  AddressedSignature,
   AbiExtension,
   AbiValueClass,
   AtomicOrdering,
@@ -36,6 +37,7 @@ import backend.SsaFunction {
   Cast,
   ConstantForm,
   Count,
+  DebugVariable,
   Edge,
   Exit,
   Extreme,
@@ -51,9 +53,12 @@ import backend.SsaFunction {
   SsaFunction,
   attributeAlwaysInline,
   attributeCold,
+  attributeFramePointerNonLeaf,
   attributeInlineHint,
+  attributeMinSize,
   attributeNoInline,
   attributeNoUnwind,
+  attributeOptimizeForSize,
   expectNone,
   expectTrue,
   none,
@@ -92,11 +97,17 @@ pub struct EmitOptions {
   pub lines: bool,
   /// What `lines` adds to each place's file.
   pub fileBase: u64,
+  /// Whether instruction `(position, place)` pairs become `Module.location` markers using Silk
+  /// token-boundary positions (`position != 0`) and relative line/column `place` values.
+  pub silkLocations: bool,
   /// Whether the link has no C runtime string functions, so LLVM must not turn a loop into a
   /// `strlen` or `wcslen` call (`no-builtin-strlen`, `no-builtin-wcslen`). Windows links reach
   /// only the `mem*` functions `ntdll` exports, and Clang's objects bring the CRT through their
   /// `/DEFAULTLIB` directives, which these objects lack.
   pub noStringBuiltins: bool,
+  /// Whether the target's objects are COFF, where a `linkonce_odr` object needs a comdat for the
+  /// link to keep one copy.
+  pub coff: bool,
 }
 
 impl EmitOptions {
@@ -110,7 +121,9 @@ impl EmitOptions {
       dsoLocalInternal: true,
       lines: false,
       fileBase: 0,
+      silkLocations: false,
       noStringBuiltins: false,
+      coff: false,
     }
   }
 }
@@ -251,18 +264,29 @@ pub effect fn emitUnit(
   at = usize.ZERO
   while at < objects.length {
     let obj = &objects[at]
-    let linkage = if obj.exported { Bitcode.linkExternal() } else { Bitcode.linkInternal() }
+    let linkage = if obj.exported {
+      Bitcode.linkExternal()
+    } else if obj.local && obj.hidden {
+      Bitcode.linkLinkOnceOdr()
+    } else {
+      Bitcode.linkInternal()
+    }
     let emittedName = renames.resolve(Bytes.asSlice(&obj.symbol))
-    drop run emitDataObjectWith(
+    let emitted = run emitDataObjectWith(
       &mut module.*,
       obj,
       emittedName,
       linkage,
       addressBits,
-      !obj.exported && options.dsoLocalInternal,
+      !obj.exported && !obj.hidden && options.dsoLocalInternal,
       &renames,
       emittedFnSlice,
     )
+    // Every unit that reads a `linkonce_odr` object defines it; on COFF the link keeps one copy
+    // only through its comdat.
+    if options.coff && linkage == Bitcode.linkLinkOnceOdr() {
+      module.setComdat(emitted)
+    }
     at = at + usize.ONE
   }
 }
@@ -371,6 +395,7 @@ effect fn emitFunctionRecordingBlocks(
     reserved: List<bool>.make(),
     slotPointers: List<u64>.make(),
     blockHandles: List<u64>.make(),
+    exitBlockHandles: List<u64>.make(),
     rpoPos: List<u64>.make(),
     fnType: 0,
     fnRef: 0,
@@ -379,6 +404,7 @@ effect fn emitFunctionRecordingBlocks(
     strictFloat: function.strictFloat && options.allowStrictFloat,
     lines: options.lines,
     fileBase: options.fileBase,
+    silkLocations: options.silkLocations,
     located: 0,
     noStringBuiltins: options.noStringBuiltins,
   }
@@ -549,6 +575,17 @@ effect fn emitDataObjectWith(
   if dsoLocal {
     module.setDsoLocal(ref)
   }
+  let sec = Bytes.asSlice(&object.section)
+  if sec.length > usize.ZERO {
+    let secOp = run module.section(sec)
+    module.setSection(ref, secOp)
+  }
+  if object.hidden {
+    module.setHidden(ref)
+  }
+  if object.unnamed {
+    module.setUnnamed(ref, 1)
+  }
   return ref
 }
 
@@ -559,8 +596,12 @@ struct Emitter {
   reserved: List<bool>,
   /// Entry-block `alloca` pointer for each `SsaFunction` stack slot.
   slotPointers: List<u64>,
-  /// `Bitcode` block handle for each `SsaFunction` block.
+  /// `Bitcode` block handle for each `SsaFunction` block entry.
   blockHandles: List<u64>,
+  /// `Bitcode` block handle where each `SsaFunction` block's exit terminator is emitted (equal
+  /// to `blockHandles[b]` unless `b` contains guarded `invoke` calls, in which case it is the
+  /// final resumed continuation block).
+  exitBlockHandles: List<u64>,
   /// Emitted LLVM RPO block position for each `SsaFunction` block (`u64.MAX` if unreachable).
   rpoPos: List<u64>,
   /// LLVM function type and global value reference of the function being emitted.
@@ -572,9 +613,10 @@ struct Emitter {
   resultCount: usize,
   /// Whether LLVM `strictfp` constrained FP lowering is active for this function.
   strictFloat: bool,
-  /// `EmitOptions.lines` and `EmitOptions.fileBase`, and the place the last marker set.
+  /// `EmitOptions.lines`, `EmitOptions.fileBase`, `EmitOptions.silkLocations`, and the last marker value.
   lines: bool,
   fileBase: u64,
+  silkLocations: bool,
   located: u64,
   /// `EmitOptions.noStringBuiltins`.
   noStringBuiltins: bool,
@@ -623,6 +665,23 @@ impl Emitter {
     let fnType = run module.function(self.resultType, List<u64>.asSlice(&paramTypes), f.variadic)
     let attrs = run emitFunctionAttributes(&mut module.*, f, args.length, self.strictFloat, self.noStringBuiltins)
     let fnRef = run module.defineFunction(emittedName, fnType, linkage, attrs)
+    if f.dllExport {
+      module.setDllExport(fnRef)
+    }
+    if f.comdat {
+      module.setComdat(fnRef)
+    }
+    if f.hidden {
+      module.setHidden(fnRef)
+    }
+    let pers = Bytes.asSlice(&f.personality)
+    if pers.length > usize.ZERO {
+      let persName = renames.resolve(pers)
+      let i32Ty = run module.integer(32)
+      let persTy = run module.function(i32Ty, &[], true)
+      let persRef = run module.functionRef(persName, persTy)
+      module.setPersonality(fnRef, persRef)
+    }
     self.fnType = fnType
     self.fnRef = fnRef
 
@@ -634,6 +693,7 @@ impl Emitter {
 
     let blockCount = f.blockCount()
     run List<u64>.reserve(&mut self.blockHandles, blockCount)
+    run List<u64>.reserve(&mut self.exitBlockHandles, blockCount)
     at = usize.ZERO
     while at < blockCount {
       let name = if at == usize.ZERO {
@@ -641,16 +701,24 @@ impl Emitter {
       } else {
         Bitcode.named(Bitcode.prefixBlock, at)
       }
-      run List<u64>.append(&mut self.blockHandles, run module.newBlock(name))
+      let entryHandle = run module.newBlock(name)
+      run List<u64>.append(&mut self.blockHandles, entryHandle)
+      if countGuardedCalls(f, at) > usize.ZERO {
+        run List<u64>.append(&mut self.exitBlockHandles, run module.newBlock(Bitcode.named(Bitcode.prefixResumed, at)))
+      } else {
+        run List<u64>.append(&mut self.exitBlockHandles, entryHandle)
+      }
       at = at + usize.ONE
     }
 
     let graph = run SsaGraph.of(f)
     let rpo = graph.reversePostorder()
     run List<u64>.appendRepeated(&mut self.rpoPos, u64.MAX, blockCount)
+    let mut llvmBlockPos: u64 = 0
     at = usize.ZERO
     while at < rpo.length {
-      List<u64>.set(&mut self.rpoPos, rpo[at], usize.toU64(at))
+      List<u64>.set(&mut self.rpoPos, rpo[at], llvmBlockPos)
+      llvmBlockPos = llvmBlockPos + 1 + usize.toU64(countGuardedCalls(f, rpo[at])) * 2
       at = at + usize.ONE
     }
     at = usize.ZERO
@@ -723,6 +791,25 @@ impl Emitter {
       run List<u64>.append(&mut self.slotPointers, ptr)
       slot = slot + usize.ONE
     }
+    let debugVars = List<DebugVariable>.asSlice(&f.debugVariables)
+    let mut dvi = usize.ZERO
+    while dvi < debugVars.length {
+      let dv = &debugVars[dvi]
+      if dv.slot < List<u64>.length(&self.slotPointers) {
+        let slotPtr = List<u64>.get(&self.slotPointers, dv.slot)
+        if slotPtr != Bitcode.none() {
+          let place = u64.bitOr(u64.shiftLeft(dv.line, 24), u64.bitAnd(dv.column, 16777215))
+          run module.variable(
+            slotPtr,
+            place,
+            dv.parameter,
+            Bytes.asSlice(&dv.name),
+            List<u64>.asSlice(&dv.typeWords),
+          )
+        }
+      }
+      dvi = dvi + usize.ONE
+    }
     let instCount = f.instructionCount()
     let mut instIndex = usize.ZERO
     while instIndex < instCount {
@@ -773,7 +860,7 @@ impl Emitter {
           if edges[edgeIndex].block == targetBlock {
             let argVal = List<u64>.get(&edges[edgeIndex].arguments, paramIndex)
             let bcVal = run self.getValue(&mut module.*, f, argVal, renames)
-            let predHandle = List<u64>.get(&self.blockHandles, pred)
+            let predHandle = List<u64>.get(&self.exitBlockHandles, pred)
             run List<u64>.append(&mut incoming, bcVal)
             run List<u64>.append(&mut incoming, predHandle)
           }
@@ -798,24 +885,41 @@ impl Emitter {
     ? &mut Allocator {
     let block = f.block(blockIndex)
     let insts = List<usize>.asSlice(&block.instructions)
+    let mut lastGuardedInst = usize.MAX
     let mut at = usize.ZERO
+    while at < insts.length {
+      let candIndex = insts[at]
+      let cand = f.instruction(candIndex)
+      if !cand.removed && cand.guarded && isCallOp(cand.operation) {
+        lastGuardedInst = candIndex
+      }
+      at = at + usize.ONE
+    }
+    at = usize.ZERO
     while at < insts.length {
       let instIndex = insts[at]
       let inst = f.instruction(instIndex)
       if !inst.removed {
-        run self.locate(&mut module.*, inst.place)
-        run self.emitInstruction(&mut module.*, f, instIndex, inst, renames)
+        run self.locate(&mut module.*, inst.position, inst.place)
+        run self.emitInstruction(&mut module.*, f, blockIndex, lastGuardedInst, instIndex, inst, renames)
       }
       at = at + usize.ONE
     }
-    run self.locate(&mut module.*, block.place)
+    run self.locate(&mut module.*, block.position, block.place)
     run self.emitExit(&mut module.*, f, block, renames)
   }
 
-  // Marks what is emitted next as coming from `place` (`EmitOptions.lines`).
-  effect fn locate(self: &mut Self, module: &mut Module, place: u64) -> ()
+  // Marks what is emitted next as coming from `(position, place)` (`EmitOptions.silkLocations` or
+  // `EmitOptions.lines`).
+  effect fn locate(self: &mut Self, module: &mut Module, position: u64, place: u64) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
+    if self.silkLocations {
+      if position == 0 || position == self.located { return () }
+      self.located = position
+      run module.location(position, place)
+      return ()
+    }
     if !self.lines || place == 0 || place == self.located { return () }
     let file = u64.shiftRight(place, 48)
     if file == 0 { return () }
@@ -882,6 +986,8 @@ impl Emitter {
     self: &mut Self,
     module: &mut Module,
     f: &SsaFunction,
+    blockIndex: usize,
+    lastGuardedInst: usize,
     instIndex: usize,
     inst: Instruction,
     renames: &SymbolMap,
@@ -990,7 +1096,7 @@ impl Emitter {
         let src = run self.getValue(&mut module.*, f, ops[1], renames)
         let wordTy = run module.integer(f.addressBits)
         let lenVal = run module.int(wordTy, size)
-        run self.emitMemMove(&mut module.*, f.addressBits, dst, src, lenVal, isVolatile)
+        run self.emitMemCopyOrMove(&mut module.*, f.addressBits, dst, src, lenVal, isVolatile, inst.nonOverlapping, inst.alignment)
       }
       Operation.Fill {byte, size, isVolatile} => {
         let dst = run self.getValue(&mut module.*, f, ops[0], renames)
@@ -998,23 +1104,37 @@ impl Emitter {
         let wordTy = run module.integer(f.addressBits)
         let byteVal = run module.int(i8Ty, u8.toU64(byte))
         let lenVal = run module.int(wordTy, size)
-        run self.emitMemSet(&mut module.*, f.addressBits, dst, byteVal, lenVal, isVolatile)
+        run self.emitMemSet(&mut module.*, f.addressBits, dst, byteVal, lenVal, isVolatile, inst.alignment)
       }
       Operation.CopyCounted => {
         let dst = run self.getValue(&mut module.*, f, ops[0], renames)
         let src = run self.getValue(&mut module.*, f, ops[1], renames)
         let count = run self.getValue(&mut module.*, f, ops[2], renames)
-        run self.emitMemMove(&mut module.*, f.addressBits, dst, src, count, false)
+        run self.emitMemCopyOrMove(&mut module.*, f.addressBits, dst, src, count, false, inst.nonOverlapping, inst.alignment)
       }
       Operation.FillCounted => {
         let dst = run self.getValue(&mut module.*, f, ops[0], renames)
         let byteVal = run self.getValue(&mut module.*, f, ops[1], renames)
         let count = run self.getValue(&mut module.*, f, ops[2], renames)
-        run self.emitMemSet(&mut module.*, f.addressBits, dst, byteVal, count, false)
+        run self.emitMemSet(&mut module.*, f.addressBits, dst, byteVal, count, false, inst.alignment)
       }
       Operation.SlotAddress {..} => {}
-      Operation.SlotStart {..} => {}
-      Operation.SlotEnd {..} => {}
+      Operation.SlotStart {slot} => {
+        if slot < f.slotCount() && slot < List<u64>.length(&self.slotPointers) {
+          let ptr = List<u64>.get(&self.slotPointers, slot)
+          if ptr != Bitcode.none() {
+            run self.emitLifetime(&mut module.*, b"llvm.lifetime.start.p0", ptr)
+          }
+        }
+      }
+      Operation.SlotEnd {slot} => {
+        if slot < f.slotCount() && slot < List<u64>.length(&self.slotPointers) {
+          let ptr = List<u64>.get(&self.slotPointers, slot)
+          if ptr != Bitcode.none() {
+            run self.emitLifetime(&mut module.*, b"llvm.lifetime.end.p0", ptr)
+          }
+        }
+      }
       Operation.FrameAddress => {
         let ptrTy = run module.pointer()
         let i32Ty = run module.integer(32)
@@ -1062,10 +1182,10 @@ impl Emitter {
         drop run self.callIntrinsic(&mut module.*, b"llvm.stackrestore.p0", fnType, &args)
       }
       Operation.Call {symbol, fixed, abi, returnsTwice} => {
-        run self.emitCall(&mut module.*, f, inst, ops, true, symbol, fixed, abi, returnsTwice, renames)
+        run self.emitCall(&mut module.*, f, blockIndex, lastGuardedInst, instIndex, inst, ops, true, symbol, fixed, abi, returnsTwice, renames)
       }
       Operation.CallIndirect {fixed, abi, returnsTwice} => {
-        run self.emitCall(&mut module.*, f, inst, ops, false, usize.ZERO, fixed, abi, returnsTwice, renames)
+        run self.emitCall(&mut module.*, f, blockIndex, lastGuardedInst, instIndex, inst, ops, false, usize.ZERO, fixed, abi, returnsTwice, renames)
       }
       Operation.Overflow {operation, signed} => {
         let lhs = run self.getValue(&mut module.*, f, ops[0], renames)
@@ -1365,7 +1485,7 @@ impl Emitter {
           replacement,
           bitcodeOrdering(inst.atomicOrdering),
           bitcodeOrdering(inst.atomicFailureOrdering),
-          false,
+          inst.weak,
           align,
         )
         let oldVal = run module.extractValue(pair, 0)
@@ -1551,7 +1671,23 @@ impl Emitter {
     }
   }
 
-  effect fn emitMemMove(
+  effect fn emitLifetime(
+    self: &Self,
+    module: &mut Module,
+    name: &[u8],
+    slotPtr: u64,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let voidTy = run module.void()
+    let ptrTy = run module.pointer()
+    let params: [u64; 1] = [ptrTy]
+    let fnType = run module.function(voidTy, &params, false)
+    let args: [u64; 1] = [slotPtr]
+    drop run self.callIntrinsic(&mut module.*, name, fnType, &args)
+  }
+
+  effect fn emitMemCopyOrMove(
     self: &Self,
     module: &mut Module,
     addressBits: usize,
@@ -1559,6 +1695,8 @@ impl Emitter {
     src: u64,
     lenVal: u64,
     isVolatile: bool,
+    nonOverlapping: bool,
+    alignment: usize,
   ) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
@@ -1570,12 +1708,28 @@ impl Emitter {
     let fnType = run module.function(voidTy, &params, false)
     let volVal = run module.int(i1Ty, if isVolatile { 1 } else { 0 })
     let args: [u64; 4] = [dst, src, lenVal, volVal]
-    let name = if addressBits == 32 {
+    let name = if nonOverlapping {
+      if addressBits == 32 { b"llvm.memcpy.p0.p0.i32" } else { b"llvm.memcpy.p0.p0.i64" }
+    } else if addressBits == 32 {
       b"llvm.memmove.p0.p0.i32"
     } else {
       b"llvm.memmove.p0.p0.i64"
     }
-    drop run self.callIntrinsic(&mut module.*, name, fnType, &args)
+    let mut attrs: u64 = 0
+    if alignment > usize.ZERO || self.strictFloat {
+      module.beginAttributes()
+      if alignment > usize.ZERO {
+        let enc: [u64; 3] = [1, Bitcode.attrAlign(), usize.toU64(alignment)]
+        run module.attributeGroup(1, &enc)
+      }
+      if self.strictFloat {
+        let fnEnc: [u64; 2] = [0, Bitcode.attrStrictFP()]
+        run module.attributeGroup(Bitcode.positionFunction(), &fnEnc)
+      }
+      attrs = run module.endAttributes()
+    }
+    let callee = run module.functionRef(name, fnType)
+    drop run module.call(fnType, callee, &args, attrs, false)
   }
 
   effect fn emitMemSet(
@@ -1586,6 +1740,7 @@ impl Emitter {
     byteVal: u64,
     lenVal: u64,
     isVolatile: bool,
+    alignment: usize,
   ) -> ()
     ! OutOfMemoryError
     ? &mut Allocator {
@@ -1603,7 +1758,21 @@ impl Emitter {
     } else {
       b"llvm.memset.p0.i64"
     }
-    drop run self.callIntrinsic(&mut module.*, name, fnType, &args)
+    let mut attrs: u64 = 0
+    if alignment > usize.ZERO || self.strictFloat {
+      module.beginAttributes()
+      if alignment > usize.ZERO {
+        let enc: [u64; 3] = [1, Bitcode.attrAlign(), usize.toU64(alignment)]
+        run module.attributeGroup(1, &enc)
+      }
+      if self.strictFloat {
+        let fnEnc: [u64; 2] = [0, Bitcode.attrStrictFP()]
+        run module.attributeGroup(Bitcode.positionFunction(), &fnEnc)
+      }
+      attrs = run module.endAttributes()
+    }
+    let callee = run module.functionRef(name, fnType)
+    drop run module.call(fnType, callee, &args, attrs, false)
   }
 
   effect fn emitInlineAsm(
@@ -1637,8 +1806,41 @@ impl Emitter {
     let retTy = run emitResultType(&mut module.*, &retKinds, resCount, AbiValueClass.Default)
     let fnType = run module.function(retTy, List<u64>.asSlice(&paramTypes), false)
 
-    // Combine operand constraints with clobbers (`~{reg}`) and memory clobber (`~{memory}`).
-    let mut combined = run Bytes.copy(Bytes.asSlice(&desc.constraints))
+    // Combine operand constraints (turning `m` into `*m`) with clobbers (`~{reg}`) and memory clobber (`~{memory}`).
+    let rawConstraints = Bytes.asSlice(&desc.constraints)
+    let mut combined = Bytes.make()
+    let mut cStart = usize.ZERO
+    let mut cIndex = usize.ZERO
+    let hasOutput = inst.resultCount() > usize.ZERO
+    let mut memOps = List<usize>.make()
+    while cStart < rawConstraints.length {
+      let mut cEnd = cStart
+      while cEnd < rawConstraints.length && rawConstraints[cEnd] != 44 {
+        cEnd = cEnd + usize.ONE
+      }
+      if cIndex > usize.ZERO {
+        run Bytes.append(&mut combined, b",")
+      }
+      let tok = sliceView(rawConstraints, cStart, cEnd - cStart)
+      let isMem = equalBytes(tok, b"m") || equalBytes(tok, b"*m")
+      if equalBytes(tok, b"m") {
+        run Bytes.append(&mut combined, b"*m")
+      } else {
+        run Bytes.append(&mut combined, tok)
+      }
+      if isMem {
+        let opIdx = if hasOutput {
+          if cIndex > usize.ZERO { cIndex - usize.ONE } else { usize.MAX }
+        } else {
+          cIndex
+        }
+        if opIdx < ops.length {
+          run List<usize>.append(&mut memOps, opIdx)
+        }
+      }
+      cIndex = cIndex + usize.ONE
+      cStart = cEnd + usize.ONE
+    }
     let clobbers = Bytes.asSlice(&desc.clobbers)
     if clobbers.length > usize.ZERO {
       let mut start = usize.ZERO
@@ -1671,23 +1873,34 @@ impl Emitter {
       run Bytes.append(&mut combined, b"~{memory}")
     }
 
-    let flags: u64 = if sideEffects || desc.sideEffects || writesMemory || noReturn || desc.noReturn { 1 } else { 0 }
+    let hasSideEffects = sideEffects || desc.sideEffects
+    let flags: u64 = if hasSideEffects { 1 } else { 0 }
     let callee = run module.inlineAssembly(fnType, Bytes.asSlice(&desc.template), Bytes.asSlice(&combined), flags)
-    let mut callAttrs: u64 = 0
-    if self.strictFloat || noReturn || desc.noReturn {
-      module.beginAttributes()
-      let mut fnEnc = List<u64>.make()
-      if self.strictFloat {
-        run List<u64>.append(&mut fnEnc, 0)
-        run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
+    module.beginAttributes()
+    let memSlices = List<usize>.asSlice(&memOps)
+    if memSlices.length > usize.ZERO {
+      let i8Ty = run module.integer(8)
+      let mut mi = usize.ZERO
+      while mi < memSlices.length {
+        let opEnc: [u64; 3] = [6, Bitcode.attrElementType(), i8Ty]
+        run module.attributeGroup(usize.toU64(memSlices[mi]) + 1, &opEnc)
+        mi = mi + usize.ONE
       }
-      if noReturn || desc.noReturn {
-        run List<u64>.append(&mut fnEnc, 0)
-        run List<u64>.append(&mut fnEnc, Bitcode.attrNoReturn())
-      }
-      run module.attributeGroup(Bitcode.positionFunction(), List<u64>.asSlice(&fnEnc))
-      callAttrs = run module.endAttributes()
     }
+    let mut fnEnc = List<u64>.make()
+    if self.strictFloat {
+      run List<u64>.append(&mut fnEnc, 0)
+      run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
+    }
+    if noReturn || desc.noReturn {
+      run List<u64>.append(&mut fnEnc, 0)
+      run List<u64>.append(&mut fnEnc, Bitcode.attrNoReturn())
+    }
+    run List<u64>.append(&mut fnEnc, 1)
+    run List<u64>.append(&mut fnEnc, Bitcode.attrMemory())
+    run List<u64>.append(&mut fnEnc, inlineAsmMemoryBits(desc.memory, hasSideEffects))
+    run module.attributeGroup(Bitcode.positionFunction(), List<u64>.asSlice(&fnEnc))
+    let callAttrs = run module.endAttributes()
     let res = run module.call(fnType, callee, List<u64>.asSlice(&callArgs), callAttrs, false)
     if resCount == usize.ONE {
       self.defineValue(&mut module.*, inst.result, res)
@@ -1705,6 +1918,9 @@ impl Emitter {
     self: &mut Self,
     module: &mut Module,
     f: &SsaFunction,
+    blockIndex: usize,
+    lastGuardedInst: usize,
+    instIndex: usize,
     inst: Instruction,
     ops: &[u64],
     direct: bool,
@@ -1779,8 +1995,29 @@ impl Emitter {
     } else {
       run self.getValue(&mut module.*, f, ops[0], renames)
     }
-    let callAttrs = run emitCallAttributes(&mut module.*, f, abi, List<usize>.asSlice(&groups), returnsTwice, self.strictFloat)
-    let res = run module.call(fnType, callee, List<u64>.asSlice(&callArgs), callAttrs, false)
+    let callAttrs = run emitCallAttributes(&mut module.*, f, abi, List<usize>.asSlice(&groups), returnsTwice, self.strictFloat, inst.pure)
+    let res = if inst.guarded {
+      let resumed = if instIndex == lastGuardedInst {
+        List<u64>.get(&self.exitBlockHandles, blockIndex)
+      } else {
+        run module.newBlock(Bitcode.named2(Bitcode.prefixResumed, blockIndex, instIndex))
+      }
+      let unwound = run module.newBlock(Bitcode.named2(Bitcode.prefixTrap, blockIndex, instIndex))
+      let invoked = run module.invoke(fnType, callee, List<u64>.asSlice(&callArgs), callAttrs, resumed, unwound)
+      module.startBlock(unwound)
+      let ptrTy = run module.pointer()
+      let i32Ty = run module.integer(32)
+      let landingTy = run module.pair(ptrTy, i32Ty)
+      drop run module.landingPad(landingTy)
+      let voidTy = run module.void()
+      let trapFnType = run module.function(voidTy, &[], false)
+      drop run self.callIntrinsic(&mut module.*, b"llvm.trap", trapFnType, &[])
+      run module.unreachable()
+      module.startBlock(resumed)
+      invoked
+    } else {
+      run module.call(fnType, callee, List<u64>.asSlice(&callArgs), callAttrs, false)
+    }
     if resCount == usize.ONE {
       let unboxed = run unboxAbiValue(&mut module.*, res, inst.kind, resultClass)
       self.defineValue(&mut module.*, inst.result, unboxed)
@@ -1917,6 +2154,10 @@ effect fn emitResultType(
   }
   if count == usize.ONE {
     return run emitAbiKind(&mut module.*, kinds[0], primaryClass)
+  }
+  if primaryClass == AbiValueClass.GroupedArray {
+    let elemTy = run emitAbiKind(&mut module.*, kinds[0], AbiValueClass.Default)
+    return run module.array(count, elemTy)
   }
   let mut fields = List<u64>.make()
   let mut at = usize.ZERO
@@ -2062,12 +2303,19 @@ effect fn emitFunctionAttributes(
   ? &mut Allocator {
   module.beginAttributes()
   run addExtensionAttr(&mut module.*, Bitcode.positionResult(), f.resultExtension)
+  let args = List<u64>.asSlice(&f.arguments)
   let mut at = usize.ZERO
   let mut position: u64 = 1
   while at < paramCount {
     let abi = f.argumentAbi(at)
-    run addParameterAbi(&mut module.*, position, abi)
-    at = at + argumentGroup(f, at, paramCount)
+    let group = argumentGroup(f, at, paramCount)
+    let argVal = if at < args.length { args[at] } else { none() }
+    let exclusive = group == usize.ONE && f.isExclusive(argVal)
+    let reach = if group == usize.ONE { f.reachOf(argVal) } else { 0 }
+    let align = if group == usize.ONE { f.argumentAlignment(at) } else { usize.ZERO }
+    let sretSize = if group == usize.ONE { f.argumentSretSize(at) } else { 0 }
+    run addParameterAbi(&mut module.*, position, abi, exclusive, reach, align, sretSize)
+    at = at + group
     position = position + 1
   }
   let mut fnEnc = List<u64>.make()
@@ -2075,19 +2323,65 @@ effect fn emitFunctionAttributes(
     run List<u64>.append(&mut fnEnc, 0)
     run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
   }
-  let cFlags = [attributeNoUnwind, attributeInlineHint, attributeAlwaysInline, attributeNoInline, attributeCold]
-  let cKinds = [Bitcode.attrNoUnwind(), Bitcode.attrInlineHint(), Bitcode.attrAlwaysInline(), Bitcode.attrNoInline(), Bitcode.attrCold()]
-  let mut ca = usize.ZERO
-  while ca < cFlags.length {
-    if u8.bitAnd(f.cAttributes, cFlags[ca]) != 0 {
+  let inlinedGuard = u8.bitAnd(f.cAttributes, attributeNoUnwind) != 0
+    && u8.bitAnd(f.cAttributes, u8.bitOr(attributeInlineHint, attributeAlwaysInline)) != 0
+  if inlinedGuard {
+    run List<u64>.append(&mut fnEnc, 0)
+    run List<u64>.append(&mut fnEnc, Bitcode.attrNoUnwind())
+    if u8.bitAnd(f.cAttributes, attributeAlwaysInline) != 0 {
       run List<u64>.append(&mut fnEnc, 0)
-      run List<u64>.append(&mut fnEnc, cKinds[ca])
+      run List<u64>.append(&mut fnEnc, Bitcode.attrAlwaysInline())
     }
-    ca = ca + usize.ONE
+    if u8.bitAnd(f.cAttributes, attributeInlineHint) != 0 {
+      run List<u64>.append(&mut fnEnc, 0)
+      run List<u64>.append(&mut fnEnc, Bitcode.attrInlineHint())
+    }
+    if u8.bitAnd(f.cAttributes, attributeOptimizeForSize) != 0 {
+      run List<u64>.append(&mut fnEnc, 0)
+      run List<u64>.append(&mut fnEnc, Bitcode.attrOptimizeForSize())
+    }
+    if u8.bitAnd(f.cAttributes, attributeMinSize) != 0 {
+      run List<u64>.append(&mut fnEnc, 0)
+      run List<u64>.append(&mut fnEnc, Bitcode.attrMinSize())
+    }
+  } else {
+    let cFlags = [
+      attributeInlineHint,
+      attributeAlwaysInline,
+      attributeCold,
+      attributeNoInline,
+      attributeOptimizeForSize,
+      attributeMinSize,
+      attributeNoUnwind,
+    ]
+    let cKinds = [
+      Bitcode.attrInlineHint(),
+      Bitcode.attrAlwaysInline(),
+      Bitcode.attrCold(),
+      Bitcode.attrNoInline(),
+      Bitcode.attrOptimizeForSize(),
+      Bitcode.attrMinSize(),
+      Bitcode.attrNoUnwind(),
+    ]
+    let mut ca = usize.ZERO
+    while ca < cFlags.length {
+      if u8.bitAnd(f.cAttributes, cFlags[ca]) != 0 {
+        run List<u64>.append(&mut fnEnc, 0)
+        run List<u64>.append(&mut fnEnc, cKinds[ca])
+      }
+      ca = ca + usize.ONE
+    }
+  }
+  if u8.bitAnd(f.cAttributes, attributeFramePointerNonLeaf) != 0 {
+    run appendStringAttribute(&mut fnEnc, b"frame-pointer", b"non-leaf")
   }
   let features = f.targetFeatures()
   if features.length > usize.ZERO {
     run appendStringAttribute(&mut fnEnc, b"target-features", features)
+  }
+  let wasmExport = Bytes.asSlice(&f.wasmExportName)
+  if wasmExport.length > usize.ZERO {
+    run appendStringAttribute(&mut fnEnc, b"wasm-export-name", wasmExport)
   }
   if noStringBuiltins {
     run appendStringAttribute(&mut fnEnc, b"no-builtin-strlen", b"")
@@ -2099,6 +2393,16 @@ effect fn emitFunctionAttributes(
   return run module.endAttributes()
 }
 
+fn inlineAsmMemoryBits(access: MemoryEffect, sideEffects: bool) -> u64 {
+  let base: u64 = 72057594037927936
+  return match access {
+    MemoryEffect.None => if sideEffects { base + 12 } else { base }
+    MemoryEffect.Read => if sideEffects { base + 93 } else { base + 85 }
+    MemoryEffect.Write => base + 174
+    MemoryEffect.ReadWrite => base + 255
+  }
+}
+
 effect fn emitCallAttributes(
   module: &mut Module,
   f: &SsaFunction,
@@ -2106,10 +2410,11 @@ effect fn emitCallAttributes(
   groups: &[usize],
   returnsTwice: bool,
   strictFloat: bool,
+  pure: bool,
 ) -> u64
   ! OutOfMemoryError
   ? &mut Allocator {
-  if abiIndex == usize.MAX && !returnsTwice && !strictFloat {
+  if abiIndex == usize.MAX && !returnsTwice && !strictFloat && !pure {
     return 0
   }
   module.beginAttributes()
@@ -2121,7 +2426,9 @@ effect fn emitCallAttributes(
     let mut at = usize.ZERO
     let mut argument = usize.ZERO
     while at < params.length {
-      run addParameterAbi(&mut module.*, usize.toU64(argument) + 1, params[at])
+      let sretSize = if params[at].sret { f.callSretSize(abiIndex) } else { 0 }
+      let sretAlign = if params[at].sret { f.callSretAlignment(abiIndex) } else { usize.ZERO }
+      run addParameterAbi(&mut module.*, usize.toU64(argument) + 1, params[at], false, 0, sretAlign, sretSize)
       let group = if argument < groups.length { groups[argument] } else { usize.ONE }
       at = at + group
       argument = argument + usize.ONE
@@ -2135,6 +2442,11 @@ effect fn emitCallAttributes(
   if strictFloat {
     run List<u64>.append(&mut fnEnc, 0)
     run List<u64>.append(&mut fnEnc, Bitcode.attrStrictFP())
+  }
+  if pure {
+    run List<u64>.append(&mut fnEnc, 1)
+    run List<u64>.append(&mut fnEnc, Bitcode.attrMemory())
+    run List<u64>.append(&mut fnEnc, 72057594037927936)
   }
   if List<u64>.length(&fnEnc) > usize.ZERO {
     run module.attributeGroup(Bitcode.positionFunction(), List<u64>.asSlice(&fnEnc))
@@ -2176,7 +2488,38 @@ effect fn addExtensionAttr(module: &mut Module, position: u64, extension: AbiExt
   }
 }
 
-effect fn addParameterAbi(module: &mut Module, position: u64, abi: ParameterAbi) -> ()
+fn isCallOp(op: Operation) -> bool {
+  return match op {
+    Operation.Call {..} => true
+    Operation.CallIndirect {..} => true
+    _ => false
+  }
+}
+
+fn countGuardedCalls(f: &SsaFunction, blockIndex: usize) -> usize {
+  let block = f.block(blockIndex)
+  let insts = List<usize>.asSlice(&block.instructions)
+  let mut count = usize.ZERO
+  let mut at = usize.ZERO
+  while at < insts.length {
+    let inst = f.instruction(insts[at])
+    if !inst.removed && inst.guarded && isCallOp(inst.operation) {
+      count = count + usize.ONE
+    }
+    at = at + usize.ONE
+  }
+  return count
+}
+
+effect fn addParameterAbi(
+  module: &mut Module,
+  position: u64,
+  abi: ParameterAbi,
+  exclusive: bool,
+  reach: u64,
+  align: usize,
+  sretSize: u64,
+) -> ()
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut enc = List<u64>.make()
@@ -2205,14 +2548,34 @@ effect fn addParameterAbi(module: &mut Module, position: u64, abi: ParameterAbi)
   }
   if abi.sret {
     let i8Ty = run module.integer(8)
+    let sretTy = if sretSize > 0 { run module.array(u64.toUsize(sretSize), i8Ty) } else { i8Ty }
     run List<u64>.append(&mut enc, 6)
     run List<u64>.append(&mut enc, Bitcode.attrStructRet())
-    run List<u64>.append(&mut enc, i8Ty)
+    run List<u64>.append(&mut enc, sretTy)
+    if align > usize.ZERO {
+      run List<u64>.append(&mut enc, 1)
+      run List<u64>.append(&mut enc, Bitcode.attrAlign())
+      run List<u64>.append(&mut enc, usize.toU64(align))
+    }
   }
   if abi.stackAlignment > usize.ZERO {
     run List<u64>.append(&mut enc, 1)
     run List<u64>.append(&mut enc, Bitcode.attrAlignStack())
     run List<u64>.append(&mut enc, usize.toU64(abi.stackAlignment))
+  }
+  if exclusive {
+    run List<u64>.append(&mut enc, 0)
+    run List<u64>.append(&mut enc, Bitcode.attrNoAlias())
+  }
+  if !abi.sret && abi.byvalSize == 0 && align > usize.ZERO {
+    run List<u64>.append(&mut enc, 1)
+    run List<u64>.append(&mut enc, Bitcode.attrAlign())
+    run List<u64>.append(&mut enc, usize.toU64(align))
+  }
+  if reach > 0 {
+    run List<u64>.append(&mut enc, 1)
+    run List<u64>.append(&mut enc, Bitcode.attrDereferenceable())
+    run List<u64>.append(&mut enc, reach)
   }
   if List<u64>.length(&enc) > usize.ZERO {
     run module.attributeGroup(position, List<u64>.asSlice(&enc))
@@ -2275,7 +2638,28 @@ effect fn emitConstant(
     ConstantForm.Symbol => {
       let i8Ty = run module.integer(8)
       let symName = renames.resolve(f.symbolName(c.symbol))
-      let sym = run module.objectRef(symName, i8Ty)
+      // A relative site label's descriptor is `{address, length}`, which `Module.placeSites`
+      // defines from the placeholder's type when the module is encoded.
+      let signature = f.addressedSignature(c.symbol)
+      let sym = if signature == AddressedSignature.Step {
+        // A WebAssembly link needs a function declared as one, with its own signature.
+        let i32Ty = run module.integer(32)
+        let ptrTy = run module.pointer()
+        let parameters = [ptrTy, ptrTy]
+        let fnTy = run module.function(i32Ty, &parameters, false)
+        run module.functionRef(symName, fnTy)
+      } else if signature == AddressedSignature.Untyped {
+        let voidTy = run module.void()
+        let fnTy = run module.function(voidTy, &[], false)
+        run module.addressedFunctionRef(symName, fnTy)
+      } else if Bitcode.isSiteName(symName) {
+        let ptrTy = run module.pointer()
+        let wordTy = run module.integer(f.addressBits)
+        let pairTy = run module.pair(ptrTy, wordTy)
+        run module.objectRef(symName, pairTy)
+      } else {
+        run module.objectRef(symName, i8Ty)
+      }
       if c.low == 0 {
         sym
       } else {

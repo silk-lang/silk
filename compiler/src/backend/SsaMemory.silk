@@ -1094,10 +1094,36 @@ fn cachedPlaceOf(state: &mut Forwarding, function: &SsaFunction, address: u64, o
   return placeOf(function, address, offset)
 }
 
-/// Forwards stored and loaded values to the loads that read them again, removes stores of the
-/// value a place holds, then removes stores into slots that do not escape that nothing reads;
-/// answers whether it changed anything.
-pub effect fn forward(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+fn hasCopyBytes(function: &SsaFunction, graph: &SsaGraph) -> bool {
+  let sequence = graph.reversePostorder()
+  let mut step = usize.ZERO
+  while step < sequence.length {
+    let listed = List<usize>.asSlice(&function.block(sequence[step]).instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let inst = function.instruction(listed[at])
+      if !inst.removed {
+        if let Operation.CopyBytes {..} = inst.operation { return true }
+      }
+      at = at + usize.ONE
+    }
+    step = step + usize.ONE
+  }
+  return false
+}
+
+/// Coalesces redundant stack-slot `CopyBytes` in `function` using control flow from `graph`:
+/// eliminates same-block, cross-block, and multi-arm call/construction copies into destination
+/// slots or exclusive return buffers, bypasses single-read temporary copies, forwards read-only
+/// sub-slot copies to offset source addresses, and removes stack copies of immutable `.rodata`
+/// symbols. Returns `true` if `function` was modified.
+///
+/// # Errors
+/// Returns `OutOfMemoryError` if auxiliary workspace allocation fails.
+pub effect fn coalesceSlots(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if function.slotCount() == usize.ZERO || !hasCopyBytes(&function.*, graph) {
+    return false
+  }
   let mut escaped = run escapedSlots(&function.*, graph)
   let mut captured = run escapedExclusives(&function.*, graph)
   let mut coalesced = false
@@ -1105,8 +1131,11 @@ pub effect fn forward(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! Ou
   while round < 16 {
     let didLocal = run coalesceCopySlots(&mut function.*, graph, List<bool>.asSlice(&escaped), List<bool>.asSlice(&captured))
     let mut didAny = didLocal
-    if !didLocal {
+    if !didAny {
       didAny = run coalesceCrossBlockCopySlots(&mut function.*, graph, List<bool>.asSlice(&escaped), List<bool>.asSlice(&captured))
+    }
+    if !didAny {
+      didAny = run coalesceMultiArmCallSlots(&mut function.*, graph, List<bool>.asSlice(&escaped), List<bool>.asSlice(&captured))
     }
     if !didAny { break }
     coalesced = true
@@ -1116,6 +1145,17 @@ pub effect fn forward(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! Ou
   }
   let bypassed = run bypassTemporaryCopies(&mut function.*, List<bool>.asSlice(&escaped))
   let promotedRo = run promoteReadOnlyCopies(&mut function.*, List<bool>.asSlice(&escaped))
+  let forwardedSub = run forwardSubSlotReadOnlyCopies(&mut function.*, graph, List<bool>.asSlice(&escaped), List<bool>.asSlice(&captured))
+  return coalesced || bypassed || promotedRo || forwardedSub
+}
+
+/// Forwards stored and loaded values to the loads that read them again, removes stores of the
+/// value a place holds, then removes stores into slots that do not escape that nothing reads;
+/// answers whether it changed anything.
+pub effect fn forward(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let coalesced = run coalesceSlots(&mut function.*, graph)
+  let mut escaped = run escapedSlots(&function.*, graph)
+  let mut captured = run escapedExclusives(&function.*, graph)
   let valCount = function.valueCount()
   let emptyPlace = Place {form: BaseForm.Value, base: 0, offset: 0, known: false}
   let mut state = Forwarding {reads: List<Read>.make(), killedReads: List<usize>.make(), readFloor: usize.ZERO, held: List<Held>.make(), floor: usize.ZERO, killed: List<usize>.make(),
@@ -1123,7 +1163,7 @@ pub effect fn forward(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! Ou
     unmarkSlots: run List<bool>.makeWithCapacity(function.slotCount()), anyUnmark: false,
     substitution: List<u64>.make(), escaped: move escaped, captured: move captured,
     placeKnown: run List<bool>.makeWithCapacity(valCount), places: run List<Place>.makeWithCapacity(valCount),
-    bits: function.addressBits, changed: coalesced || bypassed || promotedRo}
+    bits: function.addressBits, changed: coalesced}
   run List<bool>.appendRepeated(&mut state.unmarkSlots, false, function.slotCount())
   run List<u64>.appendRepeated(&mut state.substitution, none(), valCount)
   run List<bool>.appendRepeated(&mut state.placeKnown, false, valCount)
@@ -1756,8 +1796,25 @@ fn noteSlotUse(
   return ()
 }
 
+fn isCallOperandNoCapture(function: &SsaFunction, instId: usize, opIdx: usize) -> bool {
+  let mask = function.callNoCaptureMask(instId)
+  if opIdx < 64 && u64.bitAnd(u64.shiftRight(mask, usize.toU64(opIdx)), 1) != 0 {
+    return true
+  }
+  return function.callArgAbi(instId, opIdx).sret
+}
+
+fn isCallOperandOutSlot(function: &SsaFunction, instId: usize, opIdx: usize) -> bool {
+  let mask = function.callOutSlotMask(instId)
+  if opIdx < 64 && u64.bitAnd(u64.shiftRight(mask, usize.toU64(opIdx)), 1) != 0 {
+    return true
+  }
+  return function.callArgAbi(instId, opIdx).sret
+}
+
 // Whether any escaping use of `targetSlot` can execute on a CFG path reaching `(block, upToPos)`
 // (inclusive of `upToPos` in `block`, including via loop back-edges back into `block`).
+// When `allowNoCapture` is true, non-capturing `Call` operands (`noCaptureMask` / `sret`) do not count.
 effect fn slotEscapesReaching(
   function: &SsaFunction,
   graph: &SsaGraph,
@@ -1765,6 +1822,7 @@ effect fn slotEscapesReaching(
   targetSlot: usize,
   block: usize,
   upToPos: usize,
+  allowNoCapture: bool,
 ) -> bool ! OutOfMemoryError ? &mut Allocator {
   let ownInsts = List<usize>.asSlice(&function.block(block).instructions)
   let mut i = usize.ZERO
@@ -1775,7 +1833,14 @@ effect fn slotEscapesReaching(
       let ops = function.operandsOf(id)
       let mut oi = usize.ZERO
       while oi < ops.length {
-        if slotOf(derived, ops[oi]) == targetSlot && !addressUse(inst.operation, oi) { return true }
+        if slotOf(derived, ops[oi]) == targetSlot && !addressUse(inst.operation, oi) {
+          if !allowNoCapture { return true }
+          if let Operation.Call {..} = inst.operation {
+            if !isCallOperandNoCapture(function, id, oi) { return true }
+          } else {
+            return true
+          }
+        }
         oi = oi + usize.ONE
       }
     }
@@ -1809,7 +1874,14 @@ effect fn slotEscapesReaching(
         let ops = function.operandsOf(id)
         let mut oi = usize.ZERO
         while oi < ops.length {
-          if slotOf(derived, ops[oi]) == targetSlot && !addressUse(inst.operation, oi) { return true }
+          if slotOf(derived, ops[oi]) == targetSlot && !addressUse(inst.operation, oi) {
+            if !allowNoCapture { return true }
+            if let Operation.Call {..} = inst.operation {
+              if !isCallOperandNoCapture(function, id, oi) { return true }
+            } else {
+              return true
+            }
+          }
           oi = oi + usize.ONE
         }
       }
@@ -2277,7 +2349,7 @@ effect fn coalesceCopySlots(
         if dst.offset > dstSlotSize || size > dstSlotSize - dst.offset { continue }
         dstIsSlot = true
         if escaped[dstSlot] {
-          dstEscapes = run slotEscapesReaching(&function.*, graph, &derived, dstSlot, b, pos)
+          dstEscapes = run slotEscapesReaching(&function.*, graph, &derived, dstSlot, b, pos, false)
         }
         if isCallSlot && dstEscapes { continue }
         // For generalized `init -> call -> copy` (`slotUses > 2`), avoid turning a small
@@ -2290,6 +2362,7 @@ effect fn coalesceCopySlots(
         dstEscapes = run exclusiveEscapesReaching(&function.*, graph, dst.base, b, pos)
         if isCallSlot {
           if !function.isReturnAddress(dst.base) || dstEscapes { continue }
+          if run retArgUsedOutsideCopy(&function.*, dst.base, srcSlot) { continue }
         }
       } else {
         continue
@@ -3086,6 +3159,8 @@ effect fn coalesceCrossBlockCopySlots(
     si = si + usize.ONE
   }
   let mut retUseBlocks = List<usize>.make()
+  let mut retOtherUse = false
+  let mut retCopySlot = usize.MAX
 
   let mut block = usize.ZERO
   while block < blockCount {
@@ -3119,6 +3194,7 @@ effect fn coalesceCrossBlockCopySlots(
                 List<bool>.set(&mut slotBadEscape, idxFrom, true)
               }
               if retArg != none() && isDerivedBool(&retDerived, ops[usize.ONE]) {
+                retOtherUse = true
                 let rLen = List<usize>.length(&retUseBlocks)
                 if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                   run List<usize>.append(&mut retUseBlocks, block)
@@ -3133,6 +3209,7 @@ effect fn coalesceCrossBlockCopySlots(
               List<bool>.set(&mut slotHasLoad, from, true)
             }
             if retArg != none() && isDerivedBool(&retDerived, ops[usize.ZERO]) {
+              retOtherUse = true
               let rLen = List<usize>.length(&retUseBlocks)
               if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                 run List<usize>.append(&mut retUseBlocks, block)
@@ -3150,6 +3227,7 @@ effect fn coalesceCrossBlockCopySlots(
               run noteCrossUse(addrFrom, block, at, &mut slotBlock, &mut slotFirst, &mut slotLast, &mut slotUseBlocks)
             }
             if retArg != none() && (isDerivedBool(&retDerived, ops[usize.ZERO]) || isDerivedBool(&retDerived, ops[usize.ONE])) {
+              retOtherUse = true
               let rLen = List<usize>.length(&retUseBlocks)
               if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                 run List<usize>.append(&mut retUseBlocks, block)
@@ -3162,13 +3240,14 @@ effect fn coalesceCrossBlockCopySlots(
               run noteCrossUse(from, block, at, &mut slotBlock, &mut slotFirst, &mut slotLast, &mut slotUseBlocks)
             }
             if retArg != none() && isDerivedBool(&retDerived, ops[usize.ZERO]) {
+              retOtherUse = true
               let rLen = List<usize>.length(&retUseBlocks)
               if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                 run List<usize>.append(&mut retUseBlocks, block)
               }
             }
           }
-          Operation.CopyBytes {..} => {
+          Operation.CopyBytes {size: cbSize, isVolatile: cbVolatile} => {
             let dFrom = slotOf(&derived, ops[usize.ZERO])
             if dFrom != usize.MAX {
               run noteCrossUse(dFrom, block, at, &mut slotBlock, &mut slotFirst, &mut slotLast, &mut slotUseBlocks)
@@ -3178,6 +3257,27 @@ effect fn coalesceCrossBlockCopySlots(
               run noteCrossUse(sFrom, block, at, &mut slotBlock, &mut slotFirst, &mut slotLast, &mut slotUseBlocks)
             }
             if retArg != none() && (isDerivedBool(&retDerived, ops[usize.ZERO]) || isDerivedBool(&retDerived, ops[usize.ONE])) {
+              if isDerivedBool(&retDerived, ops[usize.ONE]) || cbVolatile {
+                retOtherUse = true
+              } else {
+                let cd = placeOf(&function.*, ops[usize.ZERO], 0)
+                let cs = placeOf(&function.*, ops[usize.ONE], 0)
+                if cd.form == BaseForm.Exclusive && cd.base == retArg && cd.known && cd.offset == 0
+                  && cs.form == BaseForm.Slot && cs.known && cs.offset == 0 && cbSize > 0 {
+                  let csSlot = u64.toUsize(cs.base)
+                  if cbSize == function.slot(csSlot).size {
+                    if retCopySlot == usize.MAX {
+                      retCopySlot = csSlot
+                    } else if retCopySlot != csSlot {
+                      retOtherUse = true
+                    }
+                  } else {
+                    retOtherUse = true
+                  }
+                } else {
+                  retOtherUse = true
+                }
+              }
               let rLen = List<usize>.length(&retUseBlocks)
               if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                 run List<usize>.append(&mut retUseBlocks, block)
@@ -3204,6 +3304,7 @@ effect fn coalesceCrossBlockCopySlots(
                 }
               }
               if retArg != none() && isDerivedBool(&retDerived, ops[oi]) {
+                retOtherUse = true
                 let rLen = List<usize>.length(&retUseBlocks)
                 if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                   run List<usize>.append(&mut retUseBlocks, block)
@@ -3232,6 +3333,7 @@ effect fn coalesceCrossBlockCopySlots(
                 }
               }
               if retArg != none() && isDerivedBool(&retDerived, ops[oi]) {
+                retOtherUse = true
                 let rLen = List<usize>.length(&retUseBlocks)
                 if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                   run List<usize>.append(&mut retUseBlocks, block)
@@ -3249,6 +3351,7 @@ effect fn coalesceCrossBlockCopySlots(
                 List<bool>.set(&mut slotBadEscape, from, true)
               }
               if retArg != none() && isDerivedBool(&retDerived, ops[oi]) {
+                retOtherUse = true
                 let rLen = List<usize>.length(&retUseBlocks)
                 if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
                   run List<usize>.append(&mut retUseBlocks, block)
@@ -3271,6 +3374,7 @@ effect fn coalesceCrossBlockCopySlots(
         List<bool>.set(&mut slotReturned, from, true)
       }
       if retArg != none() && isDerivedBool(&retDerived, exitVals[ei]) {
+        retOtherUse = true
         let rLen = List<usize>.length(&retUseBlocks)
         if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
           run List<usize>.append(&mut retUseBlocks, block)
@@ -3290,6 +3394,7 @@ effect fn coalesceCrossBlockCopySlots(
           List<bool>.set(&mut slotBadEscape, from, true)
         }
         if retArg != none() && isDerivedBool(&retDerived, args[ai]) {
+          retOtherUse = true
           let rLen = List<usize>.length(&retUseBlocks)
           if rLen == usize.ZERO || List<usize>.get(&retUseBlocks, rLen - usize.ONE) != block {
             run List<usize>.append(&mut retUseBlocks, block)
@@ -3354,6 +3459,7 @@ effect fn coalesceCrossBlockCopySlots(
       } else if dst.form == BaseForm.Exclusive {
         if touchedExclusive || !dst.known || dst.offset != 0 { continue }
         if retArg == none() || dst.base != retArg { continue }
+        if retOtherUse || retCopySlot != srcSlot { continue }
         if !withinReach(&function.*, dst, size) { continue }
       } else {
         continue
@@ -3409,8 +3515,12 @@ effect fn coalesceCrossBlockCopySlots(
         if !inst.removed {
           if k > pos {
             if mayWriteOrClobber(inst.operation, inst.pure) {
-              if srcEndInB == usize.MAX { clobberBeforeSrcEnd = true }
-              clobberOrDstAfterPos = true
+              let disjointSubWrite = dstIsSlot && isSubSlot && !clobbers(inst.operation)
+                && instDisjointFromDstRange(&function.*, id, &derived, dstSlot, dst, size)
+              if !disjointSubWrite {
+                if srcEndInB == usize.MAX { clobberBeforeSrcEnd = true }
+                clobberOrDstAfterPos = true
+              }
             }
           }
           match inst.operation {
@@ -3505,8 +3615,14 @@ effect fn coalesceCrossBlockCopySlots(
         if !srcHasEndInB || clobberBeforeSrcEnd { continue }
       } else if !dstIsSlot && escaped[srcSlot] {
         let cleanEnd = srcHasEndInB && !clobberBeforeSrcEnd
-        let cleanRet = bFound.exit == Exit.Return && !clobberOrDstAfterPos
+        let safeEscape = !run slotEscapesReaching(&function.*, graph, &derived, srcSlot, b, pos, true)
+        let cleanRet = run cleanReturnForward(&function.*, b, pos, &retDerived, srcSlot, &derived, safeEscape, &mut visited, &mut work)
         if !cleanEnd && !cleanRet { continue }
+        if !cleanEnd {
+          if !(run isFailureOrNonReturnForColdEscapes(&function.*, b, pos, srcSlot, &derived, srcBlocks, &mut visited, &mut work)) {
+            continue
+          }
+        }
       }
 
       let dstBlocks = if dstIsSlot {
@@ -4015,7 +4131,8 @@ effect fn bypassTemporaryCopies(function: &mut SsaFunction, escaped: &[bool]) ->
         let source = placeOf(&function.*, original, 0)
         if let Operation.CopyBytes {size: wrote, isVolatile: priorVolatile} = function.instruction(prior).operation {
           if !priorVolatile && size == wrote && via.form == BaseForm.Slot && via.known && via.base == from.base && via.offset == from.offset
-            && !mayAlias(from, size, source, size, escaped, &[], function.addressBits) && !mayAlias(from, size, to, size, escaped, &[], function.addressBits) {
+            && !mayAlias(from, size, source, size, escaped, &[], function.addressBits) && !mayAlias(from, size, to, size, escaped, &[], function.addressBits)
+            && (!function.instruction(id).nonOverlapping || !mayAlias(to, size, source, size, escaped, &[], function.addressBits)) {
             function.setOperand(id, usize.ONE, original)
             function.remove(prior)
             if priorEndSlot != usize.MAX {
@@ -4195,6 +4312,1667 @@ effect fn promoteReadOnlyCopies(function: &mut SsaFunction, escaped: &[bool]) ->
     block = block + usize.ONE
   }
   function.substitute(&mut substitution)
+  function.sweep()
+  return true
+}
+
+effect fn retArgUsedOutsideCopy(function: &SsaFunction, retArg: u64, srcSlot: usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let valueCount = function.valueCount()
+  let mut retDerived = run List<bool>.makeWithCapacity(valueCount)
+  run List<bool>.appendRepeated(&mut retDerived, false, valueCount)
+  let rIdx = u64.toUsize(retArg)
+  if rIdx >= valueCount { return true }
+  List<bool>.set(&mut retDerived, rIdx, true)
+  let srcSize = function.slot(srcSlot).size
+  let graph = run SsaGraph.of(function)
+  let sequence = graph.reversePostorder()
+  let mut step = usize.ZERO
+  while step < sequence.length {
+    let listed = List<usize>.asSlice(&function.block(sequence[step]).instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.Offset {..} => {
+            if isDerivedBool(&retDerived, function.operandsOf(id)[usize.ZERO]) {
+              List<bool>.set(&mut retDerived, u64.toUsize(inst.result), true)
+            }
+          }
+          Operation.Index => {
+            if isDerivedBool(&retDerived, function.operandsOf(id)[usize.ZERO]) {
+              List<bool>.set(&mut retDerived, u64.toUsize(inst.result), true)
+            }
+          }
+          _ => {}
+        }
+      }
+      at = at + usize.ONE
+    }
+    step = step + usize.ONE
+  }
+  step = usize.ZERO
+  while step < sequence.length {
+    let found = function.block(sequence[step])
+    let listed = List<usize>.asSlice(&found.instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        let ops = function.operandsOf(id)
+        match inst.operation {
+          Operation.SlotAddress {..} => {}
+          Operation.Offset {..} => {}
+          Operation.SlotStart {..} => {}
+          Operation.SlotEnd {..} => {}
+          Operation.Index => {
+            if ops.length >= 2 && isDerivedBool(&retDerived, ops[usize.ONE]) { return true }
+          }
+          Operation.CopyBytes {size, isVolatile} => {
+            if isDerivedBool(&retDerived, ops[usize.ONE]) { return true }
+            if isDerivedBool(&retDerived, ops[usize.ZERO]) {
+              if isVolatile || size != srcSize { return true }
+              let cd = placeOf(function, ops[usize.ZERO], 0)
+              let cs = placeOf(function, ops[usize.ONE], 0)
+              if cd.form != BaseForm.Exclusive || cd.base != retArg || !cd.known || cd.offset != 0 { return true }
+              if cs.form != BaseForm.Slot || !cs.known || cs.offset != 0 || u64.toUsize(cs.base) != srcSlot { return true }
+            }
+          }
+          _ => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              if isDerivedBool(&retDerived, ops[oi]) { return true }
+              oi = oi + usize.ONE
+            }
+          }
+        }
+      }
+      at = at + usize.ONE
+    }
+    if isDerivedBool(&retDerived, found.value) || isDerivedBool(&retDerived, found.secondValue)
+      || isDerivedBool(&retDerived, found.thirdValue) || isDerivedBool(&retDerived, found.fourthValue) {
+      return true
+    }
+    let edges = List<Edge>.asSlice(&found.edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let args = List<u64>.asSlice(&edges[ei].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        if isDerivedBool(&retDerived, args[ai]) { return true }
+        ai = ai + usize.ONE
+      }
+      ei = ei + usize.ONE
+    }
+    step = step + usize.ONE
+  }
+  return false
+}
+
+fn blockInstCleanForReturn(
+  function: &SsaFunction,
+  block: usize,
+  startIdx: usize,
+  retDerived: &List<bool>,
+  srcSlot: usize,
+  derived: &List<usize>,
+  allowClobberAfter: bool,
+) -> bool {
+  let found = function.block(block)
+  let listed = List<usize>.asSlice(&found.instructions)
+  let mut k = startIdx
+  while k < listed.length {
+    let id = listed[k]
+    let inst = function.instruction(id)
+    if !inst.removed {
+      if !allowClobberAfter && mayWriteOrClobber(inst.operation, inst.pure) { return false }
+      match inst.operation {
+        Operation.SlotAddress {..} => {}
+        Operation.Offset {..} => {}
+        Operation.SlotStart {..} => {}
+        Operation.SlotEnd {..} => {}
+        Operation.Index => {
+          let ops = function.operandsOf(id)
+          if ops.length >= 2 {
+            if slotOf(derived, ops[usize.ONE]) == srcSlot || isDerivedBool(retDerived, ops[usize.ONE]) { return false }
+          }
+        }
+        _ => {
+          let ops = function.operandsOf(id)
+          let mut oi = usize.ZERO
+          while oi < ops.length {
+            if slotOf(derived, ops[oi]) == srcSlot || isDerivedBool(retDerived, ops[oi]) { return false }
+            oi = oi + usize.ONE
+          }
+        }
+      }
+    }
+    k = k + usize.ONE
+  }
+  if slotOf(derived, found.value) == srcSlot || slotOf(derived, found.secondValue) == srcSlot
+    || slotOf(derived, found.thirdValue) == srcSlot || slotOf(derived, found.fourthValue) == srcSlot {
+    return false
+  }
+  if isDerivedBool(retDerived, found.value) || isDerivedBool(retDerived, found.secondValue)
+    || isDerivedBool(retDerived, found.thirdValue) || isDerivedBool(retDerived, found.fourthValue) {
+    return false
+  }
+  let edges = List<Edge>.asSlice(&found.edges)
+  let mut ei = usize.ZERO
+  while ei < edges.length {
+    let args = List<u64>.asSlice(&edges[ei].arguments)
+    let mut ai = usize.ZERO
+    while ai < args.length {
+      if slotOf(derived, args[ai]) == srcSlot || isDerivedBool(retDerived, args[ai]) { return false }
+      ai = ai + usize.ONE
+    }
+    ei = ei + usize.ONE
+  }
+  return true
+}
+
+effect fn cleanReturnForward(
+  function: &SsaFunction,
+  startBlock: usize,
+  startPos: usize,
+  retDerived: &List<bool>,
+  srcSlot: usize,
+  derived: &List<usize>,
+  allowClobberAfter: bool,
+  visited: &mut List<bool>,
+  work: &mut List<usize>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if !blockInstCleanForReturn(function, startBlock, startPos + usize.ONE, retDerived, srcSlot, derived, allowClobberAfter) {
+    return false
+  }
+  let bExit = function.block(startBlock).exit
+  if bExit == Exit.Return || bExit == Exit.Trap || bExit == Exit.Unreachable { return true }
+  if bExit == Exit.Open { return false }
+  let blockCount = function.blockCount()
+  let mut touchedBlocks = List<usize>.make()
+  List<usize>.truncate(&mut work.*, usize.ZERO)
+  let edges0 = List<Edge>.asSlice(&function.block(startBlock).edges)
+  let mut e0 = usize.ZERO
+  while e0 < edges0.length {
+    let succ = edges0[e0].block
+    e0 = e0 + usize.ONE
+    if succ == startBlock {
+      run clearVisited(&mut visited.*, &touchedBlocks)
+      return false
+    }
+    if succ < blockCount && !List<bool>.get(&visited.*, succ) {
+      List<bool>.set(&mut visited.*, succ, true)
+      run List<usize>.append(&mut touchedBlocks, succ)
+      run List<usize>.append(&mut work.*, succ)
+    }
+  }
+  let mut ok = true
+  while ok && List<usize>.length(&work.*) > usize.ZERO {
+    let top = List<usize>.length(&work.*) - usize.ONE
+    let u = List<usize>.get(&work.*, top)
+    List<usize>.truncate(&mut work.*, top)
+    if !blockInstCleanForReturn(function, u, usize.ZERO, retDerived, srcSlot, derived, allowClobberAfter) {
+      ok = false
+      break
+    }
+    let uExit = function.block(u).exit
+    if uExit == Exit.Return || uExit == Exit.Trap || uExit == Exit.Unreachable { continue }
+    if uExit == Exit.Open {
+      ok = false
+      break
+    }
+    let uEdges = List<Edge>.asSlice(&function.block(u).edges)
+    let mut ei = usize.ZERO
+    while ei < uEdges.length {
+      let succ = uEdges[ei].block
+      ei = ei + usize.ONE
+      if succ == startBlock {
+        ok = false
+        break
+      }
+      if succ < blockCount && !List<bool>.get(&visited.*, succ) {
+        List<bool>.set(&mut visited.*, succ, true)
+        run List<usize>.append(&mut touchedBlocks, succ)
+        run List<usize>.append(&mut work.*, succ)
+      }
+    }
+  }
+  run clearVisited(&mut visited.*, &touchedBlocks)
+  return ok
+}
+
+effect fn isFailureOrNonReturnForColdEscapes(
+  function: &SsaFunction,
+  copyBlock: usize,
+  copyPos: usize,
+  srcSlot: usize,
+  derived: &List<usize>,
+  srcBlocks: &[usize],
+  visited: &mut List<bool>,
+  work: &mut List<usize>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let blockCount = function.blockCount()
+  let mut touchedBlocks = List<usize>.make()
+  List<usize>.truncate(&mut work.*, usize.ZERO)
+  let mut si = usize.ZERO
+  while si < srcBlocks.length {
+    let sb = srcBlocks[si]
+    si = si + usize.ONE
+    let listed = List<usize>.asSlice(&function.block(sb).instructions)
+    let limit = if sb == copyBlock { copyPos } else { listed.length }
+    let mut hasRawEscape = false
+    let mut at = usize.ZERO
+    while at < limit && !hasRawEscape {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        let ops = function.operandsOf(id)
+        let mut oi = usize.ZERO
+        while oi < ops.length {
+          if slotOf(derived, ops[oi]) == srcSlot && !addressUse(inst.operation, oi) {
+            if let Operation.Call {..} = inst.operation {
+              if !isCallOperandNoCapture(function, id, oi) { hasRawEscape = true break }
+            } else {
+              hasRawEscape = true
+              break
+            }
+          }
+          oi = oi + usize.ONE
+        }
+      }
+      at = at + usize.ONE
+    }
+    if hasRawEscape && sb < blockCount && !List<bool>.get(&visited.*, sb) {
+      List<bool>.set(&mut visited.*, sb, true)
+      run List<usize>.append(&mut touchedBlocks, sb)
+      run List<usize>.append(&mut work.*, sb)
+    }
+  }
+  let mut ok = true
+  while ok && List<usize>.length(&work.*) > usize.ZERO {
+    let top = List<usize>.length(&work.*) - usize.ONE
+    let u = List<usize>.get(&work.*, top)
+    List<usize>.truncate(&mut work.*, top)
+    let found = function.block(u)
+    if found.exit == Exit.Trap || found.exit == Exit.Unreachable { continue }
+    if found.exit == Exit.Return {
+      if found.value == none() || !function.isBits(found.value) || function.constantOf(found.value).low == 0 {
+        ok = false
+        break
+      }
+      continue
+    }
+    if found.exit == Exit.Open {
+      ok = false
+      break
+    }
+    let edges = List<Edge>.asSlice(&found.edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let succ = edges[ei].block
+      ei = ei + usize.ONE
+      if succ < blockCount && !List<bool>.get(&visited.*, succ) {
+        List<bool>.set(&mut visited.*, succ, true)
+        run List<usize>.append(&mut touchedBlocks, succ)
+        run List<usize>.append(&mut work.*, succ)
+      }
+    }
+  }
+  run clearVisited(&mut visited.*, &touchedBlocks)
+  return ok
+}
+
+struct MultiArmCopy {
+  copyId: usize,
+  block: usize,
+  pos: usize,
+  srcSlot: usize,
+  dstSlot: usize,
+  size: u64,
+}
+
+impl Copy for MultiArmCopy {}
+
+fn listContainsUsize(slice: &[usize], value: usize) -> bool {
+  let mut i = usize.ZERO
+  while i < slice.length {
+    if slice[i] == value { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn slotStartsCoverMultiUses(
+  function: &SsaFunction,
+  derived: &List<usize>,
+  targetSlot: usize,
+  copyBlock: usize,
+  useBlocks: &[usize],
+) -> bool {
+  let mut bi = usize.ZERO
+  while bi < useBlocks.length {
+    let u = useBlocks[bi]
+    bi = bi + usize.ONE
+    if u == copyBlock { continue }
+    let listed = List<usize>.asSlice(&function.block(u).instructions)
+    let mut sawStart = false
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        if let Operation.SlotStart {slot} = inst.operation {
+          if slot == targetSlot { sawStart = true break }
+        } else if instMentionsSlot(function, id, derived, targetSlot) {
+          return false
+        }
+      }
+      at = at + usize.ONE
+    }
+    if !sawStart { return false }
+  }
+  return true
+}
+
+fn allCallsNoCapture(
+  function: &SsaFunction,
+  derived: &List<usize>,
+  targetSlot: usize,
+  useBlocks: &[usize],
+) -> bool {
+  let mut bi = usize.ZERO
+  while bi < useBlocks.length {
+    let u = useBlocks[bi]
+    bi = bi + usize.ONE
+    let listed = List<usize>.asSlice(&function.block(u).instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.Call {..} => {
+            let ops = function.operandsOf(id)
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              if slotOf(derived, ops[oi]) == targetSlot && !isCallOperandNoCapture(function, id, oi) {
+                return false
+              }
+              oi = oi + usize.ONE
+            }
+          }
+          Operation.CallIndirect {..} => {
+            let ops = function.operandsOf(id)
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              if slotOf(derived, ops[oi]) == targetSlot { return false }
+              oi = oi + usize.ONE
+            }
+          }
+          _ => {}
+        }
+      }
+      at = at + usize.ONE
+    }
+  }
+  return true
+}
+
+// Coalesces multi-arm `CopyBytes(dstSlot, srcSlot_i, size)` across 1+ blocks into `dstSlot`, where
+// each `srcSlot_i` is written in its own arm (e.g. a `noCapture` `sret` `Call` or local stores)
+// and dead after its copy, `dstSlot` has no reads, non-copy writes, or escapes before the copies,
+// and no two distinct `srcSlot_i` have overlapping live ranges.
+effect fn coalesceMultiArmCallSlots(
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  escaped: &[bool],
+  captured: &[bool],
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let _unusedCaptured = captured
+  let slotCount = function.slotCount()
+  let blockCount = function.blockCount()
+  if slotCount == usize.ZERO || blockCount == usize.ZERO || function.hasReturnsTwice() { return false }
+  let valueCount = function.valueCount()
+  let mut derived = run List<usize>.makeWithCapacity(valueCount)
+  run List<usize>.appendRepeated(&mut derived, usize.MAX, valueCount)
+  let mut hasWholeCopy = false
+  let mut globalEscapes = false
+  let sequence = graph.reversePostorder()
+  let mut step = usize.ZERO
+  while step < sequence.length {
+    let listed = List<usize>.asSlice(&function.block(sequence[step]).instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.SlotAddress {slot} => { List<usize>.set(&mut derived, u64.toUsize(inst.result), slot) }
+          Operation.Offset {..} => {
+            let from = slotOf(&derived, function.operandsOf(id)[usize.ZERO])
+            List<usize>.set(&mut derived, u64.toUsize(inst.result), from)
+          }
+          Operation.Index => {
+            let from = slotOf(&derived, function.operandsOf(id)[usize.ZERO])
+            List<usize>.set(&mut derived, u64.toUsize(inst.result), from)
+          }
+          Operation.CopyBytes {size, isVolatile} => {
+            if !isVolatile && size > 0 {
+              let ops = function.operandsOf(id)
+              let dst = placeOf(&function.*, ops[usize.ZERO], 0)
+              let src = placeOf(&function.*, ops[usize.ONE], 0)
+              if dst.form == BaseForm.Slot && dst.known && dst.offset == 0
+                && src.form == BaseForm.Slot && src.known && src.offset == 0 {
+                let dSlot = u64.toUsize(dst.base)
+                let sSlot = u64.toUsize(src.base)
+                if dSlot != sSlot && size == function.slot(dSlot).size && size == function.slot(sSlot).size {
+                  hasWholeCopy = true
+                }
+              }
+            }
+          }
+          Operation.FrameAddress => { globalEscapes = true }
+          Operation.WasmGlobalGet {index} => { if index == usize.ZERO { globalEscapes = true } }
+          _ => {}
+        }
+      }
+      at = at + usize.ONE
+    }
+    step = step + usize.ONE
+  }
+  if !hasWholeCopy || globalEscapes { return false }
+
+  let multi = usize.MAX - usize.ONE
+  let mut candidates = List<MultiArmCopy>.make()
+  let mut copyLists = run List<List<usize>>.makeWithCapacity(slotCount)
+  let mut otherUseBlocks = run List<List<usize>>.makeWithCapacity(slotCount)
+  let mut slotBadEscape = run List<bool>.makeWithCapacity(slotCount)
+  let mut slotReturned = run List<bool>.makeWithCapacity(slotCount)
+  let mut slotCallCount = run List<usize>.makeWithCapacity(slotCount)
+  let mut slotStartBlock = run List<usize>.makeWithCapacity(slotCount)
+  let mut slotStartPos = run List<usize>.makeWithCapacity(slotCount)
+  let mut slotHasStart = run List<bool>.makeWithCapacity(slotCount)
+  let mut slotHasEnd = run List<bool>.makeWithCapacity(slotCount)
+  let mut slotHasLoad = run List<bool>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut slotBadEscape, false, slotCount)
+  run List<bool>.appendRepeated(&mut slotReturned, false, slotCount)
+  run List<usize>.appendRepeated(&mut slotCallCount, usize.ZERO, slotCount)
+  run List<usize>.appendRepeated(&mut slotStartBlock, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut slotStartPos, usize.MAX, slotCount)
+  run List<bool>.appendRepeated(&mut slotHasStart, false, slotCount)
+  run List<bool>.appendRepeated(&mut slotHasEnd, false, slotCount)
+  run List<bool>.appendRepeated(&mut slotHasLoad, false, slotCount)
+  let mut si = usize.ZERO
+  while si < slotCount {
+    run List<List<usize>>.append(&mut copyLists, List<usize>.make())
+    run List<List<usize>>.append(&mut otherUseBlocks, List<usize>.make())
+    si = si + usize.ONE
+  }
+
+  step = usize.ZERO
+  while step < sequence.length {
+    let block = sequence[step]
+    step = step + usize.ONE
+    let found = function.block(block)
+    let listed = List<usize>.asSlice(&found.instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        let ops = function.operandsOf(id)
+        match inst.operation {
+          Operation.SlotAddress {..} => {}
+          Operation.Offset {..} => {}
+          Operation.SlotStart {slot} => {
+            List<bool>.set(&mut slotHasStart, slot, true)
+            let prev = List<usize>.get(&slotStartBlock, slot)
+            if prev == usize.MAX {
+              List<usize>.set(&mut slotStartBlock, slot, block)
+              List<usize>.set(&mut slotStartPos, slot, at)
+            } else if prev != block {
+              List<usize>.set(&mut slotStartBlock, slot, multi)
+            }
+          }
+          Operation.SlotEnd {slot} => { List<bool>.set(&mut slotHasEnd, slot, true) }
+          Operation.Index => {
+            if ops.length >= 2 {
+              let idxFrom = slotOf(&derived, ops[usize.ONE])
+              if idxFrom != usize.MAX {
+                let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[idxFrom]), block) {
+                  run List<usize>.append(&mut lists[idxFrom], block)
+                }
+                List<bool>.set(&mut slotBadEscape, idxFrom, true)
+              }
+            }
+          }
+          Operation.Load {..} => {
+            let from = slotOf(&derived, ops[usize.ZERO])
+            if from != usize.MAX {
+              let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+              if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                run List<usize>.append(&mut lists[from], block)
+              }
+              List<bool>.set(&mut slotHasLoad, from, true)
+            }
+          }
+          Operation.Store {..} => {
+            let valFrom = slotOf(&derived, ops[usize.ZERO])
+            if valFrom != usize.MAX {
+              let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+              if !listContainsUsize(List<usize>.asSlice(&lists[valFrom]), block) {
+                run List<usize>.append(&mut lists[valFrom], block)
+              }
+              List<bool>.set(&mut slotBadEscape, valFrom, true)
+            }
+            let addrFrom = slotOf(&derived, ops[usize.ONE])
+            if addrFrom != usize.MAX {
+              let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+              if !listContainsUsize(List<usize>.asSlice(&lists[addrFrom]), block) {
+                run List<usize>.append(&mut lists[addrFrom], block)
+              }
+            }
+          }
+          Operation.Fill {..} => {
+            let from = slotOf(&derived, ops[usize.ZERO])
+            if from != usize.MAX {
+              let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+              if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                run List<usize>.append(&mut lists[from], block)
+              }
+            }
+          }
+          Operation.CopyBytes {size, isVolatile} => {
+            let mut isCand = false
+            if !isVolatile && size > 0 {
+              let dst = placeOf(&function.*, ops[usize.ZERO], 0)
+              let src = placeOf(&function.*, ops[usize.ONE], 0)
+              if dst.form == BaseForm.Slot && dst.known && dst.offset == 0
+                && src.form == BaseForm.Slot && src.known && src.offset == 0 {
+                let dSlot = u64.toUsize(dst.base)
+                let sSlot = u64.toUsize(src.base)
+                if dSlot != sSlot && size == function.slot(dSlot).size && size == function.slot(sSlot).size {
+                  let cIdx = List<MultiArmCopy>.length(&candidates)
+                  run List<MultiArmCopy>.append(&mut candidates, MultiArmCopy {
+                    copyId: id, block: block, pos: at, srcSlot: sSlot, dstSlot: dSlot, size: size,
+                  })
+                  run List<usize>.append(&mut List<List<usize>>.asMutSlice(&mut copyLists)[dSlot], cIdx)
+                  let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                  if !listContainsUsize(List<usize>.asSlice(&lists[sSlot]), block) {
+                    run List<usize>.append(&mut lists[sSlot], block)
+                  }
+                  isCand = true
+                }
+              }
+            }
+            if !isCand {
+              let dFrom = slotOf(&derived, ops[usize.ZERO])
+              if dFrom != usize.MAX {
+                let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[dFrom]), block) {
+                  run List<usize>.append(&mut lists[dFrom], block)
+                }
+              }
+              let sFrom = slotOf(&derived, ops[usize.ONE])
+              if sFrom != usize.MAX {
+                let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[sFrom]), block) {
+                  run List<usize>.append(&mut lists[sFrom], block)
+                }
+              }
+            }
+          }
+          Operation.Call {..} => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let from = slotOf(&derived, ops[oi])
+              if from != usize.MAX {
+                let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                  run List<usize>.append(&mut lists[from], block)
+                }
+                let p = placeOf(&function.*, ops[oi], 0)
+                if p.form == BaseForm.Slot && p.known && p.offset == 0 {
+                  let prevCalls = List<usize>.get(&slotCallCount, from)
+                  List<usize>.set(&mut slotCallCount, from, prevCalls + usize.ONE)
+                } else {
+                  List<bool>.set(&mut slotBadEscape, from, true)
+                }
+              }
+              oi = oi + usize.ONE
+            }
+          }
+          Operation.CallIndirect {..} => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let from = slotOf(&derived, ops[oi])
+              if from != usize.MAX {
+                let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                  run List<usize>.append(&mut lists[from], block)
+                }
+                let p = placeOf(&function.*, ops[oi], 0)
+                if oi != usize.ZERO && p.form == BaseForm.Slot && p.known && p.offset == 0 {
+                  let prevCalls = List<usize>.get(&slotCallCount, from)
+                  List<usize>.set(&mut slotCallCount, from, prevCalls + usize.ONE)
+                } else {
+                  List<bool>.set(&mut slotBadEscape, from, true)
+                }
+              }
+              oi = oi + usize.ONE
+            }
+          }
+          _ => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let from = slotOf(&derived, ops[oi])
+              if from != usize.MAX {
+                let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                  run List<usize>.append(&mut lists[from], block)
+                }
+                List<bool>.set(&mut slotBadEscape, from, true)
+              }
+              oi = oi + usize.ONE
+            }
+          }
+        }
+      }
+      at = at + usize.ONE
+    }
+    let exitVals = [found.value, found.secondValue, found.thirdValue, found.fourthValue]
+    let mut ei = usize.ZERO
+    while ei < 4 {
+      let from = slotOf(&derived, exitVals[ei])
+      if from != usize.MAX {
+        let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+        if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+          run List<usize>.append(&mut lists[from], block)
+        }
+        List<bool>.set(&mut slotBadEscape, from, true)
+        List<bool>.set(&mut slotReturned, from, true)
+      }
+      ei = ei + usize.ONE
+    }
+    let edges = List<Edge>.asSlice(&found.edges)
+    let mut edge = usize.ZERO
+    while edge < edges.length {
+      let args = List<u64>.asSlice(&edges[edge].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        let from = slotOf(&derived, args[ai])
+        if from != usize.MAX {
+          let lists = List<List<usize>>.asMutSlice(&mut otherUseBlocks)
+          if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+            run List<usize>.append(&mut lists[from], block)
+          }
+          List<bool>.set(&mut slotBadEscape, from, true)
+        }
+        ai = ai + usize.ONE
+      }
+      edge = edge + usize.ONE
+    }
+  }
+
+  let candSlice = List<MultiArmCopy>.asSlice(&candidates)
+  if candSlice.length == usize.ZERO { return false }
+
+  let mut touched = run List<bool>.makeWithCapacity(slotCount)
+  let mut slotTarget = run List<usize>.makeWithCapacity(slotCount)
+  let mut dstClearStarts = run List<bool>.makeWithCapacity(slotCount)
+  let mut dstMoveStarts = run List<bool>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut touched, false, slotCount)
+  run List<usize>.appendRepeated(&mut slotTarget, usize.MAX, slotCount)
+  run List<bool>.appendRepeated(&mut dstClearStarts, false, slotCount)
+  run List<bool>.appendRepeated(&mut dstMoveStarts, false, slotCount)
+
+  let mut isCopyBlock = run List<bool>.makeWithCapacity(blockCount)
+  let mut copyPosOfBlock = run List<usize>.makeWithCapacity(blockCount)
+  let mut dstAnyMarks = run List<bool>.makeWithCapacity(blockCount)
+  let mut srcMarksA = run List<bool>.makeWithCapacity(blockCount)
+  let mut srcMarksB = run List<bool>.makeWithCapacity(blockCount)
+  let mut visited = run List<bool>.makeWithCapacity(blockCount)
+  run List<bool>.appendRepeated(&mut isCopyBlock, false, blockCount)
+  run List<usize>.appendRepeated(&mut copyPosOfBlock, usize.MAX, blockCount)
+  run List<bool>.appendRepeated(&mut dstAnyMarks, false, blockCount)
+  run List<bool>.appendRepeated(&mut srcMarksA, false, blockCount)
+  run List<bool>.appendRepeated(&mut srcMarksB, false, blockCount)
+  run List<bool>.appendRepeated(&mut visited, false, blockCount)
+  let mut work = List<usize>.make()
+  let mut removedCopies = List<usize>.make()
+  let mut anyPlan = false
+
+  let mut dstSlot = usize.ZERO
+  while dstSlot < slotCount {
+    let copyIdxs = List<usize>.asSlice(&List<List<usize>>.asSlice(&copyLists)[dstSlot])
+    if copyIdxs.length == usize.ZERO || List<bool>.get(&touched, dstSlot) {
+      dstSlot = dstSlot + usize.ONE
+      continue
+    }
+    let mut ok = true
+    let mut ci = usize.ZERO
+    while ci < copyIdxs.length {
+      let mc = candSlice[copyIdxs[ci]]
+      if List<bool>.get(&touched, mc.srcSlot) || List<bool>.get(&isCopyBlock, mc.block) {
+        ok = false
+        break
+      }
+      // Avoid merging a small non-escaping slot into an escaped destination (let SROA expand it),
+      // or turning a small non-escaping destination with loads into an escaped slot.
+      if escaped[dstSlot] && !escaped[mc.srcSlot] && mc.size <= 112 {
+        ok = false
+        break
+      }
+      if !escaped[dstSlot] && escaped[mc.srcSlot] && mc.size <= 112 && List<bool>.get(&slotHasLoad, dstSlot) {
+        ok = false
+        break
+      }
+      List<bool>.set(&mut isCopyBlock, mc.block, true)
+      List<usize>.set(&mut copyPosOfBlock, mc.block, mc.pos)
+      ci = ci + usize.ONE
+    }
+
+    let dstUses = List<usize>.asSlice(&List<List<usize>>.asSlice(&otherUseBlocks)[dstSlot])
+    if ok {
+      let mut ui = usize.ZERO
+      while ui < dstUses.length {
+        let u = dstUses[ui]
+        ui = ui + usize.ONE
+        if List<bool>.get(&isCopyBlock, u) {
+          let cPos = List<usize>.get(&copyPosOfBlock, u)
+          let uListed = List<usize>.asSlice(&function.block(u).instructions)
+          let mut k = usize.ZERO
+          while k <= cPos && k < uListed.length {
+            let id = uListed[k]
+            let inst = function.instruction(id)
+            if !inst.removed {
+              if let Operation.SlotEnd {slot} = inst.operation {
+                if slot == dstSlot { ok = false break }
+              } else if k < cPos && instMentionsSlot(&function.*, id, &derived, dstSlot) {
+                ok = false
+                break
+              }
+            }
+            k = k + usize.ONE
+          }
+          if !ok { break }
+        }
+        List<bool>.set(&mut dstAnyMarks, u, true)
+      }
+    }
+
+    if ok {
+      ci = usize.ZERO
+      while ci < copyIdxs.length {
+        let mc = candSlice[copyIdxs[ci]]
+        if run reachesMarkedBackward(graph, mc.block, &dstAnyMarks, &mut visited, &mut work) {
+          ok = false
+          break
+        }
+        ci = ci + usize.ONE
+      }
+    }
+
+    if ok {
+      ci = usize.ZERO
+      while ci < copyIdxs.length {
+        let mc = candSlice[copyIdxs[ci]]
+        let sSlot = mc.srcSlot
+        let b = mc.block
+        let pos = mc.pos
+        let bFound = function.block(b)
+        let bListed = List<usize>.asSlice(&bFound.instructions)
+        let mut srcEndInB = usize.MAX
+        let mut clobberBeforeSrcEnd = false
+        let mut k = pos + usize.ONE
+        while k < bListed.length {
+          let id = bListed[k]
+          let inst = function.instruction(id)
+          if !inst.removed {
+            if mayWriteOrClobber(inst.operation, inst.pure) && srcEndInB == usize.MAX {
+              clobberBeforeSrcEnd = true
+            }
+            if let Operation.SlotEnd {slot} = inst.operation {
+              if slot == sSlot && srcEndInB == usize.MAX { srcEndInB = k }
+            } else if instMentionsSlot(&function.*, id, &derived, sSlot) {
+              ok = false
+              break
+            }
+          }
+          k = k + usize.ONE
+        }
+        if !ok { break }
+        if blockExitsMentionSlot(&function.*, b, &derived, sSlot) { ok = false break }
+
+        let srcBlocks = List<usize>.asSlice(&List<List<usize>>.asSlice(&otherUseBlocks)[sSlot])
+        if escaped[sSlot] {
+          if List<bool>.get(&slotBadEscape, sSlot) || List<bool>.get(&slotReturned, sSlot) { ok = false break }
+          if List<usize>.get(&slotCallCount, sSlot) == usize.ZERO { ok = false break }
+          let mut hasBracketed = false
+          if srcEndInB != usize.MAX && !clobberBeforeSrcEnd {
+            let sb = List<usize>.get(&slotStartBlock, sSlot)
+            let sbPos = List<usize>.get(&slotStartPos, sSlot)
+            if sb != multi {
+              hasBracketed = slotStartDominatesUses(&function.*, graph, &derived, sSlot, sb, sbPos, srcBlocks)
+            } else {
+              hasBracketed = slotStartsCoverMultiUses(&function.*, &derived, sSlot, b, srcBlocks)
+            }
+          }
+          if !hasBracketed && !allCallsNoCapture(&function.*, &derived, sSlot, srcBlocks) {
+            ok = false
+            break
+          }
+        } else if escaped[dstSlot] && List<bool>.get(&slotHasLoad, sSlot) {
+          if !(run allBlocksReach(graph, b, srcBlocks, &mut visited, &mut work)) { ok = false break }
+        }
+
+        let mut mi = usize.ZERO
+        while mi < srcBlocks.length { List<bool>.set(&mut srcMarksA, srcBlocks[mi], true) mi = mi + usize.ONE }
+        if run reachesMarkedForward(&function.*, b, &srcMarksA, true, &mut visited, &mut work) {
+          ok = false
+        }
+        if ok {
+          let mut bi = usize.ZERO
+          while bi < srcBlocks.length {
+            let sBlk = srcBlocks[bi]
+            bi = bi + usize.ONE
+            if sBlk != b && List<bool>.get(&dstAnyMarks, sBlk) { ok = false break }
+            if run reachesMarkedBackward(graph, sBlk, &dstAnyMarks, &mut visited, &mut work) { ok = false break }
+          }
+        }
+        if ok {
+          if run srcReachesDstBypassingB(&function.*, b, srcBlocks, &dstAnyMarks, &mut visited, &mut work) {
+            ok = false
+          }
+        }
+        mi = usize.ZERO
+        while mi < srcBlocks.length { List<bool>.set(&mut srcMarksA, srcBlocks[mi], false) mi = mi + usize.ONE }
+        if !ok { break }
+        ci = ci + usize.ONE
+      }
+    }
+
+    if ok && copyIdxs.length >= 2 {
+      let mut i = usize.ZERO
+      while i < copyIdxs.length && ok {
+        let mcI = candSlice[copyIdxs[i]]
+        let sBlocksI = List<usize>.asSlice(&List<List<usize>>.asSlice(&otherUseBlocks)[mcI.srcSlot])
+        let mut mi = usize.ZERO
+        while mi < sBlocksI.length { List<bool>.set(&mut srcMarksA, sBlocksI[mi], true) mi = mi + usize.ONE }
+        let mut j = i + usize.ONE
+        while j < copyIdxs.length && ok {
+          let mcJ = candSlice[copyIdxs[j]]
+          if mcI.srcSlot != mcJ.srcSlot {
+            let sBlocksJ = List<usize>.asSlice(&List<List<usize>>.asSlice(&otherUseBlocks)[mcJ.srcSlot])
+            let mut mj = usize.ZERO
+            while mj < sBlocksJ.length {
+              if List<bool>.get(&srcMarksA, sBlocksJ[mj]) { ok = false break }
+              List<bool>.set(&mut srcMarksB, sBlocksJ[mj], true)
+              mj = mj + usize.ONE
+            }
+            if ok {
+              let reachI = run srcReachesDstBypassingB(&function.*, mcI.block, sBlocksI, &srcMarksB, &mut visited, &mut work)
+              if reachI { ok = false }
+            }
+            if ok {
+              let reachJ = run srcReachesDstBypassingB(&function.*, mcJ.block, sBlocksJ, &srcMarksA, &mut visited, &mut work)
+              if reachJ { ok = false }
+            }
+            mj = usize.ZERO
+            while mj < sBlocksJ.length { List<bool>.set(&mut srcMarksB, sBlocksJ[mj], false) mj = mj + usize.ONE }
+          }
+          j = j + usize.ONE
+        }
+        mi = usize.ZERO
+        while mi < sBlocksI.length { List<bool>.set(&mut srcMarksA, sBlocksI[mi], false) mi = mi + usize.ONE }
+        i = i + usize.ONE
+      }
+    }
+
+    if ok {
+      anyPlan = true
+      List<bool>.set(&mut touched, dstSlot, true)
+      // Check if `dstSlot` had `SlotStart` in any copyBlock and all `srcSlot_i` have `SlotStart`.
+      let mut dstStartInCopy = false
+      let mut allSrcHaveStart = true
+      ci = usize.ZERO
+      while ci < copyIdxs.length {
+        let mc = candSlice[copyIdxs[ci]]
+        if !List<bool>.get(&slotHasStart, mc.srcSlot) { allSrcHaveStart = false }
+        let uListed = List<usize>.asSlice(&function.block(mc.block).instructions)
+        let mut k = usize.ZERO
+        while k < mc.pos {
+          if let Operation.SlotStart {slot} = function.instruction(uListed[k]).operation {
+            if slot == dstSlot { dstStartInCopy = true }
+          }
+          k = k + usize.ONE
+        }
+        ci = ci + usize.ONE
+      }
+      if dstStartInCopy {
+        List<bool>.set(&mut dstClearStarts, dstSlot, true)
+        if allSrcHaveStart { List<bool>.set(&mut dstMoveStarts, dstSlot, true) }
+      }
+      ci = usize.ZERO
+      while ci < copyIdxs.length {
+        let mc = candSlice[copyIdxs[ci]]
+        List<bool>.set(&mut touched, mc.srcSlot, true)
+        List<usize>.set(&mut slotTarget, mc.srcSlot, dstSlot)
+        let srcAlign = function.slot(mc.srcSlot).alignment
+        function.raiseSlotAlignment(dstSlot, srcAlign)
+        run List<usize>.append(&mut removedCopies, mc.copyId)
+        ci = ci + usize.ONE
+      }
+    }
+
+    ci = usize.ZERO
+    while ci < copyIdxs.length {
+      let mc = candSlice[copyIdxs[ci]]
+      List<bool>.set(&mut isCopyBlock, mc.block, false)
+      List<usize>.set(&mut copyPosOfBlock, mc.block, usize.MAX)
+      ci = ci + usize.ONE
+    }
+    let mut ui = usize.ZERO
+    while ui < dstUses.length {
+      List<bool>.set(&mut dstAnyMarks, dstUses[ui], false)
+      ui = ui + usize.ONE
+    }
+    dstSlot = dstSlot + usize.ONE
+  }
+
+  if !anyPlan { return false }
+
+  let deadCopies = List<usize>.asSlice(&removedCopies)
+  let mut di = usize.ZERO
+  while di < deadCopies.length {
+    function.remove(deadCopies[di])
+    di = di + usize.ONE
+  }
+
+  let mut block = usize.ZERO
+  while block < blockCount {
+    let instCount = List<usize>.length(&function.block(block).instructions)
+    let mut at = usize.ZERO
+    while at < instCount {
+      let id = List<usize>.get(&function.block(block).instructions, at)
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.SlotAddress {slot} => {
+            let target = List<usize>.get(&slotTarget, slot)
+            if target != usize.MAX {
+              function.setOperation(id, Operation.SlotAddress {slot: target})
+            }
+          }
+          Operation.SlotStart {slot} => {
+            let target = List<usize>.get(&slotTarget, slot)
+            if target != usize.MAX {
+              if List<bool>.get(&dstMoveStarts, target) {
+                function.setOperation(id, Operation.SlotStart {slot: target})
+              } else {
+                function.remove(id)
+              }
+            } else if List<bool>.get(&dstClearStarts, slot) {
+              function.remove(id)
+            }
+          }
+          Operation.SlotEnd {slot} => {
+            if List<usize>.get(&slotTarget, slot) != usize.MAX {
+              function.remove(id)
+            }
+          }
+          _ => {}
+        }
+      }
+      at = at + usize.ONE
+    }
+    block = block + usize.ONE
+  }
+  function.sweep()
+  return true
+}
+
+fn instMentionsSubSrc(
+  function: &SsaFunction,
+  id: usize,
+  derived: &List<usize>,
+  srcSlot: usize,
+  srcPlace: Place,
+  size: u64,
+  escaped: &[bool],
+  captured: &[bool],
+) -> bool {
+  let inst = function.instruction(id)
+  if inst.removed { return false }
+  let ops = function.operandsOf(id)
+  match inst.operation {
+    Operation.SlotAddress {..} => { return false }
+    Operation.Offset {..} => { return false }
+    Operation.SlotStart {..} => { return false }
+    Operation.SlotEnd {..} => { return false }
+    Operation.Index => {
+      return ops.length >= 2 && slotOf(derived, ops[usize.ONE]) == srcSlot
+    }
+    Operation.Load {offset, isVolatile, ..} => {
+      if isVolatile { return escaped[srcSlot] || slotOf(derived, ops[usize.ZERO]) == srcSlot }
+      let lp = placeOf(function, ops[usize.ZERO], offset)
+      return mayAlias(lp, usize.toU64(inst.kind.storeSize()), srcPlace, size, escaped, captured, function.addressBits)
+    }
+    Operation.CopyBytes {size: cSize, isVolatile} => {
+      if isVolatile { return true }
+      let cs = placeOf(function, ops[usize.ONE], 0)
+      if mayAlias(cs, cSize, srcPlace, size, escaped, captured, function.addressBits) { return true }
+      let cd = placeOf(function, ops[usize.ZERO], 0)
+      return mayAlias(cd, cSize, srcPlace, size, escaped, captured, function.addressBits)
+    }
+    _ => {
+      let mut oi = usize.ZERO
+      while oi < ops.length {
+        if slotOf(derived, ops[oi]) == srcSlot { return true }
+        oi = oi + usize.ONE
+      }
+      if clobbers(inst.operation) && !inst.pure && escaped[srcSlot] { return true }
+      return false
+    }
+  }
+}
+
+effect fn srcReadAfterCall(
+  function: &SsaFunction,
+  callBlock: usize,
+  callPos: usize,
+  derived: &List<usize>,
+  srcSlot: usize,
+  srcPlace: Place,
+  size: u64,
+  escaped: &[bool],
+  captured: &[bool],
+  visited: &mut List<bool>,
+  work: &mut List<usize>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let own = List<usize>.asSlice(&function.block(callBlock).instructions)
+  let mut k = callPos + usize.ONE
+  while k < own.length {
+    if instMentionsSubSrc(function, own[k], derived, srcSlot, srcPlace, size, escaped, captured) { return true }
+    k = k + usize.ONE
+  }
+  if blockExitsMentionSlot(function, callBlock, derived, srcSlot) { return true }
+  let blockCount = function.blockCount()
+  let mut touchedBlocks = List<usize>.make()
+  List<usize>.truncate(&mut work.*, usize.ZERO)
+  let edges0 = List<Edge>.asSlice(&function.block(callBlock).edges)
+  let mut e0 = usize.ZERO
+  while e0 < edges0.length {
+    let succ = edges0[e0].block
+    e0 = e0 + usize.ONE
+    if succ < blockCount && !List<bool>.get(&visited.*, succ) {
+      List<bool>.set(&mut visited.*, succ, true)
+      run List<usize>.append(&mut touchedBlocks, succ)
+      run List<usize>.append(&mut work.*, succ)
+    }
+  }
+  let mut bad = false
+  while !bad && List<usize>.length(&work.*) > usize.ZERO {
+    let top = List<usize>.length(&work.*) - usize.ONE
+    let u = List<usize>.get(&work.*, top)
+    List<usize>.truncate(&mut work.*, top)
+    let uListed = List<usize>.asSlice(&function.block(u).instructions)
+    let mut ui = usize.ZERO
+    while ui < uListed.length {
+      if instMentionsSubSrc(function, uListed[ui], derived, srcSlot, srcPlace, size, escaped, captured) {
+        bad = true
+        break
+      }
+      ui = ui + usize.ONE
+    }
+    if bad { break }
+    if blockExitsMentionSlot(function, u, derived, srcSlot) { bad = true break }
+    let uEdges = List<Edge>.asSlice(&function.block(u).edges)
+    let mut ei = usize.ZERO
+    while ei < uEdges.length {
+      let succ = uEdges[ei].block
+      ei = ei + usize.ONE
+      if succ < blockCount && !List<bool>.get(&visited.*, succ) {
+        List<bool>.set(&mut visited.*, succ, true)
+        run List<usize>.append(&mut touchedBlocks, succ)
+        run List<usize>.append(&mut work.*, succ)
+      }
+    }
+  }
+  run clearVisited(&mut visited.*, &touchedBlocks)
+  return bad
+}
+
+effect fn instMutatesSubSrc(
+  function: &SsaFunction,
+  graph: &SsaGraph,
+  id: usize,
+  block: usize,
+  pos: usize,
+  derived: &List<usize>,
+  dstSlot: usize,
+  srcSlot: usize,
+  srcPlace: Place,
+  size: u64,
+  escaped: &[bool],
+  captured: &[bool],
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let inst = function.instruction(id)
+  if inst.removed { return false }
+  let ops = function.operandsOf(id)
+  match inst.operation {
+    Operation.SlotAddress {..} => { return false }
+    Operation.Offset {..} => { return false }
+    Operation.SlotStart {..} => { return false }
+    Operation.SlotEnd {..} => { return false }
+    Operation.Load {..} => { return false }
+    Operation.Index => { return false }
+    Operation.Store {offset, isVolatile, ..} => {
+      if isVolatile { return true }
+      let sp = placeOf(function, ops[usize.ONE], offset)
+      let ss = usize.toU64(function.kindOf(ops[usize.ZERO]).storeSize())
+      return mayAlias(sp, ss, srcPlace, size, escaped, captured, function.addressBits)
+    }
+    Operation.Fill {size: fSize, isVolatile, ..} => {
+      if isVolatile { return true }
+      let fp = placeOf(function, ops[usize.ZERO], 0)
+      return mayAlias(fp, fSize, srcPlace, size, escaped, captured, function.addressBits)
+    }
+    Operation.CopyBytes {size: cSize, isVolatile} => {
+      if isVolatile { return true }
+      let cd = placeOf(function, ops[usize.ZERO], 0)
+      return mayAlias(cd, cSize, srcPlace, size, escaped, captured, function.addressBits)
+    }
+    Operation.Call {..} => {
+      if inst.pure { return false }
+      let mut touchesDst = false
+      let mut touchesSrc = false
+      let mut oi = usize.ZERO
+      while oi < ops.length {
+        let from = slotOf(derived, ops[oi])
+        if from == dstSlot { touchesDst = true }
+        if from == srcSlot { touchesSrc = true }
+        oi = oi + usize.ONE
+      }
+      if touchesSrc { return true }
+      if touchesDst && !escaped[srcSlot] { return false }
+      if !escaped[srcSlot] { return false }
+      return run slotEscapesReaching(function, graph, derived, srcSlot, block, pos, true)
+    }
+    _ => {
+      if !clobbers(inst.operation) || inst.pure { return false }
+      let mut oi = usize.ZERO
+      while oi < ops.length {
+        if slotOf(derived, ops[oi]) == srcSlot { return true }
+        oi = oi + usize.ONE
+      }
+      if !escaped[srcSlot] { return false }
+      return run slotEscapesReaching(function, graph, derived, srcSlot, block, pos, true)
+    }
+  }
+}
+
+// Forwards read-only sub-slot copies `CopyBytes(dstSlot, srcSlot + srcOffset, size)` where
+// `size == slot(dstSlot).size < slot(srcSlot).size`, `dstSlot` is never written elsewhere and only
+// read via `Load`, `CopyBytes` (source), or `noCapture` `Call`s, and `srcSlot`'s overlapping byte
+// range `[srcOffset, srcOffset + size)` is not mutated before `dstSlot`'s last use.
+effect fn forwardSubSlotReadOnlyCopies(
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  escaped: &[bool],
+  captured: &[bool],
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let slotCount = function.slotCount()
+  let blockCount = function.blockCount()
+  if slotCount == usize.ZERO || blockCount == usize.ZERO || function.hasReturnsTwice() { return false }
+  let valueCount = function.valueCount()
+  let mut derived = run List<usize>.makeWithCapacity(valueCount)
+  run List<usize>.appendRepeated(&mut derived, usize.MAX, valueCount)
+  let mut hasSubCopy = false
+  let mut globalEscapes = false
+  let sequence = graph.reversePostorder()
+  let mut step = usize.ZERO
+  while step < sequence.length {
+    let listed = List<usize>.asSlice(&function.block(sequence[step]).instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.SlotAddress {slot} => { List<usize>.set(&mut derived, u64.toUsize(inst.result), slot) }
+          Operation.Offset {..} => {
+            let from = slotOf(&derived, function.operandsOf(id)[usize.ZERO])
+            List<usize>.set(&mut derived, u64.toUsize(inst.result), from)
+          }
+          Operation.Index => {
+            let from = slotOf(&derived, function.operandsOf(id)[usize.ZERO])
+            List<usize>.set(&mut derived, u64.toUsize(inst.result), from)
+          }
+          Operation.CopyBytes {size, isVolatile} => {
+            if !isVolatile && size > 0 {
+              let ops = function.operandsOf(id)
+              let dst = placeOf(&function.*, ops[usize.ZERO], 0)
+              let src = placeOf(&function.*, ops[usize.ONE], 0)
+              if dst.form == BaseForm.Slot && dst.known && dst.offset == 0
+                && src.form == BaseForm.Slot && src.known {
+                let dSlot = u64.toUsize(dst.base)
+                let sSlot = u64.toUsize(src.base)
+                let sSize = function.slot(sSlot).size
+                if dSlot != sSlot && size == function.slot(dSlot).size && size < sSize
+                  && src.offset <= sSize && size <= sSize - src.offset {
+                  hasSubCopy = true
+                }
+              }
+            }
+          }
+          Operation.FrameAddress => { globalEscapes = true }
+          Operation.WasmGlobalGet {index} => { if index == usize.ZERO { globalEscapes = true } }
+          _ => {}
+        }
+      }
+      at = at + usize.ONE
+    }
+    step = step + usize.ONE
+  }
+  if !hasSubCopy || globalEscapes { return false }
+
+  let multi = usize.MAX - usize.ONE
+  let mut badDst = run List<bool>.makeWithCapacity(slotCount)
+  let mut candCopy = run List<usize>.makeWithCapacity(slotCount)
+  let mut candBlock = run List<usize>.makeWithCapacity(slotCount)
+  let mut candPos = run List<usize>.makeWithCapacity(slotCount)
+  let mut candSrcSlot = run List<usize>.makeWithCapacity(slotCount)
+  let mut candSrcOff = run List<u64>.makeWithCapacity(slotCount)
+  let mut dstUseBlocks = run List<List<usize>>.makeWithCapacity(slotCount)
+  let mut hasImpureCall = run List<bool>.makeWithCapacity(slotCount)
+  let mut slotHasMarker = run List<bool>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut badDst, false, slotCount)
+  run List<usize>.appendRepeated(&mut candCopy, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut candBlock, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut candPos, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut candSrcSlot, usize.MAX, slotCount)
+  run List<u64>.appendRepeated(&mut candSrcOff, 0, slotCount)
+  run List<bool>.appendRepeated(&mut hasImpureCall, false, slotCount)
+  run List<bool>.appendRepeated(&mut slotHasMarker, false, slotCount)
+  let mut si = usize.ZERO
+  while si < slotCount {
+    run List<List<usize>>.append(&mut dstUseBlocks, List<usize>.make())
+    si = si + usize.ONE
+  }
+
+  step = usize.ZERO
+  while step < sequence.length {
+    let block = sequence[step]
+    step = step + usize.ONE
+    let found = function.block(block)
+    let listed = List<usize>.asSlice(&found.instructions)
+    let mut at = usize.ZERO
+    while at < listed.length {
+      let id = listed[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        let ops = function.operandsOf(id)
+        match inst.operation {
+          Operation.SlotAddress {..} => {}
+          Operation.Offset {..} => {}
+          Operation.SlotStart {slot} => { List<bool>.set(&mut slotHasMarker, slot, true) }
+          Operation.SlotEnd {slot} => { List<bool>.set(&mut slotHasMarker, slot, true) }
+          Operation.Index => {
+            if ops.length >= 2 {
+              let idxFrom = slotOf(&derived, ops[usize.ONE])
+              if idxFrom != usize.MAX { List<bool>.set(&mut badDst, idxFrom, true) }
+            }
+          }
+          Operation.Load {isVolatile, ..} => {
+            let from = slotOf(&derived, ops[usize.ZERO])
+            if from != usize.MAX {
+              if isVolatile {
+                List<bool>.set(&mut badDst, from, true)
+              } else {
+                let lists = List<List<usize>>.asMutSlice(&mut dstUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                  run List<usize>.append(&mut lists[from], block)
+                }
+              }
+            }
+          }
+          Operation.Store {..} => {
+            let valFrom = slotOf(&derived, ops[usize.ZERO])
+            if valFrom != usize.MAX { List<bool>.set(&mut badDst, valFrom, true) }
+            let addrFrom = slotOf(&derived, ops[usize.ONE])
+            if addrFrom != usize.MAX { List<bool>.set(&mut badDst, addrFrom, true) }
+          }
+          Operation.Fill {..} => {
+            let from = slotOf(&derived, ops[usize.ZERO])
+            if from != usize.MAX { List<bool>.set(&mut badDst, from, true) }
+          }
+          Operation.CopyBytes {size, isVolatile} => {
+            let dFrom = slotOf(&derived, ops[usize.ZERO])
+            let sFrom = slotOf(&derived, ops[usize.ONE])
+            if dFrom != usize.MAX {
+              let prev = List<usize>.get(&candCopy, dFrom)
+              if isVolatile || prev != usize.MAX {
+                List<bool>.set(&mut badDst, dFrom, true)
+                List<usize>.set(&mut candCopy, dFrom, multi)
+              } else {
+                let dst = placeOf(&function.*, ops[usize.ZERO], 0)
+                let src = placeOf(&function.*, ops[usize.ONE], 0)
+                if size > 0 && dst.form == BaseForm.Slot && dst.known && dst.offset == 0
+                  && src.form == BaseForm.Slot && src.known {
+                  let sSlot = u64.toUsize(src.base)
+                  let sSize = function.slot(sSlot).size
+                  if dFrom != sSlot && size == function.slot(dFrom).size && size < sSize
+                    && src.offset <= sSize && size <= sSize - src.offset {
+                    List<usize>.set(&mut candCopy, dFrom, id)
+                    List<usize>.set(&mut candBlock, dFrom, block)
+                    List<usize>.set(&mut candPos, dFrom, at)
+                    List<usize>.set(&mut candSrcSlot, dFrom, sSlot)
+                    List<u64>.set(&mut candSrcOff, dFrom, src.offset)
+                  } else {
+                    List<bool>.set(&mut badDst, dFrom, true)
+                  }
+                } else {
+                  List<bool>.set(&mut badDst, dFrom, true)
+                }
+              }
+            }
+            if sFrom != usize.MAX {
+              if isVolatile || sFrom == dFrom {
+                List<bool>.set(&mut badDst, sFrom, true)
+              } else {
+                let lists = List<List<usize>>.asMutSlice(&mut dstUseBlocks)
+                if !listContainsUsize(List<usize>.asSlice(&lists[sFrom]), block) {
+                  run List<usize>.append(&mut lists[sFrom], block)
+                }
+              }
+            }
+          }
+          Operation.Call {..} => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let from = slotOf(&derived, ops[oi])
+              if from != usize.MAX {
+                if !isCallOperandNoCapture(&function.*, id, oi) || isCallOperandOutSlot(&function.*, id, oi) {
+                  List<bool>.set(&mut badDst, from, true)
+                } else {
+                  if !inst.pure { List<bool>.set(&mut hasImpureCall, from, true) }
+                  let lists = List<List<usize>>.asMutSlice(&mut dstUseBlocks)
+                  if !listContainsUsize(List<usize>.asSlice(&lists[from]), block) {
+                    run List<usize>.append(&mut lists[from], block)
+                  }
+                }
+              }
+              oi = oi + usize.ONE
+            }
+          }
+          _ => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let from = slotOf(&derived, ops[oi])
+              if from != usize.MAX { List<bool>.set(&mut badDst, from, true) }
+              oi = oi + usize.ONE
+            }
+          }
+        }
+      }
+      at = at + usize.ONE
+    }
+    let exitVals = [found.value, found.secondValue, found.thirdValue, found.fourthValue]
+    let mut ei = usize.ZERO
+    while ei < 4 {
+      let from = slotOf(&derived, exitVals[ei])
+      if from != usize.MAX { List<bool>.set(&mut badDst, from, true) }
+      ei = ei + usize.ONE
+    }
+    let edges = List<Edge>.asSlice(&found.edges)
+    let mut edge = usize.ZERO
+    while edge < edges.length {
+      let args = List<u64>.asSlice(&edges[edge].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        let from = slotOf(&derived, args[ai])
+        if from != usize.MAX { List<bool>.set(&mut badDst, from, true) }
+        ai = ai + usize.ONE
+      }
+      edge = edge + usize.ONE
+    }
+  }
+
+  let mut isDst = run List<bool>.makeWithCapacity(slotCount)
+  let mut isSrc = run List<bool>.makeWithCapacity(slotCount)
+  let mut dstTargetSlot = run List<usize>.makeWithCapacity(slotCount)
+  let mut dstTargetOff = run List<u64>.makeWithCapacity(slotCount)
+  let mut unmarkSrc = run List<bool>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut isDst, false, slotCount)
+  run List<bool>.appendRepeated(&mut isSrc, false, slotCount)
+  run List<usize>.appendRepeated(&mut dstTargetSlot, usize.MAX, slotCount)
+  run List<u64>.appendRepeated(&mut dstTargetOff, 0, slotCount)
+  run List<bool>.appendRepeated(&mut unmarkSrc, false, slotCount)
+
+  let mut visited = run List<bool>.makeWithCapacity(blockCount)
+  let mut reachesDst = run List<bool>.makeWithCapacity(blockCount)
+  run List<bool>.appendRepeated(&mut visited, false, blockCount)
+  run List<bool>.appendRepeated(&mut reachesDst, false, blockCount)
+  let mut work = List<usize>.make()
+  let mut touchedReaches = List<usize>.make()
+  let mut removedCopies = List<usize>.make()
+  let mut anyChanged = false
+  let mut anyUnmarkSrc = false
+
+  let mut dstSlot = usize.ZERO
+  while dstSlot < slotCount {
+    let copyId = List<usize>.get(&candCopy, dstSlot)
+    if copyId == usize.MAX || copyId == multi || List<bool>.get(&badDst, dstSlot) || List<bool>.get(&isSrc, dstSlot) {
+      dstSlot = dstSlot + usize.ONE
+      continue
+    }
+    let srcSlot = List<usize>.get(&candSrcSlot, dstSlot)
+    if List<bool>.get(&isDst, srcSlot) {
+      dstSlot = dstSlot + usize.ONE
+      continue
+    }
+    let srcOff = List<u64>.get(&candSrcOff, dstSlot)
+    let size = function.slot(dstSlot).size
+    let dstAlign = function.slot(dstSlot).alignment
+    if dstAlign > 1 && srcOff % dstAlign != 0 {
+      dstSlot = dstSlot + usize.ONE
+      continue
+    }
+
+    let b = List<usize>.get(&candBlock, dstSlot)
+    let pos = List<usize>.get(&candPos, dstSlot)
+    let useBlocks = List<usize>.asSlice(&List<List<usize>>.asSlice(&dstUseBlocks)[dstSlot])
+    let mut ok = true
+    let mut ui = usize.ZERO
+    while ui < useBlocks.length {
+      if !graph.dominates(b, useBlocks[ui]) { ok = false break }
+      ui = ui + usize.ONE
+    }
+
+    let mut lastInB = usize.MAX
+    if ok {
+      let bListed = List<usize>.asSlice(&function.block(b).instructions)
+      let mut k = usize.ZERO
+      while k < bListed.length {
+        let id = bListed[k]
+        if id != copyId && instMentionsSlot(&function.*, id, &derived, dstSlot) {
+          if k <= pos { ok = false break }
+          lastInB = k
+        }
+        k = k + usize.ONE
+      }
+    }
+
+    if ok {
+      List<usize>.truncate(&mut touchedReaches, usize.ZERO)
+      List<usize>.truncate(&mut work, usize.ZERO)
+      ui = usize.ZERO
+      while ui < useBlocks.length {
+        let u = useBlocks[ui]
+        ui = ui + usize.ONE
+        if u != b && !List<bool>.get(&reachesDst, u) {
+          List<bool>.set(&mut reachesDst, u, true)
+          run List<usize>.append(&mut touchedReaches, u)
+          run List<usize>.append(&mut work, u)
+        }
+      }
+      while List<usize>.length(&work) > usize.ZERO {
+        let top = List<usize>.length(&work) - usize.ONE
+        let cur = List<usize>.get(&work, top)
+        List<usize>.truncate(&mut work, top)
+        let preds = graph.predecessorsOf(cur)
+        let mut pi = usize.ZERO
+        while pi < preds.length {
+          let pred = preds[pi]
+          pi = pi + usize.ONE
+          if pred != b && pred < blockCount && graph.reaches(pred) && !List<bool>.get(&reachesDst, pred) {
+            List<bool>.set(&mut reachesDst, pred, true)
+            run List<usize>.append(&mut touchedReaches, pred)
+            run List<usize>.append(&mut work, pred)
+          }
+        }
+      }
+
+      let srcPlace = Place {form: BaseForm.Slot, base: usize.toU64(srcSlot), offset: srcOff, known: true}
+      let hasOutBlocks = List<usize>.length(&touchedReaches) > usize.ZERO
+      let bListed = List<usize>.asSlice(&function.block(b).instructions)
+      let bLimit = if hasOutBlocks { bListed.length } else if lastInB != usize.MAX { lastInB + usize.ONE } else { pos + usize.ONE }
+      let mut k = pos + usize.ONE
+      while k < bLimit {
+        if run instMutatesSubSrc(&function.*, graph, bListed[k], b, k, &derived, dstSlot, srcSlot, srcPlace, size, escaped, captured) {
+          ok = false
+          break
+        }
+        k = k + usize.ONE
+      }
+
+      let mut ti = usize.ZERO
+      while ok && ti < List<usize>.length(&touchedReaches) {
+        let w = List<usize>.get(&touchedReaches, ti)
+        ti = ti + usize.ONE
+        let wEdges = List<Edge>.asSlice(&function.block(w).edges)
+        let mut succInReaches = false
+        let mut ei = usize.ZERO
+        while ei < wEdges.length {
+          if List<bool>.get(&reachesDst, wEdges[ei].block) { succInReaches = true break }
+          ei = ei + usize.ONE
+        }
+        let wListed = List<usize>.asSlice(&function.block(w).instructions)
+        let mut wLimit = wListed.length
+        if !succInReaches {
+          let mut lastInW = usize.MAX
+          let mut wi = usize.ZERO
+          while wi < wListed.length {
+            if instMentionsSlot(&function.*, wListed[wi], &derived, dstSlot) { lastInW = wi }
+            wi = wi + usize.ONE
+          }
+          wLimit = if lastInW != usize.MAX { lastInW + usize.ONE } else { usize.ZERO }
+        }
+        k = usize.ZERO
+        while k < wLimit {
+          if run instMutatesSubSrc(&function.*, graph, wListed[k], w, k, &derived, dstSlot, srcSlot, srcPlace, size, escaped, captured) {
+            ok = false
+            break
+          }
+          k = k + usize.ONE
+        }
+      }
+
+      if ok && List<bool>.get(&hasImpureCall, dstSlot) {
+        ui = usize.ZERO
+        while ui < useBlocks.length && ok {
+          let u = useBlocks[ui]
+          ui = ui + usize.ONE
+          let uListed = List<usize>.asSlice(&function.block(u).instructions)
+          let mut uk = usize.ZERO
+          while uk < uListed.length {
+            let cid = uListed[uk]
+            let cInst = function.instruction(cid)
+            if !cInst.removed && !cInst.pure {
+              if let Operation.Call {..} = cInst.operation {
+                if instMentionsSlot(&function.*, cid, &derived, dstSlot) {
+                  if run srcReadAfterCall(&function.*, u, uk, &derived, srcSlot, srcPlace, size, escaped, captured, &mut visited, &mut work) {
+                    ok = false
+                    break
+                  }
+                }
+              }
+            }
+            uk = uk + usize.ONE
+          }
+        }
+      }
+
+      run clearVisited(&mut reachesDst, &touchedReaches)
+    }
+
+    if ok {
+      anyChanged = true
+      List<bool>.set(&mut isDst, dstSlot, true)
+      List<bool>.set(&mut isSrc, srcSlot, true)
+      List<usize>.set(&mut dstTargetSlot, dstSlot, srcSlot)
+      List<u64>.set(&mut dstTargetOff, dstSlot, srcOff)
+      if List<bool>.get(&slotHasMarker, srcSlot) {
+        List<bool>.set(&mut unmarkSrc, srcSlot, true)
+        anyUnmarkSrc = true
+      }
+      function.raiseSlotAlignment(srcSlot, dstAlign)
+      run List<usize>.append(&mut removedCopies, copyId)
+    }
+
+    dstSlot = dstSlot + usize.ONE
+  }
+
+  if !anyChanged { return false }
+
+  let dead = List<usize>.asSlice(&removedCopies)
+  let mut di = usize.ZERO
+  while di < dead.length {
+    function.remove(dead[di])
+    di = di + usize.ONE
+  }
+  if anyUnmarkSrc {
+    removeSlotMarkers(&mut function.*, List<bool>.asSlice(&unmarkSrc))
+  }
+
+  let mut block = usize.ZERO
+  while block < blockCount {
+    let mut at = usize.ZERO
+    while at < List<usize>.length(&function.block(block).instructions) {
+      let id = List<usize>.get(&function.block(block).instructions, at)
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.SlotAddress {slot} => {
+            let target = List<usize>.get(&dstTargetSlot, slot)
+            if target != usize.MAX {
+              let off = List<u64>.get(&dstTargetOff, slot)
+              if off == 0 {
+                function.setOperation(id, Operation.SlotAddress {slot: target})
+              } else {
+                let newBase = run function.insertInstruction(block, at, Operation.SlotAddress {slot: target}, inst.kind, &[], inst.place)
+                at = at + usize.ONE
+                run function.replaceWith(id, Operation.Offset {offset: off}, &[newBase])
+              }
+            }
+          }
+          Operation.SlotStart {slot} => {
+            if List<usize>.get(&dstTargetSlot, slot) != usize.MAX { function.remove(id) }
+          }
+          Operation.SlotEnd {slot} => {
+            if List<usize>.get(&dstTargetSlot, slot) != usize.MAX { function.remove(id) }
+          }
+          _ => {}
+        }
+      }
+      at = at + usize.ONE
+    }
+    block = block + usize.ONE
+  }
   function.sweep()
   return true
 }
@@ -4447,8 +6225,9 @@ effect fn forwardBlock(state: &mut Forwarding, function: &mut SsaFunction, block
             sSeen = sSeen + usize.ONE
             let snap = snaps[si]
             if snap.alive && snap.size == size && snap.dst.base == from.base && snap.dst.offset == from.offset {
-              let safeOrigin = privateSlotContains(&function.*, escaped, snap.src, snap.size)
-                || (withinReach(&function.*, snap.src, snap.size) && !mayAlias(place, size, snap.src, snap.size, escaped, captured, function.addressBits))
+              let safeOrigin = (privateSlotContains(&function.*, escaped, snap.src, snap.size)
+                || withinReach(&function.*, snap.src, snap.size))
+                && !mayAlias(place, size, snap.src, snap.size, escaped, captured, function.addressBits)
               if safeOrigin {
                 source = resolved(&state.*, snap.srcAddr)
                 function.setOperand(instruction, usize.ONE, source)

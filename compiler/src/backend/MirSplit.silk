@@ -1,48 +1,15 @@
-//! Copy coalescing on lowered MIR: removes the temporaries a call's result and its by-value
-//! arguments pass through when nothing can observe the difference.
+//! Minimal MIR preparation before SSA lowering and coroutine frame layout.
 //!
 //! # Details
-//! Lowering gives each call a fresh temporary destination and a fresh snapshot of each argument, so
-//! `return f(x)` copies `f`'s result into the function's own result, and `f(x)` copies `x` before the
-//! call. For a large `Copy` struct each copy is a `memcpy` that LLVM keeps, because the callee may
-//! write the address it receives. The following rewrites remove them:
 //!
-//! - A call whose temporary result is only moved or copied whole into the result local, or into
-//!   another temporary, by the first statement of its continuation writes that place directly. The
-//!   place must not be named by the call itself, borrowed anywhere, dropped anywhere, or named on the
-//!   call's failure path.
-//! - An argument that is a temporary snapshot of a place (a local and its constant field or element
-//!   projections), taken in the call's own block with nothing after it touching that local, passes
-//!   the place itself when the local is never borrowed and no block the call can continue to names
-//!   it. The callee owns the storage it receives for the call, so the local must be dead afterwards.
-//!
-//! - A local that every return path moves or copies whole into the result local, as its last use,
-//!   becomes the result local itself, so it is built in the caller's result storage.
-//!
-//! - An aggregate, variant or union operand that is a temporary snapshot of a place, taken earlier
-//!   in the same block with nothing in between touching that place, reads the place itself. The
-//!   operand is copied into the new value either way, so the place need not be dead afterwards. A
-//!   wrapper such as an effect combinator builds its value around the effect it received without
-//!   first moving that effect into a temporary.
-//!
-//! - A temporary written only whole and moved or copied whole into another temporary, or into a
-//!   `let` binding that the copy alone writes, becomes that local, so each arm of an `if` or
-//!   `match` writes the value of the whole expression, or the binding it initializes. The
-//!   backend then lets every call that writes such a temporary write a large `let` binding that
-//!   the move alone defines (`joinBindings`).
-//!
-//! - A local built whole by one aggregate of moved locals, and otherwise named only through its
-//!   fields, becomes those locals when it is an Effect or lives in a suspending frame. A composed
-//!   Effect built from its function's parameters then runs on the parameters' own storage instead
-//!   of a copy of them.
-//!
-//! - A call's otherwise-unused result that becomes a variant's sole field writes that field
-//!   directly when no path observes the variant before a whole write initializes it. The success
-//!   continuation retains the field in place and commits the tag. Failure and cancellation paths
-//!   must not observe the partially written variant.
-//!
-//! All keep the invariants `MirVerification.callDestinationsFresh` checks: a destination is a
-//! temporary or the result local (possibly its unborrowed variant field), named by no argument.
+//! Ordinary functions without composed `Effect` locals need no MIR-level copy coalescing because
+//! SSA slot coalescing eliminates temporary copies after lowering. [`needsSplit`] identifies the
+//! functions that still require MIR preparation in O(locals) without allocation: suspending
+//! coroutine bodies (`function.suspension` is `Some`) and functions with a composed `Effect`
+//! local (`Effect`, `EffectComposite`, or `EffectJoin`). [`prepare`] early-returns unless
+//! [`needsSplit`] holds, splits composed `Effect` aggregates out of stack or frame copies, and
+//! for suspending bodies folds temporary copy chains and forwards single-field variant call
+//! destinations before coroutine frame layout.
 
 import backend.MirWalk
 import backend.MirWalk {Access, rvalueNames, Slot, SlotMut, statementNames, terminatorNames}
@@ -51,8 +18,9 @@ import backend.Mir {
   AggregateField,
   Block,
   Callee,
-  copyPlace,
+  CallTerminator,
   Cancel,
+  copyPlace,
   FailureEdge,
   Local,
   LocalKind,
@@ -61,47 +29,88 @@ import backend.Mir {
   Place,
   Projection,
   Rvalue,
-  Variable,
   Statement,
   Terminator,
   TrapSite,
- CallTerminator}
+  Variable,
+}
 import semantic.Type {Type}
 import semantic.TypedBody {Origin}
 import semantic.Types {Types}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.mem.interned {Interned}
+import silk.collections.bytes {Bytes}
 import silk.collections.list {List}
 import silk.collections.slice {Slice}
 import silk.core.option {Option}
 import silk.core.ownership {Copy}
 import silk.num.usize
 
-/// Rewrites `function`'s call results and by-value arguments to skip the temporaries they pass
-/// through, where no reachable code can tell the difference.
-pub effect fn coalesce(function: &mut MirFunction) -> () ! OutOfMemoryError ? &mut Allocator | &mut Types {
-  // Collapsing first folds each return's own temporary into `_0 = r`, which the rename needs.
-  run collapseCopies(&mut function.*)
-  let mut table = run UseTable.of(&function.*)
-  let mut sites = run JoinSites.of(&function.*)
-  if run mergeJoins(&mut function.*, false, &mut table, &mut sites) {
-    table = run UseTable.of(&function.*)
-    sites = run JoinSites.of(&function.*)
+fn isSuspending(function: &MirFunction) -> bool {
+  return Option<Origin>.isSome(&function.suspension)
+    || Option<Origin>.isSome(&function.parks)
+    || List<Cancel>.length(&function.cancels) != usize.ZERO
+    || Bytes.length(&function.frame) != usize.ZERO
+}
+
+/// Returns `true` when `function` requires MIR preparation before SSA lowering or coroutine frame
+/// layout.
+///
+/// # Details
+///
+/// Returns `true` if and only if `function` is a suspending coroutine (`suspension` or `parks` is
+/// `Some`, `cancels` is non-empty, or `frame` is non-empty) or any local in `function.locals` has
+/// a composed `Effect` type (`Effect`, `EffectComposite`, or `EffectJoin`). Scans `function.locals`
+/// in linear time with zero allocations.
+pub fn needsSplit(function: &MirFunction) -> bool {
+  if isSuspending(function) { return true }
+  let locals = List<Local>.asSlice(&function.locals)
+  let mut at = usize.ZERO
+  while at < locals.length {
+    if composedEffect(&locals[at].ty) { return true }
+    at = at + usize.ONE
   }
-  if run mergeJoins(&mut function.*, true, &mut table, &mut sites) {
-    table = run UseTable.of(&function.*)
-    sites = run JoinSites.of(&function.*)
-  }
-  let aliased = run aliasParts(&mut function.*, &mut table, &mut sites)
-  let renamed = run renameReturned(&mut function.*)
-  if aliased || renamed {
-    table = run UseTable.of(&function.*)
-  }
-  run forwardFields(&mut function.*, &mut table)
-  if hasCall(&function.*) {
-    run forwardResults(&mut function.*, &mut table)
-    run forwardArguments(&mut function.*, &mut table)
-    run forwardVariantPayloads(&mut function.*, &mut table)
+  return false
+}
+
+/// Prepares `function` for SSA lowering and coroutine frame layout when [`needsSplit`] returns
+/// `true`.
+///
+/// # Details
+///
+/// Early-returns immediately with no allocations when `!needsSplit(&function.*)`. When `function`
+/// is a suspending coroutine (`suspension` or `parks` is `Some`, `cancels` is non-empty, or
+/// `frame` is non-empty), folds temporary copy chains, forwards single-field variant call payloads
+/// directly into their `VariantField` slot before coroutine frame layout, and splits aggregates
+/// into their source locals. When `function` is an ordinary function with a composed `Effect`
+/// local, runs only aggregate splitting.
+///
+/// # Errors
+///
+/// - `OutOfMemoryError` if the allocator fails while building use tables or rewriting MIR places.
+pub effect fn prepare(function: &mut MirFunction) -> () ! OutOfMemoryError ? &mut Allocator | &mut Types {
+  if !needsSplit(&function.*) { return () }
+  if isSuspending(&function.*) {
+    run collapseCopies(&mut function.*)
+    let mut table = run UseTable.of(&function.*)
+    let mut sites = run JoinSites.of(&function.*)
+    if run mergeJoins(&mut function.*, false, &mut table, &mut sites) {
+      table = run UseTable.of(&function.*)
+      sites = run JoinSites.of(&function.*)
+    }
+    if run mergeJoins(&mut function.*, true, &mut table, &mut sites) {
+      table = run UseTable.of(&function.*)
+      sites = run JoinSites.of(&function.*)
+    }
+    if run aliasParts(&mut function.*, &mut table, &mut sites) {
+      table = run UseTable.of(&function.*)
+    }
+    run forwardFields(&mut function.*, &mut table)
+    if hasCall(&function.*) {
+      run forwardResults(&mut function.*, &mut table)
+      run forwardArguments(&mut function.*, &mut table)
+      run forwardVariantPayloads(&mut function.*, &mut table)
+    }
   }
   return run splitAggregates(&mut function.*)
 }
@@ -144,8 +153,7 @@ effect fn forwardVariantPayloads(function: &mut MirFunction, table: &mut UseTabl
             let retained = Operand.Move {place: run copyPlace(&payload)}
             let mut blocks = List<Block>.asMutSlice(&mut function.blocks)
             if let Terminator.Call {call} = &mut blocks[definition.block].terminator {
-  let CallTerminator {destination, ..} = &mut call.getMut().*
-
+              let CallTerminator {destination, ..} = &mut call.getMut().*
               destination = move payload
             }
             let mut statements = List<Statement>.asMutSlice(&mut blocks[block].statements)
@@ -467,77 +475,6 @@ fn isUserOrTemp(function: &MirFunction, local: usize) -> bool {
   }
 }
 
-// Renames the local every return moves into the result local to the result local itself, so a
-// value built up in a binding (`let mut r = ...; r.x = ...; return r`) is built in the caller's
-// result storage instead of copied there. Every statement naming the result must be `_0 = r` for
-// one whole user binding or temporary `r` of the result's type, and nothing reachable after one of
-// those statements may name `r` again. Paths that leave without returning `r`, such as a failure
-// exit, drop it as before, now in the result storage the caller does not read on failure.
-/// Statements and terminators below which `renameReturned` leaves a body alone.
-const smallBody: usize = 64
-
-fn bodySize(function: &MirFunction) -> usize {
-  let blocks = List<Block>.asSlice(&function.blocks)
-  let mut size = blocks.length
-  let mut at = usize.ZERO
-  while at < blocks.length {
-    size = size + List<Statement>.length(&blocks[at].statements)
-    at = at + usize.ONE
-  }
-  return size
-}
-
-effect fn renameReturned(function: &mut MirFunction) -> bool ! OutOfMemoryError ? &mut Allocator | &mut Types {
-  // A small function is likely inlined, where its local result folds away anyway. Building it in
-  // the caller's slot instead leaves no local for SROA, so LLVM's inline cost loses that saving
-  // and stops inlining it (a 240-byte `let mut result = value; result.f = ...; return result`
-  // went out of line in silk-layout).
-  if bodySize(&function.*) < smallBody { return false }
-  let returned = run returnedLocal(&function.*)
-  if returned == usize.MAX { return false }
-  let mut rename = Rename.make(returned, Place {local: usize.ZERO, projections: List<Projection>.make()}, true)
-  let mut blocks = List<Block>.asMutSlice(&mut function.blocks)
-  let mut block = usize.ZERO
-  while block < blocks.length {
-    let mut at = usize.ZERO
-    while at < List<Statement>.length(&blocks[block].statements) {
-      let returning = match &List<Statement>.asSlice(&blocks[block].statements)[at] {
-        Statement.Assign {destination, value: Rvalue.Use {value: used}, ..} => wholePlace(&destination) == usize.ZERO && wholeLocal(&used) == returned
-        _ => false
-      }
-      if returning {
-        drop List<Statement>.remove(&mut blocks[block].statements, at)
-        continue
-      }
-      run renameStatement(&mut List<Statement>.asMutSlice(&mut blocks[block].statements)[at], &mut rename)
-      at = at + usize.ONE
-    }
-    run renameTerminator(&mut blocks[block].terminator, &mut rename)
-    block = block + usize.ONE
-  }
-  drop rename
-  moveVariables(&mut function.*, returned, usize.ZERO)
-  // Drops of the local on paths that do not return it, such as a failure exit, now drop the
-  // result local, guarded by the same flags.
-  let mut locals = List<Local>.asMutSlice(&mut function.locals)
-  let mut at = usize.ZERO
-  while at < locals.length {
-    if let LocalKind.DropFlag {local: guarded, path} = &mut locals[at].kind {
-      if guarded == returned { guarded = usize.ZERO }
-      let mut steps = List<Projection>.asMutSlice(&mut path)
-      let mut step = usize.ZERO
-      while step < steps.length {
-        if let Projection.Index {local: index} = &mut steps[step] {
-          if index == returned { index = usize.ZERO }
-        }
-        step = step + usize.ONE
-      }
-    }
-    at = at + usize.ONE
-  }
-  return true
-}
-
 // A debug build's source variable held in `from` is held in `to` once a rewrite merges them.
 fn moveVariables(function: &mut MirFunction, from: usize, to: usize) -> () {
   let mut variables = List<Variable>.asMutSlice(&mut function.variables)
@@ -640,54 +577,6 @@ effect fn renameTerminator(terminator: &mut Terminator, rename: &mut Rename) -> 
   return ()
 }
 
-// The local `renameReturned` can turn into the result local, or `usize.MAX`.
-effect fn returnedLocal(function: &MirFunction) -> usize ! OutOfMemoryError ? &mut Allocator | &mut Types {
-  // A suspending frame keeps its locals in the frame; leave it alone.
-  if let Option<Origin>.Some {..} = &function.suspension { return usize.MAX }
-  if List<Cancel>.length(&function.cancels) != usize.ZERO { return usize.MAX }
-  let locals = List<Local>.asSlice(&function.locals)
-  if locals.length == usize.ZERO || !isReturn(function, usize.ZERO) { return usize.MAX }
-  let blocks = List<Block>.asSlice(&function.blocks)
-  let mut returned = usize.MAX
-  let mut exits = List<usize>.make()
-  let mut block = usize.ZERO
-  while block < blocks.length {
-    if let Terminator.Relinquish {..} = &blocks[block].terminator { return usize.MAX }
-    if terminatorNames(&blocks[block].terminator, usize.ZERO) != usize.ZERO { return usize.MAX }
-    let statements = List<Statement>.asSlice(&blocks[block].statements)
-    let mut at = usize.ZERO
-    while at < statements.length {
-      if statementNames(&statements[at], usize.ZERO) != usize.ZERO {
-        let source = match &statements[at] {
-          Statement.Assign {destination, value: Rvalue.Use {value: used}, ..} => {
-            if wholePlace(&destination) != usize.ZERO { return usize.MAX }
-            wholeLocal(&used)
-          }
-          _ => { return usize.MAX }
-        }
-        if source == usize.MAX || (returned != usize.MAX && source != returned) { return usize.MAX }
-        returned = source
-        // Nothing after the move in its own block may name the local.
-        let mut after = at + usize.ONE
-        while after < statements.length {
-          if statementNames(&statements[after], source) != usize.ZERO { return usize.MAX }
-          after = after + usize.ONE
-        }
-        if terminatorNames(&blocks[block].terminator, source) != usize.ZERO { return usize.MAX }
-        let following = run MirWalk.successors(function, block)
-        run List<usize>.appendSlice(&mut exits, List<usize>.asSlice(&following))
-      }
-      at = at + usize.ONE
-    }
-    block = block + usize.ONE
-  }
-  if returned == usize.MAX || returned == usize.ZERO || !isUserOrTemp(function, returned) { return usize.MAX }
-  if MirFunction.reportsThrough(function, returned) { return usize.MAX }
-  if !(run Type.equalsShared(&locals[returned].ty, &locals[usize.ZERO].ty)) { return usize.MAX }
-  if run reachedNames(function, &exits, returned) { return usize.MAX }
-  return returned
-}
-
 // Where a temporary is written whole: statement `index` of `block`, or its terminator when `index`
 // is `usize.MAX`. `next` links the local's next site, or is `usize.MAX`.
 struct JoinSite {
@@ -698,8 +587,8 @@ struct JoinSite {
 
 impl Copy for JoinSite {}
 
-// The whole writes of every temporary, gathered in one walk, as one linked list of sites for each
-// local.
+// The whole writes of every user or temp local, gathered in one walk, as one linked list of sites
+// for each local.
 struct JoinSites {
   sites: List<JoinSite>,
   first: List<usize>,
@@ -729,8 +618,7 @@ impl JoinSites {
         index = index + usize.ONE
       }
       if let Terminator.Call {call} = &blocks[block].terminator {
-  let CallTerminator {destination, ..} = &call.get().*
-
+        let CallTerminator {destination, ..} = &call.get().*
         let local = wholePlace(&destination)
         if local != usize.MAX && isUserOrTemp(function, local) { run table.add(local, block, usize.MAX) }
       }
@@ -838,22 +726,11 @@ impl Incoming {
   }
 }
 
-// The most blocks `joinable` walks for one copy before it gives up on it.
+// The most blocks a graph walk visits for one candidate before giving up on it.
 fn joinWalkLimit() -> usize { return 256 }
 
 // Merges a temporary that is only ever written whole, and read only by one whole move or copy into
-// another temporary, into that temporary. The arms of an `if` or `match` each write the value of
-// the arm into a temporary of their own, which a join block then copies into the temporary of the
-// whole expression, so a nested `match` copies a large result once for each level. After the merge
-// each arm writes the outer temporary directly. No block that a write of the inner temporary
-// reaches before the copy may name the outer one, so its earlier value is dead wherever the inner
-// one was live. A copy that can run again with no write of the inner temporary in between reads
-// the value that temporary still holds, so the two merge only when nothing but the copy changes
-// the outer one: a loop that counts down a copy of a value set before it keeps both.
-//
-// With `bindings`, the target is instead a `let` binding that the copy alone writes, after every
-// temporary has merged, so a call that writes the join still writes a temporary and the backend's
-// `joinBindings` lets it write the binding.
+// another temporary, or into a `let` binding that the copy alone writes, into that local.
 effect fn mergeJoins(function: &mut MirFunction, bindings: bool, table: &mut UseTable, sites: &mut JoinSites) -> bool ! OutOfMemoryError ? &mut Allocator | &mut Types {
   let mut incoming = Incoming.unbuilt()
   let mut removed = List<JoinSite>.make()
@@ -991,8 +868,7 @@ effect fn joinable(
 }
 
 // Whether the copy at statement `at` of `block` can run twice with no write of `source` in
-// between, or the walk back from it takes more than `joinWalkLimit` blocks to tell. The walk marks
-// each block it visits in `visited` with `mark`, which no earlier walk used.
+// between, or the walk back from it takes more than `joinWalkLimit` blocks to tell.
 effect fn repeats(
   function: &MirFunction,
   sites: &JoinSites,
@@ -1003,9 +879,6 @@ effect fn repeats(
   visited: &mut List<usize>,
   mark: usize,
 ) -> bool ! OutOfMemoryError ? &mut Allocator {
-  // No path passes a block that writes the source without meeting the write, so the walk back
-  // stops at each. The copy's own block stops it when the write follows the copy, and a write
-  // before the copy there precedes every run of it.
   let all = List<JoinSite>.asSlice(&sites.sites)
   let mut site = List<usize>.get(&sites.first, source)
   while site != usize.MAX {
@@ -1029,143 +902,6 @@ effect fn repeats(
   return false
 }
 
-// Turns a local that one move or copy out of a part of a temporary alone writes into that part, when
-// nothing after the move names the temporary. `let head = match move parsed { Success {value} =>
-// value ... }` then keeps the head where the call that made `parsed` wrote it, instead of copying
-// it out of the result. The local's drops and borrows name the part instead, and its debug
-// variable has no slot.
-effect fn aliasParts(function: &mut MirFunction, table: &mut UseTable, sites: &mut JoinSites) -> bool ! OutOfMemoryError ? &mut Allocator | &mut Types {
-  let mut changed = false
-  let mut block = usize.ZERO
-  while block < List<Block>.length(&function.blocks) {
-    let mut at = usize.ZERO
-    while at < List<Statement>.length(&List<Block>.asSlice(&function.blocks)[block].statements) {
-      let mut bound = usize.MAX
-      let mut part = Option<Place>.none()
-      if let Statement.Assign {destination, value: Rvalue.Use {value: used}, ..} = &List<Statement>.asSlice(&List<Block>.asSlice(&function.blocks)[block].statements)[at] {
-        bound = wholePlace(&destination)
-        // A copy whose source nothing names afterwards is a move as well.
-        let read = match &used {
-          Operand.Move {place} => Option<&Place>.some(&place)
-          Operand.Copy {place} => Option<&Place>.some(&place)
-          _ => Option<&Place>.none()
-        }
-        if let Option<&Place>.Some {value: source} = move read {
-          if bound != usize.MAX && partPath(source) && source.local != bound {
-            part = Option<Place>.some(run copyPlace(source))
-          }
-        }
-      }
-      if let Option<Place>.Some {value: source} = move part {
-        // A counting walk must pass every name of `bound`, none of them an index or behind a
-        // dereference.
-        let mut counting = Rename.make(bound, run copyPlace(&source), false)
-        if run aliasable(&function.*, &table.*, &sites.*, block, at, bound, &source) {
-          run renameAll(&mut function.*, &mut counting)
-        }
-        if counting.count == UseTable.uses(&table.*, bound).named && !counting.blocked && counting.count != usize.ZERO {
-          drop List<Statement>.remove(&mut List<Block>.asMutSlice(&mut function.blocks)[block].statements, at)
-          let mut rename = Rename.make(bound, move source, true)
-          run renameAll(&mut function.*, &mut rename)
-          drop rename
-          moveVariables(&mut function.*, bound, usize.MAX)
-          table.* = run UseTable.of(&function.*)
-          sites.* = run JoinSites.of(&function.*)
-          changed = true
-          continue
-        }
-      }
-      at = at + usize.ONE
-    }
-    block = block + usize.ONE
-  }
-  return changed
-}
-
-// Whether a place is a part of its local at a fixed offset: fields, constant elements, and members
-// of a variant or union, with no index or dereference.
-fn partPath(place: &Place) -> bool {
-  let steps = List<Projection>.asSlice(&place.projections)
-  if steps.length == usize.ZERO { return false }
-  let mut at = usize.ZERO
-  while at < steps.length {
-    let fixed = match &steps[at] {
-      Projection.Field {..} => true
-      Projection.ConstIndex {..} => true
-      Projection.VariantField {..} => true
-      Projection.Payload {..} => true
-      _ => false
-    }
-    if !fixed { return false }
-    at = at + usize.ONE
-  }
-  return true
-}
-
-effect fn renameAll(function: &mut MirFunction, rename: &mut Rename) -> () ! OutOfMemoryError ? &mut Allocator {
-  let mut blocks = List<Block>.asMutSlice(&mut function.blocks)
-  let mut block = usize.ZERO
-  while block < blocks.length {
-    let mut statements = List<Statement>.asMutSlice(&mut blocks[block].statements)
-    let mut at = usize.ZERO
-    while at < statements.length {
-      run renameStatement(&mut statements[at], &mut rename.*)
-      at = at + usize.ONE
-    }
-    drop statements
-    run renameTerminator(&mut blocks[block].terminator, &mut rename.*)
-    block = block + usize.ONE
-  }
-  return ()
-}
-
-// Whether `bound = source`, statement `at` of `block`, can make `bound` the place `source`.
-// `bound` is a user binding or temporary of a declared type that this move alone writes whole,
-// with no drop flag; `source` is a part of a temporary that nothing borrows or guards with a drop
-// flag, and that no statement after the move names, in its block or in any block it can reach.
-effect fn aliasable(
-  function: &MirFunction,
-  table: &UseTable,
-  sites: &JoinSites,
-  block: usize,
-  at: usize,
-  bound: usize,
-  source: &Place,
-) -> bool ! OutOfMemoryError ? &mut Allocator | &mut Types {
-  let whole = source.local
-  if !isUserOrTemp(function, bound) || !isTemp(function, whole) { return false }
-  // Only a declared type can be large enough for its copy to matter; a scalar is a register.
-  if !nominal(&List<Local>.asSlice(&function.locals)[bound].ty) { return false }
-  if List<usize>.get(&sites.count, bound) != usize.ONE { return false }
-  let only = List<JoinSite>.get(&sites.sites, List<usize>.get(&sites.first, bound))
-  if only.block != block || only.index != at { return false }
-  if UseTable.flagged(table, bound) { return false }
-  let sourceUses = UseTable.uses(table, whole)
-  if sourceUses.borrowed || UseTable.flagged(table, whole) { return false }
-  let blocks = List<Block>.asSlice(&function.blocks)
-  let statements = List<Statement>.asSlice(&blocks[block].statements)
-  let mut index = at + usize.ONE
-  while index < statements.length {
-    if statementNames(&statements[index], whole) != usize.ZERO { return false }
-    index = index + usize.ONE
-  }
-  if terminatorNames(&blocks[block].terminator, whole) != usize.ZERO { return false }
-  let following = run MirWalk.successors(function, block)
-  if run reachedNames(function, &following, whole) { return false }
-  return true
-}
-
-// Whether `local` is a user binding whose only whole write is statement `at` of `block`.
-fn boundOnlyHere(function: &MirFunction, sites: &JoinSites, local: usize, block: usize, at: usize) -> bool {
-  match &List<Local>.asSlice(&function.locals)[local].kind {
-    LocalKind.User {..} => ()
-    _ => { return false }
-  }
-  if List<usize>.get(&sites.count, local) != usize.ONE { return false }
-  let only = List<JoinSite>.get(&sites.sites, List<usize>.get(&sites.first, local))
-  return only.block == block && only.index == at
-}
-
 // Names `target` at every whole write of `source`, which `joinable` found are its only names but
 // the copy.
 fn renameSites(function: &mut MirFunction, sites: &JoinSites, source: usize, target: usize) -> () {
@@ -1177,8 +913,9 @@ fn renameSites(function: &mut MirFunction, sites: &JoinSites, source: usize, tar
     site = write.next
     if write.index == usize.MAX {
       if let Terminator.Call {call} = &mut blocks[write.block].terminator {
-  let CallTerminator {destination, ..} = &mut call.getMut().*
- destination.local = target }
+        let CallTerminator {destination, ..} = &mut call.getMut().*
+        destination.local = target
+      }
       continue
     }
     let mut statements = List<Statement>.asMutSlice(&mut blocks[write.block].statements)
@@ -1189,9 +926,7 @@ fn renameSites(function: &mut MirFunction, sites: &JoinSites, source: usize, tar
 
 // Collapses `b = v; ...; a = b` within a block into `a = v` when `b` is a whole user binding or
 // temporary named nowhere else and `a` is a whole local of the same type that nothing borrows,
-// drops or names in between. Lowering moves a call's result through a temporary, a `let` and
-// further temporaries before it reaches its destination, and each step is a copy LLVM keeps for a
-// large value.
+// drops or names in between.
 effect fn collapseCopies(function: &mut MirFunction) -> () ! OutOfMemoryError ? &mut Allocator | &mut Types {
   let mut table = run UseTable.of(&function.*)
   let mut block = usize.ZERO
@@ -1281,8 +1016,7 @@ effect fn forwardResults(function: &mut MirFunction, table: &mut UseTable) -> ()
       let mut blocks = List<Block>.asMutSlice(&mut function.blocks)
       let mut continuation = usize.MAX
       if let Terminator.Call {call} = &mut blocks[at].terminator {
-  let CallTerminator {destination, normal, ..} = &mut call.getMut().*
-
+        let CallTerminator {destination, normal, ..} = &mut call.getMut().*
         UseTable.forget(&mut table.*, destination.local)
         destination.local = candidate
         continuation = normal
@@ -1302,8 +1036,7 @@ effect fn resultCandidate(function: &MirFunction, table: &UseTable, at: usize) -
   let mut next = usize.MAX
   let mut failed = usize.MAX
   if let Terminator.Call {call} = &blocks[at].terminator {
-  let CallTerminator {callee, destination, normal, failure, ..} = &call.get().*
-
+    let CallTerminator {callee, destination, normal, failure, ..} = &call.get().*
     // C calls check their destination against the foreign signature; leave them alone.
     if !silkCallee(&callee) { return usize.MAX }
     if let Option<FailureEdge>.Some {value: edge} = &failure { failed = edge.target }
@@ -1344,175 +1077,6 @@ effect fn resultCandidate(function: &MirFunction, table: &UseTable, at: usize) -
   return target
 }
 
-/// A `let` binding that the calls writing a temporary can write instead, for the move of that
-/// temporary into the binding at statement `index` of `block`.
-pub struct JoinBinding {
-  pub block: usize,
-  pub index: usize,
-  pub binding: usize,
-  /// The blocks whose calls write the temporary.
-  pub calls: List<usize>,
-}
-
-/// All single-call and multi-call direct-write binding candidates of a MIR function, computed in
-/// one linear pass over the function's blocks and one shared [`UseTable`].
-pub struct DirectBindings {
-  /// For each block, the borrowed `let` binding its `Call` can write in place of its temporary,
-  /// or `usize.MAX`; empty when the function has no qualifying calls or moves.
-  pub single: List<usize>,
-  /// Moves `x = t` where every write of temporary `t` is a call and `x` is a borrowed `let`
-  /// binding defined only by the move.
-  pub joins: List<JoinBinding>,
-}
-
-/// Finds all single-call and multi-call direct-write binding candidates of `function` in a single
-/// pass over its blocks.
-///
-/// For a single call going straight into `let x = run f(...)` where `x` is borrowed later (#2515),
-/// the call is `x`'s only definition, so no earlier value of `x` is live and no borrow of `x` can
-/// reach the call. For a join move `x = t` where every write of temporary `t` is a Silk call and
-/// `x` is a borrowed `let` binding defined only by the move, each call writes `x` directly.
-pub effect fn directBindings(function: &MirFunction) -> DirectBindings ! OutOfMemoryError ? &mut Allocator | &mut Types {
-  let mut single = List<usize>.make()
-  let mut joins = List<JoinBinding>.make()
-  if !hasCall(function) {
-    return DirectBindings {single: move single, joins: move joins}
-  }
-  let blocks = List<Block>.asSlice(&function.blocks)
-  let locals = List<Local>.asSlice(&function.locals)
-  let mut written = run List<usize>.makeWithCapacity(locals.length)
-  run List<usize>.appendRepeated(&mut written, usize.ZERO, locals.length)
-  let mut wholeCalled = run List<usize>.makeWithCapacity(locals.length)
-  run List<usize>.appendRepeated(&mut wholeCalled, usize.ZERO, locals.length)
-  let mut anyCalled = run List<usize>.makeWithCapacity(locals.length)
-  run List<usize>.appendRepeated(&mut anyCalled, usize.ZERO, locals.length)
-  let mut callFirst = run List<usize>.makeWithCapacity(locals.length)
-  run List<usize>.appendRepeated(&mut callFirst, usize.MAX, locals.length)
-  let mut callNext = run List<usize>.makeWithCapacity(blocks.length)
-  run List<usize>.appendRepeated(&mut callNext, usize.MAX, blocks.length)
-  let mut moves = usize.ZERO
-  // Walk blocks backwards so each local's call linked list yields blocks in ascending order.
-  let mut block = blocks.length
-  while block > usize.ZERO {
-    block = block - usize.ONE
-    let statements = List<Statement>.asSlice(&blocks[block].statements)
-    let mut index = usize.ZERO
-    while index < statements.length {
-      if let Statement.Assign {destination, value, ..} = &statements[index] {
-        let local = wholePlace(&destination)
-        if local != usize.MAX {
-          let count = List<usize>.get(&written, local)
-          List<usize>.set(&mut written, local, count + usize.ONE)
-          if let Rvalue.Use {..} = &value { moves = moves + usize.ONE }
-        }
-      }
-      index = index + usize.ONE
-    }
-    if let Terminator.Call {call} = &blocks[block].terminator {
-  let CallTerminator {destination, ..} = &call.get().*
-
-      let target = destination.local
-      let nextAny = List<usize>.get(&anyCalled, target) + usize.ONE
-      List<usize>.set(&mut anyCalled, target, nextAny)
-      let prevFirst = List<usize>.get(&callFirst, target)
-      List<usize>.set(&mut callNext, block, prevFirst)
-      List<usize>.set(&mut callFirst, target, block)
-      let whole = wholePlace(&destination)
-      if whole != usize.MAX {
-        let nextWhole = List<usize>.get(&wholeCalled, whole) + usize.ONE
-        List<usize>.set(&mut wholeCalled, whole, nextWhole)
-      }
-    }
-  }
-  if moves == usize.ZERO {
-    return DirectBindings {single: move single, joins: move joins}
-  }
-  let uses = run UseTable.of(function)
-  run List<usize>.reserveExact(&mut single, blocks.length)
-  run List<usize>.appendRepeated(&mut single, usize.MAX, blocks.length)
-  let mut at = usize.ZERO
-  while at < blocks.length {
-    let mut temporary = usize.MAX
-    let mut next = usize.MAX
-    if let Terminator.Call {call} = &blocks[at].terminator {
-  let CallTerminator {callee, destination, normal, ..} = &call.get().*
-
-      if silkCallee(&callee) {
-        temporary = wholePlace(&destination)
-        next = normal
-      }
-    }
-    if temporary != usize.MAX && isTemp(function, temporary) {
-      let statements = List<Statement>.asSlice(&blocks[next].statements)
-      if statements.length > usize.ZERO {
-        let mut binding = usize.MAX
-        if let Statement.Assign {destination, value: Rvalue.Use {value: used}, ..} = &statements[usize.ZERO] {
-          if wholeLocal(&used) == temporary {
-            binding = wholePlace(&destination)
-          }
-        }
-        if binding != usize.MAX && binding != temporary
-          && isUserOrTemp(function, binding) && !isTemp(function, binding)
-          && List<usize>.get(&written, binding) == usize.ONE
-          && List<usize>.get(&anyCalled, binding) == usize.ZERO {
-          let temporaryUses = UseTable.uses(&uses, temporary)
-          if temporaryUses.named == 2 && !temporaryUses.borrowed && !temporaryUses.dropped
-            && !UseTable.flagged(&uses, temporary)
-            && UseTable.uses(&uses, binding).borrowed && !UseTable.flagged(&uses, binding)
-            && terminatorNames(&blocks[at].terminator, binding) == usize.ZERO
-            && (run Type.equalsShared(&locals[temporary].ty, &locals[binding].ty)) {
-            List<usize>.set(&mut single, at, binding)
-          }
-        }
-      }
-    }
-    at = at + usize.ONE
-  }
-  block = usize.ZERO
-  while block < blocks.length {
-    let statements = List<Statement>.asSlice(&blocks[block].statements)
-    let mut index = usize.ZERO
-    while index < statements.length {
-      let mut binding = usize.MAX
-      let mut temporary = usize.MAX
-      if let Statement.Assign {destination, value: Rvalue.Use {value: used}, ..} = &statements[index] {
-        binding = wholePlace(&destination)
-        temporary = wholeLocal(&used)
-      }
-      index = index + usize.ONE
-      if binding == usize.MAX || temporary == usize.MAX || binding == temporary { continue }
-      if !isUserOrTemp(function, binding) || isTemp(function, binding) || !isTemp(function, temporary) { continue }
-      let calls = List<usize>.get(&wholeCalled, temporary)
-      if calls == usize.ZERO || List<usize>.get(&written, temporary) != usize.ZERO { continue }
-      if List<usize>.get(&written, binding) != usize.ONE || List<usize>.get(&wholeCalled, binding) != usize.ZERO { continue }
-      let temporaryUses = UseTable.uses(&uses, temporary)
-      if temporaryUses.named != calls + usize.ONE || temporaryUses.borrowed || temporaryUses.dropped || UseTable.flagged(&uses, temporary) { continue }
-      if !UseTable.uses(&uses, binding).borrowed || UseTable.flagged(&uses, binding) { continue }
-      if !(run Type.equalsShared(&locals[temporary].ty, &locals[binding].ty)) { continue }
-      let mut writers = List<usize>.make()
-      let mut valid = true
-      let mut callBlock = List<usize>.get(&callFirst, temporary)
-      while callBlock != usize.MAX {
-        if let Terminator.Call {call} = &blocks[callBlock].terminator {
-  let CallTerminator {callee, ..} = &call.get().*
-
-          if !silkCallee(&callee) || terminatorNames(&blocks[callBlock].terminator, temporary) != usize.ONE
-            || terminatorNames(&blocks[callBlock].terminator, binding) != usize.ZERO {
-            valid = false
-            break
-          }
-          run List<usize>.append(&mut writers, callBlock)
-        }
-        callBlock = List<usize>.get(&callNext, callBlock)
-      }
-      if !valid { continue }
-      run List<JoinBinding>.append(&mut joins, JoinBinding {block: block, index: index - usize.ONE, binding: binding, calls: move writers})
-    }
-    block = block + usize.ONE
-  }
-  return DirectBindings {single: move single, joins: move joins}
-}
-
 // A by-value argument and the snapshot statement it can replace.
 struct Snapshot {
   argument: usize,
@@ -1540,8 +1104,7 @@ effect fn forwardArguments(function: &mut MirFunction, table: &mut UseTable) -> 
       let whole = wholePlace(&source)
       let mut snapshot = usize.MAX
       if let Terminator.Call {call} = &mut blocks[at].terminator {
-  let CallTerminator {arguments, ..} = &mut call.getMut().*
-
+        let CallTerminator {arguments, ..} = &mut call.getMut().*
         let mut listed = List<Operand>.asMutSlice(&mut arguments)
         snapshot = match &listed[picked.argument] {
           Operand.Move {place} => place.local
@@ -1567,22 +1130,6 @@ effect fn forwardArguments(function: &mut MirFunction, table: &mut UseTable) -> 
   return ()
 }
 
-// Whether a place's projections are all fixed offsets into its local.
-fn fixedPath(place: &Place) -> bool {
-  let steps = List<Projection>.asSlice(&place.projections)
-  let mut at = usize.ZERO
-  while at < steps.length {
-    let fixed = match &steps[at] {
-      Projection.Field {..} => true
-      Projection.ConstIndex {..} => true
-      _ => false
-    }
-    if !fixed { return false }
-    at = at + usize.ONE
-  }
-  return true
-}
-
 // The arguments of the call ending block `at` that can pass their source place directly, ordered
 // by the statement that snapshots them.
 effect fn argumentCandidates(function: &MirFunction, table: &UseTable, at: usize) -> List<Snapshot> ! OutOfMemoryError ? &mut Allocator {
@@ -1591,8 +1138,7 @@ effect fn argumentCandidates(function: &MirFunction, table: &UseTable, at: usize
   let block = &blocks[at]
   let arguments = match &block.terminator {
     Terminator.Call {call} => {
-  let CallTerminator {callee, arguments, ..} = &call.get().*
-
+      let CallTerminator {callee, arguments, ..} = &call.get().*
       if !silkCallee(&callee) { return move found }
       List<Operand>.asSlice(&arguments)
     }
@@ -1648,6 +1194,22 @@ effect fn argumentCandidates(function: &MirFunction, table: &UseTable, at: usize
     }
   }
   return move ordered
+}
+
+// Whether a place's projections are all fixed offsets into its local.
+fn fixedPath(place: &Place) -> bool {
+  let steps = List<Projection>.asSlice(&place.projections)
+  let mut at = usize.ZERO
+  while at < steps.length {
+    let fixed = match &steps[at] {
+      Projection.Field {..} => true
+      Projection.ConstIndex {..} => true
+      _ => false
+    }
+    if !fixed { return false }
+    at = at + usize.ONE
+  }
+  return true
 }
 
 // The operand of an aggregate field, variant field or injection at `index` of `value`, counting
@@ -1800,43 +1362,258 @@ fn fieldCandidate(function: &MirFunction, table: &UseTable, block: usize) -> Opt
   return Option<FieldSnapshot>.none()
 }
 
+// Locals whose cached `UseTable` entries are stale after an in-place rewrite.
+struct DirtyLocals {
+  flags: List<bool>,
+  list: List<usize>,
+}
+
+impl DirtyLocals {
+  effect fn make(count: usize) -> DirtyLocals ! OutOfMemoryError ? &mut Allocator {
+    let mut flags = run List<bool>.makeWithCapacity(count)
+    run List<bool>.appendRepeated(&mut flags, false, count)
+    return DirtyLocals { flags: move flags, list: List<usize>.make() }
+  }
+
+  effect fn mark(self: &mut Self, local: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+    if !List<bool>.get(&self.flags, local) {
+      List<bool>.set(&mut self.flags, local, true)
+      run List<usize>.append(&mut self.list, local)
+    }
+    return ()
+  }
+
+  fn isDirty(self: &Self, local: usize) -> bool {
+    return List<bool>.get(&self.flags, local)
+  }
+
+  fn any(self: &Self) -> bool {
+    return List<usize>.length(&self.list) != usize.ZERO
+  }
+
+  fn clear(self: &mut Self) -> () {
+    while let Option<usize>.Some { value: local } = List<usize>.pop(&mut self.list) {
+      List<bool>.set(&mut self.flags, local, false)
+    }
+    return ()
+  }
+}
+
+// Turns a local that one move or copy out of a part of a temporary alone writes into that part, when
+// nothing after the move names the temporary.
+effect fn aliasParts(function: &mut MirFunction, table: &mut UseTable, sites: &mut JoinSites) -> bool ! OutOfMemoryError ? &mut Allocator | &mut Types {
+  let mut changed = false
+  let mut dirty = run DirtyLocals.make(List<Local>.length(&function.locals))
+  let mut block = usize.ZERO
+  while block < List<Block>.length(&function.blocks) {
+    let mut at = usize.ZERO
+    let mut removedInBlock = usize.ZERO
+    while at < List<Statement>.length(&List<Block>.asSlice(&function.blocks)[block].statements) {
+      let mut bound = usize.MAX
+      let mut part = Option<Place>.none()
+      if let Statement.Assign {destination, value: Rvalue.Use {value: used}, ..} = &List<Statement>.asSlice(&List<Block>.asSlice(&function.blocks)[block].statements)[at] {
+        bound = wholePlace(&destination)
+        // A copy whose source nothing names afterwards is a move as well.
+        let read = match &used {
+          Operand.Move {place} => Option<&Place>.some(&place)
+          Operand.Copy {place} => Option<&Place>.some(&place)
+          _ => Option<&Place>.none()
+        }
+        if let Option<&Place>.Some {value: source} = move read {
+          if bound != usize.MAX && partPath(source) && source.local != bound {
+            part = Option<Place>.some(run copyPlace(source))
+          }
+        }
+      }
+      if let Option<Place>.Some {value: source} = move part {
+        if dirty.isDirty(bound) || dirty.isDirty(source.local) {
+          table.* = run UseTable.of(&function.*)
+          sites.* = run JoinSites.of(&function.*)
+          dirty.clear()
+          removedInBlock = usize.ZERO
+        }
+        // A counting walk must pass every name of `bound`, none of them an index or behind a
+        // dereference.
+        let mut counting = Rename.make(bound, run copyPlace(&source), false)
+        if run aliasable(&function.*, &table.*, &sites.*, block, at, at + removedInBlock, bound, &source) {
+          run renameAll(&mut function.*, &mut counting)
+        }
+        if counting.count == UseTable.uses(&table.*, bound).named && !counting.blocked && counting.count != usize.ZERO {
+          let sourceLocal = source.local
+          drop List<Statement>.remove(&mut List<Block>.asMutSlice(&mut function.blocks)[block].statements, at)
+          let mut rename = Rename.make(bound, move source, true)
+          run renameAll(&mut function.*, &mut rename)
+          drop rename
+          moveVariables(&mut function.*, bound, usize.MAX)
+          run dirty.mark(bound)
+          run dirty.mark(sourceLocal)
+          removedInBlock = removedInBlock + usize.ONE
+          changed = true
+          continue
+        }
+      }
+      at = at + usize.ONE
+    }
+    block = block + usize.ONE
+  }
+  if dirty.any() {
+    table.* = run UseTable.of(&function.*)
+    sites.* = run JoinSites.of(&function.*)
+  }
+  return changed
+}
+
+// Whether a place is a part of its local at a fixed offset: fields, constant elements, and members
+// of a variant or union, with no index or dereference.
+fn partPath(place: &Place) -> bool {
+  let steps = List<Projection>.asSlice(&place.projections)
+  if steps.length == usize.ZERO { return false }
+  let mut at = usize.ZERO
+  while at < steps.length {
+    let fixed = match &steps[at] {
+      Projection.Field {..} => true
+      Projection.ConstIndex {..} => true
+      Projection.VariantField {..} => true
+      Projection.Payload {..} => true
+      _ => false
+    }
+    if !fixed { return false }
+    at = at + usize.ONE
+  }
+  return true
+}
+
+effect fn renameAll(function: &mut MirFunction, rename: &mut Rename) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut blocks = List<Block>.asMutSlice(&mut function.blocks)
+  let mut block = usize.ZERO
+  while block < blocks.length {
+    let mut statements = List<Statement>.asMutSlice(&mut blocks[block].statements)
+    let mut at = usize.ZERO
+    while at < statements.length {
+      run renameStatement(&mut statements[at], &mut rename.*)
+      at = at + usize.ONE
+    }
+    drop statements
+    run renameTerminator(&mut blocks[block].terminator, &mut rename.*)
+    block = block + usize.ONE
+  }
+  return ()
+}
+
+// Whether `bound = source`, statement `at` of `block`, can make `bound` the place `source`.
+effect fn aliasable(
+  function: &MirFunction,
+  table: &UseTable,
+  sites: &JoinSites,
+  block: usize,
+  at: usize,
+  siteAt: usize,
+  bound: usize,
+  source: &Place,
+) -> bool ! OutOfMemoryError ? &mut Allocator | &mut Types {
+  let whole = source.local
+  if !isUserOrTemp(function, bound) || !isTemp(function, whole) { return false }
+  if !nominal(&List<Local>.asSlice(&function.locals)[bound].ty) { return false }
+  if List<usize>.get(&sites.count, bound) != usize.ONE { return false }
+  let only = List<JoinSite>.get(&sites.sites, List<usize>.get(&sites.first, bound))
+  if only.block != block || only.index != siteAt { return false }
+  if UseTable.flagged(table, bound) { return false }
+  let sourceUses = UseTable.uses(table, whole)
+  if sourceUses.borrowed || UseTable.flagged(table, whole) { return false }
+  let blocks = List<Block>.asSlice(&function.blocks)
+  let statements = List<Statement>.asSlice(&blocks[block].statements)
+  let mut index = at + usize.ONE
+  while index < statements.length {
+    if statementNames(&statements[index], whole) != usize.ZERO { return false }
+    index = index + usize.ONE
+  }
+  if terminatorNames(&blocks[block].terminator, whole) != usize.ZERO { return false }
+  let following = run MirWalk.successors(function, block)
+  if run reachedNames(function, &following, whole) { return false }
+  return true
+}
+
+// Whether `local` is a user binding whose only whole write is statement `at` of `block`.
+fn boundOnlyHere(function: &MirFunction, sites: &JoinSites, local: usize, block: usize, at: usize) -> bool {
+  match &List<Local>.asSlice(&function.locals)[local].kind {
+    LocalKind.User {..} => ()
+    _ => { return false }
+  }
+  if List<usize>.get(&sites.count, local) != usize.ONE { return false }
+  let only = List<JoinSite>.get(&sites.sites, List<usize>.get(&sites.first, local))
+  return only.block == block && only.index == at
+}
+
+fn nominal(ty: &Interned<Type>) -> bool {
+  return Interned<Type>.with<bool>(ty, |value: &Type| -> bool {
+    return match &value.* {
+      Type.Nominal {..} => true
+      _ => false
+    }
+  })
+}
+
+effect fn markPlaceLocals(place: &Place, dirty: &mut DirtyLocals) -> () ! OutOfMemoryError ? &mut Allocator {
+  run dirty.mark(place.local)
+  let steps = List<Projection>.asSlice(&place.projections)
+  let mut at = usize.ZERO
+  while at < steps.length {
+    if let Projection.Index { local: index } = &steps[at] {
+      run dirty.mark(index)
+    }
+    at = at + usize.ONE
+  }
+  return ()
+}
+
+effect fn markStatementLocals(statement: &Statement, dirty: &mut DirtyLocals) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count = MirWalk.statementSlots(statement)
+  let mut at = usize.ZERO
+  while at < count {
+    if let Option<&Place>.Some { value: place } = MirWalk.slotPlace(MirWalk.statementSlot(statement, at)) {
+      run markPlaceLocals(place, &mut dirty.*)
+    }
+    at = at + usize.ONE
+  }
+  return ()
+}
+
 // Splits a local built whole by one aggregate of moved locals, and otherwise only named through
 // its fields, into those locals: `e = {a, b}; ... e.0 ...` reads `a` in place of `e.0`. A composed
 // Effect is such a local: `run Effect.map(move inner, f)` builds `{inner, f}` from the function's
 // parameters, and every step of the run names a part of it. In a suspending frame both live in
 // the frame, so the aggregate was a copy of each parameter that LLVM cannot remove.
-//
-// A part's source is a whole temporary the same block defines earlier, named only there and in
-// the aggregate, or a parameter named only by the aggregate or by the one snapshot that a source
-// temporary copies or moves it into. Nothing borrows, drops or flags a source. Between the
-// earliest source definition and the aggregate nothing names the split local, a parameter source
-// is used outside every loop, and the split local is no call's destination and no debug
-// variable. Its drop flags guard a field path, which moves to the source.
 effect fn splitAggregates(function: &mut MirFunction) -> ()
   ! OutOfMemoryError
   ? &mut Allocator | &mut Types {
-  if let Option<Origin>.None = &function.suspension {
-    let locals = List<Local>.asSlice(&function.locals)
-    let mut hasComposed = false
-    let mut atLocal = usize.ZERO
-    while atLocal < locals.length {
-      if composedEffect(&locals[atLocal].ty) {
-        hasComposed = true
-        break
-      }
-      atLocal = atLocal + usize.ONE
-    }
-    if !hasComposed { return () }
-  }
   let mut table = run UseTable.of(&function.*)
+  let mut dirty = run DirtyLocals.make(List<Local>.length(&function.locals))
   let mut block = usize.ZERO
   while block < List<Block>.length(&function.blocks) {
     let mut at = usize.ZERO
     while at < List<Statement>.length(&List<Block>.asSlice(&function.blocks)[block].statements) {
-      let found = run splitCandidate(&mut function.*, &table, block, at)
+      let found = run splitCandidate(&mut function.*, &mut table, &mut dirty, block, at)
       if let Option<SplitPlan>.Some { value: plan } = move found {
+        run dirty.mark(plan.local)
+        let sources = List<usize>.asSlice(&plan.sources)
+        let mut s = usize.ZERO
+        while s < sources.length {
+          if sources[s] != usize.MAX {
+            run dirty.mark(sources[s])
+          }
+          s = s + usize.ONE
+        }
+        drop sources
+        let statements = List<Statement>.asSlice(&List<Block>.asSlice(&function.blocks)[block].statements)
+        let removed = List<usize>.asSlice(&plan.removed)
+        let mut r = usize.ZERO
+        while r < removed.length {
+          run markStatementLocals(&statements[removed[r]], &mut dirty)
+          r = r + usize.ONE
+        }
+        drop statements
+        drop removed
         run applySplit(&mut function.*, block, move plan)
-        table = run UseTable.of(&function.*)
 
         // The aggregate is gone; the statement now at `at` is the one after it.
         continue
@@ -2005,17 +1782,7 @@ effect fn inCycle(function: &MirFunction, block: usize) -> bool
   return false
 }
 
-// The split the aggregate at statement `at` of `block` allows, if any.
 // Whether `ty` is an Effect value, such as one a composition intrinsic builds.
-fn nominal(ty: &Interned<Type>) -> bool {
-  return Interned<Type>.with<bool>(ty, |value: &Type| -> bool {
-    return match &value.* {
-      Type.Nominal {..} => true
-      _ => false
-    }
-  })
-}
-
 fn composedEffect(ty: &Interned<Type>) -> bool {
   return Interned<Type>.with<bool>(ty, |value: &Type| -> bool {
     return match &value.* {
@@ -2027,9 +1794,23 @@ fn composedEffect(ty: &Interned<Type>) -> bool {
   })
 }
 
+effect fn refreshTable(
+  function: &MirFunction,
+  table: &mut UseTable,
+  dirty: &mut DirtyLocals,
+  local: usize,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  if dirty.isDirty(local) {
+    table.* = run UseTable.of(function)
+    dirty.clear()
+  }
+  return ()
+}
+
 effect fn splitCandidate(
   owner: &mut MirFunction,
-  table: &UseTable,
+  table: &mut UseTable,
+  dirty: &mut DirtyLocals,
   block: usize,
   at: usize,
 ) -> Option<SplitPlan>
@@ -2070,9 +1851,10 @@ effect fn splitCandidate(
 
   // `e = move t` right after the aggregate, with nothing naming `e` between, splits `e`.
   let mut local = built
-  let builtUses = UseTable.uses(table, built)
+  run refreshTable(function, &mut table.*, &mut dirty.*, built)
+  let builtUses = UseTable.uses(&table.*, built)
   if isTemp(function, built) && builtUses.named == 2 && !builtUses.borrowed && !builtUses.dropped
-    && !UseTable.flagged(table, built) {
+    && !UseTable.flagged(&table.*, built) {
     let mut next = at + usize.ONE
     while next < statements.length && statementNames(&statements[next], built) == usize.ZERO {
       next = next + usize.ONE
@@ -2125,11 +1907,12 @@ effect fn splitCandidate(
     if named == usize.MAX || named == local {
       return Option<SplitPlan>.none()
     }
+    run refreshTable(function, &mut table.*, &mut dirty.*, named)
     let mut source = usize.MAX
-    if isParameter(function, named) && splitSource(function, table, named, usize.ONE) {
+    if isParameter(function, named) && splitSource(function, &table.*, named, usize.ONE) {
       source = named
       parameter = true
-    } else if isTemp(function, named) && splitSource(function, table, named, 2) {
+    } else if isTemp(function, named) && splitSource(function, &table.*, named, 2) {
       let mut definition = at
       let mut found = false
       while definition > usize.ZERO {
@@ -2168,12 +1951,14 @@ effect fn splitCandidate(
       source = named
 
       // A snapshot of a parameter used nowhere else reads the parameter itself.
-      if snapshot != usize.MAX && isParameter(function, snapshot)
-        && splitSource(function, table, snapshot, usize.ONE)
-        && run Type.equalsShared(&locals[snapshot].ty, &locals[named].ty) {
-        source = snapshot
-        parameter = true
-        run List<usize>.append(&mut removed, definition)
+      if snapshot != usize.MAX && isParameter(function, snapshot) {
+        run refreshTable(function, &mut table.*, &mut dirty.*, snapshot)
+        if splitSource(function, &table.*, snapshot, usize.ONE)
+          && run Type.equalsShared(&locals[snapshot].ty, &locals[named].ty) {
+          source = snapshot
+          parameter = true
+          run List<usize>.append(&mut removed, definition)
+        }
       }
     } else {
       return Option<SplitPlan>.none()
@@ -2253,14 +2038,18 @@ effect fn splitCandidate(
     seen: usize.ZERO,
   }
   walkSplit(&mut owner.*, block, &removed, &mut walk)
+  if !walk.valid {
+    return Option<SplitPlan>.none()
+  }
+  run refreshTable(&owner.*, &mut table.*, &mut dirty.*, local)
 
   // Its one whole definition, the aggregate or `e = move t`, names it once.
-  let mut expected = UseTable.uses(table, local).named
+  let mut expected = UseTable.uses(&table.*, local).named
   if expected < usize.ONE {
     return Option<SplitPlan>.none()
   }
   expected = expected - usize.ONE
-  if !walk.valid || walk.seen != expected {
+  if walk.seen != expected {
     return Option<SplitPlan>.none()
   }
   return Option<SplitPlan>.some(

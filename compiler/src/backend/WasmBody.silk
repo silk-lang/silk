@@ -15,7 +15,8 @@
 //!   return or a trap read the frame, each of those moves the pointer down itself, and back if
 //!   it returns, and nothing else does.
 //! - `finish` makes the control flow structured by Ramsey's "Beyond Relooper" algorithm over the
-//!   dominator tree in reverse postorder, or a dispatch loop when the graph is irreducible.
+//!   dominator tree in reverse postorder, eliminating any irreducible cycles first via controlled
+//!   node splitting in `makeReducible`.
 //!
 //! Every function index, type index, object address and table slot a body needs is left out of
 //! its code and named by a `Relocation` the link fills in, so a body depends on nothing but its
@@ -4580,6 +4581,9 @@ struct Graph {
   /// Per node: its successors, as `[start, end)` into `edges`.
   successorStart: List<usize>,
   edges: List<usize>,
+  /// Per reachable node: its reachable predecessors, as `[start, end)` into `predecessors`.
+  predecessorStart: List<usize>,
+  predecessors: List<usize>,
   /// Per node: its reverse postorder number, or `usize.MAX` when unreachable.
   order: List<usize>,
   /// The nodes in reverse postorder.
@@ -4594,8 +4598,7 @@ struct Graph {
   /// first, as `[start, end)` into `children`.
   childStart: List<usize>,
   children: List<usize>,
-  /// Whether some loop is entered other than at its header, which leaves the nodes to a
-  /// dispatch loop.
+  /// Whether some loop is entered other than at its header.
   irreducible: bool,
 }
 
@@ -4818,7 +4821,9 @@ effect fn graphOf(body: &Body) -> Graph ! OutOfMemoryError ? &mut Allocator {
       List<usize>.set(&mut placedChildren, parent, done)
     }
   }
-  return Graph {successorStart: move successorStart, edges: move edges, order: move order, sequence: move sequence,
+  return Graph {successorStart: move successorStart, edges: move edges,
+    predecessorStart: move predecessorStart, predecessors: move predecessors,
+    order: move order, sequence: move sequence,
     dominator: move dominator, header: move header, merge: move merge, childStart: move childStart, children: move children,
     irreducible: irreducible}
 }
@@ -4872,7 +4877,8 @@ pub effect fn finish(body: &mut Body, reuseLocals: bool) -> Translated ! Unsuppo
     run WasmModule.globalSet(&mut out.code, usize.ZERO)
   }
   if body.entry != usize.MAX {
-    if run structure(&body.*, &mut out) { run dispatchLocal(&mut body.*) }
+    if (run graphOf(&body.*)).irreducible { run makeReducible(&mut body.*) }
+    run structure(&body.*, &mut out)
   } else {
     run op(&mut out, WasmModule.opUnreachable())
   }
@@ -4932,57 +4938,226 @@ effect fn copyNames(names: &[Bytes], out: &mut List<Bytes>) -> () ! OutOfMemoryE
   return ()
 }
 
+// Clones `src`'s metadata, straight-line offsets, and terminator without copying code bytes.
+effect fn clonePiece(src: &Piece) -> Piece ! OutOfMemoryError ? &mut Allocator {
+  let mut cases = List<u64>.make()
+  run List<u64>.appendSlice(&mut cases, List<u64>.asSlice(&src.cases))
+  return Piece {
+    started: src.started,
+    start: src.start,
+    end: src.end,
+    relocationStart: src.relocationStart,
+    relocationEnd: src.relocationEnd,
+    locationStart: src.locationStart,
+    locationEnd: src.locationEnd,
+    exit: src.exit,
+    value: src.value,
+    first: src.first,
+    second: src.second,
+    cases: move cases,
+    place: src.place,
+    stacked: src.stacked,
+    compareInvertible: src.compareInvertible,
+    framed: src.framed,
+  }
+}
+
+fn remapTarget(target: usize, count: usize, remap: &[usize]) -> usize {
+  if target < count && remap[target] != usize.MAX { return remap[target] }
+  return target
+}
+
+fn remapPieceTargets(piece: &mut Piece, count: usize, remap: &[usize]) -> () {
+  let exit = piece.exit
+  if exit == exitJump() {
+    piece.*.first = remapTarget(piece.first, count, remap)
+  } else if exit == exitBranch() {
+    piece.*.first = remapTarget(piece.first, count, remap)
+    piece.*.second = remapTarget(piece.second, count, remap)
+  } else if exit == exitSwitch() {
+    piece.*.first = remapTarget(piece.first, count, remap)
+    let casesMut = List<u64>.asMutSlice(&mut piece.*.cases)
+    let mut at = usize.ZERO
+    while at + usize.ONE < casesMut.length {
+      let target = u64.toUsize(casesMut[at + usize.ONE])
+      casesMut[at + usize.ONE] = usize.toU64(remapTarget(target, count, remap))
+      at = at + 2
+    }
+  }
+  return ()
+}
+
+// Transforms an irreducible CFG into a reducible one via controlled node splitting: each iteration
+// finds the outermost irreducible back-edge `u -> h` (`order[u] >= order[h]` and `!dominates(h, u)`),
+// forms the SCC `S` of `h` within `{x | order[x] >= order[h]}`, clones the entry-reachable
+// sub-region `R` of `S \ {h}` reachable from outside `S` without passing through `h`, and redirects
+// outside-`S` edges targeting `R` (and intra-`R` edges on clones) to the cloned pieces.
+effect fn makeReducible(body: &mut Body) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  let maxSplits: usize = 4096
+  let mut splits = usize.ZERO
+  while true {
+    let graph = run graphOf(&body.*)
+    if !graph.irreducible { return () }
+    let count = List<Piece>.length(&body.pieces)
+    let entry = body.entry
+    let sequence = List<usize>.asSlice(&graph.sequence)
+    let order = List<usize>.asSlice(&graph.order)
+    let dominator = List<usize>.asSlice(&graph.dominator)
+    let predStart = List<usize>.asSlice(&graph.predecessorStart)
+    let preds = List<usize>.asSlice(&graph.predecessors)
+    let succStart = List<usize>.asSlice(&graph.successorStart)
+    let succs = List<usize>.asSlice(&graph.edges)
+    let reached = sequence.length
+
+    let mut h = usize.MAX
+    let mut step = usize.ZERO
+    while step < reached && h == usize.MAX {
+      let cand = sequence[step]
+      let mine = order[cand]
+      let mut edge = predStart[cand]
+      while edge < predStart[cand + usize.ONE] {
+        let from = preds[edge]
+        if order[from] >= mine && !dominates(dominator, order, cand, from) {
+          h = cand
+          break
+        }
+        edge = edge + usize.ONE
+      }
+      step = step + usize.ONE
+    }
+    if h == usize.MAX {
+      return run WasmObject.unsupported(b"irreducible control flow graph without back-edge", Bytes.asSlice(&body.symbol))
+    }
+
+    let hOrder = order[h]
+    let mut canReachFromH = run List<bool>.makeWithCapacity(count)
+    run List<bool>.appendRepeated(&mut canReachFromH, false, count)
+    let mut work = List<usize>.make()
+    List<bool>.set(&mut canReachFromH, h, true)
+    run List<usize>.append(&mut work, h)
+    while List<usize>.length(&work) > usize.ZERO {
+      let top = List<usize>.length(&work) - usize.ONE
+      let x = List<usize>.get(&work, top)
+      drop List<usize>.pop(&mut work)
+      let mut edge = succStart[x]
+      while edge < succStart[x + usize.ONE] {
+        let y = succs[edge]
+        if order[y] != usize.MAX && order[y] >= hOrder && !List<bool>.get(&canReachFromH, y) {
+          List<bool>.set(&mut canReachFromH, y, true)
+          run List<usize>.append(&mut work, y)
+        }
+        edge = edge + usize.ONE
+      }
+    }
+
+    let mut inS = run List<bool>.makeWithCapacity(count)
+    run List<bool>.appendRepeated(&mut inS, false, count)
+    List<bool>.set(&mut inS, h, true)
+    run List<usize>.append(&mut work, h)
+    while List<usize>.length(&work) > usize.ZERO {
+      let top = List<usize>.length(&work) - usize.ONE
+      let x = List<usize>.get(&work, top)
+      drop List<usize>.pop(&mut work)
+      let mut edge = predStart[x]
+      while edge < predStart[x + usize.ONE] {
+        let p = preds[edge]
+        if List<bool>.get(&canReachFromH, p) && !List<bool>.get(&inS, p) {
+          List<bool>.set(&mut inS, p, true)
+          run List<usize>.append(&mut work, p)
+        }
+        edge = edge + usize.ONE
+      }
+    }
+
+    let mut inR = run List<bool>.makeWithCapacity(count)
+    run List<bool>.appendRepeated(&mut inR, false, count)
+    let mut rNodes = List<usize>.make()
+    step = usize.ZERO
+    while step < reached {
+      let x = sequence[step]
+      if List<bool>.get(&inS, x) && x != h {
+        let mut edge = predStart[x]
+        while edge < predStart[x + usize.ONE] {
+          let p = preds[edge]
+          if !List<bool>.get(&inS, p) {
+            List<bool>.set(&mut inR, x, true)
+            run List<usize>.append(&mut rNodes, x)
+            run List<usize>.append(&mut work, x)
+            break
+          }
+          edge = edge + usize.ONE
+        }
+      }
+      step = step + usize.ONE
+    }
+    while List<usize>.length(&work) > usize.ZERO {
+      let top = List<usize>.length(&work) - usize.ONE
+      let x = List<usize>.get(&work, top)
+      drop List<usize>.pop(&mut work)
+      let mut edge = succStart[x]
+      while edge < succStart[x + usize.ONE] {
+        let y = succs[edge]
+        if List<bool>.get(&inS, y) && y != h && !List<bool>.get(&inR, y) {
+          List<bool>.set(&mut inR, y, true)
+          run List<usize>.append(&mut rNodes, y)
+          run List<usize>.append(&mut work, y)
+        }
+        edge = edge + usize.ONE
+      }
+    }
+
+    let rLen = List<usize>.length(&rNodes)
+    if rLen == usize.ZERO || splits + rLen > maxSplits {
+      return run WasmObject.unsupported(b"irreducible control flow graph exceeded node split limit", Bytes.asSlice(&body.symbol))
+    }
+
+    let mut clonePieceOfPiece = run List<usize>.makeWithCapacity(count)
+    run List<usize>.appendRepeated(&mut clonePieceOfPiece, usize.MAX, count)
+    let mut i = usize.ZERO
+    while i < rLen {
+      let v = List<usize>.get(&rNodes, i)
+      let vPiece = blockOfNode(entry, v)
+      let cloneIdx = List<Piece>.length(&body.pieces)
+      List<usize>.set(&mut clonePieceOfPiece, vPiece, cloneIdx)
+      let cloned = run clonePiece(&List<Piece>.asSlice(&body.pieces)[vPiece])
+      run List<Piece>.append(&mut body.*.pieces, move cloned)
+      i = i + usize.ONE
+    }
+    let remap = List<usize>.asSlice(&clonePieceOfPiece)
+    let piecesMut = List<Piece>.asMutSlice(&mut body.*.pieces)
+    i = usize.ZERO
+    while i < rLen {
+      let v = List<usize>.get(&rNodes, i)
+      let cloneIdx = remap[blockOfNode(entry, v)]
+      remapPieceTargets(&mut piecesMut[cloneIdx], count, remap)
+      i = i + usize.ONE
+    }
+    step = usize.ZERO
+    while step < reached {
+      let p = sequence[step]
+      if !List<bool>.get(&inS, p) {
+        remapPieceTargets(&mut piecesMut[blockOfNode(entry, p)], count, remap)
+      }
+      step = step + usize.ONE
+    }
+    splits = splits + rLen
+  }
+  return ()
+}
+
 // Emits the body's blocks as structured code (Ramsey, "Beyond Relooper", ICFP 2022): each node's
 // dominator-tree subtree in one walk, a loop around a loop header's subtree, and a `block` before
 // each merge child, so a forward branch to it leaves that `block`.
-effect fn structure(body: &Body, out: &mut Emission) -> bool ! Unsupported | OutOfMemoryError ? &mut Allocator {
+effect fn structure(body: &Body, out: &mut Emission) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let graph = run graphOf(body)
+  if graph.irreducible {
+    return run WasmObject.unsupported(b"irreducible control flow graph", Bytes.asSlice(&body.symbol))
+  }
   let mut labels = List<Label>.make()
   let mut actions = List<Action>.make()
-  if !graph.irreducible {
-    run List<Action>.append(&mut actions, Action {kind: actionTree(), first: usize.ZERO, second: usize.ZERO})
-    run drain(body, &mut out.*, &graph, &mut labels, &mut actions, usize.MAX)
-    run op(&mut out.*, WasmModule.opUnreachable())
-    return false
-  }
-  // An irreducible graph runs as a dispatch loop: `next` holds the reverse postorder number of the
-  // node to run, a `br_table` enters it, and every branch sets `next` and restarts the loop. The
-  // local is the last one, which `finish` declares.
-  let next = List<u8>.length(&body.parameters) + List<u8>.length(&body.locals)
-  let count = List<usize>.length(&graph.sequence)
-  run WasmModule.structured(&mut out.*.code, WasmModule.opLoop())
-  run List<Label>.append(&mut labels, Label {kind: labelLoop(), block: usize.MAX})
-  let mut at = count
-  while at > usize.ZERO {
-    at = at - usize.ONE
-    run WasmModule.structured(&mut out.*.code, WasmModule.opBlock())
-    run List<Label>.append(&mut labels, Label {kind: labelBlock(), block: at})
-  }
-  run WasmModule.localGet(&mut out.*.code, next)
-  run WasmModule.opIndex(&mut out.*.code, 0x0E, count)
-  at = usize.ZERO
-  while at < count {
-    run WasmModule.index(&mut out.*.code, at)
-    at = at + usize.ONE
-  }
-  run WasmModule.index(&mut out.*.code, count - usize.ONE)
-  at = usize.ZERO
-  while at < count {
-    run op(&mut out.*, WasmModule.opEnd())
-    drop List<Label>.pop(&mut labels)
-    run List<Action>.append(&mut actions, Action {kind: actionBody(), first: List<usize>.get(&graph.sequence, at), second: usize.ZERO})
-    run drain(body, &mut out.*, &graph, &mut labels, &mut actions, next)
-    at = at + usize.ONE
-  }
-  run op(&mut out.*, WasmModule.opEnd())
-  run op(&mut out.*, WasmModule.opUnreachable())
-  return true
-}
-
-// Declares the dispatch loop's local, which `structure` took as the next one.
-effect fn dispatchLocal(body: &mut Body) -> () ! OutOfMemoryError ? &mut Allocator {
-  drop run addLocal(&mut body.*, WasmModule.i32Type())
-  return ()
+  run List<Action>.append(&mut actions, Action {kind: actionTree(), first: usize.ZERO, second: usize.ZERO})
+  run drain(body, &mut out.*, &graph, &mut labels, &mut actions)
+  return run op(&mut out.*, WasmModule.opUnreachable())
 }
 
 // Copies node `node`'s code into `out`, with its relocations and locations.
@@ -5074,21 +5249,15 @@ fn fallsThroughToBlock(actions: &[Action], target: usize) -> bool {
   return false
 }
 
-// Runs the queued structuring actions until none is left. With a `dispatch` local, a branch sets
-// it to its target's number and restarts the dispatch loop instead.
-effect fn drain(body: &Body, out: &mut Emission, graph: &Graph, labels: &mut List<Label>, actions: &mut List<Action>, dispatch: usize) -> ()
+// Runs the queued structuring actions until none is left.
+effect fn drain(body: &Body, out: &mut Emission, graph: &Graph, labels: &mut List<Label>, actions: &mut List<Action>) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let pieces = List<Piece>.asSlice(&body.pieces)
   while List<Action>.length(&actions.*) > usize.ZERO {
     let action = List<Action>.get(&actions.*, List<Action>.length(&actions.*) - usize.ONE)
     drop List<Action>.pop(&mut actions.*)
     let node = action.first
-    if action.kind == actionBranch() && dispatch != usize.MAX {
-      let target = action.second
-      run WasmModule.i32Const(&mut out.*.code, usize.toU64(List<usize>.get(&graph.order, target)))
-      run WasmModule.localSet(&mut out.*.code, dispatch)
-      run branchTo(body, &mut out.*, List<Label>.asSlice(&labels.*), labelLoop(), usize.MAX)
-    } else if action.kind == actionTree() {
+    if action.kind == actionTree() {
       if List<bool>.get(&graph.header, node) {
         run WasmModule.structured(&mut out.*.code, WasmModule.opLoop())
         run List<Label>.append(&mut labels.*, Label {kind: labelLoop(), block: node})
@@ -5112,7 +5281,7 @@ effect fn drain(body: &Body, out: &mut Emission, graph: &Graph, labels: &mut Lis
       run copyPiece(body, &mut out.*, node)
       let piece = &pieces[blockOfNode(body.entry, node)]
       run locateIn(&mut out.*, piece.place)
-      run terminate(body, &mut out.*, graph, piece, node, &mut actions.*, &mut labels.*, dispatch == usize.MAX)
+      run terminate(body, &mut out.*, graph, piece, node, &mut actions.*, &mut labels.*)
     } else if action.kind == actionBranch() {
       let target = action.second
       let from = List<usize>.get(&graph.order, node)
@@ -5380,7 +5549,7 @@ fn emptyForwardTarget(body: &Body, graph: &Graph, node: usize, start: usize) -> 
 }
 
 // Queues the structured form of a node's exit: its branches, in the order they run.
-effect fn terminate(body: &Body, out: &mut Emission, graph: &Graph, piece: &Piece, node: usize, actions: &mut List<Action>, labels: &mut List<Label>, structured: bool) -> ()
+effect fn terminate(body: &Body, out: &mut Emission, graph: &Graph, piece: &Piece, node: usize, actions: &mut List<Action>, labels: &mut List<Label>) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   let exit = piece.exit
   let entry = body.entry
@@ -5391,75 +5560,73 @@ effect fn terminate(body: &Body, out: &mut Emission, graph: &Graph, piece: &Piec
     if !piece.stacked { run pushInto(body, &mut out.*, piece.value, usize.ZERO) }
     let yes = blockOfNode(entry, piece.first)
     let no = blockOfNode(entry, piece.second)
-    if structured {
-      let yesTarget = emptyForwardTarget(body, graph, node, yes)
-      let noTarget = emptyForwardTarget(body, graph, node, no)
-      if yesTarget == noTarget {
-        run op(&mut out.*, WasmModule.opDrop())
-        return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yesTarget})
-      }
-      let yesDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, yes)
-      let noDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, no)
-      let yesFwdDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, yesTarget)
-      let noFwdDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, noTarget)
-      let yesFalls = yesDepth != usize.MAX && List<bool>.get(&graph.merge, yes)
-        && List<usize>.get(&graph.order, yes) > List<usize>.get(&graph.order, node)
-        && fallsThroughToBlock(List<Action>.asSlice(&actions.*), yes)
-      let noFalls = noDepth != usize.MAX && List<bool>.get(&graph.merge, no)
-        && List<usize>.get(&graph.order, no) > List<usize>.get(&graph.order, node)
-        && fallsThroughToBlock(List<Action>.asSlice(&actions.*), no)
-      let yesFwdFalls = yesTarget != yes && yesFwdDepth != usize.MAX && List<bool>.get(&graph.merge, yesTarget)
-        && List<usize>.get(&graph.order, yesTarget) > List<usize>.get(&graph.order, node)
-        && fallsThroughToBlock(List<Action>.asSlice(&actions.*), yesTarget)
-      let noFwdFalls = noTarget != no && noFwdDepth != usize.MAX && List<bool>.get(&graph.merge, noTarget)
-        && List<usize>.get(&graph.order, noTarget) > List<usize>.get(&graph.order, node)
-        && fallsThroughToBlock(List<Action>.asSlice(&actions.*), noTarget)
-      if yesDepth != usize.MAX && noDepth != usize.MAX && yesFalls && !noFalls {
-        run invertBranchCondition(&mut out.*, piece.compareInvertible)
-        run WasmModule.opIndex(&mut out.*.code, WasmModule.opBrIf(), noDepth)
-        return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
-      }
-      if yesDepth != usize.MAX {
-        run WasmModule.opIndex(&mut out.*.code, WasmModule.opBrIf(), yesDepth)
-        return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
-      }
-      if noDepth != usize.MAX {
-        run invertBranchCondition(&mut out.*, piece.compareInvertible)
-        run WasmModule.opIndex(&mut out.*.code, WasmModule.opBrIf(), noDepth)
-        return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
-      }
-      if yesFwdFalls && !noFwdFalls {
-        run invertBranchCondition(&mut out.*, piece.compareInvertible)
-        run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
-        run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
-        run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
-        run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
-        return ()
-      }
-      if noFwdFalls && !yesFwdFalls {
-        run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
-        run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
-        run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
-        run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
-        return ()
-      }
-      if isInlineTerminatingLeaf(body, graph, node, yes) {
-        run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
-        run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
-        run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
-        run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
-        run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
-        return ()
-      }
-      if isInlineTerminatingLeaf(body, graph, node, no) {
-        run invertBranchCondition(&mut out.*, piece.compareInvertible)
-        run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
-        run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
-        run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
-        run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
-        run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
-        return ()
-      }
+    let yesTarget = emptyForwardTarget(body, graph, node, yes)
+    let noTarget = emptyForwardTarget(body, graph, node, no)
+    if yesTarget == noTarget {
+      run op(&mut out.*, WasmModule.opDrop())
+      return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yesTarget})
+    }
+    let yesDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, yes)
+    let noDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, no)
+    let yesFwdDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, yesTarget)
+    let noFwdDepth = directBranchDepth(graph, List<Label>.asSlice(&labels.*), node, noTarget)
+    let yesFalls = yesDepth != usize.MAX && List<bool>.get(&graph.merge, yes)
+      && List<usize>.get(&graph.order, yes) > List<usize>.get(&graph.order, node)
+      && fallsThroughToBlock(List<Action>.asSlice(&actions.*), yes)
+    let noFalls = noDepth != usize.MAX && List<bool>.get(&graph.merge, no)
+      && List<usize>.get(&graph.order, no) > List<usize>.get(&graph.order, node)
+      && fallsThroughToBlock(List<Action>.asSlice(&actions.*), no)
+    let yesFwdFalls = yesTarget != yes && yesFwdDepth != usize.MAX && List<bool>.get(&graph.merge, yesTarget)
+      && List<usize>.get(&graph.order, yesTarget) > List<usize>.get(&graph.order, node)
+      && fallsThroughToBlock(List<Action>.asSlice(&actions.*), yesTarget)
+    let noFwdFalls = noTarget != no && noFwdDepth != usize.MAX && List<bool>.get(&graph.merge, noTarget)
+      && List<usize>.get(&graph.order, noTarget) > List<usize>.get(&graph.order, node)
+      && fallsThroughToBlock(List<Action>.asSlice(&actions.*), noTarget)
+    if yesDepth != usize.MAX && noDepth != usize.MAX && yesFalls && !noFalls {
+      run invertBranchCondition(&mut out.*, piece.compareInvertible)
+      run WasmModule.opIndex(&mut out.*.code, WasmModule.opBrIf(), noDepth)
+      return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
+    }
+    if yesDepth != usize.MAX {
+      run WasmModule.opIndex(&mut out.*.code, WasmModule.opBrIf(), yesDepth)
+      return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
+    }
+    if noDepth != usize.MAX {
+      run invertBranchCondition(&mut out.*, piece.compareInvertible)
+      run WasmModule.opIndex(&mut out.*.code, WasmModule.opBrIf(), noDepth)
+      return run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
+    }
+    if yesFwdFalls && !noFwdFalls {
+      run invertBranchCondition(&mut out.*, piece.compareInvertible)
+      run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
+      run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
+      run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
+      run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
+      return ()
+    }
+    if noFwdFalls && !yesFwdFalls {
+      run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
+      run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
+      run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
+      run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
+      return ()
+    }
+    if isInlineTerminatingLeaf(body, graph, node, yes) {
+      run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
+      run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
+      run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
+      run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
+      run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
+      return ()
+    }
+    if isInlineTerminatingLeaf(body, graph, node, no) {
+      run invertBranchCondition(&mut out.*, piece.compareInvertible)
+      run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
+      run List<Label>.append(&mut labels.*, Label {kind: labelIf(), block: usize.MAX})
+      run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: yes})
+      run List<Action>.append(&mut actions.*, Action {kind: actionEndIf(), first: node, second: usize.ZERO})
+      run List<Action>.append(&mut actions.*, Action {kind: actionBranch(), first: node, second: no})
+      return ()
     }
     run WasmModule.structured(&mut out.*.code, WasmModule.opIf())
     // The `if` is a label until `actionEndIf` closes it, so branches inside it count it.
