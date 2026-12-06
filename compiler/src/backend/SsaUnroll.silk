@@ -262,13 +262,34 @@ effect fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize
   }
   let runs = List<u64>.length(&counters) - usize.ONE
   let mut maxGrowth = if hasInnerLoop { 1280 } else { growth() }
-  // Avoid exploding high-trip multi-phi loops (e.g. 4x16 MD5 rounds) into I-cache/spill bloat,
-  // and enforce a cumulative per-function full-unroll budget while preserving small-trip unrolls.
+  // Avoid exploding high-trip multi-phi loops (e.g. 4x16 MD5 rounds) or already 4x-unrolled
+  // strided multi-phi loops into I-cache/spill bloat, and enforce a cumulative per-function budget.
+  if size > 40 && amount >= 4 && (List<u64>.length(&head.parameters) >= 3 || size > 64) {
+    return false
+  }
   if runs > 8 && List<u64>.length(&head.parameters) >= 3 && maxGrowth > 256 {
     maxGrowth = 256
   }
   if maxGrowth > remainingGrowth.* { maxGrowth = remainingGrowth.* }
-  if runs == 0 || size > maxGrowth / runs { return false }
+  if runs == 0 { return false }
+  if size > maxGrowth / runs {
+    let startVal = function.constantOf(started).low
+    return run tryPartialUnroll4x(
+      &mut function.*,
+      header,
+      latch,
+      blocks,
+      staying,
+      counter,
+      kind,
+      startVal,
+      adds,
+      amount,
+      stepper,
+      runs,
+      &mut remainingGrowth.*,
+    )
+  }
   // Nothing outside the loop reads a value the loop defines, except through an edge that leaves
   // it, a value of the header where only the header's leaving edge leads, or inside a dedicated
   // loop exit block (all predecessors inside the loop) which we promote to block parameters.
@@ -585,6 +606,182 @@ effect fn unrollLoop(function: &mut SsaFunction, graph: &SsaGraph, header: usize
   let added = size * runs
   remainingGrowth.* = if added >= remainingGrowth.* { usize.ZERO } else { remainingGrowth.* - added }
   unrolledOuter.* = hasInnerLoop
+  return true
+}
+
+fn matchCounterMask(f: &SsaFunction, id: usize, counterParam: u64, bits: usize, lowZeroMask: u64) -> u64 {
+  if lowZeroMask == 0 { return 0 }
+  let inst = f.instruction(id)
+  if inst.removed || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits != bits { return 0 }
+  if let Operation.Binary {operation: Binary.And} = inst.operation {
+    let ops = f.operandsOf(id)
+    if ops.length != 2 { return 0 }
+    let mut m: u64 = 0
+    if ops[usize.ZERO] == counterParam && f.isBits(ops[usize.ONE]) {
+      m = masked(f.constantOf(ops[usize.ONE]).low, bits)
+    } else if ops[usize.ONE] == counterParam && f.isBits(ops[usize.ZERO]) {
+      m = masked(f.constantOf(ops[usize.ZERO]).low, bits)
+    }
+    if m != 0 && u64.bitAnd(m, u64.bitNot(lowZeroMask)) == 0 { return m }
+  }
+  return 0
+}
+
+// Partially unrolls a 2-block constant-trip loop (`runs >= 8`, `runs % 4 == 0`) by 4x when full
+// unrolling exceeds the code-size budget and the loop exhibits either a cyclic phi rotation
+// (e.g. MD5 `(a,b,c,d)` — 4x rotation becomes identity, eliminating all copy cycles) or a
+// constant-foldable mod-4 counter mask (e.g. `MD5_S[r][i & 3]` -> immediate shift counts).
+effect fn tryPartialUnroll4x(
+  function: &mut SsaFunction,
+  header: usize,
+  latch: usize,
+  blocks: &[usize],
+  staying: usize,
+  counter: usize,
+  kind: Kind,
+  startVal: u64,
+  adds: bool,
+  amount: u64,
+  stepper: usize,
+  runs: usize,
+  remainingGrowth: &mut usize,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if runs < 8 || runs % 4 != 0 { return false }
+  if blocks.length != 2 || blocks[usize.ZERO] != header || blocks[usize.ONE] != latch { return false }
+  let head = function.block(header)
+  if List<usize>.length(&head.instructions) != usize.ONE { return false }
+  let stayEdge = &List<Edge>.asSlice(&head.edges)[staying]
+  if stayEdge.block != latch || List<u64>.length(&stayEdge.arguments) != usize.ZERO { return false }
+  let bodyBlk = function.block(latch)
+  if bodyBlk.exit != Exit.Jump || List<u64>.length(&bodyBlk.parameters) != usize.ZERO { return false }
+  if List<Edge>.length(&bodyBlk.edges) != usize.ONE || List<Edge>.asSlice(&bodyBlk.edges)[usize.ZERO].block != header { return false }
+  if function.instruction(stepper).block != latch { return false }
+  let maxBitsVal = masked(u64.MAX, kind.bits)
+  if amount == 0 || amount > maxBitsVal / 4 { return false }
+  let origInsts = List<usize>.asSlice(&bodyBlk.instructions)
+  let origLen = origInsts.length
+  if origLen == usize.ZERO || origLen > 48 || origLen * 3 > remainingGrowth.* { return false }
+  let step4 = masked(u64.wrappingMultiply(amount, 4), kind.bits)
+  let lowZeroMask: u64 = if step4 == 0 { 0 } else { u64.bitAnd(step4, u64.wrappingSubtract(0, step4)) - 1 }
+  let params = List<u64>.asSlice(&head.parameters)
+  let paramCount = params.length
+  let counterParam = params[counter]
+  let backArgs = List<u64>.asSlice(&List<Edge>.asSlice(&bodyBlk.edges)[usize.ZERO].arguments)
+  if backArgs.length != paramCount { return false }
+
+  let mut hasMaskFold = false
+  let mut i = usize.ZERO
+  while i < origLen {
+    let id = origInsts[i]
+    let inst = function.instruction(id)
+    if inst.removed { return false }
+    match inst.operation {
+      Operation.Load {isVolatile, ..} => { if isVolatile { return false } }
+      Operation.Store {isVolatile, ..} => { if isVolatile { return false } }
+      _ => { if !inst.operation.isPure() { return false } }
+    }
+    if matchCounterMask(&function.*, id, counterParam, kind.bits, lowZeroMask) != 0 {
+      hasMaskFold = true
+    }
+    i = i + usize.ONE
+  }
+  let mut rotCount = usize.ZERO
+  let mut p = usize.ZERO
+  while p < paramCount {
+    if p != counter {
+      let ba = backArgs[p]
+      let mut q = usize.ZERO
+      while q < paramCount {
+        if q != p && q != counter && ba == params[q] {
+          rotCount = rotCount + usize.ONE
+          break
+        }
+        q = q + usize.ONE
+      }
+    }
+    p = p + usize.ONE
+  }
+  if rotCount < 2 && !hasMaskFold { return false }
+  if !(run noDirectUsesOutsideHeader(&function.*, latch)) { return false }
+
+  // Snapshot original params, back-edge args, and instruction IDs before mutating `latch`.
+  let origValues = function.valueCount()
+  let mut origParams = run List<u64>.makeWithCapacity(paramCount)
+  run List<u64>.appendSlice(&mut origParams, params)
+  let mut origBackArgs = run List<u64>.makeWithCapacity(paramCount)
+  run List<u64>.appendSlice(&mut origBackArgs, backArgs)
+  let mut origIds = run List<usize>.makeWithCapacity(origLen)
+  run List<usize>.appendSlice(&mut origIds, origInsts)
+  let mut carried = run List<u64>.makeWithCapacity(paramCount)
+  run List<u64>.appendSlice(&mut carried, List<u64>.asSlice(&origBackArgs))
+  let stepOp = if adds { Binary.Add } else { Binary.Sub }
+  let stepRes = function.instruction(stepper).result
+  let stepPlace = function.instruction(stepper).place
+
+  // Append copies 1, 2, 3 directly into `latch`.
+  let mut copyIdx: u64 = 1
+  while copyIdx < 4 {
+    let mut map = run List<u64>.makeWithCapacity(origValues)
+    run List<u64>.appendRepeated(&mut map, none(), origValues)
+    p = usize.ZERO
+    while p < paramCount {
+      List<u64>.set(&mut map, u64.toUsize(List<u64>.get(&origParams, p)), List<u64>.get(&carried, p))
+      p = p + usize.ONE
+    }
+    let cDelta = masked(u64.wrappingMultiply(copyIdx, amount), kind.bits)
+    let cCounter = if adds { masked(u64.wrappingAdd(startVal, cDelta), kind.bits) } else { masked(u64.wrappingSubtract(startVal, cDelta), kind.bits) }
+    i = usize.ZERO
+    while i < origLen {
+      let id = List<usize>.get(&origIds, i)
+      let insPos = List<usize>.length(&function.block(latch).instructions)
+      if id == stepper {
+        let nextDelta = masked(u64.wrappingMultiply(copyIdx + 1, amount), kind.bits)
+        let kStep = run function.constant(kind, nextDelta)
+        let fresh = run function.insertInstruction(latch, insPos, Operation.Binary {operation: stepOp}, kind, &[counterParam, kStep], stepPlace)
+        List<u64>.set(&mut map, u64.toUsize(stepRes), fresh)
+      } else {
+        let m = matchCounterMask(&function.*, id, counterParam, kind.bits, lowZeroMask)
+        if m != 0 {
+          let kMasked = run function.constant(function.instruction(id).kind, u64.bitAnd(cCounter, m))
+          List<u64>.set(&mut map, u64.toUsize(function.instruction(id).result), kMasked)
+        } else {
+          run cloneInstruction(&mut function.*, &mut map, id, latch, insPos)
+        }
+      }
+      i = i + usize.ONE
+    }
+    p = usize.ZERO
+    while p < paramCount {
+      List<u64>.set(&mut carried, p, mapped(&map, List<u64>.get(&origBackArgs, p)))
+      p = p + usize.ONE
+    }
+    copyIdx = copyIdx + 1
+  }
+  p = usize.ZERO
+  while p < paramCount {
+    function.setArgument(latch, usize.ZERO, p, List<u64>.get(&carried, p))
+    p = p + usize.ONE
+  }
+  // Fold copy 0's mod-4 masked counter ops now that copies 1..3 have already been cloned.
+  if lowZeroMask != 0 {
+    let mut removedAny = false
+    i = usize.ZERO
+    while i < origLen {
+      let id = List<usize>.get(&origIds, i)
+      let m = matchCounterMask(&function.*, id, counterParam, kind.bits, lowZeroMask)
+      if m != 0 {
+        let kMasked0 = run function.constant(function.instruction(id).kind, u64.bitAnd(startVal, m))
+        let res0 = function.instruction(id).result
+        run function.replaceAllUses(res0, kMasked0)
+        function.remove(id)
+        removedAny = true
+      }
+      i = i + usize.ONE
+    }
+    if removedAny { function.sweep() }
+  }
+  let added = origLen * 3
+  remainingGrowth.* = if added >= remainingGrowth.* { usize.ZERO } else { remainingGrowth.* - added }
   return true
 }
 
