@@ -38,12 +38,14 @@
 //! reach. Blocks keep their relative order, so numbering depends only on the function.
 
 import backend.SsaDeadCode
-import backend.SsaFunction {Binary, Cast, Edge, Exit, Kind, Operation, Predicate, SsaFunction, masked, none}
+import backend.SsaFunction {Binary, Cast, Definition, Edge, Exit, Kind, Operation, Predicate, SsaFunction, expectFalse, expectTrue, masked, none}
 import backend.SsaGraph {SsaGraph}
 import backend.SsaPromotion
 import silk.collections.list {List}
+import silk.core.option {Option}
 import silk.core.ownership {Copy}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.i64
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
@@ -69,6 +71,7 @@ pub effect fn simplify(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? 
     if run speculateBranches(&mut function.*) { now = true }
     if run joinBranches(&mut function.*) { now = true }
     if run function.compact() { now = true }
+    if run foldPhiSelects(&mut function.*) { now = true }
     if run mergeBlocks(&mut function.*) { now = true }
     if run function.compact() { now = true }
     // After the first round, a round that changed no block leaves the parameters as the last
@@ -442,17 +445,18 @@ fn speculatableCost(function: &SsaFunction, id: usize) -> usize {
 }
 
 struct SpecArm {
+  eligible: bool,
   ops: usize,
   cost: usize,
 }
 
 impl Copy for SpecArm {}
 
-// Returns `{ops, cost}` (`ops == 0` if ineligible) when `arm` is a sole-predecessor,
+// Returns `{eligible, ops, cost}` when `arm` is a sole-predecessor,
 // zero-parameter block that runs at most `maxOps` cheap pure non-trapping scalar operations
 // with total weighted cost at most `maxCost` and jumps unconditionally to another block.
 fn speculatableArm(function: &SsaFunction, incoming: &[usize], owner: usize, arm: usize, maxOps: usize, maxCost: usize) -> SpecArm {
-  let noneArm = SpecArm {ops: usize.ZERO, cost: usize.ZERO}
+  let noneArm = SpecArm {eligible: false, ops: usize.ZERO, cost: usize.ZERO}
   if arm == owner || arm == usize.ZERO || arm >= incoming.length || incoming[arm] != usize.ONE { return noneArm }
   let found = function.block(arm)
   if List<u64>.length(&found.parameters) != usize.ZERO || found.exit != Exit.Jump { return noneArm }
@@ -475,7 +479,7 @@ fn speculatableArm(function: &SsaFunction, incoming: &[usize], owner: usize, arm
     }
     at = at + usize.ONE
   }
-  return SpecArm {ops: count, cost: totalCost}
+  return SpecArm {eligible: true, ops: count, cost: totalCost}
 }
 
 fn joinArgsEligible(function: &SsaFunction, target: usize, first: &[u64], second: &[u64]) -> bool {
@@ -514,10 +518,316 @@ effect fn hoistArmInstructions(function: &mut SsaFunction, arm: usize, target: u
   return ()
 }
 
-/// If-converts small pure triangles (`if cond { cheap_op }`) and diamonds (`if cond { a } else { b }`)
-/// by hoisting at most 1 cheap non-trapping scalar operation per arm (at most 2 total) into the
-/// branching block so [`joinBranches`] lowers the merge to branchless `Select` or `x + zext(cond)`.
-/// Skips huge dispatch functions (`> 512` blocks) so live-range expansion does not inflate spills.
+fn strictlyDominatesBlock(function: &SsaFunction, graph: &SsaGraph, val: u64, blk: usize) -> bool {
+  if val == none() || !graph.reaches(blk) { return false }
+  if function.isConstant(val) { return true }
+  let def = function.value(val)
+  if def.definition == Definition.Argument { return true }
+  if def.definition == Definition.Parameter {
+    return def.owner != blk && graph.reaches(def.owner) && graph.dominates(def.owner, blk)
+  }
+  let prod = function.producerOf(val)
+  if prod == usize.MAX { return false }
+  let ownerBlk = function.instruction(prod).block
+  return ownerBlk != blk && graph.reaches(ownerBlk) && graph.dominates(ownerBlk, blk)
+}
+
+// Pushes `Select(Compare(Ne/Eq, phiParam, 0), trueV, falseV)` (or `Select(phiParam, trueV, falseV)`)
+// into `blk`'s predecessors whenever `phiParam` is a single-use parameter of `blk`, `trueV`/`falseV`
+// strictly dominate `blk`, and at least one predecessor passes a constant for `phiParam` (e.g.
+// `int c = (r < n && heap[r].dist < heap[l].dist) ? r : l;` in `14_dijkstra`, eliminating `mov #0`,
+// `cset`, and `cmp #0`!).
+effect fn foldPhiSelects(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  if count > 512 { return false }
+  let graph = run SsaGraph.of(&function.*)
+  let uses = run function.useCounts()
+  let usesSlice = List<usize>.asSlice(&uses)
+  let mut changed = false
+  let mut blk = usize.ONE
+  while blk < count {
+    if !graph.reaches(blk) || List<u64>.length(&function.block(blk).parameters) == usize.ZERO {
+      blk = blk + usize.ONE
+      continue
+    }
+    let preds = graph.predecessorsOf(blk)
+    if preds.length < 2 || preds.length > 4 {
+      blk = blk + usize.ONE
+      continue
+    }
+    let mut hasBadPred = false
+    let mut pi = usize.ZERO
+    while pi < preds.length {
+      if !graph.reaches(preds[pi]) || graph.dominates(blk, preds[pi]) { hasBadPred = true break }
+      pi = pi + usize.ONE
+    }
+    if hasBadPred {
+      blk = blk + usize.ONE
+      continue
+    }
+    let instCount = List<usize>.length(&function.block(blk).instructions)
+    let mut ii = usize.ZERO
+    while ii < instCount {
+      let selId = List<usize>.get(&function.block(blk).instructions, ii)
+      ii = ii + usize.ONE
+      let selInst = function.instruction(selId)
+      if selInst.removed || selInst.kind.isVector() { continue }
+      let mut isAddInc = false
+      let mut baseVal = none()
+      let mut zextInst = usize.MAX
+      let mut condVal = none()
+      let mut trueV = none()
+      let mut falseV = none()
+      match selInst.operation {
+        Operation.Select => {
+          let sOps = function.operandsOf(selId)
+          if sOps.length != 3 { continue }
+          condVal = sOps[usize.ZERO]
+          trueV = sOps[usize.ONE]
+          falseV = sOps[2]
+          if !strictlyDominatesBlock(&function.*, &graph, trueV, blk)
+            || !strictlyDominatesBlock(&function.*, &graph, falseV, blk) { continue }
+        }
+        Operation.Binary {operation: Binary.Add} => {
+          // Also match `Add(base, ZExt(Compare(Ne/Eq, phiParam, 0)))` (or `Add(base, ZExt(phiParam: i1))`),
+          // produced when `joinBranches` folds `Select(cond, l + 1, l)` into `l + ZExt(cond)` (`14_dijkstra`!).
+          if !selInst.kind.isInteger() || selInst.kind.bits > 64 { continue }
+          let aOps = function.operandsOf(selId)
+          if aOps.length != 2 { continue }
+          let mut zCand = none()
+          let p0 = function.producerOf(aOps[usize.ZERO])
+          let p1 = function.producerOf(aOps[usize.ONE])
+          if p1 != usize.MAX && function.instruction(p1).block == blk {
+            if let Operation.Cast {operation: Cast.ZExt} = function.instruction(p1).operation {
+              if strictlyDominatesBlock(&function.*, &graph, aOps[usize.ZERO], blk) {
+                baseVal = aOps[usize.ZERO]
+                zCand = aOps[usize.ONE]
+                zextInst = p1
+              }
+            }
+          }
+          if zextInst == usize.MAX && p0 != usize.MAX && function.instruction(p0).block == blk {
+            if let Operation.Cast {operation: Cast.ZExt} = function.instruction(p0).operation {
+              if strictlyDominatesBlock(&function.*, &graph, aOps[usize.ONE], blk) {
+                baseVal = aOps[usize.ONE]
+                zCand = aOps[usize.ZERO]
+                zextInst = p0
+              }
+            }
+          }
+          if zextInst == usize.MAX || u64.toUsize(zCand) >= usesSlice.length || usesSlice[u64.toUsize(zCand)] != usize.ONE { continue }
+          let zSrc = function.operandsOf(zextInst)[usize.ZERO]
+          let zsk = function.kindOf(zSrc)
+          if !zsk.isInteger() || zsk.isVector() || zsk.bits != usize.ONE { continue }
+          condVal = zSrc
+          isAddInc = true
+        }
+        _ => { continue }
+      }
+      let mut phiVal = none()
+      let mut condInst = usize.MAX
+      let mut isNeg = false
+      let cDef = function.value(condVal)
+      if cDef.definition == Definition.Parameter && cDef.owner == blk {
+        phiVal = condVal
+      } else {
+        let cProd = function.producerOf(condVal)
+        if cProd != usize.MAX && function.instruction(cProd).block == blk
+          && u64.toUsize(condVal) < usesSlice.length && usesSlice[u64.toUsize(condVal)] == usize.ONE {
+          if let Operation.Compare {predicate} = function.instruction(cProd).operation {
+            if predicate == Predicate.Ne || predicate == Predicate.Eq {
+              let cOps = function.operandsOf(cProd)
+              if cOps.length == 2 {
+                let d0 = function.value(cOps[usize.ZERO])
+                let d1 = function.value(cOps[usize.ONE])
+                let k0 = function.kindOf(cOps[usize.ZERO])
+                if k0.isInteger() && !k0.isVector() && k0.bits <= 64 {
+                  if d0.definition == Definition.Parameter && d0.owner == blk
+                    && function.isBits(cOps[usize.ONE]) && masked(function.constantOf(cOps[usize.ONE]).low, k0.bits) == 0 {
+                    phiVal = cOps[usize.ZERO]
+                    condInst = cProd
+                    isNeg = predicate == Predicate.Eq
+                  } else if d1.definition == Definition.Parameter && d1.owner == blk
+                    && function.isBits(cOps[usize.ZERO]) && masked(function.constantOf(cOps[usize.ZERO]).low, k0.bits) == 0 {
+                    phiVal = cOps[usize.ONE]
+                    condInst = cProd
+                    isNeg = predicate == Predicate.Eq
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if phiVal == none() || u64.toUsize(phiVal) >= usesSlice.length || usesSlice[u64.toUsize(phiVal)] != usize.ONE { continue }
+      let pIdx = function.value(phiVal).index
+      let pKind = function.kindOf(phiVal)
+      if !pKind.isInteger() || pKind.isVector() || pKind.bits > 64 { continue }
+      // Require at least one constant incoming argument so folding genuinely simplifies paths.
+      let mut hasConstArg = false
+      let mut nonConstCount = usize.ZERO
+      pi = usize.ZERO
+      while pi < preds.length {
+        let pBlk = preds[pi]
+        let pEdges = List<Edge>.asSlice(&function.block(pBlk).edges)
+        let mut ei = usize.ZERO
+        while ei < pEdges.length {
+          if pEdges[ei].block == blk && pIdx < List<u64>.length(&pEdges[ei].arguments) {
+            let arg = List<u64>.get(&pEdges[ei].arguments, pIdx)
+            if function.isBits(arg) { hasConstArg = true } else { nonConstCount = nonConstCount + usize.ONE }
+          }
+          ei = ei + usize.ONE
+        }
+        pi = pi + usize.ONE
+      }
+      if !hasConstArg || nonConstCount > 2 { continue }
+      let selKind = selInst.kind
+      let selRes = selInst.result
+      let place = selInst.place
+      let newParam = run function.addParameter(blk, selKind)
+      let mut pCopy = run List<usize>.makeWithCapacity(preds.length)
+      run List<usize>.appendSlice(&mut pCopy, preds)
+      pi = usize.ZERO
+      while pi < List<usize>.length(&pCopy) {
+        let pBlk = List<usize>.get(&pCopy, pi)
+        let eCount = List<Edge>.length(&function.block(pBlk).edges)
+        let mut ei = usize.ZERO
+        while ei < eCount {
+          if List<Edge>.asSlice(&function.block(pBlk).edges)[ei].block == blk {
+            let arg = List<u64>.get(&List<Edge>.asSlice(&function.block(pBlk).edges)[ei].arguments, pIdx)
+            if isAddInc {
+              if function.isBits(arg) {
+                let truth = (masked(function.constantOf(arg).low, pKind.bits) != 0) != isNeg
+                if !truth {
+                  run function.appendArgument(pBlk, ei, baseVal)
+                } else {
+                  let endPos = List<usize>.length(&function.block(pBlk).instructions)
+                  let oneC = run function.constant(selKind, 1)
+                  let incVal = run function.insertInstruction(pBlk, endPos, Operation.Binary {operation: Binary.Add}, selKind, &[baseVal, oneC], place)
+                  run function.appendArgument(pBlk, ei, incVal)
+                }
+              } else {
+                let endPos = List<usize>.length(&function.block(pBlk).instructions)
+                let mut innerFlag = none()
+                if pKind.bits == usize.ONE {
+                  innerFlag = arg
+                } else {
+                  let aProd = function.producerOf(arg)
+                  if aProd != usize.MAX {
+                    if let Operation.Cast {operation: Cast.ZExt} = function.instruction(aProd).operation {
+                      let src = function.operandsOf(aProd)[usize.ZERO]
+                      let sk = function.kindOf(src)
+                      if sk.isInteger() && !sk.isVector() && sk.bits == usize.ONE { innerFlag = src }
+                    }
+                  }
+                }
+                let mut incVal = none()
+                if innerFlag != none() && !isNeg {
+                  let zNew = run function.insertInstruction(pBlk, endPos, Operation.Cast {operation: Cast.ZExt}, selKind, &[innerFlag], place)
+                  incVal = run function.insertInstruction(pBlk, endPos + usize.ONE, Operation.Binary {operation: Binary.Add}, selKind, &[baseVal, zNew], place)
+                } else {
+                  let zeroC = run function.constant(pKind, 0)
+                  let cPred = if isNeg { Predicate.Eq } else { Predicate.Ne }
+                  let cmpArg = run function.insertInstruction(pBlk, endPos, Operation.Compare {predicate: cPred}, Kind.flag(), &[arg, zeroC], place)
+                  let zNew = run function.insertInstruction(pBlk, endPos + usize.ONE, Operation.Cast {operation: Cast.ZExt}, selKind, &[cmpArg], place)
+                  incVal = run function.insertInstruction(pBlk, endPos + 2, Operation.Binary {operation: Binary.Add}, selKind, &[baseVal, zNew], place)
+                }
+                run function.appendArgument(pBlk, ei, incVal)
+              }
+            } else if function.isBits(arg) {
+              let truth = (masked(function.constantOf(arg).low, pKind.bits) != 0) != isNeg
+              run function.appendArgument(pBlk, ei, if truth { trueV } else { falseV })
+            } else {
+              let mut innerFlag = none()
+              if pKind.bits == usize.ONE {
+                innerFlag = arg
+              } else {
+                let aProd = function.producerOf(arg)
+                if aProd != usize.MAX {
+                  if let Operation.Cast {operation: Cast.ZExt} = function.instruction(aProd).operation {
+                    let src = function.operandsOf(aProd)[usize.ZERO]
+                    let sk = function.kindOf(src)
+                    if sk.isInteger() && !sk.isVector() && sk.bits == usize.ONE { innerFlag = src }
+                  }
+                }
+              }
+              let endPos = List<usize>.length(&function.block(pBlk).instructions)
+              let mut selArg = none()
+              if innerFlag != none() {
+                let aT = if isNeg { falseV } else { trueV }
+                let aF = if isNeg { trueV } else { falseV }
+                selArg = run function.insertInstruction(pBlk, endPos, Operation.Select, selKind, &[innerFlag, aT, aF], place)
+              } else {
+                let zeroC = run function.constant(pKind, 0)
+                let cPred = if isNeg { Predicate.Eq } else { Predicate.Ne }
+                let cmpArg = run function.insertInstruction(pBlk, endPos, Operation.Compare {predicate: cPred}, Kind.flag(), &[arg, zeroC], place)
+                selArg = run function.insertInstruction(pBlk, endPos + usize.ONE, Operation.Select, selKind, &[cmpArg, trueV, falseV], place)
+              }
+              run function.appendArgument(pBlk, ei, selArg)
+            }
+          }
+          ei = ei + usize.ONE
+        }
+        pi = pi + usize.ONE
+      }
+      run function.replaceAllUses(selRes, newParam)
+      function.remove(selId)
+      if zextInst != usize.MAX { function.remove(zextInst) }
+      if condInst != usize.MAX { function.remove(condInst) }
+      changed = true
+      break
+    }
+    blk = blk + usize.ONE
+  }
+  if changed { function.sweep() }
+  return changed
+}
+
+// Whether `block`'s branch condition depends on a block parameter of `block` that receives a
+// constant along at least one incoming edge (so `SsaThreading.thread` can jump-thread that
+// predecessor directly to the known target before `speculateBranches` flattens the diamond).
+fn hasThreadableParamCond(function: &SsaFunction, graph: &SsaGraph, block: usize, cond: u64) -> bool {
+  if cond == none() { return false }
+  let mut paramVal = none()
+  let cDef = function.value(cond)
+  if cDef.definition == Definition.Parameter && cDef.owner == block {
+    paramVal = cond
+  } else {
+    let prod = function.producerOf(cond)
+    if prod != usize.MAX && function.instruction(prod).block == block {
+      if let Operation.Compare {..} = function.instruction(prod).operation {
+        let ops = function.operandsOf(prod)
+        if ops.length == 2 {
+          let d0 = function.value(ops[usize.ZERO])
+          let d1 = function.value(ops[usize.ONE])
+          if d0.definition == Definition.Parameter && d0.owner == block && function.isConstant(ops[usize.ONE]) {
+            paramVal = ops[usize.ZERO]
+          } else if d1.definition == Definition.Parameter && d1.owner == block && function.isConstant(ops[usize.ZERO]) {
+            paramVal = ops[usize.ONE]
+          }
+        }
+      }
+    }
+  }
+  if paramVal == none() { return false }
+  let pIdx = function.value(paramVal).index
+  let preds = graph.predecessorsOf(block)
+  let mut pi = usize.ZERO
+  while pi < preds.length {
+    let pBlk = preds[pi]
+    let pEdges = List<Edge>.asSlice(&function.block(pBlk).edges)
+    let mut ei = usize.ZERO
+    while ei < pEdges.length {
+      if pEdges[ei].block == block && pIdx < List<u64>.length(&pEdges[ei].arguments) {
+        if function.isConstant(List<u64>.get(&pEdges[ei].arguments, pIdx)) { return true }
+      }
+      ei = ei + usize.ONE
+    }
+    pi = pi + usize.ONE
+  }
+  return false
+}
+
 pub effect fn speculateBranches(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
   let count = function.blockCount()
   if count > 512 { return false }
@@ -533,23 +843,24 @@ pub effect fn speculateBranches(function: &mut SsaFunction) -> bool ! OutOfMemor
   let mut changed = false
   block = usize.ZERO
   while block < count {
-    if !List<bool>.get(&touched, block) && graph.reaches(block) && function.block(block).exit == Exit.Branch {
+    if !List<bool>.get(&touched, block) && graph.reaches(block) && function.block(block).exit == Exit.Branch
+      && !hasThreadableParamCond(&function.*, &graph, block, function.block(block).value) {
       let tTarget = List<Edge>.asSlice(&function.block(block).edges)[usize.ZERO].block
       let fTarget = List<Edge>.asSlice(&function.block(block).edges)[usize.ONE].block
       if tTarget != fTarget && !List<bool>.get(&touched, tTarget) && !List<bool>.get(&touched, fTarget) {
-        let tArm = speculatableArm(&function.*, List<usize>.asSlice(&incoming), block, tTarget, 4, 2)
-        let fArm = speculatableArm(&function.*, List<usize>.asSlice(&incoming), block, fTarget, 4, 2)
+        let tArm = speculatableArm(&function.*, List<usize>.asSlice(&incoming), block, tTarget, 4, 3)
+        let fArm = speculatableArm(&function.*, List<usize>.asSlice(&incoming), block, fTarget, 4, 3)
         let mut tJoin = usize.MAX
-        if tArm.ops > usize.ZERO { tJoin = List<Edge>.asSlice(&function.block(tTarget).edges)[usize.ZERO].block }
+        if tArm.eligible { tJoin = List<Edge>.asSlice(&function.block(tTarget).edges)[usize.ZERO].block }
         let mut fJoin = usize.MAX
-        if fArm.ops > usize.ZERO { fJoin = List<Edge>.asSlice(&function.block(fTarget).edges)[usize.ZERO].block }
+        if fArm.eligible { fJoin = List<Edge>.asSlice(&function.block(fTarget).edges)[usize.ZERO].block }
         let mut mode: usize = 0
         // 1 = true-arm triangle, 2 = false-arm triangle, 3 = diamond.
-        if tArm.ops > usize.ZERO && tArm.ops <= 2 && tArm.cost <= usize.ONE && tJoin == fTarget {
+        if tArm.eligible && tArm.ops > usize.ZERO && tArm.ops <= 2 && tArm.cost <= usize.ONE && tJoin == fTarget {
           mode = 1
-        } else if fArm.ops > usize.ZERO && fArm.ops <= 2 && fArm.cost <= usize.ONE && fJoin == tTarget {
+        } else if fArm.eligible && fArm.ops > usize.ZERO && fArm.ops <= 2 && fArm.cost <= usize.ONE && fJoin == tTarget {
           mode = 2
-        } else if tArm.ops > usize.ZERO && fArm.ops > usize.ZERO && tJoin == fJoin && tArm.cost + fArm.cost <= 3 {
+        } else if tArm.eligible && fArm.eligible && tArm.ops + fArm.ops > usize.ZERO && tJoin == fJoin && tArm.cost + fArm.cost <= 4 {
           mode = 3
         }
         if mode != usize.ZERO {
@@ -2893,4 +3204,799 @@ pub effect fn sink(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOf
     round = round + usize.ONE
   }
   return changed
+}
+
+fn sameNameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+/// Converts direct self-tail-recursive calls (`r = Call self(a'); Return r`, or void
+/// `Call self(a'); Return`) into jumps to a fresh loop header block with block parameters.
+/// Skips variadic, `byval`, `returns_twice`, block-address, or stack-slot-using functions so
+/// frame/slot lifetimes are never aliased across iterations.
+pub effect fn eliminateTailRecursion(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if function.variadic { return false }
+  let argCount = List<u64>.length(&function.arguments)
+  if argCount == usize.ZERO { return false }
+  if !function.secondResultKind.isUnit() { return false }
+  let mut pi = usize.ZERO
+  while pi < argCount {
+    if function.argumentAbi(pi).byvalSize != 0 { return false }
+    pi = pi + usize.ONE
+  }
+  let entryExit = function.block(usize.ZERO).exit
+  if entryExit != Exit.Jump && entryExit != Exit.Branch && entryExit != Exit.Switch { return false }
+  // Ensure no stack-slot address, frame address, dynamic slot, block address, or setjmp exists.
+  let instTotal = function.instructionCount()
+  let mut ii = usize.ZERO
+  while ii < instTotal {
+    let inst = function.instruction(ii)
+    if !inst.removed {
+      match inst.operation {
+        Operation.SlotAddress {..} => { return false }
+        Operation.FrameAddress => { return false }
+        Operation.DynamicSlot {..} => { return false }
+        Operation.StackSave => { return false }
+        Operation.StackRestore => { return false }
+        Operation.BlockAddress {..} => { return false }
+        Operation.VaStart => { return false }
+        Operation.VaEnd => { return false }
+        Operation.Call {returnsTwice, ..} => { if returnsTwice { return false } }
+        Operation.CallIndirect {returnsTwice, ..} => { if returnsTwice { return false } }
+        _ => {}
+      }
+    }
+    ii = ii + usize.ONE
+  }
+  let fnName = function.name()
+  let mut tailBlocks = List<usize>.make()
+  let mut tailCalls = List<usize>.make()
+  let bc = function.blockCount()
+  let mut b = usize.ONE
+  while b < bc {
+    let blk = function.block(b)
+    if blk.exit == Exit.Return && blk.secondValue == none() && blk.thirdValue == none() && blk.fourthValue == none() {
+      let insts = List<usize>.asSlice(&blk.instructions)
+      let mut lastId = usize.MAX
+      let mut k = insts.length
+      while k > usize.ZERO {
+        k = k - usize.ONE
+        if !function.instruction(insts[k]).removed {
+          lastId = insts[k]
+          break
+        }
+      }
+      if lastId != usize.MAX {
+        let lastInst = function.instruction(lastId)
+        if let Operation.Call {symbol, fixed, returnsTwice, ..} = lastInst.operation {
+          if fixed == usize.MAX && !returnsTwice && sameNameBytes(function.symbolName(symbol), fnName) {
+            let ops = function.operandsOf(lastId)
+            let mut kindsMatch = ops.length == argCount
+            let mut ai = usize.ZERO
+            while kindsMatch && ai < argCount {
+              if !function.kindOf(ops[ai]).equals(function.kindOf(List<u64>.get(&function.arguments, ai))) {
+                kindsMatch = false
+              }
+              ai = ai + usize.ONE
+            }
+            let retMatch = if function.result.isUnit() {
+              blk.value == none() && lastInst.result == none()
+            } else {
+              blk.value == lastInst.result && lastInst.result != none() && lastInst.secondKind.isUnit()
+            }
+            if kindsMatch && retMatch {
+              run List<usize>.append(&mut tailBlocks, b)
+              run List<usize>.append(&mut tailCalls, lastId)
+            }
+          }
+        }
+      }
+    }
+    b = b + usize.ONE
+  }
+  if List<usize>.length(&tailBlocks) == usize.ZERO { return false }
+  // Split block 0 into `0 -> header(origArgs)` so block 0 keeps zero predecessors.
+  let mut origArgs = run List<u64>.makeWithCapacity(argCount)
+  run List<u64>.appendSlice(&mut origArgs, List<u64>.asSlice(&function.arguments))
+  let mut oldInsts = List<usize>.make()
+  run List<usize>.appendSlice(&mut oldInsts, List<usize>.asSlice(&function.block(usize.ZERO).instructions))
+  let oldPlace = function.block(usize.ZERO).place
+  let oldVal = function.block(usize.ZERO).value
+  let mut oldEdgeTargets = List<usize>.make()
+  let mut oldEdgeArgs = List<List<u64>>.make()
+  let entryEdges = List<Edge>.asSlice(&function.block(usize.ZERO).edges)
+  let mut ei = usize.ZERO
+  while ei < entryEdges.length {
+    run List<usize>.append(&mut oldEdgeTargets, entryEdges[ei].block)
+    let mut ea = List<u64>.make()
+    run List<u64>.appendSlice(&mut ea, List<u64>.asSlice(&entryEdges[ei].arguments))
+    run List<List<u64>>.append(&mut oldEdgeArgs, move ea)
+    ei = ei + usize.ONE
+  }
+  let mut oldCases = List<u64>.make()
+  if entryExit == Exit.Switch {
+    run List<u64>.appendSlice(&mut oldCases, List<u64>.asSlice(&function.block(usize.ZERO).cases))
+  }
+  let header = run function.addJumpBlock(usize.ZERO, &[], oldPlace)
+  let mut hParams = run List<u64>.makeWithCapacity(argCount)
+  let mut ai = usize.ZERO
+  while ai < argCount {
+    let ak = function.kindOf(List<u64>.get(&origArgs, ai))
+    run List<u64>.append(&mut hParams, run function.addParameter(header, ak))
+    ai = ai + usize.ONE
+  }
+  let mut mi = usize.ZERO
+  while mi < List<usize>.length(&oldInsts) {
+    run function.moveInstruction(List<usize>.get(&oldInsts, mi), header, mi)
+    mi = mi + usize.ONE
+  }
+  if entryExit == Exit.Jump {
+    let eaSlice = List<List<u64>>.asSlice(&oldEdgeArgs)
+    run function.setJump(header, List<usize>.get(&oldEdgeTargets, usize.ZERO), List<u64>.asSlice(&eaSlice[usize.ZERO]))
+  } else if entryExit == Exit.Branch {
+    let eaSlice = List<List<u64>>.asSlice(&oldEdgeArgs)
+    run function.setBranch(
+      header,
+      oldVal,
+      List<usize>.get(&oldEdgeTargets, usize.ZERO),
+      List<u64>.asSlice(&eaSlice[usize.ZERO]),
+      List<usize>.get(&oldEdgeTargets, usize.ONE),
+      List<u64>.asSlice(&eaSlice[usize.ONE]),
+    )
+  } else {
+    let mut copiedEdges = List<Edge>.make()
+    let eaSlice = List<List<u64>>.asSlice(&oldEdgeArgs)
+    let mut si = usize.ZERO
+    while si < eaSlice.length {
+      let mut argsCopy = List<u64>.make()
+      run List<u64>.appendSlice(&mut argsCopy, List<u64>.asSlice(&eaSlice[si]))
+      run List<Edge>.append(&mut copiedEdges, Edge {block: List<usize>.get(&oldEdgeTargets, si), arguments: move argsCopy})
+      si = si + usize.ONE
+    }
+    function.setSwitch(header, oldVal, move oldCases, move copiedEdges)
+  }
+  let newBc = function.blockCount()
+  let mut rb = usize.ONE
+  while rb < newBc {
+    ai = usize.ZERO
+    while ai < argCount {
+      function.replaceInBlock(rb, List<u64>.get(&origArgs, ai), List<u64>.get(&hParams, ai))
+      ai = ai + usize.ONE
+    }
+    rb = rb + usize.ONE
+  }
+  run function.setJump(usize.ZERO, header, List<u64>.asSlice(&origArgs))
+  let mut ti = usize.ZERO
+  while ti < List<usize>.length(&tailBlocks) {
+    let tb = List<usize>.get(&tailBlocks, ti)
+    let tc = List<usize>.get(&tailCalls, ti)
+    let mut callOps = run List<u64>.makeWithCapacity(argCount)
+    run List<u64>.appendSlice(&mut callOps, function.operandsOf(tc))
+    function.remove(tc)
+    run function.setJump(tb, header, List<u64>.asSlice(&callOps))
+    ti = ti + usize.ONE
+  }
+  function.sweep()
+  return true
+}
+
+/// Folds tiny 1..2-instruction pure latch blocks (`while (a[i] < pivot) i++;`) into their sole
+/// branching predecessor `H` when `L` jumps directly back to `H`, eliminating the latch block and
+/// turning header-load `while` loops into single-block 1-branch self-loops.
+pub effect fn foldSimpleLatches(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  let mut changed = false
+  let mut b = usize.ZERO
+  while b < count {
+    if graph.reaches(b) && function.block(b).exit == Exit.Branch {
+      let mut foldedArm = usize.MAX
+      let mut latch = usize.MAX
+      let mut arm = usize.ZERO
+      while arm < 2 {
+        let cand = List<Edge>.asSlice(&function.block(b).edges)[arm].block
+        if cand != b && cand != usize.ZERO && graph.predecessorsOf(cand).length == usize.ONE {
+          let lb = function.block(cand)
+          if List<u64>.length(&lb.parameters) == usize.ZERO && lb.exit == Exit.Jump
+            && List<Edge>.asSlice(&lb.edges)[usize.ZERO].block == b {
+            let insts = List<usize>.asSlice(&lb.instructions)
+            let mut active = usize.ZERO
+            let mut ok = true
+            let mut i = usize.ZERO
+            while i < insts.length {
+              let id = insts[i]
+              let inst = function.instruction(id)
+              if !inst.removed {
+                active = active + usize.ONE
+                if active > 2 || inst.kind.isVector() || inst.kind.bits > 64 || function.mayTrap(id) || function.isStrictFloatOp(id) {
+                  ok = false
+                  break
+                }
+                let cheap = match inst.operation {
+                  Operation.Binary {operation} => operation == Binary.Add || operation == Binary.Sub
+                  Operation.Offset {..} => true
+                  Operation.Cast {operation} => operation == Cast.SExt || operation == Cast.ZExt || operation == Cast.Trunc
+                  _ => false
+                }
+                if !cheap { ok = false break }
+              }
+              i = i + usize.ONE
+            }
+            if ok && active >= usize.ONE && active <= 2 {
+              foldedArm = arm
+              latch = cand
+              break
+            }
+          }
+        }
+        arm = arm + usize.ONE
+      }
+      if foldedArm != usize.MAX {
+        let mut toMove = List<usize>.make()
+        let lInsts = List<usize>.asSlice(&function.block(latch).instructions)
+        let mut i = usize.ZERO
+        while i < lInsts.length {
+          if !function.instruction(lInsts[i]).removed {
+            run List<usize>.append(&mut toMove, lInsts[i])
+          }
+          i = i + usize.ONE
+        }
+        let mut backArgs = List<u64>.make()
+        run List<u64>.appendSlice(&mut backArgs, List<u64>.asSlice(&List<Edge>.asSlice(&function.block(latch).edges)[usize.ZERO].arguments))
+        i = usize.ZERO
+        while i < List<usize>.length(&toMove) {
+          let endPos = List<usize>.length(&function.block(b).instructions)
+          run function.moveInstruction(List<usize>.get(&toMove, i), b, endPos)
+          i = i + usize.ONE
+        }
+        run function.setEdge(b, foldedArm, b, List<u64>.asSlice(&backArgs))
+        changed = true
+      }
+    }
+    b = b + usize.ONE
+  }
+  if changed { drop run function.compact() }
+  return changed
+}
+
+fn mapDupValue(orig: &[u64], mapped: &[u64], val: u64) -> u64 {
+  let mut i = usize.ZERO
+  while i < orig.length {
+    if orig[i] == val { return mapped[i] }
+    i = i + usize.ONE
+  }
+  return val
+}
+
+// Whether any block other than `target` references a value defined in `target` (parameter or result).
+fn hasUsesOutsideBlock(function: &SsaFunction, target: usize, definedInTarget: &[bool]) -> bool {
+  let count = function.blockCount()
+  let mut b = usize.ZERO
+  while b < count {
+    if b != target {
+      let blk = function.block(b)
+      if blk.value != none() && u64.toUsize(blk.value) < definedInTarget.length && definedInTarget[u64.toUsize(blk.value)] { return true }
+      if blk.secondValue != none() && u64.toUsize(blk.secondValue) < definedInTarget.length && definedInTarget[u64.toUsize(blk.secondValue)] { return true }
+      if blk.thirdValue != none() && u64.toUsize(blk.thirdValue) < definedInTarget.length && definedInTarget[u64.toUsize(blk.thirdValue)] { return true }
+      if blk.fourthValue != none() && u64.toUsize(blk.fourthValue) < definedInTarget.length && definedInTarget[u64.toUsize(blk.fourthValue)] { return true }
+      let insts = List<usize>.asSlice(&blk.instructions)
+      let mut i = usize.ZERO
+      while i < insts.length {
+        if !function.instruction(insts[i]).removed {
+          let ops = function.operandsOf(insts[i])
+          let mut j = usize.ZERO
+          while j < ops.length {
+            let v = ops[j]
+            if v != none() && u64.toUsize(v) < definedInTarget.length && definedInTarget[u64.toUsize(v)] { return true }
+            j = j + usize.ONE
+          }
+        }
+        i = i + usize.ONE
+      }
+      let edges = List<Edge>.asSlice(&blk.edges)
+      i = usize.ZERO
+      while i < edges.length {
+        let args = List<u64>.asSlice(&edges[i].arguments)
+        let mut j = usize.ZERO
+        while j < args.length {
+          let v = args[j]
+          if v != none() && u64.toUsize(v) < definedInTarget.length && definedInTarget[u64.toUsize(v)] { return true }
+          j = j + usize.ONE
+        }
+        i = i + usize.ONE
+      }
+    }
+    b = b + usize.ONE
+  }
+  return false
+}
+
+/// Tail-duplicates tiny (`1..4` pure, non-trapping, non-vector ops) multi-predecessor `Exit.Jump`
+/// merge/latch blocks carrying block parameters (e.g. `h = (h ^ sc) * FNV; jump header` in
+/// `16_json_parse`) into their predecessors so phis resolve directly to live values (eliminating
+/// extra phi copies, `uxtb` casts, and unconditional jumps). Tightly bounded for size/compile time.
+pub effect fn tailDuplicateTinyJumps(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let origCount = function.blockCount()
+  if origCount < 3 || origCount > 256 { return false }
+  let graph = run SsaGraph.of(&function.*)
+  // Never duplicate a block whose address is taken via `Operation.BlockAddress`.
+  let mut addrTaken = run List<bool>.makeWithCapacity(origCount)
+  run List<bool>.appendRepeated(&mut addrTaken, false, origCount)
+  let mut b = usize.ZERO
+  while b < origCount {
+    let insts = List<usize>.asSlice(&function.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < insts.length {
+      let inst = function.instruction(insts[i])
+      if !inst.removed {
+        if let Operation.BlockAddress {block: tgt} = inst.operation {
+          if tgt < origCount { List<bool>.set(&mut addrTaken, tgt, true) }
+        }
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  let mut changed = false
+  let mut dupBudget = usize.ZERO
+  let mut target = usize.ONE
+  while target < origCount && dupBudget < 8 {
+    if !graph.reaches(target) || List<bool>.get(&addrTaken, target) {
+      target = target + usize.ONE
+      continue
+    }
+    let tBlk = function.block(target)
+    let paramCount = List<u64>.length(&tBlk.parameters)
+    if tBlk.exit != Exit.Jump || paramCount == usize.ZERO || paramCount > 4 {
+      target = target + usize.ONE
+      continue
+    }
+    let succ = List<Edge>.asSlice(&tBlk.edges)[usize.ZERO].block
+    if succ == target {
+      target = target + usize.ONE
+      continue
+    }
+    let preds = graph.predecessorsOf(target)
+    if preds.length < 2 || preds.length > 4 {
+      target = target + usize.ONE
+      continue
+    }
+    let mut predOk = true
+    let mut totalEdges = usize.ZERO
+    let mut pi = usize.ZERO
+    while pi < preds.length {
+      let pBlk = preds[pi]
+      if !graph.reaches(pBlk) || pBlk == target { predOk = false break }
+      let pExit = function.block(pBlk).exit
+      if pExit != Exit.Jump && pExit != Exit.Branch { predOk = false break }
+      let pEdges = List<Edge>.asSlice(&function.block(pBlk).edges)
+      let mut ei = usize.ZERO
+      while ei < pEdges.length {
+        if pEdges[ei].block == target { totalEdges = totalEdges + usize.ONE }
+        ei = ei + usize.ONE
+      }
+      pi = pi + usize.ONE
+    }
+    if !predOk || totalEdges < 2 || totalEdges > 4 {
+      target = target + usize.ONE
+      continue
+    }
+    // Check that all instructions in `target` are tiny, pure, non-trapping, single-result scalars.
+    let mut tInsts = List<usize>.make()
+    let rawInsts = List<usize>.asSlice(&tBlk.instructions)
+    let mut okInsts = true
+    let mut ii = usize.ZERO
+    while ii < rawInsts.length {
+      let id = rawInsts[ii]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        if !inst.operation.isPure() || function.mayTrap(id) || inst.kind.isVector()
+          || inst.result == none() || !inst.secondKind.isUnit() {
+          okInsts = false
+          break
+        }
+        if let Operation.BlockAddress {..} = inst.operation { okInsts = false break }
+        run List<usize>.append(&mut tInsts, id)
+        if List<usize>.length(&tInsts) > 4 { okInsts = false break }
+      }
+      ii = ii + usize.ONE
+    }
+    if !okInsts || List<usize>.length(&tInsts) == usize.ZERO {
+      target = target + usize.ONE
+      continue
+    }
+    // Verify no parameter or instruction result of `target` is used outside `target`.
+    let valCount = function.valueCount()
+    let mut definedHere = run List<bool>.makeWithCapacity(valCount)
+    run List<bool>.appendRepeated(&mut definedHere, false, valCount)
+    let mut tParams = run List<u64>.makeWithCapacity(paramCount)
+    run List<u64>.appendSlice(&mut tParams, List<u64>.asSlice(&tBlk.parameters))
+    ii = usize.ZERO
+    while ii < paramCount {
+      let pv = List<u64>.get(&tParams, ii)
+      if u64.toUsize(pv) < valCount { List<bool>.set(&mut definedHere, u64.toUsize(pv), true) }
+      ii = ii + usize.ONE
+    }
+    ii = usize.ZERO
+    while ii < List<usize>.length(&tInsts) {
+      let rv = function.instruction(List<usize>.get(&tInsts, ii)).result
+      if u64.toUsize(rv) < valCount { List<bool>.set(&mut definedHere, u64.toUsize(rv), true) }
+      ii = ii + usize.ONE
+    }
+    if hasUsesOutsideBlock(&function.*, target, List<bool>.asSlice(&definedHere)) {
+      target = target + usize.ONE
+      continue
+    }
+    let mut succArgs = List<u64>.make()
+    run List<u64>.appendSlice(&mut succArgs, List<u64>.asSlice(&List<Edge>.asSlice(&tBlk.edges)[usize.ZERO].arguments))
+    let tPlace = tBlk.place
+    let mut predList = run List<usize>.makeWithCapacity(preds.length)
+    run List<usize>.appendSlice(&mut predList, preds)
+    let mut mappedOps = List<u64>.make()
+    let mut mappedSucc = List<u64>.make()
+    let mut origVals = List<u64>.make()
+    let mut newVals = List<u64>.make()
+    let mut splitBlocks = List<usize>.make()
+    let mut splitArgs = List<u64>.make()
+    pi = usize.ZERO
+    while pi < List<usize>.length(&predList) {
+      let pBlk = List<usize>.get(&predList, pi)
+      let eCount = List<Edge>.length(&function.block(pBlk).edges)
+      let mut ei = usize.ZERO
+      while ei < eCount {
+        if List<Edge>.asSlice(&function.block(pBlk).edges)[ei].block == target {
+          List<u64>.clear(&mut origVals)
+          List<u64>.clear(&mut newVals)
+          let mut k = usize.ZERO
+          while k < paramCount {
+            run List<u64>.append(&mut origVals, List<u64>.get(&tParams, k))
+            run List<u64>.append(&mut newVals, List<u64>.get(&List<Edge>.asSlice(&function.block(pBlk).edges)[ei].arguments, k))
+            k = k + usize.ONE
+          }
+          let isJumpPred = function.block(pBlk).exit == Exit.Jump
+          // Deduplicate `Exit.Branch` split blocks receiving identical edge arguments so chained
+          // short-circuit branches (`sc == '\\' && i < len`) share one latch block for `ccmp` fusion.
+          let mut reusedSplit = usize.MAX
+          if !isJumpPred {
+            let sCount = List<usize>.length(&splitBlocks)
+            let mut si = usize.ZERO
+            while si < sCount {
+              let mut sameArgs = true
+              let mut ak = usize.ZERO
+              while ak < paramCount {
+                if List<u64>.get(&splitArgs, si * paramCount + ak) != List<u64>.get(&newVals, ak) {
+                  sameArgs = false
+                  break
+                }
+                ak = ak + usize.ONE
+              }
+              if sameArgs {
+                reusedSplit = List<usize>.get(&splitBlocks, si)
+                break
+              }
+              si = si + usize.ONE
+            }
+          }
+          if reusedSplit != usize.MAX {
+            run function.setEdge(pBlk, ei, reusedSplit, &[])
+            ei = ei + usize.ONE
+            continue
+          }
+          let destBlk = if isJumpPred { pBlk } else { run function.addJumpBlock(succ, &[], tPlace) }
+          if !isJumpPred {
+            run List<usize>.append(&mut splitBlocks, destBlk)
+            let mut ak = usize.ZERO
+            while ak < paramCount {
+              run List<u64>.append(&mut splitArgs, List<u64>.get(&newVals, ak))
+              ak = ak + usize.ONE
+            }
+          }
+          ii = usize.ZERO
+          while ii < List<usize>.length(&tInsts) {
+            let cid = List<usize>.get(&tInsts, ii)
+            let cInst = function.instruction(cid)
+            let cOp = cInst.operation
+            let cKind = cInst.kind
+            let cRes = cInst.result
+            let cPlace = cInst.place
+            let cOps = function.operandsOf(cid)
+            List<u64>.clear(&mut mappedOps)
+            let mut oi = usize.ZERO
+            while oi < cOps.length {
+              run List<u64>.append(&mut mappedOps, mapDupValue(List<u64>.asSlice(&origVals), List<u64>.asSlice(&newVals), cOps[oi]))
+              oi = oi + usize.ONE
+            }
+            let pos = List<usize>.length(&function.block(destBlk).instructions)
+            let cloned = run function.insertInstruction(destBlk, pos, cOp, cKind, List<u64>.asSlice(&mappedOps), cPlace)
+            run List<u64>.append(&mut origVals, cRes)
+            run List<u64>.append(&mut newVals, cloned)
+            ii = ii + usize.ONE
+          }
+          List<u64>.clear(&mut mappedSucc)
+          k = usize.ZERO
+          while k < List<u64>.length(&succArgs) {
+            run List<u64>.append(&mut mappedSucc, mapDupValue(List<u64>.asSlice(&origVals), List<u64>.asSlice(&newVals), List<u64>.get(&succArgs, k)))
+            k = k + usize.ONE
+          }
+          run function.setJump(destBlk, succ, List<u64>.asSlice(&mappedSucc))
+          if !isJumpPred {
+            run function.setEdge(pBlk, ei, destBlk, &[])
+          }
+        }
+        ei = ei + usize.ONE
+      }
+      pi = pi + usize.ONE
+    }
+    dupBudget = dupBudget + usize.ONE
+    changed = true
+    target = target + usize.ONE
+  }
+  if changed { drop run function.compact() }
+  return changed
+}
+
+fn blockHasMemOrCall(function: &SsaFunction, blk: usize) -> bool {
+  let insts = List<usize>.asSlice(&function.block(blk).instructions)
+  let mut i = usize.ZERO
+  while i < insts.length {
+    let inst = function.instruction(insts[i])
+    if !inst.removed {
+      let heavy = match inst.operation {
+        Operation.Load {..} => true
+        Operation.Store {..} => true
+        Operation.Call {..} => true
+        Operation.CallIndirect {..} => true
+        Operation.CopyBytes {..} => true
+        Operation.CopyCounted => true
+        Operation.Fill {..} => true
+        Operation.FillCounted => true
+        Operation.AtomicLoad => true
+        Operation.AtomicStore => true
+        Operation.AtomicModify {..} => true
+        Operation.CompareExchange => true
+        _ => false
+      }
+      if heavy { return true }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+// Scores candidate successor `s` for immediate fallthrough placement right after `cur`.
+fn fallthroughScore(
+  function: &SsaFunction,
+  graph: &SsaGraph,
+  cur: usize,
+  edgeIdx: usize,
+  s: usize,
+  loopDepth: &[usize],
+  innerLoop: &[usize],
+  isCold: &[bool],
+) -> i64 {
+  if isCold[s] { return -1000 }
+  let mut score: i64 = 0
+  let curBlk = function.block(cur)
+  let sBlk = function.block(s)
+  if curBlk.exit == Exit.Branch {
+    if curBlk.expected == expectTrue && edgeIdx == usize.ZERO { score = score + 50 }
+    else if curBlk.expected == expectFalse && edgeIdx == usize.ONE { score = score + 50 }
+    else if curBlk.expected == expectTrue && edgeIdx == usize.ONE { score = score - 50 }
+    else if curBlk.expected == expectFalse && edgeIdx == usize.ZERO { score = score - 50 }
+  }
+  if loopDepth[cur] > usize.ZERO {
+    if loopDepth[s] > loopDepth[cur] { score = score + 150 }
+    else if innerLoop[s] == innerLoop[cur] { score = score + 200 }
+    else if loopDepth[s] < loopDepth[cur] { score = score - 200 }
+  } else if loopDepth[s] > usize.ZERO {
+    score = score + 50
+  }
+  if sBlk.exit == Exit.Return { score = score - 100 }
+  // Inside a loop, prefer pure direct latches (`Exit.Jump` or rotated `Exit.Branch` back to the
+  // same loop header without extra loads/stores/calls) and non-equal arms of `Compare.Eq(x, nonZeroConst)`.
+  if loopDepth[cur] > usize.ZERO && innerLoop[s] == innerLoop[cur] {
+    let sEdges = List<Edge>.asSlice(&sBlk.edges)
+    let isLatch = (sBlk.exit == Exit.Jump && sEdges.length == usize.ONE && sEdges[usize.ZERO].block == innerLoop[cur])
+      || (sBlk.exit == Exit.Branch && sEdges.length == 2
+        && (sEdges[usize.ZERO].block == innerLoop[cur] || sEdges[usize.ONE].block == innerLoop[cur]))
+    if isLatch {
+      if blockHasMemOrCall(function, s) { score = score + 15 } else { score = score + 30 }
+    }
+    if curBlk.exit == Exit.Branch && curBlk.value != none() {
+      let cProd = function.producerOf(curBlk.value)
+      if cProd != usize.MAX {
+        if let Operation.Compare {predicate} = function.instruction(cProd).operation {
+          if predicate == Predicate.Eq || predicate == Predicate.Ne {
+            let cOps = function.operandsOf(cProd)
+            if cOps.length == 2 {
+              let hasNonZeroConst = (function.isBits(cOps[usize.ONE]) && function.constantOf(cOps[usize.ONE]).low != 0)
+                || (function.isBits(cOps[usize.ZERO]) && function.constantOf(cOps[usize.ZERO]).low != 0)
+              if hasNonZeroConst {
+                let nonEqArm = if predicate == Predicate.Eq { usize.ONE } else { usize.ZERO }
+                if edgeIdx == nonEqArm { score = score + 30 } else { score = score - 15 }
+              }
+            }
+          }
+        }
+      }
+    }
+    if graph.predecessorsOf(s).length == usize.ONE { score = score + 10 }
+  }
+  return score
+}
+
+/// Loop-aware hot-fallthrough block layout: keeps entry block `0` fixed, places each natural
+/// loop's body blocks contiguously right after its header (preferring hot in-loop fallthroughs),
+/// and sinks loop-exit and cold `Trap`/`Unreachable` blocks out-of-line after the loop.
+pub effect fn layoutBlocks(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  if count <= 2 || count > 1024 { return false }
+  let graph = run SsaGraph.of(&function.*)
+  let mut loopDepth = run List<usize>.makeWithCapacity(count)
+  run List<usize>.appendRepeated(&mut loopDepth, usize.ZERO, count)
+  let mut innerLoop = run List<usize>.makeWithCapacity(count)
+  run List<usize>.appendRepeated(&mut innerLoop, usize.MAX, count)
+  let mut isCold = run List<bool>.makeWithCapacity(count)
+  let mut b = usize.ZERO
+  while b < count {
+    let ex = function.block(b).exit
+    run List<bool>.append(&mut isCold, ex == Exit.Trap || ex == Exit.Unreachable)
+    b = b + usize.ONE
+  }
+  // Visit natural loop headers in RPO (outermost first) so `innerLoop[b]` records the innermost header.
+  let rpo = graph.reversePostorder()
+  let mut inCur = run List<bool>.makeWithCapacity(count)
+  run List<bool>.appendRepeated(&mut inCur, false, count)
+  let mut stack = List<usize>.make()
+  let mut ri = usize.ZERO
+  while ri < rpo.length {
+    let h = rpo[ri]
+    ri = ri + usize.ONE
+    let preds = graph.predecessorsOf(h)
+    List<usize>.clear(&mut stack)
+    let mut pi = usize.ZERO
+    while pi < preds.length {
+      let p = preds[pi]
+      if graph.reaches(p) && graph.dominates(h, p) {
+        if !List<bool>.get(&inCur, p) {
+          List<bool>.set(&mut inCur, p, true)
+          run List<usize>.append(&mut stack, p)
+        }
+      }
+      pi = pi + usize.ONE
+    }
+    if List<usize>.length(&stack) == usize.ZERO { continue }
+    let mut marked = List<usize>.make()
+    if !List<bool>.get(&inCur, h) {
+      List<bool>.set(&mut inCur, h, true)
+      run List<usize>.append(&mut marked, h)
+    }
+    let mut si = usize.ZERO
+    while si < List<usize>.length(&stack) {
+      run List<usize>.append(&mut marked, List<usize>.get(&stack, si))
+      si = si + usize.ONE
+    }
+    while let Option<usize>.Some {value: blk} = List<usize>.pop(&mut stack) {
+      if blk == h { continue }
+      let bp = graph.predecessorsOf(blk)
+      let mut j = usize.ZERO
+      while j < bp.length {
+        let p = bp[j]
+        if graph.reaches(p) && !List<bool>.get(&inCur, p) {
+          List<bool>.set(&mut inCur, p, true)
+          run List<usize>.append(&mut stack, p)
+          run List<usize>.append(&mut marked, p)
+        }
+        j = j + usize.ONE
+      }
+    }
+    let mSlice = List<usize>.asSlice(&marked)
+    let mut mi = usize.ZERO
+    while mi < mSlice.length {
+      let mb = mSlice[mi]
+      List<bool>.set(&mut inCur, mb, false)
+      let prevDepth = List<usize>.get(&loopDepth, mb)
+      List<usize>.set(&mut loopDepth, mb, prevDepth + usize.ONE)
+      List<usize>.set(&mut innerLoop, mb, h)
+      mi = mi + usize.ONE
+    }
+  }
+  let ldSlice = List<usize>.asSlice(&loopDepth)
+  let ilSlice = List<usize>.asSlice(&innerLoop)
+  let coldSlice = List<bool>.asSlice(&isCold)
+  let mut placed = run List<bool>.makeWithCapacity(count)
+  run List<bool>.appendRepeated(&mut placed, false, count)
+  let mut order = run List<usize>.makeWithCapacity(count)
+  let mut work = List<usize>.make()
+  let mut cur = usize.ZERO
+  let mut activeLoop = usize.MAX
+  while List<usize>.length(&order) < count {
+    if !List<bool>.get(&placed, cur) {
+      List<bool>.set(&mut placed, cur, true)
+      run List<usize>.append(&mut order, cur)
+      if ldSlice[cur] > usize.ZERO { activeLoop = ilSlice[cur] }
+    }
+    let edges = List<Edge>.asSlice(&function.block(cur).edges)
+    let mut bestSucc = usize.MAX
+    let mut bestScore: i64 = -1000000
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let s = edges[ei].block
+      if s < count && !List<bool>.get(&placed, s) {
+        let sc = fallthroughScore(&function.*, &graph, cur, ei, s, ldSlice, ilSlice, coldSlice)
+        if sc > bestScore {
+          bestScore = sc
+          bestSucc = s
+        }
+      }
+      ei = ei + usize.ONE
+    }
+    // Do not fall through into a cold block or out of a loop if we can defer it to `work`.
+    if bestSucc != usize.MAX && (coldSlice[bestSucc] || (ldSlice[cur] > usize.ZERO && ldSlice[bestSucc] < ldSlice[cur])) {
+      bestSucc = usize.MAX
+    }
+    // Push deferred successors onto `work`.
+    ei = edges.length
+    while ei > usize.ZERO {
+      ei = ei - usize.ONE
+      let s = edges[ei].block
+      if s < count && s != bestSucc && !List<bool>.get(&placed, s) {
+        run List<usize>.append(&mut work, s)
+      }
+    }
+    if bestSucc != usize.MAX {
+      cur = bestSucc
+      continue
+    }
+    // Choose next block from `work`: stay inside `activeLoop` first, then highest non-cold loopDepth,
+    // then any non-cold work item (LIFO), then cold blocks last.
+    let mut pickIdx = usize.MAX
+    let mut pickPri: i64 = -1000000
+    let wLen = List<usize>.length(&work)
+    let mut wi = usize.ZERO
+    while wi < wLen {
+      let cand = List<usize>.get(&work, wi)
+      if !List<bool>.get(&placed, cand) {
+        let mut pri: i64 = 0
+        if coldSlice[cand] {
+          pri = -10000
+        } else {
+          if activeLoop != usize.MAX && ilSlice[cand] == activeLoop { pri = pri + 1000 }
+          pri = pri + usize.toI64(ldSlice[cand]) * 100
+          if function.block(cand).exit == Exit.Return { pri = pri - 50 }
+        }
+        // Tie-break toward later (more recently pushed) entries in `work` for cache locality.
+        if pri >= pickPri {
+          pickPri = pri
+          pickIdx = wi
+        }
+      }
+      wi = wi + usize.ONE
+    }
+    if pickIdx != usize.MAX {
+      cur = List<usize>.get(&work, pickIdx)
+      let lastIdx = wLen - usize.ONE
+      if pickIdx != lastIdx {
+        let lastVal = List<usize>.get(&work, lastIdx)
+        List<usize>.set(&mut work, pickIdx, lastVal)
+      }
+      drop List<usize>.pop(&mut work)
+      continue
+    }
+    // Append any remaining unplaced blocks (cold/unreachable/address-taken) in original order.
+    let mut rem = usize.ZERO
+    while rem < count {
+      if !List<bool>.get(&placed, rem) {
+        List<bool>.set(&mut placed, rem, true)
+        run List<usize>.append(&mut order, rem)
+      }
+      rem = rem + usize.ONE
+    }
+  }
+  return run function.reorderBlocks(List<usize>.asSlice(&order))
 }

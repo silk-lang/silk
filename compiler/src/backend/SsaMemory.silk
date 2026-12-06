@@ -155,13 +155,14 @@ struct Indexed {
   variable: u64,
   scale: u64,
   displacement: u64,
+  sext32: bool,
 }
 
 impl Copy for Indexed {}
 
 fn indexed(function: &SsaFunction, instruction: usize) -> Indexed {
   let inputs = function.operandsOf(instruction)
-  let mut result = Indexed {address: function.instruction(instruction).result, base: inputs[usize.ZERO], variable: inputs[usize.ONE], scale: 1, displacement: 0}
+  let mut result = Indexed {address: function.instruction(instruction).result, base: inputs[usize.ZERO], variable: inputs[usize.ONE], scale: 1, displacement: 0, sext32: false}
   let mut steps = usize.ZERO
   while steps < 8 {
     let producer = function.producerOf(result.variable)
@@ -184,17 +185,152 @@ fn indexed(function: &SsaFunction, instruction: usize) -> Indexed {
     result.variable = variable
     steps = steps + usize.ONE
   }
+  // On 64-bit targets, also peel `SExt(i32 -> i64)` plus an optional small `Add32`/`Sub32(v, c)`
+  // (`|c| <= 16`) so same-block array accesses like `heap[l]` / `heap[l + 1]` and `row[u]` / `row[u + 1]`
+  // share one base pointer + constant byte offset.
+  if function.addressBits == 64 {
+    let extProd = function.producerOf(result.variable)
+    if extProd != usize.MAX {
+      if let Operation.Cast {operation: Cast.SExt} = function.instruction(extProd).operation {
+        let src = function.operandsOf(extProd)[usize.ZERO]
+        let sk = function.kindOf(src)
+        if sk.isInteger() && !sk.isVector() && sk.bits == 32 {
+          result.sext32 = true
+          result.variable = src
+          let innerProd = function.producerOf(src)
+          if innerProd != usize.MAX {
+            match function.instruction(innerProd).operation {
+              Operation.Binary {operation: Binary.Add} => {
+                let iArgs = function.operandsOf(innerProd)
+                let mut v32 = iArgs[usize.ZERO]
+                let mut c32 = iArgs[usize.ONE]
+                if !function.isBits(c32) { v32 = iArgs[usize.ONE] c32 = iArgs[usize.ZERO] }
+                if function.isBits(c32) {
+                  let raw = masked(function.constantOf(c32).low, 32)
+                  let sgn = if u64.bitAnd(raw, 0x80000000) != 0 { u64.bitOr(raw, 0xFFFFFFFF00000000) } else { raw }
+                  let mag = if u64.bitAnd(raw, 0x80000000) != 0 { u64.wrappingSubtract(0, sgn) } else { sgn }
+                  if mag <= 16 {
+                    result.displacement = u64.wrappingAdd(result.displacement, u64.wrappingMultiply(result.scale, sgn))
+                    result.variable = v32
+                  }
+                }
+              }
+              Operation.Binary {operation: Binary.Sub} => {
+                let iArgs = function.operandsOf(innerProd)
+                if function.isBits(iArgs[usize.ONE]) {
+                  let raw = masked(function.constantOf(iArgs[usize.ONE]).low, 32)
+                  let sgn = if u64.bitAnd(raw, 0x80000000) != 0 { u64.bitOr(raw, 0xFFFFFFFF00000000) } else { raw }
+                  let mag = if u64.bitAnd(raw, 0x80000000) != 0 { u64.wrappingSubtract(0, sgn) } else { sgn }
+                  if mag <= 16 {
+                    result.displacement = u64.wrappingSubtract(result.displacement, u64.wrappingMultiply(result.scale, sgn))
+                    result.variable = iArgs[usize.ZERO]
+                  }
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+  }
   result.scale = masked(result.scale, function.addressBits)
   return result
 }
 
-/// Reuses an indexed address in its block for later accesses a fixed number of bytes away.
+fn hasBlockMemUser(function: &SsaFunction, block: usize, addrVal: u64) -> bool {
+  let list = List<usize>.asSlice(&function.block(block).instructions)
+  let mut i = usize.ZERO
+  while i < list.length {
+    let u = function.instruction(list[i])
+    if !u.removed {
+      match u.operation {
+        Operation.Load {..} => { if function.operandsOf(list[i])[usize.ZERO] == addrVal { return true } }
+        Operation.Store {..} => { if function.operandsOf(list[i])[usize.ONE] == addrVal { return true } }
+        _ => {}
+      }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn blockHasCall(function: &SsaFunction, block: usize) -> bool {
+  let list = List<usize>.asSlice(&function.block(block).instructions)
+  let mut i = usize.ZERO
+  while i < list.length {
+    let inst = function.instruction(list[i])
+    if !inst.removed {
+      let isCall = match inst.operation {
+        Operation.Call {..} => true
+        Operation.CallIndirect {..} => true
+        _ => false
+      }
+      if isCall { return true }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// Reuses an indexed address in its block (or along a short unique-predecessor chain without
+/// intervening calls or switches) for later accesses a fixed number of bytes away.
 /// The offset is an explicit wrapping address addition, preserving Wasm memory traps.
 pub effect fn shareIndices(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  // Zero-allocation fast exit: need at least 2 `Index` instructions to share anything.
+  let mut indexCount = usize.ZERO
+  let ic = function.instructionCount()
+  let mut ci = usize.ZERO
+  while ci < ic {
+    let inst = function.instruction(ci)
+    if !inst.removed {
+      if let Operation.Index = inst.operation {
+        indexCount = indexCount + usize.ONE
+        if indexCount >= 2 { break }
+      }
+    }
+    ci = ci + usize.ONE
+  }
+  if indexCount < 2 { return false }
+  let blockCount = function.blockCount()
+  // Compute reachability and unique-predecessor table from block 0 so any `predCount[b] == 1`
+  // edge is strictly dominating even on uncompacted CFGs.
+  let mut reachable = run List<bool>.makeWithCapacity(blockCount)
+  run List<bool>.appendRepeated(&mut reachable, false, blockCount)
+  let mut predCount = run List<usize>.makeWithCapacity(blockCount)
+  run List<usize>.appendRepeated(&mut predCount, usize.ZERO, blockCount)
+  let mut solePred = run List<usize>.makeWithCapacity(blockCount)
+  run List<usize>.appendRepeated(&mut solePred, usize.MAX, blockCount)
+  if blockCount > usize.ZERO {
+    let mut work = List<usize>.make()
+    List<bool>.set(&mut reachable, usize.ZERO, true)
+    run List<usize>.append(&mut work, usize.ZERO)
+    while let Option<usize>.Some {value: b} = List<usize>.pop(&mut work) {
+      let edges = List<Edge>.asSlice(&function.block(b).edges)
+      let mut ei = usize.ZERO
+      while ei < edges.length {
+        let succ = edges[ei].block
+        if succ < blockCount {
+          let prev = List<usize>.get(&predCount, succ)
+          List<usize>.set(&mut predCount, succ, prev + usize.ONE)
+          List<usize>.set(&mut solePred, succ, b)
+          if !List<bool>.get(&reachable, succ) {
+            List<bool>.set(&mut reachable, succ, true)
+            run List<usize>.append(&mut work, succ)
+          }
+        }
+        ei = ei + usize.ONE
+      }
+    }
+  }
   let mut seen = List<Indexed>.make()
   let mut changed = false
   let mut block = usize.ZERO
-  while block < function.blockCount() {
+  while block < blockCount {
+    if !List<bool>.get(&reachable, block) {
+      block = block + usize.ONE
+      continue
+    }
     List<Indexed>.truncate(&mut seen, usize.ZERO)
     let count = List<usize>.length(&function.block(block).instructions)
     let mut at = usize.ZERO
@@ -205,18 +341,57 @@ pub effect fn shareIndices(function: &mut SsaFunction) -> bool ! OutOfMemoryErro
       let kind = function.kindOf(function.operandsOf(instruction)[usize.ONE])
       if kind.bits != function.addressBits || !kind.isInteger() || kind.isVector() { continue }
       let current = indexed(&function.*, instruction)
+      let curMem = !current.sext32 || hasBlockMemUser(&function.*, block, current.address)
       let prior = List<Indexed>.asSlice(&seen)
       let mut pos = prior.length
       let mut found = false
       while pos > usize.ZERO && prior.length - pos < 32 {
         pos = pos - usize.ONE
         let other = prior[pos]
-        if other.variable == current.variable && other.base == current.base && other.scale == current.scale {
+        if other.sext32 == current.sext32 && other.variable == current.variable && other.base == current.base && other.scale == current.scale
+          && (!current.sext32 || (curMem && hasBlockMemUser(&function.*, block, other.address))) {
           let delta = masked(u64.wrappingSubtract(current.displacement, other.displacement), function.addressBits)
           function.replaceWithUnary(instruction, Operation.Offset {offset: delta}, other.address)
           changed = true
           found = true
           break
+        }
+      }
+      // Cross-block sharing along a short unique-predecessor chain (e.g. `buf[i+1] && buf[i+2] && buf[i+3]`).
+      // Skip `Exit.Switch`, calls, and zero-displacement `Index(base, idx)` parents (hardware already
+      // folds `[base, idx]` in 1 instruction; sharing it with a cold child would add an `add` on the hot parent).
+      if !found && !current.sext32 {
+        let mut curBlk = block
+        let mut depth = usize.ZERO
+        while depth < 4 && !found && curBlk != usize.ZERO && List<usize>.get(&predCount, curBlk) == usize.ONE {
+          let pred = List<usize>.get(&solePred, curBlk)
+          if pred == usize.MAX || pred == block || pred == curBlk { break }
+          let predExit = function.block(pred).exit
+          if predExit == Exit.Switch || blockHasCall(&function.*, pred) { break }
+          let pInsts = List<usize>.asSlice(&function.block(pred).instructions)
+          let mut pi = pInsts.length
+          while pi > usize.ZERO {
+            pi = pi - usize.ONE
+            let pId = pInsts[pi]
+            if let Operation.Index = function.instruction(pId).operation {
+              let pKind = function.kindOf(function.operandsOf(pId)[usize.ONE])
+              if pKind.bits == function.addressBits && pKind.isInteger() && !pKind.isVector() {
+                let other = indexed(&function.*, pId)
+                if !other.sext32 && other.displacement != 0 && other.variable == current.variable && other.base == current.base && other.scale == current.scale {
+                  let delta = masked(u64.wrappingSubtract(current.displacement, other.displacement), function.addressBits)
+                  let negDelta = masked(u64.wrappingSubtract(0, delta), function.addressBits)
+                  if delta <= 64 || negDelta <= 64 {
+                    function.replaceWithUnary(instruction, Operation.Offset {offset: delta}, other.address)
+                    changed = true
+                    found = true
+                    break
+                  }
+                }
+              }
+            }
+          }
+          curBlk = pred
+          depth = depth + usize.ONE
         }
       }
       if !found { run List<Indexed>.append(&mut seen, current) }
@@ -247,6 +422,10 @@ pub fn mayAlias(first: Place, size: u64, second: Place, otherSize: u64, escaped:
   // address has escaped.
   if first.form == BaseForm.Slot { return escaped[u64.toUsize(first.base)] && !fromOutside(second.form) }
   if second.form == BaseForm.Slot { return escaped[u64.toUsize(second.base)] && !fromOutside(first.form) }
+  if first.form == BaseForm.Symbol && second.form == BaseForm.Symbol {
+    if first.base != second.base { return false }
+    return overlaps(first, size, second, otherSize, bits)
+  }
   if first.form == second.form && first.base == second.base { return overlaps(first, size, second, otherSize, bits) }
   // What an exclusive argument reaches, no other argument and no symbol does; when the argument
   // itself is not captured in this function, no pointer loaded from memory or produced by an
