@@ -25,7 +25,7 @@ import backend.AArch64Asm {AsmCallReloc, Constraint, ConstraintKind, OperandBind
 import backend.AArch64Encode
 import backend.AArch64Encode {ExtendKind, PairMode, ShiftKind}
 import backend.AArch64Frame
-import backend.AArch64Frame {FramePlan, HoistedFpConst, HoistedIntConst, HoistedSymbol, MemFuse}
+import backend.AArch64Frame {FramePlan, HoistedFpConst, HoistedIntConst, HoistedSlotAddr, HoistedSymbol, MemFuse}
 import backend.AArch64Object
 import backend.AArch64Object {Function, Relocation, RelocationKind, RodataJumpEntry, UnwindInfo, Unsupported}
 import backend.SsaFunction {
@@ -979,15 +979,31 @@ effect fn emitHoistedInits(em: &mut Emitter, function: &SsaFunction) -> () ! Uns
     i = i + usize.ONE
   }
 
-  // Materialize loop-invariant non-`fmovImm8` scalar FP constants once at function entry.
+  // Materialize loop-invariant scalar FP constants once at function entry.
   let hfCount = List<HoistedFpConst>.length(&em.frame.hoistedFpConsts)
   i = usize.ZERO
   while i < hfCount {
     let hf = List<HoistedFpConst>.asSlice(&em.frame.hoistedFpConsts)[i]
     let c = function.constantOf(hf.value)
     let double = function.value(hf.value).kind.bits == 64
-    run AArch64Encode.movImm64(&mut em.code, AArch64Frame.scratchGpVal(), c.low)
-    run AArch64Encode.fmovGpToFp(&mut em.code, double, hf.reg, AArch64Frame.scratchGpVal())
+    let rawBits = if double { c.low } else { c.low & 0xFFFFFFFF }
+    if let Option<u8>.Some {value: imm8} = AArch64Encode.encodeFmovImm(double, rawBits) {
+      run AArch64Encode.fmovImm8(&mut em.code, double, hf.reg, imm8)
+    } else {
+      run AArch64Encode.movImm64(&mut em.code, AArch64Frame.scratchGpVal(), c.low)
+      run AArch64Encode.fmovGpToFp(&mut em.code, double, hf.reg, AArch64Frame.scratchGpVal())
+    }
+    i = i + usize.ONE
+  }
+
+  // Materialize hot loop-used `SlotAddress` dynamic-index bases once after prologue (`10_vm`).
+  let hsaCount = List<HoistedSlotAddr>.length(&em.frame.hoistedSlotAddrs)
+  i = usize.ZERO
+  while i < hsaCount {
+    let hsa = List<HoistedSlotAddr>.asSlice(&em.frame.hoistedSlotAddrs)[i]
+    if hsa.fpOffset < 0 {
+      run addDisp64(&mut em.code, hsa.reg, AArch64Encode.fp(), hsa.fpOffset)
+    }
     i = i + usize.ONE
   }
 
@@ -3565,6 +3581,110 @@ effect fn emitBlockInstructions(
           }
         }
 
+        // 1e2. Fused `Cast.SExt/ZExt(32->64)` + optional `Shl/Mul(pow2 <= 4)` + `Index`/`Add` ->
+        //      single `add dst, base, wIdx, sxtw/uxtw #sh` (`10_vm` `OP_ADD`/`SUB`/`MUL`/`XOR`!).
+        if let Operation.Cast {operation: castOp} = inst.operation {
+          if (castOp == Cast.SExt || castOp == Cast.ZExt) && !inst.kind.isVector() && !inst.kind.isFloat() && inst.kind.bits == 64
+            && inst.result != none() && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(inst.result)] == usize.ONE {
+            let cOps = function.operandsOf(instIdx)
+            if cOps.length >= usize.ONE {
+              let srcK = function.value(cOps[0]).kind
+              if !srcK.isVector() && !srcK.isFloat() && srcK.bits == 32 && !function.isConstant(cOps[0]) {
+                let extKind = if castOp == Cast.SExt { ExtendKind.Sxtw } else { ExtendKind.Uxtw }
+                // 2-op form: `Cast(w)` + `Index`/`Add(base, cast)`.
+                let mut twoBase = none()
+                if let Operation.Index = nextInst.operation {
+                  let nOps = function.operandsOf(nextIdx)
+                  if nOps.length >= 2 && nOps[1] == inst.result && nOps[0] != inst.result && valSlotBase(&em.*, nextInst.result) == 0 {
+                    twoBase = nOps[0]
+                  }
+                } else if let Operation.Binary {operation: Binary.Add} = nextInst.operation {
+                  if nextInst.kind.equals(inst.kind) {
+                    let nOps = function.operandsOf(nextIdx)
+                    if nOps.length >= 2 {
+                      if nOps[1] == inst.result && nOps[0] != inst.result { twoBase = nOps[0] }
+                      else if nOps[0] == inst.result && nOps[1] != inst.result { twoBase = nOps[1] }
+                    }
+                  }
+                }
+                if twoBase != none() {
+                  if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+                  else if nextInst.place != 0 { run recordLocation(&mut em.*, nextInst.place) }
+                  let baseReg = run regOrLoad(&mut em.*, function, twoBase, AArch64Frame.scratchGpAddr())
+                  let idxReg = run regOrLoad(&mut em.*, function, cOps[0], AArch64Frame.scratchGpCycle())
+                  let dst = dstRegOrScratch(&em.*, nextInst.result, AArch64Frame.scratchGpVal())
+                  run AArch64Encode.addExt(&mut em.code, true, dst, baseReg, idxReg, extKind, 0)
+                  run storeGp(&mut em.*, nextInst.result, dst)
+                  i = nextI + usize.ONE
+                  continue
+                }
+                // 3-op form: `Cast(w)` + `Shl(cast, #1..4)`/`Mul(cast, 2|4|8|16)` + `Index`/`Add(base, scaled)`.
+                if nextInst.result != none() && nextInst.kind.equals(inst.kind)
+                  && List<usize>.asSlice(&em.frame.valueUses)[u64.toUsize(nextInst.result)] == usize.ONE {
+                  if let Operation.Binary {operation: scOp} = nextInst.operation {
+                    let mut shAmt: u64 = 0
+                    let scOps = function.operandsOf(nextIdx)
+                    if scOps.length >= 2 {
+                      if scOp == Binary.Shl && scOps[0] == inst.result && function.isBits(scOps[1]) {
+                        let a = function.constantOf(scOps[1]).low & 63
+                        if a >= 1 && a <= 4 { shAmt = a }
+                      } else if scOp == Binary.Mul {
+                        let mut cPow: u64 = 0
+                        if scOps[0] == inst.result && function.isBits(scOps[1]) {
+                          cPow = function.constantOf(scOps[1]).low
+                        } else if scOps[1] == inst.result && function.isBits(scOps[0]) {
+                          cPow = function.constantOf(scOps[0]).low
+                        }
+                        if cPow == 2 || cPow == 4 || cPow == 8 || cPow == 16 {
+                          shAmt = u32.toU64(u64.trailingZeros(cPow))
+                        }
+                      }
+                    }
+                    if shAmt >= 1 && shAmt <= 4 {
+                      let next2I = nextActiveInst(&em.*, function, insts, nextI, fusedNot, fusedCmp, fusedBitTest, tailCallInst)
+                      if next2I != usize.MAX && (!hasBswap || (skipSlice[next2I] == 0 && bswapSlice[next2I] == none()))
+                        && insts[next2I] != selfLoopIv.ivInstIdx && !instHasFrameFusion(&em.*, insts[next2I]) {
+                        let next2Idx = insts[next2I]
+                        let next2Inst = function.instruction(next2Idx)
+                        let mut threeBase = none()
+                        if let Operation.Index = next2Inst.operation {
+                          let aOps = function.operandsOf(next2Idx)
+                          if aOps.length >= 2 && aOps[1] == nextInst.result && aOps[0] != nextInst.result
+                            && aOps[0] != inst.result && valSlotBase(&em.*, next2Inst.result) == 0 {
+                            threeBase = aOps[0]
+                          }
+                        } else if let Operation.Binary {operation: Binary.Add} = next2Inst.operation {
+                          if next2Inst.kind.equals(inst.kind) {
+                            let aOps = function.operandsOf(next2Idx)
+                            if aOps.length >= 2 {
+                              if aOps[1] == nextInst.result && aOps[0] != nextInst.result && aOps[0] != inst.result {
+                                threeBase = aOps[0]
+                              } else if aOps[0] == nextInst.result && aOps[1] != nextInst.result && aOps[1] != inst.result {
+                                threeBase = aOps[1]
+                              }
+                            }
+                          }
+                        }
+                        if threeBase != none() {
+                          if inst.place != 0 { run recordLocation(&mut em.*, inst.place) }
+                          else if next2Inst.place != 0 { run recordLocation(&mut em.*, next2Inst.place) }
+                          let baseReg = run regOrLoad(&mut em.*, function, threeBase, AArch64Frame.scratchGpAddr())
+                          let idxReg = run regOrLoad(&mut em.*, function, cOps[0], AArch64Frame.scratchGpCycle())
+                          let dst = dstRegOrScratch(&em.*, next2Inst.result, AArch64Frame.scratchGpVal())
+                          run AArch64Encode.addExt(&mut em.code, true, dst, baseReg, idxReg, extKind, u64.wrappingToU8(shAmt))
+                          run storeGp(&mut em.*, next2Inst.result, dst)
+                          i = next2I + usize.ONE
+                          continue
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // 1f. Fused `Load` (i8/i16/i32) + `Cast.SExt` -> `ldrsb` / `ldrsh` / `ldrsw`.
         if let Operation.Load {offset, ..} = inst.operation {
           if !inst.kind.isVector() && !inst.kind.isFloat() && (inst.kind.bits == 8 || inst.kind.bits == 16 || inst.kind.bits == 32)
@@ -4799,10 +4919,40 @@ effect fn emitBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, kind:
       if bits < 64 && bits != 32 { run normalizeInt(&mut em.*, dst, bits, false) }
     }
     Binary.UMulHi => {
-      run AArch64Encode.umulh(&mut em.code, dst, lhsReg, rhsReg)
+      if bits == 64 {
+        run AArch64Encode.umulh(&mut em.code, dst, lhsReg, rhsReg)
+      } else if bits == 32 {
+        run AArch64Encode.umull(&mut em.code, dst, lhsReg, rhsReg)
+        run AArch64Encode.lsrImm(&mut em.code, true, dst, dst, 32)
+      } else {
+        let lTmp = AArch64Frame.scratchGpVal()
+        let rTmp = AArch64Frame.scratchGpCycle()
+        if lTmp != lhsReg { run AArch64Encode.movRr64(&mut em.code, lTmp, lhsReg) }
+        if rTmp != rhsReg { run AArch64Encode.movRr64(&mut em.code, rTmp, rhsReg) }
+        run normalizeInt(&mut em.*, lTmp, bits, false)
+        run normalizeInt(&mut em.*, rTmp, bits, false)
+        run AArch64Encode.mul(&mut em.code, true, dst, lTmp, rTmp)
+        run AArch64Encode.lsrImm(&mut em.code, true, dst, dst, usize.toU8(bits))
+        run normalizeInt(&mut em.*, dst, bits, false)
+      }
     }
     Binary.SMulHi => {
-      run AArch64Encode.smulh(&mut em.code, dst, lhsReg, rhsReg)
+      if bits == 64 {
+        run AArch64Encode.smulh(&mut em.code, dst, lhsReg, rhsReg)
+      } else if bits == 32 {
+        run AArch64Encode.smull(&mut em.code, dst, lhsReg, rhsReg)
+        run AArch64Encode.lsrImm(&mut em.code, true, dst, dst, 32)
+      } else {
+        let lTmp = AArch64Frame.scratchGpVal()
+        let rTmp = AArch64Frame.scratchGpCycle()
+        if lTmp != lhsReg { run AArch64Encode.movRr64(&mut em.code, lTmp, lhsReg) }
+        if rTmp != rhsReg { run AArch64Encode.movRr64(&mut em.code, rTmp, rhsReg) }
+        run normalizeInt(&mut em.*, lTmp, bits, true)
+        run normalizeInt(&mut em.*, rTmp, bits, true)
+        run AArch64Encode.mul(&mut em.code, true, dst, lTmp, rTmp)
+        run AArch64Encode.lsrImm(&mut em.code, true, dst, dst, usize.toU8(bits))
+        run normalizeInt(&mut em.*, dst, bits, false)
+      }
     }
     Binary.And => {
       run AArch64Encode.andReg(&mut em.code, wide, dst, lhsReg, rhsReg, ShiftKind.Lsl, 0)
@@ -4969,6 +5119,25 @@ effect fn emitFloatBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, 
     let blAt = run AArch64Encode.bl(&mut em.code)
     run addReloc(&mut em.*, blAt, RelocationKind.Branch26, if double { b"fmod" } else { b"fmodf" }, 0)
     return run storeFloat(&mut em.*, result, AArch64Encode.v0(), double)
+  }
+  // IEEE-754 exact `2.0 * x -> fadd x, x` (saves `fmov #2.0` and lowers latency on `08_mandelbrot`).
+  if op == Binary.Mul && !function.isStrictFloat() {
+    let twoBits: u64 = if double { 0x4000000000000000 } else { 0x40000000 }
+    let mut doubledSrc = none()
+    if function.isBits(left) {
+      let lb = if double { function.constantOf(left).low } else { function.constantOf(left).low & 0xFFFFFFFF }
+      if lb == twoBits { doubledSrc = right }
+    }
+    if doubledSrc == none() && function.isBits(right) {
+      let rb = if double { function.constantOf(right).low } else { function.constantOf(right).low & 0xFFFFFFFF }
+      if rb == twoBits { doubledSrc = left }
+    }
+    if doubledSrc != none() {
+      let vX = run fpRegOrLoad(&mut em.*, function, doubledSrc, AArch64Frame.scratchVecPair0(), AArch64Frame.scratchGpVal())
+      let dstV = dstFpOrScratch(&em.*, result, AArch64Frame.scratchVecTmp())
+      run AArch64Encode.fadd(&mut em.code, double, dstV, vX, vX)
+      return run storeFloat(&mut em.*, result, dstV, double)
+    }
   }
   let vL = run fpRegOrLoad(&mut em.*, function, left, AArch64Frame.scratchVecPair0(), AArch64Frame.scratchGpVal())
   let vR = run fpRegOrLoad(&mut em.*, function, right, AArch64Frame.scratchVecPair1(), AArch64Frame.scratchGpCycle())
@@ -7352,7 +7521,9 @@ effect fn emitExit(
       } else {
         0
       }
-      if allCasesNoArgs && span > 0 && usize.toU64(cases.length) * 2 >= span {
+      let denseOk = allCasesNoArgs && span > 0
+        && (usize.toU64(cases.length) * 2 >= span || (cases.length >= 8 && span <= 128 && usize.toU64(cases.length) * 10 >= span))
+      if denseOk {
         let spanU = u64.toUsize(span)
         let offReg = AArch64Frame.scratchGpVal()
         let tblReg = AArch64Frame.scratchGpCycle()
@@ -9293,6 +9464,26 @@ effect fn emitExpandMaskToNeon(em: &mut Emitter, function: &SsaFunction, cond: u
   return run AArch64Encode.vecCmtst(&mut em.code, laneBytes, dstMaskV, dstMaskV, bitsV)
 }
 
+fn isAllZeroVec128(function: &SsaFunction, value: u64) -> bool {
+  if value == none() { return false }
+  let info = function.value(value)
+  if info.definition == Definition.Constant {
+    let c = function.constantOf(value)
+    return c.form == ConstantForm.Bits && c.low == 0 && c.high == 0
+  }
+  let prod = function.producerOf(value)
+  if prod != usize.MAX {
+    if let Operation.Splat {..} = function.instruction(prod).operation {
+      let ops = function.operandsOf(prod)
+      if ops.length >= usize.ONE && function.isBits(ops[0]) {
+        let c = function.constantOf(ops[0])
+        return c.low == 0 && c.high == 0
+      }
+    }
+  }
+  return false
+}
+
 effect fn emitVectorSelect(
   em: &mut Emitter,
   function: &SsaFunction,
@@ -9321,6 +9512,18 @@ effect fn emitVectorSelect(
     if condKind.bits == 1 && condKind.elements == kind.elements {
       if valNeonMask(&em.*, cond) {
         let dstV = if rDst != AArch64Frame.regNone() { rDst } else { AArch64Frame.scratchVecTmp() }
+        if isAllZeroVec128(function, no) {
+          let mV = run neonMaskRegOrLoad128(&mut em.*, function, cond, AArch64Frame.scratchVecMask())
+          let vY = run vecRegOrLoad128(&mut em.*, function, yes, AArch64Frame.scratchVecPair0())
+          run AArch64Encode.vecAnd(&mut em.code, dstV, mV, vY)
+          return run storeVec128(&mut em.*, result, dstV)
+        }
+        if isAllZeroVec128(function, yes) {
+          let mV = run neonMaskRegOrLoad128(&mut em.*, function, cond, AArch64Frame.scratchVecMask())
+          let vN = run vecRegOrLoad128(&mut em.*, function, no, AArch64Frame.scratchVecPair1())
+          run AArch64Encode.vecBic(&mut em.code, dstV, vN, mV)
+          return run storeVec128(&mut em.*, result, dstV)
+        }
         let vY = run vecRegOrLoad128(&mut em.*, function, yes, AArch64Frame.scratchVecPair0())
         let vN = run vecRegOrLoad128(&mut em.*, function, no, AArch64Frame.scratchVecPair1())
         let maskV = if dstV != vY && dstV != vN { dstV } else { AArch64Frame.scratchVecMask() }
