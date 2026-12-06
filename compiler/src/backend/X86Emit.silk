@@ -97,6 +97,17 @@ struct JumpEntryRef {
 
 impl Copy for JumpEntryRef {}
 
+struct LatchInPlace {
+  instIdx: usize,
+  resVal: u64,
+  aluOp: Alu,
+  dstReg: u8,
+  imm: i32,
+  is64: bool,
+}
+
+impl Copy for LatchInPlace {}
+
 struct Emitter {
   code: Bytes,
   relocations: List<Relocation>,
@@ -116,6 +127,10 @@ struct Emitter {
   frame: FramePlan,
   knownBool: List<u8>,
   retTargetVal: u64,
+  flagsVal: u64,
+  flagsBits: usize,
+  inPlaceLatchVal: u64,
+  inPlaceLatchReg: u8,
   fixedGpCount: usize,
   fixedFpCount: usize,
   fixedStackBytes: u64,
@@ -188,6 +203,10 @@ pub effect fn emitWithSlots(
     frame: move frame,
     knownBool: move knownBool,
     retTargetVal: none(),
+    flagsVal: none(),
+    flagsBits: usize.ZERO,
+    inPlaceLatchVal: none(),
+    inPlaceLatchReg: X86Frame.regNone(),
     fixedGpCount: usize.ZERO,
     fixedFpCount: usize.ZERO,
     fixedStackBytes: 0,
@@ -245,12 +264,19 @@ pub effect fn emitWithSlots(
     let fusedCmp = findFusedBranchInst(&em, function, b)
     let tailCall = findTailCallInst(&em, function, b, naked)
     let fusedRet = if tailCall != usize.MAX { usize.MAX } else { findFusedReturnInst(&em, function, b, naked) }
-    run emitBlockInstructions(&mut em, function, b, fusedCmp, fusedRet, tailCall)
+    let latchAdd = findLatchInPlaceAdd(&em, function, b)
+    run emitBlockInstructions(&mut em, function, b, fusedCmp, fusedRet, tailCall, latchAdd)
     if blk.place != 0 {
       run recordLocation(&mut em, blk.place)
     }
     if tailCall == usize.MAX {
+      if latchAdd.instIdx != usize.MAX {
+        em.inPlaceLatchVal = latchAdd.resVal
+        em.inPlaceLatchReg = latchAdd.dstReg
+      }
       run emitExit(&mut em, function, b, nextBlk, naked, fusedCmp, fusedRet != usize.MAX)
+      em.inPlaceLatchVal = none()
+      em.inPlaceLatchReg = X86Frame.regNone()
     }
     ordIdx = ordIdx + usize.ONE
   }
@@ -790,6 +816,136 @@ fn isFoldedMemLoad(em: &Emitter, val: u64) -> bool {
   let idx = u64.toUsize(val)
   let s = List<u8>.asSlice(&em.frame.foldedMemLoad)
   return idx < s.length && s[idx] != 0
+}
+
+fn isFoldedRmwLoad(em: &Emitter, val: u64) -> bool {
+  if val == none() { return false }
+  let idx = u64.toUsize(val)
+  let s = List<u8>.asSlice(&em.frame.foldedRmwVal)
+  return idx < s.length && s[idx] == 1
+}
+
+fn isFoldedRmwBin(em: &Emitter, val: u64) -> bool {
+  if val == none() { return false }
+  let idx = u64.toUsize(val)
+  let s = List<u8>.asSlice(&em.frame.foldedRmwVal)
+  return idx < s.length && s[idx] == 2
+}
+
+// Returns true when `loadVal`'s folded memory address reads GPR `reg` as its base or index,
+// preventing a 2-address pre-move into `reg` from clobbering the folded load's address registers.
+fn foldedLoadClashesReg(em: &Emitter, function: &SsaFunction, loadVal: u64, reg: u8) -> bool {
+  if reg == X86Frame.regNone() || loadVal == none() { return false }
+  let prod = function.producerOf(loadVal)
+  if prod == usize.MAX { return false }
+  let ops = function.operandsOf(prod)
+  if ops.length < usize.ONE { return false }
+  let addrVal = ops[0]
+  if valSlotBase(em, addrVal) != 0 { return false }
+  let fk = foldedAddrKind(em, addrVal)
+  if fk == 1 || fk == 2 {
+    let baseVal = foldedAddrBase(em, addrVal)
+    if valSlotBase(em, baseVal) == 0 && !function.isConstant(baseVal) && valReg(em, baseVal) == reg {
+      return true
+    }
+    if fk == 2 {
+      let idxVal = foldedAddrIndex(em, addrVal)
+      if !function.isConstant(idxVal) && valReg(em, idxVal) == reg {
+        return true
+      }
+    }
+    return false
+  }
+  return !function.isConstant(addrVal) && valReg(em, addrVal) == reg
+}
+
+// Detects a loop-latch `Exit.Jump` block whose final instruction is `next = Add/Sub(iv, imm32)`
+// where `iv` and the target block parameter share the same GPR `dstReg`, `next` has a single use
+// (that edge argument), and no other edge argument or parameter reads/writes `dstReg` — allowing
+// a single in-place `add/sub $imm, dstReg` instead of `lea + mov` across linear-scan lifetime holes.
+fn findLatchInPlaceAdd(em: &Emitter, function: &SsaFunction, blockIdx: usize) -> LatchInPlace {
+  let empty = LatchInPlace {instIdx: usize.MAX, resVal: none(), aluOp: Alu.Add, dstReg: X86Frame.regNone(), imm: 0, is64: false}
+  if em.frame.level == Level.None { return empty }
+  let blk = function.block(blockIdx)
+  if blk.exit != Exit.Jump { return empty }
+  let edges = List<Edge>.asSlice(&blk.edges)
+  if edges.length == usize.ZERO { return empty }
+  let edge = &edges[0]
+  let args = List<u64>.asSlice(&edge.arguments)
+  if args.length == usize.ZERO { return empty }
+  let params = List<u64>.asSlice(&function.block(edge.block).parameters)
+  if params.length < args.length { return empty }
+  let insts = List<usize>.asSlice(&blk.instructions)
+  let mut k = insts.length
+  while k > usize.ZERO {
+    k = k - usize.ONE
+    let instIdx = insts[k]
+    let inst = function.instruction(instIdx)
+    if !inst.removed {
+      if let Operation.SlotStart {..} = inst.operation { continue }
+      if let Operation.SlotEnd {..} = inst.operation { continue }
+      if inst.result == none() || inst.kind.isVector() || inst.kind.isFloat() || (inst.kind.bits != 32 && inst.kind.bits != 64) {
+        return empty
+      }
+      let rIdx = u64.toUsize(inst.result)
+      let uses = List<usize>.asSlice(&em.frame.valueUses)
+      if rIdx >= uses.length || uses[rIdx] != usize.ONE { return empty }
+      if foldedAddrKind(em, inst.result) != 0 || isFoldedRmwBin(em, inst.result) { return empty }
+      if let Operation.Binary {operation} = inst.operation {
+        if operation != Binary.Add && operation != Binary.Sub { return empty }
+        let ops = function.operandsOf(instIdx)
+        if ops.length < 2 { return empty }
+        let bits = inst.kind.bits
+        let mut ivVal = ops[0]
+        let mut imm = constBitsImm32(function, ops[1], bits)
+        let mut aluOp = if operation == Binary.Add { Alu.Add } else { Alu.Sub }
+        if !imm.ok && operation == Binary.Add {
+          let lImm = constBitsImm32(function, ops[0], bits)
+          if lImm.ok {
+            ivVal = ops[1]
+            imm = lImm
+          }
+        }
+        if !imm.ok || function.isConstant(ivVal) || valSlotBase(em, ivVal) != 0 { return empty }
+        let srcReg = valReg(em, ivVal)
+        if srcReg == X86Frame.regNone() || valReg(em, inst.result) == srcReg { return empty }
+        let mut matchArg = usize.MAX
+        let mut ai = usize.ZERO
+        while ai < args.length {
+          if args[ai] == inst.result {
+            if matchArg != usize.MAX { return empty }
+            matchArg = ai
+          }
+          ai = ai + usize.ONE
+        }
+        if matchArg == usize.MAX { return empty }
+        let dstParam = params[matchArg]
+        if valReg(em, dstParam) != srcReg { return empty }
+        let dstK = function.value(dstParam).kind
+        if dstK.isVector() || dstK.isFloat() || dstK.bits != bits { return empty }
+        // Verify no other edge argument reads `srcReg`/`ivVal` and no other param targets `srcReg`.
+        ai = usize.ZERO
+        while ai < args.length {
+          if ai != matchArg {
+            if args[ai] == ivVal { return empty }
+            if !function.isConstant(args[ai]) && valReg(em, args[ai]) == srcReg { return empty }
+            if valReg(em, params[ai]) == srcReg { return empty }
+          }
+          ai = ai + usize.ONE
+        }
+        return LatchInPlace {
+          instIdx: instIdx,
+          resVal: inst.result,
+          aluOp: aluOp,
+          dstReg: srcReg,
+          imm: imm.value,
+          is64: bits == 64,
+        }
+      }
+      return empty
+    }
+  }
+  return empty
 }
 
 fn frameBaseReg(frame: &FramePlan) -> u8 {
@@ -1715,6 +1871,7 @@ fn valOff(em: &Emitter, val: u64) -> i32 {
 
 fn valReg(em: &Emitter, val: u64) -> u8 {
   if val == none() { return X86Frame.regNone() }
+  if em.inPlaceLatchVal != none() && val == em.inPlaceLatchVal { return em.inPlaceLatchReg }
   return List<u8>.asSlice(&em.frame.valueRegs)[u64.toUsize(val)]
 }
 
@@ -2828,7 +2985,10 @@ effect fn emitBlockInstructions(
   fusedCmp: usize,
   fusedRet: usize,
   tailCall: usize,
+  latchAdd: LatchInPlace,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  em.flagsVal = none()
+  em.flagsBits = usize.ZERO
   let blk = function.block(blockIdx)
   let insts = List<usize>.asSlice(&blk.instructions)
 
@@ -2952,12 +3112,22 @@ effect fn emitBlockInstructions(
       }
       if instIdx == tailCall {
         activeSelCond = none()
+        em.flagsVal = none()
         if let Operation.Call {symbol, fixed, abi, ..} = inst.operation {
           let ops = function.operandsOf(instIdx)
           run emitCall(&mut em.*, function, instIdx, symbol, false, fixed, abi, inst, ops, true)
         }
+      } else if instIdx == latchAdd.instIdx {
+        activeSelCond = none()
+        em.flagsVal = none()
+        if latchAdd.is64 {
+          run X86Encode.aluRi64(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
+        } else {
+          run X86Encode.aluRi32(&mut em.code, latchAdd.aluOp, latchAdd.dstReg, latchAdd.imm)
+        }
       } else if hasBswap && bswapSlice[i] != none() {
         activeSelCond = none()
+        em.flagsVal = none()
         let dst = dstRegOrScratch(&em.*, inst.result, X86Encode.rax())
         run loadGp(&mut em.*, function, bswapSlice[i], dst)
         if inst.kind.bits == 32 {
@@ -2976,6 +3146,7 @@ effect fn emitBlockInstructions(
             let mut trueCc = X86Encode.ccNe()
             if let Operation.Compare {predicate} = cmpInst.operation {
               if function.value(cmpOps[0]).kind.isFloat() {
+                em.flagsVal = none()
                 trueCc = run emitScalarFloatCmpFlags(&mut em.*, function, predicate, cmpOps[0], cmpOps[1])
               } else {
                 trueCc = run emitScalarIntCmpFlags(&mut em.*, function, predicate, cmpOps[0], cmpOps[1])
@@ -2984,14 +3155,24 @@ effect fn emitBlockInstructions(
             activeSelCond = ops[0]
             activeSelCc = trueCc
           }
+          em.flagsVal = none()
           run emitFusedSelectWithFlags(&mut em.*, function, inst.kind, activeSelCc, ops[1], ops[2], inst.result)
         } else {
           activeSelCond = none()
+          em.flagsVal = none()
           run emitInstruction(&mut em.*, function, instIdx)
         }
       } else {
         activeSelCond = none()
+        let prevCodeLen = Bytes.length(&em.code)
+        let savedFlagsVal = em.flagsVal
+        let savedFlagsBits = em.flagsBits
+        em.flagsVal = none()
         run emitInstruction(&mut em.*, function, instIdx)
+        if Bytes.length(&em.code) == prevCodeLen {
+          em.flagsVal = savedFlagsVal
+          em.flagsBits = savedFlagsBits
+        }
       }
       if instIdx == fusedRet {
         em.retTargetVal = none()
@@ -3083,7 +3264,7 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
       return run storeGp(&mut em.*, inst.result, X86Encode.rax())
     }
     Operation.Load {offset, ..} => {
-      if fusedLoadBytes(&em.*, inst.result) != 0 || isFoldedMemLoad(&em.*, inst.result) { return () }
+      if fusedLoadBytes(&em.*, inst.result) != 0 || isFoldedMemLoad(&em.*, inst.result) || isFoldedRmwLoad(&em.*, inst.result) { return () }
       return run emitLoad(&mut em.*, function, ops[0], offset, inst.kind, inst.result)
     }
     Operation.Store {offset, ..} => {
@@ -3102,7 +3283,7 @@ effect fn emitInstruction(em: &mut Emitter, function: &SsaFunction, instIdx: usi
       return run emitFillCounted(&mut em.*, function, ops[0], ops[1], ops[2])
     }
     Operation.Binary {operation} => {
-      if foldedAddrKind(&em.*, inst.result) != 0 { return () }
+      if foldedAddrKind(&em.*, inst.result) != 0 || isFoldedRmwBin(&em.*, inst.result) { return () }
       return run emitBinary(&mut em.*, function, operation, inst.kind, ops[0], ops[1], inst.result)
     }
     Operation.Negate => {
@@ -3418,6 +3599,40 @@ effect fn emitStore(em: &mut Emitter, function: &SsaFunction, val: u64, addrVal:
     return ()
   }
   let bytes = kind.elementBytes()
+  if isFoldedRmwBin(&em.*, val) && (bytes == 4 || bytes == 8) {
+    let rProd = function.producerOf(val)
+    let rInst = function.instruction(rProd)
+    let rOps = function.operandsOf(rProd)
+    let aluOp = match rInst.operation {
+      Operation.Binary {operation} => match operation {
+        Binary.Add => Alu.Add
+        Binary.Sub => Alu.Sub
+        Binary.And => Alu.And
+        Binary.Or => Alu.Or
+        _ => Alu.Xor
+      }
+      _ => Alu.Add
+    }
+    let rhsVal = if isFoldedRmwLoad(&em.*, rOps[0]) { rOps[1] } else { rOps[0] }
+    let imm = constBitsImm32(function, rhsVal, kind.bits)
+    if imm.ok {
+      let mem = run resolveAddrMem(&mut em.*, function, addrVal, offset, X86Encode.r11())
+      if bytes == 8 {
+        drop run X86Encode.aluMi64(&mut em.code, aluOp, mem, imm.value)
+      } else {
+        drop run X86Encode.aluMi32(&mut em.code, aluOp, mem, imm.value)
+      }
+      return ()
+    }
+    let srcReg = run regOrLoad(&mut em.*, function, rhsVal, X86Encode.rax())
+    let mem = run resolveAddrMem(&mut em.*, function, addrVal, offset, X86Encode.r11())
+    if bytes == 8 {
+      drop run X86Encode.aluMr64(&mut em.code, aluOp, mem, srcReg)
+    } else {
+      drop run X86Encode.aluMr32(&mut em.code, aluOp, mem, srcReg)
+    }
+    return ()
+  }
   if isFusedCallStore(&em.*, val) {
     let mem = run resolveAddrMem(&mut em.*, function, addrVal, offset, X86Encode.r11())
     if bytes == 1 {
@@ -3985,12 +4200,20 @@ effect fn emitBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, kind:
     let rDst = if result != none() && result == em.retTargetVal { X86Encode.rax() } else { valReg(&em.*, result) }
     let rLhs = valReg(&em.*, lhs)
     let rRhs = if imm.ok { X86Frame.regNone() } else { valReg(&em.*, rhs) }
-    let workDst = if rDst != X86Frame.regNone() && rDst != rRhs { rDst } else { X86Encode.rax() }
+    let rhsLoadClashes = !imm.ok && isFoldedMemLoad(&em.*, rhs) && rDst != X86Frame.regNone() && rDst != rLhs && foldedLoadClashesReg(&em.*, function, rhs, rDst)
+    let workDst = if rDst != X86Frame.regNone() && rDst != rRhs && !rhsLoadClashes { rDst } else { X86Encode.rax() }
     // Compact `movzx` for `x & 0xFF` / `x & 0xFFFF` (3 bytes vs 6-byte `and imm32`).
     if op == Binary.And && imm.ok && (bits == 32 || bits == 64) && (imm.value == 0xFF || imm.value == 0xFFFF) {
       let sReg = run regOrLoad(&mut em.*, function, lhs, workDst)
       if imm.value == 0xFF { run X86Encode.movzxRr8(&mut em.code, workDst, sReg) }
       else { run X86Encode.movzxRr16(&mut em.code, workDst, sReg) }
+      return run storeGp(&mut em.*, result, workDst)
+    }
+    // Compact `not` for `x ^ -1` (2 bytes vs 3-byte `xor $-1`; note `not` does not modify EFLAGS).
+    if op == Binary.Xor && imm.ok && imm.value == -1 && (bits == 32 || bits == 64) {
+      run loadGp(&mut em.*, function, lhs, workDst)
+      if bits == 64 { run X86Encode.not64(&mut em.code, workDst) }
+      else { run X86Encode.not32(&mut em.code, workDst) }
       return run storeGp(&mut em.*, result, workDst)
     }
     // 3-operand `lea` fast path avoids `mov + add/sub` when destination differs from source registers.
@@ -4062,6 +4285,10 @@ effect fn emitBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, kind:
         }
       }
     }
+    if bits == 32 || bits == 64 {
+      em.flagsVal = result
+      em.flagsBits = bits
+    }
     return run storeGp(&mut em.*, result, workDst)
   }
   // Direct register fast path for 32-bit and 64-bit multiply (with power-of-two shift, lea 3/5/9, and 3-op imulRri).
@@ -4132,8 +4359,10 @@ effect fn emitBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, kind:
       }
     }
     let rDst = rDstPre
+    let rLhs = valReg(&em.*, mulLhs)
     let rRhs = valReg(&em.*, mulRhs)
-    let workDst = if rDst != X86Frame.regNone() && rDst != rRhs { rDst } else { X86Encode.rax() }
+    let mulLoadClashes = isFoldedMemLoad(&em.*, mulRhs) && rDst != X86Frame.regNone() && rDst != rLhs && foldedLoadClashesReg(&em.*, function, mulRhs, rDst)
+    let workDst = if rDst != X86Frame.regNone() && rDst != rRhs && !mulLoadClashes { rDst } else { X86Encode.rax() }
     run loadGp(&mut em.*, function, mulLhs, workDst)
     if isFoldedMemLoad(&em.*, mulRhs) {
       let mem = run resolveFoldedLoadMem(&mut em.*, function, mulRhs, X86Encode.r11())
@@ -4490,6 +4719,60 @@ effect fn emitFloatBinaryRhs(em: &mut Emitter, function: &SsaFunction, op: Binar
   return run emitFloatBinaryOpRr(&mut em.*, op, double, workDst, 1)
 }
 
+effect fn emitVexFloatBinaryOpRr(em: &mut Emitter, op: Binary, double: bool, dst: u8, lhs: u8, rhs: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  match op {
+    Binary.Add => { return run X86Encode.vaddFloatRr(&mut em.code, double, dst, lhs, rhs) }
+    Binary.Sub => { return run X86Encode.vsubFloatRr(&mut em.code, double, dst, lhs, rhs) }
+    Binary.Mul => { return run X86Encode.vmulFloatRr(&mut em.code, double, dst, lhs, rhs) }
+    Binary.UDiv => { return run X86Encode.vdivFloatRr(&mut em.code, double, dst, lhs, rhs) }
+    Binary.SDiv => { return run X86Encode.vdivFloatRr(&mut em.code, double, dst, lhs, rhs) }
+    _ => { return () }
+  }
+}
+
+effect fn emitVexFloatBinaryOpRm(em: &mut Emitter, op: Binary, double: bool, dst: u8, lhs: u8, mem: Mem) -> usize ! OutOfMemoryError ? &mut Allocator {
+  match op {
+    Binary.Add => { return run X86Encode.vaddFloatRm(&mut em.code, double, dst, lhs, mem) }
+    Binary.Sub => { return run X86Encode.vsubFloatRm(&mut em.code, double, dst, lhs, mem) }
+    Binary.Mul => { return run X86Encode.vmulFloatRm(&mut em.code, double, dst, lhs, mem) }
+    Binary.UDiv => { return run X86Encode.vdivFloatRm(&mut em.code, double, dst, lhs, mem) }
+    Binary.SDiv => { return run X86Encode.vdivFloatRm(&mut em.code, double, dst, lhs, mem) }
+    _ => { return usize.ZERO }
+  }
+}
+
+effect fn emitVexFloatBinaryRhs(em: &mut Emitter, function: &SsaFunction, op: Binary, double: bool, workDst: u8, lhsReg: u8, rhs: u64) -> ()
+! Unsupported | OutOfMemoryError ? &mut Allocator {
+  if isFoldedMemLoad(&em.*, rhs) {
+    let mem = run resolveFoldedLoadMem(&mut em.*, function, rhs, X86Encode.r11())
+    drop run emitVexFloatBinaryOpRm(&mut em.*, op, double, workDst, lhsReg, mem)
+    return ()
+  }
+  let rInfo = function.value(rhs)
+  if rInfo.definition == Definition.Constant {
+    let c = function.constantOf(rhs)
+    if c.low == 0 {
+      run X86Encode.pxor(&mut em.code, 1, 1)
+      return run emitVexFloatBinaryOpRr(&mut em.*, op, double, workDst, lhsReg, 1)
+    }
+    let roOff = if double { run addRodataFp64(&mut em.*, c.low) } else { run addRodataFp32(&mut em.*, u64.wrappingToU32(c.low)) }
+    let dispAt = run emitVexFloatBinaryOpRm(&mut em.*, op, double, workDst, lhsReg, Mem.ripRel(0))
+    return run addRodataReloc(&mut em.*, dispAt, roOff)
+  }
+  let rXmm = valXmm(&em.*, rhs)
+  if rXmm != X86Frame.regNone() {
+    return run emitVexFloatBinaryOpRr(&mut em.*, op, double, workDst, lhsReg, rXmm)
+  }
+  let rOff = valOff(&em.*, rhs)
+  if rOff != 0 {
+    let rMem = localMem(&em.frame, rOff)
+    drop run emitVexFloatBinaryOpRm(&mut em.*, op, double, workDst, lhsReg, rMem)
+    return ()
+  }
+  run X86Encode.pxor(&mut em.code, 1, 1)
+  return run emitVexFloatBinaryOpRr(&mut em.*, op, double, workDst, lhsReg, 1)
+}
+
 effect fn emitFloatBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, double: bool, left: u64, right: u64, result: u64) -> ()
 ! Unsupported | OutOfMemoryError ? &mut Allocator {
   if op == Binary.URem || op == Binary.SRem {
@@ -4502,6 +4785,21 @@ effect fn emitFloatBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, 
   let lXmm = if function.value(left).definition != Definition.Constant { valXmm(&em.*, left) } else { X86Frame.regNone() }
   let rXmm = if function.value(right).definition != Definition.Constant { valXmm(&em.*, right) } else { X86Frame.regNone() }
   let isComm = op == Binary.Add || op == Binary.Mul
+  if hasFeat(&em.*, X86Frame.featAvx()) {
+    // AVX 3-operand VEX scalar float (`vaddsd`/`vsubsd`/`vmulsd`/`vdivsd`): zero 2-address copies!
+    let mut lhsV = left
+    let mut rhsV = right
+    if isComm && !isFoldedMemLoad(&em.*, right) {
+      if isFoldedMemLoad(&em.*, left) || (lXmm == X86Frame.regNone() && rXmm != X86Frame.regNone()) {
+        lhsV = right
+        rhsV = left
+      }
+    }
+    let lhsReg = run xmmOrLoadFloat(&mut em.*, function, lhsV, 0)
+    let workDst = if rDst != X86Frame.regNone() { rDst } else { 0 }
+    run emitVexFloatBinaryRhs(&mut em.*, function, op, double, workDst, lhsReg, rhsV)
+    return run storeFloat(&mut em.*, result, workDst, double)
+  }
   if isComm && !isFoldedMemLoad(&em.*, right) && isFoldedMemLoad(&em.*, left) {
     let workDst = if rDst != X86Frame.regNone() { rDst } else { 0 }
     run loadFloat(&mut em.*, function, right, workDst, X86Encode.rax())
@@ -4697,6 +4995,19 @@ effect fn emitScalarIntCmpFlags(em: &mut Emitter, function: &SsaFunction, predIn
     right = leftIn
     pred = swapIntPred(predIn)
   }
+  // Reuse live ZF/SF set by an immediately preceding 32/64-bit ALU instruction (`add`/`sub`/
+  // `and`/`or`/`xor`) when comparing its result against 0 (`Eq`/`Ne`/`Slt`/`Sge`). Uses `js`/`jns`
+  // (`SF`) rather than `jl`/`jge` (`SF != OF`) so signedness stays exact even if `add`/`sub` set OF.
+  if (bits == 32 || bits == 64) && em.flagsVal != none() && left == em.flagsVal && bits == em.flagsBits && function.isBits(right) {
+    let zImm = constBitsImm32(function, right, bits)
+    if zImm.ok && zImm.value == 0 {
+      if pred == Predicate.Eq { em.flagsVal = none() return X86Encode.ccE() }
+      if pred == Predicate.Ne { em.flagsVal = none() return X86Encode.ccNe() }
+      if pred == Predicate.Slt { em.flagsVal = none() return X86Encode.ccS() }
+      if pred == Predicate.Sge { em.flagsVal = none() return X86Encode.ccNs() }
+    }
+  }
+  em.flagsVal = none()
   let zeroTestOk = pred == Predicate.Eq || pred == Predicate.Ne || isSignedPred(pred)
   if bits == 64 {
     let imm = constBitsImm32(function, right, 64)
@@ -6681,6 +6992,64 @@ effect fn emitFma(em: &mut Emitter, function: &SsaFunction, kind: Kind, a: u64, 
     return run emitVectorFma(&mut em.*, function, kind, a, b, c, result)
   }
   let double = kind.bits == 64
+  if hasFeat(&em.*, X86Frame.featFma()) && (kind.bits == 32 || kind.bits == 64) {
+    let rDst = valXmm(&em.*, result)
+    let aXmm = if function.value(a).definition != Definition.Constant { valXmm(&em.*, a) } else { X86Frame.regNone() }
+    let bXmm = if function.value(b).definition != Definition.Constant { valXmm(&em.*, b) } else { X86Frame.regNone() }
+    let cXmm = if function.value(c).definition != Definition.Constant { valXmm(&em.*, c) } else { X86Frame.regNone() }
+    if rDst != X86Frame.regNone() && rDst == cXmm && rDst != aXmm && rDst != bXmm {
+      // Accumulate in-place `rDst = a * b + rDst` via `vfmadd231ss`/`vfmadd231sd` with zero copies.
+      let mut mA = a
+      let mut mB = b
+      if aXmm == X86Frame.regNone() && bXmm != X86Frame.regNone() {
+        mA = b
+        mB = a
+      }
+      let aReg = run xmmOrLoadFloat(&mut em.*, function, mA, 0)
+      let mbInfo = function.value(mB)
+      if mbInfo.definition == Definition.Constant {
+        let mc = function.constantOf(mB)
+        let roOff = if double { run addRodataFp64(&mut em.*, mc.low) } else { run addRodataFp32(&mut em.*, u64.wrappingToU32(mc.low)) }
+        let dispAt = run X86Encode.vfmadd231FloatRm(&mut em.code, double, rDst, aReg, Mem.ripRel(0))
+        return run addRodataReloc(&mut em.*, dispAt, roOff)
+      }
+      let mbXmm = valXmm(&em.*, mB)
+      if mbXmm != X86Frame.regNone() {
+        return run X86Encode.vfmadd231FloatRr(&mut em.code, double, rDst, aReg, mbXmm)
+      }
+      let mbOff = valOff(&em.*, mB)
+      if mbOff != 0 {
+        drop run X86Encode.vfmadd231FloatRm(&mut em.code, double, rDst, aReg, localMem(&em.frame, mbOff))
+        return ()
+      }
+      run loadFloat(&mut em.*, function, mB, 1, X86Encode.rax())
+      return run X86Encode.vfmadd231FloatRr(&mut em.code, double, rDst, aReg, 1)
+    }
+    let workDst = if rDst != X86Frame.regNone() && rDst != bXmm && rDst != cXmm { rDst } else { 0 }
+    run loadFloat(&mut em.*, function, a, workDst, X86Encode.rax())
+    let bReg = run xmmOrLoadFloat(&mut em.*, function, b, 1)
+    let cInfo = function.value(c)
+    if cInfo.definition == Definition.Constant {
+      let cc = function.constantOf(c)
+      let roOff = if double { run addRodataFp64(&mut em.*, cc.low) } else { run addRodataFp32(&mut em.*, u64.wrappingToU32(cc.low)) }
+      let dispAt = run X86Encode.vfmadd213FloatRm(&mut em.code, double, workDst, bReg, Mem.ripRel(0))
+      run addRodataReloc(&mut em.*, dispAt, roOff)
+      return run storeFloat(&mut em.*, result, workDst, double)
+    }
+    if cXmm != X86Frame.regNone() {
+      run X86Encode.vfmadd213FloatRr(&mut em.code, double, workDst, bReg, cXmm)
+      return run storeFloat(&mut em.*, result, workDst, double)
+    }
+    let cOff = valOff(&em.*, c)
+    if cOff != 0 {
+      drop run X86Encode.vfmadd213FloatRm(&mut em.code, double, workDst, bReg, localMem(&em.frame, cOff))
+      return run storeFloat(&mut em.*, result, workDst, double)
+    }
+    let zeroOff = if double { run addRodataFp64(&mut em.*, 0) } else { run addRodataFp32(&mut em.*, 0) }
+    let dispAt = run X86Encode.vfmadd213FloatRm(&mut em.code, double, workDst, bReg, Mem.ripRel(0))
+    run addRodataReloc(&mut em.*, dispAt, zeroOff)
+    return run storeFloat(&mut em.*, result, workDst, double)
+  }
   run loadFloat(&mut em.*, function, a, 0, X86Encode.rax())
   run loadFloat(&mut em.*, function, b, 1, X86Encode.rax())
   run loadFloat(&mut em.*, function, c, 2, X86Encode.rax())

@@ -33,6 +33,7 @@
 //! A fill or copy checks its whole range before it writes, where the loop wrote up to the first
 //! byte out of bounds and then trapped; either way the program traps.
 
+import backend.SsaFolding
 import backend.SsaFunction {
   Binary,
   Cast,
@@ -44,13 +45,16 @@ import backend.SsaFunction {
   Kind,
   Operation,
   Predicate,
+  Reduction,
   SsaFunction,
+  masked,
   none,
 }
 import backend.SsaGraph {SsaGraph}
 import backend.SsaLoops
 import backend.SsaValueNumbering {inverse, swapped}
 import silk.collections.list {List}
+import silk.core.ownership {Copy}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.u64
 import silk.num.usize
@@ -496,5 +500,620 @@ pub effect fn reduceRemainders(function: &mut SsaFunction, graph: &SsaGraph) -> 
     at = at + usize.ONE
   }
   if changed { function.sweep() }
+  return changed
+}
+
+fn idiomCountEdgesTo(f: &SsaFunction, from: usize, target: usize) -> usize {
+  let edges = List<Edge>.asSlice(&f.block(from).edges)
+  let mut count = usize.ZERO
+  let mut i = usize.ZERO
+  while i < edges.length {
+    if edges[i].block == target { count = count + usize.ONE }
+    i = i + usize.ONE
+  }
+  return count
+}
+
+fn idiomBeforeHeader(f: &SsaFunction, graph: &SsaGraph, value: u64, header: usize) -> bool {
+  let info = f.value(value)
+  if info.definition == Definition.Constant || info.definition == Definition.Argument { return true }
+  if info.definition == Definition.Parameter { return info.owner != header && graph.dominates(info.owner, header) }
+  let prod = f.producerOf(value)
+  if prod == usize.MAX { return true }
+  let blk = f.instruction(prod).block
+  return blk != header && graph.dominates(blk, header)
+}
+
+effect fn idiomNoOutsideUses(f: &SsaFunction, header: usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let vc = f.valueCount()
+  let mut inH = run List<bool>.makeWithCapacity(vc)
+  run List<bool>.appendRepeated(&mut inH, false, vc)
+  let hParams = List<u64>.asSlice(&f.block(header).parameters)
+  let mut i = usize.ZERO
+  while i < hParams.length {
+    List<bool>.set(&mut inH, u64.toUsize(hParams[i]), true)
+    i = i + usize.ONE
+  }
+  let hInsts = List<usize>.asSlice(&f.block(header).instructions)
+  i = usize.ZERO
+  while i < hInsts.length {
+    let inst = f.instruction(hInsts[i])
+    if !inst.removed && inst.result != none() {
+      let rc = inst.resultCount()
+      let mut r = usize.ZERO
+      while r < rc {
+        List<bool>.set(&mut inH, u64.toUsize(inst.result) + r, true)
+        r = r + usize.ONE
+      }
+    }
+    i = i + usize.ONE
+  }
+  let inHSlice = List<bool>.asSlice(&inH)
+  let bc = f.blockCount()
+  let mut b = usize.ZERO
+  while b < bc {
+    if b != header {
+      let blk = f.block(b)
+      if blk.value != none() && inHSlice[u64.toUsize(blk.value)] { return false }
+      if blk.secondValue != none() && inHSlice[u64.toUsize(blk.secondValue)] { return false }
+      if blk.thirdValue != none() && inHSlice[u64.toUsize(blk.thirdValue)] { return false }
+      if blk.fourthValue != none() && inHSlice[u64.toUsize(blk.fourthValue)] { return false }
+      let insts = List<usize>.asSlice(&blk.instructions)
+      let mut ii = usize.ZERO
+      while ii < insts.length {
+        if !f.instruction(insts[ii]).removed {
+          let ops = f.operandsOf(insts[ii])
+          let mut oi = usize.ZERO
+          while oi < ops.length {
+            if ops[oi] != none() && inHSlice[u64.toUsize(ops[oi])] { return false }
+            oi = oi + usize.ONE
+          }
+        }
+        ii = ii + usize.ONE
+      }
+      let edges = List<Edge>.asSlice(&blk.edges)
+      let mut ei = usize.ZERO
+      while ei < edges.length {
+        let args = List<u64>.asSlice(&edges[ei].arguments)
+        let mut ai = usize.ZERO
+        while ai < args.length {
+          if args[ai] != none() && inHSlice[u64.toUsize(args[ai])] { return false }
+          ai = ai + usize.ONE
+        }
+        ei = ei + usize.ONE
+      }
+    }
+    b = b + usize.ONE
+  }
+  return true
+}
+
+fn validateByteExpr(f: &SsaFunction, header: usize, byteVal: u64, val: u64, depth: usize) -> bool {
+  if depth == usize.ZERO { return false }
+  if val == byteVal { return true }
+  let kind = f.kindOf(val)
+  if !kind.isInteger() || kind.isVector() || kind.bits > 64 { return false }
+  if f.isBits(val) {
+    let bits = masked(f.constantOf(val).low, kind.bits)
+    return bits <= 255
+  }
+  let prod = f.producerOf(val)
+  if prod == usize.MAX || f.instruction(prod).block != header { return false }
+  let inst = f.instruction(prod)
+  match inst.operation {
+    Operation.Cast {operation: Cast.ZExt} => {
+      return validateByteExpr(f, header, byteVal, f.operandsOf(prod)[usize.ZERO], depth - usize.ONE)
+    }
+    Operation.Binary {operation} => {
+      if operation == Binary.And || operation == Binary.Or || operation == Binary.Xor {
+        let ops = f.operandsOf(prod)
+        return validateByteExpr(f, header, byteVal, ops[usize.ZERO], depth - usize.ONE)
+          && validateByteExpr(f, header, byteVal, ops[usize.ONE], depth - usize.ONE)
+      }
+      return false
+    }
+    _ => { return false }
+  }
+}
+
+fn validateBoolExpr(f: &SsaFunction, header: usize, byteVal: u64, val: u64, depth: usize) -> bool {
+  if depth == usize.ZERO { return false }
+  let kind = f.kindOf(val)
+  if !kind.isInteger() || kind.isVector() || kind.bits != usize.ONE { return false }
+  if f.isBits(val) { return true }
+  let prod = f.producerOf(val)
+  if prod == usize.MAX || f.instruction(prod).block != header { return false }
+  let inst = f.instruction(prod)
+  match inst.operation {
+    Operation.Compare {predicate} => {
+      if !SsaFolding.isIntegerPredicate(predicate) { return false }
+      let ops = f.operandsOf(prod)
+      if ops.length != 2 { return false }
+      return validateByteExpr(f, header, byteVal, ops[usize.ZERO], depth - usize.ONE)
+        && validateByteExpr(f, header, byteVal, ops[usize.ONE], depth - usize.ONE)
+    }
+    Operation.Binary {operation} => {
+      if operation == Binary.And || operation == Binary.Or || operation == Binary.Xor {
+        let ops = f.operandsOf(prod)
+        return validateBoolExpr(f, header, byteVal, ops[usize.ZERO], depth - usize.ONE)
+          && validateBoolExpr(f, header, byteVal, ops[usize.ONE], depth - usize.ONE)
+      }
+      return false
+    }
+    _ => { return false }
+  }
+}
+
+effect fn emitByteVecExpr(
+  f: &mut SsaFunction,
+  preBlock: usize,
+  innerBlock: usize,
+  byteVal: u64,
+  vByte: u64,
+  val: u64,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let vecKind = Kind.vector(Kind.integer(8), 16)
+  if val == byteVal { return vByte }
+  let kind = f.kindOf(val)
+  if f.isBits(val) {
+    let c8 = run f.integer(8, masked(f.constantOf(val).low, kind.bits))
+    let preEnd = List<usize>.length(&f.block(preBlock).instructions)
+    return run f.insertInstruction(preBlock, preEnd, Operation.Splat {count: 16}, vecKind, &[c8], place)
+  }
+  let prod = f.producerOf(val)
+  let op = f.instruction(prod).operation
+  match op {
+    Operation.Cast {operation: Cast.ZExt} => {
+      let src = f.operandsOf(prod)[usize.ZERO]
+      return run emitByteVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, src, place)
+    }
+    Operation.Binary {operation} => {
+      let lSrc = f.operandsOf(prod)[usize.ZERO]
+      let rSrc = f.operandsOf(prod)[usize.ONE]
+      let vl = run emitByteVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, lSrc, place)
+      let vr = run emitByteVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, rSrc, place)
+      let inEnd = List<usize>.length(&f.block(innerBlock).instructions)
+      return run f.insertInstruction(innerBlock, inEnd, Operation.Binary {operation: operation}, vecKind, &[vl, vr], place)
+    }
+    _ => { return vByte }
+  }
+}
+
+fn mapWidenedBytePred(pred: Predicate, widened: bool) -> Predicate {
+  if !widened { return pred }
+  return match pred {
+    Predicate.Slt => Predicate.Ult
+    Predicate.Sle => Predicate.Ule
+    Predicate.Sgt => Predicate.Ugt
+    Predicate.Sge => Predicate.Uge
+    _ => pred
+  }
+}
+
+effect fn emitBoolVecExpr(
+  f: &mut SsaFunction,
+  preBlock: usize,
+  innerBlock: usize,
+  byteVal: u64,
+  vByte: u64,
+  val: u64,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let maskKind = Kind.vector(Kind.flag(), 16)
+  if f.isBits(val) {
+    let flagC = run f.flag(f.constantOf(val).low != 0)
+    let preEnd = List<usize>.length(&f.block(preBlock).instructions)
+    return run f.insertInstruction(preBlock, preEnd, Operation.Splat {count: 16}, maskKind, &[flagC], place)
+  }
+  let prod = f.producerOf(val)
+  let op = f.instruction(prod).operation
+  match op {
+    Operation.Compare {predicate} => {
+      let lSrc = f.operandsOf(prod)[usize.ZERO]
+      let rSrc = f.operandsOf(prod)[usize.ONE]
+      let widened = f.kindOf(lSrc).bits > 8
+      let vecPred = mapWidenedBytePred(predicate, widened)
+      let vl = run emitByteVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, lSrc, place)
+      let vr = run emitByteVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, rSrc, place)
+      let inEnd = List<usize>.length(&f.block(innerBlock).instructions)
+      return run f.insertInstruction(innerBlock, inEnd, Operation.Compare {predicate: vecPred}, maskKind, &[vl, vr], place)
+    }
+    Operation.Binary {operation} => {
+      let lSrc = f.operandsOf(prod)[usize.ZERO]
+      let rSrc = f.operandsOf(prod)[usize.ONE]
+      let vl = run emitBoolVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, lSrc, place)
+      let vr = run emitBoolVecExpr(&mut f.*, preBlock, innerBlock, byteVal, vByte, rSrc, place)
+      let inEnd = List<usize>.length(&f.block(innerBlock).instructions)
+      return run f.insertInstruction(innerBlock, inEnd, Operation.Binary {operation: operation}, maskKind, &[vl, vr], place)
+    }
+    _ => {
+      let flagC = run f.flag(false)
+      let preEnd = List<usize>.length(&f.block(preBlock).instructions)
+      return run f.insertInstruction(preBlock, preEnd, Operation.Splat {count: 16}, maskKind, &[flagC], place)
+    }
+  }
+}
+
+struct ByteAcc {
+  paramIdx: usize,
+  flagVal: u64,
+}
+
+impl Copy for ByteAcc {}
+
+/// Vectorizes tight rotated single-block byte-array counting loops (`for (i = 0; i < n; i++)`
+/// loading `u8` from `base[i]` and accumulating 1..4 integer counters from pure byte predicates)
+/// into a 16-byte SIMD (`v16xi8`) two-level loop (15-iter = 240-byte chunks with `Reduce.Add`
+/// once per chunk so 8-bit lane sums never overflow) plus the original scalar loop for `0..15`
+/// tail bytes. Uses only 128-bit vector ops natively supported on both AArch64 NEON and x86-64 SSE2.
+pub effect fn vectorizeByteReductions(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut skipHeader = List<bool>.make()
+  let mut loopsDone = usize.ZERO
+  let mut changed = false
+  while loopsDone < 4 {
+    while List<bool>.length(&skipHeader) < function.blockCount() {
+      run List<bool>.append(&mut skipHeader, false)
+    }
+    let graph = run SsaGraph.of(&function.*)
+    let uses = run function.useCounts()
+    let order = graph.reversePostorder()
+    let mut didOne = false
+    let mut oi = order.length
+    while oi > usize.ZERO && !didOne {
+      oi = oi - usize.ONE
+      let header = order[oi]
+      if header == usize.ZERO || List<bool>.get(&skipHeader, header) { continue }
+      let head = function.block(header)
+      let paramCount = List<u64>.length(&head.parameters)
+      if head.exit != Exit.Branch || paramCount < 2 || paramCount > 5 { continue }
+      let before = graph.predecessorsOf(header)
+      if before.length != 2 || before[usize.ZERO] == before[usize.ONE] { continue }
+      if !graph.reaches(before[usize.ZERO]) || !graph.reaches(before[usize.ONE]) { continue }
+      let mut entry = usize.MAX
+      if before[usize.ZERO] == header { entry = before[usize.ONE] }
+      else if before[usize.ONE] == header { entry = before[usize.ZERO] }
+      else { continue }
+      if graph.dominates(header, entry) { continue }
+      if idiomCountEdgesTo(&function.*, entry, header) != usize.ONE || idiomCountEdgesTo(&function.*, header, header) != usize.ONE { continue }
+      let hEdges = List<Edge>.asSlice(&head.edges)
+      let arm = if hEdges[usize.ZERO].block == header { usize.ZERO } else { usize.ONE }
+      if hEdges[arm].block != header || hEdges[usize.ONE - arm].block == header { continue }
+      let exit = hEdges[usize.ONE - arm].block
+      let test = function.producerOf(head.value)
+      if test == usize.MAX || function.instruction(test).block != header { continue }
+      if List<usize>.get(&uses, u64.toUsize(head.value)) != usize.ONE { continue }
+      let predicate = match function.instruction(test).operation {
+        Operation.Compare {predicate: found} => found
+        _ => { continue }
+      }
+      // Find address-width unit-step counter `next = counter + 1`, `next < limit`.
+      let tOps = function.operandsOf(test)
+      if tOps.length != 2 { continue }
+      let backArgsSlice = List<u64>.asSlice(&hEdges[arm].arguments)
+      let hParamsSlice = List<u64>.asSlice(&head.parameters)
+      let startEdge = function.block(entry).edgeTo(header)
+      let entryArgsSlice = List<u64>.asSlice(&List<Edge>.asSlice(&function.block(entry).edges)[startEdge].arguments)
+      let mut cIdx = usize.MAX
+      let mut limitVal = none()
+      let mut isSigned = false
+      let mut side = usize.ZERO
+      while side < 2 && cIdx == usize.MAX {
+        let candNext = tOps[side]
+        let candLim = tOps[usize.ONE - side]
+        let ck = function.kindOf(candNext)
+        if ck.isInteger() && !ck.isVector() && ck.bits == function.addressBits && idiomBeforeHeader(&function.*, &graph, candLim, header) {
+          let mut expectArm = usize.MAX
+          let mut signedPred = false
+          if side == usize.ZERO {
+            if predicate == Predicate.Ult { expectArm = usize.ZERO }
+            else if predicate == Predicate.Uge { expectArm = usize.ONE }
+            else if predicate == Predicate.Slt { expectArm = usize.ZERO signedPred = true }
+            else if predicate == Predicate.Sge { expectArm = usize.ONE signedPred = true }
+          } else {
+            if predicate == Predicate.Ugt { expectArm = usize.ZERO }
+            else if predicate == Predicate.Ule { expectArm = usize.ONE }
+            else if predicate == Predicate.Sgt { expectArm = usize.ZERO signedPred = true }
+            else if predicate == Predicate.Sle { expectArm = usize.ONE signedPred = true }
+          }
+          if expectArm == arm {
+            let mut k = usize.ZERO
+            while k < backArgsSlice.length {
+              if backArgsSlice[k] == candNext {
+                let prod = function.producerOf(candNext)
+                if prod != usize.MAX && function.instruction(prod).block == header {
+                  if let Operation.Binary {operation: Binary.Add} = function.instruction(prod).operation {
+                    let sOps = function.operandsOf(prod)
+                    let counter = hParamsSlice[k]
+                    let isUnit = (sOps[usize.ZERO] == counter && function.isBits(sOps[usize.ONE]) && masked(function.constantOf(sOps[usize.ONE]).low, ck.bits) == 1)
+                      || (sOps[usize.ONE] == counter && function.isBits(sOps[usize.ZERO]) && masked(function.constantOf(sOps[usize.ZERO]).low, ck.bits) == 1)
+                    if isUnit && idiomBeforeHeader(&function.*, &graph, entryArgsSlice[k], header) {
+                      cIdx = k
+                      limitVal = candLim
+                      isSigned = signedPred
+                      break
+                    }
+                  }
+                }
+              }
+              k = k + usize.ONE
+            }
+          }
+        }
+        side = side + usize.ONE
+      }
+      if cIdx == usize.MAX { continue }
+      let counterVal = hParamsSlice[cIdx]
+      // Scan body: require pure ops + exactly one non-volatile `i8` load from `Index(base, counter)`.
+      let rawInsts = List<usize>.asSlice(&head.instructions)
+      let mut loadId = usize.MAX
+      let mut basePtr = none()
+      let mut okBody = true
+      let mut bi = usize.ZERO
+      while bi < rawInsts.length {
+        let id = rawInsts[bi]
+        bi = bi + usize.ONE
+        let inst = function.instruction(id)
+        if inst.removed { continue }
+        match inst.operation {
+          Operation.Load {offset, isVolatile, ..} => {
+            if isVolatile || offset != 0 || loadId != usize.MAX || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits != 8 {
+              okBody = false
+              break
+            }
+            let addr = function.operandsOf(id)[usize.ZERO]
+            let aProd = function.producerOf(addr)
+            if aProd == usize.MAX || function.instruction(aProd).block != header { okBody = false break }
+            if let Operation.Index = function.instruction(aProd).operation {
+              let idxOps = function.operandsOf(aProd)
+              if idxOps[usize.ONE] != counterVal || !idiomBeforeHeader(&function.*, &graph, idxOps[usize.ZERO], header) {
+                okBody = false
+                break
+              }
+              loadId = id
+              basePtr = idxOps[usize.ZERO]
+            } else {
+              okBody = false
+              break
+            }
+          }
+          _ => {
+            if !inst.operation.isPure() || inst.kind.isVector() { okBody = false break }
+          }
+        }
+      }
+      if !okBody || loadId == usize.MAX { continue }
+      if !(run idiomNoOutsideUses(&function.*, header)) { continue }
+      let byteVal = function.instruction(loadId).result
+      let exitArgsSlice = List<u64>.asSlice(&hEdges[usize.ONE - arm].arguments)
+      // Validate every exit arg is either a `backArgs[k]` or loop-invariant.
+      let mut exitOk = true
+      let mut ei = usize.ZERO
+      while ei < exitArgsSlice.length {
+        let ea = exitArgsSlice[ei]
+        let mut matched = idiomBeforeHeader(&function.*, &graph, ea, header)
+        if !matched {
+          let mut k = usize.ZERO
+          while k < paramCount {
+            if backArgsSlice[k] == ea { matched = true break }
+            k = k + usize.ONE
+          }
+        }
+        if !matched { exitOk = false break }
+        ei = ei + usize.ONE
+      }
+      if !exitOk { continue }
+      // Validate every non-counter parameter is an additive byte-predicate counter.
+      let mut accs = List<ByteAcc>.make()
+      let mut allAccsOk = true
+      let mut pk = usize.ZERO
+      while pk < paramCount {
+        if pk != cIdx {
+          let pVal = hParamsSlice[pk]
+          let pKind = function.kindOf(pVal)
+          if !pKind.isInteger() || pKind.isVector() || (pKind.bits != 32 && pKind.bits != 64)
+            || List<usize>.get(&uses, u64.toUsize(pVal)) != usize.ONE {
+            allAccsOk = false
+            break
+          }
+          let bArg = backArgsSlice[pk]
+          let addProd = function.producerOf(bArg)
+          if addProd == usize.MAX || function.instruction(addProd).block != header { allAccsOk = false break }
+          if let Operation.Binary {operation: Binary.Add} = function.instruction(addProd).operation {} else { allAccsOk = false break }
+          let aOps = function.operandsOf(addProd)
+          let mut deltaVal = none()
+          if aOps[usize.ZERO] == pVal { deltaVal = aOps[usize.ONE] }
+          else if aOps[usize.ONE] == pVal { deltaVal = aOps[usize.ZERO] }
+          if deltaVal == none() { allAccsOk = false break }
+          let mut flagVal = none()
+          let dProd = function.producerOf(deltaVal)
+          if dProd != usize.MAX && function.instruction(dProd).block == header {
+            match function.instruction(dProd).operation {
+              Operation.Cast {operation: Cast.ZExt} => {
+                let src = function.operandsOf(dProd)[usize.ZERO]
+                let sk = function.kindOf(src)
+                if sk.isInteger() && !sk.isVector() && sk.bits == usize.ONE { flagVal = src }
+              }
+              Operation.Select => {
+                let sOps = function.operandsOf(dProd)
+                if function.isBits(sOps[usize.ONE]) && function.isBits(sOps[2])
+                  && masked(function.constantOf(sOps[usize.ONE]).low, pKind.bits) == 1
+                  && masked(function.constantOf(sOps[2]).low, pKind.bits) == 0 {
+                  flagVal = sOps[usize.ZERO]
+                }
+              }
+              _ => {}
+            }
+          }
+          if flagVal == none() || !validateBoolExpr(&function.*, header, byteVal, flagVal, 8) {
+            allAccsOk = false
+            break
+          }
+          run List<ByteAcc>.append(&mut accs, ByteAcc {paramIdx: pk, flagVal: flagVal})
+        }
+        pk = pk + usize.ONE
+      }
+      if !allAccsOk || List<ByteAcc>.length(&accs) == usize.ZERO { continue }
+      // Snapshot header metadata before mutating `function`.
+      let cKind = function.kindOf(counterVal)
+      let initVal = entryArgsSlice[cIdx]
+      let place = head.place
+      let mut origParams = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut origParams, hParamsSlice)
+      let mut origEntryArgs = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut origEntryArgs, entryArgsSlice)
+      let mut origBackArgs = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendSlice(&mut origBackArgs, backArgsSlice)
+      let mut origExitArgs = run List<u64>.makeWithCapacity(exitArgsSlice.length)
+      run List<u64>.appendSlice(&mut origExitArgs, exitArgsSlice)
+      let accCount = List<ByteAcc>.length(&accs)
+      let ltPred = if isSigned { Predicate.Slt } else { Predicate.Ult }
+      let lePred = if isSigned { Predicate.Sle } else { Predicate.Ule }
+      let vecKind = Kind.vector(Kind.integer(8), 16)
+      let maskKind = vecKind.flags()
+      // Create `vPre -> outer -> inner -> chunkEnd -> vPost -> {header, exit}`.
+      let vPre = run function.addJumpBlock(header, &[], place)
+      let outer = run function.addJumpBlock(exit, &[], place)
+      let inner = run function.addJumpBlock(exit, &[], place)
+      let chunkEnd = run function.addJumpBlock(exit, &[], place)
+      let vPost = run function.addJumpBlock(exit, &[], place)
+      run function.setEdge(entry, startEdge, vPre, &[])
+      // Populate `vPre`: check `(init < limit) && ((limit - init) >=u 16)` + hoisted vector splats.
+      let c16 = run function.constant(cKind, 16)
+      let c224 = run function.constant(cKind, 224)
+      let c240 = run function.constant(cKind, 240)
+      let okLt = run function.insertInstruction(vPre, usize.ZERO, Operation.Compare {predicate: ltPred}, Kind.flag(), &[initVal, limitVal], place)
+      let remInit = run function.insertInstruction(vPre, usize.ONE, Operation.Binary {operation: Binary.Sub}, cKind, &[limitVal, initVal], place)
+      let ok16 = run function.insertInstruction(vPre, 2, Operation.Compare {predicate: Predicate.Uge}, Kind.flag(), &[remInit, c16], place)
+      let enterVec = run function.insertInstruction(vPre, 3, Operation.Binary {operation: Binary.And}, Kind.flag(), &[okLt, ok16], place)
+      let vecEnd = run function.insertInstruction(vPre, 4, Operation.Binary {operation: Binary.Sub}, cKind, &[limitVal, c16], place)
+      let zero8 = run function.integer(8, 0)
+      let one8 = run function.integer(8, 1)
+      let vZero = run function.insertInstruction(vPre, 5, Operation.Splat {count: 16}, vecKind, &[zero8], place)
+      let vOne = run function.insertInstruction(vPre, 6, Operation.Splat {count: 16}, vecKind, &[one8], place)
+      // Outer chunk loop parameters mirror `header`'s `paramCount` parameters.
+      let mut outerParams = run List<u64>.makeWithCapacity(paramCount)
+      pk = usize.ZERO
+      while pk < paramCount {
+        let pKind = function.kindOf(List<u64>.get(&origParams, pk))
+        run List<u64>.append(&mut outerParams, run function.addParameter(outer, pKind))
+        pk = pk + usize.ONE
+      }
+      run function.setBranch(vPre, enterVec, outer, List<u64>.asSlice(&origEntryArgs), header, List<u64>.asSlice(&origEntryArgs))
+      // Populate `outer`: compute `chunkLimit` (at most 15 iterations = 240 bytes per chunk).
+      let iOut = List<u64>.get(&outerParams, cIdx)
+      let remOut = run function.insertInstruction(outer, usize.ZERO, Operation.Binary {operation: Binary.Sub}, cKind, &[limitVal, iOut], place)
+      let isFull = run function.insertInstruction(outer, usize.ONE, Operation.Compare {predicate: Predicate.Uge}, Kind.flag(), &[remOut, c240], place)
+      let fullEnd = run function.insertInstruction(outer, 2, Operation.Binary {operation: Binary.Add}, cKind, &[iOut, c224], place)
+      let chunkLimit = run function.insertInstruction(outer, 3, Operation.Select, cKind, &[isFull, fullEnd, vecEnd], place)
+      // Inner 16-byte SIMD loop parameters: `iIn` + `accCount` `v16xi8` vector accumulators.
+      let iIn = run function.addParameter(inner, cKind)
+      let mut vAccParams = run List<u64>.makeWithCapacity(accCount)
+      let mut innerInitArgs = run List<u64>.makeWithCapacity(usize.ONE + accCount)
+      run List<u64>.append(&mut innerInitArgs, iOut)
+      let mut ri = usize.ZERO
+      while ri < accCount {
+        run List<u64>.append(&mut vAccParams, run function.addParameter(inner, vecKind))
+        run List<u64>.append(&mut innerInitArgs, vZero)
+        ri = ri + usize.ONE
+      }
+      run function.setJump(outer, inner, List<u64>.asSlice(&innerInitArgs))
+      // Populate `inner`: load 16 bytes, evaluate predicates, accumulate into `v16xi8` lanes.
+      let addrKind = function.kindOf(basePtr)
+      let vAddr = run function.insertInstruction(inner, usize.ZERO, Operation.Index, addrKind, &[basePtr, iIn], place)
+      let vByte = run function.insertInstruction(inner, usize.ONE, Operation.Load {offset: 0, alignment: usize.ONE, isVolatile: false}, vecKind, &[vAddr], place)
+      let mut vAccNexts = run List<u64>.makeWithCapacity(accCount)
+      ri = usize.ZERO
+      while ri < accCount {
+        let ba = List<ByteAcc>.get(&accs, ri)
+        // Micro-opt: when root is `Compare.Ne(a, b)`, emit `Compare.Eq(a, b)` + `Select(m, vZero, vOne)`
+        // to save `not` on both ARM64 NEON and x86-64 SSE2!
+        let mut flipped = false
+        let mut vMask = none()
+        let fProd = function.producerOf(ba.flagVal)
+        if fProd != usize.MAX {
+          if let Operation.Compare {predicate: Predicate.Ne} = function.instruction(fProd).operation {
+            let lSrc = function.operandsOf(fProd)[usize.ZERO]
+            let rSrc = function.operandsOf(fProd)[usize.ONE]
+            let vl = run emitByteVecExpr(&mut function.*, vPre, inner, byteVal, vByte, lSrc, place)
+            let vr = run emitByteVecExpr(&mut function.*, vPre, inner, byteVal, vByte, rSrc, place)
+            let inEnd = List<usize>.length(&function.block(inner).instructions)
+            vMask = run function.insertInstruction(inner, inEnd, Operation.Compare {predicate: Predicate.Eq}, maskKind, &[vl, vr], place)
+            flipped = true
+          }
+        }
+        if vMask == none() {
+          vMask = run emitBoolVecExpr(&mut function.*, vPre, inner, byteVal, vByte, ba.flagVal, place)
+        }
+        let inEnd1 = List<usize>.length(&function.block(inner).instructions)
+        let yesVec = if flipped { vZero } else { vOne }
+        let noVec = if flipped { vOne } else { vZero }
+        let vDelta = run function.insertInstruction(inner, inEnd1, Operation.Select, vecKind, &[vMask, yesVec, noVec], place)
+        let inEnd2 = List<usize>.length(&function.block(inner).instructions)
+        let vNext = run function.insertInstruction(inner, inEnd2, Operation.Binary {operation: Binary.Add}, vecKind, &[List<u64>.get(&vAccParams, ri), vDelta], place)
+        run List<u64>.append(&mut vAccNexts, vNext)
+        ri = ri + usize.ONE
+      }
+      let inEnd3 = List<usize>.length(&function.block(inner).instructions)
+      let iNext = run function.insertInstruction(inner, inEnd3, Operation.Binary {operation: Binary.Add}, cKind, &[iIn, c16], place)
+      let innerAgain = run function.insertInstruction(inner, inEnd3 + usize.ONE, Operation.Compare {predicate: lePred}, Kind.flag(), &[iNext, chunkLimit], place)
+      let mut innerBackArgs = run List<u64>.makeWithCapacity(usize.ONE + accCount)
+      run List<u64>.append(&mut innerBackArgs, iNext)
+      ri = usize.ZERO
+      while ri < accCount {
+        run List<u64>.append(&mut innerBackArgs, List<u64>.get(&vAccNexts, ri))
+        ri = ri + usize.ONE
+      }
+      run function.setBranch(inner, innerAgain, inner, List<u64>.asSlice(&innerBackArgs), chunkEnd, &[])
+      // Populate `chunkEnd`: horizontal `Reduce.Add` on each `v16xi8` -> add to scalar accumulators.
+      let mut outerBackArgs = run List<u64>.makeWithCapacity(paramCount)
+      run List<u64>.appendRepeated(&mut outerBackArgs, none(), paramCount)
+      List<u64>.set(&mut outerBackArgs, cIdx, iNext)
+      let byteKind = Kind.integer(8)
+      ri = usize.ZERO
+      while ri < accCount {
+        let ba = List<ByteAcc>.get(&accs, ri)
+        let accKind = function.kindOf(List<u64>.get(&origParams, ba.paramIdx))
+        let cePos = List<usize>.length(&function.block(chunkEnd).instructions)
+        let sum8 = run function.insertInstruction(chunkEnd, cePos, Operation.Reduce {which: Reduction.Add}, byteKind, &[List<u64>.get(&vAccNexts, ri)], place)
+        let sumWide = run function.insertInstruction(chunkEnd, cePos + usize.ONE, Operation.Cast {operation: Cast.ZExt}, accKind, &[sum8], place)
+        let accNew = run function.insertInstruction(chunkEnd, cePos + 2, Operation.Binary {operation: Binary.Add}, accKind, &[List<u64>.get(&outerParams, ba.paramIdx), sumWide], place)
+        List<u64>.set(&mut outerBackArgs, ba.paramIdx, accNew)
+        ri = ri + usize.ONE
+      }
+      let ceEnd = List<usize>.length(&function.block(chunkEnd).instructions)
+      let outerAgain = run function.insertInstruction(chunkEnd, ceEnd, Operation.Compare {predicate: lePred}, Kind.flag(), &[iNext, vecEnd], place)
+      run function.setBranch(chunkEnd, outerAgain, outer, List<u64>.asSlice(&outerBackArgs), vPost, &[])
+      // Populate `vPost`: dispatch remaining `0..15` tail bytes to scalar `header`, else `exit`.
+      let mut directExitArgs = run List<u64>.makeWithCapacity(List<u64>.length(&origExitArgs))
+      ei = usize.ZERO
+      while ei < List<u64>.length(&origExitArgs) {
+        let ea = List<u64>.get(&origExitArgs, ei)
+        let mut chosen = ea
+        pk = usize.ZERO
+        while pk < paramCount {
+          if ea == List<u64>.get(&origBackArgs, pk) {
+            chosen = List<u64>.get(&outerBackArgs, pk)
+            break
+          }
+          pk = pk + usize.ONE
+        }
+        run List<u64>.append(&mut directExitArgs, chosen)
+        ei = ei + usize.ONE
+      }
+      let more = run function.insertInstruction(vPost, usize.ZERO, Operation.Compare {predicate: ltPred}, Kind.flag(), &[iNext, limitVal], place)
+      run function.setBranch(vPost, more, header, List<u64>.asSlice(&outerBackArgs), exit, List<u64>.asSlice(&directExitArgs))
+      while List<bool>.length(&skipHeader) < function.blockCount() {
+        run List<bool>.append(&mut skipHeader, false)
+      }
+      List<bool>.set(&mut skipHeader, header, true)
+      List<bool>.set(&mut skipHeader, outer, true)
+      List<bool>.set(&mut skipHeader, inner, true)
+      loopsDone = loopsDone + usize.ONE
+      changed = true
+      didOne = true
+    }
+    if !didOne { break }
+  }
   return changed
 }
