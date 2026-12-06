@@ -56,6 +56,7 @@ import backend.SsaValueNumbering {inverse, swapped}
 import silk.collections.list {List}
 import silk.core.ownership {Copy}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.i64
 import silk.num.u64
 import silk.num.usize
 
@@ -1303,6 +1304,990 @@ pub effect fn vectorizeByteReductions(function: &mut SsaFunction) -> bool ! OutO
       List<bool>.set(&mut skipHeader, header, true)
       List<bool>.set(&mut skipHeader, outer, true)
       List<bool>.set(&mut skipHeader, inner, true)
+      loopsDone = loopsDone + usize.ONE
+      changed = true
+      didOne = true
+    }
+    if !didOne { break }
+  }
+  return changed
+}
+
+// ---- General Contiguous u8 Elementwise / Stencil v8i16 Vectorizer ----
+
+struct AffineByteAddr {
+  ok: bool,
+  base: u64,
+  offset: i64,
+  idxOff: i64,
+  needsNarrowNoWrap: bool,
+  usedZExtOnSigned: bool,
+}
+
+impl Copy for AffineByteAddr {}
+
+struct StencilLoad {
+  instId: usize,
+  resultVal: u64,
+  base: u64,
+  offset: i64,
+  groupIdx: usize,
+  relOff: u64,
+}
+
+impl Copy for StencilLoad {}
+
+struct StencilBaseGroup {
+  base: u64,
+  minOff: i64,
+  maxOff: i64,
+  adjBase: u64,
+  loopAddr: u64,
+}
+
+impl Copy for StencilBaseGroup {}
+
+struct StencilRange {
+  ok: bool,
+  lo: i64,
+  hi: i64,
+}
+
+impl Copy for StencilRange {}
+
+struct StencilSplat {
+  scalarVal: u64,
+  vecVal: u64,
+}
+
+impl Copy for StencilSplat {}
+
+struct StencilMemo {
+  scalarVal: u64,
+  vecVal: u64,
+}
+
+impl Copy for StencilMemo {}
+
+fn stencilBadRange() -> StencilRange { return StencilRange {ok: false, lo: 0, hi: 0} }
+
+fn stencilFits16(lo: i64, hi: i64) -> bool {
+  return (lo >= 0 && hi <= 65535) || (lo >= -32768 && hi <= 32767)
+}
+
+fn asrI64(x: i64, k: u64) -> i64 {
+  if k == 0 { return x }
+  let u = i64.wrappingToU64(x)
+  if x >= 0 { return u64.wrappingToI64(u64.shiftRight(u, k)) }
+  return u64.wrappingToI64(u64.bitNot(u64.shiftRight(u64.bitNot(u), k)))
+}
+
+fn shlI64(x: i64, k: u64) -> i64 {
+  if k == 0 { return x }
+  return u64.wrappingToI64(u64.shiftLeft(i64.wrappingToU64(x), k))
+}
+
+fn bitMaskCovering(v: i64) -> i64 {
+  if v <= 0 { return 0 }
+  let mut m: u64 = 1
+  let target = i64.wrappingToU64(v)
+  while m < target && m < 65535 {
+    m = u64.bitOr(u64.shiftLeft(m, 1), 1)
+  }
+  if m > 65535 { return 65535 }
+  return u64.wrappingToI64(m)
+}
+
+fn matchConstAddSub(f: &SsaFunction, header: usize, counterVal: u64, val: u64, outOff: &mut i64) -> bool {
+  if val == counterVal {
+    outOff.* = 0
+    return true
+  }
+  let prod = f.producerOf(val)
+  if prod == usize.MAX || f.instruction(prod).block != header { return false }
+  let inst = f.instruction(prod)
+  let ops = f.operandsOf(prod)
+  if ops.length != 2 { return false }
+  let bits = inst.kind.bits
+  if bits != 32 && bits != 64 { return false }
+  match inst.operation {
+    Operation.Binary {operation: Binary.Add} => {
+      if ops[usize.ZERO] == counterVal && f.isBits(ops[usize.ONE]) {
+        let s = u64.wrappingToI64(SsaFolding.signExtended(masked(f.constantOf(ops[usize.ONE]).low, bits), bits))
+        if s >= -64 && s <= 64 { outOff.* = s return true }
+      } else if ops[usize.ONE] == counterVal && f.isBits(ops[usize.ZERO]) {
+        let s = u64.wrappingToI64(SsaFolding.signExtended(masked(f.constantOf(ops[usize.ZERO]).low, bits), bits))
+        if s >= -64 && s <= 64 { outOff.* = s return true }
+      }
+    }
+    Operation.Binary {operation: Binary.Sub} => {
+      if ops[usize.ZERO] == counterVal && f.isBits(ops[usize.ONE]) {
+        let s = u64.wrappingToI64(SsaFolding.signExtended(masked(f.constantOf(ops[usize.ONE]).low, bits), bits))
+        if s >= -64 && s <= 64 { outOff.* = 0 - s return true }
+      }
+    }
+    _ => {}
+  }
+  return false
+}
+
+fn matchAffineByteAddr(
+  f: &SsaFunction,
+  graph: &SsaGraph,
+  header: usize,
+  counterVal: u64,
+  isSigned: bool,
+  addrVal: u64,
+  initOff: u64,
+) -> AffineByteAddr {
+  let bad = AffineByteAddr {ok: false, base: none(), offset: 0, idxOff: 0, needsNarrowNoWrap: false, usedZExtOnSigned: false}
+  let mut totalOff = u64.wrappingToI64(SsaFolding.signExtended(masked(initOff, f.addressBits), f.addressBits))
+  if totalOff < -64 || totalOff > 64 { return bad }
+  let mut cur = addrVal
+  let mut hops = usize.ZERO
+  while hops < 4 {
+    let prod = f.producerOf(cur)
+    if prod == usize.MAX || f.instruction(prod).block != header { break }
+    if let Operation.Offset {offset} = f.instruction(prod).operation {
+      let d = u64.wrappingToI64(SsaFolding.signExtended(masked(offset, f.addressBits), f.addressBits))
+      if d < -64 || d > 64 { return bad }
+      totalOff = totalOff + d
+      cur = f.operandsOf(prod)[usize.ZERO]
+      hops = hops + usize.ONE
+    } else {
+      break
+    }
+  }
+  let idxProd = f.producerOf(cur)
+  if idxProd == usize.MAX || f.instruction(idxProd).block != header { return bad }
+  if let Operation.Index = f.instruction(idxProd).operation {} else { return bad }
+  let idxOps = f.operandsOf(idxProd)
+  if idxOps.length != 2 { return bad }
+  let mut base = idxOps[usize.ZERO]
+  let idx = idxOps[usize.ONE]
+  // Peel `Offset` on `base` (inside or before header) so accesses to `row[x + c]` share one base group.
+  let mut baseHops = usize.ZERO
+  while baseHops < 3 {
+    let bProd = f.producerOf(base)
+    if bProd == usize.MAX { break }
+    if let Operation.Offset {offset} = f.instruction(bProd).operation {
+      let inner = f.operandsOf(bProd)[usize.ZERO]
+      if idiomBeforeHeader(f, graph, inner, header) || f.instruction(bProd).block == header {
+        let d = u64.wrappingToI64(SsaFolding.signExtended(masked(offset, f.addressBits), f.addressBits))
+        if d >= -64 && d <= 64 && totalOff + d >= -64 && totalOff + d <= 64 {
+          totalOff = totalOff + d
+          base = inner
+          baseHops = baseHops + usize.ONE
+          continue
+        }
+      }
+    }
+    break
+  }
+  if !idiomBeforeHeader(f, graph, base, header) { return bad }
+  // Match `idx` as `counterVal + idxOff` (with optional `SExt`/`ZExt` for 32-bit counters).
+  let cBits = f.kindOf(counterVal).bits
+  let mut idxOff: i64 = 0
+  let mut needsNarrowNoWrap = false
+  let mut usedZExtOnSigned = false
+  let mut matchedIdx = false
+  if cBits == f.addressBits {
+    matchedIdx = matchConstAddSub(f, header, counterVal, idx, &mut idxOff)
+  } else if cBits == 32 {
+    // Allow optional outer `Add`/`Sub` in 64-bit around `SExt`/`ZExt` of 32-bit counter/add-sub.
+    let mut outerOff: i64 = 0
+    let mut extVal = idx
+    let iProd = f.producerOf(idx)
+    if iProd != usize.MAX && f.instruction(iProd).block == header {
+      let iOps = f.operandsOf(iProd)
+      match f.instruction(iProd).operation {
+        Operation.Binary {operation: Binary.Add} => {
+          if iOps.length == 2 && f.isBits(iOps[usize.ONE]) {
+            let s = u64.wrappingToI64(SsaFolding.signExtended(masked(f.constantOf(iOps[usize.ONE]).low, f.addressBits), f.addressBits))
+            if s >= -64 && s <= 64 { extVal = iOps[usize.ZERO] outerOff = s }
+          } else if iOps.length == 2 && f.isBits(iOps[usize.ZERO]) {
+            let s = u64.wrappingToI64(SsaFolding.signExtended(masked(f.constantOf(iOps[usize.ZERO]).low, f.addressBits), f.addressBits))
+            if s >= -64 && s <= 64 { extVal = iOps[usize.ONE] outerOff = s }
+          }
+        }
+        Operation.Binary {operation: Binary.Sub} => {
+          if iOps.length == 2 && f.isBits(iOps[usize.ONE]) {
+            let s = u64.wrappingToI64(SsaFolding.signExtended(masked(f.constantOf(iOps[usize.ONE]).low, f.addressBits), f.addressBits))
+            if s >= -64 && s <= 64 { extVal = iOps[usize.ZERO] outerOff = 0 - s }
+          }
+        }
+        _ => {}
+      }
+    }
+    let eProd = f.producerOf(extVal)
+    if eProd != usize.MAX && f.instruction(eProd).block == header {
+      match f.instruction(eProd).operation {
+        Operation.Cast {operation: Cast.SExt} => {
+          if isSigned {
+            let inner = f.operandsOf(eProd)[usize.ZERO]
+            if f.kindOf(inner).bits == 32 && matchConstAddSub(f, header, counterVal, inner, &mut idxOff) {
+              if idxOff != 0 { needsNarrowNoWrap = true }
+              matchedIdx = true
+            }
+          }
+        }
+        Operation.Cast {operation: Cast.ZExt} => {
+          let inner = f.operandsOf(eProd)[usize.ZERO]
+          if f.kindOf(inner).bits == 32 && matchConstAddSub(f, header, counterVal, inner, &mut idxOff) {
+            if idxOff != 0 { needsNarrowNoWrap = true }
+            if isSigned { usedZExtOnSigned = true }
+            matchedIdx = true
+          }
+        }
+        _ => {}
+      }
+    }
+    if matchedIdx { totalOff = totalOff + outerOff }
+  }
+  if !matchedIdx { return bad }
+  totalOff = totalOff + idxOff
+  if totalOff < -64 || totalOff > 64 { return bad }
+  return AffineByteAddr {
+    ok: true,
+    base: base,
+    offset: totalOff,
+    idxOff: idxOff,
+    needsNarrowNoWrap: needsNarrowNoWrap,
+    usedZExtOnSigned: usedZExtOnSigned,
+  }
+}
+
+fn stencilInvBound(f: &SsaFunction, val: u64) -> StencilRange {
+  let k = f.kindOf(val)
+  if !k.isInteger() || k.isVector() || k.bits > 64 { return stencilBadRange() }
+  if k.bits == 8 { return StencilRange {ok: true, lo: 0, hi: 255} }
+  let prod = f.producerOf(val)
+  if prod == usize.MAX { return stencilBadRange() }
+  match f.instruction(prod).operation {
+    Operation.Cast {operation: Cast.ZExt} => {
+      let src = f.operandsOf(prod)[usize.ZERO]
+      let sk = f.kindOf(src)
+      if sk.isInteger() && !sk.isVector() && sk.bits == 8 {
+        return StencilRange {ok: true, lo: 0, hi: 255}
+      }
+    }
+    Operation.Binary {operation: Binary.And} => {
+      let ops = f.operandsOf(prod)
+      if ops.length == 2 {
+        let mut mask: u64 = 0
+        let mut hasMask = false
+        if f.isBits(ops[usize.ONE]) { mask = masked(f.constantOf(ops[usize.ONE]).low, k.bits) hasMask = true }
+        else if f.isBits(ops[usize.ZERO]) { mask = masked(f.constantOf(ops[usize.ZERO]).low, k.bits) hasMask = true }
+        if hasMask && mask <= 255 {
+          return StencilRange {ok: true, lo: 0, hi: u64.wrappingToI64(mask)}
+        }
+      }
+    }
+    _ => {}
+  }
+  return stencilBadRange()
+}
+
+fn findStencilLoad(loads: &[StencilLoad], val: u64) -> usize {
+  let mut i = usize.ZERO
+  while i < loads.length {
+    if loads[i].resultVal == val { return i }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+fn analyzeStencilRange(
+  f: &SsaFunction,
+  graph: &SsaGraph,
+  header: usize,
+  loads: &[StencilLoad],
+  val: u64,
+  depth: usize,
+  nodes: &mut usize,
+) -> StencilRange {
+  if depth == usize.ZERO || nodes.* >= 48 { return stencilBadRange() }
+  let k = f.kindOf(val)
+  if !k.isInteger() || k.isVector() || k.bits > 64 { return stencilBadRange() }
+  if findStencilLoad(loads, val) != usize.MAX {
+    return StencilRange {ok: true, lo: 0, hi: 255}
+  }
+  if f.isBits(val) {
+    let raw = masked(f.constantOf(val).low, k.bits)
+    let s = u64.wrappingToI64(SsaFolding.signExtended(raw, k.bits))
+    if s >= -32768 && s <= 32767 { return StencilRange {ok: true, lo: s, hi: s} }
+    if raw <= 65535 {
+      let u = u64.wrappingToI64(raw)
+      return StencilRange {ok: true, lo: u, hi: u}
+    }
+    return stencilBadRange()
+  }
+  if idiomBeforeHeader(f, graph, val, header) {
+    return stencilInvBound(f, val)
+  }
+  let prod = f.producerOf(val)
+  if prod == usize.MAX || f.instruction(prod).block != header { return stencilBadRange() }
+  nodes.* = nodes.* + usize.ONE
+  let inst = f.instruction(prod)
+  let ops = f.operandsOf(prod)
+  match inst.operation {
+    Operation.Cast {operation: Cast.ZExt} => {
+      if ops.length != usize.ONE { return stencilBadRange() }
+      let r = analyzeStencilRange(f, graph, header, loads, ops[usize.ZERO], depth - usize.ONE, &mut nodes.*)
+      if r.ok && r.lo >= 0 && r.hi <= 65535 { return r }
+      return stencilBadRange()
+    }
+    Operation.Cast {operation: Cast.SExt} => {
+      if ops.length != usize.ONE { return stencilBadRange() }
+      let sk = f.kindOf(ops[usize.ZERO])
+      if sk.bits < 16 { return stencilBadRange() }
+      let r = analyzeStencilRange(f, graph, header, loads, ops[usize.ZERO], depth - usize.ONE, &mut nodes.*)
+      if r.ok && r.lo >= -32768 && r.hi <= 32767 { return r }
+      return stencilBadRange()
+    }
+    Operation.Cast {operation: Cast.Trunc} => {
+      if ops.length != usize.ONE || k.bits != 8 { return stencilBadRange() }
+      let r = analyzeStencilRange(f, graph, header, loads, ops[usize.ZERO], depth - usize.ONE, &mut nodes.*)
+      if r.ok { return StencilRange {ok: true, lo: 0, hi: 255} }
+      return stencilBadRange()
+    }
+    Operation.Binary {operation} => {
+      if ops.length != 2 { return stencilBadRange() }
+      if operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr {
+        if k.bits < 16 || !f.isBits(ops[usize.ONE]) { return stencilBadRange() }
+        let amt = masked(f.constantOf(ops[usize.ONE]).low, k.bits)
+        if amt >= 16 { return stencilBadRange() }
+        let a = analyzeStencilRange(f, graph, header, loads, ops[usize.ZERO], depth - usize.ONE, &mut nodes.*)
+        if !a.ok { return stencilBadRange() }
+        if operation == Binary.Shl {
+          if amt >= 15 { return stencilBadRange() }
+          let rLo = shlI64(a.lo, amt)
+          let rHi = shlI64(a.hi, amt)
+          if stencilFits16(rLo, rHi) { return StencilRange {ok: true, lo: rLo, hi: rHi} }
+          return stencilBadRange()
+        }
+        if operation == Binary.LShr {
+          if a.lo >= 0 && a.hi <= 65535 {
+            return StencilRange {ok: true, lo: asrI64(a.lo, amt), hi: asrI64(a.hi, amt)}
+          }
+          return stencilBadRange()
+        }
+        // Binary.AShr: exact as `LShr` when proven non-negative in `[0, 65535]`, or `AShr` when in `[-32768, 32767]`.
+        if a.lo >= 0 && a.hi <= 65535 {
+          return StencilRange {ok: true, lo: asrI64(a.lo, amt), hi: asrI64(a.hi, amt)}
+        }
+        if a.lo >= -32768 && a.hi <= 32767 {
+          return StencilRange {ok: true, lo: asrI64(a.lo, amt), hi: asrI64(a.hi, amt)}
+        }
+        return stencilBadRange()
+      }
+      let a = analyzeStencilRange(f, graph, header, loads, ops[usize.ZERO], depth - usize.ONE, &mut nodes.*)
+      if !a.ok { return stencilBadRange() }
+      let b = analyzeStencilRange(f, graph, header, loads, ops[usize.ONE], depth - usize.ONE, &mut nodes.*)
+      if !b.ok { return stencilBadRange() }
+      if operation == Binary.Add {
+        if k.bits < 16 { return stencilBadRange() }
+        let rLo = a.lo + b.lo
+        let rHi = a.hi + b.hi
+        if stencilFits16(rLo, rHi) { return StencilRange {ok: true, lo: rLo, hi: rHi} }
+        return stencilBadRange()
+      }
+      if operation == Binary.Sub {
+        if k.bits < 16 { return stencilBadRange() }
+        let rLo = a.lo - b.hi
+        let rHi = a.hi - b.lo
+        if stencilFits16(rLo, rHi) { return StencilRange {ok: true, lo: rLo, hi: rHi} }
+        return stencilBadRange()
+      }
+      if operation == Binary.Mul {
+        if k.bits < 16 { return stencilBadRange() }
+        let p0 = a.lo * b.lo
+        let p1 = a.lo * b.hi
+        let p2 = a.hi * b.lo
+        let p3 = a.hi * b.hi
+        let mut rLo = p0
+        let mut rHi = p0
+        if p1 < rLo { rLo = p1 }
+        if p1 > rHi { rHi = p1 }
+        if p2 < rLo { rLo = p2 }
+        if p2 > rHi { rHi = p2 }
+        if p3 < rLo { rLo = p3 }
+        if p3 > rHi { rHi = p3 }
+        if stencilFits16(rLo, rHi) { return StencilRange {ok: true, lo: rLo, hi: rHi} }
+        return stencilBadRange()
+      }
+      if operation == Binary.And {
+        if a.lo >= 0 && a.hi <= 65535 && b.lo >= 0 && b.hi <= 65535 {
+          let rHi = if a.hi < b.hi { a.hi } else { b.hi }
+          return StencilRange {ok: true, lo: 0, hi: rHi}
+        }
+        if b.lo == b.hi && b.lo >= 0 && b.lo <= 65535 {
+          return StencilRange {ok: true, lo: 0, hi: b.lo}
+        }
+        if a.lo == a.hi && a.lo >= 0 && a.lo <= 65535 {
+          return StencilRange {ok: true, lo: 0, hi: a.lo}
+        }
+        return stencilBadRange()
+      }
+      if operation == Binary.Or || operation == Binary.Xor {
+        if a.lo >= 0 && a.hi <= 65535 && b.lo >= 0 && b.hi <= 65535 {
+          let combined = u64.wrappingToI64(u64.bitOr(i64.wrappingToU64(a.hi), i64.wrappingToU64(b.hi)))
+          return StencilRange {ok: true, lo: 0, hi: bitMaskCovering(combined)}
+        }
+        return stencilBadRange()
+      }
+      return stencilBadRange()
+    }
+    _ => { return stencilBadRange() }
+  }
+}
+
+effect fn emitStencilSplat(
+  f: &mut SsaFunction,
+  vPre: usize,
+  splats: &mut List<StencilSplat>,
+  scalarVal: u64,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let n = List<StencilSplat>.length(&splats.*)
+  let mut i = usize.ZERO
+  while i < n {
+    let sp = List<StencilSplat>.get(&splats.*, i)
+    if sp.scalarVal == scalarVal { return sp.vecVal }
+    i = i + usize.ONE
+  }
+  let v8i16 = Kind.vector(Kind.integer(16), 8)
+  let i16Kind = Kind.integer(16)
+  let mut laneScalar = none()
+  if f.isBits(scalarVal) {
+    let bits = masked(f.constantOf(scalarVal).low, 16)
+    laneScalar = run f.integer(16, bits)
+  } else {
+    let sk = f.kindOf(scalarVal)
+    if sk.bits == 16 {
+      laneScalar = scalarVal
+    } else if sk.bits < 16 {
+      let p = List<usize>.length(&f.block(vPre).instructions)
+      laneScalar = run f.insertInstruction(vPre, p, Operation.Cast {operation: Cast.ZExt}, i16Kind, &[scalarVal], place)
+    } else {
+      let p = List<usize>.length(&f.block(vPre).instructions)
+      laneScalar = run f.insertInstruction(vPre, p, Operation.Cast {operation: Cast.Trunc}, i16Kind, &[scalarVal], place)
+    }
+  }
+  let pSplat = List<usize>.length(&f.block(vPre).instructions)
+  let vecVal = run f.insertInstruction(vPre, pSplat, Operation.Splat {count: 8}, v8i16, &[laneScalar], place)
+  run List<StencilSplat>.append(&mut splats.*, StencilSplat {scalarVal: scalarVal, vecVal: vecVal})
+  return vecVal
+}
+
+effect fn emitStencilVecExpr(
+  f: &mut SsaFunction,
+  graph: &SsaGraph,
+  header: usize,
+  vPre: usize,
+  vecLoop: usize,
+  loads: &[StencilLoad],
+  laneLoadVecs: &[u64],
+  splats: &mut List<StencilSplat>,
+  memo: &mut List<StencilMemo>,
+  val: u64,
+  place: u64,
+) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let mLen = List<StencilMemo>.length(&memo.*)
+  let mut mi = usize.ZERO
+  while mi < mLen {
+    let me = List<StencilMemo>.get(&memo.*, mi)
+    if me.scalarVal == val { return me.vecVal }
+    mi = mi + usize.ONE
+  }
+  let li = findStencilLoad(loads, val)
+  if li != usize.MAX { return laneLoadVecs[li] }
+  if f.isBits(val) || idiomBeforeHeader(&f.*, graph, val, header) {
+    return run emitStencilSplat(&mut f.*, vPre, &mut splats.*, val, place)
+  }
+  let v8i16 = Kind.vector(Kind.integer(16), 8)
+  let prod = f.producerOf(val)
+  let op = f.instruction(prod).operation
+  let opsSlice = f.operandsOf(prod)
+  let op0 = opsSlice[usize.ZERO]
+  let op1 = if opsSlice.length >= 2 { opsSlice[usize.ONE] } else { none() }
+  let mut res = none()
+  match op {
+    Operation.Cast {operation: Cast.ZExt} => {
+      res = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, laneLoadVecs, &mut splats.*, &mut memo.*, op0, place)
+    }
+    Operation.Cast {operation: Cast.SExt} => {
+      res = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, laneLoadVecs, &mut splats.*, &mut memo.*, op0, place)
+    }
+    Operation.Cast {operation: Cast.Trunc} => {
+      let inner = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, laneLoadVecs, &mut splats.*, &mut memo.*, op0, place)
+      let c255 = run f.integer(16, 255)
+      let v255 = run emitStencilSplat(&mut f.*, vPre, &mut splats.*, c255, place)
+      let pos = List<usize>.length(&f.block(vecLoop).instructions)
+      res = run f.insertInstruction(vecLoop, pos, Operation.Binary {operation: Binary.And}, v8i16, &[inner, v255], place)
+    }
+    Operation.Binary {operation} => {
+      if operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr {
+        let vL = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, laneLoadVecs, &mut splats.*, &mut memo.*, op0, place)
+        let amt = masked(f.constantOf(op1).low, f.kindOf(op1).bits)
+        let vAmt = run f.constant(v8i16, amt)
+        let mut emitOp = operation
+        if operation == Binary.AShr {
+          let mut tmpNodes = usize.ZERO
+          let ar = analyzeStencilRange(&f.*, graph, header, loads, op0, 24, &mut tmpNodes)
+          if ar.ok && ar.lo >= 0 && ar.hi <= 65535 { emitOp = Binary.LShr }
+        }
+        let pos = List<usize>.length(&f.block(vecLoop).instructions)
+        res = run f.insertInstruction(vecLoop, pos, Operation.Binary {operation: emitOp}, v8i16, &[vL, vAmt], place)
+      } else {
+        let vL = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, laneLoadVecs, &mut splats.*, &mut memo.*, op0, place)
+        let vR = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, laneLoadVecs, &mut splats.*, &mut memo.*, op1, place)
+        let pos = List<usize>.length(&f.block(vecLoop).instructions)
+        res = run f.insertInstruction(vecLoop, pos, Operation.Binary {operation: operation}, v8i16, &[vL, vR], place)
+      }
+    }
+    _ => {}
+  }
+  run List<StencilMemo>.append(&mut memo.*, StencilMemo {scalarVal: val, vecVal: res})
+  return res
+}
+
+effect fn emitStencilLane(
+  f: &mut SsaFunction,
+  graph: &SsaGraph,
+  header: usize,
+  vPre: usize,
+  vecLoop: usize,
+  loads: &[StencilLoad],
+  groups: &[StencilBaseGroup],
+  dstLoopAddr: u64,
+  rootExprVal: u64,
+  laneOff: u64,
+  splats: &mut List<StencilSplat>,
+  place: u64,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let v8i8 = Kind.vector(Kind.integer(8), 8)
+  let v8i16 = Kind.vector(Kind.integer(16), 8)
+  let mut laneLoadVecs = run List<u64>.makeWithCapacity(loads.length)
+  let mut li = usize.ZERO
+  while li < loads.length {
+    let ld = loads[li]
+    let grpAddr = groups[ld.groupIdx].loopAddr
+    let pLd = List<usize>.length(&f.block(vecLoop).instructions)
+    let v8 = run f.insertInstruction(vecLoop, pLd, Operation.Load {offset: ld.relOff + laneOff, alignment: usize.ONE, isVolatile: false}, v8i8, &[grpAddr], place)
+    let v16 = run f.insertInstruction(vecLoop, pLd + usize.ONE, Operation.Cast {operation: Cast.ZExt}, v8i16, &[v8], place)
+    run List<u64>.append(&mut laneLoadVecs, v16)
+    li = li + usize.ONE
+  }
+  let mut memo = List<StencilMemo>.make()
+  let vRes16 = run emitStencilVecExpr(&mut f.*, graph, header, vPre, vecLoop, loads, List<u64>.asSlice(&laneLoadVecs), &mut splats.*, &mut memo, rootExprVal, place)
+  let pEnd = List<usize>.length(&f.block(vecLoop).instructions)
+  let vRes8 = run f.insertInstruction(vecLoop, pEnd, Operation.Cast {operation: Cast.Trunc}, v8i8, &[vRes16], place)
+  drop run f.insertInstruction(vecLoop, pEnd + usize.ONE, Operation.Store {offset: laneOff, alignment: usize.ONE, isVolatile: false}, Kind.unit(), &[vRes8, dstLoopAddr], place)
+  return ()
+}
+
+/// Vectorizes tight rotated single-block contiguous `u8` elementwise / stencil loops
+/// (`for (i = init; i < limit; i++) dst[i + dOff] = (uint8_t)expr(src_k[i + off_k])`) whose
+/// arithmetic is statically proven to fit without overflow in `u16`/`i16` into a native
+/// `v8i8`/`v8i16` SIMD loop (2x unrolled = 16 bytes/iter when compact, else 8 bytes/iter)
+/// guarded by a runtime pointer non-overlap check, keeping the original scalar loop as the
+/// aliased fallback and tail epilogue.
+pub effect fn vectorizeByteStencils(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut skipHeader = List<bool>.make()
+  let mut loopsDone = usize.ZERO
+  let mut changed = false
+  let addrBits = function.addressBits
+  let wordKind = Kind.integer(addrBits)
+  let addrKind = function.addressKind()
+  while loopsDone < 6 {
+    while List<bool>.length(&skipHeader) < function.blockCount() {
+      run List<bool>.append(&mut skipHeader, false)
+    }
+    let graph = run SsaGraph.of(&function.*)
+    let uses = run function.useCounts()
+    let order = graph.reversePostorder()
+    let mut didOne = false
+    let mut oi = order.length
+    while oi > usize.ZERO && !didOne {
+      oi = oi - usize.ONE
+      let header = order[oi]
+      if header == usize.ZERO || List<bool>.get(&skipHeader, header) { continue }
+      let head = function.block(header)
+      if head.exit != Exit.Branch || List<u64>.length(&head.parameters) != usize.ONE { continue }
+      let before = graph.predecessorsOf(header)
+      if before.length != 2 || before[usize.ZERO] == before[usize.ONE] { continue }
+      if !graph.reaches(before[usize.ZERO]) || !graph.reaches(before[usize.ONE]) { continue }
+      let mut entry = usize.MAX
+      if before[usize.ZERO] == header { entry = before[usize.ONE] }
+      else if before[usize.ONE] == header { entry = before[usize.ZERO] }
+      else { continue }
+      if graph.dominates(header, entry) { continue }
+      if idiomCountEdgesTo(&function.*, entry, header) != usize.ONE || idiomCountEdgesTo(&function.*, header, header) != usize.ONE { continue }
+      let hEdges = List<Edge>.asSlice(&head.edges)
+      let arm = if hEdges[usize.ZERO].block == header { usize.ZERO } else { usize.ONE }
+      if hEdges[arm].block != header || hEdges[usize.ONE - arm].block == header { continue }
+      let exit = hEdges[usize.ONE - arm].block
+      let test = function.producerOf(head.value)
+      if test == usize.MAX || function.instruction(test).block != header { continue }
+      if List<usize>.get(&uses, u64.toUsize(head.value)) != usize.ONE { continue }
+      let predicate = match function.instruction(test).operation {
+        Operation.Compare {predicate: found} => found
+        _ => { continue }
+      }
+      let tOps = function.operandsOf(test)
+      if tOps.length != 2 { continue }
+      let counterVal = List<u64>.get(&head.parameters, usize.ZERO)
+      let cKind = function.kindOf(counterVal)
+      if !cKind.isInteger() || cKind.isVector() || (cKind.bits != 32 && cKind.bits != addrBits) { continue }
+      let backArg = List<u64>.get(&hEdges[arm].arguments, usize.ZERO)
+      let startEdge = function.block(entry).edgeTo(header)
+      let initVal = List<u64>.get(&List<Edge>.asSlice(&function.block(entry).edges)[startEdge].arguments, usize.ZERO)
+      if !idiomBeforeHeader(&function.*, &graph, initVal, header) { continue }
+      // Verify `backArg == counterVal + 1` and `test` checks `backArg < limitVal`.
+      let bProd = function.producerOf(backArg)
+      if bProd == usize.MAX || function.instruction(bProd).block != header { continue }
+      if let Operation.Binary {operation: Binary.Add} = function.instruction(bProd).operation {} else { continue }
+      let sOps = function.operandsOf(bProd)
+      if sOps.length != 2 { continue }
+      let isUnit = (sOps[usize.ZERO] == counterVal && function.isBits(sOps[usize.ONE]) && masked(function.constantOf(sOps[usize.ONE]).low, cKind.bits) == 1)
+        || (sOps[usize.ONE] == counterVal && function.isBits(sOps[usize.ZERO]) && masked(function.constantOf(sOps[usize.ZERO]).low, cKind.bits) == 1)
+      if !isUnit { continue }
+      let mut limitVal = none()
+      let mut isSigned = false
+      let mut side = usize.ZERO
+      while side < 2 && limitVal == none() {
+        let candNext = tOps[side]
+        let candLim = tOps[usize.ONE - side]
+        if candNext == backArg && idiomBeforeHeader(&function.*, &graph, candLim, header) {
+          let mut expectArm = usize.MAX
+          let mut signedPred = false
+          if side == usize.ZERO {
+            if predicate == Predicate.Ult { expectArm = usize.ZERO }
+            else if predicate == Predicate.Uge { expectArm = usize.ONE }
+            else if predicate == Predicate.Slt { expectArm = usize.ZERO signedPred = true }
+            else if predicate == Predicate.Sge { expectArm = usize.ONE signedPred = true }
+          } else {
+            if predicate == Predicate.Ugt { expectArm = usize.ZERO }
+            else if predicate == Predicate.Ule { expectArm = usize.ONE }
+            else if predicate == Predicate.Sgt { expectArm = usize.ZERO signedPred = true }
+            else if predicate == Predicate.Sle { expectArm = usize.ONE signedPred = true }
+          }
+          if expectArm == arm {
+            limitVal = candLim
+            isSigned = signedPred
+          }
+        }
+        side = side + usize.ONE
+      }
+      if limitVal == none() { continue }
+      // Scan body: require pure ops + 1..8 non-volatile `i8` loads + exactly 1 non-volatile `i8` store.
+      let rawInsts = List<usize>.asSlice(&head.instructions)
+      let mut loads = List<StencilLoad>.make()
+      let mut storeId = usize.MAX
+      let mut storeVal = none()
+      let mut dstAddr = AffineByteAddr {ok: false, base: none(), offset: 0, idxOff: 0, needsNarrowNoWrap: false, usedZExtOnSigned: false}
+      let mut anyNarrowNoWrap = false
+      let mut anyZExtOnSigned = false
+      let mut minIdxOff: i64 = 0
+      let mut maxIdxOff: i64 = 0
+      let mut okBody = true
+      let mut bi = usize.ZERO
+      while bi < rawInsts.length {
+        let id = rawInsts[bi]
+        bi = bi + usize.ONE
+        let inst = function.instruction(id)
+        if inst.removed { continue }
+        match inst.operation {
+          Operation.Load {offset, isVolatile, ..} => {
+            if isVolatile || !inst.kind.isInteger() || inst.kind.isVector() || inst.kind.bits != 8 || List<StencilLoad>.length(&loads) >= 8 {
+              okBody = false
+              break
+            }
+            let addr = function.operandsOf(id)[usize.ZERO]
+            let matched = matchAffineByteAddr(&function.*, &graph, header, counterVal, isSigned, addr, offset)
+            if !matched.ok { okBody = false break }
+            if matched.needsNarrowNoWrap {
+              anyNarrowNoWrap = true
+              if matched.idxOff < minIdxOff { minIdxOff = matched.idxOff }
+              if matched.idxOff > maxIdxOff { maxIdxOff = matched.idxOff }
+            }
+            if matched.usedZExtOnSigned { anyZExtOnSigned = true }
+            run List<StencilLoad>.append(&mut loads, StencilLoad {
+              instId: id,
+              resultVal: inst.result,
+              base: matched.base,
+              offset: matched.offset,
+              groupIdx: usize.MAX,
+              relOff: 0,
+            })
+          }
+          Operation.Store {offset, isVolatile, ..} => {
+            if isVolatile || storeId != usize.MAX { okBody = false break }
+            let ops = function.operandsOf(id)
+            if ops.length != 2 { okBody = false break }
+            let sv = ops[usize.ZERO]
+            let sk = function.kindOf(sv)
+            if !sk.isInteger() || sk.isVector() || sk.bits != 8 { okBody = false break }
+            let matched = matchAffineByteAddr(&function.*, &graph, header, counterVal, isSigned, ops[usize.ONE], offset)
+            if !matched.ok { okBody = false break }
+            if matched.needsNarrowNoWrap {
+              anyNarrowNoWrap = true
+              if matched.idxOff < minIdxOff { minIdxOff = matched.idxOff }
+              if matched.idxOff > maxIdxOff { maxIdxOff = matched.idxOff }
+            }
+            if matched.usedZExtOnSigned { anyZExtOnSigned = true }
+            storeId = id
+            storeVal = sv
+            dstAddr = matched
+          }
+          _ => {
+            if !inst.operation.isPure() || inst.kind.isVector() { okBody = false break }
+          }
+        }
+      }
+      let loadCount = List<StencilLoad>.length(&loads)
+      if !okBody || storeId == usize.MAX || loadCount == usize.ZERO { continue }
+      if !(run idiomNoOutsideUses(&function.*, header)) { continue }
+      // Check exit edge args are all loop-invariant or `backArg`.
+      let exitArgsSlice = List<u64>.asSlice(&hEdges[usize.ONE - arm].arguments)
+      let mut exitOk = true
+      let mut ei = usize.ZERO
+      while ei < exitArgsSlice.length {
+        let ea = exitArgsSlice[ei]
+        if ea != backArg && !idiomBeforeHeader(&function.*, &graph, ea, header) {
+          exitOk = false
+          break
+        }
+        ei = ei + usize.ONE
+      }
+      if !exitOk { continue }
+      // Identify root expression feeding `storeVal` and prove exact `u16`/`i16` range.
+      let mut rootExprVal = storeVal
+      let svProd = function.producerOf(storeVal)
+      if svProd != usize.MAX && function.instruction(svProd).block == header {
+        if let Operation.Cast {operation: Cast.Trunc} = function.instruction(svProd).operation {
+          rootExprVal = function.operandsOf(svProd)[usize.ZERO]
+        }
+      }
+      // Require at least one real computation (a plain byte copy `dst[i] = src[i]` belongs to `CopyCounted`).
+      if findStencilLoad(List<StencilLoad>.asSlice(&loads), rootExprVal) != usize.MAX { continue }
+      let mut nodeCount = usize.ZERO
+      let rootRange = analyzeStencilRange(&function.*, &graph, header, List<StencilLoad>.asSlice(&loads), rootExprVal, 24, &mut nodeCount)
+      if !rootRange.ok { continue }
+      // Group loads by distinct `base` pointer so `row[x-2..x+2]` shares 1 alias guard and 1 loop address.
+      let mut groups = List<StencilBaseGroup>.make()
+      let mut li = usize.ZERO
+      while li < loadCount {
+        let ld = List<StencilLoad>.get(&loads, li)
+        let mut foundG = usize.MAX
+        let gCount = List<StencilBaseGroup>.length(&groups)
+        let mut gi = usize.ZERO
+        while gi < gCount {
+          if List<StencilBaseGroup>.get(&groups, gi).base == ld.base {
+            foundG = gi
+            break
+          }
+          gi = gi + usize.ONE
+        }
+        if foundG == usize.MAX {
+          foundG = gCount
+          run List<StencilBaseGroup>.append(&mut groups, StencilBaseGroup {
+            base: ld.base,
+            minOff: ld.offset,
+            maxOff: ld.offset,
+            adjBase: none(),
+            loopAddr: none(),
+          })
+        } else {
+          let mut grp = List<StencilBaseGroup>.get(&groups, foundG)
+          if ld.offset < grp.minOff { grp.minOff = ld.offset }
+          if ld.offset > grp.maxOff { grp.maxOff = ld.offset }
+          List<StencilBaseGroup>.set(&mut groups, foundG, grp)
+        }
+        let mut updLd = ld
+        updLd.groupIdx = foundG
+        List<StencilLoad>.set(&mut loads, li, updLd)
+        li = li + usize.ONE
+      }
+      // Compute non-negative relative offsets within each group and verify max offset fits `ldur` (`<= 240`).
+      let mut offOk = true
+      li = usize.ZERO
+      while li < loadCount {
+        let mut ld = List<StencilLoad>.get(&loads, li)
+        let grp = List<StencilBaseGroup>.get(&groups, ld.groupIdx)
+        let rel = ld.offset - grp.minOff
+        if rel < 0 || rel > 224 { offOk = false break }
+        ld.relOff = i64.wrappingToU64(rel)
+        List<StencilLoad>.set(&mut loads, li, ld)
+        li = li + usize.ONE
+      }
+      if !offOk { continue }
+      // Snapshot exit args and metadata before mutating `function`.
+      let place = head.place
+      let mut origExitArgs = run List<u64>.makeWithCapacity(exitArgsSlice.length)
+      run List<u64>.appendSlice(&mut origExitArgs, exitArgsSlice)
+      let vecStep: u64 = if loadCount <= 6 && nodeCount <= 28 { 16 } else { 8 }
+      let ltPredOrig = if isSigned { Predicate.Slt } else { Predicate.Ult }
+      let ltPred64 = if isSigned { Predicate.Slt } else { Predicate.Ult }
+      let lePred64 = if isSigned { Predicate.Sle } else { Predicate.Ule }
+      // Create `vPre -> { vecLoop, header }`, `vecLoop -> { vecLoop, vPost }`, `vPost -> { header, exit }`.
+      let vPre = run function.addJumpBlock(header, &[], place)
+      let vecLoop = run function.addJumpBlock(exit, &[], place)
+      let vPost = run function.addJumpBlock(exit, &[], place)
+      run function.setEdge(entry, startEdge, vPre, &[])
+      // Populate `vPre`: widen bounds, trip-count check, narrow wrap check, and runtime alias guards.
+      let mut init64 = initVal
+      let mut limit64 = limitVal
+      if cKind.bits < addrBits {
+        let extOp = if isSigned { Cast.SExt } else { Cast.ZExt }
+        let p0 = List<usize>.length(&function.block(vPre).instructions)
+        init64 = run function.insertInstruction(vPre, p0, Operation.Cast {operation: extOp}, wordKind, &[initVal], place)
+        limit64 = run function.insertInstruction(vPre, p0 + usize.ONE, Operation.Cast {operation: extOp}, wordKind, &[limitVal], place)
+      }
+      let cStep = run function.constant(wordKind, vecStep)
+      let cMaxRem = run function.constant(wordKind, 0x3FFFFFFFFFFFFFFF)
+      let pChk = List<usize>.length(&function.block(vPre).instructions)
+      let okLt = run function.insertInstruction(vPre, pChk, Operation.Compare {predicate: ltPredOrig}, Kind.flag(), &[initVal, limitVal], place)
+      let rem64 = run function.insertInstruction(vPre, pChk + usize.ONE, Operation.Binary {operation: Binary.Sub}, wordKind, &[limit64, init64], place)
+      let okLen = run function.insertInstruction(vPre, pChk + 2, Operation.Compare {predicate: Predicate.Uge}, Kind.flag(), &[rem64, cStep], place)
+      let okCap = run function.insertInstruction(vPre, pChk + 3, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[rem64, cMaxRem], place)
+      let g0 = run function.insertInstruction(vPre, pChk + 4, Operation.Binary {operation: Binary.And}, Kind.flag(), &[okLt, okLen], place)
+      let mut enterVec = run function.insertInstruction(vPre, pChk + 5, Operation.Binary {operation: Binary.And}, Kind.flag(), &[g0, okCap], place)
+      if cKind.bits == 32 && anyZExtOnSigned {
+        let zero32 = run function.constant(cKind, 0)
+        let pZ = List<usize>.length(&function.block(vPre).instructions)
+        let okNn = run function.insertInstruction(vPre, pZ, Operation.Compare {predicate: Predicate.Sge}, Kind.flag(), &[initVal, zero32], place)
+        enterVec = run function.insertInstruction(vPre, pZ + usize.ONE, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, okNn], place)
+      }
+      if cKind.bits == 32 && anyNarrowNoWrap {
+        if isSigned {
+          if minIdxOff < 0 {
+            let minAllow = run function.constant(wordKind, i64.wrappingToU64(-2147483648 - minIdxOff))
+            let pW = List<usize>.length(&function.block(vPre).instructions)
+            let okLo = run function.insertInstruction(vPre, pW, Operation.Compare {predicate: Predicate.Sge}, Kind.flag(), &[init64, minAllow], place)
+            enterVec = run function.insertInstruction(vPre, pW + usize.ONE, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, okLo], place)
+          }
+          if maxIdxOff > 0 {
+            let maxAllow = run function.constant(wordKind, i64.wrappingToU64(2147483648 - maxIdxOff))
+            let pW = List<usize>.length(&function.block(vPre).instructions)
+            let okHi = run function.insertInstruction(vPre, pW, Operation.Compare {predicate: Predicate.Sle}, Kind.flag(), &[limit64, maxAllow], place)
+            enterVec = run function.insertInstruction(vPre, pW + usize.ONE, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, okHi], place)
+          }
+        } else {
+          if minIdxOff < 0 {
+            let minAllow = run function.constant(wordKind, i64.wrappingToU64(0 - minIdxOff))
+            let pW = List<usize>.length(&function.block(vPre).instructions)
+            let okLo = run function.insertInstruction(vPre, pW, Operation.Compare {predicate: Predicate.Uge}, Kind.flag(), &[init64, minAllow], place)
+            enterVec = run function.insertInstruction(vPre, pW + usize.ONE, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, okLo], place)
+          }
+          if maxIdxOff > 0 {
+            let maxAllow = run function.constant(wordKind, i64.wrappingToU64(4294967296 - maxIdxOff))
+            let pW = List<usize>.length(&function.block(vPre).instructions)
+            let okHi = run function.insertInstruction(vPre, pW, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[limit64, maxAllow], place)
+            enterVec = run function.insertInstruction(vPre, pW + usize.ONE, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, okHi], place)
+          }
+        }
+      }
+      // Destination byte interval `[dstStart, dstEnd)` for runtime alias check.
+      let pDstI = List<usize>.length(&function.block(vPre).instructions)
+      let dstPtrInt = run function.insertInstruction(vPre, pDstI, Operation.Cast {operation: Cast.PtrToInt}, wordKind, &[dstAddr.base], place)
+      let mut dstStart = run function.insertInstruction(vPre, pDstI + usize.ONE, Operation.Binary {operation: Binary.Add}, wordKind, &[dstPtrInt, init64], place)
+      let mut dstEnd = run function.insertInstruction(vPre, pDstI + 2, Operation.Binary {operation: Binary.Add}, wordKind, &[dstPtrInt, limit64], place)
+      if dstAddr.offset != 0 {
+        let dOffC = run function.constant(wordKind, i64.wrappingToU64(dstAddr.offset))
+        let pDo = List<usize>.length(&function.block(vPre).instructions)
+        dstStart = run function.insertInstruction(vPre, pDo, Operation.Binary {operation: Binary.Add}, wordKind, &[dstStart, dOffC], place)
+        dstEnd = run function.insertInstruction(vPre, pDo + usize.ONE, Operation.Binary {operation: Binary.Add}, wordKind, &[dstEnd, dOffC], place)
+      }
+      let pDnw = List<usize>.length(&function.block(vPre).instructions)
+      let dstNoWrap = run function.insertInstruction(vPre, pDnw, Operation.Compare {predicate: Predicate.Ult}, Kind.flag(), &[dstStart, dstEnd], place)
+      enterVec = run function.insertInstruction(vPre, pDnw + usize.ONE, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, dstNoWrap], place)
+      // Check non-overlap against each distinct source base group `[srcStart, srcEnd)` and hoist `adjBase`.
+      let gCount = List<StencilBaseGroup>.length(&groups)
+      let mut gi = usize.ZERO
+      while gi < gCount {
+        let mut grp = List<StencilBaseGroup>.get(&groups, gi)
+        let pSi = List<usize>.length(&function.block(vPre).instructions)
+        let srcPtrInt = run function.insertInstruction(vPre, pSi, Operation.Cast {operation: Cast.PtrToInt}, wordKind, &[grp.base], place)
+        let mut srcStart = run function.insertInstruction(vPre, pSi + usize.ONE, Operation.Binary {operation: Binary.Add}, wordKind, &[srcPtrInt, init64], place)
+        let mut srcEnd = run function.insertInstruction(vPre, pSi + 2, Operation.Binary {operation: Binary.Add}, wordKind, &[srcPtrInt, limit64], place)
+        if grp.minOff != 0 {
+          let minC = run function.constant(wordKind, i64.wrappingToU64(grp.minOff))
+          let pMn = List<usize>.length(&function.block(vPre).instructions)
+          srcStart = run function.insertInstruction(vPre, pMn, Operation.Binary {operation: Binary.Add}, wordKind, &[srcStart, minC], place)
+        }
+        if grp.maxOff != 0 {
+          let maxC = run function.constant(wordKind, i64.wrappingToU64(grp.maxOff))
+          let pMx = List<usize>.length(&function.block(vPre).instructions)
+          srcEnd = run function.insertInstruction(vPre, pMx, Operation.Binary {operation: Binary.Add}, wordKind, &[srcEnd, maxC], place)
+        }
+        let pAl = List<usize>.length(&function.block(vPre).instructions)
+        let srcNoWrap = run function.insertInstruction(vPre, pAl, Operation.Compare {predicate: Predicate.Ult}, Kind.flag(), &[srcStart, srcEnd], place)
+        let disj1 = run function.insertInstruction(vPre, pAl + usize.ONE, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[dstEnd, srcStart], place)
+        let disj2 = run function.insertInstruction(vPre, pAl + 2, Operation.Compare {predicate: Predicate.Ule}, Kind.flag(), &[srcEnd, dstStart], place)
+        let disj = run function.insertInstruction(vPre, pAl + 3, Operation.Binary {operation: Binary.Or}, Kind.flag(), &[disj1, disj2], place)
+        let okG = run function.insertInstruction(vPre, pAl + 4, Operation.Binary {operation: Binary.And}, Kind.flag(), &[srcNoWrap, disj], place)
+        enterVec = run function.insertInstruction(vPre, pAl + 5, Operation.Binary {operation: Binary.And}, Kind.flag(), &[enterVec, okG], place)
+        if grp.minOff == 0 {
+          grp.adjBase = grp.base
+        } else {
+          let pAdj = List<usize>.length(&function.block(vPre).instructions)
+          grp.adjBase = run function.insertInstruction(vPre, pAdj, Operation.Offset {offset: i64.wrappingToU64(grp.minOff)}, addrKind, &[grp.base], place)
+        }
+        List<StencilBaseGroup>.set(&mut groups, gi, grp)
+        gi = gi + usize.ONE
+      }
+      let mut adjDstBase = dstAddr.base
+      if dstAddr.offset != 0 {
+        let pAdjD = List<usize>.length(&function.block(vPre).instructions)
+        adjDstBase = run function.insertInstruction(vPre, pAdjD, Operation.Offset {offset: i64.wrappingToU64(dstAddr.offset)}, addrKind, &[dstAddr.base], place)
+      }
+      let pVe = List<usize>.length(&function.block(vPre).instructions)
+      let vecEnd = run function.insertInstruction(vPre, pVe, Operation.Binary {operation: Binary.Sub}, wordKind, &[limit64, cStep], place)
+      // Populate `vecLoop`: 1 scalar index param `iIn`, shared per-group addresses, 1 or 2 `v8i16` lanes.
+      let iIn = run function.addParameter(vecLoop, wordKind)
+      gi = usize.ZERO
+      while gi < gCount {
+        let mut grp = List<StencilBaseGroup>.get(&groups, gi)
+        let pLa = List<usize>.length(&function.block(vecLoop).instructions)
+        grp.loopAddr = run function.insertInstruction(vecLoop, pLa, Operation.Index, addrKind, &[grp.adjBase, iIn], place)
+        List<StencilBaseGroup>.set(&mut groups, gi, grp)
+        gi = gi + usize.ONE
+      }
+      let pDa = List<usize>.length(&function.block(vecLoop).instructions)
+      let dstLoopAddr = run function.insertInstruction(vecLoop, pDa, Operation.Index, addrKind, &[adjDstBase, iIn], place)
+      let mut splats = List<StencilSplat>.make()
+      run emitStencilLane(&mut function.*, &graph, header, vPre, vecLoop, List<StencilLoad>.asSlice(&loads), List<StencilBaseGroup>.asSlice(&groups), dstLoopAddr, rootExprVal, 0, &mut splats, place)
+      if vecStep == 16 {
+        run emitStencilLane(&mut function.*, &graph, header, vPre, vecLoop, List<StencilLoad>.asSlice(&loads), List<StencilBaseGroup>.asSlice(&groups), dstLoopAddr, rootExprVal, 8, &mut splats, place)
+      }
+      // Now `vPre` has all hoisted splats too — finalize branches of `vPre`, `vecLoop`, and `vPost`.
+      run function.setBranch(vPre, enterVec, vecLoop, &[init64], header, &[initVal])
+      let pLoopEnd = List<usize>.length(&function.block(vecLoop).instructions)
+      let iNext = run function.insertInstruction(vecLoop, pLoopEnd, Operation.Binary {operation: Binary.Add}, wordKind, &[iIn, cStep], place)
+      let vecAgain = run function.insertInstruction(vecLoop, pLoopEnd + usize.ONE, Operation.Compare {predicate: lePred64}, Kind.flag(), &[iNext, vecEnd], place)
+      run function.setBranch(vecLoop, vecAgain, vecLoop, &[iNext], vPost, &[])
+      let mut iNextOrig = iNext
+      if cKind.bits < addrBits {
+        iNextOrig = run function.insertInstruction(vPost, usize.ZERO, Operation.Cast {operation: Cast.Trunc}, cKind, &[iNext], place)
+      }
+      let mut directExitArgs = run List<u64>.makeWithCapacity(List<u64>.length(&origExitArgs))
+      ei = usize.ZERO
+      while ei < List<u64>.length(&origExitArgs) {
+        let ea = List<u64>.get(&origExitArgs, ei)
+        if ea == backArg { run List<u64>.append(&mut directExitArgs, iNextOrig) }
+        else { run List<u64>.append(&mut directExitArgs, ea) }
+        ei = ei + usize.ONE
+      }
+      let pPost = List<usize>.length(&function.block(vPost).instructions)
+      let more = run function.insertInstruction(vPost, pPost, Operation.Compare {predicate: ltPred64}, Kind.flag(), &[iNext, limit64], place)
+      run function.setBranch(vPost, more, header, &[iNextOrig], exit, List<u64>.asSlice(&directExitArgs))
+      while List<bool>.length(&skipHeader) < function.blockCount() {
+        run List<bool>.append(&mut skipHeader, false)
+      }
+      List<bool>.set(&mut skipHeader, header, true)
+      List<bool>.set(&mut skipHeader, vecLoop, true)
       loopsDone = loopsDone + usize.ONE
       changed = true
       didOne = true
