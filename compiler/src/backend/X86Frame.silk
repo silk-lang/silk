@@ -16,7 +16,7 @@
 //!   localBytes` is rounded up to a multiple of 16 so every outgoing `call` sees a 16-byte-aligned
 //!   stack pointer.
 
-import backend.SsaFunction {AbiValueClass, ArchOperation, Binary, Cast, Definition, Edge, Exit, InlineAsm, Instruction, Kind, Operation, ParameterAbi, Predicate, Reduction, SsaFunction, none}
+import backend.SsaFunction {AbiValueClass, ArchOperation, Binary, Cast, ConstantForm, Definition, Edge, Exit, InlineAsm, Instruction, Kind, Operation, ParameterAbi, Predicate, Reduction, SsaFunction, none}
 import backend.SsaPipeline {Level}
 import backend.X86Asm
 import backend.X86Asm {Constraint, ConstraintKind}
@@ -30,8 +30,41 @@ import silk.num.u64
 import silk.num.u8
 import silk.num.usize
 
+/// Returns true when `val` can be materialized into a GPR without modifying x86 EFLAGS.
+fn canLoadGpNoFlags(function: &SsaFunction, val: u64) -> bool {
+  if val == none() { return true }
+  let info = function.value(val)
+  if info.definition != Definition.Constant { return true }
+  let c = function.constantOf(val)
+  return match c.form {
+    ConstantForm.Bits => true
+    ConstantForm.Symbol => c.low == 0
+    _ => false
+  }
+}
+
 /// Sentinel register index indicating an SSA value is homed in memory (or is a constant/unit).
 pub fn regNone() -> u8 { return 255 }
+
+/// Returns true when IEEE-754 float `pred` maps to a single x86 `ucomiss`/`ucomisd` + `jcc`
+/// (with operand swap when needed) without requiring a second parity check (`Oeq`/`Une` need two).
+pub fn isSingleCcFloatPred(pred: Predicate) -> bool {
+  return match pred {
+    Predicate.Ord => true
+    Predicate.Uno => true
+    Predicate.Ogt => true
+    Predicate.Oge => true
+    Predicate.Olt => true
+    Predicate.Ole => true
+    Predicate.One => true
+    Predicate.Ueq => true
+    Predicate.Ugtf => true
+    Predicate.Ugef => true
+    Predicate.Ultf => true
+    Predicate.Ulef => true
+    _ => false
+  }
+}
 
 /// Feature bit: BMI1 (`andn`, `tzcnt`).
 pub fn featBmi() -> u64 { return 1 }
@@ -196,6 +229,9 @@ pub struct FramePlan {
   /// Non-zero (`1`) for `mask<16>` (`v16xi1`) SSA values homed in `valueXmms` as 16-byte SSE2
   /// lane masks (`0xFF`/`0x00` per byte) instead of bit-packed 16-bit GPRs/slots.
   pub xmmMask16: List<u8>,
+  /// Non-zero (`1`) for `Compare` results fused directly into one or more consecutive same-block
+  /// `Select` consumers (`cmp`/`ucomisd` + `cmovcc`/`jcc`), suppressing materialization & regalloc.
+  pub fusedSelectCond: List<u8>,
 }
 
 struct Interval {
@@ -706,6 +742,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
   let mut fusedLoadBytes = run List<u8>.makeWithCapacity(valueCount)
   let mut fusedCallStores = run List<u8>.makeWithCapacity(valueCount)
   let mut fusedBranchCond = run List<u8>.makeWithCapacity(valueCount)
+  let mut fusedSelectCond = run List<u8>.makeWithCapacity(valueCount)
   let mut fusedNot = run List<u8>.makeWithCapacity(valueCount)
   let mut fusedTrunc = run List<u8>.makeWithCapacity(valueCount)
   let mut xmmMask16 = run List<u8>.makeWithCapacity(valueCount)
@@ -742,6 +779,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
     run List<u8>.append(&mut fusedLoadBytes, 0)
     run List<u8>.append(&mut fusedCallStores, 0)
     run List<u8>.append(&mut fusedBranchCond, 0)
+    run List<u8>.append(&mut fusedSelectCond, 0)
     run List<u8>.append(&mut fusedNot, 0)
     run List<u8>.append(&mut fusedTrunc, 0)
     run List<u8>.append(&mut xmmMask16, 0)
@@ -1772,12 +1810,11 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
     run List<u8>.append(&mut valueRegs, regNone())
     v = v + usize.ONE
   }
-  let valIvSlice = List<Interval>.asSlice(&valIv)
   let valSizeSlice = List<usize>.asSlice(&valSizes)
   let valUsesSlice = List<usize>.asSlice(&valUses)
   let valWeightSlice = List<u64>.asSlice(&valWeights)
 
-  // Do not waste a register or spill slot on a single-use scalar integer compare or scalar
+  // Do not waste a register or spill slot on a single-use scalar integer/float compare or scalar
   // `{8,16,32,64}`-bit overflow flag immediately consumed by its block's `Exit.Branch`, since
   // `X86Emit` fuses it directly into flags + `jcc`.
   b = usize.ZERO
@@ -1795,11 +1832,12 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
             if let Operation.SlotStart {..} = inst.operation { continue }
             if let Operation.SlotEnd {..} = inst.operation { continue }
             if inst.result == blk.value {
-              if let Operation.Compare {..} = inst.operation {
+              if let Operation.Compare {predicate} = inst.operation {
                 let ops = function.operandsOf(insts[last])
                 if ops.length >= 2 {
                   let opKind = function.value(ops[0]).kind
-                  if !opKind.isVector() && !opKind.isFloat() && opKind.bits <= 64 {
+                  let okCmp = !opKind.isVector() && ((opKind.isFloat() && isSingleCcFloatPred(predicate)) || (!opKind.isFloat() && opKind.bits <= 64))
+                  if okCmp {
                     let noRegMut = List<u8>.asMutSlice(&mut valNoReg)
                     noRegMut[condIdx] = 1
                     let fusedCondMut = List<u8>.asMutSlice(&mut fusedBranchCond)
@@ -1825,6 +1863,104 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
     }
     b = b + usize.ONE
   }
+
+  // Detect same-block `Compare -> Select` fusion (1..4 consecutive `Select`s sharing the compare
+  // result as their sole uses). Extends the compare's operand live intervals to the first `Select`
+  // use point so `X86Emit` can sink `cmp`/`ucomisd` directly before the `Select`(s) safely.
+  if level != Level.None {
+    let valIvMutSel = List<Interval>.asMutSlice(&mut valIv)
+    let fusedBrSlicePre = List<u8>.asSlice(&fusedBranchCond)
+    let fusedNotSlicePre = List<u8>.asSlice(&fusedNot)
+    let fusedSelMut = List<u8>.asMutSlice(&mut fusedSelectCond)
+    let noRegSelMut = List<u8>.asMutSlice(&mut valNoReg)
+    b = usize.ZERO
+    while b < blockCount {
+      let blk = function.block(b)
+      let insts = List<usize>.asSlice(&blk.instructions)
+      let entryPt = bStart[b]
+      let mut p = usize.ZERO
+      while p < insts.length {
+        let cInstId = insts[p]
+        let cInst = function.instruction(cInstId)
+        if !cInst.removed && cInst.result != none() {
+          if let Operation.Compare {predicate} = cInst.operation {
+            let condVal = cInst.result
+            let condIdx = u64.toUsize(condVal)
+            let cOps = function.operandsOf(cInstId)
+            if condIdx < valueCount && fusedBrSlicePre[condIdx] == 0 && valUsesSlice[condIdx] >= usize.ONE && valUsesSlice[condIdx] <= 4 && cOps.length >= 2 {
+              let opKind = function.value(cOps[0]).kind
+              let okCmp = !opKind.isVector() && ((opKind.isFloat() && isSingleCcFloatPred(predicate)) || (!opKind.isFloat() && opKind.bits <= 64))
+              let op0Idx = u64.toUsize(cOps[0])
+              let op1Idx = u64.toUsize(cOps[1])
+              let op0NotFused = op0Idx >= valueCount || fusedNotSlicePre[op0Idx] == 0
+              let op1NotFused = op1Idx >= valueCount || fusedNotSlicePre[op1Idx] == 0
+              if okCmp && op0NotFused && op1NotFused {
+                let mut firstSel = usize.MAX
+                let mut matched = usize.ZERO
+                let mut valid = true
+                let mut sawFloatSel = false
+                let mut q = p + usize.ONE
+                while q < insts.length {
+                  let qInst = function.instruction(insts[q])
+                  if !qInst.removed {
+                    if let Operation.SlotStart {..} = qInst.operation {
+                      q = q + usize.ONE
+                      continue
+                    }
+                    if let Operation.SlotEnd {..} = qInst.operation {
+                      q = q + usize.ONE
+                      continue
+                    }
+                    let qOps = function.operandsOf(insts[q])
+                    let mut isMatchingSel = false
+                    if let Operation.Select = qInst.operation {
+                      if qOps.length >= 3 && qOps[0] == condVal && qOps[1] != condVal && qOps[2] != condVal && !qInst.kind.isVector() && qInst.kind.bits <= 64 {
+                        let okOps = qInst.kind.isFloat() || (canLoadGpNoFlags(function, qOps[1]) && canLoadGpNoFlags(function, qOps[2]))
+                        if okOps {
+                          isMatchingSel = true
+                          if qInst.kind.isFloat() { sawFloatSel = true }
+                        }
+                      }
+                    }
+                    if isMatchingSel {
+                      if firstSel == usize.MAX { firstSel = q }
+                      matched = matched + usize.ONE
+                    } else if firstSel != usize.MAX {
+                      if matched < valUsesSlice[condIdx] { valid = false }
+                      break
+                    } else {
+                      // Ensure no instruction before `firstSel` uses `condVal`.
+                      let mut oi = usize.ZERO
+                      while oi < qOps.length {
+                        if qOps[oi] == condVal { valid = false break }
+                        oi = oi + usize.ONE
+                      }
+                      if !valid { break }
+                    }
+                  }
+                  q = q + usize.ONE
+                }
+                if valid && firstSel != usize.MAX && matched == valUsesSlice[condIdx] && (!sawFloatSel || matched == usize.ONE) {
+                  let usePt = entryPt + firstSel * 2 + usize.ONE
+                  if op0Idx < valueCount && !function.isConstant(cOps[0]) && valIvMutSel[op0Idx].start <= valIvMutSel[op0Idx].end && usePt > valIvMutSel[op0Idx].end {
+                    valIvMutSel[op0Idx].end = usePt
+                  }
+                  if op1Idx < valueCount && !function.isConstant(cOps[1]) && valIvMutSel[op1Idx].start <= valIvMutSel[op1Idx].end && usePt > valIvMutSel[op1Idx].end {
+                    valIvMutSel[op1Idx].end = usePt
+                  }
+                  fusedSelMut[condIdx] = 1
+                  noRegSelMut[condIdx] = 1
+                }
+              }
+            }
+          }
+        }
+        p = p + usize.ONE
+      }
+      b = b + usize.ONE
+    }
+  }
+  let valIvSlice = List<Interval>.asSlice(&valIv)
 
   // Detect F8d single-use `Load(local slot) -> Call` GP-arg fusion and immediate
   // `Call -> Store(local slot)` fusion in O(N) per block, suppressing register allocation for
@@ -2044,6 +2180,25 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
   }
   let emptyBonus: [u8; 0] = []
   heapSortCandidates(&mut xmmCands, valWeightSlice, List<Interval>.asSlice(&valIv), &emptyBonus, useDensity)
+  let mut xmmWebRegs = List<u8>.make()
+  if level != Level.None {
+    let mut xmmWebOrder = List<usize>.make()
+    run planXmmWebRegs(
+      function, &xmmCands, valIvSlice, valWeightSlice, clobXmm23Slice,
+      &mut xmmWebRegs, &mut xmmWebOrder,
+    )
+    if List<usize>.length(&xmmWebOrder) > usize.ZERO {
+      let chosenX = List<u8>.asSlice(&xmmWebRegs)
+      let sortedX = List<usize>.asSlice(&xmmCands)
+      let mut restX = usize.ZERO
+      while restX < sortedX.length {
+        if chosenX[sortedX[restX]] == regNone() { run List<usize>.append(&mut xmmWebOrder, sortedX[restX]) }
+        restX = restX + usize.ONE
+      }
+      xmmCands = move xmmWebOrder
+    }
+  }
+  let xmmWebSlice = List<u8>.asSlice(&xmmWebRegs)
   let xmmCandSlice = List<usize>.asSlice(&xmmCands)
   let mut xR2 = List<Range>.make()
   let mut xR3 = List<Range>.make()
@@ -2069,33 +2224,86 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
     let mut assigned = false
     if level != Level.None {
       let mut affX: u8 = regNone()
+      let mut affTouchX = false
+      let mut affX2: u8 = regNone()
+      let mut affTouchX2 = false
       let peer = phiPeerSlice[idx]
-      if peer != usize.MAX && peer < valueCount && valXmmsMut[peer] != regNone() {
+      if idx < xmmWebSlice.length && xmmWebSlice[idx] != regNone() {
+        affX = xmmWebSlice[idx]
+        if peer != usize.MAX && peer < valueCount && valXmmsMut[peer] != regNone() && valXmmsMut[peer] != affX {
+          affX2 = valXmmsMut[peer]
+        }
+      } else if peer != usize.MAX && peer < valueCount && valXmmsMut[peer] != regNone() {
         affX = valXmmsMut[peer]
-      } else {
-        let prod = function.producerOf(usize.toU64(idx))
-        if prod != usize.MAX {
-          let pOps = function.operandsOf(prod)
-          if pOps.length >= usize.ONE && !function.isConstant(pOps[0]) {
-            let o0 = u64.toUsize(pOps[0])
-            if o0 < valueCount && valXmmsMut[o0] != regNone() { affX = valXmmsMut[o0] }
+      }
+      let prod = function.producerOf(usize.toU64(idx))
+      if prod != usize.MAX {
+        let pInst = function.instruction(prod)
+        let pOps = function.operandsOf(prod)
+        let safeTouchX = match pInst.operation {
+          Operation.Binary {operation} => operation != Binary.URem && operation != Binary.SRem
+          Operation.Negate => true
+          Operation.SquareRoot => true
+          Operation.Cast {..} => true
+          _ => false
+        }
+        if pOps.length >= usize.ONE && !function.isConstant(pOps[0]) {
+          let o0 = u64.toUsize(pOps[0])
+          if o0 < valueCount && valXmmsMut[o0] != regNone() {
+            let canT0 = safeTouchX && iv.end > iv.start && valIvSlice[o0].end == iv.start
+            if affX == regNone() {
+              affX = valXmmsMut[o0]
+              affTouchX = canT0
+            } else if valXmmsMut[o0] == affX {
+              if canT0 { affTouchX = true }
+            } else if affX2 == regNone() {
+              affX2 = valXmmsMut[o0]
+              affTouchX2 = canT0
+            }
+          }
+        }
+        if pOps.length >= 2 && !function.isConstant(pOps[1]) {
+          let isCommX = match pInst.operation {
+            Operation.Binary {operation} => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+            _ => false
+          }
+          if isCommX {
+            let o1 = u64.toUsize(pOps[1])
+            if o1 < valueCount && valXmmsMut[o1] != regNone() {
+              let canT1 = safeTouchX && iv.end > iv.start && valIvSlice[o1].end == iv.start
+              if affX == regNone() {
+                affX = valXmmsMut[o1]
+                affTouchX = canT1
+              } else if valXmmsMut[o1] == affX {
+                if canT1 { affTouchX = true }
+              } else if affX2 == regNone() {
+                affX2 = valXmmsMut[o1]
+                affTouchX2 = canT1
+              }
+            }
           }
         }
       }
-      if affX == 2 && canXmm23 && run tryAssignReg(&mut xR2, iv.start, iv.end) { valXmmsMut[idx] = 2 assigned = true }
-      else if affX == 3 && canXmm23 && run tryAssignReg(&mut xR3, iv.start, iv.end) { valXmmsMut[idx] = 3 assigned = true }
-      else if affX == 4 && run tryAssignReg(&mut xR4, iv.start, iv.end) { valXmmsMut[idx] = 4 assigned = true }
-      else if affX == 5 && run tryAssignReg(&mut xR5, iv.start, iv.end) { valXmmsMut[idx] = 5 assigned = true }
-      else if affX == 6 && run tryAssignReg(&mut xR6, iv.start, iv.end) { valXmmsMut[idx] = 6 assigned = true }
-      else if affX == 7 && run tryAssignReg(&mut xR7, iv.start, iv.end) { valXmmsMut[idx] = 7 assigned = true }
-      else if affX == 8 && run tryAssignReg(&mut xR8, iv.start, iv.end) { valXmmsMut[idx] = 8 assigned = true }
-      else if affX == 9 && run tryAssignReg(&mut xR9, iv.start, iv.end) { valXmmsMut[idx] = 9 assigned = true }
-      else if affX == 10 && run tryAssignReg(&mut xR10, iv.start, iv.end) { valXmmsMut[idx] = 10 assigned = true }
-      else if affX == 11 && run tryAssignReg(&mut xR11, iv.start, iv.end) { valXmmsMut[idx] = 11 assigned = true }
-      else if affX == 12 && run tryAssignReg(&mut xR12, iv.start, iv.end) { valXmmsMut[idx] = 12 assigned = true }
-      else if affX == 13 && run tryAssignReg(&mut xR13, iv.start, iv.end) { valXmmsMut[idx] = 13 assigned = true }
-      else if affX == 14 && run tryAssignReg(&mut xR14, iv.start, iv.end) { valXmmsMut[idx] = 14 assigned = true }
-      else if affX == 15 && run tryAssignReg(&mut xR15, iv.start, iv.end) { valXmmsMut[idx] = 15 assigned = true }
+      let mut affTryX = usize.ZERO
+      while affTryX < 2 && !assigned {
+        let tryX = if affTryX == usize.ZERO { affX } else { affX2 }
+        let tryTX = if affTryX == usize.ZERO { affTouchX } else { affTouchX2 }
+        if tryX == 2 && canXmm23 && run tryAssignRegTouch(&mut xR2, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 2 assigned = true }
+        else if tryX == 3 && canXmm23 && run tryAssignRegTouch(&mut xR3, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 3 assigned = true }
+        else if tryX == 4 && run tryAssignRegTouch(&mut xR4, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 4 assigned = true }
+        else if tryX == 5 && run tryAssignRegTouch(&mut xR5, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 5 assigned = true }
+        else if tryX == 6 && run tryAssignRegTouch(&mut xR6, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 6 assigned = true }
+        else if tryX == 7 && run tryAssignRegTouch(&mut xR7, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 7 assigned = true }
+        else if tryX == 8 && run tryAssignRegTouch(&mut xR8, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 8 assigned = true }
+        else if tryX == 9 && run tryAssignRegTouch(&mut xR9, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 9 assigned = true }
+        else if tryX == 10 && run tryAssignRegTouch(&mut xR10, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 10 assigned = true }
+        else if tryX == 11 && run tryAssignRegTouch(&mut xR11, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 11 assigned = true }
+        else if tryX == 12 && run tryAssignRegTouch(&mut xR12, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 12 assigned = true }
+        else if tryX == 13 && run tryAssignRegTouch(&mut xR13, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 13 assigned = true }
+        else if tryX == 14 && run tryAssignRegTouch(&mut xR14, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 14 assigned = true }
+        else if tryX == 15 && run tryAssignRegTouch(&mut xR15, iv.start, iv.end, tryTX) { valXmmsMut[idx] = 15 assigned = true }
+        affTryX = affTryX + usize.ONE
+      }
     }
     if !assigned && run tryAssignReg(&mut xR4, iv.start, iv.end) { valXmmsMut[idx] = 4 assigned = true }
     if !assigned && run tryAssignReg(&mut xR5, iv.start, iv.end) { valXmmsMut[idx] = 5 assigned = true }
@@ -2209,10 +2417,23 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
         }
         if forwards && !hintInst.removed && hintInst.result != none() {
           let hintOps = function.operandsOf(hintInsts[hi])
+          let usePt = bStart[hintBlock] + hi * 2 + usize.ONE
           if hintOps.length >= usize.ONE && !function.isConstant(hintOps[0]) {
             let source = u64.toUsize(hintOps[0])
-            if source < valueCount && valIvSlice[source].end == bStart[hintBlock] + hi * 2 + usize.ONE {
+            if source < valueCount && valIvSlice[source].end == usePt {
               passes[source] = u64.toUsize(hintInst.result)
+            }
+          }
+          if hintOps.length >= 2 && !function.isConstant(hintOps[1]) {
+            let isCommPass = match hintInst.operation {
+              Operation.Binary {operation} => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+              _ => false
+            }
+            if isCommPass {
+              let source1 = u64.toUsize(hintOps[1])
+              if source1 < valueCount && valIvSlice[source1].end == usePt && passes[source1] == usize.MAX {
+                passes[source1] = u64.toUsize(hintInst.result)
+              }
             }
           }
         }
@@ -2583,6 +2804,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
   let slotUsedSlice = List<u8>.asSlice(&slotUsed)
   let foldedKindSlice = List<u8>.asSlice(&foldedAddrKind)
   let fusedCondSlice = List<u8>.asSlice(&fusedBranchCond)
+  let fusedSelCondSlice = List<u8>.asSlice(&fusedSelectCond)
   let fusedNotSlice = List<u8>.asSlice(&fusedNot)
   let fusedTruncSlice = List<u8>.asSlice(&fusedTrunc)
   let fusedCallStoresSlice = List<u8>.asSlice(&fusedCallStores)
@@ -2617,7 +2839,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
   v = usize.ZERO
   while v < valueCount {
     let skipUnusedArg = function.value(usize.toU64(v)).definition == Definition.Argument && valUsesSlice[v] == usize.ZERO
-    let skipPre = slotIdxSlice[v] != usize.MAX || fusedLoadBytesMut[v] != 0 || fusedCallStoresSlice[v] != 0 || foldedKindSlice[v] != 0 || fusedCondSlice[v] != 0 || fusedNotSlice[v] != 0 || fusedTruncSlice[v] != 0
+    let skipPre = slotIdxSlice[v] != usize.MAX || fusedLoadBytesMut[v] != 0 || fusedCallStoresSlice[v] != 0 || foldedKindSlice[v] != 0 || fusedCondSlice[v] != 0 || fusedSelCondSlice[v] != 0 || fusedNotSlice[v] != 0 || fusedTruncSlice[v] != 0
     if !skipUnusedArg && !skipPre && valSizeSlice[v] == 8 && valRegsMut[v] == regNone() && valXmmsMut[v] == regNone() && valIvSlice[v].start <= valIvSlice[v].end {
       run List<usize>.append(&mut liveVals8, v)
     }
@@ -2652,7 +2874,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
   v = usize.ZERO
   while v < valueCount {
     let skipUnusedArg = function.value(usize.toU64(v)).definition == Definition.Argument && valUsesSlice[v] == usize.ZERO
-    let skipPre = slotIdxSlice[v] != usize.MAX || fusedLoadBytesMut[v] != 0 || fusedCallStoresSlice[v] != 0 || foldedKindSlice[v] != 0 || fusedCondSlice[v] != 0 || fusedNotSlice[v] != 0 || fusedTruncSlice[v] != 0
+    let skipPre = slotIdxSlice[v] != usize.MAX || fusedLoadBytesMut[v] != 0 || fusedCallStoresSlice[v] != 0 || foldedKindSlice[v] != 0 || fusedCondSlice[v] != 0 || fusedSelCondSlice[v] != 0 || fusedNotSlice[v] != 0 || fusedTruncSlice[v] != 0
     if !skipUnusedArg && !skipPre && valSizeSlice[v] == 16 && valRegsMut[v] == regNone() && valXmmsMut[v] == regNone() && valIvSlice[v].start <= valIvSlice[v].end {
       run List<usize>.append(&mut liveVals16, v)
     }
@@ -2739,7 +2961,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
   while v < valueCount {
     if List<i32>.asSlice(&valueOffsets)[v] == 0 {
       let skipUnusedArg = function.value(usize.toU64(v)).definition == Definition.Argument && valUsesSlice[v] == usize.ZERO
-      let skipFused = fusedLoadBytesSlice[v] != 0 || fusedCallStoresSlice[v] != 0 || foldedKindSlice[v] != 0 || fusedCondSlice[v] != 0 || fusedNotSlice[v] != 0 || fusedTruncSlice[v] != 0
+      let skipFused = fusedLoadBytesSlice[v] != 0 || fusedCallStoresSlice[v] != 0 || foldedKindSlice[v] != 0 || fusedCondSlice[v] != 0 || fusedSelCondSlice[v] != 0 || fusedNotSlice[v] != 0 || fusedTruncSlice[v] != 0
       if !skipUnusedArg && !skipFused && valSizeSlice[v] > usize.ZERO && valRegsMut[v] == regNone() && valXmmsMut[v] == regNone() && valSlotBaseSlice[v] == 0 && valIvSlice[v].start <= valIvSlice[v].end {
         run List<usize>.append(&mut liveValsRest, v)
       }
@@ -2799,6 +3021,7 @@ pub effect fn plan(function: &SsaFunction, level: Level) -> FramePlan ! OutOfMem
     fusedNot: move fusedNot,
     fusedTrunc: move fusedTrunc,
     xmmMask16: move xmmMask16,
+    fusedSelectCond: move fusedSelectCond,
   }
 }
 
@@ -2925,7 +3148,7 @@ fn instClobbersCallerGp(function: &SsaFunction, instId: usize, features: u64) ->
       if kind.isFloat() {
         return operation == Binary.URem || operation == Binary.SRem
       }
-      return operation == Binary.SDiv || operation == Binary.SRem || operation == Binary.UDiv || operation == Binary.URem
+      return false
     }
     Operation.Negate => kind.isVector() || kind.bits > 64
     Operation.Overflow {..} => kind.isVector() || kind.bits > 64
@@ -2963,10 +3186,10 @@ fn instClobbersCallerGp(function: &SsaFunction, instId: usize, features: u64) ->
       return vk.bits > 64
     }
     Operation.Cast {operation} => {
-      if operation == Cast.Bitcast || kind.isVector() || kind.isFloat() || kind.bits > 64 { return true }
+      if operation == Cast.Bitcast || kind.isVector() || kind.bits > 64 { return true }
       if ops.length < usize.ONE { return true }
       let sk = function.value(ops[0]).kind
-      return sk.isVector() || sk.isFloat() || sk.bits > 64
+      return sk.isVector() || sk.bits > 64
     }
     _ => true
   }
@@ -3001,10 +3224,10 @@ fn instClobbersRdx(function: &SsaFunction, instId: usize, features: u64) -> bool
       if !kind.isVector() { return false }
       return !(hasAvx2 && kind.storeSize() == 32 && ops.length >= 2 && uniformVecConst(function, ops[1]) < 64)
     }
-    Operation.Compare {..} => {
+    Operation.Compare {predicate} => {
       if ops.length < 2 { return true }
       let ok = function.value(ops[0]).kind
-      return ok.isFloat()
+      return ok.isFloat() && !isSingleCcFloatPred(predicate)
     }
     _ => false
   }
@@ -3049,7 +3272,11 @@ fn instClobbersRcx(function: &SsaFunction, instId: usize, features: u64) -> bool
       return !((kind.bits == 32 || kind.bits == 64) && ops.length >= 2 && function.isBits(ops[1]))
     }
     Operation.Count {..} => true
-    Operation.Negate => kind.isFloat()
+    Operation.Cast {operation} => {
+      if operation == Cast.FPToSI || operation == Cast.FPToUI { return true }
+      if operation == Cast.UIToFP && ops.length >= usize.ONE && function.value(ops[0]).kind.bits == 64 { return true }
+      return false
+    }
     _ => false
   }
 }
@@ -3649,7 +3876,7 @@ effect fn planWebRegs(
   let valueCount = ivs.length
   run List<u8>.appendRepeated(&mut regs.*, regNone(), valueCount)
   let cands = List<usize>.asSlice(candidates)
-  if cands.length < 8 { return () }
+  if cands.length < 2 { return () }
   let mut isCand = List<u8>.make()
   run List<u8>.appendRepeated(&mut isCand, 0, valueCount)
   let mut c = usize.ZERO
@@ -3718,7 +3945,7 @@ effect fn planWebRegs(
     let mut best = usize.MAX
     v = usize.ZERO
     while v < valueCount {
-      if sizes[v] >= 8 && (best == usize.MAX || webWeights[v] > webWeights[best]) { best = v }
+      if sizes[v] >= 2 && (best == usize.MAX || webWeights[v] > webWeights[best]) { best = v }
       v = v + usize.ONE
     }
     if best == usize.MAX { break }
@@ -3822,6 +4049,227 @@ effect fn planWebRegs(
           if reuses && operands.length >= usize.ONE && !function.isConstant(operands[0]) {
             let source = u64.toUsize(operands[0])
             touch = source < valueCount && List<u8>.get(&regs.*, source) == reg && ivs[source].end == iv.start
+          }
+          if !touch && reuses && operands.length >= 2 && !function.isConstant(operands[1]) {
+            let isCommW = match function.instruction(producer).operation {
+              Operation.Binary {operation} => operation == Binary.Add || operation == Binary.Mul || operation == Binary.And || operation == Binary.Or || operation == Binary.Xor
+              _ => false
+            }
+            if isCommW {
+              let source1 = u64.toUsize(operands[1])
+              touch = source1 < valueCount && List<u8>.get(&regs.*, source1) == reg && ivs[source1].end == iv.start
+            }
+          }
+        }
+        if run tryAssignRegTouch(&mut held.*, iv.start, iv.end, touch) {
+          List<u8>.set(&mut regs.*, value, reg)
+          run List<usize>.append(&mut order.*, value)
+        }
+        m = m + usize.ONE
+      }
+    }
+    round = round + usize.ONE
+  }
+  return ()
+}
+
+// Coalesces XMM/YMM phi-webs (loop-carried scalar floats & vectors copied across CFG edges)
+// onto a single XMM register (`xmm4..xmm15`, plus `xmm2..xmm3` when unobstructed by `clobXmm23`).
+effect fn planXmmWebRegs(
+  function: &SsaFunction,
+  candidates: &List<usize>,
+  ivs: &[Interval],
+  weights: &[u64],
+  clobXmm23: &[usize],
+  regs: &mut List<u8>,
+  order: &mut List<usize>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let valueCount = ivs.length
+  run List<u8>.appendRepeated(&mut regs.*, regNone(), valueCount)
+  let cands = List<usize>.asSlice(candidates)
+  if cands.length < 2 { return () }
+  let mut isCand = List<u8>.make()
+  run List<u8>.appendRepeated(&mut isCand, 0, valueCount)
+  let mut c = usize.ZERO
+  while c < cands.length {
+    List<u8>.set(&mut isCand, cands[c], 1)
+    c = c + usize.ONE
+  }
+  let candMask = List<u8>.asSlice(&isCand)
+  let mut parentList = List<usize>.make()
+  let mut v = usize.ZERO
+  while v < valueCount {
+    run List<usize>.append(&mut parentList, v)
+    v = v + usize.ONE
+  }
+  let blockCount = function.blockCount()
+  let mut joined = false
+  let mut b = usize.ZERO
+  while b < blockCount {
+    let edges = List<Edge>.asSlice(&function.block(b).edges)
+    let mut e = usize.ZERO
+    while e < edges.length {
+      let arguments = List<u64>.asSlice(&edges[e].arguments)
+      let parameters = List<u64>.asSlice(&function.block(edges[e].block).parameters)
+      let mut a = usize.ZERO
+      while a < arguments.length && a < parameters.length {
+        let from = u64.toUsize(arguments[a])
+        let to = u64.toUsize(parameters[a])
+        if !function.isConstant(arguments[a]) && from < valueCount && to < valueCount && candMask[from] != 0 && candMask[to] != 0 {
+          let left = webRoot(&mut parentList, from)
+          let right = webRoot(&mut parentList, to)
+          if left != right {
+            List<usize>.set(&mut parentList, left, right)
+            joined = true
+          }
+        }
+        a = a + usize.ONE
+      }
+      e = e + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  if !joined { return () }
+  let mut sizeList = List<usize>.make()
+  let mut weightList = List<u64>.make()
+  run List<usize>.appendRepeated(&mut sizeList, usize.ZERO, valueCount)
+  run List<u64>.appendRepeated(&mut weightList, 0, valueCount)
+  let sizes = List<usize>.asMutSlice(&mut sizeList)
+  let webWeights = List<u64>.asMutSlice(&mut weightList)
+  c = usize.ZERO
+  while c < cands.length {
+    let root = webRoot(&mut parentList, cands[c])
+    sizes[root] = sizes[root] + usize.ONE
+    webWeights[root] = webWeights[root] + weights[cands[c]]
+    c = c + usize.ONE
+  }
+  let pool: [u8; 14] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 3]
+  let mut taken = List<List<Range>>.make()
+  let mut r = usize.ZERO
+  while r < pool.length {
+    run List<List<Range>>.append(&mut taken, List<Range>.make())
+    r = r + usize.ONE
+  }
+  let mut round = usize.ZERO
+  while round < pool.length {
+    let mut best = usize.MAX
+    v = usize.ZERO
+    while v < valueCount {
+      if sizes[v] >= 2 && (best == usize.MAX || webWeights[v] > webWeights[best]) { best = v }
+      v = v + usize.ONE
+    }
+    if best == usize.MAX { break }
+    sizes[best] = usize.ZERO
+    let mut members = List<usize>.make()
+    c = usize.ZERO
+    while c < cands.length {
+      if webRoot(&mut parentList, cands[c]) == best { run List<usize>.append(&mut members, cands[c]) }
+      c = c + usize.ONE
+    }
+    heapSortByStart(&mut members, ivs)
+    let listed = List<usize>.asMutSlice(&mut members)
+    if listed.length >= 2 && ivs[listed[0]].start > ivs[listed[listed.length - usize.ONE]].start {
+      let mut low = usize.ZERO
+      let mut high = listed.length - usize.ONE
+      while low < high {
+        let held = listed[low]
+        listed[low] = listed[high]
+        listed[high] = held
+        low = low + usize.ONE
+        high = high - usize.ONE
+      }
+    }
+    let mut bestReg = usize.MAX
+    let mut bestScore: u64 = 0
+    r = usize.ZERO
+    while r < pool.length {
+      let held = &List<List<Range>>.asSlice(&taken)[r]
+      let isX23 = pool[r] == 2 || pool[r] == 3
+      let mut score: u64 = 0
+      let mut m = usize.ZERO
+      while m < listed.length {
+        let iv = ivs[listed[m]]
+        let x23Lo = if iv.start > usize.ZERO { iv.start - usize.ONE } else { usize.ZERO }
+        let ok = !isX23 || !hasPointInRange(clobXmm23, x23Lo, iv.end)
+        if ok && rangesFree(held, iv.start, iv.end) {
+          score = score + weights[listed[m]]
+        }
+        m = m + usize.ONE
+      }
+      if score > bestScore {
+        bestScore = score
+        bestReg = r
+      }
+      r = r + usize.ONE
+    }
+    if bestReg != usize.MAX && bestScore * 2 >= webWeights[best] {
+      let reg = pool[bestReg]
+      let isX23 = reg == 2 || reg == 3
+      let held = &mut List<List<Range>>.asMutSlice(&mut taken)[bestReg]
+      let mut gainList = List<u64>.make()
+      let mut nextList = List<usize>.make()
+      let mut keepList = List<u8>.make()
+      run List<u64>.appendRepeated(&mut gainList, 0, listed.length + usize.ONE)
+      run List<usize>.appendRepeated(&mut nextList, usize.ZERO, listed.length)
+      run List<u8>.appendRepeated(&mut keepList, 0, listed.length)
+      let gain = List<u64>.asMutSlice(&mut gainList)
+      let nextFree = List<usize>.asMutSlice(&mut nextList)
+      let keep = List<u8>.asMutSlice(&mut keepList)
+      let mut back = listed.length
+      while back > usize.ZERO {
+        back = back - usize.ONE
+        let iv = ivs[listed[back]]
+        let mut low = back + usize.ONE
+        let mut high = listed.length
+        while low < high {
+          let mid = low + (high - low) / 2
+          if ivs[listed[mid]].start > iv.end { high = mid } else { low = mid + usize.ONE }
+        }
+        nextFree[back] = low
+        gain[back] = gain[back + usize.ONE]
+        let x23Lo = if iv.start > usize.ZERO { iv.start - usize.ONE } else { usize.ZERO }
+        let ok = !isX23 || !hasPointInRange(clobXmm23, x23Lo, iv.end)
+        if ok && rangesFree(&held.*, iv.start, iv.end) {
+          let with = weights[listed[back]] + gain[low]
+          if with >= gain[back] {
+            gain[back] = with
+            keep[back] = 1
+          }
+        }
+      }
+      let mut m = usize.ZERO
+      while m < listed.length {
+        let value = listed[m]
+        let iv = ivs[value]
+        if keep[m] == 0 {
+          m = m + usize.ONE
+          continue
+        }
+        m = nextFree[m] - usize.ONE
+        let mut touch = false
+        let producer = function.producerOf(usize.toU64(value))
+        if producer != usize.MAX && iv.end > iv.start {
+          let operands = function.operandsOf(producer)
+          let reuses = match function.instruction(producer).operation {
+            Operation.Binary {operation} => operation != Binary.URem && operation != Binary.SRem
+            Operation.Negate => true
+            Operation.SquareRoot => true
+            Operation.Cast {..} => true
+            _ => false
+          }
+          if reuses && operands.length >= usize.ONE && !function.isConstant(operands[0]) {
+            let source = u64.toUsize(operands[0])
+            touch = source < valueCount && List<u8>.get(&regs.*, source) == reg && ivs[source].end == iv.start
+          }
+          if !touch && reuses && operands.length >= 2 && !function.isConstant(operands[1]) {
+            let isCommW = match function.instruction(producer).operation {
+              Operation.Binary {operation} => operation == Binary.Add || operation == Binary.Mul
+              _ => false
+            }
+            if isCommW {
+              let source1 = u64.toUsize(operands[1])
+              touch = source1 < valueCount && List<u8>.get(&regs.*, source1) == reg && ivs[source1].end == iv.start
+            }
           }
         }
         if run tryAssignRegTouch(&mut held.*, iv.start, iv.end, touch) {
