@@ -2,6 +2,8 @@
 
 `vel` evolves from C toward a modern language without sacrificing compilation speed or incrementality. Every invariant below is a normative contract checked against the untouched baseline C compiler (`compiler/src/c/`, invoked via `silkc cc`).
 
+> **Zero preprocessor in `.vel` code:** Because the C preprocessor will be replaced by the module system and static evaluation, all `.vel` source files, tests, and benchmarks avoid preprocessor directives (`#include`, `#define`, `#if`).
+
 ---
 
 ## Naming (`N1`)
@@ -64,7 +66,7 @@
 
 ---
 
-## Performance, Incrementality & Baseline Gate (`P1`–`P6`)
+## Performance, Incrementality & Baseline Gate (`P1`–`P7`)
 
 - **`P1` — Interface vs. body separation.** Every module hashes its public API surface (`interface_hash`: exported signatures, `pub` by-value layouts, and specifically re-exported items) separately from its implementation (`body_hash`).
 - **`P2` — Early cutoff on body edits.** Editing a function body or private declaration without changing a module's `interface_hash` causes zero re-parsing, zero re-checking, and zero re-lowering of any importing module.
@@ -72,6 +74,18 @@
 - **`P4` — Parallel-safe pipeline.** Prefix import scanning runs in `O(reachable files)`. Independent modules at the same topological level share no mutable state and compile safely in parallel.
 - **`P5` — Cache isolation from C baseline.** `vel` and `silkc cc` use strictly separate on-disk persistent caches and unit cache directories so A/B builds never share or contaminate each other's cache state.
 - **`P6` — Baseline C benchmark gate.** `compiler/src/c/` remains untouched as the reference baseline. Every `vel` language or frontend change is benchmarked head-to-head against `silkc cc` on cold build time, warm incremental rebuild time, and instruction/memory cost; any regression requires explicit justification.
+- **`P7` — Semantic & position-insensitive invalidation.**
+  - Whole-module caching hashes comment- and whitespace-stripped tokens (`moduleTokensHash`) rather than raw file bytes, so comment edits, blank lines, and formatting changes never cause false rebuilds.
+  - Per-function caching (`BodyCache`) and DWARF debug info (`-g`) store line offsets relative to each function's `baseLine` and patch DWARF line tables on cache hit (Zig-style), so shifting a function's line position never triggers re-checking, re-lowering, or re-codegen.
+  - `ModuleInterface` (`interfaceHash` and per-item `itemHash`) contains zero source line or column numbers; shifting a `pub` declaration's position never invalidates any importer.
+
+---
+
+## Pipeline Observability (`D1`)
+
+- **`D1` — Zero-overhead-when-off tracing and stage dumps.**
+  - `--trace` emits chronological pipeline progress (`[1/discover]`, `[2/compile]`, `[3/link]`), per-phase timings, cache hits, and early-cutoff skips. When `--trace` is off, tracing performs zero allocations and zero I/O.
+  - `--dump=<stage>` (comma-separated: `graph`, `interface`, `cache`, `ssa`, `llvm`, `all`) prints deterministic human-readable representations of the module dependency graph, exported module interfaces, cache key/hit decisions, SSA IR, or LLVM bitcode.
 
 ---
 
@@ -85,4 +99,5 @@ Each invariant group is enforced by targeted compiler tests and benchmark gates:
 | **`M1`–`M6`** | Resolution & graph tests: unreachable-file poison test (syntax-broken sibling file ignored), dual `a/b.vel` + `a/b/mod.vel` ambiguity rejection, APFS case-mismatch rejection, 2-node and 3-node import cycle rejection, diamond-DAG single-emission symbol check, and imported-`main` mangling vs. entry `main` execution test. |
 | **`I1`–`I7`** | Parser & resolver tests: reject mid-file / block-local / `#if`-gated imports and wildcards; test all 4 import forms, `pub import` re-export identity (same type/symbol across diamond paths), `pub import` interface-hash isolation (editing unrelated `pub` item in `a.b` does not change re-exporter's `interface_hash`), duplicate-import merging vs. local-collision rejection, closed `B.x` lookup, and unused-import stability. |
 | **`V1`–`V5`** | Semantic & codegen tests: private-access rejection, private-in-public rejection (and opaque-pointer allowance), plain-name `pub struct`/`enum`/`union`/`typedef` imports and field visibility checks, macro/include non-leakage across `import` boundaries, and object symbol-table verification (`nm`/`llvm-objdump`) for `vel_<mod>__<sym>` mangling vs. unmangled `main` / `extern`. |
-| **`P1`–`P6`** | Incremental & benchmark harness (`--replay` + `silkc` vs. `silkc cc` A/B runs): assert 0 importer re-parses/re-lowers on body-only edits (`P2`), assert identical cache keys when unreachable files or dependency private bodies change (`P3`), assert deterministic output across parallel worker counts (`P4`), assert disjoint `SILK_HOME` cache trees (`P5`), and record cold/warm/instruction-count deltas against `silkc cc` (`P6`). |
+| **`P1`–`P7`** | Incremental & benchmark harness (`--replay` + `silkc` vs. `silkc cc` A/B runs): assert 0 importer re-parses/re-lowers on body-only edits (`P2`), assert identical cache keys when unreachable files or dependency private bodies change (`P3`), assert deterministic output across parallel worker counts (`P4`), assert disjoint `SILK_HOME` cache trees (`P5`), assert 0 re-compiles on comment/whitespace/blank-line shifts including under `-g` (`P7`), and record cold/warm/instruction-count deltas against `silkc cc` (`P6`). |
+| **`D1`** | Verify `--trace` reports discover/compile/link phases and early-cutoff hits, `--dump=graph,interface,cache,ssa,llvm` emits deterministic output, and default builds emit no trace/dump noise. |

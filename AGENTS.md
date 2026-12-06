@@ -2,7 +2,7 @@
 
 ## Repository Overview
 
-- `compiler/src/c/` is the untouched baseline C compiler (`silkc cc ...`). Do not modify it without explicit approval; it serves as the performance and incrementality reference.
+- `compiler/src/c/` is the baseline C compiler (`silkc cc ...`); keep it pure C (no `vel`-specific features), and backport any general compiler, caching, or infrastructure improvements valid for C so A/B comparisons remain honest.
 - `compiler/src/lang/` is the evolving `vel` language compiler (`silkc ...`), reusing `c.*` preprocessing and leaf utilities during transition.
 - `compiler/src/backend/` and `compiler/src/driver/` provide the shared SSA IR, optimization passes, direct backends/linkers (AArch64/Mach-O, x86_64/ELF, WebAssembly), and LLVM bitcode backend.
 - See `docs/invariants.md` for `vel`'s module system, visibility, and incrementality invariants.

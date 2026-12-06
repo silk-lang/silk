@@ -38,7 +38,7 @@ import c.BodyCache {
 }
 import c.Diag { StoredDiagnostic }
 import c.HostEnv { CcHostInput }
-import c.DiskCache { CacheStats, DiskCache, DiskCacheError, Key128, RetentionPolicy }
+import c.DiskCache { CacheStats, DiskCache, DiskCacheError, Key128, RetentionPolicy, StagedDiskRecords }
 import c.Ident as Ident { IdentTable }
 import c.Loc { PpDiag }
 import c.Scope { TagKind }
@@ -68,15 +68,22 @@ const MAGIC_L2: u32 = 0x324C4343 // "CCL2"
 const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
 const MAGIC_L4: u32 = 0x344C4343 // "CCL4"
 const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
-const MAGIC_FRAG: u32 = 0x47524643 // "CFRG"
+const MAGIC_FRAG: u32 = 0x32524643 // "CFR2"
+
+static if Intrinsic.targetOperatingSystem() == "darwin" {
+  import silk.mem.pointer { Pointer }
+  unsafe extern "C" fn _NSGetExecutablePath(buf: ?[*]mut u8, bufsize: *mut u32) -> i32
+}
 
 /// Cached per-unit compiled fragment returned by [`PersistCache.tryLoadUnitFragment`] on a
-/// `FileTime.statBatch` hit (§4.5 project session fast path).
+/// `FileTime.statBatch` hit (§4.5 project session and multi-TU driver fast path).
 pub struct CachedUnitFragment {
   pub encodedA64: Bytes,
   pub encodedX86: Bytes,
+  pub encodedDwarf: Bytes,
   pub localSymbols: List<Bytes>,
   pub stderrBytes: Bytes,
+  pub watchedPaths: List<Bytes>,
 }
 
 /// Portable cross-process Layer 2 (`IncludeMemo`, §4.2) summary stored in `DiskCache`.
@@ -290,12 +297,34 @@ fn localDataKindFromU8(v: u8) -> LocalDataKind {
 // =================================================================================================
 
 // The running compiler's identity for the persistent cache: the size, modification and change
-// times of its executable (`/proc/self/exe`, else the path it was started by), or none when neither
-// can be read.
-effect fn compilerIdentity(host: &mut CcHostInput) -> Option<Bytes>
+// times of its executable (`exePath`, macOS `_NSGetExecutablePath`, `/proc/self/exe`, else argv[0]),
+// or none when none can be read.
+effect fn compilerIdentityWithExe(host: &mut CcHostInput, exePath: &[u8]) -> Option<Bytes>
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut candidates = List<Path>.make()
+  if exePath.length > usize.ZERO {
+    if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.fromBytes(exePath)) {
+      run candidates.append(move value)
+    }
+  }
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    let mut pathBuf = run Bytes.zeroed(4096)
+    let mut cap: u32 = 4096
+    let rc = unsafe _NSGetExecutablePath(Pointer.fromMutSlice<u8>(Bytes.asMutSlice(&mut pathBuf)), Pointer.fromMutRef<u32>(&mut cap))
+    if rc == 0 {
+      let bufSlice = Bytes.asSlice(&pathBuf)
+      let mut len = usize.ZERO
+      while len < bufSlice.length && bufSlice[len] != 0 {
+        len = len + usize.ONE
+      }
+      if len > usize.ZERO {
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.fromBytes(Slice.view<u8>(bufSlice, usize.ZERO, len))) {
+          run candidates.append(move value)
+        }
+      }
+    }
+  }
   if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.make("/proc/self/exe")) {
     run candidates.append(move value)
   }
@@ -1172,6 +1201,15 @@ impl PersistCache {
   pub effect fn openDefault() -> PersistCache
     ! OutOfMemoryError
     ? &mut FileSystem | &mut Allocator {
+    return run PersistCache.openDefaultWithExe(b"")
+  }
+
+  /// Opens the default persistent cache (`$SILK_HOME/cache/v1/cc` or `~/.silk/cache/v1/cc`),
+  /// preferring `exePath` (then Darwin `_NSGetExecutablePath` / `/proc/self/exe` / `argv[0]`) to
+  /// fingerprint the running compiler binary.
+  pub effect fn openDefaultWithExe(exePath: &[u8]) -> PersistCache
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
     let mut host = match move run makeOsHostInput() {
       Option<CcHostInput>.Some { value } => move value
       Option<CcHostInput>.None => { return PersistCache.disabled() }
@@ -1189,7 +1227,7 @@ impl PersistCache {
     // Entries hold what one compiler made of a file: a rebuilt compiler, which may lower the same
     // tokens differently, reads and writes its own directory, named by the size and times of the
     // running executable.
-    let identity = match move run compilerIdentity(&mut host) {
+    let identity = match move run compilerIdentityWithExe(&mut host, exePath) {
       Option<Bytes>.Some { value } => move value
       Option<Bytes>.None => { return PersistCache.disabled() }
     }
@@ -1242,6 +1280,30 @@ impl PersistCache {
     ? &mut FileSystem | &mut Allocator {
     if let Option<DiskCache>.Some { value } = &mut self.disk {
       let res = run Effect.result(DiskCache.flush(&mut value))
+      if let Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } = move res {
+        match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Drains uncommitted in-memory staged writes from a worker's read-only `PersistCache` handle.
+  pub fn takeStaged(self: &mut Self) -> StagedDiskRecords {
+    return match &mut self.disk {
+      Option<DiskCache>.Some { value } => DiskCache.takeStaged(&mut value)
+      Option<DiskCache>.None => StagedDiskRecords.empty()
+    }
+  }
+
+  /// Merges uncommitted staged writes from a worker thread into this parent handle prior to `flush`.
+  pub effect fn mergeStaged(self: &mut Self, incoming: &StagedDiskRecords) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.mergeStaged(&mut value, incoming))
       if let Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } = move res {
         match move error {
           DiskCacheError _ => {}
@@ -1755,6 +1817,7 @@ impl PersistCache {
     if !r.ok { return Option<CachedUnitFragment>.none() }
 
     let mut paths = run List<Path>.makeWithCapacity(watchCount)
+    let mut watchedPaths = run List<Bytes>.makeWithCapacity(watchCount)
     let mut expected = run List<StatBatchEntry>.makeWithCapacity(watchCount)
     let mut i = usize.ZERO
     while i < watchCount && r.ok {
@@ -1763,6 +1826,7 @@ impl PersistCache {
       match move run Effect.result(Path.fromBytes(Bytes.asSlice(&pBytes))) {
         Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
           run List<Path>.append(&mut paths, move p)
+          run List<Bytes>.append(&mut watchedPaths, move pBytes)
           run List<StatBatchEntry>.append(&mut expected, st)
         }
         Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
@@ -1790,6 +1854,7 @@ impl PersistCache {
 
     let encodedA64 = run readBytes(src, &mut r)
     let encodedX86 = run readBytes(src, &mut r)
+    let encodedDwarf = run readBytes(src, &mut r)
     let locCount = u32.toUsize(readU32(src, &mut r))
     if !r.ok { return Option<CachedUnitFragment>.none() }
     let mut localSymbols = run List<Bytes>.makeWithCapacity(locCount)
@@ -1805,13 +1870,15 @@ impl PersistCache {
     return Option<CachedUnitFragment>.some(CachedUnitFragment {
       encodedA64: move encodedA64,
       encodedX86: move encodedX86,
+      encodedDwarf: move encodedDwarf,
       localSymbols: move localSymbols,
       stderrBytes: move stderrBytes,
+      watchedPaths: move watchedPaths,
     })
   }
 
-  /// Stages a unit's watched input stats and encoded fragment into `DiskCache` (skipped when
-  /// `isTimeDependent == true`).
+  /// Stages a unit's watched input stats and encoded fragment (plus optional `-g` DWARF) into
+  /// `DiskCache` (skipped when `isTimeDependent == true`).
   pub effect fn recordUnitFragment(
     self: &mut Self,
     fragKey: Key128,
@@ -1819,6 +1886,7 @@ impl PersistCache {
     watchedPaths: &[Bytes],
     encodedA64: &[u8],
     encodedX86: &[u8],
+    encodedDwarf: &[u8],
     localSymbols: &[Bytes],
     stderrBytes: &[u8],
   ) -> ()
@@ -1864,6 +1932,7 @@ impl PersistCache {
     }
     run pushBytes(&mut enc, encodedA64)
     run pushBytes(&mut enc, encodedX86)
+    run pushBytes(&mut enc, encodedDwarf)
     run pushU32(&mut enc, usize.wrappingToU32(localSymbols.length))
     i = usize.ZERO
     while i < localSymbols.length {

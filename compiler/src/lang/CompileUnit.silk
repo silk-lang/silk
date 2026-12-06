@@ -53,6 +53,7 @@ import backend.SsaLegalize
 import backend.SsaLegalize { LegalizeOptions }
 import backend.SsaPipeline
 import backend.SsaPipeline { Level, Skipped }
+import backend.SsaText as SsaText
 import backend.SsaVerification
 import backend.X86ElfObject
 import backend.X86Emit
@@ -101,8 +102,10 @@ import backend.DwarfLink {DebugImage}
 import lang.LowerData as LD { CDataObject }
 import lang.LowerSsa as LS
 import c.MacroTable as MT { ChunkPool, PpToken, TokenChunk }
+import lang.ModuleGraph { ImportItem, ModuleImportEdge }
+import lang.ModuleInterface as MI { ImportEdgeSpec, ImportItemSpec, ModuleInterface }
 import lang.Options { CcOptLevel }
-import lang.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
+import lang.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag, VelParseConfig }
 import c.Preprocessor {
   PreprocessedUnit,
   SearchPaths,
@@ -130,7 +133,7 @@ import lang.Stmt as Stmt {
   TypedBody,
   TypedStmt,
 }
-import lang.PersistCache { PersistCache }
+import lang.PersistCache { CachedVelFragment, PersistCache }
 import c.Token as Tok
 import lang.Type { TypeArena, TypeId, TypeKind }
 import lang.TypedTree {
@@ -772,12 +775,13 @@ pub effect fn checkBodiesAndReconcile(
     run List<TypedBody>.append(&mut bodies, move tb)
     bi = bi + usize.ONE
   }
-  let plan = run Rec.reconcileUnitWithLabels(
+  let plan = run Rec.reconcileUnitWithSymbols(
     &parsed.typed,
     List<TypedBody>.asSlice(&bodies),
     &declSess.types,
     idents,
     List<Bytes>.asSlice(&declSess.asmLabels),
+    List<Bytes>.asSlice(&declSess.linkNames),
     target,
     mode,
   )
@@ -1626,6 +1630,8 @@ pub struct OptOutputs {
   pub icfFolded: u64,
   /// C names of internal functions whose address is significant (ISO C 6.5.10).
   pub addressSignificant: List<Bytes>,
+  /// Pre-encoded `SLKF` bitcode fragment loaded from `VMFG` persistent cache (empty when freshly lowered).
+  pub cachedBitcode: Bytes,
 }
 
 impl OptOutputs {
@@ -1638,8 +1644,17 @@ impl OptOutputs {
       inlinedCalls: 0,
       icfFolded: 0,
       addressSignificant: List<Bytes>.make(),
+      cachedBitcode: Bytes.make(),
     }
   }
+}
+
+/// Complete output of compiling one `vel` module: its compiled unit, its position-independent
+/// [`ModuleInterface`], and optional SSA text dump (`--dump=ssa`, `D1`).
+pub struct CompiledVelUnit {
+  pub unit: CompiledUnit,
+  pub iface: ModuleInterface,
+  pub ssaDump: Bytes,
 }
 
 /// Result of compiling one translation unit through M4 body checking, caching, and target emission.
@@ -1717,6 +1732,186 @@ pub effect fn compileUnitWith(
   )
 }
 
+/// Converts `ModuleGraph` import edges into [`ModuleInterface`] `ImportEdgeSpec`s.
+pub effect fn convertImportEdges(imports: &[ModuleImportEdge]) -> List<ImportEdgeSpec>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run List<ImportEdgeSpec>.makeWithCapacity(imports.length)
+  let mut i = usize.ZERO
+  while i < imports.length {
+    let e = &imports[i]
+    let srcItems = List<ImportItem>.asSlice(&e.items)
+    let mut dstItems = run List<ImportItemSpec>.makeWithCapacity(srcItems.length)
+    let mut j = usize.ZERO
+    while j < srcItems.length {
+      run List<ImportItemSpec>.append(
+        &mut dstItems,
+        ImportItemSpec {
+          memberName: run Bytes.copy(Bytes.asSlice(&srcItems[j].name)),
+          localName: run Bytes.copy(Bytes.asSlice(&srcItems[j].alias)),
+          isPublic: srcItems[j].isPublic,
+        },
+      )
+      j = j + usize.ONE
+    }
+    let aliasOpt = match &e.aliasName {
+      Option<Bytes>.Some { value } => Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&value)))
+      Option<Bytes>.None => Option<Bytes>.none()
+    }
+    run List<ImportEdgeSpec>.append(
+      &mut out,
+      ImportEdgeSpec {
+        targetModuleId: e.targetModuleId,
+        targetPath: run Bytes.copy(Bytes.asSlice(&e.targetPath)),
+        aliasName: move aliasOpt,
+        aliasIsPublic: e.aliasIsPublic,
+        items: move dstItems,
+      },
+    )
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+/// Reconstructs a [`CompiledUnit`] from a persisted `VMFG` module fragment cache hit (`P2`, `P7`).
+pub effect fn compiledUnitFromVelCache(
+  cached: &CachedVelFragment,
+  target: &CTarget,
+) -> CompiledUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tid = target.id()
+  let a64Frag = if tid == Id.Aarch64AppleDarwin && Bytes.length(&cached.encodedA64) > usize.ZERO {
+    run decodeA64(Bytes.asSlice(&cached.encodedA64))
+  } else {
+    A64Fragment.make()
+  }
+  let x86Frag = if tid == Id.X8664UnknownLinuxGnu && Bytes.length(&cached.encodedX86) > usize.ZERO {
+    run decodeX86(Bytes.asSlice(&cached.encodedX86))
+  } else {
+    X86Fragment.make()
+  }
+  let mut localSymbols = List<Bytes>.make()
+  let locs = List<Bytes>.asSlice(&cached.localSymbols)
+  let mut i = usize.ZERO
+  while i < locs.length {
+    run List<Bytes>.append(&mut localSymbols, run Bytes.copy(Bytes.asSlice(&locs[i])))
+    i = i + usize.ONE
+  }
+  let mut opt = OptOutputs.empty()
+  if Bytes.length(&cached.encodedLlvm) > usize.ZERO {
+    opt.cachedBitcode = run Bytes.copy(Bytes.asSlice(&cached.encodedLlvm))
+  }
+  let dwarfUnit = if Bytes.length(&cached.encodedDwarf) > usize.ZERO {
+    run DwarfUnit.deserialize(Bytes.asSlice(&cached.encodedDwarf))
+  } else {
+    Option<DwarfUnit>.none()
+  }
+  return CompiledUnit {
+    hasErrors: false,
+    errorDetail: Bytes.make(),
+    diagnostics: List<ResolvedDiagnostic>.make(),
+    a64Fragment: move a64Frag,
+    x86Fragment: move x86Frag,
+    localSymbols: move localSymbols,
+    declChunksReplayed: 0,
+    declChunksRun: 0,
+    opt: move opt,
+    dwarfUnit: move dwarfUnit,
+  }
+}
+
+/// Compiles one `vel` module through `Parser.parseUnitWithVel`, builds its position-independent
+/// [`ModuleInterface`], and lowers/emits it through the shared `BodyCache`/SSA/direct/LLVM
+/// pipeline (`M5`, `V1`–`V5`, `P1`–`P7`, `D1`).
+pub effect fn compileVelUnit(
+  unit: &PreprocessedUnit,
+  velCfg: &VelParseConfig,
+  imports: &[ModuleImportEdge],
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  cfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  persist: &mut PersistCache,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &mut IdentTable,
+  policy: &WarningPolicy,
+  dumpSsa: bool,
+) -> CompiledVelUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let parsed = run Parser.parseUnitWithVel(
+    List<u32>.asSlice(&unit.chunks),
+    mode,
+    target,
+    hosted,
+    modeHash,
+    &mut declSess.*,
+    chunkPool,
+    embedPool,
+    &mut idents.*,
+    velCfg,
+    imports,
+    depInterfaces,
+    depModuleIds,
+  )
+  let edgeSpecs = run convertImportEdges(imports)
+  let iface = if parsed.errorCount == 0 {
+    run MI.buildModuleInterface(
+      Bytes.asSlice(&velCfg.modulePath),
+      velCfg.isEntry,
+      &parsed.typed,
+      &parsed.scope,
+      &declSess.types,
+      &idents.*,
+      target,
+      List<ImportEdgeSpec>.asSlice(&edgeSpecs),
+      depInterfaces,
+    )
+  } else {
+    run ModuleInterface.empty(Bytes.asSlice(&velCfg.modulePath))
+  }
+  let mut bmStream = ContentHash.stream()
+  ContentHash.append(&mut bmStream, b"vel-body-mode-v1:")
+  ContentHash.appendWord(&mut bmStream, modeHash.high, 8)
+  ContentHash.appendWord(&mut bmStream, modeHash.low, 8)
+  ContentHash.appendByte(&mut bmStream, if velCfg.isEntry { 1 } else { 0 })
+  ContentHash.append(&mut bmStream, Bytes.asSlice(&velCfg.modulePath))
+  let velBodyModeHash = ContentHash.finish(move bmStream)
+  let mut ssaDump = Bytes.make()
+  let mut dummyP = List<ResolvedDiagnostic>.make()
+  let compiled = run compileParsedUnit(
+    unit,
+    move parsed,
+    mode,
+    target,
+    hosted,
+    cfg,
+    velBodyModeHash,
+    &mut declSess.*,
+    &mut bodyCache.*,
+    &mut persist.*,
+    chunkPool,
+    embedPool,
+    &idents.*,
+    policy,
+    &mut dummyP,
+    dumpSsa,
+    &mut ssaDump,
+  )
+  return CompiledVelUnit {
+    unit: move compiled,
+    iface: move iface,
+    ssaDump: move ssaDump,
+  }
+}
+
 /// Compiles one preprocessed translation unit with persistent on-disk Layer 4 `BodyCache` reuse (§4.5).
 pub effect fn compileUnitWithPersist(
   unit: &PreprocessedUnit,
@@ -1736,6 +1931,60 @@ pub effect fn compileUnitWithPersist(
 ) -> CompiledUnit
   ! OutOfMemoryError
   ? &mut Allocator {
+  let parsed = run Parser.parseTranslationUnit(
+    List<u32>.asSlice(&unit.chunks),
+    mode,
+    target,
+    hosted,
+    modeHash,
+    &mut declSess.*,
+    chunkPool,
+    embedPool,
+    idents,
+  )
+  let mut noSsaDump = Bytes.make()
+  return run compileParsedUnit(
+    unit,
+    move parsed,
+    mode,
+    target,
+    hosted,
+    cfg,
+    modeHash,
+    &mut declSess.*,
+    &mut bodyCache.*,
+    &mut persist.*,
+    chunkPool,
+    embedPool,
+    idents,
+    policy,
+    &mut parserDiagsOut.*,
+    false,
+    &mut noSsaDump,
+  )
+}
+
+effect fn compileParsedUnit(
+  unit: &PreprocessedUnit,
+  parsed: ParseUnitResult,
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  cfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  persist: &mut PersistCache,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  policy: &WarningPolicy,
+  parserDiagsOut: &mut List<ResolvedDiagnostic>,
+  dumpSsa: bool,
+  ssaDump: &mut Bytes,
+) -> CompiledUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
   let optLevel = cfg.optLevel
   // Whole-unit SSA mode: every needed body is lowered before any is emitted (inlining needs the
   // callees; the LLVM backend needs the SSA).
@@ -1749,18 +1998,6 @@ pub effect fn compileUnitWithPersist(
     Level.Speed => 1
     Level.Size => 2
   }
-
-  let parsed = run Parser.parseTranslationUnit(
-    List<u32>.asSlice(&unit.chunks),
-    mode,
-    target,
-    hosted,
-    modeHash,
-    &mut declSess.*,
-    chunkPool,
-    embedPool,
-    idents,
-  )
 
   let mut allDiags = List<ResolvedDiagnostic>.make()
   // Copy parser diagnostics passed in by caller or convert here.
@@ -1999,12 +2236,13 @@ pub effect fn compileUnitWithPersist(
     bi = bi + usize.ONE
   }
 
-  let plan = run Rec.reconcileUnitWithLabels(
+  let plan = run Rec.reconcileUnitWithSymbols(
     &parsed.typed,
     List<TypedBody>.asSlice(&bodies),
     &declSess.types,
     idents,
     List<Bytes>.asSlice(&declSess.asmLabels),
+    List<Bytes>.asSlice(&declSess.linkNames),
     target,
     mode,
   )
@@ -2148,6 +2386,8 @@ pub effect fn compileUnitWithPersist(
       &mut localSymbols,
       &mut opt,
       &mut errorDetail,
+      dumpSsa,
+      &mut ssaDump.*,
     )
   }
 
@@ -2235,6 +2475,10 @@ pub effect fn compileUnitWithPersist(
           },
         )
         run SsaPipeline.prepare(&mut lowered.function, optLevel, &skipped, isAarch64, false)
+        if dumpSsa {
+          run SsaText.append(&lowered.function, &mut ssaDump.*)
+          run Bytes.append(&mut ssaDump.*, b"\n")
+        }
 
         let mut singleA64 = A64Fragment.make()
         let mut singleX86 = X86Fragment.make()
@@ -2873,6 +3117,8 @@ effect fn emitUnitWhole(
   localSymbols: &mut List<Bytes>,
   opt: &mut OptOutputs,
   errorDetail: &mut Bytes,
+  dumpSsa: bool,
+  ssaDump: &mut Bytes,
 ) -> bool
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -3046,6 +3292,10 @@ effect fn emitUnitWhole(
         }
         cand.function.renumberPlaceFiles(List<u64>.asSlice(&kept))
       }
+      if dumpSsa {
+        run SsaText.append(&cand.function, &mut ssaDump.*)
+        run Bytes.append(&mut ssaDump.*, b"\n")
+      }
       run List<LoweredFunction>.append(
         &mut opt.llvmFunctions,
         LoweredFunction {
@@ -3105,6 +3355,10 @@ effect fn emitUnitWhole(
           }
         }
         run SsaPipeline.prepare(&mut cand.function, cfg.optLevel, &skipped, false, false)
+        if dumpSsa {
+          run SsaText.append(&cand.function, &mut ssaDump.*)
+          run Bytes.append(&mut ssaDump.*, b"\n")
+        }
         let mut localDataTemplates = List<LocalDataTemplate>.make()
         let encodedOpt = run emitDirectFunction(
           &cand.function,

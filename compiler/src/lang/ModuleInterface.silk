@@ -1,0 +1,2678 @@
+//! Self-contained, position-independent, serializable module export interface (`lang.ModuleInterface`)
+//! implementing invariants `I3`, `I4`, `V1`–`V3`, `P1`–`P3`, `P7`, and `D1`.
+//!
+//! # Details
+//! - `ModuleInterface` captures strictly a module's public API surface (`pub` functions, `pub`
+//!   globals, `pub` types + target by-value layouts, `pub` enum constants, and explicit `pub import`
+//!   re-exports), with **zero** source line/column numbers (`P7`), **zero** comments, **zero**
+//!   private declarations (`V1`), and **zero** function bodies (`P1`/`P2`).
+//! - Every exported item carries its own `itemHash: ContentHash` so `pub import a.b { Foo }` folds
+//!   only `Foo.itemHash` into the re-exporter's `interfaceHash`, insulating downstream importers from
+//!   unrelated `pub` or private edits in `a.b` (`I4`, `P3`).
+//! - Re-exports preserve the defining module's canonical `definingModule` and `canonicalLinkSymbol`
+//!   verbatim (never re-mangled), and [`injectImportedInterfaces`] interns imported tags in the
+//!   importer's `TypeArena` by `(definingModule, canonicalName)` so diamond imports and re-exports
+//!   always resolve to the exact same `TagId` (`I4`, `V3`).
+
+import c.Ident as Ident { IdentTable }
+import c.Int128 { I128 }
+import c.Loc { Loc as SourceLoc }
+import lang.Config as Config
+import lang.ConstVal { ConstVal }
+import lang.Layout as Layout { FieldLayout, RecordLayout, TypeLayout }
+import lang.Scope as Scope {
+  DeclKind,
+  Linkage,
+  NamespaceMemberKind,
+  NO_INDEX,
+  ResolvedExport,
+  ScopeTable,
+  TagKind as ScopeTagKind,
+}
+import lang.Type {
+  ArrayKind,
+  EnumeratorSpec,
+  FieldSpec,
+  FuncAttrs,
+  Quals,
+  ScalarKind,
+  TagId,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import lang.TypedTree {
+  NO_ASM_LABEL,
+  NO_CONST,
+  NO_DECL,
+  NO_INIT,
+  NO_LINK_NAME,
+  SC_EXTERN,
+  SC_NONE,
+  SC_THREAD_LOCAL,
+  SC_TYPEDEF,
+  Span,
+  TypedDecl,
+  TypedUnit,
+}
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash, Stream as HashStream }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Binary magic `"VMIF"` for persisted `ModuleInterface` records (`PersistCache`).
+pub const MAGIC_MOD_IFACE: u32 = 0x46494D56
+/// Binary format version for [`serializeInterface`] / [`deserializeInterface`].
+pub const MOD_IFACE_VERSION: u32 = 1
+
+/// Sentinel for an absent type or tag index inside [`ExportedTypePool`].
+pub const NO_TYPE_IDX: u32 = u32.MAX
+/// Distinct non-local sentinel when an imported item's defining module is not in `depModuleIds`
+/// (must NOT equal `LOCAL_MODULE = u32.MAX` so foreign types are never mistaken for local!).
+pub const EXTERNAL_UNKNOWN_MODULE: u32 = u32.MAX - 1
+
+// =================================================================================================
+// Import Binding Specifications (decoupled from `ModuleGraph` for Wave 1 composability)
+// =================================================================================================
+
+/// One named member import or re-export item (`x` or `x as y`).
+pub struct ImportItemSpec {
+  pub memberName: Bytes,
+  pub localName: Bytes,
+  pub isPublic: bool,
+}
+
+/// One merged module import edge (`[pub] import a.b [as B] [{ ... }]`).
+pub struct ImportEdgeSpec {
+  pub targetModuleId: u32,
+  pub targetPath: Bytes,
+  pub aliasName: Option<Bytes>,
+  pub aliasIsPublic: bool,
+  pub items: List<ImportItemSpec>,
+}
+
+// =================================================================================================
+// Self-Contained Exported Type Graph (zero `TypeArena` / `IdentTable` IDs, zero source spans)
+// =================================================================================================
+
+/// Discriminant of an exported type node in [`ExportedTypePool`].
+pub enum ExportedTypeKind {
+  Scalar,
+  BitInt,
+  Tag,
+  Pointer,
+  Array,
+  Function,
+  Typedef,
+  Qualified,
+  Atomic,
+}
+
+/// One node in an interface's self-contained [`ExportedTypePool`].
+pub struct ExportedTypeNode {
+  pub kind: ExportedTypeKind,
+  pub scalar: ScalarKind,
+  pub bitIntWidth: u32,
+  pub bitIntSigned: bool,
+  /// Index into `ExportedTypePool.tags` when `kind == ExportedTypeKind.Tag`.
+  pub tagIdx: u32,
+  /// Inner/return/element/pointee/underlying node index into `ExportedTypePool.nodes`.
+  pub inner: u32,
+  pub quals: Quals,
+  pub arrayKind: ArrayKind,
+  pub arrayLen: u64,
+  pub params: List<u32>,
+  pub isVariadic: bool,
+  pub hasPrototype: bool,
+  pub funcAttrs: FuncAttrs,
+  pub typedefName: Bytes,
+}
+
+/// One field of an exported `struct` or `union`, including visibility (`V3`) and target layout.
+pub struct ExportedField {
+  pub name: Bytes,
+  pub typeIdx: u32,
+  pub isBitField: bool,
+  pub bitWidth: u32,
+  pub explicitAlign: u32,
+  pub isAnonymousRecord: bool,
+  pub isFlexibleArray: bool,
+  pub isPublic: bool,
+  pub byteOffset: u64,
+  pub bitOffset: u64,
+}
+
+/// One enumerator of an exported `enum` (`V3`: variants are public as part of the value domain).
+pub struct ExportedEnumerator {
+  pub name: Bytes,
+  pub valueHi: u64,
+  pub valueLo: u64,
+  pub isUnsigned: bool,
+}
+
+/// One exported `struct`, `union`, or `enum` definition carrying canonical nominal identity and
+/// target by-value layout (`V2`, `V3`, `P7`).
+pub struct ExportedTag {
+  /// Canonical defining module path (preserved across `pub import` re-exports, `I4`).
+  pub ownerModule: Bytes,
+  pub canonicalName: Bytes,
+  pub kind: TagKind,
+  /// `false` for opaque forward-declared types exposed behind a pointer (`V2`).
+  pub isComplete: bool,
+  pub isPublic: bool,
+  pub packAlign: u32,
+  pub recordAlign: u32,
+  pub hasFixedEnumType: bool,
+  pub isTransparentUnion: bool,
+  pub enumUnderlyingTypeIdx: u32,
+  /// Target by-value byte size (`0` when incomplete; part of `interfaceHash` per `V3`).
+  pub layoutSize: u64,
+  /// Target by-value byte alignment (`0` when incomplete; part of `interfaceHash` per `V3`).
+  pub layoutAlign: u32,
+  pub fields: List<ExportedField>,
+  pub enumerators: List<ExportedEnumerator>,
+}
+
+/// Self-contained exported type graph owned by one [`ModuleInterface`].
+pub struct ExportedTypePool {
+  pub nodes: List<ExportedTypeNode>,
+  pub tags: List<ExportedTag>,
+}
+
+impl ExportedTypePool {
+  pub fn make() -> ExportedTypePool {
+    return ExportedTypePool {
+      nodes: List<ExportedTypeNode>.make(),
+      tags: List<ExportedTag>.make(),
+    }
+  }
+}
+
+// =================================================================================================
+// Public Export Table & `ModuleInterface`
+// =================================================================================================
+
+/// Discriminant of one exported item in [`ModuleInterface.exports`].
+pub enum ExportKind {
+  Function,
+  Object,
+  Type,
+  EnumConst,
+  Namespace,
+}
+
+/// One public entry in a module's export table (`I3`, `I4`, `V1`–`V3`, `P1`).
+pub struct ExportedItem {
+  /// Public name exposed by THIS module (may be aliased via `pub import a.b { Bar as Baz }`).
+  pub exportName: Bytes,
+  pub kind: ExportKind,
+  /// Canonical defining module path (never overwritten by re-exporters, `I4`).
+  pub definingModule: Bytes,
+  /// Canonical unprefixed ABI link symbol (e.g. `<MANGLE_PREFIX>1a1b__foo`; never re-mangled on `pub import`).
+  pub canonicalLinkSymbol: Bytes,
+  /// Type index in `ModuleInterface.pool.nodes` (`NO_TYPE_IDX` for `ExportKind.Namespace`).
+  pub typeIdx: u32,
+  /// Integer constant value for `ExportKind.EnumConst` (or `constexpr` integer).
+  pub constVal: i64,
+  /// Target canonical module path for `ExportKind.Namespace` (`pub import a.b as B`).
+  pub targetNamespaceModule: Bytes,
+  /// Target module's `interfaceHash` for `ExportKind.Namespace`.
+  pub targetNamespaceHash: ContentHash,
+  pub isNoreturn: bool,
+  pub isReturnsTwice: bool,
+  pub isThreadLocal: bool,
+  pub isConstexpr: bool,
+  /// Position-independent 128-bit semantic hash of this single export (`I4`, `P3`, `P7`).
+  pub itemHash: ContentHash,
+}
+
+/// Complete, position-independent public interface of one `vel` module.
+pub struct ModuleInterface {
+  pub modulePath: Bytes,
+  /// Deterministic 128-bit hash of the module's public API surface (zero private decls, zero line
+  /// numbers, zero bodies).
+  pub interfaceHash: ContentHash,
+  pub pool: ExportedTypePool,
+  /// Public exports sorted lexicographically by `exportName`.
+  pub exports: List<ExportedItem>,
+  /// Non-public top-level names recorded solely to diagnose `PrivateMemberAccess` vs
+  /// `UnknownModuleMember`. STRICTLY EXCLUDED from `interfaceHash` (`V1`, `P2`, `P3`)!
+  pub privateNames: List<Bytes>,
+}
+
+impl ModuleInterface {
+  pub effect fn empty(modulePath: &[u8]) -> ModuleInterface
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut s = ContentHash.stream()
+    ContentHash.append(&mut s, b"mod-iface-v1:")
+    ContentHash.append(&mut s, modulePath)
+    let h = ContentHash.finish(move s)
+    return ModuleInterface {
+      modulePath: run Bytes.copy(modulePath),
+      interfaceHash: h,
+      pool: ExportedTypePool.make(),
+      exports: List<ExportedItem>.make(),
+      privateNames: List<Bytes>.make(),
+    }
+  }
+
+  /// Looks up a public export by exact `name`.
+  pub fn findExport(self: &Self, name: &[u8]) -> Option<&ExportedItem> {
+    let slice = List<ExportedItem>.asSlice(&self.exports)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      if sameBytes(Bytes.asSlice(&slice[i].exportName), name) {
+        return Option<&ExportedItem>.some(&slice[i])
+      }
+      i = i + usize.ONE
+    }
+    return Option<&ExportedItem>.none()
+  }
+
+  /// Returns `true` if `name` is a known private top-level declaration of this module.
+  pub fn hasPrivateName(self: &Self, name: &[u8]) -> bool {
+    let slice = List<Bytes>.asSlice(&self.privateNames)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      if sameBytes(Bytes.asSlice(&slice[i]), name) {
+        return true
+      }
+      i = i + usize.ONE
+    }
+    return false
+  }
+}
+
+/// Diagnostic kind produced while injecting imported interfaces into a module's scope.
+pub enum InjectErrorKind {
+  PrivateMemberAccess,
+  UnknownModuleMember,
+  ImportNameCollision,
+  MissingDependencyInterface,
+}
+
+/// One error reported by [`injectImportedInterfaces`].
+pub struct InjectError {
+  pub kind: InjectErrorKind,
+  pub targetModule: Bytes,
+  pub memberName: Bytes,
+  pub localName: Bytes,
+}
+
+/// Result of [`injectImportedInterfaces`].
+pub struct InjectResult {
+  pub errors: List<InjectError>,
+  pub ok: bool,
+}
+
+// =================================================================================================
+// Low-level Byte / Enum Tag Helpers
+// =================================================================================================
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn lessBytes(a: &[u8], b: &[u8]) -> bool {
+  let limit = if a.length < b.length { a.length } else { b.length }
+  let mut i = usize.ZERO
+  while i < limit {
+    if a[i] != b[i] {
+      return a[i] < b[i]
+    }
+    i = i + usize.ONE
+  }
+  return a.length < b.length
+}
+
+fn exportKindTag(k: ExportKind) -> u8 {
+  return match k {
+    ExportKind.Function => 1
+    ExportKind.Object => 2
+    ExportKind.Type => 3
+    ExportKind.EnumConst => 4
+    ExportKind.Namespace => 5
+  }
+}
+
+fn exportKindFromTag(tag: u8) -> Option<ExportKind> {
+  return match tag {
+    1 => Option<ExportKind>.some(ExportKind.Function)
+    2 => Option<ExportKind>.some(ExportKind.Object)
+    3 => Option<ExportKind>.some(ExportKind.Type)
+    4 => Option<ExportKind>.some(ExportKind.EnumConst)
+    5 => Option<ExportKind>.some(ExportKind.Namespace)
+    _ => Option<ExportKind>.none()
+  }
+}
+
+fn typeKindTag(k: ExportedTypeKind) -> u8 {
+  return match k {
+    ExportedTypeKind.Scalar => 1
+    ExportedTypeKind.BitInt => 2
+    ExportedTypeKind.Tag => 3
+    ExportedTypeKind.Pointer => 4
+    ExportedTypeKind.Array => 5
+    ExportedTypeKind.Function => 6
+    ExportedTypeKind.Typedef => 7
+    ExportedTypeKind.Qualified => 8
+    ExportedTypeKind.Atomic => 9
+  }
+}
+
+fn typeKindFromTag(tag: u8) -> Option<ExportedTypeKind> {
+  return match tag {
+    1 => Option<ExportedTypeKind>.some(ExportedTypeKind.Scalar)
+    2 => Option<ExportedTypeKind>.some(ExportedTypeKind.BitInt)
+    3 => Option<ExportedTypeKind>.some(ExportedTypeKind.Tag)
+    4 => Option<ExportedTypeKind>.some(ExportedTypeKind.Pointer)
+    5 => Option<ExportedTypeKind>.some(ExportedTypeKind.Array)
+    6 => Option<ExportedTypeKind>.some(ExportedTypeKind.Function)
+    7 => Option<ExportedTypeKind>.some(ExportedTypeKind.Typedef)
+    8 => Option<ExportedTypeKind>.some(ExportedTypeKind.Qualified)
+    9 => Option<ExportedTypeKind>.some(ExportedTypeKind.Atomic)
+    _ => Option<ExportedTypeKind>.none()
+  }
+}
+
+fn tagKindByte(k: TagKind) -> u8 {
+  return match k {
+    TagKind.Struct => 1
+    TagKind.Union => 2
+    TagKind.Enum => 3
+  }
+}
+
+fn tagKindFromByte(b: u8) -> Option<TagKind> {
+  return match b {
+    1 => Option<TagKind>.some(TagKind.Struct)
+    2 => Option<TagKind>.some(TagKind.Union)
+    3 => Option<TagKind>.some(TagKind.Enum)
+    _ => Option<TagKind>.none()
+  }
+}
+
+fn toScopeTagKind(k: TagKind) -> ScopeTagKind {
+  return match k {
+    TagKind.Struct => ScopeTagKind.Struct
+    TagKind.Union => ScopeTagKind.Union
+    TagKind.Enum => ScopeTagKind.Enum
+  }
+}
+
+fn arrayKindByte(k: ArrayKind) -> u8 {
+  return match k {
+    ArrayKind.Constant => 1
+    ArrayKind.Incomplete => 2
+    ArrayKind.Variable => 3
+    ArrayKind.Star => 4
+  }
+}
+
+fn arrayKindFromByte(b: u8) -> Option<ArrayKind> {
+  return match b {
+    1 => Option<ArrayKind>.some(ArrayKind.Constant)
+    2 => Option<ArrayKind>.some(ArrayKind.Incomplete)
+    3 => Option<ArrayKind>.some(ArrayKind.Variable)
+    4 => Option<ArrayKind>.some(ArrayKind.Star)
+    _ => Option<ArrayKind>.none()
+  }
+}
+
+fn scalarKindByte(k: ScalarKind) -> u8 {
+  return match k {
+    ScalarKind.Void => 0
+    ScalarKind.Bool => 1
+    ScalarKind.Char => 2
+    ScalarKind.SignedChar => 3
+    ScalarKind.UnsignedChar => 4
+    ScalarKind.Short => 5
+    ScalarKind.UnsignedShort => 6
+    ScalarKind.Int => 7
+    ScalarKind.UnsignedInt => 8
+    ScalarKind.Long => 9
+    ScalarKind.UnsignedLong => 10
+    ScalarKind.LongLong => 11
+    ScalarKind.UnsignedLongLong => 12
+    ScalarKind.Int128 => 13
+    ScalarKind.UnsignedInt128 => 14
+    ScalarKind.Float => 15
+    ScalarKind.Double => 16
+    ScalarKind.LongDouble => 17
+    ScalarKind.NullPtrT => 18
+    ScalarKind.ComplexFloat => 19
+    ScalarKind.ComplexDouble => 20
+    ScalarKind.ComplexLongDouble => 21
+    ScalarKind.Decimal32 => 22
+    ScalarKind.Decimal64 => 23
+    ScalarKind.Decimal128 => 24
+    ScalarKind.Decimal64x => 25
+    ScalarKind.Decimal128x => 26
+    ScalarKind.Float16 => 27
+    ScalarKind.Float32 => 28
+    ScalarKind.Float64 => 29
+    ScalarKind.Float128 => 30
+    ScalarKind.Float32x => 31
+    ScalarKind.Float64x => 32
+    ScalarKind.Float128x => 33
+    ScalarKind.ImaginaryFloat => 34
+    ScalarKind.ImaginaryDouble => 35
+    ScalarKind.ImaginaryLongDouble => 36
+    ScalarKind.ImaginaryFloat16 => 37
+    ScalarKind.ImaginaryFloat32 => 38
+    ScalarKind.ImaginaryFloat64 => 39
+    ScalarKind.ImaginaryFloat128 => 40
+    ScalarKind.ImaginaryFloat32x => 41
+    ScalarKind.ImaginaryFloat64x => 42
+    ScalarKind.ImaginaryFloat128x => 43
+    ScalarKind.ComplexFloat16 => 44
+    ScalarKind.ComplexFloat32 => 45
+    ScalarKind.ComplexFloat64 => 46
+    ScalarKind.ComplexFloat128 => 47
+    ScalarKind.ComplexFloat32x => 48
+    ScalarKind.ComplexFloat64x => 49
+    ScalarKind.ComplexFloat128x => 50
+  }
+}
+
+fn scalarKindFromByte(b: u8) -> Option<ScalarKind> {
+  return match b {
+    0 => Option<ScalarKind>.some(ScalarKind.Void)
+    1 => Option<ScalarKind>.some(ScalarKind.Bool)
+    2 => Option<ScalarKind>.some(ScalarKind.Char)
+    3 => Option<ScalarKind>.some(ScalarKind.SignedChar)
+    4 => Option<ScalarKind>.some(ScalarKind.UnsignedChar)
+    5 => Option<ScalarKind>.some(ScalarKind.Short)
+    6 => Option<ScalarKind>.some(ScalarKind.UnsignedShort)
+    7 => Option<ScalarKind>.some(ScalarKind.Int)
+    8 => Option<ScalarKind>.some(ScalarKind.UnsignedInt)
+    9 => Option<ScalarKind>.some(ScalarKind.Long)
+    10 => Option<ScalarKind>.some(ScalarKind.UnsignedLong)
+    11 => Option<ScalarKind>.some(ScalarKind.LongLong)
+    12 => Option<ScalarKind>.some(ScalarKind.UnsignedLongLong)
+    13 => Option<ScalarKind>.some(ScalarKind.Int128)
+    14 => Option<ScalarKind>.some(ScalarKind.UnsignedInt128)
+    15 => Option<ScalarKind>.some(ScalarKind.Float)
+    16 => Option<ScalarKind>.some(ScalarKind.Double)
+    17 => Option<ScalarKind>.some(ScalarKind.LongDouble)
+    18 => Option<ScalarKind>.some(ScalarKind.NullPtrT)
+    19 => Option<ScalarKind>.some(ScalarKind.ComplexFloat)
+    20 => Option<ScalarKind>.some(ScalarKind.ComplexDouble)
+    21 => Option<ScalarKind>.some(ScalarKind.ComplexLongDouble)
+    22 => Option<ScalarKind>.some(ScalarKind.Decimal32)
+    23 => Option<ScalarKind>.some(ScalarKind.Decimal64)
+    24 => Option<ScalarKind>.some(ScalarKind.Decimal128)
+    25 => Option<ScalarKind>.some(ScalarKind.Decimal64x)
+    26 => Option<ScalarKind>.some(ScalarKind.Decimal128x)
+    27 => Option<ScalarKind>.some(ScalarKind.Float16)
+    28 => Option<ScalarKind>.some(ScalarKind.Float32)
+    29 => Option<ScalarKind>.some(ScalarKind.Float64)
+    30 => Option<ScalarKind>.some(ScalarKind.Float128)
+    31 => Option<ScalarKind>.some(ScalarKind.Float32x)
+    32 => Option<ScalarKind>.some(ScalarKind.Float64x)
+    33 => Option<ScalarKind>.some(ScalarKind.Float128x)
+    34 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat)
+    35 => Option<ScalarKind>.some(ScalarKind.ImaginaryDouble)
+    36 => Option<ScalarKind>.some(ScalarKind.ImaginaryLongDouble)
+    37 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat16)
+    38 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat32)
+    39 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat64)
+    40 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat128)
+    41 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat32x)
+    42 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat64x)
+    43 => Option<ScalarKind>.some(ScalarKind.ImaginaryFloat128x)
+    44 => Option<ScalarKind>.some(ScalarKind.ComplexFloat16)
+    45 => Option<ScalarKind>.some(ScalarKind.ComplexFloat32)
+    46 => Option<ScalarKind>.some(ScalarKind.ComplexFloat64)
+    47 => Option<ScalarKind>.some(ScalarKind.ComplexFloat128)
+    48 => Option<ScalarKind>.some(ScalarKind.ComplexFloat32x)
+    49 => Option<ScalarKind>.some(ScalarKind.ComplexFloat64x)
+    50 => Option<ScalarKind>.some(ScalarKind.ComplexFloat128x)
+    _ => Option<ScalarKind>.none()
+  }
+}
+
+fn emptyExportedNode(kind: ExportedTypeKind) -> ExportedTypeNode {
+  return ExportedTypeNode {
+    kind: kind,
+    scalar: ScalarKind.Void,
+    bitIntWidth: 0,
+    bitIntSigned: false,
+    tagIdx: NO_TYPE_IDX,
+    inner: NO_TYPE_IDX,
+    quals: Quals.none(),
+    arrayKind: ArrayKind.Constant,
+    arrayLen: 0,
+    params: List<u32>.make(),
+    isVariadic: false,
+    hasPrototype: true,
+    funcAttrs: FuncAttrs.none(),
+    typedefName: Bytes.make(),
+  }
+}
+
+fn findDepInterface<'a>(deps: &'a [ModuleInterface], path: &[u8]) -> Option<&'a ModuleInterface> {
+  let mut i = usize.ZERO
+  while i < deps.length {
+    if sameBytes(Bytes.asSlice(&deps[i].modulePath), path) {
+      return Option<&'a ModuleInterface>.some(&deps[i])
+    }
+    i = i + usize.ONE
+  }
+  return Option<&'a ModuleInterface>.none()
+}
+
+fn findDepIndex(deps: &[ModuleInterface], path: &[u8]) -> usize {
+  let mut i = usize.ZERO
+  while i < deps.length {
+    if sameBytes(Bytes.asSlice(&deps[i].modulePath), path) {
+      return i
+    }
+    i = i + usize.ONE
+  }
+  return usize.MAX
+}
+
+// =================================================================================================
+// Cycle-Safe Export from `TypeArena` -> `ExportedTypePool`
+// =================================================================================================
+
+struct ExportMemo {
+  /// Maps `TypeId.index` -> index in `pool.nodes` (`NO_TYPE_IDX` if unseen).
+  typeMap: List<u32>,
+  /// Maps `TagId.index` -> index in `pool.tags` (`NO_TYPE_IDX` if unseen).
+  tagMap: List<u32>,
+}
+
+effect fn makeExportMemo(typeCount: usize, tagCount: usize) -> ExportMemo
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut typeMap = run List<u32>.makeWithCapacity(typeCount)
+  run List<u32>.appendRepeated(&mut typeMap, NO_TYPE_IDX, typeCount)
+  let mut tagMap = run List<u32>.makeWithCapacity(tagCount)
+  run List<u32>.appendRepeated(&mut tagMap, NO_TYPE_IDX, tagCount)
+  return ExportMemo { typeMap: move typeMap, tagMap: move tagMap }
+}
+
+effect fn exportTag(
+  tagId: TagId,
+  currentModulePath: &[u8],
+  types: &TypeArena,
+  target: &CTarget,
+  pool: &mut ExportedTypePool,
+  memo: &mut ExportMemo,
+) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tidx = u32.toUsize(tagId.index)
+  if tidx < List<u32>.length(&memo.tagMap) {
+    let existing = List<u32>.get(&memo.tagMap, tidx)
+    if existing != NO_TYPE_IDX {
+      return existing
+    }
+  }
+  let rec = types.tagRecord(tagId)
+  let ownerSlice = Bytes.asSlice(&rec.identity.ownerModule)
+  let owner = if ownerSlice.length > usize.ZERO {
+    run Bytes.copy(ownerSlice)
+  } else {
+    run Bytes.copy(currentModulePath)
+  }
+  let canonName = run Bytes.copy(Bytes.asSlice(&rec.identity.tagName))
+
+  // Reserve slot before recursing into fields so self-referential structs terminate cleanly.
+  let outTagIdx = usize.toU32(List<ExportedTag>.length(&pool.tags))
+  run List<ExportedTag>.append(
+    &mut pool.tags,
+    ExportedTag {
+      ownerModule: move owner,
+      canonicalName: move canonName,
+      kind: rec.kind,
+      isComplete: rec.isComplete,
+      isPublic: rec.isPublic,
+      packAlign: rec.packAlign,
+      recordAlign: rec.recordAlign,
+      hasFixedEnumType: rec.hasFixedEnumType,
+      isTransparentUnion: rec.isTransparentUnion,
+      enumUnderlyingTypeIdx: NO_TYPE_IDX,
+      layoutSize: 0,
+      layoutAlign: 0,
+      fields: List<ExportedField>.make(),
+      enumerators: List<ExportedEnumerator>.make(),
+    },
+  )
+  while List<u32>.length(&memo.tagMap) <= tidx {
+    run List<u32>.append(&mut memo.tagMap, NO_TYPE_IDX)
+  }
+  List<u32>.set(&mut memo.tagMap, tidx, outTagIdx)
+
+  if rec.kind == TagKind.Enum {
+    let underIdx = run exportType(rec.enumUnderlying, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+    let mut layoutSize: u64 = 0
+    let mut layoutAlign: u32 = 0
+    if rec.isComplete {
+      if let Option<TypeLayout>.Some { value: tl } = run Layout.typeLayout(types, rec.enumUnderlying, target) {
+        layoutSize = tl.size
+        layoutAlign = tl.alignment
+      }
+    }
+    let enums = List<EnumeratorSpec>.asSlice(&rec.enumerators)
+    let mut outEnums = run List<ExportedEnumerator>.makeWithCapacity(enums.length)
+    let mut ei = usize.ZERO
+    while ei < enums.length {
+      run List<ExportedEnumerator>.append(
+        &mut outEnums,
+        ExportedEnumerator {
+          name: run Bytes.copy(Bytes.asSlice(&enums[ei].name)),
+          valueHi: enums[ei].value.hi,
+          valueLo: enums[ei].value.lo,
+          isUnsigned: enums[ei].isUnsigned,
+        },
+      )
+      ei = ei + usize.ONE
+    }
+    let mut tagsMut = List<ExportedTag>.asMutSlice(&mut pool.tags)
+    let slot = u32.toUsize(outTagIdx)
+    tagsMut[slot].enumUnderlyingTypeIdx = underIdx
+    tagsMut[slot].layoutSize = layoutSize
+    tagsMut[slot].layoutAlign = layoutAlign
+    tagsMut[slot].enumerators = move outEnums
+    return outTagIdx
+  }
+
+  // Struct / Union: compute target layout (size, alignment, per-field offsets) for `V3` hashing.
+  let mut recSize: u64 = 0
+  let mut recAlign: u32 = 0
+  let mut fieldLayouts = List<FieldLayout>.make()
+  if rec.isComplete {
+    if let Option<RecordLayout>.Some { value: rl } = move run Layout.layoutRecord(types, tagId, target) {
+      recSize = rl.size
+      recAlign = rl.alignment
+      fieldLayouts = move rl.fields
+    }
+  }
+  let flSlice = List<FieldLayout>.asSlice(&fieldLayouts)
+  let fields = List<FieldSpec>.asSlice(&rec.fields)
+  let mut outFields = run List<ExportedField>.makeWithCapacity(fields.length)
+  let mut fi = usize.ZERO
+  while fi < fields.length {
+    let f = &fields[fi]
+    let fTyIdx = run exportType(f.ty, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+    let mut byteOff: u64 = 0
+    let mut bitOff: u64 = 0
+    let mut fli = usize.ZERO
+    while fli < flSlice.length {
+      if u32.toUsize(flSlice[fli].fieldIndex) == fi {
+        byteOff = flSlice[fli].byteOffset
+        bitOff = flSlice[fli].bitOffset
+        break
+      }
+      fli = fli + usize.ONE
+    }
+    run List<ExportedField>.append(
+      &mut outFields,
+      ExportedField {
+        name: run Bytes.copy(Bytes.asSlice(&f.name)),
+        typeIdx: fTyIdx,
+        isBitField: f.isBitField,
+        bitWidth: f.bitWidth,
+        explicitAlign: f.explicitAlign,
+        isAnonymousRecord: f.isAnonymousRecord,
+        isFlexibleArray: f.isFlexibleArray,
+        isPublic: f.isPublic,
+        byteOffset: byteOff,
+        bitOffset: bitOff,
+      },
+    )
+    fi = fi + usize.ONE
+  }
+  let mut tagsMut = List<ExportedTag>.asMutSlice(&mut pool.tags)
+  let slot = u32.toUsize(outTagIdx)
+  tagsMut[slot].layoutSize = recSize
+  tagsMut[slot].layoutAlign = recAlign
+  tagsMut[slot].fields = move outFields
+  return outTagIdx
+}
+
+effect fn exportType(
+  ty: TypeId,
+  currentModulePath: &[u8],
+  types: &TypeArena,
+  target: &CTarget,
+  pool: &mut ExportedTypePool,
+  memo: &mut ExportMemo,
+) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !ty.isValid() { return NO_TYPE_IDX }
+  let tidx = u32.toUsize(ty.index)
+  if tidx < List<u32>.length(&memo.typeMap) {
+    let existing = List<u32>.get(&memo.typeMap, tidx)
+    if existing != NO_TYPE_IDX {
+      return existing
+    }
+  }
+  let n = types.node(ty)
+  // Reserve node slot first to prevent infinite recursion on pointer-to-self typedef cycles.
+  let outIdx = usize.toU32(List<ExportedTypeNode>.length(&pool.nodes))
+  run List<ExportedTypeNode>.append(&mut pool.nodes, emptyExportedNode(ExportedTypeKind.Scalar))
+  while List<u32>.length(&memo.typeMap) <= tidx {
+    run List<u32>.append(&mut memo.typeMap, NO_TYPE_IDX)
+  }
+  List<u32>.set(&mut memo.typeMap, tidx, outIdx)
+
+  let built = match n.kind {
+    TypeKind.Scalar => {
+      let mut en = emptyExportedNode(ExportedTypeKind.Scalar)
+      en.scalar = n.scalar
+      move en
+    }
+    TypeKind.BitInt => {
+      let mut en = emptyExportedNode(ExportedTypeKind.BitInt)
+      en.bitIntWidth = n.bitIntWidth
+      en.bitIntSigned = n.bitIntSigned
+      move en
+    }
+    TypeKind.Tag => {
+      let tagIdx = run exportTag(n.tag, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let mut en = emptyExportedNode(ExportedTypeKind.Tag)
+      en.tagIdx = tagIdx
+      move en
+    }
+    TypeKind.Pointer => {
+      let innerIdx = run exportType(n.inner, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let mut en = emptyExportedNode(ExportedTypeKind.Pointer)
+      en.inner = innerIdx
+      move en
+    }
+    TypeKind.Array => {
+      let innerIdx = run exportType(n.inner, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let mut en = emptyExportedNode(ExportedTypeKind.Array)
+      en.inner = innerIdx
+      en.arrayKind = n.arrayKind
+      en.arrayLen = n.arrayLen
+      move en
+    }
+    TypeKind.Function => {
+      let retIdx = run exportType(n.inner, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let ps = List<TypeId>.asSlice(&n.params)
+      let mut outParams = run List<u32>.makeWithCapacity(ps.length)
+      let mut pi = usize.ZERO
+      while pi < ps.length {
+        let pIdx = run exportType(ps[pi], currentModulePath, types, target, &mut pool.*, &mut memo.*)
+        run List<u32>.append(&mut outParams, pIdx)
+        pi = pi + usize.ONE
+      }
+      let mut en = emptyExportedNode(ExportedTypeKind.Function)
+      en.inner = retIdx
+      en.params = move outParams
+      en.isVariadic = n.isVariadic
+      en.hasPrototype = n.hasPrototype
+      en.funcAttrs = n.funcAttrs
+      move en
+    }
+    TypeKind.Typedef => {
+      let innerIdx = run exportType(n.inner, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let mut en = emptyExportedNode(ExportedTypeKind.Typedef)
+      en.inner = innerIdx
+      en.typedefName = run Bytes.copy(Bytes.asSlice(&n.typedefName))
+      move en
+    }
+    TypeKind.Qualified => {
+      let innerIdx = run exportType(n.inner, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let mut en = emptyExportedNode(ExportedTypeKind.Qualified)
+      en.inner = innerIdx
+      en.quals = n.quals
+      move en
+    }
+    TypeKind.Atomic => {
+      let innerIdx = run exportType(n.inner, currentModulePath, types, target, &mut pool.*, &mut memo.*)
+      let mut en = emptyExportedNode(ExportedTypeKind.Atomic)
+      en.inner = innerIdx
+      move en
+    }
+  }
+  let mut nodesMut = List<ExportedTypeNode>.asMutSlice(&mut pool.nodes)
+  nodesMut[u32.toUsize(outIdx)] = move built
+  return outIdx
+}
+
+/// Copies a reachable type subgraph from `srcPool` into `dstPool` (used when re-exporting items
+/// via `pub import`, keeping `ModuleInterface` self-contained without pulling unrelated types!).
+effect fn copyTypeBetweenPools(
+  srcPool: &ExportedTypePool,
+  srcIdx: u32,
+  dstPool: &mut ExportedTypePool,
+  nodeMap: &mut List<u32>,
+  tagMap: &mut List<u32>,
+) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if srcIdx == NO_TYPE_IDX { return NO_TYPE_IDX }
+  let su = u32.toUsize(srcIdx)
+  let srcNodes = List<ExportedTypeNode>.asSlice(&srcPool.nodes)
+  if su >= srcNodes.length { return NO_TYPE_IDX }
+  if su < List<u32>.length(&nodeMap.*) {
+    let prev = List<u32>.get(&nodeMap.*, su)
+    if prev != NO_TYPE_IDX { return prev }
+  }
+  let outIdx = usize.toU32(List<ExportedTypeNode>.length(&dstPool.nodes))
+  run List<ExportedTypeNode>.append(&mut dstPool.nodes, emptyExportedNode(ExportedTypeKind.Scalar))
+  while List<u32>.length(&nodeMap.*) <= su {
+    run List<u32>.append(&mut nodeMap.*, NO_TYPE_IDX)
+  }
+  List<u32>.set(&mut nodeMap.*, su, outIdx)
+
+  let sn = &srcNodes[su]
+  let mut dn = emptyExportedNode(sn.kind)
+  dn.scalar = sn.scalar
+  dn.bitIntWidth = sn.bitIntWidth
+  dn.bitIntSigned = sn.bitIntSigned
+  dn.quals = sn.quals
+  dn.arrayKind = sn.arrayKind
+  dn.arrayLen = sn.arrayLen
+  dn.isVariadic = sn.isVariadic
+  dn.hasPrototype = sn.hasPrototype
+  dn.funcAttrs = sn.funcAttrs
+  dn.typedefName = run Bytes.copy(Bytes.asSlice(&sn.typedefName))
+
+  if sn.kind == ExportedTypeKind.Tag {
+    dn.tagIdx = run copyTagBetweenPools(srcPool, sn.tagIdx, &mut dstPool.*, &mut nodeMap.*, &mut tagMap.*)
+  } else if sn.kind == ExportedTypeKind.Function {
+    dn.inner = run copyTypeBetweenPools(srcPool, sn.inner, &mut dstPool.*, &mut nodeMap.*, &mut tagMap.*)
+    let ps = List<u32>.asSlice(&sn.params)
+    let mut outP = run List<u32>.makeWithCapacity(ps.length)
+    let mut pi = usize.ZERO
+    while pi < ps.length {
+      let cp = run copyTypeBetweenPools(srcPool, ps[pi], &mut dstPool.*, &mut nodeMap.*, &mut tagMap.*)
+      run List<u32>.append(&mut outP, cp)
+      pi = pi + usize.ONE
+    }
+    dn.params = move outP
+  } else if sn.inner != NO_TYPE_IDX {
+    dn.inner = run copyTypeBetweenPools(srcPool, sn.inner, &mut dstPool.*, &mut nodeMap.*, &mut tagMap.*)
+  }
+
+  let mut dstNodes = List<ExportedTypeNode>.asMutSlice(&mut dstPool.nodes)
+  dstNodes[u32.toUsize(outIdx)] = move dn
+  return outIdx
+}
+
+effect fn copyTagBetweenPools(
+  srcPool: &ExportedTypePool,
+  srcTagIdx: u32,
+  dstPool: &mut ExportedTypePool,
+  nodeMap: &mut List<u32>,
+  tagMap: &mut List<u32>,
+) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if srcTagIdx == NO_TYPE_IDX { return NO_TYPE_IDX }
+  let su = u32.toUsize(srcTagIdx)
+  let srcTags = List<ExportedTag>.asSlice(&srcPool.tags)
+  if su >= srcTags.length { return NO_TYPE_IDX }
+  if su < List<u32>.length(&tagMap.*) {
+    let prev = List<u32>.get(&tagMap.*, su)
+    if prev != NO_TYPE_IDX { return prev }
+  }
+  let st = &srcTags[su]
+  let outTagIdx = usize.toU32(List<ExportedTag>.length(&dstPool.tags))
+  run List<ExportedTag>.append(
+    &mut dstPool.tags,
+    ExportedTag {
+      ownerModule: run Bytes.copy(Bytes.asSlice(&st.ownerModule)),
+      canonicalName: run Bytes.copy(Bytes.asSlice(&st.canonicalName)),
+      kind: st.kind,
+      isComplete: st.isComplete,
+      isPublic: st.isPublic,
+      packAlign: st.packAlign,
+      recordAlign: st.recordAlign,
+      hasFixedEnumType: st.hasFixedEnumType,
+      isTransparentUnion: st.isTransparentUnion,
+      enumUnderlyingTypeIdx: NO_TYPE_IDX,
+      layoutSize: st.layoutSize,
+      layoutAlign: st.layoutAlign,
+      fields: List<ExportedField>.make(),
+      enumerators: List<ExportedEnumerator>.make(),
+    },
+  )
+  while List<u32>.length(&tagMap.*) <= su {
+    run List<u32>.append(&mut tagMap.*, NO_TYPE_IDX)
+  }
+  List<u32>.set(&mut tagMap.*, su, outTagIdx)
+
+  let under = run copyTypeBetweenPools(srcPool, st.enumUnderlyingTypeIdx, &mut dstPool.*, &mut nodeMap.*, &mut tagMap.*)
+  let sFields = List<ExportedField>.asSlice(&st.fields)
+  let mut dFields = run List<ExportedField>.makeWithCapacity(sFields.length)
+  let mut fi = usize.ZERO
+  while fi < sFields.length {
+    let f = &sFields[fi]
+    let fTy = run copyTypeBetweenPools(srcPool, f.typeIdx, &mut dstPool.*, &mut nodeMap.*, &mut tagMap.*)
+    run List<ExportedField>.append(
+      &mut dFields,
+      ExportedField {
+        name: run Bytes.copy(Bytes.asSlice(&f.name)),
+        typeIdx: fTy,
+        isBitField: f.isBitField,
+        bitWidth: f.bitWidth,
+        explicitAlign: f.explicitAlign,
+        isAnonymousRecord: f.isAnonymousRecord,
+        isFlexibleArray: f.isFlexibleArray,
+        isPublic: f.isPublic,
+        byteOffset: f.byteOffset,
+        bitOffset: f.bitOffset,
+      },
+    )
+    fi = fi + usize.ONE
+  }
+  let sEnums = List<ExportedEnumerator>.asSlice(&st.enumerators)
+  let mut dEnums = run List<ExportedEnumerator>.makeWithCapacity(sEnums.length)
+  let mut ei = usize.ZERO
+  while ei < sEnums.length {
+    run List<ExportedEnumerator>.append(
+      &mut dEnums,
+      ExportedEnumerator {
+        name: run Bytes.copy(Bytes.asSlice(&sEnums[ei].name)),
+        valueHi: sEnums[ei].valueHi,
+        valueLo: sEnums[ei].valueLo,
+        isUnsigned: sEnums[ei].isUnsigned,
+      },
+    )
+    ei = ei + usize.ONE
+  }
+  let mut dstTags = List<ExportedTag>.asMutSlice(&mut dstPool.tags)
+  let slot = u32.toUsize(outTagIdx)
+  dstTags[slot].enumUnderlyingTypeIdx = under
+  dstTags[slot].fields = move dFields
+  dstTags[slot].enumerators = move dEnums
+  return outTagIdx
+}
+
+// =================================================================================================
+// Position-Independent Semantic Hashing (`P1`, `P3`, `P7`, `I4`, `V3`)
+// =================================================================================================
+
+effect fn hashTypeGraphRec(
+  pool: &ExportedTypePool,
+  typeIdx: u32,
+  stream: &mut HashStream,
+  visitedTags: &mut List<u32>,
+  depth: u32,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if typeIdx == NO_TYPE_IDX || depth > 64 {
+    ContentHash.appendByte(&mut stream.*, 0)
+    return ()
+  }
+  let nodes = List<ExportedTypeNode>.asSlice(&pool.nodes)
+  let u = u32.toUsize(typeIdx)
+  if u >= nodes.length {
+    ContentHash.appendByte(&mut stream.*, 0)
+    return ()
+  }
+  let n = &nodes[u]
+  ContentHash.appendByte(&mut stream.*, typeKindTag(n.kind))
+  match n.kind {
+    ExportedTypeKind.Scalar => {
+      ContentHash.appendByte(&mut stream.*, scalarKindByte(n.scalar))
+    }
+    ExportedTypeKind.BitInt => {
+      ContentHash.appendWord(&mut stream.*, u32.toU64(n.bitIntWidth), 4)
+      ContentHash.appendByte(&mut stream.*, if n.bitIntSigned { 1 } else { 0 })
+    }
+    ExportedTypeKind.Tag => {
+      let tags = List<ExportedTag>.asSlice(&pool.tags)
+      let tu = u32.toUsize(n.tagIdx)
+      if tu < tags.length {
+        let t = &tags[tu]
+        ContentHash.appendByte(&mut stream.*, tagKindByte(t.kind))
+        let om = Bytes.asSlice(&t.ownerModule)
+        ContentHash.appendWord(&mut stream.*, usize.toU64(om.length), 4)
+        ContentHash.append(&mut stream.*, om)
+        let cn = Bytes.asSlice(&t.canonicalName)
+        ContentHash.appendWord(&mut stream.*, usize.toU64(cn.length), 4)
+        ContentHash.append(&mut stream.*, cn)
+
+        // Break recursive tag cycles by hashing full layout/fields once per tag per item hash.
+        let seen = List<u32>.asSlice(&visitedTags.*)
+        let mut already = false
+        let mut si = usize.ZERO
+        while si < seen.length {
+          if seen[si] == n.tagIdx {
+            already = true
+            break
+          }
+          si = si + usize.ONE
+        }
+        if !already {
+          run List<u32>.append(&mut visitedTags.*, n.tagIdx)
+          ContentHash.appendByte(&mut stream.*, if t.isComplete { 1 } else { 0 })
+          ContentHash.appendByte(&mut stream.*, if t.isPublic { 1 } else { 0 })
+          ContentHash.appendWord(&mut stream.*, u32.toU64(t.packAlign), 4)
+          ContentHash.appendWord(&mut stream.*, u32.toU64(t.recordAlign), 4)
+          ContentHash.appendByte(&mut stream.*, if t.hasFixedEnumType { 1 } else { 0 })
+          ContentHash.appendByte(&mut stream.*, if t.isTransparentUnion { 1 } else { 0 })
+          // Target by-value memory layout is part of `interfaceHash` (`V3`).
+          ContentHash.appendWord(&mut stream.*, t.layoutSize, 8)
+          ContentHash.appendWord(&mut stream.*, u32.toU64(t.layoutAlign), 4)
+          if t.kind == TagKind.Enum {
+            run hashTypeGraphRec(pool, t.enumUnderlyingTypeIdx, &mut stream.*, &mut visitedTags.*, depth + 1)
+            let es = List<ExportedEnumerator>.asSlice(&t.enumerators)
+            ContentHash.appendWord(&mut stream.*, usize.toU64(es.length), 4)
+            let mut ei = usize.ZERO
+            while ei < es.length {
+              let en = Bytes.asSlice(&es[ei].name)
+              ContentHash.appendWord(&mut stream.*, usize.toU64(en.length), 4)
+              ContentHash.append(&mut stream.*, en)
+              ContentHash.appendWord(&mut stream.*, es[ei].valueHi, 8)
+              ContentHash.appendWord(&mut stream.*, es[ei].valueLo, 8)
+              ContentHash.appendByte(&mut stream.*, if es[ei].isUnsigned { 1 } else { 0 })
+              ei = ei + usize.ONE
+            }
+          } else {
+            let fs = List<ExportedField>.asSlice(&t.fields)
+            ContentHash.appendWord(&mut stream.*, usize.toU64(fs.length), 4)
+            let mut fi = usize.ZERO
+            while fi < fs.length {
+              let f = &fs[fi]
+              let fnBytes = Bytes.asSlice(&f.name)
+              ContentHash.appendWord(&mut stream.*, usize.toU64(fnBytes.length), 4)
+              ContentHash.append(&mut stream.*, fnBytes)
+              ContentHash.appendByte(&mut stream.*, if f.isPublic { 1 } else { 0 })
+              ContentHash.appendByte(&mut stream.*, if f.isBitField { 1 } else { 0 })
+              ContentHash.appendWord(&mut stream.*, u32.toU64(f.bitWidth), 4)
+              ContentHash.appendWord(&mut stream.*, u32.toU64(f.explicitAlign), 4)
+              ContentHash.appendByte(&mut stream.*, if f.isAnonymousRecord { 1 } else { 0 })
+              ContentHash.appendByte(&mut stream.*, if f.isFlexibleArray { 1 } else { 0 })
+              ContentHash.appendWord(&mut stream.*, f.byteOffset, 8)
+              ContentHash.appendWord(&mut stream.*, f.bitOffset, 8)
+              run hashTypeGraphRec(pool, f.typeIdx, &mut stream.*, &mut visitedTags.*, depth + 1)
+              fi = fi + usize.ONE
+            }
+          }
+        }
+      }
+    }
+    ExportedTypeKind.Pointer => {
+      run hashTypeGraphRec(pool, n.inner, &mut stream.*, &mut visitedTags.*, depth + 1)
+    }
+    ExportedTypeKind.Array => {
+      ContentHash.appendByte(&mut stream.*, arrayKindByte(n.arrayKind))
+      ContentHash.appendWord(&mut stream.*, n.arrayLen, 8)
+      run hashTypeGraphRec(pool, n.inner, &mut stream.*, &mut visitedTags.*, depth + 1)
+    }
+    ExportedTypeKind.Function => {
+      ContentHash.appendByte(&mut stream.*, if n.isVariadic { 1 } else { 0 })
+      ContentHash.appendByte(&mut stream.*, if n.hasPrototype { 1 } else { 0 })
+      ContentHash.appendByte(&mut stream.*, n.funcAttrs.bits)
+      run hashTypeGraphRec(pool, n.inner, &mut stream.*, &mut visitedTags.*, depth + 1)
+      let ps = List<u32>.asSlice(&n.params)
+      ContentHash.appendWord(&mut stream.*, usize.toU64(ps.length), 4)
+      let mut pi = usize.ZERO
+      while pi < ps.length {
+        run hashTypeGraphRec(pool, ps[pi], &mut stream.*, &mut visitedTags.*, depth + 1)
+        pi = pi + usize.ONE
+      }
+    }
+    ExportedTypeKind.Typedef => {
+      let tn = Bytes.asSlice(&n.typedefName)
+      ContentHash.appendWord(&mut stream.*, usize.toU64(tn.length), 4)
+      ContentHash.append(&mut stream.*, tn)
+      run hashTypeGraphRec(pool, n.inner, &mut stream.*, &mut visitedTags.*, depth + 1)
+    }
+    ExportedTypeKind.Qualified => {
+      ContentHash.appendByte(&mut stream.*, n.quals.bits)
+      run hashTypeGraphRec(pool, n.inner, &mut stream.*, &mut visitedTags.*, depth + 1)
+    }
+    ExportedTypeKind.Atomic => {
+      run hashTypeGraphRec(pool, n.inner, &mut stream.*, &mut visitedTags.*, depth + 1)
+    }
+  }
+  return ()
+}
+
+/// Computes the position-independent 128-bit `itemHash` of one [`ExportedItem`].
+effect fn computeItemHash(pool: &ExportedTypePool, item: &ExportedItem) -> ContentHash
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"mod-item-v1:")
+  let en = Bytes.asSlice(&item.exportName)
+  ContentHash.appendWord(&mut s, usize.toU64(en.length), 4)
+  ContentHash.append(&mut s, en)
+  ContentHash.appendByte(&mut s, exportKindTag(item.kind))
+  let dm = Bytes.asSlice(&item.definingModule)
+  ContentHash.appendWord(&mut s, usize.toU64(dm.length), 4)
+  ContentHash.append(&mut s, dm)
+  let ls = Bytes.asSlice(&item.canonicalLinkSymbol)
+  ContentHash.appendWord(&mut s, usize.toU64(ls.length), 4)
+  ContentHash.append(&mut s, ls)
+  ContentHash.appendWord(&mut s, i64.wrappingToU64(item.constVal), 8)
+  let tnm = Bytes.asSlice(&item.targetNamespaceModule)
+  ContentHash.appendWord(&mut s, usize.toU64(tnm.length), 4)
+  ContentHash.append(&mut s, tnm)
+  ContentHash.appendWord(&mut s, item.targetNamespaceHash.high, 8)
+  ContentHash.appendWord(&mut s, item.targetNamespaceHash.low, 8)
+  let mut flags: u8 = 0
+  if item.isNoreturn { flags = flags | 1 }
+  if item.isReturnsTwice { flags = flags | 2 }
+  if item.isThreadLocal { flags = flags | 4 }
+  if item.isConstexpr { flags = flags | 8 }
+  ContentHash.appendByte(&mut s, flags)
+  let mut visited = List<u32>.make()
+  run hashTypeGraphRec(pool, item.typeIdx, &mut s, &mut visited, 0)
+  return ContentHash.finish(move s)
+}
+
+/// Computes the whole-module `interfaceHash` strictly from `modulePath` and sorted `exports`
+/// (never from `privateNames`, comments, line numbers, or function bodies).
+fn computeModuleInterfaceHash(modulePath: &[u8], exports: &[ExportedItem]) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"mod-iface-v1:")
+  ContentHash.appendWord(&mut s, usize.toU64(modulePath.length), 4)
+  ContentHash.append(&mut s, modulePath)
+  ContentHash.appendWord(&mut s, usize.toU64(exports.length), 4)
+  let mut i = usize.ZERO
+  while i < exports.length {
+    let en = Bytes.asSlice(&exports[i].exportName)
+    ContentHash.appendWord(&mut s, usize.toU64(en.length), 4)
+    ContentHash.append(&mut s, en)
+    ContentHash.appendWord(&mut s, exports[i].itemHash.high, 8)
+    ContentHash.appendWord(&mut s, exports[i].itemHash.low, 8)
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move s)
+}
+
+// =================================================================================================
+// `buildModuleInterface`: Extract Public API Surface & Explicit Re-Exports
+// =================================================================================================
+
+fn hasExportNamed(exports: &[ExportedItem], name: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < exports.length {
+    if sameBytes(Bytes.asSlice(&exports[i].exportName), name) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn hasNameInList(names: &[Bytes], name: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < names.length {
+    if sameBytes(Bytes.asSlice(&names[i]), name) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+fn sortExportsByName(exports: &mut List<ExportedItem>) -> () {
+  let len = List<ExportedItem>.length(&exports.*)
+  if len <= usize.ONE { return () }
+  let mut slice = List<ExportedItem>.asMutSlice(&mut exports.*)
+  let mut i = usize.ONE
+  while i < len {
+    let mut j = i
+    while j > usize.ZERO {
+      if lessBytes(Bytes.asSlice(&slice[j].exportName), Bytes.asSlice(&slice[j - usize.ONE].exportName)) {
+        // Swap adjacent entries without cloning.
+        let tmp = ExportedItem {
+          exportName: Bytes.make(),
+          kind: ExportKind.Function,
+          definingModule: Bytes.make(),
+          canonicalLinkSymbol: Bytes.make(),
+          typeIdx: NO_TYPE_IDX,
+          constVal: 0,
+          targetNamespaceModule: Bytes.make(),
+          targetNamespaceHash: ContentHash { high: 0, low: 0 },
+          isNoreturn: false,
+          isReturnsTwice: false,
+          isThreadLocal: false,
+          isConstexpr: false,
+          itemHash: ContentHash { high: 0, low: 0 },
+        }
+        let a = Intrinsic.replace(slice[j], move tmp)
+        let b = Intrinsic.replace(slice[j - usize.ONE], move a)
+        slice[j] = move b
+        j = j - usize.ONE
+      } else {
+        break
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+fn sortBytesByName(names: &mut List<Bytes>) -> () {
+  let len = List<Bytes>.length(&names.*)
+  if len <= usize.ONE { return () }
+  let mut slice = List<Bytes>.asMutSlice(&mut names.*)
+  let mut i = usize.ONE
+  while i < len {
+    let mut j = i
+    while j > usize.ZERO {
+      if lessBytes(Bytes.asSlice(&slice[j]), Bytes.asSlice(&slice[j - usize.ONE])) {
+        let a = Intrinsic.replace(slice[j], Bytes.make())
+        let b = Intrinsic.replace(slice[j - usize.ONE], move a)
+        slice[j] = move b
+        j = j - usize.ONE
+      } else {
+        break
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+fn extractConstI64(typed: &TypedUnit, constValIdx: u32) -> i64 {
+  if constValIdx == NO_CONST { return 0 }
+  let u = u32.toUsize(constValIdx)
+  if u >= List<ConstVal>.length(&typed.constVals) { return 0 }
+  return match &typed.getConstVal(constValIdx).* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+      if isSigned { signedVal.toI64Trunc() } else { u64.wrappingToI64(unsignedVal.lo) }
+    }
+    _ => 0
+  }
+}
+
+/// Builds a module's deterministic, position-independent [`ModuleInterface`] from its parsed
+/// declarations, scope, types, target layouts, and explicit `pub import` re-export edges.
+pub effect fn buildModuleInterface(
+  modulePath: &[u8],
+  isEntry: bool,
+  typed: &TypedUnit,
+  scope: &ScopeTable,
+  types: &TypeArena,
+  idents: &IdentTable,
+  target: &CTarget,
+  reexports: &[ImportEdgeSpec],
+  depInterfaces: &[ModuleInterface],
+) -> ModuleInterface
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut pool = ExportedTypePool.make()
+  let mut memo = run makeExportMemo(types.typeCount(), types.tagCount())
+  let mut exports = List<ExportedItem>.make()
+  let mut privateNames = List<Bytes>.make()
+
+  // 1. Extract local `pub` file-scope declarations (skip imported & C-header decls).
+  let decls = List<TypedDecl>.asSlice(&typed.decls)
+  let mut di = usize.ZERO
+  while di < decls.length {
+    let d = decls[di]
+    if !d.isImported && !d.isFromCHeader && d.name != Ident.NONE {
+      let spelling = IdentTable.spelling(idents, d.name)
+      if d.isPublic {
+        let isExternOnly = (u32.bitAnd(d.storageClass, SC_EXTERN) != 0) && !d.isDefined
+        let expKind = match d.kind {
+          DeclKind.Function => ExportKind.Function
+          DeclKind.Object => ExportKind.Object
+          DeclKind.Typedef => ExportKind.Type
+          DeclKind.EnumConst => ExportKind.EnumConst
+          DeclKind.ModuleAlias => ExportKind.Namespace
+        }
+        let linkSym = if d.kind == DeclKind.Function || d.kind == DeclKind.Object {
+          if (isEntry && sameBytes(spelling, b"main")) || isExternOnly {
+            run Bytes.copy(spelling)
+          } else {
+            run Config.mangleSymbol(modulePath, spelling)
+          }
+        } else {
+          Bytes.make()
+        }
+        let tyIdx = run exportType(d.ty, modulePath, types, target, &mut pool, &mut memo)
+        let cVal = if d.kind == DeclKind.EnumConst || d.isConstexpr {
+          extractConstI64(typed, d.constValIdx)
+        } else {
+          0
+        }
+        let mut item = ExportedItem {
+          exportName: run Bytes.copy(spelling),
+          kind: expKind,
+          definingModule: run Bytes.copy(modulePath),
+          canonicalLinkSymbol: move linkSym,
+          typeIdx: tyIdx,
+          constVal: cVal,
+          targetNamespaceModule: Bytes.make(),
+          targetNamespaceHash: ContentHash { high: 0, low: 0 },
+          isNoreturn: d.isNoreturn,
+          isReturnsTwice: d.isReturnsTwice,
+          isThreadLocal: u32.bitAnd(d.storageClass, SC_THREAD_LOCAL) != 0,
+          isConstexpr: d.isConstexpr,
+          itemHash: ContentHash { high: 0, low: 0 },
+        }
+        item.itemHash = run computeItemHash(&pool, &item)
+
+        // Replace an earlier forward declaration with a later definition of the same name.
+        let mut foundIdx = usize.MAX
+        let exSlice = List<ExportedItem>.asSlice(&exports)
+        let mut ei = usize.ZERO
+        while ei < exSlice.length {
+          if sameBytes(Bytes.asSlice(&exSlice[ei].exportName), spelling) {
+            foundIdx = ei
+            break
+          }
+          ei = ei + usize.ONE
+        }
+        if foundIdx != usize.MAX {
+          let mut exMut = List<ExportedItem>.asMutSlice(&mut exports)
+          exMut[foundIdx] = move item
+        } else {
+          run List<ExportedItem>.append(&mut exports, move item)
+        }
+      } else {
+        if !hasNameInList(List<Bytes>.asSlice(&privateNames), spelling) {
+          run List<Bytes>.append(&mut privateNames, run Bytes.copy(spelling))
+        }
+      }
+    }
+    di = di + usize.ONE
+  }
+
+  // 2. Extract local `pub` tags (`pub struct`, `pub union`, `pub enum`) by plain name (`V3`),
+  //    plus enumerators of `pub enum`s if not already recorded via `typed.decls`.
+  let sTags = List<Scope.TagRecord>.asSlice(&scope.tags)
+  let mut ti = usize.ZERO
+  while ti < sTags.length {
+    let st = sTags[ti]
+    if st.scopeDepth == 0 && st.originModuleId == NO_INDEX && !st.isFromCHeader && st.name != Ident.NONE {
+      let spelling = IdentTable.spelling(idents, st.name)
+      if st.isPublic {
+        if !hasExportNamed(List<ExportedItem>.asSlice(&exports), spelling) {
+          let tyIdx = run exportType(TypeId { index: st.typeId }, modulePath, types, target, &mut pool, &mut memo)
+          let mut item = ExportedItem {
+            exportName: run Bytes.copy(spelling),
+            kind: ExportKind.Type,
+            definingModule: run Bytes.copy(modulePath),
+            canonicalLinkSymbol: Bytes.make(),
+            typeIdx: tyIdx,
+            constVal: 0,
+            targetNamespaceModule: Bytes.make(),
+            targetNamespaceHash: ContentHash { high: 0, low: 0 },
+            isNoreturn: false,
+            isReturnsTwice: false,
+            isThreadLocal: false,
+            isConstexpr: false,
+            itemHash: ContentHash { high: 0, low: 0 },
+          }
+          item.itemHash = run computeItemHash(&pool, &item)
+          run List<ExportedItem>.append(&mut exports, move item)
+        }
+        // Export enumerators of a `pub enum` as public `EnumConst` items (`V3`).
+        let tNode = types.node(TypeId { index: st.typeId })
+        if tNode.kind == TypeKind.Tag {
+          let tRec = types.tagRecord(tNode.tag)
+          if tRec.kind == TagKind.Enum {
+            let eSpecs = List<EnumeratorSpec>.asSlice(&tRec.enumerators)
+            let mut ei = usize.ZERO
+            while ei < eSpecs.length {
+              let eName = Bytes.asSlice(&eSpecs[ei].name)
+              if !hasExportNamed(List<ExportedItem>.asSlice(&exports), eName) {
+                let enumTyIdx = run exportType(TypeId { index: st.typeId }, modulePath, types, target, &mut pool, &mut memo)
+                let mut eItem = ExportedItem {
+                  exportName: run Bytes.copy(eName),
+                  kind: ExportKind.EnumConst,
+                  definingModule: run Bytes.copy(modulePath),
+                  canonicalLinkSymbol: Bytes.make(),
+                  typeIdx: enumTyIdx,
+                  constVal: eSpecs[ei].value.toI64Trunc(),
+                  targetNamespaceModule: Bytes.make(),
+                  targetNamespaceHash: ContentHash { high: 0, low: 0 },
+                  isNoreturn: false,
+                  isReturnsTwice: false,
+                  isThreadLocal: false,
+                  isConstexpr: true,
+                  itemHash: ContentHash { high: 0, low: 0 },
+                }
+                eItem.itemHash = run computeItemHash(&pool, &eItem)
+                run List<ExportedItem>.append(&mut exports, move eItem)
+              }
+              ei = ei + usize.ONE
+            }
+          }
+        }
+      } else {
+        if !hasNameInList(List<Bytes>.asSlice(&privateNames), spelling) {
+          run List<Bytes>.append(&mut privateNames, run Bytes.copy(spelling))
+        }
+      }
+    }
+    ti = ti + usize.ONE
+  }
+
+  // 3. Apply explicit `pub import` re-exports (`I4`): preserve defining module & canonical link
+  //    symbol verbatim, copying only the specifically re-exported items' type subgraphs and folding
+  //    ONLY their `itemHash`es into this module's `interfaceHash`.
+  let mut ri = usize.ZERO
+  while ri < reexports.length {
+    let edge = &reexports[ri]
+    if let Option<&ModuleInterface>.Some { value: dep } = findDepInterface(depInterfaces, Bytes.asSlice(&edge.targetPath)) {
+      if edge.aliasIsPublic {
+        if let Option<Bytes>.Some { value: aliasB } = &edge.aliasName {
+          let aliasSlice = Bytes.asSlice(&aliasB)
+          if !hasExportNamed(List<ExportedItem>.asSlice(&exports), aliasSlice) {
+            let mut nsItem = ExportedItem {
+              exportName: run Bytes.copy(aliasSlice),
+              kind: ExportKind.Namespace,
+              definingModule: run Bytes.copy(Bytes.asSlice(&dep.modulePath)),
+              canonicalLinkSymbol: Bytes.make(),
+              typeIdx: NO_TYPE_IDX,
+              constVal: 0,
+              targetNamespaceModule: run Bytes.copy(Bytes.asSlice(&dep.modulePath)),
+              targetNamespaceHash: dep.interfaceHash,
+              isNoreturn: false,
+              isReturnsTwice: false,
+              isThreadLocal: false,
+              isConstexpr: false,
+              itemHash: ContentHash { high: 0, low: 0 },
+            }
+            nsItem.itemHash = run computeItemHash(&pool, &nsItem)
+            run List<ExportedItem>.append(&mut exports, move nsItem)
+          }
+        }
+      }
+      let items = List<ImportItemSpec>.asSlice(&edge.items)
+      let mut copyNodeMap = List<u32>.make()
+      let mut copyTagMap = List<u32>.make()
+      let mut ii = usize.ZERO
+      while ii < items.length {
+        if items[ii].isPublic {
+          let memName = Bytes.asSlice(&items[ii].memberName)
+          let expName = Bytes.asSlice(&items[ii].localName)
+          if !hasExportNamed(List<ExportedItem>.asSlice(&exports), expName) {
+            if let Option<&ExportedItem>.Some { value: srcItem } = dep.findExport(memName) {
+              let copiedTyIdx = run copyTypeBetweenPools(
+                &dep.pool,
+                srcItem.typeIdx,
+                &mut pool,
+                &mut copyNodeMap,
+                &mut copyTagMap,
+              )
+              // Re-export hash depends ONLY on `(exportName, srcItem.itemHash)` (`I4`, `P3`)!
+              let mut hs = ContentHash.stream()
+              ContentHash.append(&mut hs, b"mod-reexport-v1:")
+              ContentHash.appendWord(&mut hs, usize.toU64(expName.length), 4)
+              ContentHash.append(&mut hs, expName)
+              ContentHash.appendWord(&mut hs, srcItem.itemHash.high, 8)
+              ContentHash.appendWord(&mut hs, srcItem.itemHash.low, 8)
+              let reHash = ContentHash.finish(move hs)
+              run List<ExportedItem>.append(
+                &mut exports,
+                ExportedItem {
+                  exportName: run Bytes.copy(expName),
+                  kind: srcItem.kind,
+                  definingModule: run Bytes.copy(Bytes.asSlice(&srcItem.definingModule)),
+                  canonicalLinkSymbol: run Bytes.copy(Bytes.asSlice(&srcItem.canonicalLinkSymbol)),
+                  typeIdx: copiedTyIdx,
+                  constVal: srcItem.constVal,
+                  targetNamespaceModule: run Bytes.copy(Bytes.asSlice(&srcItem.targetNamespaceModule)),
+                  targetNamespaceHash: srcItem.targetNamespaceHash,
+                  isNoreturn: srcItem.isNoreturn,
+                  isReturnsTwice: srcItem.isReturnsTwice,
+                  isThreadLocal: srcItem.isThreadLocal,
+                  isConstexpr: srcItem.isConstexpr,
+                  itemHash: reHash,
+                },
+              )
+            }
+          }
+        }
+        ii = ii + usize.ONE
+      }
+    }
+    ri = ri + usize.ONE
+  }
+
+  sortExportsByName(&mut exports)
+  sortBytesByName(&mut privateNames)
+  let ifaceHash = computeModuleInterfaceHash(modulePath, List<ExportedItem>.asSlice(&exports))
+  return ModuleInterface {
+    modulePath: run Bytes.copy(modulePath),
+    interfaceHash: ifaceHash,
+    pool: move pool,
+    exports: move exports,
+    privateNames: move privateNames,
+  }
+}
+
+// =================================================================================================
+// `injectImportedInterfaces`: Materialize Imported Types, Canonical Decls & Closed Namespaces
+// =================================================================================================
+
+struct ImportMemo {
+  /// Maps `srcPool.nodes[i]` -> `TypeId.index` in importer's `TypeArena` (`NO_TYPE_IDX` if unseen).
+  nodeMap: List<u32>,
+  /// Maps `srcPool.tags[i]` -> `TagId.index` in importer's `TypeArena` (`NO_TYPE_IDX` if unseen).
+  tagMap: List<u32>,
+}
+
+effect fn makeImportMemo(pool: &ExportedTypePool) -> ImportMemo
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let nc = List<ExportedTypeNode>.length(&pool.nodes)
+  let tc = List<ExportedTag>.length(&pool.tags)
+  let mut nodeMap = run List<u32>.makeWithCapacity(nc)
+  run List<u32>.appendRepeated(&mut nodeMap, NO_TYPE_IDX, nc)
+  let mut tagMap = run List<u32>.makeWithCapacity(tc)
+  run List<u32>.appendRepeated(&mut tagMap, NO_TYPE_IDX, tc)
+  return ImportMemo { nodeMap: move nodeMap, tagMap: move tagMap }
+}
+
+/// Resolves a module path to its graph `ModuleId` using the parallel `depModuleIds` array
+/// (falling back to a deterministic synthetic ID if only reachable through a re-export).
+fn resolveModuleIdForPath(
+  path: &[u8],
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+) -> u32 {
+  let idx = findDepIndex(depInterfaces, path)
+  if idx != usize.MAX && idx < depModuleIds.length {
+    return depModuleIds[idx]
+  }
+  return EXTERNAL_UNKNOWN_MODULE
+}
+
+effect fn materializeTag(
+  pool: &ExportedTypePool,
+  tagIdx: u32,
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+  types: &mut TypeArena,
+  memo: &mut ImportMemo,
+) -> TagId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tu = u32.toUsize(tagIdx)
+  let existing = List<u32>.get(&memo.tagMap, tu)
+  if existing != NO_TYPE_IDX {
+    return TagId { index: existing }
+  }
+  let etag = &List<ExportedTag>.asSlice(&pool.tags)[tu]
+  let ownerSlice = Bytes.asSlice(&etag.ownerModule)
+  let nameSlice = Bytes.asSlice(&etag.canonicalName)
+  let originId = resolveModuleIdForPath(ownerSlice, depInterfaces, depModuleIds)
+  // Intern by `(kind, ownerModule, canonicalName)` so diamond/re-export paths share ONE `TagId`!
+  let tagId = run types.internCanonicalTag(etag.kind, ownerSlice, nameSlice, etag.isPublic, originId)
+  List<u32>.set(&mut memo.tagMap, tu, tagId.index)
+
+  // Complete the tag in `types` only once (cycle-safe because `memo.tagMap` is already populated).
+  if etag.isComplete && !types.tagRecord(tagId).isComplete {
+    if etag.kind == TagKind.Enum {
+      let underTy = run materializeType(pool, etag.enumUnderlyingTypeIdx, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      let es = List<ExportedEnumerator>.asSlice(&etag.enumerators)
+      let mut outEnums = run List<EnumeratorSpec>.makeWithCapacity(es.length)
+      let mut ei = usize.ZERO
+      while ei < es.length {
+        run List<EnumeratorSpec>.append(
+          &mut outEnums,
+          EnumeratorSpec {
+            name: run Bytes.copy(Bytes.asSlice(&es[ei].name)),
+            value: I128 { hi: es[ei].valueHi, lo: es[ei].valueLo },
+            isUnsigned: es[ei].isUnsigned,
+          },
+        )
+        ei = ei + usize.ONE
+      }
+      if etag.hasFixedEnumType {
+        drop types.setFixedEnumUnderlying(tagId, underTy)
+      }
+      drop types.completeEnum(tagId, move outEnums, underTy)
+    } else {
+      let fs = List<ExportedField>.asSlice(&etag.fields)
+      let mut outFields = run List<FieldSpec>.makeWithCapacity(fs.length)
+      let mut fi = usize.ZERO
+      while fi < fs.length {
+        let f = &fs[fi]
+        let fTy = run materializeType(pool, f.typeIdx, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+        run List<FieldSpec>.append(
+          &mut outFields,
+          FieldSpec {
+            name: run Bytes.copy(Bytes.asSlice(&f.name)),
+            ty: fTy,
+            isBitField: f.isBitField,
+            bitWidth: f.bitWidth,
+            explicitAlign: f.explicitAlign,
+            isAnonymousRecord: f.isAnonymousRecord,
+            isFlexibleArray: f.isFlexibleArray,
+            isPublic: f.isPublic,
+          },
+        )
+        fi = fi + usize.ONE
+      }
+      drop types.completeRecord(tagId, move outFields, etag.packAlign, etag.recordAlign)
+      if etag.isTransparentUnion {
+        let tt = run types.tagType(tagId)
+        types.markTransparentUnion(tt)
+      }
+    }
+  }
+  return tagId
+}
+
+effect fn materializeType(
+  pool: &ExportedTypePool,
+  typeIdx: u32,
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+  types: &mut TypeArena,
+  memo: &mut ImportMemo,
+) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if typeIdx == NO_TYPE_IDX { return TypeId.invalid() }
+  let u = u32.toUsize(typeIdx)
+  let nodes = List<ExportedTypeNode>.asSlice(&pool.nodes)
+  if u >= nodes.length { return TypeId.invalid() }
+  let prev = List<u32>.get(&memo.nodeMap, u)
+  if prev != NO_TYPE_IDX {
+    return TypeId { index: prev }
+  }
+  let n = &nodes[u]
+  let res = match n.kind {
+    ExportedTypeKind.Scalar => types.scalar(n.scalar)
+    ExportedTypeKind.BitInt => run types.bitInt(n.bitIntWidth, n.bitIntSigned)
+    ExportedTypeKind.Tag => {
+      let tagId = run materializeTag(pool, n.tagIdx, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      run types.tagType(tagId)
+    }
+    ExportedTypeKind.Pointer => {
+      let inner = run materializeType(pool, n.inner, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      run types.pointerTo(inner)
+    }
+    ExportedTypeKind.Array => {
+      let inner = run materializeType(pool, n.inner, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      run types.arrayOf(inner, n.arrayKind, n.arrayLen)
+    }
+    ExportedTypeKind.Function => {
+      let ret = run materializeType(pool, n.inner, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      let ps = List<u32>.asSlice(&n.params)
+      let mut outP = run List<TypeId>.makeWithCapacity(ps.length)
+      let mut pi = usize.ZERO
+      while pi < ps.length {
+        let pTy = run materializeType(pool, ps[pi], depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+        run List<TypeId>.append(&mut outP, pTy)
+        pi = pi + usize.ONE
+      }
+      run types.functionOf(ret, move outP, n.isVariadic, n.hasPrototype, n.funcAttrs)
+    }
+    ExportedTypeKind.Typedef => {
+      let inner = run materializeType(pool, n.inner, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      run types.typedefOf(Bytes.asSlice(&n.typedefName), inner)
+    }
+    ExportedTypeKind.Qualified => {
+      let inner = run materializeType(pool, n.inner, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      run types.qualify(inner, n.quals)
+    }
+    ExportedTypeKind.Atomic => {
+      let inner = run materializeType(pool, n.inner, depInterfaces, depModuleIds, &mut types.*, &mut memo.*)
+      run types.atomicOf(inner)
+    }
+  }
+  List<u32>.set(&mut memo.nodeMap, u, res.index)
+  return res
+}
+
+effect fn internLinkName(linkNames: &mut List<Bytes>, symbol: &[u8]) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if symbol.length == usize.ZERO { return NO_LINK_NAME }
+  let slice = List<Bytes>.asSlice(&linkNames.*)
+  let mut i = usize.ZERO
+  while i < slice.length {
+    if sameBytes(Bytes.asSlice(&slice[i]), symbol) {
+      return usize.toU32(i)
+    }
+    i = i + usize.ONE
+  }
+  let idx = usize.toU32(slice.length)
+  run List<Bytes>.append(&mut linkNames.*, run Bytes.copy(symbol))
+  return idx
+}
+
+/// Registers an imported `Function`, `Object`, or `EnumConst` into `typed.decls` (with
+/// `isImported: true` and canonical `linkNameIdx`), returning its `declId`.
+effect fn registerImportedDecl(
+  memberIdent: u32,
+  item: &ExportedItem,
+  ty: TypeId,
+  originModuleId: u32,
+  typed: &mut TypedUnit,
+  linkNames: &mut List<Bytes>,
+) -> u32
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let linkIdx = run internLinkName(&mut linkNames.*, Bytes.asSlice(&item.canonicalLinkSymbol))
+  let mut constIdx = NO_CONST
+  if item.kind == ExportKind.EnumConst || item.isConstexpr {
+    constIdx = run typed.addConstVal(ConstVal.fromSigned(I128.fromI64(item.constVal), ty))
+  }
+  let dKind = match item.kind {
+    ExportKind.Function => DeclKind.Function
+    ExportKind.Object => DeclKind.Object
+    ExportKind.Type => DeclKind.Typedef
+    ExportKind.EnumConst => DeclKind.EnumConst
+    ExportKind.Namespace => DeclKind.ModuleAlias
+  }
+  let linkage = if item.kind == ExportKind.Function || item.kind == ExportKind.Object {
+    Linkage.External
+  } else {
+    Linkage.None
+  }
+  let sc = if item.kind == ExportKind.Type {
+    SC_TYPEDEF
+  } else if item.kind == ExportKind.Object {
+    if item.isThreadLocal { u32.bitOr(SC_EXTERN, SC_THREAD_LOCAL) } else { SC_EXTERN }
+  } else if item.kind == ExportKind.Function {
+    SC_EXTERN
+  } else {
+    SC_NONE
+  }
+  return run typed.addDecl(TypedDecl {
+    declId: NO_DECL,
+    name: memberIdent,
+    kind: dKind,
+    linkage: linkage,
+    storageClass: sc,
+    ty: ty,
+    initId: NO_INIT,
+    constValIdx: constIdx,
+    alignasBytes: 0,
+    isInline: false,
+    isNoreturn: item.isNoreturn,
+    isConstexpr: item.isConstexpr,
+    isTentative: false,
+    isDefined: false,
+    isDeprecated: false,
+    isNodiscard: false,
+    isReturnsTwice: item.isReturnsTwice,
+    isGnuInline: false,
+    isAlwaysInline: false,
+    isNoInline: false,
+    isCold: false,
+    asmLabelIdx: NO_ASM_LABEL,
+    isPublic: false,
+    originModuleId: originModuleId,
+    isImported: true,
+    isFromCHeader: false,
+    linkNameIdx: linkIdx,
+    ordinal: 0,
+    declDigest: item.itemHash,
+    span: Span.empty(),
+  })
+}
+
+/// Populates `scope.namespaces` with every public export (and private-name sentinel) of `dep`,
+/// recursively populating any re-exported `ExportKind.Namespace` target modules for chained
+/// `M.Sub.foo` lookups (`I4`, `I6`).
+effect fn populateClosedNamespace(
+  depModuleId: u32,
+  dep: &ModuleInterface,
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+  populatedModules: &mut List<u32>,
+  types: &mut TypeArena,
+  scope: &mut ScopeTable,
+  typed: &mut TypedUnit,
+  linkNames: &mut List<Bytes>,
+  idents: &mut IdentTable,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let seen = List<u32>.asSlice(&populatedModules.*)
+  let mut si = usize.ZERO
+  while si < seen.length {
+    if seen[si] == depModuleId { return () }
+    si = si + usize.ONE
+  }
+  run List<u32>.append(&mut populatedModules.*, depModuleId)
+
+  let mut memo = run makeImportMemo(&dep.pool)
+  let exs = List<ExportedItem>.asSlice(&dep.exports)
+  let mut ei = usize.ZERO
+  while ei < exs.length {
+    let item = &exs[ei]
+    let memIdent = run idents.intern(Bytes.asSlice(&item.exportName))
+    let originId = resolveModuleIdForPath(Bytes.asSlice(&item.definingModule), depInterfaces, depModuleIds)
+    match item.kind {
+      ExportKind.Function | ExportKind.Object | ExportKind.EnumConst => {
+        let ty = run materializeType(&dep.pool, item.typeIdx, depInterfaces, depModuleIds, &mut types.*, &mut memo)
+        let declId = run registerImportedDecl(memIdent, item, ty, originId, &mut typed.*, &mut linkNames.*)
+        let nsKind = match item.kind {
+          ExportKind.Function => NamespaceMemberKind.Function
+          ExportKind.Object => NamespaceMemberKind.Object
+          _ => NamespaceMemberKind.EnumConst
+        }
+        run scope.bindModuleNamespaceEntry(ResolvedExport {
+          moduleId: depModuleId,
+          memberName: memIdent,
+          kind: nsKind,
+          typeId: ty.index,
+          declId: declId,
+          tagId: NO_INDEX,
+          originModuleId: originId,
+          isPublic: true,
+          constVal: item.constVal,
+          itemDigest: item.itemHash,
+        })
+      }
+      ExportKind.Type => {
+        let ty = run materializeType(&dep.pool, item.typeIdx, depInterfaces, depModuleIds, &mut types.*, &mut memo)
+        let unq = types.desugarTypedef(ty)
+        let tNode = types.node(unq)
+        let tagIdx = if tNode.kind == TypeKind.Tag { tNode.tag.index } else { NO_INDEX }
+        run scope.bindModuleNamespaceEntry(ResolvedExport {
+          moduleId: depModuleId,
+          memberName: memIdent,
+          kind: NamespaceMemberKind.Type,
+          typeId: ty.index,
+          declId: NO_INDEX,
+          tagId: tagIdx,
+          originModuleId: originId,
+          isPublic: true,
+          constVal: 0,
+          itemDigest: item.itemHash,
+        })
+      }
+      ExportKind.Namespace => {
+        let targetModId = resolveModuleIdForPath(Bytes.asSlice(&item.targetNamespaceModule), depInterfaces, depModuleIds)
+        if targetModId != EXTERNAL_UNKNOWN_MODULE && targetModId != u32.MAX {
+          if let Option<&ModuleInterface>.Some { value: targetDep } = findDepInterface(depInterfaces, Bytes.asSlice(&item.targetNamespaceModule)) {
+            run populateClosedNamespace(
+              targetModId,
+              targetDep,
+              depInterfaces,
+              depModuleIds,
+              &mut populatedModules.*,
+              &mut types.*,
+              &mut scope.*,
+              &mut typed.*,
+              &mut linkNames.*,
+              &mut idents.*,
+            )
+          }
+        }
+        run scope.bindModuleNamespaceEntry(ResolvedExport {
+          moduleId: depModuleId,
+          memberName: memIdent,
+          kind: NamespaceMemberKind.ModuleAlias,
+          typeId: NO_INDEX,
+          declId: targetModId,
+          tagId: NO_INDEX,
+          originModuleId: targetModId,
+          isPublic: true,
+          constVal: 0,
+          itemDigest: item.itemHash,
+        })
+      }
+    }
+    ei = ei + usize.ONE
+  }
+
+  // Record private names as `isPublic: false` sentinels so `B.secret` reports `PrivateMemberAccess`.
+  let privs = List<Bytes>.asSlice(&dep.privateNames)
+  let mut pi = usize.ZERO
+  while pi < privs.length {
+    let pIdent = run idents.intern(Bytes.asSlice(&privs[pi]))
+    if Option<ResolvedExport>.isNone(&scope.lookupModuleMember(depModuleId, pIdent)) {
+      run scope.bindModuleNamespaceEntry(ResolvedExport {
+        moduleId: depModuleId,
+        memberName: pIdent,
+        kind: NamespaceMemberKind.Object,
+        typeId: NO_INDEX,
+        declId: NO_INDEX,
+        tagId: NO_INDEX,
+        originModuleId: depModuleId,
+        isPublic: false,
+        constVal: 0,
+        itemDigest: ContentHash { high: 0, low: 0 },
+      })
+    }
+    pi = pi + usize.ONE
+  }
+  return ()
+}
+
+/// Injects all direct imports (`edges`) from `depInterfaces` (with matching `depModuleIds`) into
+/// the importer's `TypeArena`, `ScopeTable` (both direct file-scope bindings and closed
+/// `ModuleNamespaceTable` entries), `TypedUnit.decls`, and `linkNames`.
+pub effect fn injectImportedInterfaces(
+  edges: &[ImportEdgeSpec],
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+  types: &mut TypeArena,
+  scope: &mut ScopeTable,
+  typed: &mut TypedUnit,
+  linkNames: &mut List<Bytes>,
+  idents: &mut IdentTable,
+) -> InjectResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut errors = List<InjectError>.make()
+  let mut populatedModules = List<u32>.make()
+  let emptyLoc = SourceLoc { chunkInstance: 0, tokenIndex: 0 }
+
+  let mut ei = usize.ZERO
+  while ei < edges.length {
+    let edge = &edges[ei]
+    let targetSlice = Bytes.asSlice(&edge.targetPath)
+    let depOpt = findDepInterface(depInterfaces, targetSlice)
+    match depOpt {
+      Option<&ModuleInterface>.None => {
+        run List<InjectError>.append(
+          &mut errors,
+          InjectError {
+            kind: InjectErrorKind.MissingDependencyInterface,
+            targetModule: run Bytes.copy(targetSlice),
+            memberName: Bytes.make(),
+            localName: Bytes.make(),
+          },
+        )
+      }
+      Option<&ModuleInterface>.Some { value: dep } => {
+        // Populate closed namespace table for `edge.targetModuleId`.
+        run populateClosedNamespace(
+          edge.targetModuleId,
+          dep,
+          depInterfaces,
+          depModuleIds,
+          &mut populatedModules,
+          &mut types.*,
+          &mut scope.*,
+          &mut typed.*,
+          &mut linkNames.*,
+          &mut idents.*,
+        )
+
+        // Bind namespace alias (`import a.b` / `import a.b as B`) in file scope.
+        if let Option<Bytes>.Some { value: aliasBytes } = &edge.aliasName {
+          let aliasSlice = Bytes.asSlice(&aliasBytes)
+          let aliasIdent = run idents.intern(aliasSlice)
+          if Option<Scope.DeclRecord>.isSome(&scope.peekFileOrdinary(aliasIdent)) {
+            run List<InjectError>.append(
+              &mut errors,
+              InjectError {
+                kind: InjectErrorKind.ImportNameCollision,
+                targetModule: run Bytes.copy(targetSlice),
+                memberName: Bytes.make(),
+                localName: run Bytes.copy(aliasSlice),
+              },
+            )
+          } else {
+            let recIdx = run scope.declareOrdinary(
+              aliasIdent,
+              DeclKind.ModuleAlias,
+              Linkage.None,
+              NO_INDEX,
+              edge.targetModuleId,
+              dep.interfaceHash,
+              emptyLoc,
+              false,
+              true,
+            )
+            scope.setDeclVisibility(recIdx, edge.aliasIsPublic, edge.targetModuleId, false)
+          }
+        }
+
+        // Bind named imported members (`import a.b { x, y as z }`) directly in file scope.
+        let items = List<ImportItemSpec>.asSlice(&edge.items)
+        let mut ii = usize.ZERO
+        while ii < items.length {
+          let memSlice = Bytes.asSlice(&items[ii].memberName)
+          let locSlice = Bytes.asSlice(&items[ii].localName)
+          let memIdent = run idents.intern(memSlice)
+          let locIdent = run idents.intern(locSlice)
+          match scope.lookupModuleMember(edge.targetModuleId, memIdent) {
+            Option<ResolvedExport>.None => {
+              run List<InjectError>.append(
+                &mut errors,
+                InjectError {
+                  kind: InjectErrorKind.UnknownModuleMember,
+                  targetModule: run Bytes.copy(targetSlice),
+                  memberName: run Bytes.copy(memSlice),
+                  localName: run Bytes.copy(locSlice),
+                },
+              )
+            }
+            Option<ResolvedExport>.Some { value: resolved } => {
+              if !resolved.isPublic {
+                run List<InjectError>.append(
+                  &mut errors,
+                  InjectError {
+                    kind: InjectErrorKind.PrivateMemberAccess,
+                    targetModule: run Bytes.copy(targetSlice),
+                    memberName: run Bytes.copy(memSlice),
+                    localName: run Bytes.copy(locSlice),
+                  },
+                )
+              } else if Option<Scope.DeclRecord>.isSome(&scope.peekFileOrdinary(locIdent)) {
+                run List<InjectError>.append(
+                  &mut errors,
+                  InjectError {
+                    kind: InjectErrorKind.ImportNameCollision,
+                    targetModule: run Bytes.copy(targetSlice),
+                    memberName: run Bytes.copy(memSlice),
+                    localName: run Bytes.copy(locSlice),
+                  },
+                )
+              } else {
+                let dKind = match resolved.kind {
+                  NamespaceMemberKind.Function => DeclKind.Function
+                  NamespaceMemberKind.Object => DeclKind.Object
+                  NamespaceMemberKind.Type => DeclKind.Typedef
+                  NamespaceMemberKind.EnumConst => DeclKind.EnumConst
+                  NamespaceMemberKind.ModuleAlias => DeclKind.ModuleAlias
+                }
+                let linkage = if dKind == DeclKind.Function || dKind == DeclKind.Object {
+                  Linkage.External
+                } else {
+                  Linkage.None
+                }
+                let recIdx = run scope.declareOrdinary(
+                  locIdent,
+                  dKind,
+                  linkage,
+                  resolved.typeId,
+                  resolved.declId,
+                  resolved.itemDigest,
+                  emptyLoc,
+                  false,
+                  dKind != DeclKind.Function && dKind != DeclKind.Object,
+                )
+                scope.setDeclVisibility(recIdx, items[ii].isPublic, resolved.originModuleId, false)
+
+                // If importing a tag type (`pub struct Foo`), also register in tag namespace when
+                // unused so both `Foo` (plain name, `V3`) and `struct Foo` work seamlessly.
+                if resolved.kind == NamespaceMemberKind.Type && resolved.tagId != NO_INDEX {
+                  if Option<Scope.TagRecord>.isNone(&scope.peekFileTag(locIdent)) {
+                    let tRec = types.tagRecord(TagId { index: resolved.tagId })
+                    let sTagId = run scope.declareTagInCurrentScope(
+                      locIdent,
+                      toScopeTagKind(tRec.kind),
+                      resolved.typeId,
+                      emptyLoc,
+                    )
+                    scope.setTagVisibility(sTagId, items[ii].isPublic, resolved.originModuleId, false)
+                    if tRec.isComplete {
+                      drop run scope.completeTag(sTagId, resolved.typeId, resolved.itemDigest, emptyLoc)
+                    }
+                  }
+                }
+              }
+            }
+          }
+          ii = ii + usize.ONE
+        }
+      }
+    }
+    ei = ei + usize.ONE
+  }
+
+  let ok = List<InjectError>.length(&errors) == usize.ZERO
+  return InjectResult { errors: move errors, ok: ok }
+}
+
+// =================================================================================================
+// Deterministic Binary Serialization (`VMIF` for `PersistCache`)
+// =================================================================================================
+
+struct BinReader {
+  pos: usize,
+  ok: bool,
+}
+
+effect fn pushU8(out: &mut Bytes, v: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 1] = [v]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU32(out: &mut Bytes, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 4] = [
+    u32.wrappingToU8(v),
+    u32.wrappingToU8(u32.shiftRight(v, 8)),
+    u32.wrappingToU8(u32.shiftRight(v, 16)),
+    u32.wrappingToU8(u32.shiftRight(v, 24)),
+  ]
+  return run Bytes.append(&mut out.*, &b)
+}
+
+effect fn pushU64(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU32(&mut out.*, u64.wrappingToU32(v))
+  return run pushU32(&mut out.*, u64.wrappingToU32(u64.shiftRight(v, 32)))
+}
+
+effect fn pushHash(out: &mut Bytes, h: ContentHash) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU64(&mut out.*, h.high)
+  return run pushU64(&mut out.*, h.low)
+}
+
+effect fn pushBytes(out: &mut Bytes, s: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run pushU32(&mut out.*, usize.wrappingToU32(s.length))
+  return run Bytes.append(&mut out.*, s)
+}
+
+fn readU8(src: &[u8], r: &mut BinReader) -> u8 {
+  if !r.ok || r.pos >= src.length {
+    r.ok = false
+    return 0
+  }
+  let v = src[r.pos]
+  r.pos = r.pos + usize.ONE
+  return v
+}
+
+fn readU32(src: &[u8], r: &mut BinReader) -> u32 {
+  if !r.ok || r.pos + 4 > src.length {
+    r.ok = false
+    return 0
+  }
+  let p = r.pos
+  r.pos = p + 4
+  return u8.toU32(src[p])
+    | u32.shiftLeft(u8.toU32(src[p + 1]), 8)
+    | u32.shiftLeft(u8.toU32(src[p + 2]), 16)
+    | u32.shiftLeft(u8.toU32(src[p + 3]), 24)
+}
+
+fn readU64(src: &[u8], r: &mut BinReader) -> u64 {
+  let lo = u32.toU64(readU32(src, &mut r.*))
+  let hi = u32.toU64(readU32(src, &mut r.*))
+  return u64.bitOr(lo, u64.shiftLeft(hi, 32))
+}
+
+fn readHash(src: &[u8], r: &mut BinReader) -> ContentHash {
+  let hi = readU64(src, &mut r.*)
+  let lo = readU64(src, &mut r.*)
+  return ContentHash { high: hi, low: lo }
+}
+
+effect fn readBytes(src: &[u8], r: &mut BinReader) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let len = u32.toUsize(readU32(src, &mut r.*))
+  if !r.ok || r.pos + len > src.length {
+    r.ok = false
+    return Bytes.make()
+  }
+  let p = r.pos
+  r.pos = p + len
+  let mut out = run Bytes.makeWithCapacity(len)
+  let mut i = usize.ZERO
+  while i < len {
+    let b: [u8; 1] = [src[p + i]]
+    run Bytes.append(&mut out, &b)
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+/// Serializes `iface` into a deterministic binary `VMIF` payload for `PersistCache`.
+pub effect fn serializeInterface(iface: &ModuleInterface) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run pushU32(&mut out, MAGIC_MOD_IFACE)
+  run pushU32(&mut out, MOD_IFACE_VERSION)
+  run pushBytes(&mut out, Bytes.asSlice(&iface.modulePath))
+  run pushHash(&mut out, iface.interfaceHash)
+
+  // Pool nodes
+  let nodes = List<ExportedTypeNode>.asSlice(&iface.pool.nodes)
+  run pushU32(&mut out, usize.wrappingToU32(nodes.length))
+  let mut ni = usize.ZERO
+  while ni < nodes.length {
+    let n = &nodes[ni]
+    run pushU8(&mut out, typeKindTag(n.kind))
+    run pushU8(&mut out, scalarKindByte(n.scalar))
+    run pushU32(&mut out, n.bitIntWidth)
+    run pushU8(&mut out, if n.bitIntSigned { 1 } else { 0 })
+    run pushU32(&mut out, n.tagIdx)
+    run pushU32(&mut out, n.inner)
+    run pushU8(&mut out, n.quals.bits)
+    run pushU8(&mut out, arrayKindByte(n.arrayKind))
+    run pushU64(&mut out, n.arrayLen)
+    let ps = List<u32>.asSlice(&n.params)
+    run pushU32(&mut out, usize.wrappingToU32(ps.length))
+    let mut pi = usize.ZERO
+    while pi < ps.length {
+      run pushU32(&mut out, ps[pi])
+      pi = pi + usize.ONE
+    }
+    run pushU8(&mut out, if n.isVariadic { 1 } else { 0 })
+    run pushU8(&mut out, if n.hasPrototype { 1 } else { 0 })
+    run pushU8(&mut out, n.funcAttrs.bits)
+    run pushBytes(&mut out, Bytes.asSlice(&n.typedefName))
+    ni = ni + usize.ONE
+  }
+
+  // Pool tags
+  let tags = List<ExportedTag>.asSlice(&iface.pool.tags)
+  run pushU32(&mut out, usize.wrappingToU32(tags.length))
+  let mut ti = usize.ZERO
+  while ti < tags.length {
+    let t = &tags[ti]
+    run pushBytes(&mut out, Bytes.asSlice(&t.ownerModule))
+    run pushBytes(&mut out, Bytes.asSlice(&t.canonicalName))
+    run pushU8(&mut out, tagKindByte(t.kind))
+    let mut tFlags: u8 = 0
+    if t.isComplete { tFlags = tFlags | 1 }
+    if t.isPublic { tFlags = tFlags | 2 }
+    if t.hasFixedEnumType { tFlags = tFlags | 4 }
+    if t.isTransparentUnion { tFlags = tFlags | 8 }
+    run pushU8(&mut out, tFlags)
+    run pushU32(&mut out, t.packAlign)
+    run pushU32(&mut out, t.recordAlign)
+    run pushU32(&mut out, t.enumUnderlyingTypeIdx)
+    run pushU64(&mut out, t.layoutSize)
+    run pushU32(&mut out, t.layoutAlign)
+    let fs = List<ExportedField>.asSlice(&t.fields)
+    run pushU32(&mut out, usize.wrappingToU32(fs.length))
+    let mut fi = usize.ZERO
+    while fi < fs.length {
+      let f = &fs[fi]
+      run pushBytes(&mut out, Bytes.asSlice(&f.name))
+      run pushU32(&mut out, f.typeIdx)
+      let mut fFlags: u8 = 0
+      if f.isBitField { fFlags = fFlags | 1 }
+      if f.isAnonymousRecord { fFlags = fFlags | 2 }
+      if f.isFlexibleArray { fFlags = fFlags | 4 }
+      if f.isPublic { fFlags = fFlags | 8 }
+      run pushU8(&mut out, fFlags)
+      run pushU32(&mut out, f.bitWidth)
+      run pushU32(&mut out, f.explicitAlign)
+      run pushU64(&mut out, f.byteOffset)
+      run pushU64(&mut out, f.bitOffset)
+      fi = fi + usize.ONE
+    }
+    let es = List<ExportedEnumerator>.asSlice(&t.enumerators)
+    run pushU32(&mut out, usize.wrappingToU32(es.length))
+    let mut ei = usize.ZERO
+    while ei < es.length {
+      run pushBytes(&mut out, Bytes.asSlice(&es[ei].name))
+      run pushU64(&mut out, es[ei].valueHi)
+      run pushU64(&mut out, es[ei].valueLo)
+      run pushU8(&mut out, if es[ei].isUnsigned { 1 } else { 0 })
+      ei = ei + usize.ONE
+    }
+    ti = ti + usize.ONE
+  }
+
+  // Exported items
+  let exs = List<ExportedItem>.asSlice(&iface.exports)
+  run pushU32(&mut out, usize.wrappingToU32(exs.length))
+  let mut xi = usize.ZERO
+  while xi < exs.length {
+    let it = &exs[xi]
+    run pushBytes(&mut out, Bytes.asSlice(&it.exportName))
+    run pushU8(&mut out, exportKindTag(it.kind))
+    run pushBytes(&mut out, Bytes.asSlice(&it.definingModule))
+    run pushBytes(&mut out, Bytes.asSlice(&it.canonicalLinkSymbol))
+    run pushU32(&mut out, it.typeIdx)
+    run pushU64(&mut out, i64.wrappingToU64(it.constVal))
+    run pushBytes(&mut out, Bytes.asSlice(&it.targetNamespaceModule))
+    run pushHash(&mut out, it.targetNamespaceHash)
+    let mut flags: u8 = 0
+    if it.isNoreturn { flags = flags | 1 }
+    if it.isReturnsTwice { flags = flags | 2 }
+    if it.isThreadLocal { flags = flags | 4 }
+    if it.isConstexpr { flags = flags | 8 }
+    run pushU8(&mut out, flags)
+    run pushHash(&mut out, it.itemHash)
+    xi = xi + usize.ONE
+  }
+
+  // Private names (diagnostic-only, never part of `interfaceHash`)
+  let privs = List<Bytes>.asSlice(&iface.privateNames)
+  run pushU32(&mut out, usize.wrappingToU32(privs.length))
+  let mut pi = usize.ZERO
+  while pi < privs.length {
+    run pushBytes(&mut out, Bytes.asSlice(&privs[pi]))
+    pi = pi + usize.ONE
+  }
+  return move out
+}
+
+/// Deserializes a binary `VMIF` payload produced by [`serializeInterface`].
+pub effect fn deserializeInterface(data: &[u8]) -> Option<ModuleInterface>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut r = BinReader { pos: usize.ZERO, ok: true }
+  let magic = readU32(data, &mut r)
+  let ver = readU32(data, &mut r)
+  if !r.ok || magic != MAGIC_MOD_IFACE || ver != MOD_IFACE_VERSION {
+    return Option<ModuleInterface>.none()
+  }
+  let modulePath = run readBytes(data, &mut r)
+  let interfaceHash = readHash(data, &mut r)
+  if !r.ok { return Option<ModuleInterface>.none() }
+
+  let nodeCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<ModuleInterface>.none() }
+  let mut nodes = run List<ExportedTypeNode>.makeWithCapacity(nodeCount)
+  let mut ni = usize.ZERO
+  while ni < nodeCount && r.ok {
+    let kind = match typeKindFromTag(readU8(data, &mut r)) {
+      Option<ExportedTypeKind>.Some { value } => value
+      Option<ExportedTypeKind>.None => { return Option<ModuleInterface>.none() }
+    }
+    let scalar = match scalarKindFromByte(readU8(data, &mut r)) {
+      Option<ScalarKind>.Some { value } => value
+      Option<ScalarKind>.None => { return Option<ModuleInterface>.none() }
+    }
+    let bitIntWidth = readU32(data, &mut r)
+    let bitIntSigned = readU8(data, &mut r) != 0
+    let tagIdx = readU32(data, &mut r)
+    let inner = readU32(data, &mut r)
+    let quals = Quals.fromBits(readU8(data, &mut r))
+    let arrayKind = match arrayKindFromByte(readU8(data, &mut r)) {
+      Option<ArrayKind>.Some { value } => value
+      Option<ArrayKind>.None => { return Option<ModuleInterface>.none() }
+    }
+    let arrayLen = readU64(data, &mut r)
+    let pCount = u32.toUsize(readU32(data, &mut r))
+    let mut params = run List<u32>.makeWithCapacity(pCount)
+    let mut pi = usize.ZERO
+    while pi < pCount && r.ok {
+      run List<u32>.append(&mut params, readU32(data, &mut r))
+      pi = pi + usize.ONE
+    }
+    let isVariadic = readU8(data, &mut r) != 0
+    let hasPrototype = readU8(data, &mut r) != 0
+    let funcAttrs = FuncAttrs { bits: readU8(data, &mut r) }
+    let typedefName = run readBytes(data, &mut r)
+    run List<ExportedTypeNode>.append(
+      &mut nodes,
+      ExportedTypeNode {
+        kind: kind,
+        scalar: scalar,
+        bitIntWidth: bitIntWidth,
+        bitIntSigned: bitIntSigned,
+        tagIdx: tagIdx,
+        inner: inner,
+        quals: quals,
+        arrayKind: arrayKind,
+        arrayLen: arrayLen,
+        params: move params,
+        isVariadic: isVariadic,
+        hasPrototype: hasPrototype,
+        funcAttrs: funcAttrs,
+        typedefName: move typedefName,
+      },
+    )
+    ni = ni + usize.ONE
+  }
+  if !r.ok { return Option<ModuleInterface>.none() }
+
+  let tagCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<ModuleInterface>.none() }
+  let mut tags = run List<ExportedTag>.makeWithCapacity(tagCount)
+  let mut ti = usize.ZERO
+  while ti < tagCount && r.ok {
+    let ownerModule = run readBytes(data, &mut r)
+    let canonicalName = run readBytes(data, &mut r)
+    let kind = match tagKindFromByte(readU8(data, &mut r)) {
+      Option<TagKind>.Some { value } => value
+      Option<TagKind>.None => { return Option<ModuleInterface>.none() }
+    }
+    let tFlags = readU8(data, &mut r)
+    let packAlign = readU32(data, &mut r)
+    let recordAlign = readU32(data, &mut r)
+    let enumUnderlyingTypeIdx = readU32(data, &mut r)
+    let layoutSize = readU64(data, &mut r)
+    let layoutAlign = readU32(data, &mut r)
+    let fCount = u32.toUsize(readU32(data, &mut r))
+    let mut fields = run List<ExportedField>.makeWithCapacity(fCount)
+    let mut fi = usize.ZERO
+    while fi < fCount && r.ok {
+      let fName = run readBytes(data, &mut r)
+      let fTy = readU32(data, &mut r)
+      let fFlags = readU8(data, &mut r)
+      let bitWidth = readU32(data, &mut r)
+      let explicitAlign = readU32(data, &mut r)
+      let byteOffset = readU64(data, &mut r)
+      let bitOffset = readU64(data, &mut r)
+      run List<ExportedField>.append(
+        &mut fields,
+        ExportedField {
+          name: move fName,
+          typeIdx: fTy,
+          isBitField: (fFlags & 1) != 0,
+          bitWidth: bitWidth,
+          explicitAlign: explicitAlign,
+          isAnonymousRecord: (fFlags & 2) != 0,
+          isFlexibleArray: (fFlags & 4) != 0,
+          isPublic: (fFlags & 8) != 0,
+          byteOffset: byteOffset,
+          bitOffset: bitOffset,
+        },
+      )
+      fi = fi + usize.ONE
+    }
+    let eCount = u32.toUsize(readU32(data, &mut r))
+    let mut enumerators = run List<ExportedEnumerator>.makeWithCapacity(eCount)
+    let mut ei = usize.ZERO
+    while ei < eCount && r.ok {
+      let eName = run readBytes(data, &mut r)
+      let vHi = readU64(data, &mut r)
+      let vLo = readU64(data, &mut r)
+      let isUnsigned = readU8(data, &mut r) != 0
+      run List<ExportedEnumerator>.append(
+        &mut enumerators,
+        ExportedEnumerator {
+          name: move eName,
+          valueHi: vHi,
+          valueLo: vLo,
+          isUnsigned: isUnsigned,
+        },
+      )
+      ei = ei + usize.ONE
+    }
+    run List<ExportedTag>.append(
+      &mut tags,
+      ExportedTag {
+        ownerModule: move ownerModule,
+        canonicalName: move canonicalName,
+        kind: kind,
+        isComplete: (tFlags & 1) != 0,
+        isPublic: (tFlags & 2) != 0,
+        packAlign: packAlign,
+        recordAlign: recordAlign,
+        hasFixedEnumType: (tFlags & 4) != 0,
+        isTransparentUnion: (tFlags & 8) != 0,
+        enumUnderlyingTypeIdx: enumUnderlyingTypeIdx,
+        layoutSize: layoutSize,
+        layoutAlign: layoutAlign,
+        fields: move fields,
+        enumerators: move enumerators,
+      },
+    )
+    ti = ti + usize.ONE
+  }
+  if !r.ok { return Option<ModuleInterface>.none() }
+
+  let exCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<ModuleInterface>.none() }
+  let mut exports = run List<ExportedItem>.makeWithCapacity(exCount)
+  let mut xi = usize.ZERO
+  while xi < exCount && r.ok {
+    let exportName = run readBytes(data, &mut r)
+    let kind = match exportKindFromTag(readU8(data, &mut r)) {
+      Option<ExportKind>.Some { value } => value
+      Option<ExportKind>.None => { return Option<ModuleInterface>.none() }
+    }
+    let definingModule = run readBytes(data, &mut r)
+    let canonicalLinkSymbol = run readBytes(data, &mut r)
+    let typeIdx = readU32(data, &mut r)
+    let constVal = u64.wrappingToI64(readU64(data, &mut r))
+    let targetNamespaceModule = run readBytes(data, &mut r)
+    let targetNamespaceHash = readHash(data, &mut r)
+    let flags = readU8(data, &mut r)
+    let itemHash = readHash(data, &mut r)
+    run List<ExportedItem>.append(
+      &mut exports,
+      ExportedItem {
+        exportName: move exportName,
+        kind: kind,
+        definingModule: move definingModule,
+        canonicalLinkSymbol: move canonicalLinkSymbol,
+        typeIdx: typeIdx,
+        constVal: constVal,
+        targetNamespaceModule: move targetNamespaceModule,
+        targetNamespaceHash: targetNamespaceHash,
+        isNoreturn: (flags & 1) != 0,
+        isReturnsTwice: (flags & 2) != 0,
+        isThreadLocal: (flags & 4) != 0,
+        isConstexpr: (flags & 8) != 0,
+        itemHash: itemHash,
+      },
+    )
+    xi = xi + usize.ONE
+  }
+  if !r.ok { return Option<ModuleInterface>.none() }
+
+  let privCount = u32.toUsize(readU32(data, &mut r))
+  if !r.ok { return Option<ModuleInterface>.none() }
+  let mut privateNames = run List<Bytes>.makeWithCapacity(privCount)
+  let mut pi = usize.ZERO
+  while pi < privCount && r.ok {
+    run List<Bytes>.append(&mut privateNames, run readBytes(data, &mut r))
+    pi = pi + usize.ONE
+  }
+  if !r.ok || r.pos != data.length {
+    return Option<ModuleInterface>.none()
+  }
+
+  return Option<ModuleInterface>.some(ModuleInterface {
+    modulePath: move modulePath,
+    interfaceHash: interfaceHash,
+    pool: ExportedTypePool { nodes: move nodes, tags: move tags },
+    exports: move exports,
+    privateNames: move privateNames,
+  })
+}
+
+// =================================================================================================
+// Human-Readable Formatter (`--dump=interface`, `D1`)
+// =================================================================================================
+
+effect fn appendHex64(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let digits = b"0123456789abcdef"
+  let mut buf: [u8; 16] = [0; 16]
+  let mut i = usize.ZERO
+  while i < 16 {
+    let shift = usize.toU64(15 - i) * 4
+    let nib = u64.toUsize(u64.bitAnd(u64.shiftRight(v, shift), 0xf))
+    buf[i] = digits[nib]
+    i = i + usize.ONE
+  }
+  return run Bytes.append(&mut out.*, &buf)
+}
+
+effect fn appendHashHex(out: &mut Bytes, h: ContentHash) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendHex64(&mut out.*, h.high)
+  return run appendHex64(&mut out.*, h.low)
+}
+
+effect fn appendDecU64(out: &mut Bytes, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  if v == 0 {
+    return run Bytes.append(&mut out.*, b"0")
+  }
+  let mut buf: [u8; 20] = [0; 20]
+  let mut len = usize.ZERO
+  let mut cur = v
+  while cur > 0 {
+    let d = u64.wrappingToU8(cur % 10)
+    buf[len] = 48 + d
+    len = len + usize.ONE
+    cur = cur / 10
+  }
+  while len > usize.ZERO {
+    len = len - usize.ONE
+    let one: [u8; 1] = [buf[len]]
+    run Bytes.append(&mut out.*, &one)
+  }
+  return ()
+}
+
+/// Formats `iface` as a deterministic, human-readable summary for `--dump=interface` (`D1`).
+pub effect fn formatInterface(iface: &ModuleInterface) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  run Bytes.append(&mut out, b"module ")
+  run Bytes.append(&mut out, Bytes.asSlice(&iface.modulePath))
+  run Bytes.append(&mut out, b"\n  interface_hash: ")
+  run appendHashHex(&mut out, iface.interfaceHash)
+  run Bytes.append(&mut out, b"\n  exports: ")
+  let exs = List<ExportedItem>.asSlice(&iface.exports)
+  run appendDecU64(&mut out, usize.toU64(exs.length))
+  run Bytes.append(&mut out, b"\n")
+
+  let nodes = List<ExportedTypeNode>.asSlice(&iface.pool.nodes)
+  let tags = List<ExportedTag>.asSlice(&iface.pool.tags)
+  let mut i = usize.ZERO
+  while i < exs.length {
+    let it = &exs[i]
+    run Bytes.append(&mut out, b"    pub ")
+    let kindLabel = match it.kind {
+      ExportKind.Function => b"fn "
+      ExportKind.Object => b"var "
+      ExportKind.Type => b"type "
+      ExportKind.EnumConst => b"enum_const "
+      ExportKind.Namespace => b"namespace "
+    }
+    run Bytes.append(&mut out, kindLabel)
+    run Bytes.append(&mut out, Bytes.asSlice(&it.exportName))
+    if Bytes.length(&it.canonicalLinkSymbol) > usize.ZERO {
+      run Bytes.append(&mut out, b" [sym=")
+      run Bytes.append(&mut out, Bytes.asSlice(&it.canonicalLinkSymbol))
+      run Bytes.append(&mut out, b"]")
+    }
+    if !sameBytes(Bytes.asSlice(&it.definingModule), Bytes.asSlice(&iface.modulePath))
+      && Bytes.length(&it.definingModule) > usize.ZERO {
+      run Bytes.append(&mut out, b" (from ")
+      run Bytes.append(&mut out, Bytes.asSlice(&it.definingModule))
+      run Bytes.append(&mut out, b")")
+    }
+    if it.kind == ExportKind.Type && it.typeIdx != NO_TYPE_IDX && u32.toUsize(it.typeIdx) < nodes.length {
+      let tn = &nodes[u32.toUsize(it.typeIdx)]
+      if tn.kind == ExportedTypeKind.Tag && u32.toUsize(tn.tagIdx) < tags.length {
+        let tg = &tags[u32.toUsize(tn.tagIdx)]
+        if tg.isComplete {
+          run Bytes.append(&mut out, b" (size=")
+          run appendDecU64(&mut out, tg.layoutSize)
+          run Bytes.append(&mut out, b", align=")
+          run appendDecU64(&mut out, u32.toU64(tg.layoutAlign))
+          run Bytes.append(&mut out, b")")
+        } else {
+          run Bytes.append(&mut out, b" (opaque)")
+        }
+      }
+    }
+    run Bytes.append(&mut out, b" hash=")
+    run appendHashHex(&mut out, it.itemHash)
+    run Bytes.append(&mut out, b"\n")
+    i = i + usize.ONE
+  }
+  return move out
+}

@@ -36,9 +36,11 @@ import lang.BodyCache {
   TemplateDebugRow,
   TemplateReloc,
 }
+import lang.Config as Config
 import lang.Diag { StoredDiagnostic }
+import lang.ModuleInterface as MI { ModuleInterface }
 import c.HostEnv { CcHostInput }
-import c.DiskCache { CacheStats, DiskCache, DiskCacheError, Key128, RetentionPolicy }
+import c.DiskCache { CacheStats, DiskCache, DiskCacheError, Key128, RetentionPolicy, StagedDiskRecords }
 import c.Ident as Ident { IdentTable }
 import c.Loc { PpDiag }
 import lang.Scope { TagKind }
@@ -69,6 +71,58 @@ const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
 const MAGIC_L4: u32 = 0x344C4343 // "CCL4"
 const MAGIC_NOOP: u32 = 0x504F4E43 // "CNOP"
 const MAGIC_FRAG: u32 = 0x47524643 // "CFRG"
+const MAGIC_MOD_FRAG: u32 = 0x47464D56 // "VMFG"
+const MAGIC_VEL_NOOP: u32 = 0x504E4D56 // "VMNP"
+const MAGIC_VEL_SCAN: u32 = 0x43534D56 // "VMSC"
+
+static if Intrinsic.targetOperatingSystem() == "darwin" {
+  import silk.mem.pointer { Pointer }
+  unsafe extern "C" fn _NSGetExecutablePath(buf: ?[*]mut u8, bufsize: *mut u32) -> i32
+}
+
+/// Verified whole-build batch-`stat` no-op hit for `vel` (`M1`, `M3`, `P3`, `D1`).
+pub struct VelNoOpHit {
+  pub moduleCount: u32,
+  pub stderrBytes: Bytes,
+}
+
+/// One cached named import member stored in a `VMSC` discovery record.
+pub struct CachedScanImportItem {
+  pub name: Bytes,
+  pub alias: Bytes,
+  pub isPublic: bool,
+  pub line: u32,
+  pub col: u32,
+}
+
+/// One cached parsed import header statement stored in a `VMSC` discovery record.
+pub struct CachedScanImport {
+  pub targetPath: Bytes,
+  pub aliasName: Option<Bytes>,
+  pub isPublic: bool,
+  pub items: List<CachedScanImportItem>,
+  pub line: u32,
+  pub col: u32,
+}
+
+/// Stat-memoized per-file `[1/discover]` scan result (`VMSC`): skips `open`/`read`, `F_GETPATH`,
+/// prefix import scanning, and `computeTokensHash` when `(size, mtime, ctime)` matches.
+pub struct CachedVelScan {
+  pub headerEndOffset: usize,
+  pub tokensHash: ContentHash,
+  pub imports: List<CachedScanImport>,
+}
+
+/// Cached per-module compiled fragment (`VMFG`) keyed strictly by `(tokensHash, importedItemHashes)`
+/// for position-insensitive early-cutoff reuse (`P2`, `P3`, `P7`), including `-g` DWARF payloads.
+pub struct CachedVelFragment {
+  pub encodedA64: Bytes,
+  pub encodedX86: Bytes,
+  pub encodedLlvm: Bytes,
+  pub encodedDwarf: Bytes,
+  pub localSymbols: List<Bytes>,
+  pub stderrBytes: Bytes,
+}
 
 /// Cached per-unit compiled fragment returned by [`PersistCache.tryLoadUnitFragment`] on a
 /// `FileTime.statBatch` hit (§4.5 project session fast path).
@@ -114,6 +168,12 @@ pub struct PersistCounters {
   pub l4Stores: u64,
   pub noopHits: u64,
   pub noopStores: u64,
+  pub ifacesHit: u64,
+  pub ifacesBuilt: u64,
+  pub fragsHit: u64,
+  pub fragsBuilt: u64,
+  pub scansHit: u64,
+  pub scansBuilt: u64,
 }
 
 impl Copy for PersistCounters {}
@@ -292,10 +352,32 @@ fn localDataKindFromU8(v: u8) -> LocalDataKind {
 // The running compiler's identity for the persistent cache: the size, modification and change
 // times of its executable (`/proc/self/exe`, else the path it was started by), or none when neither
 // can be read.
-effect fn compilerIdentity(host: &mut CcHostInput) -> Option<Bytes>
+effect fn compilerIdentityWithExe(host: &mut CcHostInput, exePath: &[u8]) -> Option<Bytes>
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut candidates = List<Path>.make()
+  if exePath.length > usize.ZERO {
+    if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.fromBytes(exePath)) {
+      run candidates.append(move value)
+    }
+  }
+  static if Intrinsic.targetOperatingSystem() == "darwin" {
+    let mut pathBuf = run Bytes.zeroed(4096)
+    let mut cap: u32 = 4096
+    let rc = unsafe _NSGetExecutablePath(Pointer.fromMutSlice<u8>(Bytes.asMutSlice(&mut pathBuf)), Pointer.fromMutRef<u32>(&mut cap))
+    if rc == 0 {
+      let bufSlice = Bytes.asSlice(&pathBuf)
+      let mut len = usize.ZERO
+      while len < bufSlice.length && bufSlice[len] != 0 {
+        len = len + usize.ONE
+      }
+      if len > usize.ZERO {
+        if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.fromBytes(Slice.view<u8>(bufSlice, usize.ZERO, len))) {
+          run candidates.append(move value)
+        }
+      }
+    }
+  }
   if let Result<Path, FileError | OutOfMemoryError>.Success { value } = move run Effect.result(Path.make("/proc/self/exe")) {
     run candidates.append(move value)
   }
@@ -1155,6 +1237,12 @@ fn emptyCounters() -> PersistCounters {
     l4Stores: 0,
     noopHits: 0,
     noopStores: 0,
+    ifacesHit: 0,
+    ifacesBuilt: 0,
+    fragsHit: 0,
+    fragsBuilt: 0,
+    scansHit: 0,
+    scansBuilt: 0,
   }
 }
 
@@ -1194,7 +1282,7 @@ impl PersistCache {
     }
   }
 
-  effect fn defaultScopedRoot(subName: string<'static>) -> Option<Path>
+  effect fn defaultScopedRoot(subName: string<'static>, exePath: &[u8]) -> Option<Path>
     ! OutOfMemoryError
     ? &mut FileSystem | &mut Allocator {
     let mut host = match move run makeOsHostInput() {
@@ -1214,7 +1302,7 @@ impl PersistCache {
     // Entries hold what one compiler made of a file: a rebuilt compiler, which may lower the same
     // tokens differently, reads and writes its own directory, named by the size and times of the
     // running executable.
-    let identity = match move run compilerIdentity(&mut host) {
+    let identity = match move run compilerIdentityWithExe(&mut host, exePath) {
       Option<Bytes>.Some { value } => move value
       Option<Bytes>.None => { return Option<Path>.none() }
     }
@@ -1231,19 +1319,32 @@ impl PersistCache {
     }
   }
 
-  /// Resolves the isolated default Layer-1 preprocessor cache root (`.../cache/v1/silkc-pp/<digest>`).
+  /// Resolves the isolated default Layer-1 preprocessor cache root (`.../cache/v1/<CACHE_PP_NS>/<digest>`).
   pub effect fn defaultPpCacheRoot() -> Option<Path>
     ! OutOfMemoryError
     ? &mut FileSystem | &mut Allocator {
-    return run PersistCache.defaultScopedRoot("silkc-pp")
+    return run PersistCache.defaultScopedRoot(Config.CACHE_PP_NS, b"")
   }
 
-  /// Opens the default persistent cache (`$SILK_HOME/cache/v1/silkc` or `~/.silk/cache/v1/silkc`).
-  /// Falls back cleanly to a disabled handle if the host environment cannot open the cache.
+  /// Resolves the isolated default Layer-1 preprocessor cache root with an explicit executable path.
+  pub effect fn defaultPpCacheRootWithExe(exePath: &[u8]) -> Option<Path>
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    return run PersistCache.defaultScopedRoot(Config.CACHE_PP_NS, exePath)
+  }
+
+  /// Opens the default persistent cache (`$SILK_HOME/cache/v1/<CACHE_NS>` or `~/.silk/cache/v1/<CACHE_NS>`).
   pub effect fn openDefault() -> PersistCache
     ! OutOfMemoryError
     ? &mut FileSystem | &mut Allocator {
-    return match move run PersistCache.defaultScopedRoot("silkc") {
+    return run PersistCache.openDefaultWithExe(b"")
+  }
+
+  /// Opens the default persistent cache using `exePath` (`argv[0]`) for compiler-binary identity.
+  pub effect fn openDefaultWithExe(exePath: &[u8]) -> PersistCache
+    ! OutOfMemoryError
+    ? &mut FileSystem | &mut Allocator {
+    return match move run PersistCache.defaultScopedRoot(Config.CACHE_NS, exePath) {
       Option<Path>.Some { value: scoped } => run PersistCache.openAt(&scoped, RetentionPolicy.default())
       Option<Path>.None => PersistCache.disabled()
     }
@@ -1284,6 +1385,30 @@ impl PersistCache {
     ? &mut FileSystem | &mut Allocator {
     if let Option<DiskCache>.Some { value } = &mut self.disk {
       let res = run Effect.result(DiskCache.flush(&mut value))
+      if let Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } = move res {
+        match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Drains uncommitted in-memory staged writes from a worker's read-only `PersistCache` handle.
+  pub fn takeStaged(self: &mut Self) -> StagedDiskRecords {
+    return match &mut self.disk {
+      Option<DiskCache>.Some { value } => DiskCache.takeStaged(&mut value)
+      Option<DiskCache>.None => StagedDiskRecords.empty()
+    }
+  }
+
+  /// Merges uncommitted staged writes from a worker thread into this parent handle prior to `flush`.
+  pub effect fn mergeStaged(self: &mut Self, incoming: &StagedDiskRecords) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.mergeStaged(&mut value, incoming))
       if let Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } = move res {
         match move error {
           DiskCacheError _ => {}
@@ -1928,4 +2053,679 @@ impl PersistCache {
     }
     return ()
   }
+
+  /// Loads a cached `ModuleInterface` (`VMIF`) keyed purely on `(modulePath, target, modeHash,
+  /// tokensHash, directImportHashes)` (`P1`–`P3`, `P7`).
+  pub effect fn tryLoadVelInterface(
+    self: &mut Self,
+    key: Key128,
+  ) -> Option<ModuleInterface>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<ModuleInterface>.none() }
+    }
+    let parsed = run MI.deserializeInterface(Bytes.asSlice(&payload))
+    if Option<ModuleInterface>.isSome(&parsed) {
+      self.counters.ifacesHit = self.counters.ifacesHit + 1
+    }
+    return move parsed
+  }
+
+  /// Persists a `ModuleInterface` (`VMIF`) into `DiskCache`.
+  pub effect fn storeVelInterface(
+    self: &mut Self,
+    key: Key128,
+    iface: &ModuleInterface,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.counters.ifacesBuilt = self.counters.ifacesBuilt + 1
+    if !PersistCache.isEnabled(&self.*) {
+      return ()
+    }
+    let enc = run MI.serializeInterface(iface)
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      drop run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&enc)))
+    }
+    return ()
+  }
+
+  /// Persists already-serialized `ModuleInterface` (`VMIF`) bytes into `DiskCache` (avoids
+  /// redundant re-serialization for parallel worker results).
+  pub effect fn storeVelInterfaceRaw(
+    self: &mut Self,
+    key: Key128,
+    encodedIface: &[u8],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.counters.ifacesBuilt = self.counters.ifacesBuilt + 1
+    if !PersistCache.isEnabled(&self.*) {
+      return ()
+    }
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      drop run Effect.result(DiskCache.put(&mut value, key, encodedIface))
+    }
+    return ()
+  }
+
+  /// Validates a stat-memoized `[1/discover]` scan entry (`VMSC`) against an already-collected
+  /// `liveStat` (zero extra syscalls!), returning the cached `(headerEndOffset, tokensHash, imports)`.
+  pub effect fn tryLoadVelScanWithStat(
+    self: &mut Self,
+    key: Key128,
+    liveStat: StatBatchEntry,
+  ) -> Option<CachedVelScan>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !liveStat.exists || liveStat.isDirectory {
+      return Option<CachedVelScan>.none()
+    }
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<CachedVelScan>.none() }
+    }
+    let src = Bytes.asSlice(&payload)
+    let mut r = Reader { pos: usize.ZERO, ok: true }
+    if readU32(src, &mut r) != MAGIC_VEL_SCAN || !r.ok {
+      return Option<CachedVelScan>.none()
+    }
+    let recordedStat = readStatEntry(src, &mut r)
+    if !r.ok || !sameStatEntry(liveStat, recordedStat) {
+      return Option<CachedVelScan>.none()
+    }
+    let headerEndOffset = u32.toUsize(readU32(src, &mut r))
+    let tokensHash = readHash(src, &mut r)
+    let impCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<CachedVelScan>.none() }
+    let mut imports = run List<CachedScanImport>.makeWithCapacity(impCount)
+    let mut i = usize.ZERO
+    while i < impCount && r.ok {
+      let targetPath = run readBytes(src, &mut r)
+      let hasAlias = readU8(src, &mut r) != 0
+      let aliasName = if hasAlias {
+        Option<Bytes>.some(run readBytes(src, &mut r))
+      } else {
+        Option<Bytes>.none()
+      }
+      let isPublic = readU8(src, &mut r) != 0
+      let line = readU32(src, &mut r)
+      let col = readU32(src, &mut r)
+      let itemCount = u32.toUsize(readU32(src, &mut r))
+      if !r.ok { return Option<CachedVelScan>.none() }
+      let mut items = run List<CachedScanImportItem>.makeWithCapacity(itemCount)
+      let mut j = usize.ZERO
+      while j < itemCount && r.ok {
+        let name = run readBytes(src, &mut r)
+        let alias = run readBytes(src, &mut r)
+        let itemPub = readU8(src, &mut r) != 0
+        let iLine = readU32(src, &mut r)
+        let iCol = readU32(src, &mut r)
+        run List<CachedScanImportItem>.append(&mut items, CachedScanImportItem {
+          name: move name,
+          alias: move alias,
+          isPublic: itemPub,
+          line: iLine,
+          col: iCol,
+        })
+        j = j + usize.ONE
+      }
+      run List<CachedScanImport>.append(&mut imports, CachedScanImport {
+        targetPath: move targetPath,
+        aliasName: move aliasName,
+        isPublic: isPublic,
+        items: move items,
+        line: line,
+        col: col,
+      })
+      i = i + usize.ONE
+    }
+    if !r.ok || r.pos != src.length {
+      return Option<CachedVelScan>.none()
+    }
+    self.counters.scansHit = self.counters.scansHit + 1
+    return Option<CachedVelScan>.some(CachedVelScan {
+      headerEndOffset: headerEndOffset,
+      tokensHash: tokensHash,
+      imports: move imports,
+    })
+  }
+
+  /// Stores a verified `[1/discover]` scan result (`VMSC`) keyed by `(filePath, debugInfo)` with
+  /// the file's `StatBatchEntry` (only called after `F_GETPATH` exact-case verification and zero
+  /// scan errors).
+  pub effect fn storeVelScan(
+    self: &mut Self,
+    key: Key128,
+    fileStat: StatBatchEntry,
+    headerEndOffset: usize,
+    tokensHash: ContentHash,
+    imports: &[CachedScanImport],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.counters.scansBuilt = self.counters.scansBuilt + 1
+    if !PersistCache.isEnabled(&self.*) || !fileStat.exists || fileStat.isDirectory {
+      return ()
+    }
+    let mut enc = Bytes.make()
+    run pushU32(&mut enc, MAGIC_VEL_SCAN)
+    run pushStatEntry(&mut enc, fileStat)
+    run pushU32(&mut enc, usize.wrappingToU32(headerEndOffset))
+    run pushHash(&mut enc, tokensHash)
+    run pushU32(&mut enc, usize.wrappingToU32(imports.length))
+    let mut i = usize.ZERO
+    while i < imports.length {
+      let imp = &imports[i]
+      run pushBytes(&mut enc, Bytes.asSlice(&imp.targetPath))
+      match &imp.aliasName {
+        Option<Bytes>.Some { value } => {
+          run pushU8(&mut enc, 1)
+          run pushBytes(&mut enc, Bytes.asSlice(&value))
+        }
+        Option<Bytes>.None => {
+          run pushU8(&mut enc, 0)
+        }
+      }
+      run pushU8(&mut enc, if imp.isPublic { 1 } else { 0 })
+      run pushU32(&mut enc, imp.line)
+      run pushU32(&mut enc, imp.col)
+      let items = List<CachedScanImportItem>.asSlice(&imp.items)
+      run pushU32(&mut enc, usize.wrappingToU32(items.length))
+      let mut j = usize.ZERO
+      while j < items.length {
+        let it = &items[j]
+        run pushBytes(&mut enc, Bytes.asSlice(&it.name))
+        run pushBytes(&mut enc, Bytes.asSlice(&it.alias))
+        run pushU8(&mut enc, if it.isPublic { 1 } else { 0 })
+        run pushU32(&mut enc, it.line)
+        run pushU32(&mut enc, it.col)
+        j = j + usize.ONE
+      }
+      i = i + usize.ONE
+    }
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      drop run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&enc)))
+    }
+    return ()
+  }
+
+  /// Loads a cached compiled `vel` module fragment (`VMFG`) keyed purely on `(modulePath,
+  /// target/opt/backend/debug, modeHash, tokensHash, directImportHashes)` (`P2`, `P3`, `P7`).
+  pub effect fn tryLoadVelFragment(
+    self: &mut Self,
+    key: Key128,
+  ) -> Option<CachedVelFragment>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<CachedVelFragment>.none() }
+    }
+    let src = Bytes.asSlice(&payload)
+    let mut r = Reader { pos: usize.ZERO, ok: true }
+    if readU32(src, &mut r) != MAGIC_MOD_FRAG || !r.ok {
+      return Option<CachedVelFragment>.none()
+    }
+    let encodedA64 = run readBytes(src, &mut r)
+    let encodedX86 = run readBytes(src, &mut r)
+    let encodedLlvm = run readBytes(src, &mut r)
+    let encodedDwarf = run readBytes(src, &mut r)
+    let locCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<CachedVelFragment>.none() }
+    let mut localSymbols = run List<Bytes>.makeWithCapacity(locCount)
+    let mut i = usize.ZERO
+    while i < locCount && r.ok {
+      run List<Bytes>.append(&mut localSymbols, run readBytes(src, &mut r))
+      i = i + usize.ONE
+    }
+    let stderrBytes = run readBytes(src, &mut r)
+    if !r.ok || r.pos != src.length {
+      return Option<CachedVelFragment>.none()
+    }
+    self.counters.fragsHit = self.counters.fragsHit + 1
+    return Option<CachedVelFragment>.some(CachedVelFragment {
+      encodedA64: move encodedA64,
+      encodedX86: move encodedX86,
+      encodedLlvm: move encodedLlvm,
+      encodedDwarf: move encodedDwarf,
+      localSymbols: move localSymbols,
+      stderrBytes: move stderrBytes,
+    })
+  }
+
+  /// Persists a compiled `vel` module fragment (`VMFG`) into `DiskCache` (including optional `-g` DWARF).
+  pub effect fn storeVelFragment(
+    self: &mut Self,
+    key: Key128,
+    encodedA64: &[u8],
+    encodedX86: &[u8],
+    encodedLlvm: &[u8],
+    encodedDwarf: &[u8],
+    localSymbols: &[Bytes],
+    stderrBytes: &[u8],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.counters.fragsBuilt = self.counters.fragsBuilt + 1
+    if !PersistCache.isEnabled(&self.*) {
+      return ()
+    }
+    let mut enc = Bytes.make()
+    run pushU32(&mut enc, MAGIC_MOD_FRAG)
+    run pushBytes(&mut enc, encodedA64)
+    run pushBytes(&mut enc, encodedX86)
+    run pushBytes(&mut enc, encodedLlvm)
+    run pushBytes(&mut enc, encodedDwarf)
+    run pushU32(&mut enc, usize.wrappingToU32(localSymbols.length))
+    let mut i = usize.ZERO
+    while i < localSymbols.length {
+      run pushBytes(&mut enc, Bytes.asSlice(&localSymbols[i]))
+      i = i + usize.ONE
+    }
+    run pushBytes(&mut enc, stderrBytes)
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      drop run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&enc)))
+    }
+    return ()
+  }
+
+  /// Validates a recorded `vel` build in one `FileTime.statBatch` call over ONLY the exact
+  /// reachable module files, output path, and `M3` alternate conflict paths (`must-not-exist`) —
+  /// never watching directory mtimes or unreachable files (`M1`, `M3`, `P3`).
+  pub effect fn tryVelNoOpHit(
+    self: &mut Self,
+    key: Key128,
+  ) -> Option<VelNoOpHit>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return Option<VelNoOpHit>.none() }
+    }
+    let src = Bytes.asSlice(&payload)
+    let mut r = Reader { pos: usize.ZERO, ok: true }
+    if readU32(src, &mut r) != MAGIC_VEL_NOOP || !r.ok {
+      return Option<VelNoOpHit>.none()
+    }
+    let moduleCount = readU32(src, &mut r)
+    drop readHash(src, &mut r) // linkDigest (checked in `tryVelLinkUnchanged`)
+    let outPathBytes = run readBytes(src, &mut r)
+    let outStatExpected = readStatEntry(src, &mut r)
+    let presentCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<VelNoOpHit>.none() }
+
+    let mut allPaths = run List<Path>.makeWithCapacity(presentCount + 8)
+    let mut presentExpected = run List<StatBatchEntry>.makeWithCapacity(presentCount + usize.ONE)
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&outPathBytes))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        run List<Path>.append(&mut allPaths, move p)
+        run List<StatBatchEntry>.append(&mut presentExpected, outStatExpected)
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return Option<VelNoOpHit>.none() }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let mut i = usize.ZERO
+    while i < presentCount && r.ok {
+      let pBytes = run readBytes(src, &mut r)
+      let st = readStatEntry(src, &mut r)
+      match move run Effect.result(Path.fromBytes(Bytes.asSlice(&pBytes))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+          run List<Path>.append(&mut allPaths, move p)
+          run List<StatBatchEntry>.append(&mut presentExpected, st)
+        }
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => { return Option<VelNoOpHit>.none() }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      i = i + usize.ONE
+    }
+    let absentCount = u32.toUsize(readU32(src, &mut r))
+    if !r.ok { return Option<VelNoOpHit>.none() }
+    i = usize.ZERO
+    while i < absentCount && r.ok {
+      let pBytes = run readBytes(src, &mut r)
+      match move run Effect.result(Path.fromBytes(Bytes.asSlice(&pBytes))) {
+        Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+          run List<Path>.append(&mut allPaths, move p)
+        }
+        Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+          FileError _ => { return Option<VelNoOpHit>.none() }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+      i = i + usize.ONE
+    }
+    let stderrBytes = run readBytes(src, &mut r)
+    if !r.ok || r.pos != src.length {
+      return Option<VelNoOpHit>.none()
+    }
+
+    let totalPresent = presentCount + usize.ONE
+    let liveStats = run statBatch(List<Path>.asSlice(&allPaths))
+    let liveSlice = List<StatBatchEntry>.asSlice(&liveStats)
+    if liveSlice.length != totalPresent + absentCount {
+      return Option<VelNoOpHit>.none()
+    }
+    let expSlice = List<StatBatchEntry>.asSlice(&presentExpected)
+    i = usize.ZERO
+    while i < totalPresent {
+      if !liveSlice[i].exists || !sameStatEntry(liveSlice[i], expSlice[i]) {
+        return Option<VelNoOpHit>.none()
+      }
+      i = i + usize.ONE
+    }
+    i = usize.ZERO
+    while i < absentCount {
+      // M3 soundness: if the alternate conflict file now exists on disk, invalidate!
+      if liveSlice[totalPresent + i].exists {
+        return Option<VelNoOpHit>.none()
+      }
+      i = i + usize.ONE
+    }
+
+    self.counters.noopHits = self.counters.noopHits + 1
+    return Option<VelNoOpHit>.some(VelNoOpHit {
+      moduleCount: moduleCount,
+      stderrBytes: move stderrBytes,
+    })
+  }
+
+  /// Checks whether the previous build for `key` already produced the exact `expectedLinkDigest`
+  /// and `outputPath` on disk still matches its recorded stat stamp — enabling `[3/link] SKIP` on
+  /// pure comment/whitespace edits (`P7`) where every module hits `VMFG`.
+  pub effect fn tryVelLinkUnchanged(
+    self: &Self,
+    key: Key128,
+    expectedLinkDigest: ContentHash,
+    outputPath: &[u8],
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let rawOpt = match &self.disk {
+      Option<DiskCache>.Some { value } => run DiskCache.get(&value, key)
+      Option<DiskCache>.None => Option<Bytes>.none()
+    }
+    let payload = match move rawOpt {
+      Option<Bytes>.Some { value } => move value
+      Option<Bytes>.None => { return false }
+    }
+    let src = Bytes.asSlice(&payload)
+    let mut r = Reader { pos: usize.ZERO, ok: true }
+    if readU32(src, &mut r) != MAGIC_VEL_NOOP || !r.ok {
+      return false
+    }
+    drop readU32(src, &mut r) // moduleCount
+    let storedLinkDigest = readHash(src, &mut r)
+    let storedOutPath = run readBytes(src, &mut r)
+    let storedOutStat = readStatEntry(src, &mut r)
+    if !r.ok || !ContentHash.equals(storedLinkDigest, expectedLinkDigest) || !sameBytes(Bytes.asSlice(&storedOutPath), outputPath) {
+      return false
+    }
+    let mut onePath = run List<Path>.makeWithCapacity(1)
+    match move run Effect.result(Path.fromBytes(outputPath)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        run List<Path>.append(&mut onePath, move p)
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return false }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let live = run statBatch(List<Path>.asSlice(&onePath))
+    let liveSlice = List<StatBatchEntry>.asSlice(&live)
+    if liveSlice.length != usize.ONE {
+      return false
+    }
+    return liveSlice[0].exists && !liveSlice[0].isDirectory && sameStatEntry(liveSlice[0], storedOutStat)
+  }
+
+  /// Records a clean `vel` build's exact reachable input/output stat stamps, `linkDigest`, and
+  /// `M3` alternate must-not-exist conflict paths for O(1)-batch-`stat` warm no-op hits (`M1`,
+  /// `M3`, `P3`, `P7`).
+  pub effect fn recordVelNoOp(
+    self: &mut Self,
+    key: Key128,
+    moduleCount: u32,
+    linkDigest: ContentHash,
+    outputPath: &[u8],
+    presentPaths: &[Bytes],
+    absentPaths: &[Bytes],
+    stderrBytes: &[u8],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !PersistCache.isEnabled(&self.*) || outputPath.length == usize.ZERO {
+      return ()
+    }
+    let mut statPaths = run List<Path>.makeWithCapacity(presentPaths.length + usize.ONE)
+    match move run Effect.result(Path.fromBytes(outputPath)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+        run List<Path>.append(&mut statPaths, move p)
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return () }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let mut validPresent = run List<Bytes>.makeWithCapacity(presentPaths.length)
+    let mut i = usize.ZERO
+    while i < presentPaths.length {
+      let raw = Bytes.asSlice(&presentPaths[i])
+      if raw.length > usize.ZERO {
+        match move run Effect.result(Path.fromBytes(raw)) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value: p } => {
+            run List<Path>.append(&mut statPaths, move p)
+            run List<Bytes>.append(&mut validPresent, run Bytes.copy(raw))
+          }
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError _ => {}
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+      i = i + usize.ONE
+    }
+    let snapped = run statBatch(List<Path>.asSlice(&statPaths))
+    let snapSlice = List<StatBatchEntry>.asSlice(&snapped)
+    let vpSlice = List<Bytes>.asSlice(&validPresent)
+    if snapSlice.length != vpSlice.length + usize.ONE {
+      return ()
+    }
+    // Require output and every recorded input to exist right now.
+    i = usize.ZERO
+    while i < snapSlice.length {
+      if !snapSlice[i].exists {
+        return ()
+      }
+      i = i + usize.ONE
+    }
+
+    let mut enc = Bytes.make()
+    run pushU32(&mut enc, MAGIC_VEL_NOOP)
+    run pushU32(&mut enc, moduleCount)
+    run pushHash(&mut enc, linkDigest)
+    run pushBytes(&mut enc, outputPath)
+    run pushStatEntry(&mut enc, snapSlice[0])
+    run pushU32(&mut enc, usize.wrappingToU32(vpSlice.length))
+    i = usize.ZERO
+    while i < vpSlice.length {
+      run pushBytes(&mut enc, Bytes.asSlice(&vpSlice[i]))
+      run pushStatEntry(&mut enc, snapSlice[i + usize.ONE])
+      i = i + usize.ONE
+    }
+    let mut validAbsent = run List<Bytes>.makeWithCapacity(absentPaths.length)
+    i = usize.ZERO
+    while i < absentPaths.length {
+      let raw = Bytes.asSlice(&absentPaths[i])
+      if raw.length > usize.ZERO {
+        run List<Bytes>.append(&mut validAbsent, run Bytes.copy(raw))
+      }
+      i = i + usize.ONE
+    }
+    let vaSlice = List<Bytes>.asSlice(&validAbsent)
+    run pushU32(&mut enc, usize.wrappingToU32(vaSlice.length))
+    i = usize.ZERO
+    while i < vaSlice.length {
+      run pushBytes(&mut enc, Bytes.asSlice(&vaSlice[i]))
+      i = i + usize.ONE
+    }
+    run pushBytes(&mut enc, stderrBytes)
+
+    if let Option<DiskCache>.Some { value } = &mut self.disk {
+      let res = run Effect.result(DiskCache.put(&mut value, key, Bytes.asSlice(&enc)))
+      match move res {
+        Result<(), DiskCacheError | OutOfMemoryError>.Success { .. } => {
+          self.counters.noopStores = self.counters.noopStores + 1
+        }
+        Result<(), DiskCacheError | OutOfMemoryError>.Failure { error } => match move error {
+          DiskCacheError _ => {}
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    return ()
+  }
+}
+
+/// Pure stat-memoized scan cache key for one `.vel` file (`"vmsc-key-v1:"`).
+pub fn makeVelScanKey(filePath: &[u8], debugInfo: bool) -> Key128 {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vmsc-key-v1:")
+  ContentHash.appendWord(&mut s, usize.toU64(filePath.length), 4)
+  ContentHash.append(&mut s, filePath)
+  ContentHash.appendByte(&mut s, if debugInfo { 1 } else { 0 })
+  let h = ContentHash.finish(move s)
+  return Key128 { high: h.high, low: h.low }
+}
+
+/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v2:"` domain tag; zero dir mtimes).
+pub fn makeVelNoOpKey(
+  actionTag: u32,
+  entryAbsPath: &[u8],
+  rootDir: &[u8],
+  triple: &[u8],
+  optTag: u32,
+  backendTag: u32,
+  debugFlag: u32,
+  modeHash: ContentHash,
+  flagsHash: ContentHash,
+  outputAbsPath: &[u8],
+  compilerIdentityHash: ContentHash,
+) -> Key128 {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-noop-v2:")
+  ContentHash.appendWord(&mut s, u32.toU64(actionTag), 4)
+  ContentHash.appendWord(&mut s, usize.toU64(entryAbsPath.length), 4)
+  ContentHash.append(&mut s, entryAbsPath)
+  ContentHash.appendWord(&mut s, usize.toU64(rootDir.length), 4)
+  ContentHash.append(&mut s, rootDir)
+  ContentHash.appendWord(&mut s, usize.toU64(triple.length), 4)
+  ContentHash.append(&mut s, triple)
+  ContentHash.appendWord(&mut s, u32.toU64(optTag), 4)
+  ContentHash.appendWord(&mut s, u32.toU64(backendTag), 4)
+  ContentHash.appendWord(&mut s, u32.toU64(debugFlag), 4)
+  ContentHash.appendWord(&mut s, modeHash.high, 8)
+  ContentHash.appendWord(&mut s, modeHash.low, 8)
+  ContentHash.appendWord(&mut s, flagsHash.high, 8)
+  ContentHash.appendWord(&mut s, flagsHash.low, 8)
+  ContentHash.appendWord(&mut s, usize.toU64(outputAbsPath.length), 4)
+  ContentHash.append(&mut s, outputAbsPath)
+  ContentHash.appendWord(&mut s, compilerIdentityHash.high, 8)
+  ContentHash.appendWord(&mut s, compilerIdentityHash.low, 8)
+  let h = ContentHash.finish(move s)
+  return Key128 { high: h.high, low: h.low }
+}
+
+/// Pure content cache key for one `vel` module's [`ModuleInterface`] (`VMIF`, `P1`–`P3`, `P7`):
+/// depends strictly on canonical module path, target triple, language mode, comment/whitespace-
+/// stripped `tokensHash`, and the direct imported item/interface hashes (never directory mtimes or
+/// unreachable files).
+pub fn makeVelIfaceKey(
+  modulePath: &[u8],
+  triple: &[u8],
+  isEntry: bool,
+  modeHash: ContentHash,
+  tokensHash: ContentHash,
+  directImportHashes: &[ContentHash],
+) -> Key128 {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vmif-key-v1:")
+  ContentHash.appendWord(&mut s, usize.toU64(modulePath.length), 4)
+  ContentHash.append(&mut s, modulePath)
+  ContentHash.appendWord(&mut s, usize.toU64(triple.length), 4)
+  ContentHash.append(&mut s, triple)
+  ContentHash.appendByte(&mut s, if isEntry { 1 } else { 0 })
+  ContentHash.appendWord(&mut s, modeHash.high, 8)
+  ContentHash.appendWord(&mut s, modeHash.low, 8)
+  ContentHash.appendWord(&mut s, tokensHash.high, 8)
+  ContentHash.appendWord(&mut s, tokensHash.low, 8)
+  ContentHash.appendWord(&mut s, usize.toU64(directImportHashes.length), 4)
+  let mut i = usize.ZERO
+  while i < directImportHashes.length {
+    ContentHash.appendWord(&mut s, directImportHashes[i].high, 8)
+    ContentHash.appendWord(&mut s, directImportHashes[i].low, 8)
+    i = i + usize.ONE
+  }
+  let h = ContentHash.finish(move s)
+  return Key128 { high: h.high, low: h.low }
+}
+
+/// Pure content cache key for one `vel` module's compiled object/bitcode fragment (`VMFG`,
+/// `P2`, `P3`, `P7`).
+pub fn makeVelFragKey(
+  modulePath: &[u8],
+  triple: &[u8],
+  isEntry: bool,
+  optTag: u32,
+  backendTag: u32,
+  debugFlag: u32,
+  modeHash: ContentHash,
+  tokensHash: ContentHash,
+  directImportHashes: &[ContentHash],
+) -> Key128 {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vmfg-key-v2:")
+  ContentHash.appendWord(&mut s, usize.toU64(modulePath.length), 4)
+  ContentHash.append(&mut s, modulePath)
+  ContentHash.appendWord(&mut s, usize.toU64(triple.length), 4)
+  ContentHash.append(&mut s, triple)
+  ContentHash.appendByte(&mut s, if isEntry { 1 } else { 0 })
+  ContentHash.appendWord(&mut s, u32.toU64(optTag), 4)
+  ContentHash.appendWord(&mut s, u32.toU64(backendTag), 4)
+  ContentHash.appendWord(&mut s, u32.toU64(debugFlag), 4)
+  ContentHash.appendWord(&mut s, modeHash.high, 8)
+  ContentHash.appendWord(&mut s, modeHash.low, 8)
+  ContentHash.appendWord(&mut s, tokensHash.high, 8)
+  ContentHash.appendWord(&mut s, tokensHash.low, 8)
+  ContentHash.appendWord(&mut s, usize.toU64(directImportHashes.length), 4)
+  let mut i = usize.ZERO
+  while i < directImportHashes.length {
+    ContentHash.appendWord(&mut s, directImportHashes[i].high, 8)
+    ContentHash.appendWord(&mut s, directImportHashes[i].low, 8)
+    i = i + usize.ONE
+  }
+  let h = ContentHash.finish(move s)
+  return Key128 { high: h.high, low: h.low }
 }

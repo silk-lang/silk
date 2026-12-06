@@ -13,6 +13,7 @@
 
 import lang.Attr as Attr { AttrDiag, AttrDiagKind, AttrSet }
 import c.CharSet { CharPrefix }
+import lang.Config as Config
 import lang.ConstEval as CE { ConstEvalOutcome }
 import lang.ConstVal as CV { ConstAddress, ConstVal, RoundMode }
 import lang.DeclCache as DC {
@@ -35,6 +36,8 @@ import lang.Layout as Layout
 import lang.Literal as Lit { FloatSuffix, IntLiteralType, Keyword, WideBitIntLiteral }
 import c.Loc as Loc { Loc as SourceLoc }
 import c.MacroTable { ChunkPool }
+import lang.ModuleGraph { ImportItem, ModuleImportEdge }
+import lang.ModuleInterface as MI { ImportEdgeSpec, ImportItemSpec, InjectErrorKind, ModuleInterface }
 import lang.PragmaState { PragmaDiagKind, PragmaPlacement, PragmaState, StdcDecRoundMode, StdcSwitch }
 import c.Predefs { PpFeatureFlags }
 import lang.Scope as Scope {
@@ -42,7 +45,9 @@ import lang.Scope as Scope {
   DeclKind,
   DeclRecord,
   Linkage,
+  NamespaceMemberKind,
   NO_INDEX,
+  ResolvedExport,
   ScopeKind,
   ScopeTable,
   TagKind as ScopeTagKind,
@@ -91,11 +96,13 @@ import lang.TypedTree as TT {
   FunctionBodyRecord,
   InitItem,
   InitKind,
+  LOCAL_MODULE,
   NO_ASM_LABEL,
   NO_CONST,
   NO_DECL,
   NO_EXPR,
   NO_INIT,
+  NO_LINK_NAME,
   SC_AUTO,
   SC_CONSTEXPR,
   SC_EXTERN,
@@ -170,15 +177,27 @@ pub struct CachedChunkUnitData {
   pub stringBytes: Bytes,
 }
 
+/// Configuration enabling `vel` module semantics when parsing a `.vel` source file (`M1`–`M6`, `V1`–`V5`).
+pub struct VelParseConfig {
+  pub enabled: bool,
+  pub modulePath: Bytes,
+  pub moduleId: u32,
+  pub isEntry: bool,
+}
+
 /// Session-wide shared declaration state for §4.3 caching across units and `--replay` steps.
 pub struct DeclSession {
   pub types: TypeArena,
   pub constVals: List<ConstVal>,
   pub asmLabels: List<Bytes>,
+  pub linkNames: List<Bytes>,
   pub declCache: DeclCacheStore,
   pub chunkUnitData: List<CachedChunkUnitData>,
   pub nextTagOrdinal: u32,
   pub features: PpFeatureFlags,
+  pub velEnabled: bool,
+  pub velModuleId: u32,
+  pub velModulePath: Bytes,
 }
 
 impl DeclSession {
@@ -189,10 +208,14 @@ impl DeclSession {
       types: run TypeArena.make(),
       constVals: List<ConstVal>.make(),
       asmLabels: List<Bytes>.make(),
+      linkNames: List<Bytes>.make(),
       declCache: DeclCacheStore.make(disableCache),
       chunkUnitData: List<CachedChunkUnitData>.make(),
       nextTagOrdinal: 1,
       features: PpFeatureFlags.default(),
+      velEnabled: false,
+      velModuleId: LOCAL_MODULE,
+      velModulePath: Bytes.make(),
     }
   }
 
@@ -225,6 +248,36 @@ impl DeclSession {
       return b""
     }
     return Bytes.asSlice(&List<Bytes>.asSlice(&self.asmLabels)[u])
+  }
+
+  pub effect fn addLinkName(self: &mut Self, raw: &[u8]) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if raw.length == usize.ZERO {
+      return NO_LINK_NAME
+    }
+    let slice = List<Bytes>.asSlice(&self.linkNames)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      if sameBytes(Bytes.asSlice(&slice[i]), raw) {
+        return usize.toU32(i)
+      }
+      i = i + usize.ONE
+    }
+    let idx = usize.toU32(slice.length)
+    run List<Bytes>.append(&mut self.linkNames, run Bytes.copy(raw))
+    return idx
+  }
+
+  pub fn getLinkName(self: &Self, idx: u32) -> &[u8] {
+    if idx == NO_LINK_NAME {
+      return b""
+    }
+    let u = u32.toUsize(idx)
+    if u >= List<Bytes>.length(&self.linkNames) {
+      return b""
+    }
+    return Bytes.asSlice(&List<Bytes>.asSlice(&self.linkNames)[u])
   }
 }
 
@@ -302,6 +355,8 @@ struct MemberLookupResult {
   byteOffset: u64,
   isBitField: bool,
   bitWidth: u32,
+  isPublic: bool,
+  ownerOriginModuleId: u32,
 }
 
 impl Copy for MemberLookupResult {}
@@ -317,6 +372,13 @@ pub struct Parser {
   pub mode: LanguageMode,
   pub target: CTarget,
   pub hosted: bool,
+  /// Whether `vel` module rules (`M1`–`M6`, `I1`–`I6`, `V1`–`V5`) are active.
+  pub velEnabled: bool,
+  pub velModuleId: u32,
+  pub velModulePath: Bytes,
+  pub velIsEntry: bool,
+  /// Tracks whether the current top-level declaration began with `pub`.
+  velDeclIsPublic: bool,
   /// Enclosing function name identifier for `__func__` (`Ident.NONE` at file scope).
   pub funcNameIdent: u32,
   /// Internal-linkage file-scope references observed while parsing a function body (§3.2).
@@ -597,6 +659,66 @@ fn recordsMatchSameScope(
   return true
 }
 
+/// Returns `true` if a field with visibility `fieldIsPublic` on a record owned by
+/// `tagOriginModuleId` is accessible under `velEnabled` (`V3`: always allowed in C mode or within
+/// the defining module; requires `pub` field across module boundaries).
+fn canAccessField(velEnabled: bool, fieldIsPublic: bool, tagOriginModuleId: u32) -> bool {
+  if !velEnabled {
+    return true
+  }
+  return fieldIsPublic || tagOriginModuleId == LOCAL_MODULE
+}
+
+/// Recursively verifies `V2` (public type soundness): no `pub` API signature, global, typedef, or
+/// `pub` field of a `pub` struct/union may expose a private tag type directly, though private tags
+/// ARE permitted behind a pointer (`behindPointer == true`) for opaque handle patterns.
+fn checkPublicTypeSoundness(
+  arena: &TypeArena,
+  ty: TypeId,
+  behindPointer: bool,
+  depth: u32,
+) -> bool {
+  if !ty.isValid() || depth > 64 {
+    return true
+  }
+  let n = arena.node(ty)
+  return match n.kind {
+    TypeKind.Scalar | TypeKind.BitInt => true
+    TypeKind.Qualified | TypeKind.Atomic | TypeKind.Typedef => {
+      checkPublicTypeSoundness(arena, n.inner, behindPointer, depth + 1)
+    }
+    TypeKind.Pointer => {
+      let innerUnq = arena.desugarTypedef(n.inner)
+      if innerUnq.isValid() && arena.node(innerUnq).kind == TypeKind.Function {
+        checkPublicTypeSoundness(arena, n.inner, false, depth + 1)
+      } else {
+        checkPublicTypeSoundness(arena, n.inner, true, depth + 1)
+      }
+    }
+    TypeKind.Array => {
+      checkPublicTypeSoundness(arena, n.inner, behindPointer, depth + 1)
+    }
+    TypeKind.Function => {
+      if !checkPublicTypeSoundness(arena, n.inner, false, depth + 1) {
+        return false
+      }
+      let ps = List<TypeId>.asSlice(&n.params)
+      let mut i = usize.ZERO
+      while i < ps.length {
+        if !checkPublicTypeSoundness(arena, ps[i], false, depth + 1) {
+          return false
+        }
+        i = i + usize.ONE
+      }
+      true
+    }
+    TypeKind.Tag => {
+      let rec = arena.tagRecord(n.tag)
+      rec.isPublic || behindPointer
+    }
+  }
+}
+
 /// Recursive lookup of a member name inside a `struct`/`union`, descending into anonymous
 /// struct/union members (`TY-13`).
 effect fn lookupRecordMember(
@@ -616,6 +738,8 @@ effect fn lookupRecordMember(
       byteOffset: 0,
       isBitField: false,
       bitWidth: 0,
+      isPublic: true,
+      ownerOriginModuleId: LOCAL_MODULE,
     }
   }
   let fields = List<FieldSpec>.asSlice(&rec.fields)
@@ -634,6 +758,8 @@ effect fn lookupRecordMember(
         byteOffset: off,
         isBitField: f.isBitField,
         bitWidth: f.bitWidth,
+        isPublic: f.isPublic,
+        ownerOriginModuleId: rec.originModuleId,
       }
     }
     if f.isAnonymousRecord {
@@ -653,6 +779,8 @@ effect fn lookupRecordMember(
             byteOffset: off,
             isBitField: sub.isBitField,
             bitWidth: sub.bitWidth,
+            isPublic: f.isPublic && sub.isPublic,
+            ownerOriginModuleId: rec.originModuleId,
           }
         }
       }
@@ -666,6 +794,8 @@ effect fn lookupRecordMember(
     byteOffset: 0,
     isBitField: false,
     bitWidth: 0,
+    isPublic: true,
+    ownerOriginModuleId: LOCAL_MODULE,
   }
 }
 
@@ -840,6 +970,11 @@ impl Parser {
       mode: mode,
       target: target.*,
       hosted: hosted,
+      velEnabled: false,
+      velModuleId: LOCAL_MODULE,
+      velModulePath: Bytes.make(),
+      velIsEntry: false,
+      velDeclIsPublic: false,
       funcNameIdent: body.funcName,
       usedInternalNames: List<u32>.make(),
       usedInternalDecls: List<u32>.make(),
@@ -1151,10 +1286,12 @@ impl Parser {
     return NO_CONST
   }
 
-  /// Resolves the link symbol name for a file-scope constant address expression (`CE-3`),
-  /// applying any GNU `__asm("label")` rename (`\x01<raw>` on Darwin Mach-O).
+  /// Resolves the link symbol name for a file-scope constant address expression (`CE-3`, `V5`),
+  /// resolving `declId -> linkNameIdx` first, and applying any GNU `__asm("label")` rename
+  /// (`\x01<raw>` on Darwin Mach-O).
   effect fn resolveConstAddressSymbol(
     self: &Self,
+    declId: u32,
     symIdent: u32,
     session: &DeclSession,
     idents: &IdentTable,
@@ -1162,11 +1299,10 @@ impl Parser {
     ! OutOfMemoryError
     ? &mut Allocator {
     let decls = List<TypedDecl>.asSlice(&self.typed.decls)
-    let mut i = decls.length
-    while i > usize.ZERO {
-      i = i - usize.ONE
-      if decls[i].name == symIdent && decls[i].asmLabelIdx != NO_ASM_LABEL {
-        let raw = session.getAsmLabel(decls[i].asmLabelIdx)
+    if declId != NO_DECL && u32.toUsize(declId) < decls.length {
+      let d = decls[u32.toUsize(declId)]
+      if d.asmLabelIdx != NO_ASM_LABEL {
+        let raw = session.getAsmLabel(d.asmLabelIdx)
         if raw.length > usize.ZERO {
           let tid = self.target.id()
           if tid == TargetId.Aarch64AppleDarwin || tid == TargetId.X8664AppleDarwin {
@@ -1178,7 +1314,40 @@ impl Parser {
           }
           return run Bytes.copy(raw)
         }
-        break
+      }
+      if d.linkNameIdx != NO_LINK_NAME {
+        let ln = session.getLinkName(d.linkNameIdx)
+        if ln.length > usize.ZERO {
+          return run Bytes.copy(ln)
+        }
+      }
+    }
+    let mut i = decls.length
+    while i > usize.ZERO {
+      i = i - usize.ONE
+      if decls[i].name == symIdent {
+        if decls[i].asmLabelIdx != NO_ASM_LABEL {
+          let raw = session.getAsmLabel(decls[i].asmLabelIdx)
+          if raw.length > usize.ZERO {
+            let tid = self.target.id()
+            if tid == TargetId.Aarch64AppleDarwin || tid == TargetId.X8664AppleDarwin {
+              let mut out = run Bytes.makeWithCapacity(raw.length + usize.ONE)
+              let lead: [u8; 1] = [1]
+              run Bytes.append(&mut out, &lead)
+              run Bytes.append(&mut out, raw)
+              return move out
+            }
+            return run Bytes.copy(raw)
+          }
+          break
+        }
+        if decls[i].linkNameIdx != NO_LINK_NAME {
+          let ln = session.getLinkName(decls[i].linkNameIdx)
+          if ln.length > usize.ZERO {
+            return run Bytes.copy(ln)
+          }
+          break
+        }
       }
     }
     return run Bytes.copy(IdentTable.spelling(idents, symIdent))
@@ -1198,11 +1367,67 @@ impl Parser {
     return CE.roundModeFromStdc(self.pragmaState.stdc.fenvRound)
   }
 
+  /// Non-destructively checks whether `tok` begins a module-qualified type name (`B.Type` or
+  /// `M.Sub.Type`) in `vel` mode using the closed module namespace table (`I3`, `I6`, `V3`).
+  effect fn peekIsQualifiedTypeName(
+    self: &mut Self,
+    tok: CToken,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.velEnabled || tok.kind != CTokenKind.Ident {
+      return false
+    }
+    let recOpt = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident)
+    match recOpt {
+      Option<DeclRecord>.Some { value: rec } => {
+        if rec.kind != DeclKind.ModuleAlias {
+          return false
+        }
+        let cp = TokenStream.save(&self.stream)
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        let mut curModId = rec.declId
+        let mut isType = false
+        while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+          drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          if mTok.kind != CTokenKind.Ident {
+            break
+          }
+          let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          match self.scope.lookupModuleMember(curModId, idT.ident) {
+            Option<ResolvedExport>.Some { value: res } => {
+              if res.isPublic && res.kind == NamespaceMemberKind.ModuleAlias {
+                curModId = res.declId
+                continue
+              }
+              isType = res.isPublic && res.kind == NamespaceMemberKind.Type
+              break
+            }
+            Option<ResolvedExport>.None => {
+              break
+            }
+          }
+        }
+        TokenStream.restore(&mut self.stream, cp)
+        return isType
+      }
+      Option<DeclRecord>.None => {
+        return false
+      }
+    }
+  }
+
   /// Returns `true` if `tok` can start a C type-name (used to disambiguate `(type-name)expr` /
   /// `sizeof(type-name)` / `typeof(type-name)` / `_Generic` association types).
   effect fn canStartTypeName(
     self: &mut Self,
     tok: CToken,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
     idents: &IdentTable,
   ) -> bool
     ! OutOfMemoryError
@@ -1268,7 +1493,13 @@ impl Parser {
         || sameBytes(sp, b"__unaligned") {
         return true
       }
-      return run ScopeTable.isTypedefName(&mut self.scope, tok.ident)
+      if run ScopeTable.isTypedefName(&mut self.scope, tok.ident) {
+        return true
+      }
+      if run Parser.peekIsQualifiedTypeName(&mut self.*, tok, chunkPool, embedPool, idents) {
+        return true
+      }
+      return false
     }
     return false
   }
@@ -1279,6 +1510,7 @@ impl Parser {
     self: &mut Self,
     tok: CToken,
     chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
     idents: &IdentTable,
   ) -> bool
     ! OutOfMemoryError
@@ -1286,7 +1518,7 @@ impl Parser {
     if TokenStream.peekIsDoubleLBracket(&self.stream, chunkPool) {
       return true
     }
-    if run Parser.canStartTypeName(&mut self.*, tok, idents) {
+    if run Parser.canStartTypeName(&mut self.*, tok, chunkPool, embedPool, idents) {
       return true
     }
     if tok.kind == CTokenKind.Keyword {
@@ -1862,7 +2094,7 @@ impl Parser {
       let lp = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
       let afterLp = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
       // Check for C23 compound literal storage classes `(static int){...}` or type-name `(T)...`.
-      let startsType = run Parser.canStartTypeName(&mut self.*, afterLp, idents)
+      let startsType = run Parser.canStartTypeName(&mut self.*, afterLp, chunkPool, embedPool, idents)
       let startsCompLitSc = self.mode.isC23() && (
         isKw(afterLp, Keyword.Constexpr)
           || isKw(afterLp, Keyword.Static)
@@ -2067,7 +2299,7 @@ impl Parser {
         let cp = TokenStream.save(&self.stream)
         drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
         let afterLp = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
-        if run Parser.canStartTypeName(&mut self.*, afterLp, idents) {
+        if run Parser.canStartTypeName(&mut self.*, afterLp, chunkPool, embedPool, idents) {
           let parsedTy = run Parser.parseTypeName(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
           let rp = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
           if isPunct(rp, Tok.TK_RPAREN) {
@@ -2155,7 +2387,7 @@ impl Parser {
       let innerTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
       let mut targetTy = TypeId.invalid()
       let mut extraAlign: u32 = 0
-      if run Parser.canStartTypeName(&mut self.*, innerTok, idents) {
+      if run Parser.canStartTypeName(&mut self.*, innerTok, chunkPool, embedPool, idents) {
         targetTy = run Parser.parseTypeName(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
       } else {
         self.unevaluatedDepth = self.unevaluatedDepth + 1
@@ -2219,7 +2451,7 @@ impl Parser {
           ex.lhs = subId
           // Address constant (`CE-3`): `&var`, `&a[i]`, `&s.m`, `&(((S*)0)->m)`.
           if sub.kind == ExprKind.DeclRef {
-            let symBytes = run Parser.resolveConstAddressSymbol(&self.*, sub.symIdent, &session.*, idents)
+            let symBytes = run Parser.resolveConstAddressSymbol(&self.*, sub.declId, sub.symIdent, &session.*, idents)
             let isFn = session.types.isFunction(sub.ty)
             let cv = run ConstVal.address(sub.symIdent, Bytes.asSlice(&symBytes), 0, isFn, ptrTy)
             ex.isConstExpr = true
@@ -2260,7 +2492,7 @@ impl Parser {
                 _ => {}
               }
             } else if !sub.isArrow && baseEx.kind == ExprKind.DeclRef {
-              let symBytes = run Parser.resolveConstAddressSymbol(&self.*, baseEx.symIdent, &session.*, idents)
+              let symBytes = run Parser.resolveConstAddressSymbol(&self.*, baseEx.declId, baseEx.symIdent, &session.*, idents)
               let cv = run ConstVal.address(baseEx.symIdent, Bytes.asSlice(&symBytes), u64.wrappingToI64(u32.toU64(sub.extra)), false, ptrTy)
               ex.isConstExpr = true
               ex.isAddressConst = true
@@ -2541,6 +2773,9 @@ impl Parser {
           baseId = run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
           continue
         }
+        if !canAccessField(self.velEnabled, found.isPublic, found.ownerOriginModuleId) {
+          run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(memTok))
+        }
         let memTy = if !extraQuals.isEmpty() {
           run session.types.qualify(found.ty, extraQuals)
         } else {
@@ -2740,6 +2975,9 @@ impl Parser {
       if base.isValid() && session.types.node(base).kind == TypeKind.Tag {
         let m = run lookupRecordMember(&session.types, session.types.node(base).tag, IdentTable.spelling(idents, firstMem.ident), &self.target)
         if m.found {
+          if !canAccessField(self.velEnabled, m.isPublic, m.ownerOriginModuleId) {
+            run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(firstMem))
+          }
           totalBytes = totalBytes + m.byteOffset
           curTy = m.ty
         } else {
@@ -2761,6 +2999,9 @@ impl Parser {
           if base.isValid() && session.types.node(base).kind == TypeKind.Tag {
             let m = run lookupRecordMember(&session.types, session.types.node(base).tag, IdentTable.spelling(idents, fTok.ident), &self.target)
             if m.found {
+              if !canAccessField(self.velEnabled, m.isPublic, m.ownerOriginModuleId) {
+                run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(fTok))
+              }
               totalBytes = totalBytes + m.byteOffset
               curTy = m.ty
             } else {
@@ -2920,7 +3161,7 @@ impl Parser {
       let tInit = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
       if isPunct(tInit, Tok.TK_SEMI) {
         drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
-      } else if run Parser.canStartDeclSpec(&mut self.*, tInit, chunkPool, idents) {
+      } else if run Parser.canStartDeclSpec(&mut self.*, tInit, chunkPool, embedPool, idents) {
         initNode = run Parser.parseStmtExprDecl(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
       } else {
         initExpr = run Parser.parseExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
@@ -3006,7 +3247,7 @@ impl Parser {
         span: startSp,
       })
     }
-    if run Parser.canStartDeclSpec(&mut self.*, tok, chunkPool, idents) {
+    if run Parser.canStartDeclSpec(&mut self.*, tok, chunkPool, embedPool, idents) {
       return run Parser.parseStmtExprDecl(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
     }
     let eId = run Parser.parseExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
@@ -4037,8 +4278,93 @@ impl Parser {
       }
       match run ScopeTable.lookupOrdinary(&mut self.scope, idTok.ident) {
         Option.Some { value: rec } => {
+          if rec.kind == DeclKind.ModuleAlias && self.velEnabled {
+            if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+              run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, sp)
+              return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
+            }
+            let mut curModId = rec.declId
+            let mut lastMemIdent = idTok.ident
+            let mut endSp = sp
+            let mut resolvedOpt = Option<ResolvedExport>.none()
+            while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+              drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `.`
+              let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+              if mTok.kind != CTokenKind.Ident {
+                run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(mTok))
+                return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, Span.fromToken(mTok))))
+              }
+              let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+              lastMemIdent = idT.ident
+              endSp = Span.fromToken(idT)
+              match self.scope.lookupModuleMember(curModId, idT.ident) {
+                Option<ResolvedExport>.None => {
+                  run Parser.emitDiag(&mut self.*, DiagCode.UnknownModuleMember, endSp)
+                  return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, endSp)))
+                }
+                Option<ResolvedExport>.Some { value: res } => {
+                  if !res.isPublic {
+                    run Parser.emitDiag(&mut self.*, DiagCode.PrivateMemberAccess, endSp)
+                    return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, endSp)))
+                  }
+                  if res.kind == NamespaceMemberKind.ModuleAlias {
+                    curModId = res.declId
+                    resolvedOpt = Option<ResolvedExport>.some(res)
+                    continue
+                  }
+                  resolvedOpt = Option<ResolvedExport>.some(res)
+                  break
+                }
+              }
+            }
+            let fullQualSpan = Span.merge(sp, endSp)
+            match resolvedOpt {
+              Option<ResolvedExport>.None => {
+                run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, fullQualSpan)
+                return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
+              }
+              Option<ResolvedExport>.Some { value: res } => {
+                if res.kind == NamespaceMemberKind.ModuleAlias {
+                  run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, fullQualSpan)
+                  return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
+                }
+                if res.kind == NamespaceMemberKind.Type {
+                  run Parser.emitDiag(&mut self.*, DiagCode.TypeUsedAsValue, fullQualSpan)
+                  return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
+                }
+                let qTy = TypeId { index: res.typeId }
+                if res.kind == NamespaceMemberKind.EnumConst {
+                  let mut ex = TT.makeExpr(ExprKind.EnumConstRef, qTy, fullQualSpan)
+                  ex.symIdent = lastMemIdent
+                  ex.isConstExpr = true
+                  ex.isIntConstExpr = true
+                  ex.isNullPtrConst = res.constVal == 0
+                  ex.constValIdx = run session.addConstVal(ConstVal.fromSigned(I128.fromI64(res.constVal), qTy))
+                  return run self.typed.addExpr(ex)
+                }
+                let mut ex = TT.makeExpr(ExprKind.DeclRef, qTy, fullQualSpan)
+                ex.symIdent = lastMemIdent
+                ex.declId = res.declId
+                ex.declScopeDepth = 0
+                ex.declLinkage = Linkage.External
+                ex.declKind = if res.kind == NamespaceMemberKind.Function { DeclKind.Function } else { DeclKind.Object }
+                ex.isLvalue = res.kind == NamespaceMemberKind.Object
+                if session.types.node(session.types.unqualified(qTy)).kind == TypeKind.Array
+                  || session.types.isFunction(qTy) {
+                  let ptrTy = run session.types.decay(qTy)
+                  let symBytes = run Parser.resolveConstAddressSymbol(&self.*, res.declId, lastMemIdent, &session.*, idents)
+                  let cv = run ConstVal.address(lastMemIdent, Bytes.asSlice(&symBytes), 0, session.types.isFunction(qTy), ptrTy)
+                  ex.isConstExpr = true
+                  ex.isAddressConst = true
+                  ex.constValIdx = run session.addConstVal(move cv)
+                }
+                return run self.typed.addExpr(ex)
+              }
+            }
+          }
           if rec.kind == DeclKind.Typedef {
-            run Parser.emitDiag(&mut self.*, DiagCode.UnexpectedToken, sp)
+            let tdErrCode = if self.velEnabled { DiagCode.TypeUsedAsValue } else { DiagCode.UnexpectedToken }
+            run Parser.emitDiag(&mut self.*, tdErrCode, sp)
             return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
           }
           let recTy = TypeId { index: rec.typeId }
@@ -4077,7 +4403,7 @@ impl Parser {
             || session.types.isFunction(recTy) {
             // Array/function designators decay to address constants at file scope (`CE-3`).
             let ptrTy = run session.types.decay(recTy)
-            let symBytes = run Parser.resolveConstAddressSymbol(&self.*, idTok.ident, &session.*, idents)
+            let symBytes = run Parser.resolveConstAddressSymbol(&self.*, rec.declId, idTok.ident, &session.*, idents)
             let cv = run ConstVal.address(idTok.ident, Bytes.asSlice(&symBytes), 0, session.types.isFunction(recTy), ptrTy)
             ex.isConstExpr = true
             ex.isAddressConst = true
@@ -4145,6 +4471,7 @@ impl Parser {
     let isStandaloneForward = !isDef && isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_SEMI)
 
     // Resolve or create the tag in `ScopeTable` and `TypeArena` (`DE-6`, `CON-3`).
+    let isTagPub = !self.velEnabled || (self.velDeclIsPublic && ScopeTable.isFileScope(&self.scope))
     let mut typeTagId = TagId.invalid()
     let mut scopeTagId: u32 = NO_INDEX
     let mut tagType = TypeId.invalid()
@@ -4177,6 +4504,10 @@ impl Parser {
           tagType = TypeId { index: existing.typeId }
           typeTagId = session.types.node(tagType).tag
           alreadyCompleteInCurrentScope = existing.isComplete && existing.scopeDepth == ScopeTable.depth(&self.scope)
+          if self.velEnabled && isTagPub && existing.scopeDepth == 0 && existing.originModuleId == NO_INDEX {
+            session.types.setTagVisibility(typeTagId, true, LOCAL_MODULE)
+            ScopeTable.setTagVisibility(&mut self.scope, scopeTagId, true, LOCAL_MODULE, false)
+          }
         }
         Option.None => {
           let ord = session.nextTagOrdinal
@@ -4188,8 +4519,12 @@ impl Parser {
             sameDigestOrdinal: ord,
             tagName: run Bytes.copy(IdentTable.spelling(idents, tagIdent)),
             scopeId: ScopeTable.depth(&self.scope),
+            ownerModule: if self.velEnabled { run Bytes.copy(Bytes.asSlice(&self.velModulePath)) } else { Bytes.make() },
           }
           typeTagId = run session.types.declareTag(typeKind, move id)
+          if self.velEnabled {
+            session.types.setTagVisibility(typeTagId, isTagPub, LOCAL_MODULE)
+          }
           tagType = run session.types.tagType(typeTagId)
           scopeTagId = run ScopeTable.declareTagInCurrentScope(
             &mut self.scope,
@@ -4198,6 +4533,9 @@ impl Parser {
             tagType.index,
             tagNameSpan.toLoc(),
           )
+          if self.velEnabled {
+            ScopeTable.setTagVisibility(&mut self.scope, scopeTagId, isTagPub, LOCAL_MODULE, false)
+          }
           if self.recordingChunk && ScopeTable.isFileScope(&self.scope) && !isDef {
             run List<CachedTag>.append(
               &mut self.chunkTags,
@@ -4213,6 +4551,37 @@ impl Parser {
           }
         }
       }
+      // `V3`: in `vel` mode, register plain-name `DeclKind.Typedef` immediately BEFORE parsing
+      // `{ ... }` so self-referential fields (`pub Node *next;`) and `Point p;` work without `struct`.
+      if self.velEnabled && (isDef || isStandaloneForward) {
+        let hasPlainInScope = match run ScopeTable.lookupOrdinary(&mut self.scope, tagIdent) {
+          Option<DeclRecord>.Some { value: r } => r.scopeDepth == ScopeTable.depth(&self.scope)
+          Option<DeclRecord>.None => false
+        }
+        if !hasPlainInScope {
+          let tdDig = Scope.computeDeclDigest(
+            DeclKind.Typedef,
+            Linkage.None,
+            typeDigest(&session.types, tagType),
+            false,
+            true,
+            0,
+          )
+          let tdIdx = run ScopeTable.declareOrdinary(
+            &mut self.scope,
+            tagIdent,
+            DeclKind.Typedef,
+            Linkage.None,
+            tagType.index,
+            NO_DECL,
+            tdDig,
+            tagNameSpan.toLoc(),
+            false,
+            true,
+          )
+          ScopeTable.setDeclVisibility(&mut self.scope, tdIdx, isTagPub, LOCAL_MODULE, false)
+        }
+      }
     } else {
       // Anonymous `struct { ... }` / `union { ... }` — always a fresh distinct tag (`SND-16`/`SND-17`)!
       let ord = session.nextTagOrdinal
@@ -4224,8 +4593,12 @@ impl Parser {
         sameDigestOrdinal: ord,
         tagName: Bytes.make(),
         scopeId: ScopeTable.depth(&self.scope),
+        ownerModule: if self.velEnabled { run Bytes.copy(Bytes.asSlice(&self.velModulePath)) } else { Bytes.make() },
       }
       typeTagId = run session.types.declareTag(typeKind, move id)
+      if self.velEnabled {
+        session.types.setTagVisibility(typeTagId, isTagPub, LOCAL_MODULE)
+      }
       tagType = run session.types.tagType(typeTagId)
     }
 
@@ -4236,6 +4609,8 @@ impl Parser {
     // Parse `{ member-declaration-list }`.
     drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `{`
     self.structMemberDepth = self.structMemberDepth + 1
+    let savedDeclPub = self.velDeclIsPublic
+    self.velDeclIsPublic = false
     let mut fields = List<FieldSpec>.make()
     let mut fieldNames = List<u32>.make()
     let mut seenFam = false
@@ -4256,7 +4631,12 @@ impl Parser {
         run Parser.parseStaticAssert(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
         continue
       }
-      // Member declaration.
+      // Member declaration: optional contextual `pub` on struct/union fields in `vel` mode (`V3`).
+      let mut isFieldPub = !self.velEnabled
+      if self.velEnabled && t.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, t.ident), b"pub") {
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        isFieldPub = true
+      }
       let specs = run Parser.parseDeclSpecs(&mut self.*, true, &mut session.*, chunkPool, embedPool, idents)
       let afterSpecs = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
       let spBefore = Span.fromToken(t)
@@ -4288,6 +4668,7 @@ impl Parser {
                   explicitAlign: specs.alignasBytes,
                   isAnonymousRecord: true,
                   isFlexibleArray: false,
+                  isPublic: isFieldPub,
                 },
               )
               memberCount = memberCount + 1
@@ -4422,6 +4803,10 @@ impl Parser {
           }
         }
 
+        if self.velEnabled && isTagPub && isFieldPub
+          && !checkPublicTypeSoundness(&session.types, fieldTy, false, 0) {
+          run Parser.emitDiag(&mut self.*, DiagCode.PrivateTypeInPublicApi, declRes.nameSpan)
+        }
         let fName = if declRes.name != Ident.NONE {
           run Bytes.copy(IdentTable.spelling(idents, declRes.name))
         } else {
@@ -4437,6 +4822,7 @@ impl Parser {
             explicitAlign: specs.alignasBytes,
             isAnonymousRecord: false,
             isFlexibleArray: isFam,
+            isPublic: isFieldPub,
           },
         )
         memberCount = memberCount + 1
@@ -4448,6 +4834,7 @@ impl Parser {
       drop run Parser.expectPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
     }
 
+    self.velDeclIsPublic = savedDeclPub
     self.structMemberDepth = self.structMemberDepth - 1
     drop run Parser.expectPunct(&mut self.*, Tok.TK_RBRACE, chunkPool, embedPool, idents)
 
@@ -4573,6 +4960,7 @@ impl Parser {
       }
     }
 
+    let isTagPub = !self.velEnabled || (self.velDeclIsPublic && ScopeTable.isFileScope(&self.scope))
     let mut typeTagId = TagId.invalid()
     let mut scopeTagId: u32 = NO_INDEX
     let mut tagType = TypeId.invalid()
@@ -4601,6 +4989,10 @@ impl Parser {
           scopeTagId = existing.tagId
           tagType = TypeId { index: existing.typeId }
           typeTagId = session.types.node(tagType).tag
+          if self.velEnabled && isTagPub && existing.scopeDepth == 0 && existing.originModuleId == NO_INDEX {
+            session.types.setTagVisibility(typeTagId, true, LOCAL_MODULE)
+            ScopeTable.setTagVisibility(&mut self.scope, scopeTagId, true, LOCAL_MODULE, false)
+          }
         }
         Option.None => {
           let ord = session.nextTagOrdinal
@@ -4612,8 +5004,12 @@ impl Parser {
             sameDigestOrdinal: ord,
             tagName: run Bytes.copy(IdentTable.spelling(idents, tagIdent)),
             scopeId: ScopeTable.depth(&self.scope),
+            ownerModule: if self.velEnabled { run Bytes.copy(Bytes.asSlice(&self.velModulePath)) } else { Bytes.make() },
           }
           typeTagId = run session.types.declareTag(TypeTagKind.Enum, move id)
+          if self.velEnabled {
+            session.types.setTagVisibility(typeTagId, isTagPub, LOCAL_MODULE)
+          }
           if hasFixedUnderlying {
             drop session.types.setFixedEnumUnderlying(typeTagId, fixedUnderlying)
           }
@@ -4625,6 +5021,39 @@ impl Parser {
             tagType.index,
             tagNameSpan.toLoc(),
           )
+          if self.velEnabled {
+            ScopeTable.setTagVisibility(&mut self.scope, scopeTagId, isTagPub, LOCAL_MODULE, false)
+          }
+        }
+      }
+      // `V3`: register plain-name `DeclKind.Typedef` for `enum E` in `vel` mode.
+      if self.velEnabled && isDef {
+        let hasPlainInScope = match run ScopeTable.lookupOrdinary(&mut self.scope, tagIdent) {
+          Option<DeclRecord>.Some { value: r } => r.scopeDepth == ScopeTable.depth(&self.scope)
+          Option<DeclRecord>.None => false
+        }
+        if !hasPlainInScope {
+          let tdDig = Scope.computeDeclDigest(
+            DeclKind.Typedef,
+            Linkage.None,
+            typeDigest(&session.types, tagType),
+            false,
+            true,
+            0,
+          )
+          let tdIdx = run ScopeTable.declareOrdinary(
+            &mut self.scope,
+            tagIdent,
+            DeclKind.Typedef,
+            Linkage.None,
+            tagType.index,
+            NO_DECL,
+            tdDig,
+            tagNameSpan.toLoc(),
+            false,
+            true,
+          )
+          ScopeTable.setDeclVisibility(&mut self.scope, tdIdx, isTagPub, LOCAL_MODULE, false)
         }
       }
     } else {
@@ -4637,8 +5066,12 @@ impl Parser {
         sameDigestOrdinal: ord,
         tagName: Bytes.make(),
         scopeId: ScopeTable.depth(&self.scope),
+        ownerModule: if self.velEnabled { run Bytes.copy(Bytes.asSlice(&self.velModulePath)) } else { Bytes.make() },
       }
       typeTagId = run session.types.declareTag(TypeTagKind.Enum, move id)
+      if self.velEnabled {
+        session.types.setTagVisibility(typeTagId, isTagPub, LOCAL_MODULE)
+      }
       if hasFixedUnderlying {
         drop session.types.setFixedEnumUnderlying(typeTagId, fixedUnderlying)
       }
@@ -4722,7 +5155,7 @@ impl Parser {
         true,
         val.lo,
       )
-      drop run ScopeTable.declareOrdinary(
+      let eRecIdx = run ScopeTable.declareOrdinary(
         &mut self.scope,
         eTok.ident,
         DeclKind.EnumConst,
@@ -4734,6 +5167,9 @@ impl Parser {
         false,
         true,
       )
+      if self.velEnabled {
+        ScopeTable.setDeclVisibility(&mut self.scope, eRecIdx, isTagPub, LOCAL_MODULE, false)
+      }
       if self.recordingChunk && ScopeTable.isFileScope(&self.scope) {
         run List<CachedDecl>.append(
           &mut self.chunkDecls,
@@ -4884,7 +5320,7 @@ impl Parser {
         let cp = TokenStream.save(&self.stream)
         let ceTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
         let nextT = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
-        if run Parser.canStartDeclSpec(&mut self.*, nextT, chunkPool, idents) {
+        if run Parser.canStartDeclSpec(&mut self.*, nextT, chunkPool, embedPool, idents) {
           run Parser.emitDiag(&mut self.*, DiagCode.FeatureRequiresC23, Span.fromToken(ceTok))
           hasError = true
           sc = u32.bitOr(sc, SC_CONSTEXPR)
@@ -4966,7 +5402,7 @@ impl Parser {
         let inner = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
         let mut val: u64 = 0
         let mut argSpan = Span.fromToken(inner)
-        if run Parser.canStartTypeName(&mut self.*, inner, idents) {
+        if run Parser.canStartTypeName(&mut self.*, inner, chunkPool, embedPool, idents) {
           let aTy = run Parser.parseTypeName(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
           if let Option<Layout.TypeLayout>.Some { value: tl } = run Layout.typeLayout(&session.types, aTy, &self.target) {
             val = u32.toU64(tl.alignment)
@@ -5263,7 +5699,7 @@ impl Parser {
           let inner = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
           let mut resTy = TypeId.invalid()
           let mut isBf = false
-          if run Parser.canStartTypeName(&mut self.*, inner, idents) {
+          if run Parser.canStartTypeName(&mut self.*, inner, chunkPool, embedPool, idents) {
             resTy = run Parser.parseTypeName(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
           } else {
             self.unevaluatedDepth = self.unevaluatedDepth + 1
@@ -5416,6 +5852,73 @@ impl Parser {
               ms.otherCount = ms.otherCount + 1
               endSpan = Span.fromToken(tdTok)
               continue
+            }
+            if self.velEnabled && rec.kind == DeclKind.ModuleAlias {
+              let cpMod = TokenStream.save(&self.stream)
+              let firstModTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+              if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+                let mut curModId = rec.declId
+                let mut lastSpan = Span.fromToken(firstModTok)
+                let mut resolvedOpt = Option<ResolvedExport>.none()
+                let mut errEmitted = false
+                while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+                  drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                  let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+                  if mTok.kind != CTokenKind.Ident {
+                    run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(mTok))
+                    errEmitted = true
+                    break
+                  }
+                  let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                  lastSpan = Span.fromToken(idT)
+                  match self.scope.lookupModuleMember(curModId, idT.ident) {
+                    Option<ResolvedExport>.None => {
+                      run Parser.emitDiag(&mut self.*, DiagCode.UnknownModuleMember, lastSpan)
+                      errEmitted = true
+                      break
+                    }
+                    Option<ResolvedExport>.Some { value: res } => {
+                      if !res.isPublic {
+                        run Parser.emitDiag(&mut self.*, DiagCode.PrivateMemberAccess, lastSpan)
+                        errEmitted = true
+                        break
+                      }
+                      if res.kind == NamespaceMemberKind.ModuleAlias {
+                        curModId = res.declId
+                        resolvedOpt = Option<ResolvedExport>.some(res)
+                        continue
+                      }
+                      resolvedOpt = Option<ResolvedExport>.some(res)
+                      break
+                    }
+                  }
+                }
+                if errEmitted {
+                  explicitTy = session.types.intType()
+                  hasExplicitType = true
+                  hasError = true
+                  ms.otherCount = ms.otherCount + 1
+                  endSpan = lastSpan
+                  continue
+                }
+                if let Option<ResolvedExport>.Some { value: res } = resolvedOpt {
+                  if res.kind == NamespaceMemberKind.Type {
+                    explicitTy = TypeId { index: res.typeId }
+                    hasExplicitType = true
+                    ms.otherCount = ms.otherCount + 1
+                    endSpan = lastSpan
+                    continue
+                  }
+                  run Parser.emitDiag(&mut self.*, DiagCode.UnexpectedToken, lastSpan)
+                  explicitTy = session.types.intType()
+                  hasExplicitType = true
+                  hasError = true
+                  ms.otherCount = ms.otherCount + 1
+                  endSpan = lastSpan
+                  continue
+                }
+              }
+              TokenStream.restore(&mut self.stream, cpMod)
             }
           }
         }
@@ -5751,7 +6254,7 @@ impl Parser {
       let afterLp = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
       let isParamList = isPunct(afterLp, Tok.TK_RPAREN)
         || isPunct(afterLp, Tok.TK_ELLIPSIS)
-        || (allowAbstract && (run Parser.canStartDeclSpec(&mut self.*, afterLp, chunkPool, idents)))
+        || (allowAbstract && (run Parser.canStartDeclSpec(&mut self.*, afterLp, chunkPool, embedPool, idents)))
       TokenStream.restore(&mut self.stream, cp)
 
       if !isParamList {
@@ -5940,7 +6443,7 @@ impl Parser {
           if !self.mode.isC23() {
             run Parser.emitDiag(&mut self.*, DiagCode.FeatureRequiresC23, Span.fromToken(firstP))
           }
-        } else if firstP.kind == CTokenKind.Ident && !(run Parser.canStartDeclSpec(&mut self.*, firstP, chunkPool, idents)) {
+        } else if firstP.kind == CTokenKind.Ident && !(run Parser.canStartDeclSpec(&mut self.*, firstP, chunkPool, embedPool, idents)) {
           // K&R identifier-list parameter list `int add(a, b)` (`LEG-2`)!
           hasProto = false
           fnKrIdent = true
@@ -6632,6 +7135,7 @@ impl Parser {
       // Struct / union braced initializer (`IN-2`, `IN-3`, `CE-4`, `CE-5`).
       if dst.isValid() && session.types.node(dst).kind == TypeKind.Tag {
         let tagId = session.types.node(dst).tag
+        let tagOriginMod = session.types.tagRecord(tagId).originModuleId
         let isUnion = session.types.tagRecord(tagId).kind == TypeTagKind.Union
         let fieldCount = List<FieldSpec>.length(&session.types.tagRecord(tagId).fields)
         let mut elemVals = List<ConstVal>.make()
@@ -6653,6 +7157,7 @@ impl Parser {
             break
           }
           let mut hasNestedDesig = false
+          let mut checkedFieldVis = false
           if isPunct(nt, Tok.TK_DOT) {
             let dotTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
             let memTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
@@ -6678,6 +7183,10 @@ impl Parser {
                 run Parser.emitDiag(&mut self.*, DiagCode.InvalidDesignator, Span.fromToken(memTok))
               } else {
                 curField = foundIdx
+                checkedFieldVis = true
+                if !canAccessField(self.velEnabled, fs[foundIdx].isPublic, tagOriginMod) {
+                  run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(memTok))
+                }
               }
             }
             let afterD = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
@@ -6699,6 +7208,10 @@ impl Parser {
             let extraSpan = self.typed.getExpr(extraId).span
             run Parser.emitDiag(&mut self.*, DiagCode.AggregateExcessInitializers, extraSpan)
           } else {
+            let curFieldPub = List<FieldSpec>.asSlice(&session.types.tagRecord(tagId).fields)[curField].isPublic
+            if !checkedFieldVis && !canAccessField(self.velEnabled, curFieldPub, tagOriginMod) {
+              run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(nt))
+            }
             let fTy = List<FieldSpec>.asSlice(&session.types.tagRecord(tagId).fields)[curField].ty
             let itemInitId = if hasNestedDesig {
               run Parser.parseNestedDesignatedInit(&mut self.*, fTy, isConstexpr, requireConst, &mut session.*, chunkPool, embedPool, idents)
@@ -7070,6 +7583,7 @@ impl Parser {
       let mut foundFieldIdx = usize.MAX
       if dst.isValid() && session.types.node(dst).kind == TypeKind.Tag && mem.kind == CTokenKind.Ident {
         let tagId = session.types.node(dst).tag
+        let tagOriginMod = session.types.tagRecord(tagId).originModuleId
         let mName = IdentTable.spelling(idents, mem.ident)
         let fs = List<FieldSpec>.asSlice(&session.types.tagRecord(tagId).fields)
         let mut j = usize.ZERO
@@ -7077,6 +7591,9 @@ impl Parser {
           if sameBytes(Bytes.asSlice(&fs[j].name), mName) {
             foundFieldIdx = j
             subTy = fs[j].ty
+            if !canAccessField(self.velEnabled, fs[j].isPublic, tagOriginMod) {
+              run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(mem))
+            }
             break
           }
           j = j + usize.ONE
@@ -7084,6 +7601,9 @@ impl Parser {
         if foundFieldIdx == usize.MAX {
           let m = run lookupRecordMember(&session.types, tagId, mName, &self.target)
           if m.found {
+            if !canAccessField(self.velEnabled, m.isPublic, m.ownerOriginModuleId) {
+              run Parser.emitDiag(&mut self.*, DiagCode.PrivateFieldAccess, Span.fromToken(mem))
+            }
             subTy = m.ty
           } else {
             run Parser.emitDiag(&mut self.*, DiagCode.InvalidDesignator, dSpan)
@@ -7270,7 +7790,55 @@ impl Parser {
       return ()
     }
 
+    // In `vel` mode: reject misplaced `import` / `pub import` after top-of-file header (`I1`),
+    // and parse contextual leading `pub` visibility modifier (`V1`).
+    let mut isPub = false
+    let mut pubSpan = Span.fromToken(tok)
+    if self.velEnabled && tok.kind == CTokenKind.Ident {
+      let leadBytes = IdentTable.spelling(idents, tok.ident)
+      if sameBytes(leadBytes, b"import") {
+        let impTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        let impSpan = Span.fromToken(impTok)
+        run Parser.emitDiag(&mut self.*, DiagCode.MisplacedImport, impSpan)
+        while true {
+          let sk = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          if sk.kind == CTokenKind.Eof || Span.fromToken(sk).line != impSpan.line {
+            break
+          }
+          drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          if isPunct(sk, Tok.TK_SEMI) {
+            break
+          }
+        }
+        return ()
+      }
+      if sameBytes(leadBytes, b"pub") {
+        let pubTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        pubSpan = Span.fromToken(pubTok)
+        let afterPub = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+        if afterPub.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, afterPub.ident), b"import") {
+          let impTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          let impSpan = Span.fromToken(impTok)
+          run Parser.emitDiag(&mut self.*, DiagCode.MisplacedImport, Span.merge(pubSpan, impSpan))
+          while true {
+            let sk = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+            if sk.kind == CTokenKind.Eof || Span.fromToken(sk).line != impSpan.line {
+              break
+            }
+            drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+            if isPunct(sk, Tok.TK_SEMI) {
+              break
+            }
+          }
+          return ()
+        }
+        isPub = true
+      }
+    }
+
+    self.velDeclIsPublic = isPub
     let specs = run Parser.parseDeclSpecs(&mut self.*, false, &mut session.*, chunkPool, embedPool, idents)
+    self.velDeclIsPublic = false
     let afterSpecs = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
 
     // Declaration with no declarator (`struct S { ... };` or empty `int;` -> C0123!).
@@ -7278,8 +7846,12 @@ impl Parser {
       drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
       let baseTy = session.types.unqualified(specs.ty)
       let declaresTag = specs.hasExplicitType && baseTy.isValid() && session.types.node(baseTy).kind == TypeKind.Tag
-      if !declaresTag && !specs.hasError && !specs.hasBuiltinTypedefNoop {
-        run Parser.emitDiag(&mut self.*, DiagCode.DeclarationDeclaresNothing, specs.span)
+      if !declaresTag {
+        if isPub {
+          run Parser.emitDiag(&mut self.*, DiagCode.InvalidPubModifier, pubSpan)
+        } else if !specs.hasError && !specs.hasBuiltinTypedefNoop {
+          run Parser.emitDiag(&mut self.*, DiagCode.DeclarationDeclaresNothing, specs.span)
+        }
       }
       return ()
     }
@@ -7292,6 +7864,10 @@ impl Parser {
     let isTypedef = u32.bitAnd(specs.storageClass, SC_TYPEDEF) != 0
     let isStatic = u32.bitAnd(specs.storageClass, SC_STATIC) != 0
     let isExtern = u32.bitAnd(specs.storageClass, SC_EXTERN) != 0
+
+    if isPub && isStatic {
+      run Parser.emitDiag(&mut self.*, DiagCode.InvalidPubModifier, pubSpan)
+    }
 
     if isRegister {
       run Parser.emitDiag(&mut self.*, DiagCode.InvalidFileScopeStorageClass, specs.storageSpan)
@@ -7333,7 +7909,7 @@ impl Parser {
             // Error recovery must always advance: a token that cannot begin a parameter
             // declaration (for example after an unknown type name such as an undeclared
             // `time_t` from a missing header) ends the K&R list instead of looping forever.
-            if !(run Parser.canStartDeclSpec(&mut self.*, kt, chunkPool, idents)) {
+            if !(run Parser.canStartDeclSpec(&mut self.*, kt, chunkPool, embedPool, idents)) {
               break
             }
             let cpKr = TokenStream.save(&self.stream)
@@ -7534,6 +8110,14 @@ impl Parser {
         Linkage.None
       } else if isStatic {
         Linkage.Internal
+      } else if self.velEnabled {
+        let isEntryMain = self.velIsEntry && decl.name != Ident.NONE
+          && sameBytes(IdentTable.spelling(idents, decl.name), b"main")
+        if isPub || isExtern || isEntryMain {
+          Linkage.External
+        } else {
+          Linkage.Internal
+        }
       } else {
         Linkage.External
       }
@@ -7583,8 +8167,8 @@ impl Parser {
               if isExtern && prev.linkage == Linkage.Internal {
                 // ISO C 6.2.2p4 (`CON-2`): `static int x; extern int x;` keeps internal linkage!
                 linkage = Linkage.Internal
-              } else if isStatic && prev.linkage == Linkage.External {
-                // `extern int x; static int x;` -> conflicting linkage `C0073`!
+              } else if linkage == Linkage.Internal && prev.linkage == Linkage.External {
+                // `extern int x; static int x;` (or `pub int x; int x;`) -> conflicting linkage `C0073`!
                 run Parser.emitDiagWithOuterNote(
                   &mut self.*,
                   DiagCode.ConflictingLinkage,
@@ -7593,7 +8177,7 @@ impl Parser {
                   decl.name,
                   prev.loc,
                 )
-              } else if !isStatic && !isExtern && prev.linkage == Linkage.Internal && !isFunc {
+              } else if linkage == Linkage.External && !isExtern && prev.linkage == Linkage.Internal && !isFunc {
                 run Parser.emitDiagWithOuterNote(
                   &mut self.*,
                   DiagCode.ConflictingLinkage,
@@ -7671,6 +8255,23 @@ impl Parser {
           isDefined,
           ceHash,
         )
+        // `V2`: verify public API type soundness on every `pub` function, global, and typedef.
+        if self.velEnabled && isPub && !checkPublicTypeSoundness(&session.types, finalTy, false, 0) {
+          run Parser.emitDiag(&mut self.*, DiagCode.PrivateTypeInPublicApi, decl.nameSpan)
+        }
+        // `V5` / `M6`: mangle `.vel` function & object definitions (keep entry `main`, bodyless
+        // `extern`, and explicit `__asm__` unmangled).
+        let mut linkNameIdx = NO_LINK_NAME
+        if self.velEnabled && (dKind == DeclKind.Function || dKind == DeclKind.Object)
+          && decl.asmLabelIdx == NO_ASM_LABEL {
+          let spelling = IdentTable.spelling(idents, decl.name)
+          let keepUnmangled = (self.velIsEntry && sameBytes(spelling, b"main")) || (isExtern && !isDefined)
+          if !keepUnmangled {
+            let mangled = run Config.mangleSymbol(Bytes.asSlice(&self.velModulePath), spelling)
+            linkNameIdx = run session.addLinkName(Bytes.asSlice(&mangled))
+          }
+        }
+        let declIsPublic = if self.velEnabled { isPub } else { !isStatic }
         let storedDeclId = run self.typed.addDecl(TypedDecl {
           declId: 0,
           name: decl.name,
@@ -7694,12 +8295,17 @@ impl Parser {
           isNoInline: specs.attrs.isNoInline || decl.isNoInline,
           isCold: specs.attrs.isCold || decl.isCold,
           asmLabelIdx: decl.asmLabelIdx,
+          isPublic: declIsPublic,
+          originModuleId: LOCAL_MODULE,
+          isImported: false,
+          isFromCHeader: false,
+          linkNameIdx: linkNameIdx,
           ordinal: ScopeTable.currentOrdinal(&self.scope) + 1,
           declDigest: dDigest,
           span: decl.nameSpan,
         })
         let scopeDeclPayload = if isConstexpr && constValIdx != NO_CONST { constValIdx } else { storedDeclId }
-        drop run ScopeTable.declareOrdinary(
+        let scopeRecIdx = run ScopeTable.declareOrdinary(
           &mut self.scope,
           decl.name,
           dKind,
@@ -7711,6 +8317,9 @@ impl Parser {
           isTentative,
           isDefined,
         )
+        if self.velEnabled {
+          ScopeTable.setDeclVisibility(&mut self.scope, scopeRecIdx, declIsPublic, LOCAL_MODULE, false)
+        }
 
         if self.recordingChunk && ScopeTable.isFileScope(&self.scope) {
           run List<CachedDecl>.append(
@@ -7826,6 +8435,47 @@ fn remapChunkIdx(id: u32, origBase: u32, origEnd: u32, newBase: u32, sentinel: u
   return id
 }
 
+/// Converts [`ModuleImportEdge`]s from `ModuleGraph` into `ModuleInterface.ImportEdgeSpec`s.
+effect fn buildImportEdgeSpecs(imports: &[ModuleImportEdge]) -> List<ImportEdgeSpec>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run List<ImportEdgeSpec>.makeWithCapacity(imports.length)
+  let mut i = usize.ZERO
+  while i < imports.length {
+    let e = &imports[i]
+    let aliasCopy = match &e.aliasName {
+      Option<Bytes>.Some { value } => Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&value)))
+      Option<Bytes>.None => Option<Bytes>.none()
+    }
+    let rawItems = List<ImportItem>.asSlice(&e.items)
+    let mut itemSpecs = run List<ImportItemSpec>.makeWithCapacity(rawItems.length)
+    let mut ii = usize.ZERO
+    while ii < rawItems.length {
+      run List<ImportItemSpec>.append(
+        &mut itemSpecs,
+        ImportItemSpec {
+          memberName: run Bytes.copy(Bytes.asSlice(&rawItems[ii].name)),
+          localName: run Bytes.copy(Bytes.asSlice(&rawItems[ii].alias)),
+          isPublic: rawItems[ii].isPublic,
+        },
+      )
+      ii = ii + usize.ONE
+    }
+    run List<ImportEdgeSpec>.append(
+      &mut out,
+      ImportEdgeSpec {
+        targetModuleId: e.targetModuleId,
+        targetPath: run Bytes.copy(Bytes.asSlice(&e.targetPath)),
+        aliasName: move aliasCopy,
+        aliasIsPublic: e.aliasIsPublic,
+        items: move itemSpecs,
+      },
+    )
+    i = i + usize.ONE
+  }
+  return move out
+}
+
 /// Parses and checks one preprocessed translation unit (`unitChunks`) using `session` (live §4.3
 /// `DeclCache` + shared `TypeArena`).
 pub effect fn parseTranslationUnit(
@@ -7841,6 +8491,84 @@ pub effect fn parseTranslationUnit(
 ) -> ParseUnitResult
   ! OutOfMemoryError
   ? &mut Allocator {
+  session.velEnabled = false
+  session.velModuleId = LOCAL_MODULE
+  session.velModulePath = Bytes.make()
+  let stream = run TokenStream.make(unitChunks, mode)
+  let scope = run ScopeTable.make()
+  let parser = Parser {
+    stream: move stream,
+    typed: TypedUnit.make(),
+    scope: move scope,
+    pragmaState: PragmaState.make(),
+    diags: List<ParserDiag>.make(),
+    errorCount: 0,
+    mode: mode,
+    target: target.*,
+    hosted: hosted,
+    velEnabled: false,
+    velModuleId: LOCAL_MODULE,
+    velModulePath: Bytes.make(),
+    velIsEntry: false,
+    velDeclIsPublic: false,
+    funcNameIdent: Ident.NONE,
+    usedInternalNames: List<u32>.make(),
+    usedInternalDecls: List<u32>.make(),
+    usedInternalSpans: List<Span>.make(),
+    unevaluatedDepth: 0,
+    structMemberDepth: 0,
+    streamDiagCursor: usize.ZERO,
+    recordingChunk: false,
+    chunkStartInstance: Loc.NO_INSTANCE,
+    chunkDiagsStart: usize.ZERO,
+    chunkDeclsStart: usize.ZERO,
+    chunkBodiesStart: usize.ZERO,
+    chunkExprsStart: usize.ZERO,
+    chunkCallArgsStart: usize.ZERO,
+    chunkInitsStart: usize.ZERO,
+    chunkInitItemsStart: usize.ZERO,
+    chunkTags: List<CachedTag>.make(),
+    chunkDecls: List<CachedDecl>.make(),
+    chunkTentatives: List<CachedTentativeDef>.make(),
+    chunkBodies: List<CachedBodyRange>.make(),
+    chunkCachedDiags: List<CachedDeclDiag>.make(),
+    declAlignasNames: List<u32>.make(),
+    declAlignasVals: List<u32>.make(),
+    declConstexprNames: List<u32>.make(),
+    declConstexprVals: List<u32>.make(),
+    declFuncSpecsNames: List<u32>.make(),
+    declIsKrFunc: List<bool>.make(),
+  }
+  return run runParseTranslationUnit(move parser, modeHash, &mut session.*, chunkPool, embedPool, &idents.*)
+}
+
+/// Parses and checks one translation unit with optional `vel` module semantics (`M1`–`M6`,
+/// `I1`–`I6`, `V1`–`V5`). When `velCfg.enabled` is `true`, injects `imports` from `depInterfaces`
+/// before parsing file-scope declarations and bypasses C header-chunk `DeclCache` replay.
+pub effect fn parseUnitWithVel(
+  unitChunks: &[u32],
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  modeHash: ContentHash,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &mut IdentTable,
+  velCfg: &VelParseConfig,
+  imports: &[ModuleImportEdge],
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+) -> ParseUnitResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  session.velEnabled = velCfg.enabled
+  session.velModuleId = if velCfg.enabled { velCfg.moduleId } else { LOCAL_MODULE }
+  session.velModulePath = if velCfg.enabled {
+    run Bytes.copy(Bytes.asSlice(&velCfg.modulePath))
+  } else {
+    Bytes.make()
+  }
   let stream = run TokenStream.make(unitChunks, mode)
   let scope = run ScopeTable.make()
   let mut parser = Parser {
@@ -7853,6 +8581,11 @@ pub effect fn parseTranslationUnit(
     mode: mode,
     target: target.*,
     hosted: hosted,
+    velEnabled: velCfg.enabled,
+    velModuleId: if velCfg.enabled { velCfg.moduleId } else { LOCAL_MODULE },
+    velModulePath: if velCfg.enabled { run Bytes.copy(Bytes.asSlice(&velCfg.modulePath)) } else { Bytes.make() },
+    velIsEntry: velCfg.enabled && velCfg.isEntry,
+    velDeclIsPublic: false,
     funcNameIdent: Ident.NONE,
     usedInternalNames: List<u32>.make(),
     usedInternalDecls: List<u32>.make(),
@@ -7882,12 +8615,110 @@ pub effect fn parseTranslationUnit(
     declIsKrFunc: List<bool>.make(),
   }
 
+  if velCfg.enabled {
+    let edgeSpecs = run buildImportEdgeSpecs(imports)
+    let inj = run MI.injectImportedInterfaces(
+      List<ImportEdgeSpec>.asSlice(&edgeSpecs),
+      depInterfaces,
+      depModuleIds,
+      &mut session.types,
+      &mut parser.scope,
+      &mut parser.typed,
+      &mut session.linkNames,
+      &mut idents.*,
+    )
+    let firstChunkInst = if unitChunks.length > usize.ZERO { unitChunks[usize.ZERO] } else { 0 }
+    let errs = List<MI.InjectError>.asSlice(&inj.errors)
+    let mut ei = usize.ZERO
+    while ei < errs.length {
+      let err = &errs[ei]
+      let code = match err.kind {
+        InjectErrorKind.PrivateMemberAccess => DiagCode.PrivateMemberAccess
+        InjectErrorKind.UnknownModuleMember => DiagCode.UnknownModuleMember
+        InjectErrorKind.ImportNameCollision => DiagCode.ImportNameCollision
+        InjectErrorKind.MissingDependencyInterface => DiagCode.ModuleNotFound
+      }
+      let mut errLine: u32 = 1
+      let mut errCol: u32 = 1
+      let mut mi = usize.ZERO
+      while mi < imports.length {
+        if sameBytes(Bytes.asSlice(&imports[mi].targetPath), Bytes.asSlice(&err.targetModule)) {
+          errLine = imports[mi].line
+          errCol = imports[mi].col
+          let imItems = List<ImportItem>.asSlice(&imports[mi].items)
+          let mut ji = usize.ZERO
+          while ji < imItems.length {
+            if sameBytes(Bytes.asSlice(&imItems[ji].name), Bytes.asSlice(&err.memberName)) {
+              errLine = imItems[ji].line
+              errCol = imItems[ji].col
+              break
+            }
+            ji = ji + usize.ONE
+          }
+          break
+        }
+        mi = mi + usize.ONE
+      }
+      let sp = Span {
+        chunkInstance: firstChunkInst,
+        tokenIndex: 0,
+        line: errLine,
+        col: errCol,
+        endLine: errLine,
+        endCol: errCol + 1,
+      }
+      run Parser.emitDiag(&mut parser, code, sp)
+      ei = ei + usize.ONE
+    }
+
+    // Bridge imported `EnumConst` and `constexpr` values from `parser.typed.constVals` into
+    // `session.constVals` so `parsePrimaryExpr` (in both file scope and function bodies) reads
+    // valid `session.constVals` indices.
+    let sdLen = List<DeclRecord>.length(&parser.scope.decls)
+    let mut sdi = usize.ZERO
+    while sdi < sdLen {
+      let mut srec = List<DeclRecord>.get(&parser.scope.decls, sdi)
+      if srec.originModuleId != NO_INDEX && srec.declId != NO_DECL {
+        let tdIdx = u32.toUsize(srec.declId)
+        if tdIdx < List<TypedDecl>.length(&parser.typed.decls) {
+          let td = List<TypedDecl>.asSlice(&parser.typed.decls)[tdIdx]
+          if td.constValIdx != NO_CONST
+            && u32.toUsize(td.constValIdx) < List<ConstVal>.length(&parser.typed.constVals) {
+            let cvClone = run CE.cloneConstVal(parser.typed.getConstVal(td.constValIdx))
+            let sCvIdx = run session.addConstVal(move cvClone)
+            if srec.kind == DeclKind.EnumConst {
+              srec.declId = sCvIdx
+              List<DeclRecord>.set(&mut parser.scope.decls, sdi, srec)
+            } else if td.isConstexpr {
+              run Parser.recordConstexprVal(&mut parser, srec.name, sCvIdx)
+            }
+          }
+        }
+      }
+      sdi = sdi + usize.ONE
+    }
+  }
+
+  return run runParseTranslationUnit(move parser, modeHash, &mut session.*, chunkPool, embedPool, &idents.*)
+}
+
+effect fn runParseTranslationUnit(
+  mut parser: Parser,
+  modeHash: ContentHash,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> ParseUnitResult
+  ! OutOfMemoryError
+  ? &mut Allocator {
   let startReplayed = session.declCache.declChunksReplayed
   let startRun = session.declCache.declChunksRun
 
   while !(TokenStream.isAtEnd(&mut parser.stream, chunkPool)) {
     // Check §4.3 chunk-level cache attachment point (clean file-scope start of a new chunk!).
-    if ScopeTable.isFileScope(&parser.scope) && TokenStream.atChunkStart(&mut parser.stream, chunkPool) {
+    // Bypass C header-chunk `DeclCache` replay in `vel` mode (module-level `VMIF`/`VMFG` owns it).
+    if !parser.velEnabled && ScopeTable.isFileScope(&parser.scope) && TokenStream.atChunkStart(&mut parser.stream, chunkPool) {
       let chunkInst = TokenStream.currentChunkInstance(&mut parser.stream, chunkPool)
       let optDig = TokenStream.currentChunkSpellingDigest(&mut parser.stream, chunkPool, embedPool, idents)
       if let Option<ContentHash>.Some { value: chunkDig } = optDig {
@@ -8045,12 +8876,16 @@ pub effect fn parseTranslationUnit(
               }
 
               // Keep `ScopeTable.decls` `declId` aligned with the newly appended `TypedDecl` indices.
+              // Note: `DeclKind.EnumConst` stores a session-global `session.constVals` index in
+              // `declId`, NOT a per-unit `TypedDecl` index — never remap it by `newDeclBase`!
               let mut sdi = scopeDeclStart
               let sdEnd = List<DeclRecord>.length(&parser.scope.decls)
               while sdi < sdEnd {
                 let mut srec = List<DeclRecord>.get(&parser.scope.decls, sdi)
-                srec.declId = remapChunkIdx(srec.declId, cData.origDeclBase, cData.origDeclEnd, newDeclBase, NO_DECL)
-                List<DeclRecord>.set(&mut parser.scope.decls, sdi, srec)
+                if srec.kind != DeclKind.EnumConst {
+                  srec.declId = remapChunkIdx(srec.declId, cData.origDeclBase, cData.origDeclEnd, newDeclBase, NO_DECL)
+                  List<DeclRecord>.set(&mut parser.scope.decls, sdi, srec)
+                }
                 sdi = sdi + usize.ONE
               }
             }

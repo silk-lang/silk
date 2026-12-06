@@ -5,13 +5,14 @@
 //! `-MQ`), §4.0 diagnostic replay filtering (`c.Diag`), and §4.6 `--replay` / `--differential`
 //! incremental verification.
 
+import backend.DwarfDebug { DwarfUnit }
 import backend.SsaData { DataObject, LoweredFunction }
 import backend.SsaPipeline { Level }
 import c.BodyCache { BodyCacheStore }
 import c.HostEnv { CcHostInput }
 import c.CompileUnit as CU { CompiledUnit, UnitCodegenConfig }
 import c.DeclCache as DC
-import c.Depfile as Depfile
+import c.Depfile as Depfile { DepEntry }
 import c.Diag as Diag {
   DiagCode,
   PositionMap as DiagPositionMap,
@@ -24,16 +25,17 @@ import c.Diag as Diag {
   WarnGroup,
   WarningPolicy,
 }
-import c.DiskCache { RetentionPolicy }
+import c.DiskCache { Key128, RetentionPolicy, StagedDiskRecords }
 import c.IncludeMemo as Memo
 import c.LlvmCodegen as LLVM { CcTools }
 import c.Loc as Loc { PpDiag }
 import c.Options { CcAction, CcBackend, CcFpContract, CcLto, CcOptLevel, CcOptions, IncludeDir, IncludeDirKind, InvalidCcOption, MacroArg }
 import c.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag }
-import c.PersistCache { PersistCache, makeNoOpBuildKey }
+import c.PersistCache { CachedUnitFragment, PersistCache, makeNoOpBuildKey }
 import c.Predefs as Predefs { FeatureOverrideTable, PpFeatureFlags, PpMode }
 import c.Preprocessor as PP { LoadedFile, PpSession, PreprocessedUnit, SearchPaths, SourceStore }
 import c.ProjectSession as ProjectSession
+import c.Standard { LanguageMode }
 import c.TargetLink as TL { LinkOutcome, TargetTools, WasiSysroot }
 import driver.ElfIncremental { IncrementalResult as ElfIncrementalResult }
 import driver.MachOIncremental { IncrementalResult as MachOIncrementalResult }
@@ -57,6 +59,10 @@ import semantic.Target { Id as TargetId, Target }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { SpawnError }
+import silk.concurrency.thread_pool { Pool, PoolFiber, ThreadPool }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
 import silk.core.result { Result }
@@ -71,8 +77,10 @@ import silk.num.usize
 import silk.system.child_process { ChildProcess, ProcessError }
 import silk.system.child_process_native { OsChildProcess }
 import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
 import silk.system.host_input { HostInput, HostInputError }
 import silk.system.monotonic_clock { MonotonicClock }
+import silk.system.monotonic_clock_native { OsMonotonicClock }
 import silk.text.string { InvalidUtf8, String }
 
 /// Outcome of running `Driver.runArgs`: exit status plus stdout/stderr text.
@@ -2530,10 +2538,390 @@ fn defaultObjectName(inputPath: &[u8]) -> &[u8] {
   return base
 }
 
+effect fn appendUniquePath(out: &mut List<Bytes>, raw: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if raw.length == usize.ZERO {
+    return ()
+  }
+  let cur = List<Bytes>.asSlice(&out.*)
+  let mut i = usize.ZERO
+  while i < cur.length {
+    if sameBytes(Bytes.asSlice(&cur[i]), raw) {
+      return ()
+    }
+    i = i + usize.ONE
+  }
+  drop cur
+  run List<Bytes>.append(&mut out.*, run Bytes.copy(raw))
+  return ()
+}
+
+effect fn collectUnitWatchedPaths(
+  inputPath: &[u8],
+  unit: &PreprocessedUnit,
+  forcedSlice: &[Bytes],
+  searchDirs: &[Bytes],
+) -> List<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<Bytes>.make()
+  run appendUniquePath(&mut out, inputPath)
+  let inDir = dirName(inputPath)
+  if inDir.length > usize.ZERO && !sameBytes(inDir, b".") {
+    run appendUniquePath(&mut out, inDir)
+  }
+  let deps = List<DepEntry>.asSlice(&unit.dependencies)
+  let mut i = usize.ZERO
+  while i < deps.length {
+    run appendUniquePath(&mut out, Bytes.asSlice(&deps[i].path))
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < forcedSlice.length {
+    run appendUniquePath(&mut out, Bytes.asSlice(&forcedSlice[i]))
+    i = i + usize.ONE
+  }
+  i = usize.ZERO
+  while i < searchDirs.length {
+    run appendUniquePath(&mut out, Bytes.asSlice(&searchDirs[i]))
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+fn computeUnitFlagsHash(
+  paths: &SearchPaths,
+  forcedSlice: &[Bytes],
+  opts: &CcOptions,
+) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, b"cc-unit-flags-v1")
+  ContentHash.appendWord(&mut stream, paths.digest.high, 8)
+  ContentHash.appendWord(&mut stream, paths.digest.low, 8)
+  ContentHash.appendWord(&mut stream, usize.toU64(forcedSlice.length), 4)
+  let mut i = usize.ZERO
+  while i < forcedSlice.length {
+    let f = Bytes.asSlice(&forcedSlice[i])
+    ContentHash.appendWord(&mut stream, usize.toU64(f.length), 4)
+    ContentHash.append(&mut stream, f)
+    i = i + usize.ONE
+  }
+  let feats = featuresFromOptions(opts)
+  let mut featBits: u8 = 0
+  if feats.decimalFloat { featBits = featBits | 1 }
+  if feats.analyzable { featBits = featBits | 2 }
+  if feats.noAtomics { featBits = featBits | 4 }
+  if feats.noThreads { featBits = featBits | 8 }
+  if feats.noComplex { featBits = featBits | 16 }
+  if feats.noVla { featBits = featBits | 32 }
+  if feats.fenvAccess { featBits = featBits | 64 }
+  ContentHash.appendByte(&mut stream, featBits)
+  ContentHash.appendByte(&mut stream, feats.fpContract)
+  ContentHash.appendByte(&mut stream, opts.debugLevel)
+  let mut warnBits: u8 = 0
+  if opts.suppressWarnings { warnBits = warnBits | 1 }
+  if opts.warningsAsErrors { warnBits = warnBits | 2 }
+  ContentHash.appendByte(&mut stream, warnBits)
+  let wFlags = List<Bytes>.asSlice(&opts.warningFlags)
+  ContentHash.appendWord(&mut stream, usize.toU64(wFlags.length), 4)
+  i = usize.ZERO
+  while i < wFlags.length {
+    let wf = Bytes.asSlice(&wFlags[i])
+    ContentHash.appendWord(&mut stream, usize.toU64(wf.length), 4)
+    ContentHash.append(&mut stream, wf)
+    i = i + usize.ONE
+  }
+  let fFlags = List<Bytes>.asSlice(&opts.featureFlags)
+  ContentHash.appendWord(&mut stream, usize.toU64(fFlags.length), 4)
+  i = usize.ZERO
+  while i < fFlags.length {
+    let ff = Bytes.asSlice(&fFlags[i])
+    ContentHash.appendWord(&mut stream, usize.toU64(ff.length), 4)
+    ContentHash.append(&mut stream, ff)
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move stream)
+}
+
+effect fn openPersistForDriver(
+  usePersist: bool,
+  cacheDir: &[u8],
+  exePath: &[u8],
+) -> PersistCache
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator {
+  if !usePersist {
+    return PersistCache.disabled()
+  }
+  if cacheDir.length > usize.ZERO {
+    return match move run Effect.result(Path.fromBytes(cacheDir)) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: cp } =>
+        run PersistCache.openAt(&cp, RetentionPolicy.default())
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => PersistCache.disabled()
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+  return run PersistCache.openDefaultWithExe(exePath)
+}
+
+/// Transferable shard of independent C translation units compiled on one `ThreadPool` worker.
+struct CWorkerBatchSpec {
+  unitIndices: List<usize>,
+  inputPaths: List<Bytes>,
+  targetId: TargetId,
+  mode: LanguageMode,
+  hosted: bool,
+  optLevel: CcOptLevel,
+  debugLevel: u8,
+  features: PpFeatureFlags,
+  modeHash: ContentHash,
+  predefs: Bytes,
+  forcedIncludes: List<Bytes>,
+  searchDirs: List<Bytes>,
+  searchQuoteCount: usize,
+  searchIsSystem: List<bool>,
+  suppressWarnings: bool,
+  warningsAsErrors: bool,
+  warningFlags: List<Bytes>,
+  usePersist: bool,
+  cacheDir: Bytes,
+  exePath: Bytes,
+}
+
+impl Transferable for CWorkerBatchSpec {}
+
+/// Transferable compilation result for one C translation unit from a worker fiber.
+struct CWorkerUnitResult {
+  index: usize,
+  ok: bool,
+  isTimeDependent: bool,
+  encodedA64: Bytes,
+  encodedX86: Bytes,
+  encodedDwarf: Bytes,
+  localSymbols: List<Bytes>,
+  watchedPaths: List<Bytes>,
+  errOut: Bytes,
+}
+
+impl Transferable for CWorkerUnitResult {}
+
+struct CWorkerResultBatch {
+  items: List<CWorkerUnitResult>,
+  stagedCaches: List<StagedDiskRecords>,
+}
+
+impl Transferable for CWorkerResultBatch {}
+
+struct CWorkerPoolInput {
+  batches: List<CWorkerBatchSpec>,
+  totalJobs: usize,
+}
+
+impl Transferable for CWorkerPoolInput {}
+
+effect fn runCWorkerBatchFiber(spec: CWorkerBatchSpec) -> CWorkerResultBatch ! OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut clock = OsMonotonicClock.make()
+  return run runCWorkerBatchCore(&spec)
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+effect fn runCWorkerBatchCore(spec: &CWorkerBatchSpec) -> CWorkerResultBatch
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut Allocator | &mut MonotonicClock {
+  let target = CTarget.forTarget(Target.forId(spec.targetId))
+  let ppMode = PpMode.fromTargetWithFeatures(spec.mode, &target, spec.hosted, spec.features)
+  let optLevel = CU.ssaOptLevel(spec.optLevel)
+  let mut unitCfg = UnitCodegenConfig.forLevel(optLevel)
+  unitCfg.emitDebug = spec.debugLevel > 0
+
+  let mut paths = SearchPaths.make()
+  let dirSlice = List<Bytes>.asSlice(&spec.searchDirs)
+  let sysSlice = List<bool>.asSlice(&spec.searchIsSystem)
+  let mut di = usize.ZERO
+  while di < dirSlice.length {
+    let d = Bytes.asSlice(&dirSlice[di])
+    if di < spec.searchQuoteCount {
+      run SearchPaths.addQuoteDir(&mut paths, d)
+    } else if di < sysSlice.length && sysSlice[di] {
+      run SearchPaths.addSystemDir(&mut paths, d)
+    } else {
+      run SearchPaths.addDir(&mut paths, d)
+    }
+    di = di + usize.ONE
+  }
+
+  let mut policyOpts = CcOptions.empty()
+  policyOpts.suppressWarnings = spec.suppressWarnings
+  policyOpts.warningsAsErrors = spec.warningsAsErrors
+  let wfSlice = List<Bytes>.asSlice(&spec.warningFlags)
+  let mut wi = usize.ZERO
+  while wi < wfSlice.length {
+    run List<Bytes>.append(&mut policyOpts.warningFlags, run Bytes.copy(Bytes.asSlice(&wfSlice[wi])))
+    wi = wi + usize.ONE
+  }
+  let policy = run WarningPolicy.fromOptions(&policyOpts)
+
+  let mut session = run PpSession.makeWithMode(ppMode, false)
+  session.sources.persist = run openPersistForDriver(
+    spec.usePersist,
+    Bytes.asSlice(&spec.cacheDir),
+    Bytes.asSlice(&spec.exePath),
+  )
+  let mut declSession = run DeclSession.make(false)
+  declSession.features = spec.features
+  let mut bodyCache = run BodyCacheStore.make(false)
+
+  let idxs = List<usize>.asSlice(&spec.unitIndices)
+  let ins = List<Bytes>.asSlice(&spec.inputPaths)
+  let forcedSlice = List<Bytes>.asSlice(&spec.forcedIncludes)
+  let predefsSlice = Bytes.asSlice(&spec.predefs)
+  let mut out = run List<CWorkerUnitResult>.makeWithCapacity(idxs.length)
+  let mut i = usize.ZERO
+  while i < idxs.length {
+    let uIdx = idxs[i]
+    let inputPath = Bytes.asSlice(&ins[i])
+    let mut unitErr = Bytes.make()
+    let mut unitHasErrors = false
+
+    let unit = run PP.preprocessUnitWithIncludes(
+      &mut session,
+      &paths,
+      predefsSlice,
+      forcedSlice,
+      inputPath,
+    )
+    let ppDiags = run replayUnitDiagnostics(&unit, &policy)
+    if run formatResolvedDiagnostics(&mut unitErr, List<ResolvedDiagnostic>.asSlice(&ppDiags)) {
+      unitHasErrors = true
+    }
+
+    let mut dummyP = List<ResolvedDiagnostic>.make()
+    let compiled = run CU.compileUnitWithPersist(
+      &unit,
+      spec.mode,
+      &target,
+      spec.hosted,
+      &unitCfg,
+      spec.modeHash,
+      &mut declSession,
+      &mut bodyCache,
+      &mut session.sources.persist,
+      &session.chunkPool,
+      &session.embedPool,
+      &session.idents,
+      &policy,
+      &mut dummyP,
+    )
+    if run formatResolvedDiagnostics(&mut unitErr, List<ResolvedDiagnostic>.asSlice(&compiled.diagnostics)) {
+      unitHasErrors = true
+    }
+    if compiled.hasErrors {
+      unitHasErrors = true
+      run Bytes.append(&mut unitErr, Bytes.asSlice(&compiled.errorDetail))
+    }
+
+    if unitHasErrors {
+      run List<CWorkerUnitResult>.append(&mut out, CWorkerUnitResult {
+        index: uIdx,
+        ok: false,
+        isTimeDependent: unit.isTimeDependent,
+        encodedA64: Bytes.make(),
+        encodedX86: Bytes.make(),
+        encodedDwarf: Bytes.make(),
+        localSymbols: List<Bytes>.make(),
+        watchedPaths: List<Bytes>.make(),
+        errOut: move unitErr,
+      })
+    } else {
+      let encA64 = if spec.targetId == TargetId.Aarch64AppleDarwin {
+        run compiled.a64Fragment.encode()
+      } else {
+        Bytes.make()
+      }
+      let encX86 = if spec.targetId == TargetId.X8664UnknownLinuxGnu {
+        run compiled.x86Fragment.encode()
+      } else {
+        Bytes.make()
+      }
+      let encDwarf = match &compiled.dwarfUnit {
+        Option<DwarfUnit>.Some { value: du } => run du.serialize()
+        Option<DwarfUnit>.None => Bytes.make()
+      }
+      let watched = if spec.usePersist && !unit.isTimeDependent {
+        run collectUnitWatchedPaths(inputPath, &unit, forcedSlice, List<Bytes>.asSlice(&paths.dirs))
+      } else {
+        List<Bytes>.make()
+      }
+      run List<CWorkerUnitResult>.append(&mut out, CWorkerUnitResult {
+        index: uIdx,
+        ok: true,
+        isTimeDependent: unit.isTimeDependent,
+        encodedA64: move encA64,
+        encodedX86: move encX86,
+        encodedDwarf: move encDwarf,
+        localSymbols: move compiled.localSymbols,
+        watchedPaths: move watched,
+        errOut: move unitErr,
+      })
+    }
+    i = i + usize.ONE
+  }
+  let mut staged = List<StagedDiskRecords>.make()
+  let taken = session.sources.persist.takeStaged()
+  if List<Key128>.length(&taken.keys) > usize.ZERO {
+    run List<StagedDiskRecords>.append(&mut staged, move taken)
+  }
+  return CWorkerResultBatch { items: move out, stagedCaches: move staged }
+}
+
+effect fn forkAndJoinCUnits(pool: Pool, input: CWorkerPoolInput) -> CWorkerResultBatch ! OutOfMemoryError | Cancelled {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  return run forkAndJoinCUnitsAlloc(move pool, move input.batches, input.totalJobs)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+effect fn forkAndJoinCUnitsAlloc(
+  pool: Pool,
+  mut batches: List<CWorkerBatchSpec>,
+  totalJobs: usize,
+) -> CWorkerResultBatch
+  ! OutOfMemoryError | Cancelled
+  ? &mut Allocator {
+  let mut fibers = List<PoolFiber<CWorkerResultBatch, OutOfMemoryError>>.make()
+  while List<CWorkerBatchSpec>.length(&batches) > usize.ZERO {
+    let b = List<CWorkerBatchSpec>.remove(&mut batches, usize.ZERO)
+    let f = run pool.fork(runCWorkerBatchFiber(move b))
+    run List<PoolFiber<CWorkerResultBatch, OutOfMemoryError>>.append(&mut fibers, move f)
+  }
+  let mut unordered = run List<CWorkerUnitResult>.makeWithCapacity(totalJobs)
+  let mut stagedCaches = List<StagedDiskRecords>.make()
+  while List<PoolFiber<CWorkerResultBatch, OutOfMemoryError>>.length(&fibers) > usize.ZERO {
+    let f = List<PoolFiber<CWorkerResultBatch, OutOfMemoryError>>.remove(&mut fibers, usize.ZERO)
+    let mut rb = run f.join()
+    while List<CWorkerUnitResult>.length(&rb.items) > usize.ZERO {
+      let r = List<CWorkerUnitResult>.remove(&mut rb.items, usize.ZERO)
+      run List<CWorkerUnitResult>.append(&mut unordered, move r)
+    }
+    while List<StagedDiskRecords>.length(&rb.stagedCaches) > usize.ZERO {
+      let sc = List<StagedDiskRecords>.remove(&mut rb.stagedCaches, usize.ZERO)
+      run List<StagedDiskRecords>.append(&mut stagedCaches, move sc)
+    }
+  }
+  return CWorkerResultBatch { items: move unordered, stagedCaches: move stagedCaches }
+}
+
 effect fn runCompileCommand(
   opts: &CcOptions,
   resolvedTarget: &CTarget,
   workingDir: &[u8],
+  exePath: &[u8],
   exeDir: &[u8],
   tools: &CcTools,
 ) -> CcOutcome
@@ -2658,10 +3046,6 @@ effect fn runCompileCommand(
     fi = fi + usize.ONE
   }
 
-  let mut session = run PpSession.makeWithMode(ppMode, false)
-  let mut declSession = run DeclSession.make(false)
-  declSession.features = featuresFromOptions(opts)
-  let mut bodyCache = run BodyCacheStore.make(false)
   let tObj = resolvedTarget.target()
   let tripleBytes = tObj.name()
   let modeHash = DC.computeDeclModeHash(opts.mode, tripleBytes, ContentHash { high: if hosted { 1 } else { 0 }, low: 0 })
@@ -2684,21 +3068,20 @@ effect fn runCompileCommand(
 
   // Open §4.5 persistent mapped `DiskCache` (unless `--no-cache` or `--differential`).
   let usePersist = !opts.noDiskCache && !opts.differential
-  let mut persist = if !usePersist {
-    PersistCache.disabled()
-  } else if let Option<Bytes>.Some { value: customCache } = &opts.cacheDir {
-    let absCache = run resolveAgainst(workingDir, Bytes.asSlice(&customCache))
-    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&absCache))) {
-      Result<Path, FileError | OutOfMemoryError>.Success { value: cp } =>
-        run PersistCache.openAt(&cp, RetentionPolicy.default())
-      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
-        FileError _ => PersistCache.disabled()
-        OutOfMemoryError oom => { fail move oom }
-      }
-    }
+  let absExeBytes = if exePath.length > usize.ZERO {
+    run resolveAgainst(workingDir, exePath)
   } else {
-    run PersistCache.openDefault()
+    Bytes.make()
   }
+  let cacheDirBytes = match &opts.cacheDir {
+    Option<Bytes>.Some { value: customCache } => run resolveAgainst(workingDir, Bytes.asSlice(&customCache))
+    Option<Bytes>.None => Bytes.make()
+  }
+  let mut persist = run openPersistForDriver(
+    usePersist,
+    Bytes.asSlice(&cacheDirBytes),
+    Bytes.asSlice(&absExeBytes),
+  )
 
   // Compute deterministic output paths & no-op build key for §4.5 batch-`stat` fast path.
   let mut plannedOutputs = List<Bytes>.make()
@@ -2747,9 +3130,11 @@ effect fn runCompileCommand(
     CcOptLevel.Oz => 5
     CcOptLevel.Og => 6
   }
+  let predefsHash = ContentHash.of(Bytes.asSlice(&predefs))
+  let unitFlagsHash = computeUnitFlagsHash(&paths, forcedSlice, opts)
   let mut flagsStream = ContentHash.stream()
-  ContentHash.appendWord(&mut flagsStream, paths.digest.high, 8)
-  ContentHash.appendWord(&mut flagsStream, paths.digest.low, 8)
+  ContentHash.appendWord(&mut flagsStream, unitFlagsHash.high, 8)
+  ContentHash.appendWord(&mut flagsStream, unitFlagsHash.low, 8)
   ContentHash.appendByte(&mut flagsStream, if opts.lto == CcLto.Thin { 1 } else if opts.lto == CcLto.Full { 2 } else { 0 })
   let libSliceForKey = List<Bytes>.asSlice(&opts.linkLibs)
   let mut lki = usize.ZERO
@@ -2772,7 +3157,7 @@ effect fn runCompileCommand(
     optTag,
     if useLlvm { 1 } else { 0 },
     modeHash,
-    ContentHash.of(Bytes.asSlice(&predefs)),
+    predefsHash,
     flagsHash,
     inputsSlice,
     List<Bytes>.asSlice(&plannedOutputs),
@@ -2784,57 +3169,365 @@ effect fn runCompileCommand(
     }
   }
 
+  let mut session = run PpSession.makeWithMode(ppMode, false)
+  let mut declSession = run DeclSession.make(false)
+  declSession.features = featuresFromOptions(opts)
+  let mut bodyCache = run BodyCacheStore.make(false)
   session.sources.persist = move persist
 
-  let mut compiledUnits = List<CompiledUnit>.make()
+  let canUseUnitCache = usePersist && PersistCache.isEnabled(&session.sources.persist) && !useLlvm
+  let mut unitFragKeys = run List<Key128>.makeWithCapacity(inputsSlice.length)
+  let mut slotIsHit = run List<bool>.makeWithCapacity(inputsSlice.length)
+  let mut hitSlotIndex = run List<usize>.makeWithCapacity(inputsSlice.length)
+  let mut cachedHits = List<CachedUnitFragment>.make()
+  let mut missedIndices = List<usize>.make()
+
+  let mut pIdx = usize.ZERO
+  while pIdx < inputsSlice.length {
+    if canUseUnitCache {
+      let oneIn: [Bytes; 1] = [run Bytes.copy(Bytes.asSlice(&inputsSlice[pIdx]))]
+      let noOuts: [Bytes; 0] = []
+      let fk = run makeNoOpBuildKey(
+        3,
+        tripleBytes,
+        optTag,
+        0,
+        modeHash,
+        predefsHash,
+        unitFlagsHash,
+        &oneIn,
+        &noOuts,
+      )
+      run List<Key128>.append(&mut unitFragKeys, fk)
+      match move run PersistCache.tryLoadUnitFragment(&mut session.sources.persist, fk) {
+        Option<CachedUnitFragment>.Some { value: cached } => {
+          let hIdx = List<CachedUnitFragment>.length(&cachedHits)
+          run List<CachedUnitFragment>.append(&mut cachedHits, move cached)
+          run List<bool>.append(&mut slotIsHit, true)
+          run List<usize>.append(&mut hitSlotIndex, hIdx)
+        }
+        Option<CachedUnitFragment>.None => {
+          run List<bool>.append(&mut slotIsHit, false)
+          run List<usize>.append(&mut hitSlotIndex, usize.MAX)
+          run List<usize>.append(&mut missedIndices, pIdx)
+        }
+      }
+    } else {
+      run List<Key128>.append(&mut unitFragKeys, Key128 { high: 0, low: 0 })
+      run List<bool>.append(&mut slotIsHit, false)
+      run List<usize>.append(&mut hitSlotIndex, usize.MAX)
+      run List<usize>.append(&mut missedIndices, pIdx)
+    }
+    pIdx = pIdx + usize.ONE
+  }
+
+  let mut compiledUnits = run List<CompiledUnit>.makeWithCapacity(inputsSlice.length)
+  let mut allUnitWatched = List<Bytes>.make()
   let mut errOut = Bytes.make()
   let mut hasErrors = false
   let mut anyTimeDependent = false
 
-  let mut uIdx = usize.ZERO
-  while uIdx < inputsSlice.length {
-    let inputPath = Bytes.asSlice(&inputsSlice[uIdx])
-    let unit = run PP.preprocessUnitWithIncludes(
-      &mut session,
-      &paths,
-      Bytes.asSlice(&predefs),
-      forcedSlice,
-      inputPath,
-    )
-    if unit.isTimeDependent {
-      anyTimeDependent = true
-    }
-    let ppDiags = run replayUnitDiagnostics(&unit, &policy)
-    if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&ppDiags)) {
-      hasErrors = true
-    }
+  let missCount = List<usize>.length(&missedIndices)
+  let workerCount: usize = if opts.jobs > 0 { u32.toUsize(opts.jobs) } else { 4 }
+  let wantParallel = missCount > usize.ONE && workerCount > usize.ONE && !useLlvm && !opts.differential
+  let mut ranParallel = false
+  let mut workerResults = List<CWorkerUnitResult>.make()
+  let mut workerStagedCaches = List<StagedDiskRecords>.make()
 
-    let mut dummyP = List<ResolvedDiagnostic>.make()
-    let compiled = run CU.compileUnitWithPersist(
-      &unit,
-      opts.mode,
-      resolvedTarget,
-      hosted,
-      &unitCfg,
-      modeHash,
-      &mut declSession,
-      &mut bodyCache,
-      &mut session.sources.persist,
-      &session.chunkPool,
-      &session.embedPool,
-      &session.idents,
-      &policy,
-      &mut dummyP,
-    )
-    if run formatResolvedDiagnostics(&mut errOut, List<ResolvedDiagnostic>.asSlice(&compiled.diagnostics)) {
-      hasErrors = true
+  if wantParallel {
+    let effective = if workerCount > missCount { missCount } else { workerCount }
+    let mut batches = run List<CWorkerBatchSpec>.makeWithCapacity(effective)
+    let mut bi = usize.ZERO
+    while bi < effective {
+      let mut forcedCopy = run List<Bytes>.makeWithCapacity(forcedSlice.length)
+      let mut ci = usize.ZERO
+      while ci < forcedSlice.length {
+        run List<Bytes>.append(&mut forcedCopy, run Bytes.copy(Bytes.asSlice(&forcedSlice[ci])))
+        ci = ci + usize.ONE
+      }
+      let dirSlice = List<Bytes>.asSlice(&paths.dirs)
+      let mut dirsCopy = run List<Bytes>.makeWithCapacity(dirSlice.length)
+      ci = usize.ZERO
+      while ci < dirSlice.length {
+        run List<Bytes>.append(&mut dirsCopy, run Bytes.copy(Bytes.asSlice(&dirSlice[ci])))
+        ci = ci + usize.ONE
+      }
+      let sysSlice = List<bool>.asSlice(&paths.isSystem)
+      let mut sysCopy = run List<bool>.makeWithCapacity(sysSlice.length)
+      ci = usize.ZERO
+      while ci < sysSlice.length {
+        run List<bool>.append(&mut sysCopy, sysSlice[ci])
+        ci = ci + usize.ONE
+      }
+      let wfSlice = List<Bytes>.asSlice(&opts.warningFlags)
+      let mut wfCopy = run List<Bytes>.makeWithCapacity(wfSlice.length)
+      ci = usize.ZERO
+      while ci < wfSlice.length {
+        run List<Bytes>.append(&mut wfCopy, run Bytes.copy(Bytes.asSlice(&wfSlice[ci])))
+        ci = ci + usize.ONE
+      }
+      run List<CWorkerBatchSpec>.append(&mut batches, CWorkerBatchSpec {
+        unitIndices: List<usize>.make(),
+        inputPaths: List<Bytes>.make(),
+        targetId: resolvedTarget.id(),
+        mode: opts.mode,
+        hosted: hosted,
+        optLevel: opts.optLevel,
+        debugLevel: opts.debugLevel,
+        features: featuresFromOptions(opts),
+        modeHash: modeHash,
+        predefs: run Bytes.copy(Bytes.asSlice(&predefs)),
+        forcedIncludes: move forcedCopy,
+        searchDirs: move dirsCopy,
+        searchQuoteCount: paths.quoteCount,
+        searchIsSystem: move sysCopy,
+        suppressWarnings: opts.suppressWarnings,
+        warningsAsErrors: opts.warningsAsErrors,
+        warningFlags: move wfCopy,
+        usePersist: usePersist,
+        cacheDir: run Bytes.copy(Bytes.asSlice(&cacheDirBytes)),
+        exePath: run Bytes.copy(Bytes.asSlice(&absExeBytes)),
+      })
+      bi = bi + usize.ONE
     }
-    if compiled.hasErrors {
-      hasErrors = true
-      run Bytes.append(&mut errOut, Bytes.asSlice(&compiled.errorDetail))
+    let missSlice = List<usize>.asSlice(&missedIndices)
+    let mut mi2 = usize.ZERO
+    while mi2 < missSlice.length {
+      let uIdx = missSlice[mi2]
+      let shard = mi2 % effective
+      let bMut = List<CWorkerBatchSpec>.asMutSlice(&mut batches)
+      run List<usize>.append(&mut bMut[shard].unitIndices, uIdx)
+      run List<Bytes>.append(&mut bMut[shard].inputPaths, run Bytes.copy(Bytes.asSlice(&inputsSlice[uIdx])))
+      mi2 = mi2 + usize.ONE
     }
-    run List<CompiledUnit>.append(&mut compiledUnits, move compiled)
-    uIdx = uIdx + usize.ONE
+    let threadsRes = run Effect.result(ThreadPool.make(effective))
+    match move threadsRes {
+      Result<ThreadPool, OutOfMemoryError | SpawnError>.Success { value: threads } => {
+        let pool = threads.pool()
+        let poolIn = CWorkerPoolInput { batches: move batches, totalJobs: missCount }
+        let doneRes = run Effect.result(pool.block(forkAndJoinCUnits(pool.clone(), move poolIn)))
+        drop threads
+        match move doneRes {
+          Result<CWorkerResultBatch, OutOfMemoryError | Cancelled>.Success { value } => {
+            workerResults = move value.items
+            workerStagedCaches = move value.stagedCaches
+            ranParallel = true
+          }
+          Result<CWorkerResultBatch, OutOfMemoryError | Cancelled>.Failure { error } => match move error {
+            OutOfMemoryError oom => { fail move oom }
+            Cancelled _ => {
+              return CcOutcome {
+                status: 1,
+                output: Bytes.make(),
+                errors: run Bytes.copy(b"silkc cc: worker pool cancelled\n"),
+              }
+            }
+          }
+        }
+      }
+      Result<ThreadPool, OutOfMemoryError | SpawnError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        SpawnError _ => {}
+      }
+    }
+  }
+
+  let fragKeySlice = List<Key128>.asSlice(&unitFragKeys)
+  let hitSlice = List<CachedUnitFragment>.asSlice(&cachedHits)
+  if ranParallel {
+    let scSlice = List<StagedDiskRecords>.asSlice(&workerStagedCaches)
+    let mut sci = usize.ZERO
+    while sci < scSlice.length {
+      run session.sources.persist.mergeStaged(&scSlice[sci])
+      sci = sci + usize.ONE
+    }
+    let wrSlice = List<CWorkerUnitResult>.asSlice(&workerResults)
+    let mut uIdx = usize.ZERO
+    while uIdx < inputsSlice.length {
+      if List<bool>.get(&slotIsHit, uIdx) {
+        let hit = &hitSlice[List<usize>.get(&hitSlotIndex, uIdx)]
+        if Bytes.length(&hit.stderrBytes) > usize.ZERO {
+          run Bytes.append(&mut errOut, Bytes.asSlice(&hit.stderrBytes))
+        }
+        let hw = List<Bytes>.asSlice(&hit.watchedPaths)
+        let mut hwi = usize.ZERO
+        while hwi < hw.length {
+          run appendUniquePath(&mut allUnitWatched, Bytes.asSlice(&hw[hwi]))
+          hwi = hwi + usize.ONE
+        }
+        let cu = run CU.compiledUnitFromEncoded(
+          Bytes.asSlice(&hit.encodedA64),
+          Bytes.asSlice(&hit.encodedX86),
+          Bytes.asSlice(&hit.encodedDwarf),
+          List<Bytes>.asSlice(&hit.localSymbols),
+        )
+        run List<CompiledUnit>.append(&mut compiledUnits, move cu)
+      } else {
+        let mut found = usize.MAX
+        let mut wi = usize.ZERO
+        while wi < wrSlice.length {
+          if wrSlice[wi].index == uIdx {
+            found = wi
+            break
+          }
+          wi = wi + usize.ONE
+        }
+        if found == usize.MAX {
+          hasErrors = true
+        } else {
+          let wr = &wrSlice[found]
+          if Bytes.length(&wr.errOut) > usize.ZERO {
+            run Bytes.append(&mut errOut, Bytes.asSlice(&wr.errOut))
+          }
+          if wr.isTimeDependent {
+            anyTimeDependent = true
+          }
+          if !wr.ok {
+            hasErrors = true
+          } else {
+            if canUseUnitCache && !wr.isTimeDependent {
+              run PersistCache.recordUnitFragment(
+                &mut session.sources.persist,
+                fragKeySlice[uIdx],
+                false,
+                List<Bytes>.asSlice(&wr.watchedPaths),
+                Bytes.asSlice(&wr.encodedA64),
+                Bytes.asSlice(&wr.encodedX86),
+                Bytes.asSlice(&wr.encodedDwarf),
+                List<Bytes>.asSlice(&wr.localSymbols),
+                Bytes.asSlice(&wr.errOut),
+              )
+            }
+            let ww = List<Bytes>.asSlice(&wr.watchedPaths)
+            let mut wwi = usize.ZERO
+            while wwi < ww.length {
+              run appendUniquePath(&mut allUnitWatched, Bytes.asSlice(&ww[wwi]))
+              wwi = wwi + usize.ONE
+            }
+            let cu = run CU.compiledUnitFromEncoded(
+              Bytes.asSlice(&wr.encodedA64),
+              Bytes.asSlice(&wr.encodedX86),
+              Bytes.asSlice(&wr.encodedDwarf),
+              List<Bytes>.asSlice(&wr.localSymbols),
+            )
+            run List<CompiledUnit>.append(&mut compiledUnits, move cu)
+          }
+        }
+      }
+      uIdx = uIdx + usize.ONE
+    }
+  } else {
+    let mut uIdx = usize.ZERO
+    while uIdx < inputsSlice.length {
+      if List<bool>.get(&slotIsHit, uIdx) {
+        let hit = &hitSlice[List<usize>.get(&hitSlotIndex, uIdx)]
+        if Bytes.length(&hit.stderrBytes) > usize.ZERO {
+          run Bytes.append(&mut errOut, Bytes.asSlice(&hit.stderrBytes))
+        }
+        let hw = List<Bytes>.asSlice(&hit.watchedPaths)
+        let mut hwi = usize.ZERO
+        while hwi < hw.length {
+          run appendUniquePath(&mut allUnitWatched, Bytes.asSlice(&hw[hwi]))
+          hwi = hwi + usize.ONE
+        }
+        let cu = run CU.compiledUnitFromEncoded(
+          Bytes.asSlice(&hit.encodedA64),
+          Bytes.asSlice(&hit.encodedX86),
+          Bytes.asSlice(&hit.encodedDwarf),
+          List<Bytes>.asSlice(&hit.localSymbols),
+        )
+        run List<CompiledUnit>.append(&mut compiledUnits, move cu)
+      } else {
+        let inputPath = Bytes.asSlice(&inputsSlice[uIdx])
+        let mut unitErr = Bytes.make()
+        let mut unitHasErrors = false
+        let unit = run PP.preprocessUnitWithIncludes(
+          &mut session,
+          &paths,
+          Bytes.asSlice(&predefs),
+          forcedSlice,
+          inputPath,
+        )
+        if unit.isTimeDependent {
+          anyTimeDependent = true
+        }
+        let ppDiags = run replayUnitDiagnostics(&unit, &policy)
+        if run formatResolvedDiagnostics(&mut unitErr, List<ResolvedDiagnostic>.asSlice(&ppDiags)) {
+          unitHasErrors = true
+        }
+
+        let mut dummyP = List<ResolvedDiagnostic>.make()
+        let compiled = run CU.compileUnitWithPersist(
+          &unit,
+          opts.mode,
+          resolvedTarget,
+          hosted,
+          &unitCfg,
+          modeHash,
+          &mut declSession,
+          &mut bodyCache,
+          &mut session.sources.persist,
+          &session.chunkPool,
+          &session.embedPool,
+          &session.idents,
+          &policy,
+          &mut dummyP,
+        )
+        if run formatResolvedDiagnostics(&mut unitErr, List<ResolvedDiagnostic>.asSlice(&compiled.diagnostics)) {
+          unitHasErrors = true
+        }
+        if compiled.hasErrors {
+          unitHasErrors = true
+          run Bytes.append(&mut unitErr, Bytes.asSlice(&compiled.errorDetail))
+        }
+        if Bytes.length(&unitErr) > usize.ZERO {
+          run Bytes.append(&mut errOut, Bytes.asSlice(&unitErr))
+        }
+        if unitHasErrors {
+          hasErrors = true
+        } else if canUseUnitCache && !unit.isTimeDependent {
+          let unitWatched = run collectUnitWatchedPaths(
+            inputPath,
+            &unit,
+            forcedSlice,
+            List<Bytes>.asSlice(&paths.dirs),
+          )
+          let encA64 = if resolvedTarget.id() == TargetId.Aarch64AppleDarwin {
+            run compiled.a64Fragment.encode()
+          } else {
+            Bytes.make()
+          }
+          let encX86 = if resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu {
+            run compiled.x86Fragment.encode()
+          } else {
+            Bytes.make()
+          }
+          let encDwarf = match &compiled.dwarfUnit {
+            Option<DwarfUnit>.Some { value: du } => run du.serialize()
+            Option<DwarfUnit>.None => Bytes.make()
+          }
+          run PersistCache.recordUnitFragment(
+            &mut session.sources.persist,
+            fragKeySlice[uIdx],
+            false,
+            List<Bytes>.asSlice(&unitWatched),
+            Bytes.asSlice(&encA64),
+            Bytes.asSlice(&encX86),
+            Bytes.asSlice(&encDwarf),
+            List<Bytes>.asSlice(&compiled.localSymbols),
+            Bytes.asSlice(&unitErr),
+          )
+          let uw = List<Bytes>.asSlice(&unitWatched)
+          let mut uwi = usize.ZERO
+          while uwi < uw.length {
+            run appendUniquePath(&mut allUnitWatched, Bytes.asSlice(&uw[uwi]))
+            uwi = uwi + usize.ONE
+          }
+        }
+        run List<CompiledUnit>.append(&mut compiledUnits, move compiled)
+      }
+      uIdx = uIdx + usize.ONE
+    }
   }
 
   if hasErrors {
@@ -3134,23 +3827,23 @@ effect fn runCompileCommand(
 
   if usePersist && PersistCache.isEnabled(&session.sources.persist) {
     if !anyTimeDependent && List<Bytes>.length(&plannedOutputs) > usize.ZERO {
-      let mut watched = List<Bytes>.make()
+      let mut watched = move allUnitWatched
       let fsLoaded = List<LoadedFile>.asSlice(&session.sources.files)
       let mut wi = usize.ZERO
       while wi < fsLoaded.length {
-        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&fsLoaded[wi].path)))
+        run appendUniquePath(&mut watched, Bytes.asSlice(&fsLoaded[wi].path))
         wi = wi + usize.ONE
       }
       let dsLoaded = List<Bytes>.asSlice(&paths.dirs)
       wi = usize.ZERO
       while wi < dsLoaded.length {
-        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&dsLoaded[wi])))
+        run appendUniquePath(&mut watched, Bytes.asSlice(&dsLoaded[wi]))
         wi = wi + usize.ONE
       }
       let natLoaded = List<Bytes>.asSlice(&nativeObjInputs)
       wi = usize.ZERO
       while wi < natLoaded.length {
-        run List<Bytes>.append(&mut watched, run Bytes.copy(Bytes.asSlice(&natLoaded[wi])))
+        run appendUniquePath(&mut watched, Bytes.asSlice(&natLoaded[wi]))
         wi = wi + usize.ONE
       }
       run PersistCache.recordNoOpBuild(
@@ -3377,7 +4070,7 @@ pub effect fn runArgsWithTools(
   }
 
   if opts.action == CcAction.CompileObject || opts.action == CcAction.Link {
-    return run runCompileCommand(&opts, &resolvedTarget, workingDir, exeDir, &tools)
+    return run runCompileCommand(&opts, &resolvedTarget, workingDir, exePath, exeDir, &tools)
   }
 
   return CcOutcome {
