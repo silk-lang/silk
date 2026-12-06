@@ -119,7 +119,7 @@ exclusive creation, temporary directories, and nonempty-directory refusal. It is
 as passing until it has compiled and executed. There are no compiler exports or hooks added
 solely for this test.
 
-The test-audit authoring gate for these additions is: existing portable corpus cases cannot
+These additions earn their cost because existing portable corpus cases cannot
 independently create Windows UTF-16 names, retain native handles, or establish NT ABI layouts.
 Wrong share masks, follow flags, rename flags, directory offsets, tags, or UTF-16 conversion
 make these checks fail for distinct reasons. These focused fixtures do not duplicate a full
