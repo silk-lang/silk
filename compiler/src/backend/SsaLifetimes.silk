@@ -1,0 +1,1011 @@
+//! SSA-native stack slot lifetime analysis and marker insertion (`SlotStart` / `SlotEnd`).
+//!
+//! # When to use
+//! Call [`insert`] after stack-slot promotion to bracket currently unmarked, non-escaping stack
+//! slots with `Operation.SlotStart` and `Operation.SlotEnd` markers for copy-slot coalescing,
+//! store-to-load forwarding kills, and backend stack-frame coloring. Call [`refresh`] when
+//! existing markers must be discarded and recomputed from scratch.
+//!
+//! # Details
+//! - Bails out when `function` has no slots, contains `FrameAddress`, `DynamicSlot`, or
+//!   `WasmGlobalGet { index: 0 }`, or contains any `returns_twice` call (`hasReturnsTwice`).
+//! - Preserves slots that already carry any `SlotStart` or `SlotEnd` marker.
+//! - Tracks slot-derived pointer values across `SlotAddress`, `Offset`, and `Index` in reverse
+//!   postorder (address computations do not count as memory accesses).
+//! - Marks a slot escaped if any reachable use of a slot-derived pointer is an exit/edge value or
+//!   anything other than `Load` (op 0), `Store` (op 1), `CopyBytes`/`CopyCounted` (op 0/1),
+//!   `Fill`/`FillCounted` (op 0), `Offset`/`Index` (op 0), or a non-capturing `Operation.Call`
+//!   operand (`noCaptureMask` bit set or `callArgAbi(inst, i).sret == true`).
+//! - Emits single-block brackets when all memory accesses fall in one block starting with a whole
+//!   write or a non-loop-header write-before-read partial write, and multi-block brackets via
+//!   backward bitset liveness (including dominating partial-init slots larger than 112 bytes).
+
+import backend.SsaFunction {Edge, Kind, Operation, SsaFunction, masked, none}
+import backend.SsaGraph {SsaGraph}
+import silk.collections.list {List}
+import silk.core.option {Option}
+import silk.core.ownership {Copy}
+import silk.mem.allocator {Allocator, OutOfMemoryError}
+import silk.num.u8
+import silk.num.u64
+import silk.num.usize
+
+const ACC_READ: u8 = 0
+const ACC_PARTIAL_WRITE: u8 = 1
+const ACC_DEF: u8 = 2
+
+struct SlotAccess {
+  pos: usize,
+  slot: usize,
+  kind: u8,
+}
+
+impl Copy for SlotAccess {}
+
+struct PendingMarker {
+  pos: usize,
+  slot: usize,
+}
+
+impl Copy for PendingMarker {}
+
+fn bitWord(slot: usize) -> usize { return slot / 64 }
+
+fn bitMask(slot: usize) -> u64 { return u64.shiftLeft(1, usize.toU64(slot - slot / 64 * 64)) }
+
+fn isBitSet(set: &[u64], slot: usize) -> bool {
+  return u64.bitAnd(set[bitWord(slot)], bitMask(slot)) != 0
+}
+
+fn setBit(set: &mut [u64], slot: usize) -> () {
+  set[bitWord(slot)] = u64.bitOr(set[bitWord(slot)], bitMask(slot))
+}
+
+fn clearBit(set: &mut [u64], slot: usize) -> () {
+  set[bitWord(slot)] = u64.bitAnd(set[bitWord(slot)], u64.bitNot(bitMask(slot)))
+}
+
+fn rowBitSet(table: &[u64], block: usize, words: usize, slot: usize) -> bool {
+  return u64.bitAnd(table[block * words + bitWord(slot)], bitMask(slot)) != 0
+}
+
+fn anyBitSet(set: &[u64]) -> bool {
+  let mut i = usize.ZERO
+  while i < set.length {
+    if set[i] != 0 { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn inCycle(function: &SsaFunction, graph: &SsaGraph, start: usize) -> bool ! OutOfMemoryError ? &mut Allocator {
+  if !graph.hasBackEdge() { return false }
+  let count = function.blockCount()
+  let mut visited = run List<bool>.makeWithCapacity(count)
+  run List<bool>.appendRepeated(&mut visited, false, count)
+  let mut stack = List<usize>.make()
+  let firstEdges = List<Edge>.asSlice(&function.block(start).edges)
+  let mut ei = usize.ZERO
+  while ei < firstEdges.length {
+    let next = firstEdges[ei].block
+    if next == start { return true }
+    if next < count && !List<bool>.get(&visited, next) {
+      List<bool>.set(&mut visited, next, true)
+      run List<usize>.append(&mut stack, next)
+    }
+    ei = ei + usize.ONE
+  }
+  while let Option<usize>.Some {value: cur} = List<usize>.pop(&mut stack) {
+    let edges = List<Edge>.asSlice(&function.block(cur).edges)
+    ei = usize.ZERO
+    while ei < edges.length {
+      let next = edges[ei].block
+      if next == start { return true }
+      if next < count && !List<bool>.get(&visited, next) {
+        List<bool>.set(&mut visited, next, true)
+        run List<usize>.append(&mut stack, next)
+      }
+      ei = ei + usize.ONE
+    }
+  }
+  return false
+}
+
+fn isCallOperandNoCapture(function: &SsaFunction, instId: usize, opIdx: usize) -> bool {
+  let mask = function.callNoCaptureMask(instId)
+  if opIdx < 64 && u64.bitAnd(u64.shiftRight(mask, usize.toU64(opIdx)), 1) != 0 {
+    return true
+  }
+  return function.callArgAbi(instId, opIdx).sret
+}
+
+fn isCallOperandOutSlot(function: &SsaFunction, instId: usize, opIdx: usize) -> bool {
+  let mask = function.callOutSlotMask(instId)
+  if opIdx < 64 && u64.bitAnd(u64.shiftRight(mask, usize.toU64(opIdx)), 1) != 0 {
+    return true
+  }
+  return function.callArgAbi(instId, opIdx).sret
+}
+
+fn derivedSlotOf(derivedSlot: &[usize], value: u64) -> usize {
+  if value == none() { return usize.MAX }
+  let idx = u64.toUsize(value)
+  if idx >= derivedSlot.length { return usize.MAX }
+  return derivedSlot[idx]
+}
+
+fn containsUsize(list: &[usize], item: usize) -> bool {
+  let mut i = usize.ZERO
+  while i < list.length {
+    if list[i] == item { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn appendAccess(
+  blockAccesses: &mut List<List<SlotAccess>>,
+  ineligible: &[bool],
+  b: usize,
+  pos: usize,
+  slot: usize,
+  kind: u8,
+  lastSeenBlock: &mut [usize],
+  blockCountForSlot: &mut [usize],
+  minOrderBlock: &mut [usize],
+  domFirstPos: &mut [usize],
+  domFirstKind: &mut [u8],
+  firstPos: &mut [usize],
+  firstKind: &mut [u8],
+  lastPos: &mut [usize],
+  hasWholeDef: &mut [bool],
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  if slot >= ineligible.length || ineligible[slot] { return () }
+  if lastSeenBlock[slot] == usize.MAX {
+    minOrderBlock[slot] = b
+    domFirstPos[slot] = pos
+    domFirstKind[slot] = kind
+    firstPos[slot] = pos
+    firstKind[slot] = kind
+  }
+  if lastSeenBlock[slot] != b {
+    lastSeenBlock[slot] = b
+    blockCountForSlot[slot] = blockCountForSlot[slot] + usize.ONE
+  }
+  lastPos[slot] = pos
+  if kind == ACC_DEF { hasWholeDef[slot] = true }
+  let list = &mut List<List<SlotAccess>>.asMutSlice(&mut blockAccesses.*)[b]
+  return run List<SlotAccess>.append(&mut list.*, SlotAccess {pos: pos, slot: slot, kind: kind})
+}
+
+/// Computes SSA-native stack slot lifetimes (`Operation.SlotStart` and `Operation.SlotEnd`) for
+/// every eligible currently unmarked slot in `function`, using control flow from `graph`; answers
+/// whether any markers were inserted.
+///
+/// # Details
+///
+/// Slots that already carry any `SlotStart` or `SlotEnd` marker, zero-sized slots, and slots not
+/// addressed by a reachable `SlotAddress` are left untouched. Returns `false` immediately when
+/// `function` has no slots, uses `FrameAddress`, `DynamicSlot`, or `WasmGlobalGet { index: 0 }`,
+/// or contains a `returns_twice` call.
+pub effect fn insert(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let slotCount = function.slotCount()
+  let blockCount = function.blockCount()
+  if slotCount == usize.ZERO || blockCount == usize.ZERO || function.hasReturnsTwice() { return false }
+
+  let mut ineligible = run List<bool>.makeWithCapacity(slotCount)
+  let mut s = usize.ZERO
+  while s < slotCount {
+    run List<bool>.append(&mut ineligible, function.slot(s).size == 0)
+    s = s + usize.ONE
+  }
+
+  // Scan all blocks for existing lifetime markers (to preserve them) and frame-escaping ops.
+  let mut b = usize.ZERO
+  while b < blockCount {
+    let listed = List<usize>.asSlice(&function.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < listed.length {
+      let inst = function.instruction(listed[i])
+      if !inst.removed {
+        match inst.operation {
+          Operation.FrameAddress => { return false }
+          Operation.DynamicSlot {..} => { return false }
+          Operation.WasmGlobalGet {index} => { if index == usize.ZERO { return false } }
+          Operation.SlotStart {slot} => {
+            if slot < slotCount { List<bool>.set(&mut ineligible, slot, true) }
+          }
+          Operation.SlotEnd {slot} => {
+            if slot < slotCount { List<bool>.set(&mut ineligible, slot, true) }
+          }
+          _ => {}
+        }
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+
+  // Track slot-derived pointer values and constant byte offsets in RPO.
+  let valueCount = function.valueCount()
+  let mut derivedSlot = run List<usize>.makeWithCapacity(valueCount)
+  let mut derivedOffset = run List<u64>.makeWithCapacity(valueCount)
+  let mut derivedKnown = run List<bool>.makeWithCapacity(valueCount)
+  run List<usize>.appendRepeated(&mut derivedSlot, usize.MAX, valueCount)
+  run List<u64>.appendRepeated(&mut derivedOffset, 0, valueCount)
+  run List<bool>.appendRepeated(&mut derivedKnown, false, valueCount)
+
+  let mut hasSlotAddr = run List<bool>.makeWithCapacity(slotCount)
+  run List<bool>.appendRepeated(&mut hasSlotAddr, false, slotCount)
+
+  let maxAddr = masked(u64.MAX, function.addressBits)
+  let rpo = graph.reversePostorder()
+  let mut ri = usize.ZERO
+  while ri < rpo.length {
+    let blkIdx = rpo[ri]
+    let listed = List<usize>.asSlice(&function.block(blkIdx).instructions)
+    let mut i = usize.ZERO
+    while i < listed.length {
+      let id = listed[i]
+      let inst = function.instruction(id)
+      if !inst.removed && inst.result != none() {
+        let res = u64.toUsize(inst.result)
+        match inst.operation {
+          Operation.SlotAddress {slot} => {
+            if slot < slotCount {
+              List<usize>.set(&mut derivedSlot, res, slot)
+              List<u64>.set(&mut derivedOffset, res, 0)
+              List<bool>.set(&mut derivedKnown, res, true)
+              List<bool>.set(&mut hasSlotAddr, slot, true)
+            }
+          }
+          Operation.Offset {offset} => {
+            let base = function.operandsOf(id)[usize.ZERO]
+            let from = derivedSlotOf(List<usize>.asSlice(&derivedSlot), base)
+            if from != usize.MAX {
+              List<usize>.set(&mut derivedSlot, res, from)
+              let baseIdx = u64.toUsize(base)
+              if List<bool>.get(&derivedKnown, baseIdx) {
+                let baseOff = List<u64>.get(&derivedOffset, baseIdx)
+                let moved = u64.wrappingAdd(baseOff, offset)
+                if offset <= maxAddr && moved >= baseOff && moved <= maxAddr {
+                  List<u64>.set(&mut derivedOffset, res, moved)
+                  List<bool>.set(&mut derivedKnown, res, true)
+                }
+              }
+            }
+          }
+          Operation.Index => {
+            let base = function.operandsOf(id)[usize.ZERO]
+            let from = derivedSlotOf(List<usize>.asSlice(&derivedSlot), base)
+            if from != usize.MAX {
+              List<usize>.set(&mut derivedSlot, res, from)
+            }
+          }
+          _ => {}
+        }
+      }
+      i = i + usize.ONE
+    }
+    ri = ri + usize.ONE
+  }
+
+  let mut anyCandidate = false
+  s = usize.ZERO
+  while s < slotCount {
+    if !List<bool>.get(&hasSlotAddr, s) {
+      List<bool>.set(&mut ineligible, s, true)
+    } else if !List<bool>.get(&ineligible, s) {
+      anyCandidate = true
+    }
+    s = s + usize.ONE
+  }
+  if !anyCandidate { return false }
+
+  // Walk reachable blocks in RPO to detect escapes and record memory accesses.
+  let mut blockAccesses = run List<List<SlotAccess>>.makeWithCapacity(blockCount)
+  b = usize.ZERO
+  while b < blockCount {
+    run List<List<SlotAccess>>.append(&mut blockAccesses, List<SlotAccess>.make())
+    b = b + usize.ONE
+  }
+
+  let mut lastSeenBlock = run List<usize>.makeWithCapacity(slotCount)
+  let mut blockCountForSlot = run List<usize>.makeWithCapacity(slotCount)
+  let mut minOrderBlock = run List<usize>.makeWithCapacity(slotCount)
+  let mut domFirstPos = run List<usize>.makeWithCapacity(slotCount)
+  let mut domFirstKind = run List<u8>.makeWithCapacity(slotCount)
+  let mut firstPos = run List<usize>.makeWithCapacity(slotCount)
+  let mut firstKind = run List<u8>.makeWithCapacity(slotCount)
+  let mut lastPos = run List<usize>.makeWithCapacity(slotCount)
+  let mut hasWholeDef = run List<bool>.makeWithCapacity(slotCount)
+  run List<usize>.appendRepeated(&mut lastSeenBlock, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut blockCountForSlot, usize.ZERO, slotCount)
+  run List<usize>.appendRepeated(&mut minOrderBlock, usize.MAX, slotCount)
+  run List<usize>.appendRepeated(&mut domFirstPos, usize.MAX, slotCount)
+  run List<u8>.appendRepeated(&mut domFirstKind, ACC_READ, slotCount)
+  run List<usize>.appendRepeated(&mut firstPos, usize.MAX, slotCount)
+  run List<u8>.appendRepeated(&mut firstKind, ACC_READ, slotCount)
+  run List<usize>.appendRepeated(&mut lastPos, usize.ZERO, slotCount)
+  run List<bool>.appendRepeated(&mut hasWholeDef, false, slotCount)
+
+  let derivedSlotSlice = List<usize>.asSlice(&derivedSlot)
+  let derivedOffsetSlice = List<u64>.asSlice(&derivedOffset)
+  let derivedKnownSlice = List<bool>.asSlice(&derivedKnown)
+
+  ri = usize.ZERO
+  while ri < rpo.length {
+    let blkIdx = rpo[ri]
+    let blk = function.block(blkIdx)
+    let listed = List<usize>.asSlice(&blk.instructions)
+    let mut pos = usize.ZERO
+    while pos < listed.length {
+      let id = listed[pos]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        let ops = function.operandsOf(id)
+        match inst.operation {
+          Operation.SlotAddress {..} => {}
+          Operation.SlotStart {..} => {}
+          Operation.SlotEnd {..} => {}
+          Operation.Offset {..} => {}
+          Operation.Index => {
+            if ops.length >= 2 {
+              let idxSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ONE])
+              if idxSlot != usize.MAX { List<bool>.set(&mut ineligible, idxSlot, true) }
+            }
+          }
+          Operation.Load {..} => {
+            if ops.length >= usize.ONE {
+              let loadSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ZERO])
+              if loadSlot != usize.MAX {
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, loadSlot, ACC_READ,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              }
+            }
+          }
+          Operation.Store {offset, ..} => {
+            if ops.length >= 2 {
+              let valSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ZERO])
+              if valSlot != usize.MAX { List<bool>.set(&mut ineligible, valSlot, true) }
+              let addrSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ONE])
+              if addrSlot != usize.MAX {
+                let addrIdx = u64.toUsize(ops[usize.ONE])
+                let sz = usize.toU64(function.kindOf(ops[usize.ZERO]).storeSize())
+                let mut kind = ACC_PARTIAL_WRITE
+                if derivedKnownSlice[addrIdx] {
+                  let baseOff = derivedOffsetSlice[addrIdx]
+                  let eff = u64.wrappingAdd(baseOff, offset)
+                  if offset <= maxAddr && eff >= baseOff && eff <= maxAddr && eff == 0 && sz > 0 && sz == function.slot(addrSlot).size {
+                    kind = ACC_DEF
+                  }
+                }
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, addrSlot, kind,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              }
+            }
+          }
+          Operation.CopyBytes {size, ..} => {
+            if ops.length >= 2 {
+              let dstSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ZERO])
+              let srcSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ONE])
+              if dstSlot != usize.MAX && dstSlot == srcSlot {
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, dstSlot, ACC_READ,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              } else {
+                if dstSlot != usize.MAX {
+                  let dstIdx = u64.toUsize(ops[usize.ZERO])
+                  let mut kind = ACC_PARTIAL_WRITE
+                  if derivedKnownSlice[dstIdx] && derivedOffsetSlice[dstIdx] == 0 && size > 0 && size == function.slot(dstSlot).size {
+                    kind = ACC_DEF
+                  }
+                  run appendAccess(
+                    &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                    blkIdx, pos, dstSlot, kind,
+                    List<usize>.asMutSlice(&mut lastSeenBlock),
+                    List<usize>.asMutSlice(&mut blockCountForSlot),
+                    List<usize>.asMutSlice(&mut minOrderBlock),
+                    List<usize>.asMutSlice(&mut domFirstPos),
+                    List<u8>.asMutSlice(&mut domFirstKind),
+                    List<usize>.asMutSlice(&mut firstPos),
+                    List<u8>.asMutSlice(&mut firstKind),
+                    List<usize>.asMutSlice(&mut lastPos),
+                    List<bool>.asMutSlice(&mut hasWholeDef),
+                  )
+                }
+                if srcSlot != usize.MAX {
+                  run appendAccess(
+                    &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                    blkIdx, pos, srcSlot, ACC_READ,
+                    List<usize>.asMutSlice(&mut lastSeenBlock),
+                    List<usize>.asMutSlice(&mut blockCountForSlot),
+                    List<usize>.asMutSlice(&mut minOrderBlock),
+                    List<usize>.asMutSlice(&mut domFirstPos),
+                    List<u8>.asMutSlice(&mut domFirstKind),
+                    List<usize>.asMutSlice(&mut firstPos),
+                    List<u8>.asMutSlice(&mut firstKind),
+                    List<usize>.asMutSlice(&mut lastPos),
+                    List<bool>.asMutSlice(&mut hasWholeDef),
+                  )
+                }
+              }
+            }
+          }
+          Operation.CopyCounted => {
+            if ops.length >= 3 {
+              let cntSlot = derivedSlotOf(derivedSlotSlice, ops[2])
+              if cntSlot != usize.MAX { List<bool>.set(&mut ineligible, cntSlot, true) }
+            }
+            if ops.length >= 2 {
+              let dstSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ZERO])
+              let srcSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ONE])
+              if dstSlot != usize.MAX {
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, dstSlot, ACC_READ,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              }
+              if srcSlot != usize.MAX && srcSlot != dstSlot {
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, srcSlot, ACC_READ,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              }
+            }
+          }
+          Operation.Fill {size, ..} => {
+            if ops.length >= usize.ONE {
+              let fillSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ZERO])
+              if fillSlot != usize.MAX {
+                let fillIdx = u64.toUsize(ops[usize.ZERO])
+                let mut kind = ACC_PARTIAL_WRITE
+                if derivedKnownSlice[fillIdx] && derivedOffsetSlice[fillIdx] == 0 && size > 0 && size == function.slot(fillSlot).size {
+                  kind = ACC_DEF
+                }
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, fillSlot, kind,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              }
+            }
+          }
+          Operation.FillCounted => {
+            if ops.length >= 2 {
+              let byteSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ONE])
+              if byteSlot != usize.MAX { List<bool>.set(&mut ineligible, byteSlot, true) }
+            }
+            if ops.length >= 3 {
+              let cntSlot = derivedSlotOf(derivedSlotSlice, ops[2])
+              if cntSlot != usize.MAX { List<bool>.set(&mut ineligible, cntSlot, true) }
+            }
+            if ops.length >= usize.ONE {
+              let fillSlot = derivedSlotOf(derivedSlotSlice, ops[usize.ZERO])
+              if fillSlot != usize.MAX {
+                run appendAccess(
+                  &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                  blkIdx, pos, fillSlot, ACC_READ,
+                  List<usize>.asMutSlice(&mut lastSeenBlock),
+                  List<usize>.asMutSlice(&mut blockCountForSlot),
+                  List<usize>.asMutSlice(&mut minOrderBlock),
+                  List<usize>.asMutSlice(&mut domFirstPos),
+                  List<u8>.asMutSlice(&mut domFirstKind),
+                  List<usize>.asMutSlice(&mut firstPos),
+                  List<u8>.asMutSlice(&mut firstKind),
+                  List<usize>.asMutSlice(&mut lastPos),
+                  List<bool>.asMutSlice(&mut hasWholeDef),
+                )
+              }
+            }
+          }
+          Operation.Call {returnsTwice, ..} => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let cs = derivedSlotOf(derivedSlotSlice, ops[oi])
+              if cs != usize.MAX {
+                if returnsTwice || !isCallOperandNoCapture(&function.*, id, oi) {
+                  List<bool>.set(&mut ineligible, cs, true)
+                }
+              }
+              oi = oi + usize.ONE
+            }
+            oi = usize.ZERO
+            while oi < ops.length {
+              let cs = derivedSlotOf(derivedSlotSlice, ops[oi])
+              if cs != usize.MAX && !List<bool>.get(&ineligible, cs) {
+                // Only examine the first occurrence of slot `cs` in `ops` to deduplicate per instruction.
+                let mut seenBefore = false
+                let mut prev = usize.ZERO
+                while prev < oi {
+                  if derivedSlotOf(derivedSlotSlice, ops[prev]) == cs { seenBefore = true break }
+                  prev = prev + usize.ONE
+                }
+                if !seenBefore {
+                  let mut seenAfter = false
+                  let mut next = oi + usize.ONE
+                  while next < ops.length {
+                    if derivedSlotOf(derivedSlotSlice, ops[next]) == cs { seenAfter = true break }
+                    next = next + usize.ONE
+                  }
+                  let opValIdx = u64.toUsize(ops[oi])
+                  let isOut = !seenAfter
+                    && isCallOperandOutSlot(&function.*, id, oi)
+                    && derivedKnownSlice[opValIdx]
+                    && derivedOffsetSlice[opValIdx] == 0
+                  let kind = if isOut { ACC_DEF } else { ACC_READ }
+                  run appendAccess(
+                    &mut blockAccesses, List<bool>.asSlice(&ineligible),
+                    blkIdx, pos, cs, kind,
+                    List<usize>.asMutSlice(&mut lastSeenBlock),
+                    List<usize>.asMutSlice(&mut blockCountForSlot),
+                    List<usize>.asMutSlice(&mut minOrderBlock),
+                    List<usize>.asMutSlice(&mut domFirstPos),
+                    List<u8>.asMutSlice(&mut domFirstKind),
+                    List<usize>.asMutSlice(&mut firstPos),
+                    List<u8>.asMutSlice(&mut firstKind),
+                    List<usize>.asMutSlice(&mut lastPos),
+                    List<bool>.asMutSlice(&mut hasWholeDef),
+                  )
+                }
+              }
+              oi = oi + usize.ONE
+            }
+          }
+          _ => {
+            let mut oi = usize.ZERO
+            while oi < ops.length {
+              let escSlot = derivedSlotOf(derivedSlotSlice, ops[oi])
+              if escSlot != usize.MAX { List<bool>.set(&mut ineligible, escSlot, true) }
+              oi = oi + usize.ONE
+            }
+          }
+        }
+      }
+      pos = pos + usize.ONE
+    }
+
+    // Any slot-derived pointer escaping through a block exit or edge argument disqualifies that slot.
+    let exitVals = [blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue]
+    let mut ei = usize.ZERO
+    while ei < 4 {
+      let escSlot = derivedSlotOf(derivedSlotSlice, exitVals[ei])
+      if escSlot != usize.MAX { List<bool>.set(&mut ineligible, escSlot, true) }
+      ei = ei + usize.ONE
+    }
+    let edges = List<Edge>.asSlice(&blk.edges)
+    let mut edgeIdx = usize.ZERO
+    while edgeIdx < edges.length {
+      let eArgs = List<u64>.asSlice(&edges[edgeIdx].arguments)
+      let mut ai = usize.ZERO
+      while ai < eArgs.length {
+        let escSlot = derivedSlotOf(derivedSlotSlice, eArgs[ai])
+        if escSlot != usize.MAX { List<bool>.set(&mut ineligible, escSlot, true) }
+        ai = ai + usize.ONE
+      }
+      edgeIdx = edgeIdx + usize.ONE
+    }
+    ri = ri + usize.ONE
+  }
+
+  // Classify eligible slots into single-block vs multi-block liveness candidates.
+  let words = (slotCount + 63) / 64
+  let mut singleMask = run List<u64>.makeWithCapacity(words)
+  let mut multiMask = run List<u64>.makeWithCapacity(words)
+  let mut checkDomMask = run List<u64>.makeWithCapacity(words)
+  run List<u64>.appendRepeated(&mut singleMask, 0, words)
+  run List<u64>.appendRepeated(&mut multiMask, 0, words)
+  run List<u64>.appendRepeated(&mut checkDomMask, 0, words)
+
+  let mut partialDomBlock = run List<usize>.makeWithCapacity(slotCount)
+  run List<usize>.appendRepeated(&mut partialDomBlock, usize.MAX, slotCount)
+
+  s = usize.ZERO
+  while s < slotCount {
+    let bCount = List<usize>.get(&blockCountForSlot, s)
+    if !List<bool>.get(&ineligible, s) && bCount > usize.ZERO {
+      if bCount == usize.ONE {
+        let sb = List<usize>.get(&minOrderBlock, s)
+        let fk = List<u8>.get(&firstKind, s)
+        if fk == ACC_DEF {
+          setBit(List<u64>.asMutSlice(&mut singleMask), s)
+        } else if fk == ACC_PARTIAL_WRITE && !(run inCycle(&function.*, graph, sb)) {
+          setBit(List<u64>.asMutSlice(&mut singleMask), s)
+        }
+      } else if List<bool>.get(&hasWholeDef, s) {
+        setBit(List<u64>.asMutSlice(&mut multiMask), s)
+      } else if function.slot(s).size > 112 && List<u8>.get(&domFirstKind, s) == ACC_PARTIAL_WRITE {
+        let b0 = List<usize>.get(&minOrderBlock, s)
+        if !(run inCycle(&function.*, graph, b0)) {
+          setBit(List<u64>.asMutSlice(&mut checkDomMask), s)
+        }
+      }
+    }
+    s = s + usize.ONE
+  }
+
+  // Verify dominance for large partial-init multi-block candidates and promote their dominating first write.
+  if anyBitSet(List<u64>.asSlice(&checkDomMask)) {
+    let mut domOk = run List<bool>.makeWithCapacity(slotCount)
+    s = usize.ZERO
+    while s < slotCount {
+      run List<bool>.append(&mut domOk, isBitSet(List<u64>.asSlice(&checkDomMask), s))
+      s = s + usize.ONE
+    }
+    ri = usize.ZERO
+    while ri < rpo.length {
+      let blkIdx = rpo[ri]
+      let accs = List<SlotAccess>.asSlice(&List<List<SlotAccess>>.asSlice(&blockAccesses)[blkIdx])
+      let mut ai = usize.ZERO
+      while ai < accs.length {
+        let slot = accs[ai].slot
+        if List<bool>.get(&domOk, slot) && !graph.dominates(List<usize>.get(&minOrderBlock, slot), blkIdx) {
+          List<bool>.set(&mut domOk, slot, false)
+        }
+        ai = ai + usize.ONE
+      }
+      ri = ri + usize.ONE
+    }
+    s = usize.ZERO
+    while s < slotCount {
+      if List<bool>.get(&domOk, s) {
+        let b0 = List<usize>.get(&minOrderBlock, s)
+        let p0 = List<usize>.get(&domFirstPos, s)
+        let bAccs = List<SlotAccess>.asMutSlice(&mut List<List<SlotAccess>>.asMutSlice(&mut blockAccesses)[b0])
+        let mut ai = usize.ZERO
+        while ai < bAccs.length {
+          if bAccs[ai].pos == p0 && bAccs[ai].slot == s {
+            bAccs[ai].kind = ACC_DEF
+            break
+          }
+          ai = ai + usize.ONE
+        }
+        List<usize>.set(&mut partialDomBlock, s, b0)
+        setBit(List<u64>.asMutSlice(&mut multiMask), s)
+      }
+      s = s + usize.ONE
+    }
+  }
+
+  let hasSingle = anyBitSet(List<u64>.asSlice(&singleMask))
+  let mut hasMulti = anyBitSet(List<u64>.asSlice(&multiMask))
+  if !hasSingle && !hasMulti { return false }
+
+  let mut liveIn = run List<u64>.makeWithCapacity(if hasMulti { blockCount * words } else { usize.ZERO })
+  if hasMulti {
+    run List<u64>.appendRepeated(&mut liveIn, 0, blockCount * words)
+    let mut liveOut = run List<u64>.makeWithCapacity(words)
+    let mut current = run List<u64>.makeWithCapacity(words)
+    run List<u64>.appendRepeated(&mut liveOut, 0, words)
+    run List<u64>.appendRepeated(&mut current, 0, words)
+
+    let multiSlice = List<u64>.asSlice(&multiMask)
+    let mut changed = true
+    while changed {
+      changed = false
+      let mut pi = rpo.length
+      while pi > usize.ZERO {
+        pi = pi - usize.ONE
+        let blkIdx = rpo[pi]
+        let outMut = List<u64>.asMutSlice(&mut liveOut)
+        let mut w = usize.ZERO
+        while w < words {
+          outMut[w] = 0
+          w = w + usize.ONE
+        }
+        let edges = List<Edge>.asSlice(&function.block(blkIdx).edges)
+        let liveSlice = List<u64>.asSlice(&liveIn)
+        let mut ei = usize.ZERO
+        while ei < edges.length {
+          let succ = edges[ei].block
+          w = usize.ZERO
+          while w < words {
+            outMut[w] = u64.bitOr(outMut[w], liveSlice[succ * words + w])
+            w = w + usize.ONE
+          }
+          ei = ei + usize.ONE
+        }
+        let curMut = List<u64>.asMutSlice(&mut current)
+        w = usize.ZERO
+        while w < words {
+          curMut[w] = outMut[w]
+          w = w + usize.ONE
+        }
+        let accs = List<SlotAccess>.asSlice(&List<List<SlotAccess>>.asSlice(&blockAccesses)[blkIdx])
+        let mut ai = accs.length
+        while ai > usize.ZERO {
+          ai = ai - usize.ONE
+          let acc = accs[ai]
+          if isBitSet(multiSlice, acc.slot) {
+            if acc.kind == ACC_DEF {
+              clearBit(List<u64>.asMutSlice(&mut current), acc.slot)
+            } else {
+              setBit(List<u64>.asMutSlice(&mut current), acc.slot)
+            }
+          }
+        }
+        let liveMut = List<u64>.asMutSlice(&mut liveIn)
+        let curSlice = List<u64>.asSlice(&current)
+        w = usize.ZERO
+        while w < words {
+          if liveMut[blkIdx * words + w] != curSlice[w] {
+            liveMut[blkIdx * words + w] = curSlice[w]
+            changed = true
+          }
+          w = w + usize.ONE
+        }
+      }
+    }
+
+    // Reject any multi-block slot live on entry to block 0 or live entering its dominating partial-init block.
+    s = usize.ZERO
+    while s < slotCount {
+      if isBitSet(List<u64>.asSlice(&multiMask), s) {
+        let domB = List<usize>.get(&partialDomBlock, s)
+        if rowBitSet(List<u64>.asSlice(&liveIn), usize.ZERO, words, s)
+          || (domB != usize.MAX && rowBitSet(List<u64>.asSlice(&liveIn), domB, words, s)) {
+          clearBit(List<u64>.asMutSlice(&mut multiMask), s)
+        }
+      }
+      s = s + usize.ONE
+    }
+    hasMulti = anyBitSet(List<u64>.asSlice(&multiMask))
+  }
+
+  if !hasSingle && !hasMulti { return false }
+
+  // Plan marker insertions without mutating blocks yet.
+  let mut entryEnds = run List<List<usize>>.makeWithCapacity(blockCount)
+  let mut beforeStarts = run List<List<PendingMarker>>.makeWithCapacity(blockCount)
+  let mut afterEnds = run List<List<PendingMarker>>.makeWithCapacity(blockCount)
+  b = usize.ZERO
+  while b < blockCount {
+    run List<List<usize>>.append(&mut entryEnds, List<usize>.make())
+    run List<List<PendingMarker>>.append(&mut beforeStarts, List<PendingMarker>.make())
+    run List<List<PendingMarker>>.append(&mut afterEnds, List<PendingMarker>.make())
+    b = b + usize.ONE
+  }
+
+  let singleSlice = List<u64>.asSlice(&singleMask)
+  let multiSlice = List<u64>.asSlice(&multiMask)
+  let mut current = run List<u64>.makeWithCapacity(words)
+  run List<u64>.appendRepeated(&mut current, 0, words)
+
+  ri = usize.ZERO
+  while ri < rpo.length {
+    let blkIdx = rpo[ri]
+    let curMut = List<u64>.asMutSlice(&mut current)
+    let mut w = usize.ZERO
+    while w < words {
+      curMut[w] = 0
+      w = w + usize.ONE
+    }
+    if hasMulti {
+      let edges = List<Edge>.asSlice(&function.block(blkIdx).edges)
+      let liveSlice = List<u64>.asSlice(&liveIn)
+      let mut ei = usize.ZERO
+      while ei < edges.length {
+        let succ = edges[ei].block
+        w = usize.ZERO
+        while w < words {
+          curMut[w] = u64.bitOr(curMut[w], u64.bitAnd(liveSlice[succ * words + w], multiSlice[w]))
+          w = w + usize.ONE
+        }
+        ei = ei + usize.ONE
+      }
+      // Emit SlotEnd(s) at the start of any successor where `s` was live leaving `blkIdx` and dies in `succ`.
+      ei = usize.ZERO
+      while ei < edges.length {
+        let succ = edges[ei].block
+        w = usize.ZERO
+        while w < words {
+          let died = u64.bitAnd(curMut[w], u64.bitNot(liveSlice[succ * words + w]))
+          if died != 0 {
+            let mut bit = usize.ZERO
+            while bit < 64 {
+              if u64.bitAnd(u64.shiftRight(died, usize.toU64(bit)), 1) != 0 {
+                let slot = w * 64 + bit
+                if slot < slotCount {
+                  let entryList = &mut List<List<usize>>.asMutSlice(&mut entryEnds)[succ]
+                  if !containsUsize(List<usize>.asSlice(&entryList.*), slot) {
+                    run List<usize>.append(&mut entryList.*, slot)
+                  }
+                }
+              }
+              bit = bit + usize.ONE
+            }
+          }
+          w = w + usize.ONE
+        }
+        ei = ei + usize.ONE
+      }
+    }
+
+    let accs = List<SlotAccess>.asSlice(&List<List<SlotAccess>>.asSlice(&blockAccesses)[blkIdx])
+    let mut groupEnd = accs.length
+    while groupEnd > usize.ZERO {
+      let pos = accs[groupEnd - usize.ONE].pos
+      let mut groupStart = groupEnd - usize.ONE
+      while groupStart > usize.ZERO && accs[groupStart - usize.ONE].pos == pos {
+        groupStart = groupStart - usize.ONE
+      }
+      let mut k = groupStart
+      while k < groupEnd {
+        let acc = accs[k]
+        if isBitSet(singleSlice, acc.slot) {
+          if pos == List<usize>.get(&lastPos, acc.slot) {
+            run List<PendingMarker>.append(&mut List<List<PendingMarker>>.asMutSlice(&mut afterEnds)[blkIdx], PendingMarker {pos: pos, slot: acc.slot})
+          }
+          if pos == List<usize>.get(&firstPos, acc.slot) {
+            run List<PendingMarker>.append(&mut List<List<PendingMarker>>.asMutSlice(&mut beforeStarts)[blkIdx], PendingMarker {pos: pos, slot: acc.slot})
+          }
+        } else if hasMulti && isBitSet(multiSlice, acc.slot) {
+          if !isBitSet(List<u64>.asSlice(&current), acc.slot) {
+            run List<PendingMarker>.append(&mut List<List<PendingMarker>>.asMutSlice(&mut afterEnds)[blkIdx], PendingMarker {pos: pos, slot: acc.slot})
+          }
+          if acc.kind == ACC_DEF {
+            run List<PendingMarker>.append(&mut List<List<PendingMarker>>.asMutSlice(&mut beforeStarts)[blkIdx], PendingMarker {pos: pos, slot: acc.slot})
+          }
+        }
+        k = k + usize.ONE
+      }
+      if hasMulti {
+        k = groupStart
+        while k < groupEnd {
+          let acc = accs[k]
+          if isBitSet(multiSlice, acc.slot) {
+            if acc.kind == ACC_DEF {
+              clearBit(List<u64>.asMutSlice(&mut current), acc.slot)
+            } else {
+              setBit(List<u64>.asMutSlice(&mut current), acc.slot)
+            }
+          }
+          k = k + usize.ONE
+        }
+      }
+      groupEnd = groupStart
+    }
+    ri = ri + usize.ONE
+  }
+
+  // Materialize markers in reverse position order within each block so earlier positions never shift.
+  let mut insertedAny = false
+  ri = usize.ZERO
+  while ri < rpo.length {
+    let blkIdx = rpo[ri]
+    let starts = List<PendingMarker>.asSlice(&List<List<PendingMarker>>.asSlice(&beforeStarts)[blkIdx])
+    let ends = List<PendingMarker>.asSlice(&List<List<PendingMarker>>.asSlice(&afterEnds)[blkIdx])
+    let entries = List<usize>.asSlice(&List<List<usize>>.asSlice(&entryEnds)[blkIdx])
+    if starts.length > usize.ZERO || ends.length > usize.ZERO || entries.length > usize.ZERO {
+      let mut origPlaces = List<u64>.make()
+      let listed = List<usize>.asSlice(&function.block(blkIdx).instructions)
+      run List<u64>.reserveExact(&mut origPlaces, listed.length)
+      let mut li = usize.ZERO
+      while li < listed.length {
+        run List<u64>.append(&mut origPlaces, function.instruction(listed[li]).place)
+        li = li + usize.ONE
+      }
+      let placesSlice = List<u64>.asSlice(&origPlaces)
+      let startPlace = function.block(blkIdx).startPlace
+
+      let mut si = usize.ZERO
+      let mut ei = usize.ZERO
+      let mut pos = listed.length
+      while pos > usize.ZERO {
+        pos = pos - usize.ONE
+        let place = placesSlice[pos]
+        while ei < ends.length && ends[ei].pos == pos {
+          drop run function.insertInstruction(blkIdx, pos + usize.ONE, Operation.SlotEnd {slot: ends[ei].slot}, Kind.unit(), &[], place)
+          insertedAny = true
+          ei = ei + usize.ONE
+        }
+        while si < starts.length && starts[si].pos == pos {
+          drop run function.insertInstruction(blkIdx, pos, Operation.SlotStart {slot: starts[si].slot}, Kind.unit(), &[], place)
+          insertedAny = true
+          si = si + usize.ONE
+        }
+      }
+      let mut en = usize.ZERO
+      while en < entries.length {
+        drop run function.insertInstruction(blkIdx, usize.ZERO, Operation.SlotEnd {slot: entries[en]}, Kind.unit(), &[], startPlace)
+        insertedAny = true
+        en = en + usize.ONE
+      }
+    }
+    ri = ri + usize.ONE
+  }
+
+  return insertedAny
+}
+
+/// Removes all existing `Operation.SlotStart` and `Operation.SlotEnd` markers in `function`,
+/// sweeps removed instructions if any were removed, and recomputes lifetimes via [`insert`].
+pub effect fn refresh(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut toRemove = List<usize>.make()
+  let mut b = usize.ZERO
+  while b < function.blockCount() {
+    let listed = List<usize>.asSlice(&function.block(b).instructions)
+    let mut i = usize.ZERO
+    while i < listed.length {
+      let id = listed[i]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.SlotStart {..} => { run List<usize>.append(&mut toRemove, id) }
+          Operation.SlotEnd {..} => { run List<usize>.append(&mut toRemove, id) }
+          _ => {}
+        }
+      }
+      i = i + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  let dead = List<usize>.asSlice(&toRemove)
+  if dead.length > usize.ZERO {
+    let mut di = usize.ZERO
+    while di < dead.length {
+      function.remove(dead[di])
+      di = di + usize.ONE
+    }
+    function.sweep()
+  }
+  return run insert(&mut function.*, graph)
+}
