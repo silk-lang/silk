@@ -78,6 +78,19 @@ pub fn scratchVecMask() -> u8 { return AArch64Encode.v30() }
 /// Returns emitter scratch NEON register `v31` for vector temporaries and reduction staging; never assigned as an SSA value home.
 pub fn scratchVecTmp() -> u8 { return AArch64Encode.v31() }
 
+/// Per-instruction NEON `v8xi8`/`v8xi16` widening/MLA/rounding fusion descriptor.
+/// `kind`: `1` `uaddl.8h`, `2` `uaddw.8h`, `3` `mla.8h`, `4` `umlal.8h` (`aux` = `1 << shift`),
+/// `5` `rshrn.8b` (`aux` = `shift`), `6` `shrn.8b` (`aux` = `shift`).
+pub struct VecFuse {
+  pub kind: u8,
+  pub aux: u8,
+  pub op0: u64,
+  pub op1: u64,
+  pub op2: u64,
+}
+
+impl Copy for VecFuse {}
+
 /// Def-use fused addressing mode attached to a scalar `Load` or `Store` instruction.
 pub struct MemFuse {
   /// False for constant-offset `[base, #offset]`; true for register-offset `[base, idx, ext #scaled]`.
@@ -255,6 +268,12 @@ pub struct FramePlan {
   /// Per-instruction widening-multiply mode for integer `instFmaMul`: `0` normal `madd`/`msub`,
   /// `1`/`2` `mOps[0]` skipped `SExt`/`ZExt` (`smaddl`/`umaddl`), `3`/`4` `mOps[1]` skipped `SExt`/`ZExt`.
   pub instMulExtMode: List<u8>,
+  /// Per-instruction twin float `Select` index sharing the same `fcmp` NZCV flags (`usize.MAX` if none).
+  pub instTwinSel: List<usize>,
+  /// Per-instruction index into `vecFuses` (empty when function has no vectors), or `usize.MAX`.
+  pub instVecFuse: List<usize>,
+  /// NEON `v8xi8`/`v8xi16` widening/MLA/rounding fusion descriptors referenced by `instVecFuse`.
+  pub vecFuses: List<VecFuse>,
   /// Per-instruction post-index byte increment (`-256..255`, `0` = none) for `Load`/`Store`.
   pub instPostIdxOff: List<i64>,
   /// Early-return shrink-wrapped pure leaf block (`usize.MAX` when disabled).
@@ -681,6 +700,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
   let mut instFmaMul = run List<usize>.makeWithCapacity(instCount)
   let mut instFmaNegMode = run List<u8>.makeWithCapacity(instCount)
   let mut instMulExtMode = run List<u8>.makeWithCapacity(instCount)
+  let mut instTwinSel = run List<usize>.makeWithCapacity(instCount)
   let mut instPostIdxOff = run List<i64>.makeWithCapacity(instCount)
   let mut iiInit = usize.ZERO
   while iiInit < instCount {
@@ -698,10 +718,13 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     run List<usize>.append(&mut instFmaMul, usize.MAX)
     run List<u8>.append(&mut instFmaNegMode, 0)
     run List<u8>.append(&mut instMulExtMode, 0)
+    run List<usize>.append(&mut instTwinSel, usize.MAX)
     run List<i64>.append(&mut instPostIdxOff, 0)
     iiInit = iiInit + usize.ONE
   }
   let mut memFuses = List<MemFuse>.make()
+  let mut instVecFuse = List<usize>.make()
+  let mut vecFuses = List<VecFuse>.make()
   let mut blockFusedNot = run List<usize>.makeWithCapacity(blockCount)
   let mut blockFusedCmp = run List<usize>.makeWithCapacity(blockCount)
   let mut blockFusedBitTest = run List<usize>.makeWithCapacity(blockCount)
@@ -723,6 +746,8 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
   let mut hasDynamicSlot = false
   let mut hasInlineAsm = false
   let mut hasAnyCallOrHelper = false
+  let mut hasOffOrIdx = false
+  let mut hasVectorInst = false
   let hasReturnsTwice = function.hasReturnsTwice()
   let mut returnsTwicePoints = List<usize>.make()
   let mut reservedCalleeMask: u64 = 0
@@ -787,6 +812,17 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
           }
         }
         let ops = function.operandsOf(insts[i])
+        if inst.kind.isVector() { hasVectorInst = true }
+        if !hasVectorInst && ops.length > usize.ZERO && ops[0] != none() && function.value(ops[0]).kind.isVector() {
+          hasVectorInst = true
+        }
+        if !hasOffOrIdx {
+          match inst.operation {
+            Operation.Offset {..} => { hasOffOrIdx = true }
+            Operation.Index => { hasOffOrIdx = true }
+            _ => {}
+          }
+        }
         // `AArch64Emit` lowers uniform-constant NEON shifts/rotates with immediate encodings and
         // never reads the splatted vector operand `ops[1]`, so skip recording a use for it.
         let skipConstShiftOp1 = ops.length >= 2 && isVec128(inst.kind) && inst.kind.isInteger() && match inst.operation {
@@ -1229,7 +1265,25 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     &mut instFmaMul,
     &mut instFmaNegMode,
     &mut instMulExtMode,
+    &mut instTwinSel,
   )
+  if hasVectorInst {
+    run analyzeNeonFusions(
+      function,
+      orderSlice,
+      bStart,
+      List<usize>.asSlice(&valUses),
+      List<usize>.asSlice(&instBlock),
+      List<usize>.asSlice(&instPos),
+      &mut valIv,
+      &mut valNoReg,
+      &mut valNoVec,
+      &mut valFused,
+      &mut instFusedSkip,
+      &mut instVecFuse,
+      &mut vecFuses,
+    )
+  }
 
   // Finalize colorable slot intervals: marked (`SlotStart`/`SlotEnd`) non-escaping slots whose
   // actual uses lie within `[start, end]` participate in interval coloring.
@@ -1262,39 +1316,43 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     run extendValuesByLiveness(function, orderSlice, bStart, bExit, &mut valIv, loops)
   }
 
-  // Fold multi-use `Offset(base, off1)` / `Index(base, const64)` whose every use across all
-  // reachable blocks is an in-range `Load`/`Store` address (`19_aes_ctr` eliminates 16× address
-  // spills and frees callee-saved GPRs!).
-  run foldMultiUseOffsets(
-    function,
-    orderSlice,
-    List<usize>.asSlice(&valSlotIdx),
-    List<usize>.asSlice(&instPairLoadPartner),
-    &mut valIv,
-    &mut valUses,
-    &mut valWeights,
-    &mut valNoReg,
-    &mut valNoVec,
-    &mut valFused,
-    &mut instFusedSkip,
-    &mut instMemFuse,
-    &mut memFuses,
-  )
-  run foldMultiUseRegOff(
-    function,
-    orderSlice,
-    List<usize>.asSlice(&valSlotIdx),
-    List<usize>.asSlice(&instPairLoadPartner),
-    &mut valIv,
-    &mut valUses,
-    &mut valWeights,
-    &mut valNoReg,
-    &mut valNoVec,
-    &mut valFused,
-    &mut instFusedSkip,
-    &mut instMemFuse,
-    &mut memFuses,
-  )
+  // Fold multi-use `Offset(base, off1)` / `Index(base, const64)` and multi-use `Index(base, idx)`
+  // + shared `Shl`/`SExt`/`ZExt` only when the function actually has `Offset`/`Index`/`MemFuse` ops.
+  if hasOffOrIdx {
+    run foldMultiUseOffsets(
+      function,
+      orderSlice,
+      List<usize>.asSlice(&valSlotIdx),
+      List<usize>.asSlice(&instPairLoadPartner),
+      &mut valIv,
+      &mut valUses,
+      &mut valWeights,
+      &mut valNoReg,
+      &mut valNoVec,
+      &mut valFused,
+      &mut instFusedSkip,
+      &mut instMemFuse,
+      &mut memFuses,
+    )
+  }
+  if hasOffOrIdx || List<MemFuse>.length(&memFuses) > usize.ZERO {
+    run foldMultiUseRegOff(
+      function,
+      orderSlice,
+      List<usize>.asSlice(&valSlotIdx),
+      List<usize>.asSlice(&instPairLoadPartner),
+      &mut slotAddrWeight,
+      &mut valIv,
+      &mut valUses,
+      &mut valWeights,
+      &mut valNoReg,
+      &mut valNoVec,
+      &mut valFused,
+      &mut instFusedSkip,
+      &mut instMemFuse,
+      &mut memFuses,
+    )
+  }
 
   // Zero-cost `zextAlias`: when `r = Cast.ZExt(src)` widens an already-64-bit-zero-extended
   // scalar integer producer (`Load(8/16/32)`, `AtomicLoad(8/16/32)`, `Compare`, `ZExt`, `Reduce`),
@@ -1322,9 +1380,11 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
   )
   let zextAliasMut = List<usize>.asMutSlice(&mut zextAlias)
 
-  // Record defPeer hints for single-result ALU/FMA ops whose operand's last use is this instruction.
+  // Record defPeer hints for single-result ALU/FMA/VecFuse ops whose operand's last use is this instruction.
   let valIvForHints = List<Interval>.asSlice(&valIv)
   let instSkipForHints = List<u8>.asSlice(&instFusedSkip)
+  let instVfForHints = List<usize>.asSlice(&instVecFuse)
+  let vfForHints = List<VecFuse>.asSlice(&vecFuses)
   let defPeerMut = List<usize>.asMutSlice(&mut defPeer)
   rpoIdx = usize.ZERO
   while rpoIdx < orderSlice.length {
@@ -1339,32 +1399,37 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
       if !inst.removed && instSkipForHints[insts[ii]] == 0 && inst.result != none() && inst.resultCount() == usize.ONE {
         let rIdx = u64.toUsize(inst.result)
         let ops = function.operandsOf(insts[ii])
-        let preferOp: u64 = match inst.operation {
-          Operation.FusedMultiplyAdd => if ops.length >= 3 { ops[2] } else { none() }
-          Operation.Binary {..} => if ops.length >= 2 {
-            if !function.isConstant(ops[0]) && u64.toUsize(ops[0]) < valueCount && valIvForHints[u64.toUsize(ops[0])].end == pt {
-              ops[0]
-            } else if !function.isConstant(ops[1]) && u64.toUsize(ops[1]) < valueCount && valIvForHints[u64.toUsize(ops[1])].end == pt {
-              ops[1]
-            } else {
-              none()
-            }
-          } else { none() }
-          Operation.Offset {..} => if ops.length >= 1 { ops[0] } else { none() }
-          Operation.Cast {..} => if ops.length >= 1 && !inst.kind.isFloat() && !inst.kind.isVector() && inst.kind.bits <= 64 {
-            let sk = function.value(ops[0]).kind
-            if !sk.isFloat() && !sk.isVector() && sk.bits <= 64 { ops[0] } else { none() }
-          } else { none() }
-          Operation.Select => if ops.length >= 3 {
-            if !function.isConstant(ops[1]) && u64.toUsize(ops[1]) < valueCount && valIvForHints[u64.toUsize(ops[1])].end == pt {
-              ops[1]
-            } else if !function.isConstant(ops[2]) && u64.toUsize(ops[2]) < valueCount && valIvForHints[u64.toUsize(ops[2])].end == pt {
-              ops[2]
-            } else {
-              none()
-            }
-          } else { none() }
-          _ => none()
+        let preferOp: u64 = if insts[ii] < instVfForHints.length && instVfForHints[insts[ii]] != usize.MAX {
+          let vf = vfForHints[instVfForHints[insts[ii]]]
+          if vf.kind >= 2 { vf.op0 } else { none() }
+        } else {
+          match inst.operation {
+            Operation.FusedMultiplyAdd => if ops.length >= 3 { ops[2] } else { none() }
+            Operation.Binary {..} => if ops.length >= 2 {
+              if !function.isConstant(ops[0]) && u64.toUsize(ops[0]) < valueCount && valIvForHints[u64.toUsize(ops[0])].end == pt {
+                ops[0]
+              } else if !function.isConstant(ops[1]) && u64.toUsize(ops[1]) < valueCount && valIvForHints[u64.toUsize(ops[1])].end == pt {
+                ops[1]
+              } else {
+                none()
+              }
+            } else { none() }
+            Operation.Offset {..} => if ops.length >= 1 { ops[0] } else { none() }
+            Operation.Cast {..} => if ops.length >= 1 && !inst.kind.isFloat() && !inst.kind.isVector() && inst.kind.bits <= 64 {
+              let sk = function.value(ops[0]).kind
+              if !sk.isFloat() && !sk.isVector() && sk.bits <= 64 { ops[0] } else { none() }
+            } else { none() }
+            Operation.Select => if ops.length >= 3 {
+              if !function.isConstant(ops[1]) && u64.toUsize(ops[1]) < valueCount && valIvForHints[u64.toUsize(ops[1])].end == pt {
+                ops[1]
+              } else if !function.isConstant(ops[2]) && u64.toUsize(ops[2]) < valueCount && valIvForHints[u64.toUsize(ops[2])].end == pt {
+                ops[2]
+              } else {
+                none()
+              }
+            } else { none() }
+            _ => none()
+          }
         }
         if preferOp != none() && !function.isConstant(preferOp) {
           let oIdx = u64.toUsize(preferOp)
@@ -2323,7 +2388,9 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     let iv = valIvSlice[idx]
     let kind = function.value(usize.toU64(idx)).kind
     let isScalarFloat = kind.isFloat() && !kind.isVector()
-    let allowTouchFp = isScalarFloat
+    let defProdVf = function.producerOf(usize.toU64(idx))
+    let isVecFuseTouch = defProdVf < instVfForHints.length && instVfForHints[defProdVf] != usize.MAX
+    let allowTouchFp = isScalarFloat || isVecFuseTouch
     let mut assigned = false
     let noFpClob = !hasPointInRange(clobFpSlice, iv.start, iv.end)
     let isResultDefFp = function.value(usize.toU64(idx)).definition == Definition.Result
@@ -2529,8 +2596,8 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
             slot = slot + usize.ONE
           }
         }
-        // Only spend a callee-saved `d8..d15` on multi-instruction non-`fmovImm8`/non-zero FP constants.
-        if hReg == regNone() && !isCheapImm {
+        // Spend a callee-saved `d8..d15` on multi-instruction FP constants OR depth>=2 hot `fmovImm8` (`-14.0`).
+        if hReg == regNone() && (!isCheapImm || (rawBits != 0 && fpWSlice[cv] >= 64)) {
           let mut slot = usize.ZERO
           while slot < 8 {
             let reg = calleeFpRegs[slot]
@@ -2583,6 +2650,7 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     List<usize>.asSlice(&instFmaMul),
     List<u8>.asSlice(&instFmaNegMode),
     List<u8>.asSlice(&instMulExtMode),
+    List<usize>.asSlice(&instTwinSel),
     List<usize>.asSlice(&instMemFuse),
     List<MemFuse>.asSlice(&memFuses),
     List<usize>.asSlice(&instPairLoadPartner),
@@ -2947,6 +3015,9 @@ pub effect fn plan(function: &SsaFunction) -> FramePlan ! OutOfMemoryError ? &mu
     instFmaMul: move instFmaMul,
     instFmaNegMode: move instFmaNegMode,
     instMulExtMode: move instMulExtMode,
+    instTwinSel: move instTwinSel,
+    instVecFuse: move instVecFuse,
+    vecFuses: move vecFuses,
     instPostIdxOff: move instPostIdxOff,
     shrinkLeafBlock: shrinkLeafBlock,
     shrinkSlowBlock: shrinkSlowBlock,
@@ -4116,6 +4187,40 @@ effect fn foldMultiUseOffsets(
   let skipMut = List<u8>.asMutSlice(&mut instFusedSkip.*)
   let mFuseMut = List<usize>.asMutSlice(&mut instMemFuse.*)
 
+  // Zero-allocation pre-check: skip allocating 5 `valueCount` arrays unless a multi-use Offset/Index exists.
+  let mut hasAnyMultiCand = false
+  let mut preRpo = usize.ZERO
+  while preRpo < orderSlice.length && !hasAnyMultiCand {
+    let pInsts = List<usize>.asSlice(&function.block(orderSlice[preRpo]).instructions)
+    let mut pi = usize.ZERO
+    while pi < pInsts.length {
+      let pidx = pInsts[pi]
+      if pidx < instCount && skipMut[pidx] == 0 {
+        let pinst = function.instruction(pidx)
+        if !pinst.removed && pinst.result != none() {
+          let pa = u64.toUsize(pinst.result)
+          if pa < valueCount && fusedMut[pa] == 0 && slotIdxRo[pa] == usize.MAX && usesMut[pa] >= 2 {
+            let isOffOrConstIdx = match pinst.operation {
+              Operation.Offset {..} => true
+              Operation.Index => {
+                let pops = function.operandsOf(pidx)
+                pops.length >= 2 && function.isBits(pops[1])
+              }
+              _ => false
+            }
+            if isOffOrConstIdx {
+              hasAnyMultiCand = true
+              break
+            }
+          }
+        }
+      }
+      pi = pi + usize.ONE
+    }
+    preRpo = preRpo + usize.ONE
+  }
+  if !hasAnyMultiCand { return () }
+
   let mut candOk = run List<u8>.makeWithCapacity(valueCount)
   let mut candBase = run List<u64>.makeWithCapacity(valueCount)
   let mut candOff = run List<u64>.makeWithCapacity(valueCount)
@@ -4430,6 +4535,7 @@ effect fn foldMultiUseRegOff(
   orderSlice: &[usize],
   slotIdxRo: &[usize],
   pairPartnerRo: &[usize],
+  slotAddrWeight: &mut List<u64>,
   valIv: &mut List<Interval>,
   valUses: &mut List<usize>,
   valWeights: &mut List<u64>,
@@ -4442,6 +4548,7 @@ effect fn foldMultiUseRegOff(
 ) -> () ! OutOfMemoryError ? &mut Allocator {
   let valueCount = List<usize>.length(&valUses.*)
   let instCount = List<u8>.length(&instFusedSkip.*)
+  let slotAddrW = List<u64>.asMutSlice(&mut slotAddrWeight.*)
   let ivMut = List<Interval>.asMutSlice(&mut valIv.*)
   let usesMut = List<usize>.asMutSlice(&mut valUses.*)
   let weightsMut = List<u64>.asMutSlice(&mut valWeights.*)
@@ -4450,6 +4557,44 @@ effect fn foldMultiUseRegOff(
   let fusedMut = List<u8>.asMutSlice(&mut valFused.*)
   let skipMut = List<u8>.asMutSlice(&mut instFusedSkip.*)
   let mFuseMut = List<usize>.asMutSlice(&mut instMemFuse.*)
+
+  // Zero-allocation pre-check: skip allocating 6 `valueCount` arrays unless a multi-use `Index`
+  // or a register-offset `MemFuse` actually exists.
+  let mut hasWork = false
+  let mfCheck = List<MemFuse>.asSlice(&memFuses.*)
+  let mut mci = usize.ZERO
+  while mci < mfCheck.length {
+    if mfCheck[mci].isRegOff && (!mfCheck[mci].scaled || mfCheck[mci].ext == 0) {
+      hasWork = true
+      break
+    }
+    mci = mci + usize.ONE
+  }
+  if !hasWork {
+    let mut preRpo = usize.ZERO
+    while preRpo < orderSlice.length && !hasWork {
+      let pInsts = List<usize>.asSlice(&function.block(orderSlice[preRpo]).instructions)
+      let mut pi = usize.ZERO
+      while pi < pInsts.length {
+        let pidx = pInsts[pi]
+        if pidx < instCount && skipMut[pidx] == 0 {
+          let pinst = function.instruction(pidx)
+          if !pinst.removed && pinst.result != none() {
+            if let Operation.Index = pinst.operation {
+              let pa = u64.toUsize(pinst.result)
+              if pa < valueCount && fusedMut[pa] == 0 && slotIdxRo[pa] == usize.MAX && usesMut[pa] >= 2 {
+                hasWork = true
+                break
+              }
+            }
+          }
+        }
+        pi = pi + usize.ONE
+      }
+      preRpo = preRpo + usize.ONE
+    }
+  }
+  if !hasWork { return () }
 
   // Phase A: fold multi-use `a = Index(base, idx)` whose every reachable use is an un-fused
   // `Load`/`Store` address with `offset == 0` and standard scalar/`v8xi8` width (RMW `arr[i]`!).
@@ -4498,9 +4643,10 @@ effect fn foldMultiUseRegOff(
                 let bIdx = u64.toUsize(bVal)
                 let iIdx = u64.toUsize(iVal)
                 let ik = function.value(iVal).kind
-                if bIdx < valueCount && iIdx < valueCount
+                let baseSlotOk = bIdx < valueCount && (slotIdxRo[bIdx] == usize.MAX || (bIdx < slotAddrW.length && slotAddrW[bIdx] >= 8))
+                if baseSlotOk && iIdx < valueCount
                   && fusedMut[bIdx] == 0 && fusedMut[iIdx] == 0
-                  && slotIdxRo[bIdx] == usize.MAX && slotIdxRo[iIdx] == usize.MAX
+                  && slotIdxRo[iIdx] == usize.MAX
                   && !ik.isVector() && !ik.isFloat() && (ik.bits == 32 || ik.bits == 64)
                   && ivMut[bIdx].start <= ivMut[bIdx].end && ivMut[iIdx].start <= ivMut[iIdx].end
                   && ivMut[aIdx].start <= ivMut[aIdx].end {
@@ -4640,6 +4786,9 @@ effect fn foldMultiUseRegOff(
           if ivMut[vi].end > ivMut[bIdx].end { ivMut[bIdx].end = ivMut[vi].end }
           weightsMut[bIdx] = weightsMut[bIdx] + weightsMut[vi]
           usesMut[bIdx] = usesMut[bIdx] + usesMut[vi]
+          if slotIdxRo[bIdx] != usize.MAX && bIdx < slotAddrW.length {
+            slotAddrW[bIdx] = slotAddrW[bIdx] + weightsMut[vi]
+          }
           if ivMut[vi].start < ivMut[iIdx].start { ivMut[iIdx].start = ivMut[vi].start }
           if ivMut[vi].end > ivMut[iIdx].end { ivMut[iIdx].end = ivMut[vi].end }
           weightsMut[iIdx] = weightsMut[iIdx] + weightsMut[vi]
@@ -4960,6 +5109,355 @@ effect fn foldMultiUseRegOff(
   }
 }
 
+fn matchVecConstOrSplat16(function: &SsaFunction, val: u64) -> u64 {
+  if val == none() { return u64.MAX }
+  let u = uniformVecConst(function, val)
+  if u != u64.MAX { return u }
+  let prod = function.producerOf(val)
+  if prod == usize.MAX { return u64.MAX }
+  let inst = function.instruction(prod)
+  if !inst.removed {
+    if let Operation.Splat {..} = inst.operation {
+      let ops = function.operandsOf(prod)
+      if ops.length >= usize.ONE && function.isBits(ops[0]) {
+        return function.constantOf(ops[0]).low & 0xFFFF
+      }
+    }
+  }
+  return u64.MAX
+}
+
+fn matchSingleUseZext8To16(
+  function: &SsaFunction,
+  b: usize,
+  k: usize,
+  cp: &[usize],
+  valUses: &[usize],
+  instBlock: &[usize],
+  instPos: &[usize],
+  skipMut: &[u8],
+  val: u64,
+) -> usize {
+  if val == none() || function.isConstant(val) { return usize.MAX }
+  let vU = u64.toUsize(val)
+  if vU >= valUses.length || valUses[vU] != usize.ONE { return usize.MAX }
+  let prod = function.producerOf(val)
+  if prod >= instBlock.length || instBlock[prod] != b || skipMut[prod] != 0 { return usize.MAX }
+  let pPos = instPos[prod]
+  if pPos >= k || cp[k] != cp[pPos + usize.ONE] { return usize.MAX }
+  let inst = function.instruction(prod)
+  if inst.removed { return usize.MAX }
+  if let Operation.Cast {operation: Cast.ZExt} = inst.operation {
+    let ops = function.operandsOf(prod)
+    if ops.length >= usize.ONE && ops[0] != none()
+      && isVec8x8(function.value(ops[0]).kind)
+      && isVec128(inst.kind) && inst.kind.isInteger() && inst.kind.bits == 16 {
+      return prod
+    }
+  }
+  return usize.MAX
+}
+
+effect fn analyzeNeonFusions(
+  function: &SsaFunction,
+  orderSlice: &[usize],
+  bStart: &[usize],
+  valUses: &[usize],
+  instBlock: &[usize],
+  instPos: &[usize],
+  valIv: &mut List<Interval>,
+  valNoReg: &mut List<u8>,
+  valNoVec: &mut List<u8>,
+  valFused: &mut List<u8>,
+  instFusedSkip: &mut List<u8>,
+  instVecFuse: &mut List<usize>,
+  vecFuses: &mut List<VecFuse>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let instCount = instBlock.length
+  let valueCount = valUses.length
+  let mut hasInit = false
+  let mut callPref = List<usize>.make()
+  let mut rpoIdx = usize.ZERO
+  while rpoIdx < orderSlice.length {
+    let b = orderSlice[rpoIdx]
+    let blk = function.block(b)
+    let entryPt = bStart[b]
+    let insts = List<usize>.asSlice(&blk.instructions)
+    callPref = run List<usize>.makeWithCapacity(insts.length + usize.ONE)
+    run List<usize>.append(&mut callPref, usize.ZERO)
+    let mut bCnt = usize.ZERO
+    let mut k = usize.ZERO
+    while k < insts.length {
+      let inst = function.instruction(insts[k])
+      if !inst.removed && instMayCallHelper(function, insts[k]) { bCnt = bCnt + usize.ONE }
+      run List<usize>.append(&mut callPref, bCnt)
+      k = k + usize.ONE
+    }
+    let cp = List<usize>.asSlice(&callPref)
+
+    // Pass 1: `Trunc(LShr(Add(x, splat(1<<(k-1))), k))` -> `rshrn.8b`, `Trunc(LShr(x, k))` -> `shrn.8b`.
+    let skipMut1 = List<u8>.asMutSlice(&mut instFusedSkip.*)
+    k = usize.ZERO
+    while k < insts.length {
+      let tIdx = insts[k]
+      if tIdx < instCount && skipMut1[tIdx] == 0 {
+        let tInst = function.instruction(tIdx)
+        if !tInst.removed && isVec8x8(tInst.kind) {
+          if let Operation.Cast {operation: Cast.Trunc} = tInst.operation {
+            let tOps = function.operandsOf(tIdx)
+            if tOps.length >= usize.ONE && tOps[0] != none() {
+              let shrVal = tOps[0]
+              let sU = u64.toUsize(shrVal)
+              let sk = function.value(shrVal).kind
+              if isVec128(sk) && sk.isInteger() && sk.bits == 16 && sU < valueCount && valUses[sU] == usize.ONE {
+                let sProd = function.producerOf(shrVal)
+                if sProd < instCount && instBlock[sProd] == b && skipMut1[sProd] == 0 {
+                  let sPos = instPos[sProd]
+                  if sPos < k && cp[k] == cp[sPos + usize.ONE] {
+                    let sInst = function.instruction(sProd)
+                    if let Operation.Binary {operation: Binary.LShr} = sInst.operation {
+                      let sOps = function.operandsOf(sProd)
+                      if sOps.length >= 2 {
+                        let shAmt = uniformVecConst(function, sOps[1])
+                        if shAmt >= 1 && shAmt <= 8 {
+                          let fPt = entryPt + k
+                          let wantRound = u64.shiftLeft(1, shAmt - 1)
+                          let mut fusedKind: u8 = 6
+                          let mut finalSrc = sOps[0]
+                          let mut roundAddProd = usize.MAX
+                          let mut roundAddVal = none()
+                          let aU = u64.toUsize(sOps[0])
+                          if sOps[0] != none() && aU < valueCount && valUses[aU] == usize.ONE {
+                            let aProd = function.producerOf(sOps[0])
+                            if aProd < instCount && instBlock[aProd] == b && skipMut1[aProd] == 0 {
+                              let aPos = instPos[aProd]
+                              if aPos < sPos && cp[k] == cp[aPos + usize.ONE] {
+                                let aInst = function.instruction(aProd)
+                                if let Operation.Binary {operation: Binary.Add} = aInst.operation {
+                                  let aOps = function.operandsOf(aProd)
+                                  if aOps.length >= 2 {
+                                    if matchVecConstOrSplat16(function, aOps[1]) == wantRound {
+                                      fusedKind = 5
+                                      finalSrc = aOps[0]
+                                      roundAddProd = aProd
+                                      roundAddVal = sOps[0]
+                                    } else if matchVecConstOrSplat16(function, aOps[0]) == wantRound {
+                                      fusedKind = 5
+                                      finalSrc = aOps[1]
+                                      roundAddProd = aProd
+                                      roundAddVal = sOps[0]
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                          if finalSrc != none() && !isThreadLocalConst(function, finalSrc) {
+                            if !hasInit {
+                              instVecFuse.* = run List<usize>.makeWithCapacity(instCount)
+                              let mut zi = usize.ZERO
+                              while zi < instCount {
+                                run List<usize>.append(&mut instVecFuse.*, usize.MAX)
+                                zi = zi + usize.ONE
+                              }
+                              hasInit = true
+                            }
+                            let vfMut = List<usize>.asMutSlice(&mut instVecFuse.*)
+                            let vfIdx = List<VecFuse>.length(&vecFuses.*)
+                            run List<VecFuse>.append(&mut vecFuses.*, VecFuse {
+                              kind: fusedKind,
+                              aux: u64.wrappingToU8(shAmt),
+                              op0: finalSrc,
+                              op1: none(),
+                              op2: none(),
+                            })
+                            vfMut[tIdx] = vfIdx
+                            skipMut1[sProd] = 1
+                            markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, shrVal)
+                            if roundAddProd != usize.MAX {
+                              skipMut1[roundAddProd] = 1
+                              markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, roundAddVal)
+                            }
+                            extendValEnd(&mut valIv.*, finalSrc, fPt)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      k = k + usize.ONE
+    }
+
+    // Pass 2: `Binary.Add` on `v8xi16` -> `umlal.8h`, `mla.8h`, `uaddl.8h`, `uaddw.8h`.
+    k = usize.ZERO
+    while k < insts.length {
+      let aIdx = insts[k]
+      let skipRo = List<u8>.asSlice(&instFusedSkip.*)
+      if aIdx < instCount && skipRo[aIdx] == 0 {
+        let aInst = function.instruction(aIdx)
+        if !aInst.removed && isVec128(aInst.kind) && aInst.kind.isInteger() && aInst.kind.bits == 16 {
+          if let Operation.Binary {operation: Binary.Add} = aInst.operation {
+            let aOps = function.operandsOf(aIdx)
+            if aOps.length >= 2 && aOps[0] != none() && aOps[1] != none() {
+              let fPt = entryPt + k
+              let mut matched = false
+              let mut vfKind: u8 = 0
+              let mut vfAux: u8 = 0
+              let mut vfOp0 = none()
+              let mut vfOp1 = none()
+              let mut vfOp2 = none()
+              let mut skip1 = usize.MAX
+              let mut skip1Val = none()
+              let mut skip2 = usize.MAX
+              let mut skip2Val = none()
+
+              // 2a. `Add(acc, Shl(ZExt(v8xi8), k))` (`1 <= k <= 7`) -> `umlal.8h acc, b, #(1<<k)`.
+              let mut side = usize.ZERO
+              while side < 2 && !matched {
+                let shVal = aOps[side]
+                let accVal = aOps[usize.ONE - side]
+                let shU = u64.toUsize(shVal)
+                if shVal != accVal && shU < valueCount && valUses[shU] == usize.ONE {
+                  let shProd = function.producerOf(shVal)
+                  if shProd < instCount && instBlock[shProd] == b && skipRo[shProd] == 0 {
+                    let shPos = instPos[shProd]
+                    if shPos < k && cp[k] == cp[shPos + usize.ONE] {
+                      let shInst = function.instruction(shProd)
+                      if let Operation.Binary {operation: Binary.Shl} = shInst.operation {
+                        let shOps = function.operandsOf(shProd)
+                        if shOps.length >= 2 {
+                          let shAmt = uniformVecConst(function, shOps[1])
+                          if shAmt >= 1 && shAmt <= 7 {
+                            let zProd = matchSingleUseZext8To16(function, b, shPos, cp, valUses, instBlock, instPos, skipRo, shOps[0])
+                            if zProd != usize.MAX {
+                              let byteVal = function.operandsOf(zProd)[0]
+                              vfKind = 4
+                              vfAux = u64.wrappingToU8(u64.shiftLeft(1, shAmt))
+                              vfOp0 = accVal
+                              vfOp1 = byteVal
+                              skip1 = shProd
+                              skip1Val = shVal
+                              skip2 = zProd
+                              skip2Val = shOps[0]
+                              matched = true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                side = side + usize.ONE
+              }
+
+              // 2b. `Add(acc, Mul(x, y))` on `v8xi16` -> `mla.8h acc, x, y`.
+              side = usize.ZERO
+              while side < 2 && !matched {
+                let mVal = aOps[side]
+                let accVal = aOps[usize.ONE - side]
+                let mU = u64.toUsize(mVal)
+                if mVal != accVal && mU < valueCount && valUses[mU] == usize.ONE {
+                  let mProd = function.producerOf(mVal)
+                  if mProd < instCount && instBlock[mProd] == b && skipRo[mProd] == 0 {
+                    let mPos = instPos[mProd]
+                    if mPos < k && cp[k] == cp[mPos + usize.ONE] {
+                      let mInst = function.instruction(mProd)
+                      if let Operation.Binary {operation: Binary.Mul} = mInst.operation {
+                        let mOps = function.operandsOf(mProd)
+                        if mOps.length >= 2 && !isThreadLocalConst(function, mOps[0]) && !isThreadLocalConst(function, mOps[1]) {
+                          vfKind = 3
+                          vfOp0 = accVal
+                          vfOp1 = mOps[0]
+                          vfOp2 = mOps[1]
+                          skip1 = mProd
+                          skip1Val = mVal
+                          matched = true
+                        }
+                      }
+                    }
+                  }
+                }
+                side = side + usize.ONE
+              }
+
+              // 2c. `Add(ZExt(b0), ZExt(b1))` -> `uaddl.8h` or `Add(acc, ZExt(b))` -> `uaddw.8h`.
+              if !matched {
+                let z0 = matchSingleUseZext8To16(function, b, k, cp, valUses, instBlock, instPos, skipRo, aOps[0])
+                let z1 = matchSingleUseZext8To16(function, b, k, cp, valUses, instBlock, instPos, skipRo, aOps[1])
+                if z0 != usize.MAX && z1 != usize.MAX && z0 != z1 {
+                  vfKind = 1
+                  vfOp0 = function.operandsOf(z0)[0]
+                  vfOp1 = function.operandsOf(z1)[0]
+                  skip1 = z0
+                  skip1Val = aOps[0]
+                  skip2 = z1
+                  skip2Val = aOps[1]
+                  matched = true
+                } else if z0 != usize.MAX {
+                  vfKind = 2
+                  vfOp0 = aOps[1]
+                  vfOp1 = function.operandsOf(z0)[0]
+                  skip1 = z0
+                  skip1Val = aOps[0]
+                  matched = true
+                } else if z1 != usize.MAX {
+                  vfKind = 2
+                  vfOp0 = aOps[0]
+                  vfOp1 = function.operandsOf(z1)[0]
+                  skip1 = z1
+                  skip1Val = aOps[1]
+                  matched = true
+                }
+              }
+
+              if matched {
+                if !hasInit {
+                  instVecFuse.* = run List<usize>.makeWithCapacity(instCount)
+                  let mut zi = usize.ZERO
+                  while zi < instCount {
+                    run List<usize>.append(&mut instVecFuse.*, usize.MAX)
+                    zi = zi + usize.ONE
+                  }
+                  hasInit = true
+                }
+                let vfMut = List<usize>.asMutSlice(&mut instVecFuse.*)
+                let vfIdx = List<VecFuse>.length(&vecFuses.*)
+                run List<VecFuse>.append(&mut vecFuses.*, VecFuse {
+                  kind: vfKind,
+                  aux: vfAux,
+                  op0: vfOp0,
+                  op1: vfOp1,
+                  op2: vfOp2,
+                })
+                vfMut[aIdx] = vfIdx
+                let skipW = List<u8>.asMutSlice(&mut instFusedSkip.*)
+                if skip1 != usize.MAX {
+                  skipW[skip1] = 1
+                  markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, skip1Val)
+                }
+                if skip2 != usize.MAX {
+                  skipW[skip2] = 1
+                  markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, skip2Val)
+                }
+                extendValEnd(&mut valIv.*, vfOp0, fPt)
+                extendValEnd(&mut valIv.*, vfOp1, fPt)
+                if vfOp2 != none() { extendValEnd(&mut valIv.*, vfOp2, fPt) }
+              }
+            }
+          }
+        }
+      }
+      k = k + usize.ONE
+    }
+    rpoIdx = rpoIdx + usize.ONE
+  }
+}
+
 fn analyzeZextAliases(
   function: &SsaFunction,
   orderSlice: &[usize],
@@ -5163,6 +5661,7 @@ effect fn analyzeDefUseFusions(
   instFmaMul: &mut List<usize>,
   instFmaNegMode: &mut List<u8>,
   instMulExtMode: &mut List<u8>,
+  instTwinSel: &mut List<usize>,
 ) -> () ! OutOfMemoryError ? &mut Allocator {
   let valueCount = valUses.length
   let instCount = instBlock.length
@@ -5183,6 +5682,7 @@ effect fn analyzeDefUseFusions(
   let fmaMulMut = List<usize>.asMutSlice(&mut instFmaMul.*)
   let fmaNegMut = List<u8>.asMutSlice(&mut instFmaNegMode.*)
   let mulExtMut = List<u8>.asMutSlice(&mut instMulExtMode.*)
+  let twinSelMut = List<usize>.asMutSlice(&mut instTwinSel.*)
 
   let mut callPref = List<usize>.make()
   let mut flagLive = List<u8>.make()
@@ -5271,6 +5771,8 @@ effect fn analyzeDefUseFusions(
           }
         }
       }
+      let mut fccmpCand = none()
+      let mut fccmpInvert = false
       if foundCmp != usize.MAX {
         let cmpInst = function.instruction(foundCmp)
         let pred = match cmpInst.operation {
@@ -5329,12 +5831,20 @@ effect fn analyzeDefUseFusions(
                   }
                 }
               }
+              if fBtMut[b] == usize.MAX {
+                fccmpCand = tested
+                fccmpInvert = pred == Predicate.Eq
+              }
             }
           }
         }
       } else if cmpIdxU < valueCount && valUses[cmpIdxU] == usize.ONE {
-        // 1b. Conjunctive/disjunctive float `Compare` pair -> `fcmp; fccmp; b.cond` (`20_raytrace_bvh`!).
-        let combProd = function.producerOf(condVal)
+        fccmpCand = condVal
+      }
+      if fccmpCand != none() {
+        // 1b. Conjunctive/disjunctive float `Compare` pair (`i1`/`i32`/`i64` `Select`/`And`/`Or`,
+        //     with optional `Compare(Eq/Ne, sel, 0)` and `ZExt` wrappers) -> `fcmp; fccmp; b.cond`!
+        let combProd = function.producerOf(fccmpCand)
         if combProd < instCount && instBlock[combProd] == b && skipMut[combProd] == 0 {
           let combPos = instPos[combProd]
           if cp[insts.length] == cp[combPos + usize.ONE] {
@@ -5343,14 +5853,15 @@ effect fn analyzeDefUseFusions(
             let mut fcMode: u8 = 0
             let mut c1Val = none()
             let mut c2Val = none()
-            if !combInst.kind.isVector() && combInst.kind.bits == 1 {
+            if !combInst.kind.isVector() && !combInst.kind.isFloat()
+              && (combInst.kind.bits == 1 || combInst.kind.bits == 32 || combInst.kind.bits == 64) {
               if let Operation.Select = combInst.operation {
                 if combOps.length >= 3 {
-                  if function.isBits(combOps[2]) && (function.constantOf(combOps[2]).low & 1) == 0 {
+                  if function.isBits(combOps[2]) && maskBitsFrame(function.constantOf(combOps[2]).low, combInst.kind.bits) == 0 {
                     fcMode = 1
                     c1Val = combOps[0]
                     c2Val = combOps[1]
-                  } else if function.isBits(combOps[1]) && (function.constantOf(combOps[1]).low & 1) == 1 {
+                  } else if function.isBits(combOps[1]) && maskBitsFrame(function.constantOf(combOps[1]).low, combInst.kind.bits) == 1 {
                     fcMode = 2
                     c1Val = combOps[0]
                     c2Val = combOps[2]
@@ -5361,6 +5872,41 @@ effect fn analyzeDefUseFusions(
                   fcMode = if bOp == Binary.And { 1 } else { 2 }
                   c1Val = combOps[0]
                   c2Val = combOps[1]
+                }
+              }
+            }
+            // Unwrap optional single-use same-block `Cast.ZExt(i1 -> i32/i64)` on `c1Val`/`c2Val`.
+            let mut z1Prod = usize.MAX
+            let mut z1Val = none()
+            let mut z2Prod = usize.MAX
+            let mut z2Val = none()
+            if fcMode != 0 && c1Val != none() && c2Val != none() {
+              let u1 = u64.toUsize(c1Val)
+              if u1 < valueCount && valUses[u1] == usize.ONE {
+                let zp = function.producerOf(c1Val)
+                if zp < instCount && instBlock[zp] == b && skipMut[zp] == 0 {
+                  if let Operation.Cast {operation: Cast.ZExt} = function.instruction(zp).operation {
+                    let zOps = function.operandsOf(zp)
+                    if zOps.length >= usize.ONE && function.value(zOps[0]).kind.bits == 1 {
+                      z1Prod = zp
+                      z1Val = c1Val
+                      c1Val = zOps[0]
+                    }
+                  }
+                }
+              }
+              let u2 = u64.toUsize(c2Val)
+              if u2 < valueCount && valUses[u2] == usize.ONE {
+                let zp = function.producerOf(c2Val)
+                if zp < instCount && instBlock[zp] == b && skipMut[zp] == 0 {
+                  if let Operation.Cast {operation: Cast.ZExt} = function.instruction(zp).operation {
+                    let zOps = function.operandsOf(zp)
+                    if zOps.length >= usize.ONE && function.value(zOps[0]).kind.bits == 1 {
+                      z2Prod = zp
+                      z2Val = c2Val
+                      c2Val = zOps[0]
+                    }
+                  }
                 }
               }
             }
@@ -5389,13 +5935,21 @@ effect fn analyzeDefUseFusions(
                           && isScalarCmpEligible(function, p1, o1[0]) && isScalarCmpEligible(function, p2, o2[0]) {
                           fCmpMut[b] = c1Prod
                           fCmp2Mut[b] = c2Prod
-                          fFccmpMut[b] = fcMode
+                          fFccmpMut[b] = if fccmpInvert { fcMode + 2 } else { fcMode }
                           skipMut[combProd] = 1
                           skipMut[c1Prod] = 1
                           skipMut[c2Prod] = 1
-                          markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, condVal)
+                          markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, fccmpCand)
                           markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, c1Val)
                           markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, c2Val)
+                          if z1Prod != usize.MAX {
+                            skipMut[z1Prod] = 1
+                            markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, z1Val)
+                          }
+                          if z2Prod != usize.MAX {
+                            skipMut[z2Prod] = 1
+                            markValFused(&mut valNoReg.*, &mut valNoVec.*, &mut valFused.*, z2Val)
+                          }
                           extendValEnd(&mut valIv.*, o1[0], exitPt)
                           extendValEnd(&mut valIv.*, o1[1], exitPt)
                           extendValEnd(&mut valIv.*, o2[0], exitPt)
@@ -5495,6 +6049,58 @@ effect fn analyzeDefUseFusions(
                   }
                 }
               }
+            }
+          }
+        }
+      }
+      k = k + usize.ONE
+    }
+
+    // 2b. Twin float `Select` hoisting (`min(a,b)` + `max(a,b)` sharing one `fcmp a, b` in `hit_aabb`!):
+    //     When `sel1` compares `(a, b)` and a nearby `sel2` in the same block compares the same `(a, b)`
+    //     (or `(b, a)`) selecting purely from `{a, b}`, hoist `sel2` right behind `sel1` to reuse NZCV.
+    k = usize.ZERO
+    while k < insts.length {
+      let s1Idx = insts[k]
+      if s1Idx < instCount && skipMut[s1Idx] == 0 && twinSelMut[s1Idx] == usize.MAX
+        && sCmpMut[s1Idx] != usize.MAX && sEmitMut[s1Idx] != 0 {
+        let s1Inst = function.instruction(s1Idx)
+        if !s1Inst.removed && !s1Inst.kind.isVector() && s1Inst.kind.isFloat() {
+          let c1Ops = function.operandsOf(sCmpMut[s1Idx])
+          if c1Ops.length >= 2 && function.value(c1Ops[0]).kind.isFloat()
+            && !function.isConstant(c1Ops[0]) && !function.isConstant(c1Ops[1]) && c1Ops[0] != c1Ops[1] {
+            let aVal = c1Ops[0]
+            let bVal = c1Ops[1]
+            let s1Pt = entryPt + k
+            let mut activeSeen = usize.ZERO
+            let mut j = k + usize.ONE
+            while j < insts.length && activeSeen < 8 {
+              let s2Idx = insts[j]
+              let s2Inst = function.instruction(s2Idx)
+              if !s2Inst.removed && skipMut[s2Idx] == 0 {
+                if cp[j] != cp[k + usize.ONE] { break }
+                if s2Idx < instCount && sCmpMut[s2Idx] != usize.MAX && sEmitMut[s2Idx] != 0
+                  && twinSelMut[s2Idx] == usize.MAX && !s2Inst.kind.isVector() && s2Inst.kind.isFloat()
+                  && s2Inst.result != none() {
+                  let c2Ops = function.operandsOf(sCmpMut[s2Idx])
+                  let s2Ops = function.operandsOf(s2Idx)
+                  if c2Ops.length >= 2 && s2Ops.length >= 3
+                    && ((c2Ops[0] == aVal && c2Ops[1] == bVal) || (c2Ops[0] == bVal && c2Ops[1] == aVal))
+                    && (s2Ops[1] == aVal || s2Ops[1] == bVal)
+                    && (s2Ops[2] == aVal || s2Ops[2] == bVal) {
+                    let r2U = u64.toUsize(s2Inst.result)
+                    if r2U < valueCount {
+                      let ivMutTwin = List<Interval>.asMutSlice(&mut valIv.*)
+                      if s1Pt < ivMutTwin[r2U].start { ivMutTwin[r2U].start = s1Pt }
+                      twinSelMut[s1Idx] = s2Idx
+                      skipMut[s2Idx] = 1
+                      break
+                    }
+                  }
+                }
+                activeSeen = activeSeen + usize.ONE
+              }
+              j = j + usize.ONE
             }
           }
         }
@@ -6025,7 +6631,7 @@ effect fn analyzeDefUseFusions(
                     let mPos = instPos[mProd]
                     if mPos < k && cp[k] == cp[mPos + usize.ONE] {
                       let mInst = function.instruction(mProd)
-                      if mInst.kind.equals(fInst.kind) {
+                      if !mInst.kind.isVector() && !mInst.kind.isFloat() && mInst.kind.bits == fInst.kind.bits {
                         if let Operation.Binary {operation: Binary.Mul} = mInst.operation {
                           let mOps = function.operandsOf(mProd)
                           if mOps.length >= 2 && !isThreadLocalConst(function, mOps[0]) && !isThreadLocalConst(function, mOps[1]) {
@@ -6278,6 +6884,7 @@ fn instUsesValueFused(
   instFmaMul: &[usize],
   instFmaNegMode: &[u8],
   instMulExtMode: &[u8],
+  instTwinSel: &[usize],
   instMemFuse: &[usize],
   memFuses: &[MemFuse],
   instPairLoadPartner: &[usize],
@@ -6305,6 +6912,14 @@ fn instUsesValueFused(
     }
   }
   if uIdx < selModSrc.length && selModSrc[uIdx] == target { return true }
+  if uIdx < instTwinSel.length && instTwinSel[uIdx] != usize.MAX {
+    let tOps = function.operandsOf(instTwinSel[uIdx])
+    oi = usize.ZERO
+    while oi < tOps.length {
+      if tOps[oi] == target { return true }
+      oi = oi + usize.ONE
+    }
+  }
   if uIdx < addFusedCmp.length && addFusedCmp[uIdx] != usize.MAX {
     if addFusedAcc[uIdx] == target { return true }
     let cOps = function.operandsOf(addFusedCmp[uIdx])
@@ -6368,6 +6983,7 @@ fn coalesceJumpEdgeArgs(
   instFmaMul: &[usize],
   instFmaNegMode: &[u8],
   instMulExtMode: &[u8],
+  instTwinSel: &[usize],
   instMemFuse: &[usize],
   memFuses: &[MemFuse],
   instPairLoadPartner: &[usize],
@@ -6454,6 +7070,7 @@ fn coalesceJumpEdgeArgs(
                                 instFmaMul,
                                 instFmaNegMode,
                                 instMulExtMode,
+                                instTwinSel,
                                 instMemFuse,
                                 memFuses,
                                 instPairLoadPartner,
