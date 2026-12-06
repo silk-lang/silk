@@ -30,6 +30,19 @@ import lang.DeclCache as DC {
 }
 import lang.Diag { DiagCode, Severity }
 import c.Embed { EmbedPool }
+import lang.Generics as Gen {
+  GenericRegistry,
+  GenericTemplate,
+  GenericTemplateKind,
+  MAX_MONO_DEPTH,
+  MONO_DECL_FLAG,
+  MonoFnEntry,
+  MonoTypeEntry,
+  TemplateAliasMember,
+  TemplateEnvBinding,
+  TemplateEnvKind,
+  TypeParamFrame,
+}
 import c.Ident as Ident { IdentTable }
 import c.Int128 { I128, U128 }
 import lang.Layout as Layout { FieldLayout, RecordLayout }
@@ -121,6 +134,7 @@ import lang.TypedTree as TT {
   Span,
   StmtExprNode,
   StmtExprNodeKind,
+  TryExprData,
   TypedDecl,
   TypedInit,
   TypedUnit,
@@ -205,6 +219,7 @@ pub struct DeclSession {
   pub velEnabled: bool,
   pub velModuleId: u32,
   pub velModulePath: Bytes,
+  pub generics: GenericRegistry,
 }
 
 impl DeclSession {
@@ -223,6 +238,7 @@ impl DeclSession {
       velEnabled: false,
       velModuleId: LOCAL_MODULE,
       velModulePath: Bytes.make(),
+      generics: GenericRegistry.make(),
     }
   }
 
@@ -390,6 +406,8 @@ pub struct Parser {
   noStructLit: bool,
   /// Enclosing function name identifier for `__func__` (`Ident.NONE` at file scope).
   pub funcNameIdent: u32,
+  /// Enclosing function return type for prefix `try` propagation (`TypeId.invalid()` at file scope, `S7`).
+  pub enclosingReturnTy: TypeId,
   /// Internal-linkage file-scope references observed while parsing a function body (§3.2).
   pub usedInternalNames: List<u32>,
   pub usedInternalDecls: List<u32>,
@@ -423,7 +441,26 @@ pub struct Parser {
   declConstexprVals: List<u32>,
   declFuncSpecsNames: List<u32>,
   declIsKrFunc: List<bool>,
+  /// Stack of active type-parameter substitution frames during generic template replay (`S6`).
+  pub typeParamFrames: List<TypeParamFrame>,
+  /// Per-frame type/generic-type binding identifiers from the active template's env (`S6`).
+  pub frameEnvTypeIdents: List<List<u32>>,
+  /// Per-frame module-alias binding identifiers + target module IDs from the active template (`S6`).
+  pub frameEnvAliasIdents: List<List<u32>>,
+  pub frameEnvAliasModIds: List<List<u32>>,
+  /// Dep module ID -> module path map for template env serialization (`S6`).
+  depModIds: List<u32>,
+  depModPaths: List<Bytes>,
+  /// Current recursion depth of generic type instantiation (`S6`).
+  pub monoDepth: u32,
 }
+
+struct MonoFnInstResult {
+  monoIdx: u32,
+  funcTy: TypeId,
+}
+
+impl Copy for MonoFnInstResult {}
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -693,7 +730,7 @@ fn recordsMatchSameScope(
 }
 
 fn isVelReservedKeywordName(sp: &[u8]) -> bool {
-  return Ty.isVelScalarTypeName(sp) || sameBytes(sp, b"fn") || sameBytes(sp, b"match")
+  return Ty.isVelScalarTypeName(sp) || sameBytes(sp, b"fn") || sameBytes(sp, b"match") || sameBytes(sp, b"try")
 }
 
 struct MatchArmBlockResult {
@@ -870,7 +907,18 @@ fn checkPublicTypeSoundness(
     }
     TypeKind.Tag => {
       let rec = arena.tagRecord(n.tag)
-      rec.isPublic || behindPointer
+      if !(rec.isPublic || behindPointer) {
+        return false
+      }
+      let gArgs = List<TypeId>.asSlice(&rec.genericArgTypes)
+      let mut gi = usize.ZERO
+      while gi < gArgs.length {
+        if !checkPublicTypeSoundness(arena, gArgs[gi], behindPointer, depth + 1) {
+          return false
+        }
+        gi = gi + usize.ONE
+      }
+      true
     }
   }
 }
@@ -1133,6 +1181,7 @@ impl Parser {
       velDeclIsPublic: false,
       noStructLit: false,
       funcNameIdent: body.funcName,
+      enclosingReturnTy: TypeId.invalid(),
       usedInternalNames: List<u32>.make(),
       usedInternalDecls: List<u32>.make(),
       usedInternalSpans: List<Span>.make(),
@@ -1159,6 +1208,13 @@ impl Parser {
       declConstexprVals: List<u32>.make(),
       declFuncSpecsNames: List<u32>.make(),
       declIsKrFunc: List<bool>.make(),
+      typeParamFrames: List<TypeParamFrame>.make(),
+      frameEnvTypeIdents: List<List<u32>>.make(),
+      frameEnvAliasIdents: List<List<u32>>.make(),
+      frameEnvAliasModIds: List<List<u32>>.make(),
+      depModIds: List<u32>.make(),
+      depModPaths: List<Bytes>.make(),
+      monoDepth: 0,
     }
   }
 
@@ -1407,6 +1463,140 @@ impl Parser {
     return tok
   }
 
+  fn lookupTypeParam(self: &Self, ident: u32) -> Option<TypeId> {
+    let n = List<TypeParamFrame>.length(&self.typeParamFrames)
+    if n == usize.ZERO || ident == Ident.NONE {
+      return Option<TypeId>.none()
+    }
+    let f = &List<TypeParamFrame>.asSlice(&self.typeParamFrames)[n - usize.ONE]
+    let ps = List<u32>.asSlice(&f.paramIdents)
+    let args = List<TypeId>.asSlice(&f.argTypes)
+    let mut i = usize.ZERO
+    while i < ps.length && i < args.length {
+      if ps[i] == ident {
+        return Option<TypeId>.some(args[i])
+      }
+      i = i + usize.ONE
+    }
+    return Option<TypeId>.none()
+  }
+
+  fn isTemplateEnvTypeIdent(self: &Self, ident: u32) -> bool {
+    let n = List<List<u32>>.length(&self.frameEnvTypeIdents)
+    if n == usize.ZERO || ident == Ident.NONE {
+      return false
+    }
+    let s = List<u32>.asSlice(&List<List<u32>>.asSlice(&self.frameEnvTypeIdents)[n - usize.ONE])
+    let mut i = usize.ZERO
+    while i < s.length {
+      if s[i] == ident {
+        return true
+      }
+      i = i + usize.ONE
+    }
+    return false
+  }
+
+  fn lookupFrameEnvAlias(self: &Self, ident: u32) -> Option<u32> {
+    let n = List<List<u32>>.length(&self.frameEnvAliasIdents)
+    if n == usize.ZERO || ident == Ident.NONE {
+      return Option<u32>.none()
+    }
+    let ids = List<u32>.asSlice(&List<List<u32>>.asSlice(&self.frameEnvAliasIdents)[n - usize.ONE])
+    let mods = List<u32>.asSlice(&List<List<u32>>.asSlice(&self.frameEnvAliasModIds)[n - usize.ONE])
+    let mut i = usize.ZERO
+    while i < ids.length && i < mods.length {
+      if ids[i] == ident {
+        return Option<u32>.some(mods[i])
+      }
+      i = i + usize.ONE
+    }
+    return Option<u32>.none()
+  }
+
+  fn lookupActiveTemplateEnv(self: &Self, session: &DeclSession, ident: u32) -> Option<usize> {
+    let n = List<TypeParamFrame>.length(&self.typeParamFrames)
+    if n == usize.ZERO || ident == Ident.NONE {
+      return Option<usize>.none()
+    }
+    let top = &List<TypeParamFrame>.asSlice(&self.typeParamFrames)[n - usize.ONE]
+    let tIdx = u32.toUsize(top.templateIdx)
+    if tIdx >= List<GenericTemplate>.length(&session.generics.templates) {
+      return Option<usize>.none()
+    }
+    let bs = List<TemplateEnvBinding>.asSlice(&List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx].envBindings)
+    let mut i = usize.ZERO
+    while i < bs.length {
+      if bs[i].localIdent == ident {
+        return Option<usize>.some(i)
+      }
+      i = i + usize.ONE
+    }
+    return Option<usize>.none()
+  }
+
+  pub effect fn pushTypeParamFrame(
+    self: &mut Self,
+    templateIdx: u32,
+    argTypes: &[TypeId],
+    session: &DeclSession,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tmpl = &List<GenericTemplate>.asSlice(&session.generics.templates)[u32.toUsize(templateIdx)]
+    let pIds = List<u32>.asSlice(&tmpl.typeParamIdents)
+    let mut fIds = run List<u32>.makeWithCapacity(pIds.length)
+    let mut pi = usize.ZERO
+    while pi < pIds.length {
+      run List<u32>.append(&mut fIds, pIds[pi])
+      pi = pi + usize.ONE
+    }
+    let mut fArgs = run List<TypeId>.makeWithCapacity(argTypes.length)
+    let mut ai = usize.ZERO
+    while ai < argTypes.length {
+      run List<TypeId>.append(&mut fArgs, argTypes[ai])
+      ai = ai + usize.ONE
+    }
+    let mut envTypes = List<u32>.make()
+    let mut envAliases = List<u32>.make()
+    let mut envAliasMods = List<u32>.make()
+    let bs = List<TemplateEnvBinding>.asSlice(&tmpl.envBindings)
+    let mut bi = usize.ZERO
+    while bi < bs.length {
+      let b = &bs[bi]
+      if b.localIdent != Ident.NONE {
+        if b.kind == TemplateEnvKind.Type || b.kind == TemplateEnvKind.GenericType {
+          run List<u32>.append(&mut envTypes, b.localIdent)
+        } else if b.kind == TemplateEnvKind.ModuleAlias {
+          run List<u32>.append(&mut envAliases, b.localIdent)
+          run List<u32>.append(&mut envAliasMods, b.declId)
+        }
+      }
+      bi = bi + usize.ONE
+    }
+    run List<TypeParamFrame>.append(
+      &mut self.typeParamFrames,
+      TypeParamFrame {
+        paramIdents: move fIds,
+        argTypes: move fArgs,
+        templateIdx: templateIdx,
+        ownerModuleId: tmpl.definingModuleId,
+      },
+    )
+    run List<List<u32>>.append(&mut self.frameEnvTypeIdents, move envTypes)
+    run List<List<u32>>.append(&mut self.frameEnvAliasIdents, move envAliases)
+    run List<List<u32>>.append(&mut self.frameEnvAliasModIds, move envAliasMods)
+    return ()
+  }
+
+  pub fn popTypeParamFrame(self: &mut Self) -> () {
+    drop List<TypeParamFrame>.pop(&mut self.typeParamFrames)
+    drop List<List<u32>>.pop(&mut self.frameEnvTypeIdents)
+    drop List<List<u32>>.pop(&mut self.frameEnvAliasIdents)
+    drop List<List<u32>>.pop(&mut self.frameEnvAliasModIds)
+    return ()
+  }
+
   fn getRecordedAlignas(self: &Self, name: u32) -> u32 {
     let ns = List<u32>.asSlice(&self.declAlignasNames)
     let vs = List<u32>.asSlice(&self.declAlignasVals)
@@ -1538,44 +1728,49 @@ impl Parser {
     if !self.velEnabled || tok.kind != CTokenKind.Ident {
       return false
     }
-    let recOpt = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident)
-    match recOpt {
-      Option<DeclRecord>.Some { value: rec } => {
-        if rec.kind != DeclKind.ModuleAlias {
-          return false
+    let mut curModId: u32 = NO_INDEX
+    let mut foundAlias = false
+    if let Option<u32>.Some { value: fMod } = Parser.lookupFrameEnvAlias(&self.*, tok.ident) {
+      curModId = fMod
+      foundAlias = true
+    } else {
+      let recOpt = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident)
+      if let Option<DeclRecord>.Some { value: rec } = recOpt {
+        if rec.kind == DeclKind.ModuleAlias {
+          curModId = rec.declId
+          foundAlias = true
         }
-        let cp = TokenStream.save(&self.stream)
-        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
-        let mut curModId = rec.declId
-        let mut isType = false
-        while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
-          drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
-          let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
-          if mTok.kind != CTokenKind.Ident {
-            break
-          }
-          let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
-          match self.scope.lookupModuleMember(curModId, idT.ident) {
-            Option<ResolvedExport>.Some { value: res } => {
-              if res.isPublic && res.kind == NamespaceMemberKind.ModuleAlias {
-                curModId = res.declId
-                continue
-              }
-              isType = res.isPublic && res.kind == NamespaceMemberKind.Type
-              break
-            }
-            Option<ResolvedExport>.None => {
-              break
-            }
-          }
-        }
-        TokenStream.restore(&mut self.stream, cp)
-        return isType
-      }
-      Option<DeclRecord>.None => {
-        return false
       }
     }
+    if !foundAlias {
+      return false
+    }
+    let cp = TokenStream.save(&self.stream)
+    drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+    let mut isType = false
+    while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if mTok.kind != CTokenKind.Ident {
+        break
+      }
+      let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      match self.scope.lookupModuleMember(curModId, idT.ident) {
+        Option<ResolvedExport>.Some { value: res } => {
+          if res.isPublic && res.kind == NamespaceMemberKind.ModuleAlias {
+            curModId = res.declId
+            continue
+          }
+          isType = res.isPublic && (res.kind == NamespaceMemberKind.Type || res.kind == NamespaceMemberKind.GenericType)
+          break
+        }
+        Option<ResolvedExport>.None => {
+          break
+        }
+      }
+    }
+    TokenStream.restore(&mut self.stream, cp)
+    return isType
   }
 
   /// Non-prefix base check for `canStartTypeName` (avoids mutual recursion with `peekIsVelPrefixType`).
@@ -1652,8 +1847,16 @@ impl Parser {
         || sameBytes(sp, b"__unaligned") {
         return true
       }
-      if run ScopeTable.isTypedefName(&mut self.scope, tok.ident) {
+      if Option<TypeId>.isSome(&Parser.lookupTypeParam(&self.*, tok.ident)) {
         return true
+      }
+      if Parser.isTemplateEnvTypeIdent(&self.*, tok.ident) {
+        return true
+      }
+      if let Option<DeclRecord>.Some { value: drec } = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident) {
+        if drec.kind == DeclKind.Typedef || drec.kind == DeclKind.GenericType {
+          return true
+        }
       }
       if run Parser.peekIsQualifiedTypeName(&mut self.*, tok, chunkPool, embedPool, idents) {
         return true
@@ -1873,6 +2076,34 @@ impl Parser {
         }
         drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
       }
+      if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        let mut gDepth: u32 = 1
+        let mut parenDepth: u32 = 0
+        while gDepth > 0 {
+          let gt = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          if gt.kind == CTokenKind.Eof {
+            return false
+          }
+          if isPunct(gt, Tok.TK_LPAREN) {
+            parenDepth = parenDepth + 1
+          } else if isPunct(gt, Tok.TK_RPAREN) && parenDepth > 0 {
+            parenDepth = parenDepth - 1
+          } else if parenDepth == 0 {
+            if isPunct(gt, Tok.TK_LT) {
+              gDepth = gDepth + 1
+            } else if isPunct(gt, Tok.TK_GT) {
+              gDepth = gDepth - 1
+            } else if isPunct(gt, Tok.TK_RSHIFT) {
+              if gDepth >= 2 {
+                gDepth = gDepth - 2
+              } else {
+                gDepth = 0
+              }
+            }
+          }
+        }
+      }
       matchedBase = true
     }
 
@@ -2059,6 +2290,100 @@ impl Parser {
     return ok
   }
 
+  /// Returns `true` if `tok` begins a `vel` enum constructor expression (`Type.Variant` or
+  /// `Type<...>.Variant`, optionally module-qualified), which is an expression rather than a declaration.
+  effect fn peekIsVelEnumCtorStart(
+    self: &mut Self,
+    tok: CToken,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.velEnabled || tok.kind != CTokenKind.Ident {
+      return false
+    }
+    let cp = TokenStream.save(&self.stream)
+    drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+
+    let mut curModId: u32 = NO_INDEX
+    let mut isAlias = false
+    if let Option<u32>.Some { value: fMod } = Parser.lookupFrameEnvAlias(&self.*, tok.ident) {
+      curModId = fMod
+      isAlias = true
+    } else if let Option<DeclRecord>.Some { value: rec } = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident) {
+      if rec.kind == DeclKind.ModuleAlias {
+        curModId = rec.declId
+        isAlias = true
+      }
+    }
+
+    if isAlias {
+      while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        let seg = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+        if seg.kind != CTokenKind.Ident {
+          TokenStream.restore(&mut self.stream, cp)
+          return false
+        }
+        let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        match self.scope.lookupModuleMember(curModId, idT.ident) {
+          Option<ResolvedExport>.Some { value: res } => {
+            if res.isPublic && res.kind == NamespaceMemberKind.ModuleAlias {
+              curModId = res.declId
+              continue
+            }
+            break
+          }
+          Option<ResolvedExport>.None => {
+            break
+          }
+        }
+      }
+    }
+
+    if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      let mut gDepth: u32 = 1
+      let mut parenDepth: u32 = 0
+      let mut splitRShift = false
+      while gDepth > 0 {
+        let gt = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        if gt.kind == CTokenKind.Eof || isPunct(gt, Tok.TK_SEMI) || isPunct(gt, Tok.TK_LBRACE) || isPunct(gt, Tok.TK_RBRACE) {
+          TokenStream.restore(&mut self.stream, cp)
+          return false
+        }
+        if isPunct(gt, Tok.TK_LPAREN) {
+          parenDepth = parenDepth + 1
+        } else if isPunct(gt, Tok.TK_RPAREN) && parenDepth > 0 {
+          parenDepth = parenDepth - 1
+        } else if parenDepth == 0 {
+          if isPunct(gt, Tok.TK_LT) {
+            gDepth = gDepth + 1
+          } else if isPunct(gt, Tok.TK_GT) {
+            gDepth = gDepth - 1
+          } else if isPunct(gt, Tok.TK_RSHIFT) {
+            if gDepth >= 2 {
+              gDepth = gDepth - 2
+            } else {
+              gDepth = 0
+              splitRShift = true
+            }
+          }
+        }
+      }
+      if splitRShift {
+        TokenStream.restore(&mut self.stream, cp)
+        return false
+      }
+    }
+
+    let isDot = isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT)
+    TokenStream.restore(&mut self.stream, cp)
+    return isDot
+  }
+
   /// Returns `true` if `tok` can start a C type-name (used to disambiguate `(type-name)expr` /
   /// `sizeof(type-name)` / `typeof(type-name)` / `_Generic` association types).
   effect fn canStartTypeName(
@@ -2074,7 +2399,14 @@ impl Parser {
       || (tok.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, tok.ident), b"fn"))) {
       return run Parser.peekIsVelPrefixType(&mut self.*, chunkPool, embedPool, idents)
     }
-    return run Parser.canStartBaseTypeName(&mut self.*, tok, chunkPool, embedPool, idents)
+    if !(run Parser.canStartBaseTypeName(&mut self.*, tok, chunkPool, embedPool, idents)) {
+      return false
+    }
+    if self.velEnabled && tok.kind == CTokenKind.Ident
+      && (run Parser.peekIsVelEnumCtorStart(&mut self.*, tok, chunkPool, embedPool, idents)) {
+      return false
+    }
+    return true
   }
 
   /// Returns `true` if `tok` can start a declaration specifier (storage class, function specifier,
@@ -2806,6 +3138,119 @@ impl Parser {
     return run Parser.parseUnaryExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
   }
 
+  /// Parses and type-checks `vel` prefix `try <expr>` propagation against `enclosingReturnTy` (`S7`).
+  effect fn parseTryExpr(
+    self: &mut Self,
+    kwTok: CToken,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let kwSpan = Span.fromToken(kwTok)
+    let subId = run Parser.parseCastExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+    let sub = self.typed.getExpr(subId)
+    let fullSpan = Span.merge(kwSpan, sub.span)
+
+    if !self.enclosingReturnTy.isValid() {
+      run Parser.emitDiag(&mut self.*, DiagCode.TryOutsideFunction, fullSpan)
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
+    }
+    if sub.kind == ExprKind.Error {
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
+    }
+
+    let opUnq = session.types.unqualified(session.types.desugarTypedef(sub.ty))
+    if !opUnq.isValid() || session.types.node(opUnq).kind != TypeKind.Tag {
+      run Parser.emitDiag(&mut self.*, DiagCode.TryInvalidOperand, fullSpan)
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
+    }
+    let opTag = session.types.node(opUnq).tag
+    let opRec = session.types.tagRecord(opTag)
+    let opOwner = Bytes.asSlice(&opRec.genericOwnerModule)
+    let opTName = Bytes.asSlice(&opRec.genericTemplateName)
+    let opArgCount = List<TypeId>.length(&opRec.genericArgTypes)
+    let isPreOpt = opRec.isTaggedEnum && sameBytes(opOwner, Config.PRELUDE_MODULE) && sameBytes(opTName, b"Option") && opArgCount == 1
+    let isPreRes = opRec.isTaggedEnum && sameBytes(opOwner, Config.PRELUDE_MODULE) && sameBytes(opTName, b"Result") && opArgCount == 2
+    if (!isPreOpt && !isPreRes) || List<EnumVariantSpec>.length(&opRec.variants) < 2 {
+      run Parser.emitDiag(&mut self.*, DiagCode.TryInvalidOperand, fullSpan)
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
+    }
+
+    let okTy = List<TypeId>.get(&opRec.genericArgTypes, usize.ZERO)
+    let errTy = if isPreRes { List<TypeId>.get(&opRec.genericArgTypes, usize.ONE) } else { TypeId.invalid() }
+
+    let retUnq = session.types.unqualified(session.types.desugarTypedef(self.enclosingReturnTy))
+    let mut retMatches = false
+    let mut retTag = TagId.invalid()
+    if retUnq.isValid() && session.types.node(retUnq).kind == TypeKind.Tag {
+      retTag = session.types.node(retUnq).tag
+      let rRec = session.types.tagRecord(retTag)
+      let rOwner = Bytes.asSlice(&rRec.genericOwnerModule)
+      let rTName = Bytes.asSlice(&rRec.genericTemplateName)
+      let rArgCount = List<TypeId>.length(&rRec.genericArgTypes)
+      if rRec.isTaggedEnum && sameBytes(rOwner, Config.PRELUDE_MODULE) && List<EnumVariantSpec>.length(&rRec.variants) >= 2 {
+        if isPreOpt && sameBytes(rTName, b"Option") && rArgCount == 1 {
+          retMatches = true
+        } else if isPreRes && sameBytes(rTName, b"Result") && rArgCount == 2 {
+          let opErrUnq = session.types.unqualified(session.types.desugarTypedef(errTy))
+          let retErrUnq = session.types.unqualified(session.types.desugarTypedef(List<TypeId>.get(&rRec.genericArgTypes, usize.ONE)))
+          retMatches = opErrUnq.equals(retErrUnq) || session.types.isCompatible(opErrUnq, retErrUnq, &self.target, self.mode)
+        }
+      }
+    }
+    if !retMatches {
+      run Parser.emitDiag(&mut self.*, DiagCode.TryReturnTypeMismatch, fullSpan)
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, okTy, fullSpan))
+    }
+
+    let rRec2 = session.types.tagRecord(retTag)
+    let srcTagTy = opRec.enumUnderlying
+    let retTagTy = rRec2.enumUnderlying
+    let okTagVal = List<EnumVariantSpec>.asSlice(&opRec.variants)[usize.ZERO].tagValue.toI64Trunc()
+    let errTagVal = List<EnumVariantSpec>.asSlice(&rRec2.variants)[usize.ONE].tagValue.toI64Trunc()
+    let opHasPayloadField = List<FieldSpec>.length(&opRec.fields) > 1
+    let rHasPayloadField = List<FieldSpec>.length(&rRec2.fields) > 1
+
+    let mut srcPayloadOff: u64 = 0
+    if opHasPayloadField {
+      if let Option<RecordLayout>.Some { value: rl } = run Layout.layoutRecord(&session.types, opTag, &self.target) {
+        let fls = List<FieldLayout>.asSlice(&rl.fields)
+        if fls.length > 1 { srcPayloadOff = fls[1].byteOffset }
+      }
+    }
+    let mut retPayloadOff: u64 = 0
+    if rHasPayloadField {
+      if let Option<RecordLayout>.Some { value: rl } = run Layout.layoutRecord(&session.types, retTag, &self.target) {
+        let fls = List<FieldLayout>.asSlice(&rl.fields)
+        if fls.length > 1 { retPayloadOff = fls[1].byteOffset }
+      }
+    }
+
+    let tryIdx = run self.typed.addTryExpr(TryExprData {
+      operandId: subId,
+      operandTy: sub.ty,
+      retTy: self.enclosingReturnTy,
+      isResult: isPreRes,
+      okTagValue: okTagVal,
+      errTagValue: errTagVal,
+      srcTagTy: srcTagTy,
+      retTagTy: retTagTy,
+      okTy: okTy,
+      errTy: errTy,
+      srcPayloadOffset: srcPayloadOff,
+      retPayloadOffset: retPayloadOff,
+    })
+    let mut ex = TT.makeExpr(ExprKind.Try, okTy, fullSpan)
+    ex.lhs = tryIdx
+    ex.isLvalue = false
+    return run self.typed.addExpr(ex)
+  }
+
+  /// Parses unary prefix expression, resolving builtin generic casts (`_Generic`), `sizeof`,
+  /// `alignof`, and address-of / deref / unary arithmetic (`EX-8`, `EX-9`, `CV-8`).
   effect fn parseUnaryExpr(
     self: &mut Self,
     session: &mut DeclSession,
@@ -2858,6 +3303,13 @@ impl Parser {
         ex.isLvalue = sub.isLvalue
         return run self.typed.addExpr(ex)
       }
+    }
+
+    // Prefix `try expr` propagation (`S7`).
+    if self.velEnabled && tok.kind == CTokenKind.Ident
+      && sameBytes(IdentTable.spelling(idents, tok.ident), b"try") {
+      let kwTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      return run Parser.parseTryExpr(&mut self.*, kwTok, &mut session.*, chunkPool, embedPool, idents)
     }
 
     // `sizeof` (`CV-8`, `TY-14`, `CON-6`).
@@ -4679,6 +5131,385 @@ impl Parser {
     return Option<u32>.some(callId)
   }
 
+  /// Handles `idTok` resolving to a `GenericType`: parses `<Args>.Variant(...)` (`S6`).
+  effect fn finishGenericTypeExpr(
+    self: &mut Self,
+    templateIdx: u32,
+    baseSpan: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+      run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, baseSpan)
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan))
+    }
+    let argsOpt = run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+    let args = match move argsOpt {
+      Option<List<TypeId>>.Some { value } => move value
+      Option<List<TypeId>>.None => {
+        return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan))
+      }
+    }
+    let instTy = run Parser.instantiateGenericType(&mut self.*, templateIdx, move args, baseSpan, &mut session.*, chunkPool, embedPool, idents)
+    if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+      return run Parser.parseEnumVariantConstruct(&mut self.*, instTy, baseSpan, &mut session.*, chunkPool, embedPool, idents)
+    }
+    run Parser.emitDiag(&mut self.*, DiagCode.TypeUsedAsValue, baseSpan)
+    return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan))
+  }
+
+  /// Handles `idTok` resolving to a `GenericFn`: explicit `<Args>` or call-site inference `(args)` (`S6`).
+  effect fn finishGenericFnExpr(
+    self: &mut Self,
+    templateIdx: u32,
+    symIdent: u32,
+    baseSpan: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let nxt = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+    if isPunct(nxt, Tok.TK_LT) {
+      let argsOpt = run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      let args = match move argsOpt {
+        Option<List<TypeId>>.Some { value } => move value
+        Option<List<TypeId>>.None => {
+          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan))
+        }
+      }
+      let inst = run Parser.instantiateGenericFn(&mut self.*, templateIdx, move args, baseSpan, &mut session.*, chunkPool, embedPool, idents)
+      let ptrTy = run session.types.decay(inst.funcTy)
+      let mut ex = TT.makeExpr(ExprKind.DeclRef, inst.funcTy, baseSpan)
+      ex.symIdent = symIdent
+      ex.declId = MONO_DECL_FLAG | inst.monoIdx
+      ex.declScopeDepth = 0
+      ex.declLinkage = Linkage.Internal
+      ex.declKind = DeclKind.Function
+      ex.isConstExpr = true
+      ex.isAddressConst = true
+      let mName = run Bytes.copy(Bytes.asSlice(&List<MonoFnEntry>.asSlice(&session.generics.monoFns)[u32.toUsize(inst.monoIdx)].mangledName))
+      ex.constValIdx = run session.addConstVal(run ConstVal.address(symIdent, Bytes.asSlice(&mName), 0, true, ptrTy))
+      return run self.typed.addExpr(ex)
+    }
+    if isPunct(nxt, Tok.TK_LPAREN) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `(`
+      let mut parsedArgs = List<u32>.make()
+      if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_RPAREN) {
+        while true {
+          let aId = run Parser.parseAssignExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+          run List<u32>.append(&mut parsedArgs, aId)
+          if Option<CToken>.isNone(&run Parser.eatPunct(&mut self.*, Tok.TK_COMMA, chunkPool, embedPool, idents)) {
+            break
+          }
+        }
+      }
+      let rp = run Parser.expectPunct(&mut self.*, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      let fullSpan = Span.merge(baseSpan, Span.fromToken(rp))
+      let inferredOpt = run Parser.inferGenericFnArgs(
+        &mut self.*,
+        templateIdx,
+        List<u32>.asSlice(&parsedArgs),
+        fullSpan,
+        &mut session.*,
+        chunkPool,
+        embedPool,
+        idents,
+      )
+      let inferredArgs = match move inferredOpt {
+        Option<List<TypeId>>.Some { value } => move value
+        Option<List<TypeId>>.None => {
+          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
+        }
+      }
+      let inst = run Parser.instantiateGenericFn(&mut self.*, templateIdx, move inferredArgs, fullSpan, &mut session.*, chunkPool, embedPool, idents)
+      let argsStart = usize.toU32(List<u32>.length(&self.typed.callArgs))
+      let paSlice = List<u32>.asSlice(&parsedArgs)
+      let mut pai = usize.ZERO
+      while pai < paSlice.length {
+        run List<u32>.append(&mut self.typed.callArgs, paSlice[pai])
+        pai = pai + usize.ONE
+      }
+      let argCount = usize.toU32(paSlice.length)
+      drop paSlice
+
+      let mut calEx = TT.makeExpr(ExprKind.DeclRef, inst.funcTy, baseSpan)
+      calEx.symIdent = symIdent
+      calEx.declId = MONO_DECL_FLAG | inst.monoIdx
+      calEx.declScopeDepth = 0
+      calEx.declLinkage = Linkage.Internal
+      calEx.declKind = DeclKind.Function
+      let calId = run self.typed.addExpr(calEx)
+
+      let fnNode = session.types.node(session.types.unqualified(inst.funcTy))
+      let retTy = if fnNode.kind == TypeKind.Function { fnNode.inner } else { session.types.intType() }
+      let mut callEx = TT.makeExpr(ExprKind.Call, retTy, fullSpan)
+      callEx.lhs = calId
+      callEx.rhs = argsStart
+      callEx.extra = argCount
+      return run self.typed.addExpr(callEx)
+    }
+    run Parser.emitDiag(&mut self.*, DiagCode.CannotInferTypeArg, baseSpan)
+    return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), baseSpan))
+  }
+
+  effect fn finishModuleAliasValueExpr(
+    self: &mut Self,
+    initModId: u32,
+    startIdent: u32,
+    startSpan: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+      run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, startSpan)
+      return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), startSpan))
+    }
+    let mut curModId = initModId
+    let mut lastMemIdent = startIdent
+    let mut endSp = startSpan
+    let mut resolvedOpt = Option<ResolvedExport>.none()
+    while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if mTok.kind != CTokenKind.Ident {
+        run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(mTok))
+        return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(startSpan, Span.fromToken(mTok))))
+      }
+      let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      lastMemIdent = idT.ident
+      endSp = Span.fromToken(idT)
+      match self.scope.lookupModuleMember(curModId, idT.ident) {
+        Option<ResolvedExport>.None => {
+          run Parser.emitDiag(&mut self.*, DiagCode.UnknownModuleMember, endSp)
+          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(startSpan, endSp)))
+        }
+        Option<ResolvedExport>.Some { value: res } => {
+          if !res.isPublic {
+            run Parser.emitDiag(&mut self.*, DiagCode.PrivateMemberAccess, endSp)
+            return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(startSpan, endSp)))
+          }
+          if res.kind == NamespaceMemberKind.ModuleAlias {
+            curModId = res.declId
+            resolvedOpt = Option<ResolvedExport>.some(res)
+            continue
+          }
+          resolvedOpt = Option<ResolvedExport>.some(res)
+          break
+        }
+      }
+    }
+    let fullQualSpan = Span.merge(startSpan, endSp)
+    match resolvedOpt {
+      Option<ResolvedExport>.None => {
+        run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, fullQualSpan)
+        return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
+      }
+      Option<ResolvedExport>.Some { value: res } => {
+        if res.kind == NamespaceMemberKind.ModuleAlias {
+          run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, fullQualSpan)
+          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
+        }
+        if res.kind == NamespaceMemberKind.GenericType {
+          return run Parser.finishGenericTypeExpr(&mut self.*, res.declId, fullQualSpan, &mut session.*, chunkPool, embedPool, idents)
+        }
+        if res.kind == NamespaceMemberKind.GenericFn {
+          return run Parser.finishGenericFnExpr(&mut self.*, res.declId, lastMemIdent, fullQualSpan, &mut session.*, chunkPool, embedPool, idents)
+        }
+        if res.kind == NamespaceMemberKind.Type {
+          if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+            return run Parser.parseEnumVariantConstruct(&mut self.*, TypeId { index: res.typeId }, fullQualSpan, &mut session.*, chunkPool, embedPool, idents)
+          }
+          run Parser.emitDiag(&mut self.*, DiagCode.TypeUsedAsValue, fullQualSpan)
+          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
+        }
+        let qTy = TypeId { index: res.typeId }
+        if res.kind == NamespaceMemberKind.EnumConst {
+          let mut ex = TT.makeExpr(ExprKind.EnumConstRef, qTy, fullQualSpan)
+          ex.symIdent = lastMemIdent
+          ex.isConstExpr = true
+          ex.isIntConstExpr = true
+          ex.isNullPtrConst = res.constVal == 0
+          ex.constValIdx = run session.addConstVal(ConstVal.fromSigned(I128.fromI64(res.constVal), qTy))
+          return run self.typed.addExpr(ex)
+        }
+        let mut ex = TT.makeExpr(ExprKind.DeclRef, qTy, fullQualSpan)
+        ex.symIdent = lastMemIdent
+        ex.declId = res.declId
+        ex.declScopeDepth = 0
+        ex.declLinkage = Linkage.External
+        ex.declKind = if res.kind == NamespaceMemberKind.Function { DeclKind.Function } else { DeclKind.Object }
+        ex.isLvalue = res.kind == NamespaceMemberKind.Object
+        if session.types.node(session.types.unqualified(qTy)).kind == TypeKind.Array
+          || session.types.isFunction(qTy) {
+          let ptrTy = run session.types.decay(qTy)
+          let symBytes = run Parser.resolveConstAddressSymbol(&self.*, res.declId, lastMemIdent, &session.*, idents)
+          let cv = run ConstVal.address(lastMemIdent, Bytes.asSlice(&symBytes), 0, session.types.isFunction(qTy), ptrTy)
+          ex.isConstExpr = true
+          ex.isAddressConst = true
+          ex.constValIdx = run session.addConstVal(move cv)
+        }
+        return run self.typed.addExpr(ex)
+      }
+    }
+  }
+
+  effect fn parsePrimaryIdent(
+    self: &mut Self,
+    idTok: CToken,
+    sp: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u32
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let scopeRecOpt = run ScopeTable.lookupOrdinary(&mut self.scope, idTok.ident)
+    let isBlockLocal = match scopeRecOpt {
+      Option<DeclRecord>.Some { value: r } => r.scopeDepth > 0
+      Option<DeclRecord>.None => false
+    }
+    if self.velEnabled && !isBlockLocal {
+      if let Option<TypeId>.Some { value: tpTy } = Parser.lookupTypeParam(&self.*, idTok.ident) {
+        if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+          return run Parser.parseEnumVariantConstruct(&mut self.*, tpTy, sp, &mut session.*, chunkPool, embedPool, idents)
+        }
+        run Parser.emitDiag(&mut self.*, DiagCode.TypeUsedAsValue, sp)
+        return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
+      }
+      if let Option<usize>.Some { value: envIdx } = Parser.lookupActiveTemplateEnv(&self.*, &session.*, idTok.ident) {
+        let topFrame = &List<TypeParamFrame>.asSlice(&self.typeParamFrames)[List<TypeParamFrame>.length(&self.typeParamFrames) - usize.ONE]
+        let b = &List<TemplateEnvBinding>.asSlice(&List<GenericTemplate>.asSlice(&session.generics.templates)[u32.toUsize(topFrame.templateIdx)].envBindings)[envIdx]
+        let bKind = b.kind
+        let bTy = b.typeId
+        let bDeclId = b.declId
+        let bConstVal = b.constVal
+        match bKind {
+          TemplateEnvKind.ModuleAlias => {
+            return run Parser.finishModuleAliasValueExpr(&mut self.*, bDeclId, idTok.ident, sp, &mut session.*, chunkPool, embedPool, idents)
+          }
+          TemplateEnvKind.GenericType => {
+            return run Parser.finishGenericTypeExpr(&mut self.*, bDeclId, sp, &mut session.*, chunkPool, embedPool, idents)
+          }
+          TemplateEnvKind.GenericFn => {
+            return run Parser.finishGenericFnExpr(&mut self.*, bDeclId, idTok.ident, sp, &mut session.*, chunkPool, embedPool, idents)
+          }
+          TemplateEnvKind.Type => {
+            if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+              return run Parser.parseEnumVariantConstruct(&mut self.*, bTy, sp, &mut session.*, chunkPool, embedPool, idents)
+            }
+            run Parser.emitDiag(&mut self.*, DiagCode.TypeUsedAsValue, sp)
+            return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
+          }
+          TemplateEnvKind.EnumConst => {
+            let mut ex = TT.makeExpr(ExprKind.EnumConstRef, bTy, sp)
+            ex.symIdent = idTok.ident
+            ex.isConstExpr = true
+            ex.isIntConstExpr = true
+            ex.isNullPtrConst = bConstVal == 0
+            ex.constValIdx = run session.addConstVal(ConstVal.fromSigned(I128.fromI64(bConstVal), bTy))
+            return run self.typed.addExpr(ex)
+          }
+          TemplateEnvKind.Function | TemplateEnvKind.Object => {
+            let mut ex = TT.makeExpr(ExprKind.DeclRef, bTy, sp)
+            ex.symIdent = idTok.ident
+            ex.declId = bDeclId
+            ex.declScopeDepth = 0
+            ex.declLinkage = Linkage.External
+            ex.declKind = if bKind == TemplateEnvKind.Function { DeclKind.Function } else { DeclKind.Object }
+            ex.isLvalue = bKind == TemplateEnvKind.Object
+            return run self.typed.addExpr(ex)
+          }
+        }
+      }
+    }
+    match scopeRecOpt {
+      Option<DeclRecord>.Some { value: rec } => {
+        if rec.kind == DeclKind.ModuleAlias && self.velEnabled {
+          return run Parser.finishModuleAliasValueExpr(&mut self.*, rec.declId, idTok.ident, sp, &mut session.*, chunkPool, embedPool, idents)
+        }
+        if rec.kind == DeclKind.GenericType && self.velEnabled {
+          return run Parser.finishGenericTypeExpr(&mut self.*, rec.declId, sp, &mut session.*, chunkPool, embedPool, idents)
+        }
+        if rec.kind == DeclKind.GenericFn && self.velEnabled {
+          return run Parser.finishGenericFnExpr(&mut self.*, rec.declId, idTok.ident, sp, &mut session.*, chunkPool, embedPool, idents)
+        }
+        if rec.kind == DeclKind.Typedef {
+          if self.velEnabled && isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+            return run Parser.parseEnumVariantConstruct(&mut self.*, TypeId { index: rec.typeId }, sp, &mut session.*, chunkPool, embedPool, idents)
+          }
+          let tdErrCode = if self.velEnabled { DiagCode.TypeUsedAsValue } else { DiagCode.UnexpectedToken }
+          run Parser.emitDiag(&mut self.*, tdErrCode, sp)
+          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
+        }
+        let recTy = TypeId { index: rec.typeId }
+        if rec.kind == DeclKind.EnumConst {
+          let mut ex = TT.makeExpr(ExprKind.EnumConstRef, recTy, sp)
+          ex.symIdent = idTok.ident
+          ex.isConstExpr = true
+          ex.isIntConstExpr = true
+          if rec.declId != NO_CONST {
+            ex.constValIdx = rec.declId
+            ex.isNullPtrConst = session.getConstVal(rec.declId).isZero()
+          }
+          return run self.typed.addExpr(ex)
+        }
+        if rec.scopeDepth == 0 && rec.linkage == Linkage.Internal && self.unevaluatedDepth == 0 {
+          run List<u32>.append(&mut self.usedInternalNames, idTok.ident)
+          run List<u32>.append(&mut self.usedInternalDecls, rec.declId)
+          run List<Span>.append(&mut self.usedInternalSpans, sp)
+        }
+        let mut ex = TT.makeExpr(ExprKind.DeclRef, recTy, sp)
+        ex.symIdent = idTok.ident
+        ex.declId = rec.declId
+        ex.declScopeDepth = rec.scopeDepth
+        ex.declLinkage = rec.linkage
+        ex.declKind = rec.kind
+        ex.isLvalue = rec.kind == DeclKind.Object
+        let ceValIdx = Parser.getConstexprValIdx(&self.*, idTok.ident)
+        if ceValIdx != NO_CONST {
+          ex.isConstExpr = true
+          ex.isNamedConst = true
+          ex.isIntConstExpr = session.types.isInteger(recTy)
+          ex.isNullPtrConst = session.getConstVal(ceValIdx).isNullPointerConstant(&session.types)
+          ex.constValIdx = ceValIdx
+        } else if session.types.node(session.types.unqualified(recTy)).kind == TypeKind.Array
+          || session.types.isFunction(recTy) {
+          let ptrTy = run session.types.decay(recTy)
+          let symBytes = run Parser.resolveConstAddressSymbol(&self.*, rec.declId, idTok.ident, &session.*, idents)
+          let cv = run ConstVal.address(idTok.ident, Bytes.asSlice(&symBytes), 0, session.types.isFunction(recTy), ptrTy)
+          ex.isConstExpr = true
+          ex.isAddressConst = true
+          ex.constValIdx = run session.addConstVal(move cv)
+        }
+        return run self.typed.addExpr(ex)
+      }
+      Option<DeclRecord>.None => {
+        let idSpell = idents.spelling(idTok.ident)
+        let isRemovedC23 = (self.mode.isC23() && sameBytes(idSpell, b"ATOMIC_VAR_INIT"))
+          || (self.mode.standard != CStandard.C90 && self.mode.standard != CStandard.C94
+            && self.mode.standard != CStandard.C99 && sameBytes(idSpell, b"gets"))
+        if isRemovedC23 {
+          run Parser.emitDiag(&mut self.*, DiagCode.RemovedLibraryName, sp)
+        } else {
+          run Parser.emitDiag(&mut self.*, DiagCode.UndeclaredIdentifier, sp)
+        }
+        return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
+      }
+    }
+  }
+
   effect fn parsePrimaryExpr(
     self: &mut Self,
     session: &mut DeclSession,
@@ -4946,160 +5777,7 @@ impl Parser {
         run Parser.emitDiag(&mut self.*, diagCode, sp)
         return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
       }
-      match run ScopeTable.lookupOrdinary(&mut self.scope, idTok.ident) {
-        Option.Some { value: rec } => {
-          if rec.kind == DeclKind.ModuleAlias && self.velEnabled {
-            if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
-              run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, sp)
-              return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
-            }
-            let mut curModId = rec.declId
-            let mut lastMemIdent = idTok.ident
-            let mut endSp = sp
-            let mut resolvedOpt = Option<ResolvedExport>.none()
-            while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
-              drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `.`
-              let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
-              if mTok.kind != CTokenKind.Ident {
-                run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(mTok))
-                return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, Span.fromToken(mTok))))
-              }
-              let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
-              lastMemIdent = idT.ident
-              endSp = Span.fromToken(idT)
-              match self.scope.lookupModuleMember(curModId, idT.ident) {
-                Option<ResolvedExport>.None => {
-                  run Parser.emitDiag(&mut self.*, DiagCode.UnknownModuleMember, endSp)
-                  return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, endSp)))
-                }
-                Option<ResolvedExport>.Some { value: res } => {
-                  if !res.isPublic {
-                    run Parser.emitDiag(&mut self.*, DiagCode.PrivateMemberAccess, endSp)
-                    return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(sp, endSp)))
-                  }
-                  if res.kind == NamespaceMemberKind.ModuleAlias {
-                    curModId = res.declId
-                    resolvedOpt = Option<ResolvedExport>.some(res)
-                    continue
-                  }
-                  resolvedOpt = Option<ResolvedExport>.some(res)
-                  break
-                }
-              }
-            }
-            let fullQualSpan = Span.merge(sp, endSp)
-            match resolvedOpt {
-              Option<ResolvedExport>.None => {
-                run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, fullQualSpan)
-                return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
-              }
-              Option<ResolvedExport>.Some { value: res } => {
-                if res.kind == NamespaceMemberKind.ModuleAlias {
-                  run Parser.emitDiag(&mut self.*, DiagCode.ModuleUsedAsValue, fullQualSpan)
-                  return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
-                }
-                if res.kind == NamespaceMemberKind.Type {
-                  if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
-                    return run Parser.parseEnumVariantConstruct(&mut self.*, TypeId { index: res.typeId }, fullQualSpan, &mut session.*, chunkPool, embedPool, idents)
-                  }
-                  run Parser.emitDiag(&mut self.*, DiagCode.TypeUsedAsValue, fullQualSpan)
-                  return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullQualSpan))
-                }
-                let qTy = TypeId { index: res.typeId }
-                if res.kind == NamespaceMemberKind.EnumConst {
-                  let mut ex = TT.makeExpr(ExprKind.EnumConstRef, qTy, fullQualSpan)
-                  ex.symIdent = lastMemIdent
-                  ex.isConstExpr = true
-                  ex.isIntConstExpr = true
-                  ex.isNullPtrConst = res.constVal == 0
-                  ex.constValIdx = run session.addConstVal(ConstVal.fromSigned(I128.fromI64(res.constVal), qTy))
-                  return run self.typed.addExpr(ex)
-                }
-                let mut ex = TT.makeExpr(ExprKind.DeclRef, qTy, fullQualSpan)
-                ex.symIdent = lastMemIdent
-                ex.declId = res.declId
-                ex.declScopeDepth = 0
-                ex.declLinkage = Linkage.External
-                ex.declKind = if res.kind == NamespaceMemberKind.Function { DeclKind.Function } else { DeclKind.Object }
-                ex.isLvalue = res.kind == NamespaceMemberKind.Object
-                if session.types.node(session.types.unqualified(qTy)).kind == TypeKind.Array
-                  || session.types.isFunction(qTy) {
-                  let ptrTy = run session.types.decay(qTy)
-                  let symBytes = run Parser.resolveConstAddressSymbol(&self.*, res.declId, lastMemIdent, &session.*, idents)
-                  let cv = run ConstVal.address(lastMemIdent, Bytes.asSlice(&symBytes), 0, session.types.isFunction(qTy), ptrTy)
-                  ex.isConstExpr = true
-                  ex.isAddressConst = true
-                  ex.constValIdx = run session.addConstVal(move cv)
-                }
-                return run self.typed.addExpr(ex)
-              }
-            }
-          }
-          if rec.kind == DeclKind.Typedef {
-            if self.velEnabled && isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
-              return run Parser.parseEnumVariantConstruct(&mut self.*, TypeId { index: rec.typeId }, sp, &mut session.*, chunkPool, embedPool, idents)
-            }
-            let tdErrCode = if self.velEnabled { DiagCode.TypeUsedAsValue } else { DiagCode.UnexpectedToken }
-            run Parser.emitDiag(&mut self.*, tdErrCode, sp)
-            return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
-          }
-          let recTy = TypeId { index: rec.typeId }
-          if rec.kind == DeclKind.EnumConst {
-            let mut ex = TT.makeExpr(ExprKind.EnumConstRef, recTy, sp)
-            ex.symIdent = idTok.ident
-            ex.isConstExpr = true
-            ex.isIntConstExpr = true
-            if rec.declId != NO_CONST {
-              ex.constValIdx = rec.declId
-              ex.isNullPtrConst = session.getConstVal(rec.declId).isZero()
-            }
-            return run self.typed.addExpr(ex)
-          }
-          if rec.scopeDepth == 0 && rec.linkage == Linkage.Internal && self.unevaluatedDepth == 0 {
-            run List<u32>.append(&mut self.usedInternalNames, idTok.ident)
-            run List<u32>.append(&mut self.usedInternalDecls, rec.declId)
-            run List<Span>.append(&mut self.usedInternalSpans, sp)
-          }
-          let mut ex = TT.makeExpr(ExprKind.DeclRef, recTy, sp)
-          ex.symIdent = idTok.ident
-          ex.declId = rec.declId
-          ex.declScopeDepth = rec.scopeDepth
-          ex.declLinkage = rec.linkage
-          ex.declKind = rec.kind
-          ex.isLvalue = rec.kind == DeclKind.Object
-          // Check if `constexpr` named constant (`CE-4`)!
-          let ceValIdx = Parser.getConstexprValIdx(&self.*, idTok.ident)
-          if ceValIdx != NO_CONST {
-            ex.isConstExpr = true
-            ex.isNamedConst = true
-            ex.isIntConstExpr = session.types.isInteger(recTy)
-            ex.isNullPtrConst = session.getConstVal(ceValIdx).isNullPointerConstant(&session.types)
-            ex.constValIdx = ceValIdx
-          } else if session.types.node(session.types.unqualified(recTy)).kind == TypeKind.Array
-            || session.types.isFunction(recTy) {
-            // Array/function designators decay to address constants at file scope (`CE-3`).
-            let ptrTy = run session.types.decay(recTy)
-            let symBytes = run Parser.resolveConstAddressSymbol(&self.*, rec.declId, idTok.ident, &session.*, idents)
-            let cv = run ConstVal.address(idTok.ident, Bytes.asSlice(&symBytes), 0, session.types.isFunction(recTy), ptrTy)
-            ex.isConstExpr = true
-            ex.isAddressConst = true
-            ex.constValIdx = run session.addConstVal(move cv)
-          }
-          return run self.typed.addExpr(ex)
-        }
-        Option.None => {
-          let idSpell = idents.spelling(idTok.ident)
-          let isRemovedC23 = (self.mode.isC23() && sameBytes(idSpell, b"ATOMIC_VAR_INIT"))
-            || (self.mode.standard != CStandard.C90 && self.mode.standard != CStandard.C94
-              && self.mode.standard != CStandard.C99 && sameBytes(idSpell, b"gets"))
-          if isRemovedC23 {
-            run Parser.emitDiag(&mut self.*, DiagCode.RemovedLibraryName, sp)
-          } else {
-            run Parser.emitDiag(&mut self.*, DiagCode.UndeclaredIdentifier, sp)
-          }
-          return run self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp))
-        }
-      }
+      return run Parser.parsePrimaryIdent(&mut self.*, idTok, sp, &mut session.*, chunkPool, embedPool, idents)
     }
 
     // Syntax error — unexpected token (`TP-7`, C0066).
@@ -5181,13 +5859,18 @@ impl Parser {
     ! OutOfMemoryError
     ? &mut Allocator {
     drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `{`
+    let tagRecInfo = session.types.tagRecord(typeTagId)
     let mut baseName = Bytes.make()
-    if hasName {
+    if Bytes.length(&tagRecInfo.identity.tagName) > usize.ZERO {
+      run Bytes.append(&mut baseName, Bytes.asSlice(&tagRecInfo.identity.tagName))
+    } else if hasName {
       run Bytes.append(&mut baseName, IdentTable.spelling(idents, tagIdent))
     } else {
       run Bytes.append(&mut baseName, b"__anon_enum_")
       run appendDecU32Bytes(&mut baseName, typeTagId.index)
     }
+    let recOwnerMod = run Bytes.copy(Bytes.asSlice(&tagRecInfo.identity.ownerModule))
+    let recOriginModId = tagRecInfo.originModuleId
 
     let mut variants = List<EnumVariantSpec>.make()
     let mut seenNames = List<u32>.make()
@@ -5238,7 +5921,8 @@ impl Parser {
             break
           }
           let pt = run Parser.parseVelTypeExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
-          if isTagPub && !checkPublicTypeSoundness(&session.types, pt, false, 0) {
+          if isTagPub && List<TypeParamFrame>.length(&self.typeParamFrames) == usize.ZERO
+            && !checkPublicTypeSoundness(&session.types, pt, false, 0) {
             run Parser.emitDiag(&mut self.*, DiagCode.PrivateTypeInPublicApi, vStart)
           }
           run List<TypeId>.append(&mut pTys, pt)
@@ -5258,21 +5942,6 @@ impl Parser {
           let mut innerName = run Bytes.copy(Bytes.asSlice(&baseName))
           run Bytes.append(&mut innerName, b"__")
           run Bytes.append(&mut innerName, vSpell)
-          let ord = session.nextTagOrdinal
-          session.nextTagOrdinal = session.nextTagOrdinal + 1
-          let innerTagId = run session.types.declareTag(
-            TypeTagKind.Struct,
-            TagIdentity {
-              chunkInstance: vStart.chunkInstance,
-              localRecord: ord,
-              declSpellingDigest: ContentHash { high: u32.toU64(ord), low: u32.toU64(vTok.ident) },
-              sameDigestOrdinal: ord,
-              tagName: move innerName,
-              scopeId: ScopeTable.depth(&self.scope),
-              ownerModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
-            },
-          )
-          session.types.setTagVisibility(innerTagId, isTagPub, LOCAL_MODULE)
           let mut innerFields = run List<FieldSpec>.makeWithCapacity(ptSlice.length)
           let mut fi = usize.ZERO
           while fi < ptSlice.length {
@@ -5294,7 +5963,35 @@ impl Parser {
             )
             fi = fi + usize.ONE
           }
-          drop session.types.completeRecord(innerTagId, move innerFields, 0, 0)
+          let innerTagId = if Bytes.length(&recOwnerMod) > usize.ZERO {
+            run session.types.internCanonicalTag(
+              TypeTagKind.Struct,
+              Bytes.asSlice(&recOwnerMod),
+              Bytes.asSlice(&innerName),
+              isTagPub,
+              recOriginModId,
+            )
+          } else {
+            let ord = session.nextTagOrdinal
+            session.nextTagOrdinal = session.nextTagOrdinal + 1
+            let tid = run session.types.declareTag(
+              TypeTagKind.Struct,
+              TagIdentity {
+                chunkInstance: vStart.chunkInstance,
+                localRecord: ord,
+                declSpellingDigest: ContentHash { high: u32.toU64(ord), low: u32.toU64(vTok.ident) },
+                sameDigestOrdinal: ord,
+                tagName: move innerName,
+                scopeId: ScopeTable.depth(&self.scope),
+                ownerModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
+              },
+            )
+            session.types.setTagVisibility(tid, isTagPub, recOriginModId)
+            tid
+          }
+          if !session.types.tagRecord(innerTagId).isComplete {
+            drop session.types.completeRecord(innerTagId, move innerFields, 0, 0)
+          }
           payloadTy = run session.types.tagType(innerTagId)
         }
       } else if Option<CToken>.isSome(&run Parser.eatPunct(&mut self.*, Tok.TK_LBRACE, chunkPool, embedPool, idents)) {
@@ -5328,7 +6025,8 @@ impl Parser {
           run List<u32>.append(&mut fSeen, fnTok.ident)
           drop run Parser.expectPunct(&mut self.*, Tok.TK_COLON, chunkPool, embedPool, idents)
           let fTy = run Parser.parseVelTypeExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
-          if isTagPub && !checkPublicTypeSoundness(&session.types, fTy, false, 0) {
+          if isTagPub && List<TypeParamFrame>.length(&self.typeParamFrames) == usize.ZERO
+            && !checkPublicTypeSoundness(&session.types, fTy, false, 0) {
             run Parser.emitDiag(&mut self.*, DiagCode.PrivateTypeInPublicApi, fnSp)
           }
           run List<FieldSpec>.append(
@@ -5357,22 +6055,35 @@ impl Parser {
           let mut innerName = run Bytes.copy(Bytes.asSlice(&baseName))
           run Bytes.append(&mut innerName, b"__")
           run Bytes.append(&mut innerName, vSpell)
-          let ord = session.nextTagOrdinal
-          session.nextTagOrdinal = session.nextTagOrdinal + 1
-          let innerTagId = run session.types.declareTag(
-            TypeTagKind.Struct,
-            TagIdentity {
-              chunkInstance: vStart.chunkInstance,
-              localRecord: ord,
-              declSpellingDigest: ContentHash { high: u32.toU64(ord), low: u32.toU64(vTok.ident) },
-              sameDigestOrdinal: ord,
-              tagName: move innerName,
-              scopeId: ScopeTable.depth(&self.scope),
-              ownerModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
-            },
-          )
-          session.types.setTagVisibility(innerTagId, isTagPub, LOCAL_MODULE)
-          drop session.types.completeRecord(innerTagId, move innerFields, 0, 0)
+          let innerTagId = if Bytes.length(&recOwnerMod) > usize.ZERO {
+            run session.types.internCanonicalTag(
+              TypeTagKind.Struct,
+              Bytes.asSlice(&recOwnerMod),
+              Bytes.asSlice(&innerName),
+              isTagPub,
+              recOriginModId,
+            )
+          } else {
+            let ord = session.nextTagOrdinal
+            session.nextTagOrdinal = session.nextTagOrdinal + 1
+            let tid = run session.types.declareTag(
+              TypeTagKind.Struct,
+              TagIdentity {
+                chunkInstance: vStart.chunkInstance,
+                localRecord: ord,
+                declSpellingDigest: ContentHash { high: u32.toU64(ord), low: u32.toU64(vTok.ident) },
+                sameDigestOrdinal: ord,
+                tagName: move innerName,
+                scopeId: ScopeTable.depth(&self.scope),
+                ownerModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
+              },
+            )
+            session.types.setTagVisibility(tid, isTagPub, recOriginModId)
+            tid
+          }
+          if !session.types.tagRecord(innerTagId).isComplete {
+            drop session.types.completeRecord(innerTagId, move innerFields, 0, 0)
+          }
           payloadTy = run session.types.tagType(innerTagId)
         }
       }
@@ -5487,22 +6198,35 @@ impl Parser {
     if List<FieldSpec>.length(&payloadUnionFields) > usize.ZERO {
       let mut unionName = run Bytes.copy(Bytes.asSlice(&baseName))
       run Bytes.append(&mut unionName, b"__payload")
-      let uOrd = session.nextTagOrdinal
-      session.nextTagOrdinal = session.nextTagOrdinal + 1
-      let unionTagId = run session.types.declareTag(
-        TypeTagKind.Union,
-        TagIdentity {
-          chunkInstance: tagNameSpan.chunkInstance,
-          localRecord: uOrd,
-          declSpellingDigest: ContentHash { high: u32.toU64(uOrd), low: u32.toU64(tagIdent) },
-          sameDigestOrdinal: uOrd,
-          tagName: move unionName,
-          scopeId: ScopeTable.depth(&self.scope),
-          ownerModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
-        },
-      )
-      session.types.setTagVisibility(unionTagId, isTagPub, LOCAL_MODULE)
-      drop session.types.completeRecord(unionTagId, move payloadUnionFields, 0, 0)
+      let unionTagId = if Bytes.length(&recOwnerMod) > usize.ZERO {
+        run session.types.internCanonicalTag(
+          TypeTagKind.Union,
+          Bytes.asSlice(&recOwnerMod),
+          Bytes.asSlice(&unionName),
+          isTagPub,
+          recOriginModId,
+        )
+      } else {
+        let uOrd = session.nextTagOrdinal
+        session.nextTagOrdinal = session.nextTagOrdinal + 1
+        let tid = run session.types.declareTag(
+          TypeTagKind.Union,
+          TagIdentity {
+            chunkInstance: tagNameSpan.chunkInstance,
+            localRecord: uOrd,
+            declSpellingDigest: ContentHash { high: u32.toU64(uOrd), low: u32.toU64(tagIdent) },
+            sameDigestOrdinal: uOrd,
+            tagName: move unionName,
+            scopeId: ScopeTable.depth(&self.scope),
+            ownerModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
+          },
+        )
+        session.types.setTagVisibility(tid, isTagPub, recOriginModId)
+        tid
+      }
+      if !session.types.tagRecord(unionTagId).isComplete {
+        drop session.types.completeRecord(unionTagId, move payloadUnionFields, 0, 0)
+      }
       let unionTy = run session.types.tagType(unionTagId)
       run List<FieldSpec>.append(
         &mut outerFields,
@@ -6249,14 +6973,46 @@ impl Parser {
             }
           } else if pt.kind == CTokenKind.Ident {
             let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
-            if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
-              // `Enum.Variant` or `mod.Enum.Variant`
+            let nxtPatTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+            if isPunct(nxtPatTok, Tok.TK_DOT) || isPunct(nxtPatTok, Tok.TK_LT) {
+              // `Enum.Variant`, `GenericEnum<T>.Variant`, or `mod.GenericEnum<T>.Variant`
               let mut qualTy = TypeId.invalid()
-              match run ScopeTable.lookupOrdinary(&mut self.scope, idT.ident) {
-                Option<DeclRecord>.Some { value: rec } => {
+              if let Option<TypeId>.Some { value: tpTy } = Parser.lookupTypeParam(&self.*, idT.ident) {
+                qualTy = tpTy
+              } else {
+                let mut resolvedModOpt = Option<u32>.none()
+                let mut resolvedGenOpt = Option<u32>.none()
+                let mut resolvedTdOpt = Option<TypeId>.none()
+                if let Option<usize>.Some { value: envIdx } = Parser.lookupActiveTemplateEnv(&self.*, &session.*, idT.ident) {
+                  let topF = &List<TypeParamFrame>.asSlice(&self.typeParamFrames)[List<TypeParamFrame>.length(&self.typeParamFrames) - usize.ONE]
+                  let b = &List<TemplateEnvBinding>.asSlice(&List<GenericTemplate>.asSlice(&session.generics.templates)[u32.toUsize(topF.templateIdx)].envBindings)[envIdx]
+                  if b.kind == TemplateEnvKind.ModuleAlias {
+                    resolvedModOpt = Option<u32>.some(b.declId)
+                  } else if b.kind == TemplateEnvKind.GenericType {
+                    resolvedGenOpt = Option<u32>.some(b.declId)
+                  } else if b.kind == TemplateEnvKind.Type {
+                    resolvedTdOpt = Option<TypeId>.some(b.typeId)
+                  }
+                } else if let Option<DeclRecord>.Some { value: rec } = run ScopeTable.lookupOrdinary(&mut self.scope, idT.ident) {
                   if rec.kind == DeclKind.ModuleAlias {
-                    let mut curModId = rec.declId
+                    resolvedModOpt = Option<u32>.some(rec.declId)
+                  } else if rec.kind == DeclKind.GenericType {
+                    resolvedGenOpt = Option<u32>.some(rec.declId)
+                  } else if rec.kind == DeclKind.Typedef {
+                    resolvedTdOpt = Option<TypeId>.some(TypeId { index: rec.typeId })
+                  } else {
+                    run Parser.emitDiag(&mut self.*, DiagCode.MatchArmTypeMismatch, pSp)
+                    patOk = false
+                  }
+                } else {
+                  run Parser.emitDiag(&mut self.*, DiagCode.UndeclaredIdentifier, pSp)
+                  patOk = false
+                }
+                if patOk {
+                  if let Option<u32>.Some { value: initMod } = resolvedModOpt {
+                    let mut curModId = initMod
                     let mut resolvedType = Option<TypeId>.none()
+                    let mut resolvedGen = Option<u32>.none()
                     while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
                       drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
                       let mt = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
@@ -6285,6 +7041,10 @@ impl Parser {
                             resolvedType = Option<TypeId>.some(TypeId { index: res.typeId })
                             break
                           }
+                          if res.kind == NamespaceMemberKind.GenericType {
+                            resolvedGen = Option<u32>.some(res.declId)
+                            break
+                          }
                           run Parser.emitDiag(&mut self.*, DiagCode.MatchArmTypeMismatch, Span.fromToken(mt))
                           patOk = false
                           break
@@ -6292,24 +7052,28 @@ impl Parser {
                       }
                     }
                     if patOk {
-                      match resolvedType {
-                        Option<TypeId>.Some { value: rt } => { qualTy = rt }
-                        Option<TypeId>.None => {
-                          run Parser.emitDiag(&mut self.*, DiagCode.MatchArmTypeMismatch, pSp)
+                      if let Option<u32>.Some { value: gIdx } = resolvedGen {
+                        if let Option<List<TypeId>>.Some { value: gArgs } = move run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents) {
+                          qualTy = run Parser.instantiateGenericType(&mut self.*, gIdx, move gArgs, pSp, &mut session.*, chunkPool, embedPool, idents)
+                        } else {
                           patOk = false
                         }
+                      } else if let Option<TypeId>.Some { value: rt } = resolvedType {
+                        qualTy = rt
+                      } else {
+                        run Parser.emitDiag(&mut self.*, DiagCode.MatchArmTypeMismatch, pSp)
+                        patOk = false
                       }
                     }
-                  } else if rec.kind == DeclKind.Typedef {
-                    qualTy = TypeId { index: rec.typeId }
-                  } else {
-                    run Parser.emitDiag(&mut self.*, DiagCode.MatchArmTypeMismatch, pSp)
-                    patOk = false
+                  } else if let Option<u32>.Some { value: gIdx } = resolvedGenOpt {
+                    if let Option<List<TypeId>>.Some { value: gArgs } = move run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents) {
+                      qualTy = run Parser.instantiateGenericType(&mut self.*, gIdx, move gArgs, pSp, &mut session.*, chunkPool, embedPool, idents)
+                    } else {
+                      patOk = false
+                    }
+                  } else if let Option<TypeId>.Some { value: tdTy } = resolvedTdOpt {
+                    qualTy = tdTy
                   }
-                }
-                Option<DeclRecord>.None => {
-                  run Parser.emitDiag(&mut self.*, DiagCode.UndeclaredIdentifier, pSp)
-                  patOk = false
                 }
               }
               if patOk {
@@ -6902,6 +7666,18 @@ impl Parser {
       if self.velEnabled && isVelReservedKeywordName(IdentTable.spelling(idents, nt.ident)) {
         run Parser.emitDiag(&mut self.*, DiagCode.UnexpectedToken, tagNameSpan)
       }
+      if self.velEnabled && isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+        let lt = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        run Parser.emitDiag(&mut self.*, DiagCode.GenericNotAllowedHere, Span.fromToken(lt))
+        let mut gd: u32 = 1
+        while gd > 0 {
+          let sk = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          if sk.kind == CTokenKind.Eof { break }
+          if isPunct(sk, Tok.TK_LT) { gd = gd + 1 }
+          else if isPunct(sk, Tok.TK_GT) { gd = gd - 1 }
+          else if isPunct(sk, Tok.TK_RSHIFT) { gd = if gd >= 2 { gd - 2 } else { 0 } }
+        }
+      }
     }
 
     let isDef = isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LBRACE)
@@ -7043,6 +7819,48 @@ impl Parser {
       return tagType
     }
 
+    return run Parser.parseStructOrUnionBody(
+      &mut self.*,
+      typeTagId,
+      tagType,
+      scopeTagId,
+      tagIdent,
+      tagNameSpan,
+      hasName,
+      isTagPub,
+      alreadyCompleteInCurrentScope,
+      typeKind,
+      scopeKind,
+      isUnion,
+      move tagAttrs,
+      &mut session.*,
+      chunkPool,
+      embedPool,
+      idents,
+    )
+  }
+
+  effect fn parseStructOrUnionBody(
+    self: &mut Self,
+    typeTagId: TagId,
+    tagType: TypeId,
+    scopeTagId: u32,
+    tagIdent: u32,
+    tagNameSpan: Span,
+    hasName: bool,
+    isTagPub: bool,
+    alreadyCompleteInCurrentScope: bool,
+    typeKind: TypeTagKind,
+    scopeKind: ScopeTagKind,
+    isUnion: bool,
+    tagAttrs: AttrSet,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
     // Parse `{ member-declaration-list }`.
     drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `{`
     self.structMemberDepth = self.structMemberDepth + 1
@@ -7232,6 +8050,7 @@ impl Parser {
         }
 
         if self.velEnabled && isTagPub && isFieldPub
+          && List<TypeParamFrame>.length(&self.typeParamFrames) == usize.ZERO
           && !checkPublicTypeSoundness(&session.types, fieldTy, false, 0) {
           run Parser.emitDiag(&mut self.*, DiagCode.PrivateTypeInPublicApi, declRes.nameSpan)
         }
@@ -7351,6 +8170,18 @@ impl Parser {
       tagNameSpan = Span.fromToken(idTok)
       if self.velEnabled && isVelReservedKeywordName(IdentTable.spelling(idents, idTok.ident)) {
         run Parser.emitDiag(&mut self.*, DiagCode.UnexpectedToken, tagNameSpan)
+      }
+      if self.velEnabled && isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+        let lt = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        run Parser.emitDiag(&mut self.*, DiagCode.GenericNotAllowedHere, Span.fromToken(lt))
+        let mut gd: u32 = 1
+        while gd > 0 {
+          let sk = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          if sk.kind == CTokenKind.Eof { break }
+          if isPunct(sk, Tok.TK_LT) { gd = gd + 1 }
+          else if isPunct(sk, Tok.TK_GT) { gd = gd - 1 }
+          else if isPunct(sk, Tok.TK_RSHIFT) { gd = if gd >= 2 { gd - 2 } else { 0 } }
+        }
       }
     }
 
@@ -7542,6 +8373,44 @@ impl Parser {
       )
     }
 
+    return run Parser.parsePlainEnumBody(
+      &mut self.*,
+      typeTagId,
+      tagType,
+      scopeTagId,
+      tagIdent,
+      tagNameSpan,
+      hasName,
+      isTagPub,
+      hasFixedUnderlying,
+      fixedUnderlying,
+      false,
+      &mut session.*,
+      chunkPool,
+      embedPool,
+      idents,
+    )
+  }
+
+  effect fn parsePlainEnumBody(
+    self: &mut Self,
+    typeTagId: TagId,
+    tagType: TypeId,
+    scopeTagId: u32,
+    tagIdent: u32,
+    tagNameSpan: Span,
+    hasName: bool,
+    isTagPub: bool,
+    hasFixedUnderlying: bool,
+    fixedUnderlying: TypeId,
+    skipOuterEnumConsts: bool,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
     drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `{`
     let mut enums = List<EnumeratorSpec>.make()
     let mut enumIdents = List<u32>.make()
@@ -7610,44 +8479,46 @@ impl Parser {
         ConstVal.fromSigned(val, eTy)
       }
       let cvIdx = run session.addConstVal(move cv)
-      let eDigest = Scope.computeDeclDigest(
-        DeclKind.EnumConst,
-        Linkage.None,
-        typeDigest(&session.types, eTy),
-        false,
-        true,
-        val.lo,
-      )
-      let eRecIdx = run ScopeTable.declareOrdinary(
-        &mut self.scope,
-        eTok.ident,
-        DeclKind.EnumConst,
-        Linkage.None,
-        eTy.index,
-        cvIdx,
-        eDigest,
-        eStart.toLoc(),
-        false,
-        true,
-      )
-      if self.velEnabled {
-        ScopeTable.setDeclVisibility(&mut self.scope, eRecIdx, isTagPub, LOCAL_MODULE, false)
-      }
-      if self.recordingChunk && ScopeTable.isFileScope(&self.scope) {
-        run List<CachedDecl>.append(
-          &mut self.chunkDecls,
-          CachedDecl {
-            name: eTok.ident,
-            kind: DeclKind.EnumConst,
-            linkage: Linkage.None,
-            typeId: eTy.index,
-            declId: cvIdx,
-            declDigest: eDigest,
-            tokenIndex: eStart.tokenIndex,
-            isTentative: false,
-            isDefined: true,
-          },
+      if !skipOuterEnumConsts {
+        let eDigest = Scope.computeDeclDigest(
+          DeclKind.EnumConst,
+          Linkage.None,
+          typeDigest(&session.types, eTy),
+          false,
+          true,
+          val.lo,
         )
+        let eRecIdx = run ScopeTable.declareOrdinary(
+          &mut self.scope,
+          eTok.ident,
+          DeclKind.EnumConst,
+          Linkage.None,
+          eTy.index,
+          cvIdx,
+          eDigest,
+          eStart.toLoc(),
+          false,
+          true,
+        )
+        if self.velEnabled {
+          ScopeTable.setDeclVisibility(&mut self.scope, eRecIdx, isTagPub, LOCAL_MODULE, false)
+        }
+        if self.recordingChunk && ScopeTable.isFileScope(&self.scope) {
+          run List<CachedDecl>.append(
+            &mut self.chunkDecls,
+            CachedDecl {
+              name: eTok.ident,
+              kind: DeclKind.EnumConst,
+              linkage: Linkage.None,
+              typeId: eTy.index,
+              declId: cvIdx,
+              declDigest: eDigest,
+              tokenIndex: eStart.tokenIndex,
+              isTentative: false,
+              isDefined: true,
+            },
+          )
+        }
       }
       run List<EnumeratorSpec>.append(
         &mut enums,
@@ -8348,13 +9219,163 @@ impl Parser {
           continue
         }
         if noTypeYet {
-          if let Option<DeclRecord>.Some { value: rec } = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident) {
+          if let Option<TypeId>.Some { value: tpTy } = Parser.lookupTypeParam(&self.*, tok.ident) {
+            let tpTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+            explicitTy = tpTy
+            hasExplicitType = true
+            ms.otherCount = ms.otherCount + 1
+            endSpan = Span.fromToken(tpTok)
+            continue
+          }
+          let dsRecOpt = run ScopeTable.lookupOrdinary(&mut self.scope, tok.ident)
+          let dsIsBlockLocal = match dsRecOpt {
+            Option<DeclRecord>.Some { value: dr } => dr.scopeDepth > 0
+            Option<DeclRecord>.None => false
+          }
+          let mut handledEnvType = false
+          if self.velEnabled && !dsIsBlockLocal {
+            if let Option<usize>.Some { value: envIdx } = Parser.lookupActiveTemplateEnv(&self.*, &session.*, tok.ident) {
+              let topF = &List<TypeParamFrame>.asSlice(&self.typeParamFrames)[List<TypeParamFrame>.length(&self.typeParamFrames) - usize.ONE]
+              let b = &List<TemplateEnvBinding>.asSlice(&List<GenericTemplate>.asSlice(&session.generics.templates)[u32.toUsize(topF.templateIdx)].envBindings)[envIdx]
+              let bKind = b.kind
+              let bTy = b.typeId
+              let bDeclId = b.declId
+              if bKind == TemplateEnvKind.Type {
+                let tdTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                explicitTy = bTy
+                hasExplicitType = true
+                ms.otherCount = ms.otherCount + 1
+                endSpan = Span.fromToken(tdTok)
+                handledEnvType = true
+              } else if bKind == TemplateEnvKind.GenericType {
+                let gTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                let gSp = Span.fromToken(gTok)
+                if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+                  if let Option<List<TypeId>>.Some { value: gArgs } = move run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents) {
+                    explicitTy = run Parser.instantiateGenericType(&mut self.*, bDeclId, move gArgs, gSp, &mut session.*, chunkPool, embedPool, idents)
+                  } else {
+                    explicitTy = session.types.intType()
+                    hasError = true
+                  }
+                } else {
+                  run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, gSp)
+                  explicitTy = session.types.intType()
+                  hasError = true
+                }
+                hasExplicitType = true
+                ms.otherCount = ms.otherCount + 1
+                endSpan = gSp
+                handledEnvType = true
+              } else if bKind == TemplateEnvKind.ModuleAlias {
+                let cpMod = TokenStream.save(&self.stream)
+                let firstModTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+                  let mut curModId = bDeclId
+                  let mut lastSpan = Span.fromToken(firstModTok)
+                  let mut resolvedOpt = Option<ResolvedExport>.none()
+                  let mut errEmitted = false
+                  while isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_DOT) {
+                    drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                    let mTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+                    if mTok.kind != CTokenKind.Ident {
+                      run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(mTok))
+                      errEmitted = true
+                      break
+                    }
+                    let idT = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+                    lastSpan = Span.fromToken(idT)
+                    match self.scope.lookupModuleMember(curModId, idT.ident) {
+                      Option<ResolvedExport>.None => {
+                        run Parser.emitDiag(&mut self.*, DiagCode.UnknownModuleMember, lastSpan)
+                        errEmitted = true
+                        break
+                      }
+                      Option<ResolvedExport>.Some { value: res } => {
+                        if !res.isPublic {
+                          run Parser.emitDiag(&mut self.*, DiagCode.PrivateMemberAccess, lastSpan)
+                          errEmitted = true
+                          break
+                        }
+                        if res.kind == NamespaceMemberKind.ModuleAlias {
+                          curModId = res.declId
+                          resolvedOpt = Option<ResolvedExport>.some(res)
+                          continue
+                        }
+                        resolvedOpt = Option<ResolvedExport>.some(res)
+                        break
+                      }
+                    }
+                  }
+                  if errEmitted {
+                    explicitTy = session.types.intType()
+                    hasExplicitType = true
+                    hasError = true
+                    ms.otherCount = ms.otherCount + 1
+                    endSpan = lastSpan
+                    handledEnvType = true
+                  } else if let Option<ResolvedExport>.Some { value: res } = resolvedOpt {
+                    if res.kind == NamespaceMemberKind.Type {
+                      explicitTy = TypeId { index: res.typeId }
+                    } else if res.kind == NamespaceMemberKind.GenericType {
+                      if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+                        if let Option<List<TypeId>>.Some { value: gArgs } = move run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents) {
+                          explicitTy = run Parser.instantiateGenericType(&mut self.*, res.declId, move gArgs, lastSpan, &mut session.*, chunkPool, embedPool, idents)
+                        } else {
+                          explicitTy = session.types.intType()
+                          hasError = true
+                        }
+                      } else {
+                        run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, lastSpan)
+                        explicitTy = session.types.intType()
+                        hasError = true
+                      }
+                    } else {
+                      run Parser.emitDiag(&mut self.*, DiagCode.UnexpectedToken, lastSpan)
+                      explicitTy = session.types.intType()
+                      hasError = true
+                    }
+                    hasExplicitType = true
+                    ms.otherCount = ms.otherCount + 1
+                    endSpan = lastSpan
+                    handledEnvType = true
+                  }
+                }
+                if !handledEnvType {
+                  TokenStream.restore(&mut self.stream, cpMod)
+                }
+              }
+            }
+          }
+          if handledEnvType {
+            continue
+          }
+          if let Option<DeclRecord>.Some { value: rec } = dsRecOpt {
             if rec.kind == DeclKind.Typedef {
               let tdTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
               explicitTy = TypeId { index: rec.typeId }
               hasExplicitType = true
               ms.otherCount = ms.otherCount + 1
               endSpan = Span.fromToken(tdTok)
+              continue
+            }
+            if self.velEnabled && rec.kind == DeclKind.GenericType {
+              let gTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+              let gSp = Span.fromToken(gTok)
+              if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+                if let Option<List<TypeId>>.Some { value: gArgs } = move run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents) {
+                  explicitTy = run Parser.instantiateGenericType(&mut self.*, rec.declId, move gArgs, gSp, &mut session.*, chunkPool, embedPool, idents)
+                } else {
+                  explicitTy = session.types.intType()
+                  hasError = true
+                }
+              } else {
+                run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, gSp)
+                explicitTy = session.types.intType()
+                hasError = true
+              }
+              hasExplicitType = true
+              ms.otherCount = ms.otherCount + 1
+              endSpan = gSp
               continue
             }
             if self.velEnabled && rec.kind == DeclKind.ModuleAlias {
@@ -8408,6 +9429,24 @@ impl Parser {
                 if let Option<ResolvedExport>.Some { value: res } = resolvedOpt {
                   if res.kind == NamespaceMemberKind.Type {
                     explicitTy = TypeId { index: res.typeId }
+                    hasExplicitType = true
+                    ms.otherCount = ms.otherCount + 1
+                    endSpan = lastSpan
+                    continue
+                  }
+                  if res.kind == NamespaceMemberKind.GenericType {
+                    if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT) {
+                      if let Option<List<TypeId>>.Some { value: gArgs } = move run Parser.parseGenericTypeArgList(&mut self.*, &mut session.*, chunkPool, embedPool, idents) {
+                        explicitTy = run Parser.instantiateGenericType(&mut self.*, res.declId, move gArgs, lastSpan, &mut session.*, chunkPool, embedPool, idents)
+                      } else {
+                        explicitTy = session.types.intType()
+                        hasError = true
+                      }
+                    } else {
+                      run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, lastSpan)
+                      explicitTy = session.types.intType()
+                      hasError = true
+                    }
                     hasExplicitType = true
                     ms.otherCount = ms.otherCount + 1
                     endSpan = lastSpan
@@ -10585,6 +11624,1331 @@ impl Parser {
   }
 
   // -------------------------------------------------------------------------
+  // Generics (`S6`): <T> parsing, capture, monomorphization, inference, V2
+  // -------------------------------------------------------------------------
+
+  effect fn ensureInferTVars(
+    session: &mut DeclSession,
+    needed: usize,
+    velModPath: &[u8],
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let u8Ty = session.types.scalar(ScalarKind.UnsignedChar)
+    while List<TypeId>.length(&session.generics.inferTVars) < needed {
+      let idx = List<TypeId>.length(&session.generics.inferTVars)
+      let mut name = run Bytes.copy(b"__vel_infer_tvar_")
+      run appendDecU32Bytes(&mut name, usize.toU32(idx))
+      let mut owner = run Bytes.copy(b"__vel_infer__:")
+      run Bytes.append(&mut owner, velModPath)
+      let tagId = run session.types.internCanonicalTag(
+        TypeTagKind.Struct,
+        Bytes.asSlice(&owner),
+        Bytes.asSlice(&name),
+        true,
+        LOCAL_MODULE,
+      )
+      if !session.types.tagRecord(tagId).isComplete {
+        let mut fields = List<FieldSpec>.make()
+        run List<FieldSpec>.append(
+          &mut fields,
+          FieldSpec {
+            name: run Bytes.copy(b"_t"),
+            ty: u8Ty,
+            isBitField: false,
+            bitWidth: 0,
+            explicitAlign: 0,
+            isAnonymousRecord: false,
+            isFlexibleArray: false,
+            isPublic: true,
+          },
+        )
+        drop session.types.completeRecord(tagId, move fields, 0, 0)
+      }
+      let ty = run session.types.tagType(tagId)
+      run List<TypeId>.append(&mut session.generics.inferTVars, ty)
+    }
+    return ()
+  }
+
+  fn inferTVarIndex(ty: TypeId, tvars: &[TypeId]) -> Option<usize> {
+    let mut i = usize.ZERO
+    while i < tvars.length {
+      if tvars[i].index == ty.index {
+        return Option<usize>.some(i)
+      }
+      i = i + usize.ONE
+    }
+    return Option<usize>.none()
+  }
+
+  fn patternUsesUnboundTVar(
+    patTy: TypeId,
+    tvars: &[TypeId],
+    bound: &[TypeId],
+    types: &TypeArena,
+    depth: u32,
+  ) -> bool {
+    if !patTy.isValid() || depth > 32 {
+      return false
+    }
+    let u = types.desugarTypedef(patTy)
+    if let Option<usize>.Some { value: idx } = Parser.inferTVarIndex(u, tvars) {
+      return !bound[idx].isValid()
+    }
+    let n = types.node(u)
+    return match n.kind {
+      TypeKind.Pointer | TypeKind.Array | TypeKind.Qualified | TypeKind.Atomic => {
+        Parser.patternUsesUnboundTVar(n.inner, tvars, bound, types, depth + 1)
+      }
+      TypeKind.Function => {
+        if Parser.patternUsesUnboundTVar(n.inner, tvars, bound, types, depth + 1) {
+          return true
+        }
+        let ps = List<TypeId>.asSlice(&n.params)
+        let mut i = usize.ZERO
+        while i < ps.length {
+          if Parser.patternUsesUnboundTVar(ps[i], tvars, bound, types, depth + 1) {
+            return true
+          }
+          i = i + usize.ONE
+        }
+        false
+      }
+      TypeKind.Tag => {
+        let gArgs = List<TypeId>.asSlice(&types.tagRecord(n.tag).genericArgTypes)
+        let mut i = usize.ZERO
+        while i < gArgs.length {
+          if Parser.patternUsesUnboundTVar(gArgs[i], tvars, bound, types, depth + 1) {
+            return true
+          }
+          i = i + usize.ONE
+        }
+        false
+      }
+      _ => false
+    }
+  }
+
+  fn unifyTypePattern(
+    patTy: TypeId,
+    argTy: TypeId,
+    isTopLevel: bool,
+    tvars: &[TypeId],
+    bound: &mut List<TypeId>,
+    types: &TypeArena,
+    target: &CTarget,
+    mode: LanguageMode,
+    hasConflict: &mut bool,
+    depth: u32,
+  ) -> () {
+    if !patTy.isValid() || !argTy.isValid() || depth > 32 {
+      return ()
+    }
+    let p0 = types.desugarTypedef(patTy)
+    let a0 = types.desugarTypedef(argTy)
+    let p = if isTopLevel { types.unqualified(p0) } else { p0 }
+    let a = if isTopLevel { types.unqualified(a0) } else { a0 }
+
+    if let Option<usize>.Some { value: ti } = Parser.inferTVarIndex(types.unqualified(p), tvars) {
+      let bindVal = if isTopLevel { types.unqualified(argTy) } else { argTy }
+      let prev = List<TypeId>.get(&bound.*, ti)
+      if !prev.isValid() {
+        List<TypeId>.set(&mut bound.*, ti, bindVal)
+      } else {
+        let bn = types.unqualified(types.desugarTypedef(prev))
+        let cn = types.unqualified(types.desugarTypedef(bindVal))
+        if !bn.equals(cn) && !types.isCompatible(bn, cn, target, mode) {
+          hasConflict.* = true
+        }
+      }
+      return ()
+    }
+
+    let pUnq = types.unqualified(p)
+    let aUnq = types.unqualified(a)
+    let pn = types.node(pUnq)
+    let an = types.node(aUnq)
+    match pn.kind {
+      TypeKind.Pointer => {
+        if an.kind == TypeKind.Pointer || an.kind == TypeKind.Array {
+          Parser.unifyTypePattern(pn.inner, an.inner, false, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+        }
+      }
+      TypeKind.Array => {
+        if an.kind == TypeKind.Array {
+          Parser.unifyTypePattern(pn.inner, an.inner, false, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+        }
+      }
+      TypeKind.Function => {
+        if an.kind == TypeKind.Pointer {
+          let aIn = types.unqualified(types.desugarTypedef(an.inner))
+          if types.isFunction(aIn) {
+            Parser.unifyTypePattern(pUnq, aIn, false, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+            return ()
+          }
+        }
+        if an.kind == TypeKind.Function {
+          Parser.unifyTypePattern(pn.inner, an.inner, true, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+          let pPs = List<TypeId>.asSlice(&pn.params)
+          let aPs = List<TypeId>.asSlice(&an.params)
+          let mut i = usize.ZERO
+          while i < pPs.length && i < aPs.length {
+            Parser.unifyTypePattern(pPs[i], aPs[i], true, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+            i = i + usize.ONE
+          }
+        }
+      }
+      TypeKind.Tag => {
+        if an.kind == TypeKind.Tag {
+          let pRec = types.tagRecord(pn.tag)
+          let aRec = types.tagRecord(an.tag)
+          let pTName = Bytes.asSlice(&pRec.genericTemplateName)
+          let aTName = Bytes.asSlice(&aRec.genericTemplateName)
+          if pTName.length > usize.ZERO
+            && sameBytes(pTName, aTName)
+            && sameBytes(Bytes.asSlice(&pRec.genericOwnerModule), Bytes.asSlice(&aRec.genericOwnerModule)) {
+            let pArgs = List<TypeId>.asSlice(&pRec.genericArgTypes)
+            let aArgs = List<TypeId>.asSlice(&aRec.genericArgTypes)
+            let mut i = usize.ZERO
+            while i < pArgs.length && i < aArgs.length {
+              Parser.unifyTypePattern(pArgs[i], aArgs[i], false, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+              i = i + usize.ONE
+            }
+          }
+        }
+      }
+      TypeKind.Atomic => {
+        if an.kind == TypeKind.Atomic {
+          Parser.unifyTypePattern(pn.inner, an.inner, false, tvars, &mut bound.*, types, target, mode, &mut hasConflict.*, depth + 1)
+        }
+      }
+      _ => {}
+    }
+    return ()
+  }
+
+  effect fn captureOneTokenInto(
+    self: &Self,
+    mut tok: CToken,
+    outTokens: &mut List<CToken>,
+    outArena: &mut Bytes,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if tok.dataLen > 0 {
+      let slice = TokenStream.tokenData(&self.stream, tok)
+      let newStart = usize.toU32(Bytes.length(&outArena.*))
+      run Bytes.append(&mut outArena.*, slice)
+      tok.dataStart = newStart
+    }
+    run List<CToken>.append(&mut outTokens.*, tok)
+    return ()
+  }
+
+  effect fn parseGenericParamList(
+    self: &mut Self,
+    identsOut: &mut List<u32>,
+    namesOut: &mut List<Bytes>,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let lt = run Parser.expectPunct(&mut self.*, Tok.TK_LT, chunkPool, embedPool, idents)
+    let firstPeek = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+    if isPunct(firstPeek, Tok.TK_GT) || isPunct(firstPeek, Tok.TK_RSHIFT) {
+      drop run TokenStream.eatGenericGt(&mut self.stream, chunkPool, embedPool, idents, &self.target)
+      run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, Span.merge(Span.fromToken(lt), Span.fromToken(firstPeek)))
+      return false
+    }
+    while true {
+      let pTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if pTok.kind != CTokenKind.Ident {
+        run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(pTok))
+        return false
+      }
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      let pSpan = Span.fromToken(pTok)
+      let pSpell = IdentTable.spelling(idents, pTok.ident)
+      let mut invalid = isVelReservedKeywordName(pSpell) || sameBytes(pSpell, b"pub")
+      if !invalid {
+        let prevs = List<u32>.asSlice(&identsOut.*)
+        let mut pi = usize.ZERO
+        while pi < prevs.length {
+          if prevs[pi] == pTok.ident {
+            invalid = true
+            break
+          }
+          pi = pi + usize.ONE
+        }
+      }
+      if invalid {
+        run Parser.emitDiag(&mut self.*, DiagCode.InvalidGenericTypeParam, pSpan)
+      }
+      run List<u32>.append(&mut identsOut.*, pTok.ident)
+      run List<Bytes>.append(&mut namesOut.*, run Bytes.copy(pSpell))
+      if Option<CToken>.isNone(&run Parser.eatPunct(&mut self.*, Tok.TK_COMMA, chunkPool, embedPool, idents)) {
+        break
+      }
+      let afterComma = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if isPunct(afterComma, Tok.TK_GT) || isPunct(afterComma, Tok.TK_RSHIFT) {
+        break
+      }
+    }
+    let gtOpt = run TokenStream.eatGenericGt(&mut self.stream, chunkPool, embedPool, idents, &self.target)
+    run Parser.drainStreamDiags(&mut self.*)
+    if Option<CToken>.isNone(&gtOpt) {
+      let errTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(errTok))
+      return false
+    }
+    return List<u32>.length(&identsOut.*) > usize.ZERO
+  }
+
+  effect fn parseGenericTypeArgList(
+    self: &mut Self,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Option<List<TypeId>>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let lt = run Parser.expectPunct(&mut self.*, Tok.TK_LT, chunkPool, embedPool, idents)
+    let firstPeek = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+    if isPunct(firstPeek, Tok.TK_GT) || isPunct(firstPeek, Tok.TK_RSHIFT) {
+      drop run TokenStream.eatGenericGt(&mut self.stream, chunkPool, embedPool, idents, &self.target)
+      run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, Span.merge(Span.fromToken(lt), Span.fromToken(firstPeek)))
+      return Option<List<TypeId>>.none()
+    }
+    let mut args = List<TypeId>.make()
+    while true {
+      let aTy = run Parser.parseVelTypeExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      run List<TypeId>.append(&mut args, aTy)
+      if Option<CToken>.isNone(&run Parser.eatPunct(&mut self.*, Tok.TK_COMMA, chunkPool, embedPool, idents)) {
+        break
+      }
+      let afterComma = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if isPunct(afterComma, Tok.TK_GT) || isPunct(afterComma, Tok.TK_RSHIFT) {
+        break
+      }
+    }
+    let gtOpt = run TokenStream.eatGenericGt(&mut self.stream, chunkPool, embedPool, idents, &self.target)
+    run Parser.drainStreamDiags(&mut self.*)
+    if Option<CToken>.isNone(&gtOpt) {
+      let errTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(errTok))
+      return Option<List<TypeId>>.none()
+    }
+    return Option<List<TypeId>>.some(move args)
+  }
+
+  effect fn captureBalancedGroup(
+    self: &mut Self,
+    openPunct: u8,
+    closePunct: u8,
+    outTokens: &mut List<CToken>,
+    outArena: &mut Bytes,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let openTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+    if !isPunct(openTok, openPunct) {
+      return false
+    }
+    let consumedOpen = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+    run Parser.captureOneTokenInto(&self.*, consumedOpen, &mut outTokens.*, &mut outArena.*)
+    let mut depth: u32 = 1
+    while depth > 0 {
+      let t = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      if t.kind == CTokenKind.Eof {
+        run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(openTok))
+        return false
+      }
+      if isPunct(t, openPunct) {
+        depth = depth + 1
+      } else if isPunct(t, closePunct) {
+        depth = depth - 1
+      }
+      run Parser.captureOneTokenInto(&self.*, t, &mut outTokens.*, &mut outArena.*)
+    }
+    return true
+  }
+
+  effect fn peekIsVelGenericDecl(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> bool
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.velEnabled {
+      return false
+    }
+    let cp = TokenStream.save(&self.stream)
+    let mut matched = false
+    let t0 = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+    if isKw(t0, Keyword.Struct) || isKw(t0, Keyword.Union) || isKw(t0, Keyword.Enum) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      let t1 = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if t1.kind == CTokenKind.Ident {
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        matched = isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT)
+      }
+    } else if isKw(t0, Keyword.Typedef) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      let t1 = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if t1.kind == CTokenKind.Ident {
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        matched = isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT)
+      }
+    } else {
+      let mut step: u32 = 0
+      while step < 16 {
+        step = step + 1
+        let t = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+        if isKw(t, Keyword.Extern) || isKw(t, Keyword.Static) || isKw(t, Keyword.Inline) || isKw(t, Keyword.Noreturn) {
+          drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          continue
+        }
+        break
+      }
+      let fnTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+      if fnTok.kind == CTokenKind.Ident && sameBytes(IdentTable.spelling(idents, fnTok.ident), b"fn") {
+        drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+        let nameTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+        if nameTok.kind == CTokenKind.Ident {
+          drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          matched = isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LT)
+        }
+      }
+    }
+    TokenStream.restore(&mut self.stream, cp)
+    return matched
+  }
+
+  effect fn parseVelGenericDecl(
+    self: &mut Self,
+    isPub: bool,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut isInline = false
+    let mut tKind = GenericTemplateKind.Struct
+    let firstTok = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+    if isKw(firstTok, Keyword.Struct) || isKw(firstTok, Keyword.Union) || isKw(firstTok, Keyword.Enum) {
+      let kw = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      tKind = if kw.keyword == Keyword.Struct {
+        GenericTemplateKind.Struct
+      } else if kw.keyword == Keyword.Union {
+        GenericTemplateKind.Union
+      } else {
+        GenericTemplateKind.Enum
+      }
+    } else if isKw(firstTok, Keyword.Typedef) {
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+      tKind = GenericTemplateKind.Typedef
+    } else {
+      let specs = run Parser.parseVelModifierPrefix(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      isInline = specs.isInline
+      if u32.bitAnd(specs.storageClass, SC_STATIC) != 0 && isPub {
+        run Parser.emitDiag(&mut self.*, DiagCode.InvalidPubModifier, Span.fromToken(firstTok))
+      }
+      drop run Parser.next(&mut self.*, chunkPool, embedPool, idents) // `fn`
+      tKind = GenericTemplateKind.Function
+    }
+
+    let nameTok = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+    let nameSpan = Span.fromToken(nameTok)
+    let nameSpell = IdentTable.spelling(idents, nameTok.ident)
+    if isVelReservedKeywordName(nameSpell) {
+      run Parser.emitDiag(&mut self.*, DiagCode.UnexpectedToken, nameSpan)
+    }
+
+    let mut tpIdents = List<u32>.make()
+    let mut tpNames = List<Bytes>.make()
+    drop run Parser.parseGenericParamList(&mut self.*, &mut tpIdents, &mut tpNames, chunkPool, embedPool, idents)
+
+    let mut tmplTokens = List<CToken>.make()
+    let mut tmplArena = Bytes.make()
+    let mut sigEndIdx = usize.ZERO
+
+    match tKind {
+      GenericTemplateKind.Struct | GenericTemplateKind.Union => {
+        if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LBRACE) {
+          let badT = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          run Parser.emitDiag(&mut self.*, DiagCode.GenericNotAllowedHere, Span.fromToken(badT))
+          drop run Parser.eatPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
+          return ()
+        }
+        drop run Parser.captureBalancedGroup(&mut self.*, Tok.TK_LBRACE, Tok.TK_RBRACE, &mut tmplTokens, &mut tmplArena, chunkPool, embedPool, idents)
+        drop run Parser.eatPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      }
+      GenericTemplateKind.Enum => {
+        if Option<CToken>.isSome(&run Parser.eatPunct(&mut self.*, Tok.TK_COLON, chunkPool, embedPool, idents)) {
+          let cTok = TS.makeBaseToken(CTokenKind.Punct, nameSpan.toLoc(), Loc.LineCol { line: 1, col: 1 })
+          let mut colonT = cTok
+          colonT.punct = Tok.TK_COLON
+          run List<CToken>.append(&mut tmplTokens, colonT)
+          while true {
+            let cur = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+            if cur.kind == CTokenKind.Eof || isPunct(cur, Tok.TK_LBRACE) {
+              break
+            }
+            let ct = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+            run Parser.captureOneTokenInto(&self.*, ct, &mut tmplTokens, &mut tmplArena)
+          }
+        }
+        if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LBRACE) {
+          let badT = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          run Parser.emitDiag(&mut self.*, DiagCode.GenericNotAllowedHere, Span.fromToken(badT))
+          drop run Parser.eatPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
+          return ()
+        }
+        drop run Parser.captureBalancedGroup(&mut self.*, Tok.TK_LBRACE, Tok.TK_RBRACE, &mut tmplTokens, &mut tmplArena, chunkPool, embedPool, idents)
+        drop run Parser.eatPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      }
+      GenericTemplateKind.Typedef => {
+        drop run Parser.expectPunct(&mut self.*, Tok.TK_EQ, chunkPool, embedPool, idents)
+        while true {
+          let cur = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          if cur.kind == CTokenKind.Eof || isPunct(cur, Tok.TK_SEMI) {
+            break
+          }
+          let ct = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          run Parser.captureOneTokenInto(&self.*, ct, &mut tmplTokens, &mut tmplArena)
+        }
+        drop run Parser.expectPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      }
+      GenericTemplateKind.Function => {
+        if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LPAREN) {
+          let badT = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          run Parser.emitDiag(&mut self.*, DiagCode.ExpectedToken, Span.fromToken(badT))
+          return ()
+        }
+        drop run Parser.captureBalancedGroup(&mut self.*, Tok.TK_LPAREN, Tok.TK_RPAREN, &mut tmplTokens, &mut tmplArena, chunkPool, embedPool, idents)
+        if isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_ARROW) {
+          let arr = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+          run Parser.captureOneTokenInto(&self.*, arr, &mut tmplTokens, &mut tmplArena)
+          let mut pDepth: u32 = 0
+          let mut bDepth: u32 = 0
+          let mut aDepth: u32 = 0
+          while true {
+            let cur = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+            if cur.kind == CTokenKind.Eof {
+              break
+            }
+            if pDepth == 0 && bDepth == 0 && aDepth == 0 && (isPunct(cur, Tok.TK_LBRACE) || isPunct(cur, Tok.TK_SEMI)) {
+              break
+            }
+            let ct = run Parser.next(&mut self.*, chunkPool, embedPool, idents)
+            if isPunct(ct, Tok.TK_LPAREN) { pDepth = pDepth + 1 }
+            else if isPunct(ct, Tok.TK_RPAREN) && pDepth > 0 { pDepth = pDepth - 1 }
+            else if isPunct(ct, Tok.TK_LBRACKET) { bDepth = bDepth + 1 }
+            else if isPunct(ct, Tok.TK_RBRACKET) && bDepth > 0 { bDepth = bDepth - 1 }
+            else if isPunct(ct, Tok.TK_LT) { aDepth = aDepth + 1 }
+            else if isPunct(ct, Tok.TK_GT) && aDepth > 0 { aDepth = aDepth - 1 }
+            else if isPunct(ct, Tok.TK_RSHIFT) && aDepth > 0 {
+              aDepth = if aDepth >= 2 { aDepth - 2 } else { 0 }
+            }
+            run Parser.captureOneTokenInto(&self.*, ct, &mut tmplTokens, &mut tmplArena)
+          }
+        }
+        sigEndIdx = List<CToken>.length(&tmplTokens)
+        if !isPunct(run Parser.peek(&mut self.*, chunkPool, embedPool, idents), Tok.TK_LBRACE) {
+          let badT = run Parser.peek(&mut self.*, chunkPool, embedPool, idents)
+          run Parser.emitDiag(&mut self.*, DiagCode.GenericNotAllowedHere, Span.fromToken(badT))
+          drop run Parser.eatPunct(&mut self.*, Tok.TK_SEMI, chunkPool, embedPool, idents)
+          return ()
+        }
+        drop run Parser.captureBalancedGroup(&mut self.*, Tok.TK_LBRACE, Tok.TK_RBRACE, &mut tmplTokens, &mut tmplArena, chunkPool, embedPool, idents)
+      }
+    }
+
+    let tokHash = Gen.computeTemplateTokensHash(
+      tKind,
+      List<Bytes>.asSlice(&tpNames),
+      List<CToken>.asSlice(&tmplTokens),
+      Bytes.asSlice(&tmplArena),
+      idents,
+    )
+    let tmplIdx = usize.toU32(List<GenericTemplate>.length(&session.generics.templates))
+    run List<GenericTemplate>.append(
+      &mut session.generics.templates,
+      GenericTemplate {
+        kind: tKind,
+        name: run Bytes.copy(nameSpell),
+        nameIdent: nameTok.ident,
+        definingModule: run Bytes.copy(Bytes.asSlice(&self.velModulePath)),
+        definingModuleId: self.velModuleId,
+        isPublic: isPub,
+        isImported: false,
+        isInline: isInline,
+        typeParams: move tpNames,
+        typeParamIdents: move tpIdents,
+        tokens: move tmplTokens,
+        dataArena: move tmplArena,
+        sigEndIdx: sigEndIdx,
+        tokensHash: tokHash,
+        envBindings: List<TemplateEnvBinding>.make(),
+        aliasMembers: List<TemplateAliasMember>.make(),
+        span: nameSpan,
+      },
+    )
+    let declKind = if tKind == GenericTemplateKind.Function { DeclKind.GenericFn } else { DeclKind.GenericType }
+    if let Option<DeclRecord>.Some { value: existing } = ScopeTable.lookupOrdinaryInCurrentScope(&self.scope, nameTok.ident) {
+      run Parser.emitDiagWithOuterNote(
+        &mut self.*,
+        DiagCode.RedeclarationDifferentKind,
+        nameSpan,
+        OuterNoteKind.OrdinaryDecl,
+        nameTok.ident,
+        existing.loc,
+      )
+      return ()
+    }
+    let recIdx = run ScopeTable.declareOrdinary(
+      &mut self.scope,
+      nameTok.ident,
+      declKind,
+      Linkage.None,
+      TypeId.invalid().index,
+      tmplIdx,
+      tokHash,
+      nameSpan.toLoc(),
+      false,
+      true,
+    )
+    ScopeTable.setDeclVisibility(&mut self.scope, recIdx, isPub, LOCAL_MODULE, false)
+    return ()
+  }
+
+  effect fn instantiateGenericType(
+    self: &mut Self,
+    templateIdx: u32,
+    argTypes: List<TypeId>,
+    sp: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> TypeId
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tIdx = u32.toUsize(templateIdx)
+    if tIdx >= List<GenericTemplate>.length(&session.generics.templates) {
+      return session.types.intType()
+    }
+    let expectedCount = List<Bytes>.length(&List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx].typeParams)
+    if List<TypeId>.length(&argTypes) != expectedCount {
+      run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, sp)
+      return session.types.intType()
+    }
+    if let Option<usize>.Some { value: hitIdx } = GenericRegistry.lookupMonoType(&session.generics, templateIdx, List<TypeId>.asSlice(&argTypes)) {
+      let existingTy = List<MonoTypeEntry>.asSlice(&session.generics.monoTypes)[hitIdx].resultTy
+      return if existingTy.isValid() { existingTy } else { session.types.intType() }
+    }
+    if self.monoDepth >= MAX_MONO_DEPTH {
+      run Parser.emitDiag(&mut self.*, DiagCode.MemberIncompleteType, sp)
+      return session.types.intType()
+    }
+
+    let tmplRef = &List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx]
+    let tKind = tmplRef.kind
+    let tPub = tmplRef.isPublic
+    let tDefMod = run Bytes.copy(Bytes.asSlice(&tmplRef.definingModule))
+    let tDefModId = tmplRef.definingModuleId
+    let tName = run Bytes.copy(Bytes.asSlice(&tmplRef.name))
+    let tNameIdent = tmplRef.nameIdent
+    let mut toksCopy = run List<CToken>.makeWithCapacity(List<CToken>.length(&tmplRef.tokens))
+    let rawToks = List<CToken>.asSlice(&tmplRef.tokens)
+    let mut ti = usize.ZERO
+    while ti < rawToks.length {
+      run List<CToken>.append(&mut toksCopy, rawToks[ti])
+      ti = ti + usize.ONE
+    }
+    drop rawToks
+    let arenaCopy = run Bytes.copy(Bytes.asSlice(&tmplRef.dataArena))
+    drop tmplRef
+
+    if tKind == GenericTemplateKind.Typedef {
+      let mEntryIdx = List<MonoTypeEntry>.length(&session.generics.monoTypes)
+      let mut argsCopy = run List<TypeId>.makeWithCapacity(List<TypeId>.length(&argTypes))
+      let mut ai = usize.ZERO
+      while ai < List<TypeId>.length(&argTypes) {
+        run List<TypeId>.append(&mut argsCopy, List<TypeId>.get(&argTypes, ai))
+        ai = ai + usize.ONE
+      }
+      run List<MonoTypeEntry>.append(
+        &mut session.generics.monoTypes,
+        MonoTypeEntry {
+          templateIdx: templateIdx,
+          argTypes: move argsCopy,
+          resultTy: TypeId.invalid(),
+          inProgress: true,
+        },
+      )
+      self.monoDepth = self.monoDepth + 1
+      run Parser.pushTypeParamFrame(&mut self.*, templateIdx, List<TypeId>.asSlice(&argTypes), &session.*)
+      run TokenStream.pushSynthetic(&mut self.stream, move toksCopy, move arenaCopy)
+      let resolvedTy = run Parser.parseVelTypeExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+      TokenStream.popSynthetic(&mut self.stream)
+      Parser.popTypeParamFrame(&mut self.*)
+      self.monoDepth = self.monoDepth - 1
+      let ms = List<MonoTypeEntry>.asMutSlice(&mut session.generics.monoTypes)
+      ms[mEntryIdx].resultTy = resolvedTy
+      ms[mEntryIdx].inProgress = false
+      return resolvedTy
+    }
+
+    let mangledName = run Gen.mangleGenericTypeName(Bytes.asSlice(&tName), List<TypeId>.asSlice(&argTypes), &session.types)
+    let typeTagKind = match tKind {
+      GenericTemplateKind.Struct => TypeTagKind.Struct
+      GenericTemplateKind.Union => TypeTagKind.Union
+      GenericTemplateKind.Enum => TypeTagKind.Enum
+      GenericTemplateKind.Typedef | GenericTemplateKind.Function => TypeTagKind.Struct
+    }
+    let scopeTagKind = match tKind {
+      GenericTemplateKind.Struct => ScopeTagKind.Struct
+      GenericTemplateKind.Union => ScopeTagKind.Union
+      GenericTemplateKind.Enum => ScopeTagKind.Enum
+      GenericTemplateKind.Typedef | GenericTemplateKind.Function => ScopeTagKind.Struct
+    }
+
+    let mut tagId = TagId.invalid()
+    if tKind == GenericTemplateKind.Enum {
+      if let Option<TagId>.Some { value: existingTagged } = session.types.findCanonicalTag(TypeTagKind.Struct, Bytes.asSlice(&tDefMod), Bytes.asSlice(&mangledName)) {
+        if session.types.tagRecord(existingTagged).isTaggedEnum {
+          tagId = existingTagged
+        }
+      }
+    }
+    if !tagId.isValid() {
+      tagId = run session.types.internCanonicalTag(
+        typeTagKind,
+        Bytes.asSlice(&tDefMod),
+        Bytes.asSlice(&mangledName),
+        tPub,
+        tDefModId,
+      )
+    }
+    run session.types.setTagGenericOrigin(tagId, Bytes.asSlice(&tDefMod), Bytes.asSlice(&tName), List<TypeId>.asSlice(&argTypes))
+    let tagTy = run session.types.tagType(tagId)
+
+    let mEntryIdx = List<MonoTypeEntry>.length(&session.generics.monoTypes)
+    let mut argsCopy = run List<TypeId>.makeWithCapacity(List<TypeId>.length(&argTypes))
+    let mut ai = usize.ZERO
+    while ai < List<TypeId>.length(&argTypes) {
+      run List<TypeId>.append(&mut argsCopy, List<TypeId>.get(&argTypes, ai))
+      ai = ai + usize.ONE
+    }
+    run List<MonoTypeEntry>.append(
+      &mut session.generics.monoTypes,
+      MonoTypeEntry {
+        templateIdx: templateIdx,
+        argTypes: move argsCopy,
+        resultTy: tagTy,
+        inProgress: true,
+      },
+    )
+
+    if !session.types.tagRecord(tagId).isComplete {
+      self.monoDepth = self.monoDepth + 1
+      run Parser.pushTypeParamFrame(&mut self.*, templateIdx, List<TypeId>.asSlice(&argTypes), &session.*)
+      run TokenStream.pushSynthetic(&mut self.stream, move toksCopy, move arenaCopy)
+      if tKind == GenericTemplateKind.Enum {
+        let mut hasFixed = false
+        let mut fixedTy = TypeId.invalid()
+        if Option<CToken>.isSome(&run Parser.eatPunct(&mut self.*, Tok.TK_COLON, chunkPool, embedPool, idents)) {
+          hasFixed = true
+          let uTy = run Parser.parseVelTypeExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+          let uBase = session.types.unqualified(uTy)
+          if !session.types.isInteger(uBase) || session.types.isAtomic(uTy)
+            || (uBase.isValid() && session.types.node(uBase).kind == TypeKind.Tag) {
+            run Parser.emitDiag(&mut self.*, DiagCode.EnumInvalidUnderlyingType, sp)
+            fixedTy = session.types.intType()
+          } else {
+            fixedTy = uBase
+          }
+          drop session.types.setFixedEnumUnderlying(tagId, fixedTy)
+        }
+        if run Parser.peekEnumHasPayloads(&mut self.*, chunkPool, embedPool, idents) {
+          drop run Parser.parseTaggedEnumBody(
+            &mut self.*,
+            tagId,
+            tagTy,
+            NO_INDEX,
+            tNameIdent,
+            sp,
+            true,
+            tPub,
+            hasFixed,
+            fixedTy,
+            &mut session.*,
+            chunkPool,
+            embedPool,
+            idents,
+          )
+        } else {
+          drop run Parser.parsePlainEnumBody(
+            &mut self.*,
+            tagId,
+            tagTy,
+            NO_INDEX,
+            tNameIdent,
+            sp,
+            true,
+            tPub,
+            hasFixed,
+            fixedTy,
+            true,
+            &mut session.*,
+            chunkPool,
+            embedPool,
+            idents,
+          )
+        }
+      } else {
+        drop run Parser.parseStructOrUnionBody(
+          &mut self.*,
+          tagId,
+          tagTy,
+          NO_INDEX,
+          tNameIdent,
+          sp,
+          true,
+          tPub,
+          false,
+          typeTagKind,
+          scopeTagKind,
+          tKind == GenericTemplateKind.Union,
+          AttrSet.make(),
+          &mut session.*,
+          chunkPool,
+          embedPool,
+          idents,
+        )
+      }
+      TokenStream.popSynthetic(&mut self.stream)
+      Parser.popTypeParamFrame(&mut self.*)
+      self.monoDepth = self.monoDepth - 1
+    }
+
+    let ms = List<MonoTypeEntry>.asMutSlice(&mut session.generics.monoTypes)
+    ms[mEntryIdx].inProgress = false
+    return tagTy
+  }
+
+  effect fn instantiateGenericFn(
+    self: &mut Self,
+    templateIdx: u32,
+    argTypes: List<TypeId>,
+    sp: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> MonoFnInstResult
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tIdx = u32.toUsize(templateIdx)
+    if tIdx >= List<GenericTemplate>.length(&session.generics.templates) {
+      let dummyFn = run session.types.functionOf(session.types.intType(), List<TypeId>.make(), false, true, FuncAttrs.none())
+      return MonoFnInstResult { monoIdx: 0, funcTy: dummyFn }
+    }
+    let expectedCount = List<Bytes>.length(&List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx].typeParams)
+    if List<TypeId>.length(&argTypes) != expectedCount {
+      run Parser.emitDiag(&mut self.*, DiagCode.GenericArityMismatch, sp)
+      let dummyFn = run session.types.functionOf(session.types.intType(), List<TypeId>.make(), false, true, FuncAttrs.none())
+      return MonoFnInstResult { monoIdx: 0, funcTy: dummyFn }
+    }
+    if let Option<usize>.Some { value: hitIdx } = GenericRegistry.lookupMonoFn(&session.generics, templateIdx, List<TypeId>.asSlice(&argTypes)) {
+      let e = &List<MonoFnEntry>.asSlice(&session.generics.monoFns)[hitIdx]
+      return MonoFnInstResult { monoIdx: usize.toU32(hitIdx), funcTy: e.funcTy }
+    }
+
+    let tmplRef = &List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx]
+    let defMod = run Bytes.copy(Bytes.asSlice(&tmplRef.definingModule))
+    let fnName = run Bytes.copy(Bytes.asSlice(&tmplRef.name))
+    let sigLen = tmplRef.sigEndIdx
+    let mut sigToks = run List<CToken>.makeWithCapacity(sigLen)
+    let rawToks = List<CToken>.asSlice(&tmplRef.tokens)
+    let mut ti = usize.ZERO
+    while ti < sigLen && ti < rawToks.length {
+      run List<CToken>.append(&mut sigToks, rawToks[ti])
+      ti = ti + usize.ONE
+    }
+    drop rawToks
+    let arenaCopy = run Bytes.copy(Bytes.asSlice(&tmplRef.dataArena))
+    drop tmplRef
+
+    run Parser.pushTypeParamFrame(&mut self.*, templateIdx, List<TypeId>.asSlice(&argTypes), &session.*)
+    run TokenStream.pushSynthetic(&mut self.stream, move sigToks, move arenaCopy)
+    let mut pList = run Parser.parseVelParamList(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+    let retTy = if Option<CToken>.isSome(&run Parser.eatPunct(&mut self.*, Tok.TK_ARROW, chunkPool, embedPool, idents)) {
+      run Parser.parseVelTypeExpr(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+    } else {
+      session.types.voidType()
+    }
+    TokenStream.popSynthetic(&mut self.stream)
+    Parser.popTypeParamFrame(&mut self.*)
+
+    if session.types.isFunction(retTy) || (retTy.isValid() && session.types.node(session.types.unqualified(retTy)).kind == TypeKind.Array) {
+      run Parser.emitDiag(&mut self.*, DiagCode.FunctionReturnInvalidType, sp)
+    }
+    let fnTy = run session.types.functionOf(retTy, move pList.sigTypes, pList.isVariadic, true, FuncAttrs.none())
+    let mangled = run Gen.mangleGenericFnSymbol(Bytes.asSlice(&defMod), Bytes.asSlice(&fnName), List<TypeId>.asSlice(&argTypes), &session.types)
+    let linkIdx = run session.addLinkName(Bytes.asSlice(&mangled))
+    let monoIdx = usize.toU32(List<MonoFnEntry>.length(&session.generics.monoFns))
+    run List<MonoFnEntry>.append(
+      &mut session.generics.monoFns,
+      MonoFnEntry {
+        templateIdx: templateIdx,
+        argTypes: move argTypes,
+        declId: NO_DECL,
+        funcTy: fnTy,
+        linkNameIdx: linkIdx,
+        mangledName: move mangled,
+        mangledIdent: Ident.NONE,
+        paramNames: move pList.paramNames,
+        paramTypes: move pList.localTypes,
+        drained: false,
+        span: sp,
+      },
+    )
+    return MonoFnInstResult { monoIdx: monoIdx, funcTy: fnTy }
+  }
+
+  effect fn inferGenericFnArgs(
+    self: &mut Self,
+    templateIdx: u32,
+    argExprIds: &[u32],
+    sp: Span,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Option<List<TypeId>>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tIdx = u32.toUsize(templateIdx)
+    if tIdx >= List<GenericTemplate>.length(&session.generics.templates) {
+      return Option<List<TypeId>>.none()
+    }
+    let tpCount = List<Bytes>.length(&List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx].typeParams)
+    run Parser.ensureInferTVars(&mut session.*, tpCount, Bytes.asSlice(&self.velModulePath))
+    let mut tvarArgs = run List<TypeId>.makeWithCapacity(tpCount)
+    let mut ti = usize.ZERO
+    while ti < tpCount {
+      run List<TypeId>.append(&mut tvarArgs, List<TypeId>.get(&session.generics.inferTVars, ti))
+      ti = ti + usize.ONE
+    }
+
+    let tmplRef = &List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx]
+    let sigLen = tmplRef.sigEndIdx
+    let mut sigToks = run List<CToken>.makeWithCapacity(sigLen)
+    let rawToks = List<CToken>.asSlice(&tmplRef.tokens)
+    let mut si = usize.ZERO
+    while si < sigLen && si < rawToks.length {
+      run List<CToken>.append(&mut sigToks, rawToks[si])
+      si = si + usize.ONE
+    }
+    drop rawToks
+    let arenaCopy = run Bytes.copy(Bytes.asSlice(&tmplRef.dataArena))
+    drop tmplRef
+
+    run Parser.pushTypeParamFrame(&mut self.*, templateIdx, List<TypeId>.asSlice(&tvarArgs), &session.*)
+    run TokenStream.pushSynthetic(&mut self.stream, move sigToks, move arenaCopy)
+    let patParams = run Parser.parseVelParamList(&mut self.*, &mut session.*, chunkPool, embedPool, idents)
+    TokenStream.popSynthetic(&mut self.stream)
+    Parser.popTypeParamFrame(&mut self.*)
+
+    let mut bound = run List<TypeId>.makeWithCapacity(tpCount)
+    ti = usize.ZERO
+    while ti < tpCount {
+      run List<TypeId>.append(&mut bound, TypeId.invalid())
+      ti = ti + usize.ONE
+    }
+    let mut hasConflict = false
+    let patTypes = List<TypeId>.asSlice(&patParams.sigTypes)
+    let tvarSlice = List<TypeId>.asSlice(&tvarArgs)
+
+    // Pass 1: unify non-integer-literal arguments (e.g. Option<u64> binds T = u64 before literal `0`).
+    let mut ai = usize.ZERO
+    while ai < patTypes.length && ai < argExprIds.length {
+      let aEx = self.typed.getExpr(argExprIds[ai])
+      if aEx.kind != ExprKind.IntLit && aEx.kind != ExprKind.Error {
+        let decArg = run session.types.decay(aEx.ty)
+        Parser.unifyTypePattern(
+          patTypes[ai],
+          decArg,
+          true,
+          tvarSlice,
+          &mut bound,
+          &session.types,
+          &self.target,
+          self.mode,
+          &mut hasConflict,
+          0,
+        )
+      }
+      ai = ai + usize.ONE
+    }
+
+    // Pass 2: unify remaining unbound type variables from integer literals.
+    ai = usize.ZERO
+    while ai < patTypes.length && ai < argExprIds.length {
+      let aEx = self.typed.getExpr(argExprIds[ai])
+      if aEx.kind == ExprKind.IntLit
+        && Parser.patternUsesUnboundTVar(patTypes[ai], tvarSlice, List<TypeId>.asSlice(&bound), &session.types, 0) {
+        Parser.unifyTypePattern(
+          patTypes[ai],
+          aEx.ty,
+          true,
+          tvarSlice,
+          &mut bound,
+          &session.types,
+          &self.target,
+          self.mode,
+          &mut hasConflict,
+          0,
+        )
+      }
+      ai = ai + usize.ONE
+    }
+
+    if hasConflict {
+      run Parser.emitDiag(&mut self.*, DiagCode.GenericTypeInferenceConflict, sp)
+      return Option<List<TypeId>>.none()
+    }
+    ti = usize.ZERO
+    while ti < tpCount {
+      if !List<TypeId>.get(&bound, ti).isValid() {
+        run Parser.emitDiag(&mut self.*, DiagCode.CannotInferTypeArg, sp)
+        return Option<List<TypeId>>.none()
+      }
+      ti = ti + usize.ONE
+    }
+    return Option<List<TypeId>>.some(move bound)
+  }
+
+  fn findDepModPath(self: &Self, modId: u32) -> &[u8] {
+    let ids = List<u32>.asSlice(&self.depModIds)
+    let paths = List<Bytes>.asSlice(&self.depModPaths)
+    let mut i = usize.ZERO
+    while i < ids.length && i < paths.length {
+      if ids[i] == modId {
+        return Bytes.asSlice(&paths[i])
+      }
+      i = i + usize.ONE
+    }
+    return b""
+  }
+
+  /// Populates `envBindings`/`aliasMembers` on local generic templates and enforces `V2`
+  /// (`PrivateSymbolInPublicGeneric`) when `velEnabled` (`S6`).
+  effect fn collectAndValidatePublicGenericEnvs(
+    self: &mut Self,
+    session: &mut DeclSession,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tCount = List<GenericTemplate>.length(&session.generics.templates)
+    let mut tIdx = usize.ZERO
+    while tIdx < tCount {
+      let tmplRead = &List<GenericTemplate>.asSlice(&session.generics.templates)[tIdx]
+      if tmplRead.isImported {
+        drop tmplRead
+        tIdx = tIdx + usize.ONE
+        continue
+      }
+      let tmplIsPub = tmplRead.isPublic
+      let tmplKind = tmplRead.kind
+      let mut tpIdsCopy = List<u32>.make()
+      let tpS = List<u32>.asSlice(&tmplRead.typeParamIdents)
+      let mut k = usize.ZERO
+      while k < tpS.length {
+        run List<u32>.append(&mut tpIdsCopy, tpS[k])
+        k = k + usize.ONE
+      }
+      drop tpS
+      let mut tokCopy = List<CToken>.make()
+      let ts = List<CToken>.asSlice(&tmplRead.tokens)
+      k = usize.ZERO
+      while k < ts.length {
+        run List<CToken>.append(&mut tokCopy, ts[k])
+        k = k + usize.ONE
+      }
+      drop ts
+      drop tmplRead
+
+      // Collect locally declared param/var identifiers inside Function templates to avoid false positives.
+      let mut localBindIds = List<u32>.make()
+      let tokSlice = List<CToken>.asSlice(&tokCopy)
+      if tmplKind == GenericTemplateKind.Function {
+        let mut li = usize.ZERO
+        while li < tokSlice.length {
+          if tokSlice[li].kind == CTokenKind.Ident && tokSlice[li].ident != Ident.NONE
+            && li + usize.ONE < tokSlice.length
+            && isPunct(tokSlice[li + usize.ONE], Tok.TK_COLON) {
+            run List<u32>.append(&mut localBindIds, tokSlice[li].ident)
+          }
+          li = li + usize.ONE
+        }
+      }
+
+      let mut newBindings = List<TemplateEnvBinding>.make()
+      let mut newAliasMems = List<TemplateAliasMember>.make()
+      let mut seenIds = List<u32>.make()
+
+      let mut bDepth: u32 = 0
+      let mut pDepth: u32 = 0
+      let mut ti = usize.ZERO
+      while ti < tokSlice.length {
+        let t = tokSlice[ti]
+        if isPunct(t, Tok.TK_LBRACE) { bDepth = bDepth + 1 }
+        else if isPunct(t, Tok.TK_RBRACE) && bDepth > 0 { bDepth = bDepth - 1 }
+        else if isPunct(t, Tok.TK_LPAREN) { pDepth = pDepth + 1 }
+        else if isPunct(t, Tok.TK_RPAREN) && pDepth > 0 { pDepth = pDepth - 1 }
+
+        if t.kind != CTokenKind.Ident || t.ident == Ident.NONE {
+          ti = ti + usize.ONE
+          continue
+        }
+        let id = t.ident
+        let mut isTypeParam = false
+        k = usize.ZERO
+        while k < List<u32>.length(&tpIdsCopy) {
+          if List<u32>.get(&tpIdsCopy, k) == id {
+            isTypeParam = true
+            break
+          }
+          k = k + usize.ONE
+        }
+        if isTypeParam {
+          ti = ti + usize.ONE
+          continue
+        }
+        let mut isLocalVar = false
+        k = usize.ZERO
+        while k < List<u32>.length(&localBindIds) {
+          if List<u32>.get(&localBindIds, k) == id {
+            isLocalVar = true
+            break
+          }
+          k = k + usize.ONE
+        }
+        if isLocalVar {
+          ti = ti + usize.ONE
+          continue
+        }
+        let spell = IdentTable.spelling(idents, id)
+        if isVelReservedKeywordName(spell) || sameBytes(spell, b"pub") {
+          ti = ti + usize.ONE
+          continue
+        }
+        if ti > usize.ZERO && (isPunct(tokSlice[ti - usize.ONE], Tok.TK_DOT) || isPunct(tokSlice[ti - usize.ONE], Tok.TK_ARROW)) {
+          ti = ti + usize.ONE
+          continue
+        }
+        if (tmplKind == GenericTemplateKind.Struct || tmplKind == GenericTemplateKind.Union)
+          && ti + usize.ONE < tokSlice.length && isPunct(tokSlice[ti + usize.ONE], Tok.TK_COLON) {
+          ti = ti + usize.ONE
+          continue
+        }
+        if tmplKind == GenericTemplateKind.Enum && bDepth == 1 && pDepth == 0 {
+          if ti == usize.ZERO || isPunct(tokSlice[ti - usize.ONE], Tok.TK_LBRACE) || isPunct(tokSlice[ti - usize.ONE], Tok.TK_COMMA) {
+            ti = ti + usize.ONE
+            continue
+          }
+        }
+
+        if let Option<DeclRecord>.Some { value: rec } = ScopeTable.peekFileOrdinary(&self.scope, id) {
+          if rec.kind == DeclKind.ModuleAlias {
+            let mut alreadySeen = false
+            k = usize.ZERO
+            while k < List<u32>.length(&seenIds) {
+              if List<u32>.get(&seenIds, k) == id {
+                alreadySeen = true
+                break
+              }
+              k = k + usize.ONE
+            }
+            if !alreadySeen {
+              run List<u32>.append(&mut seenIds, id)
+              let srcModPath = Parser.findDepModPath(&self.*, rec.declId)
+              run List<TemplateEnvBinding>.append(
+                &mut newBindings,
+                TemplateEnvBinding {
+                  localName: run Bytes.copy(spell),
+                  localIdent: id,
+                  kind: TemplateEnvKind.ModuleAlias,
+                  typeId: TypeId.invalid(),
+                  declId: rec.declId,
+                  tagId: TagId.invalid(),
+                  constVal: 0,
+                  definingModule: run Bytes.copy(srcModPath),
+                  canonicalName: run Bytes.copy(spell),
+                  canonicalLinkSymbol: Bytes.make(),
+                  itemDigest: rec.declDigest,
+                },
+              )
+            }
+            // Capture direct `.Member` chains through this alias (`M.foo`, `M.Box`).
+            let mut curModId = rec.declId
+            let mut look = ti + usize.ONE
+            while look + usize.ONE < tokSlice.length && isPunct(tokSlice[look], Tok.TK_DOT) && tokSlice[look + usize.ONE].kind == CTokenKind.Ident {
+              let memTok = tokSlice[look + usize.ONE]
+              if let Option<ResolvedExport>.Some { value: res } = self.scope.lookupModuleMember(curModId, memTok.ident) {
+                if !res.isPublic {
+                  if tmplIsPub {
+                    run Parser.emitDiag(&mut self.*, DiagCode.PrivateSymbolInPublicGeneric, Span.fromToken(memTok))
+                  }
+                  break
+                }
+                if res.kind == NamespaceMemberKind.ModuleAlias {
+                  curModId = res.declId
+                  look = look + 2
+                  continue
+                }
+                let srcPath = Parser.findDepModPath(&self.*, res.moduleId)
+                let mSpell = IdentTable.spelling(idents, memTok.ident)
+                let mKind = match res.kind {
+                  NamespaceMemberKind.Function => TemplateEnvKind.Function
+                  NamespaceMemberKind.Object => TemplateEnvKind.Object
+                  NamespaceMemberKind.Type => TemplateEnvKind.Type
+                  NamespaceMemberKind.EnumConst => TemplateEnvKind.EnumConst
+                  NamespaceMemberKind.GenericType => TemplateEnvKind.GenericType
+                  NamespaceMemberKind.GenericFn => TemplateEnvKind.GenericFn
+                  NamespaceMemberKind.ModuleAlias => TemplateEnvKind.ModuleAlias
+                }
+                let mTy = TypeId { index: res.typeId }
+                let mut mDefMod = run Bytes.copy(srcPath)
+                let mut mCanName = run Bytes.copy(mSpell)
+                let mut mLinkSym = Bytes.make()
+                let mTag = TagId { index: res.tagId }
+                if (mKind == TemplateEnvKind.GenericType || mKind == TemplateEnvKind.GenericFn)
+                  && u32.toUsize(res.declId) < List<GenericTemplate>.length(&session.generics.templates) {
+                  let gt = &List<GenericTemplate>.asSlice(&session.generics.templates)[u32.toUsize(res.declId)]
+                  mDefMod = run Bytes.copy(Bytes.asSlice(&gt.definingModule))
+                  mCanName = run Bytes.copy(Bytes.asSlice(&gt.name))
+                } else if mKind == TemplateEnvKind.Function || mKind == TemplateEnvKind.Object {
+                  mLinkSym = run Parser.resolveConstAddressSymbol(&self.*, res.declId, memTok.ident, &session.*, idents)
+                }
+                run List<TemplateAliasMember>.append(
+                  &mut newAliasMems,
+                  TemplateAliasMember {
+                    sourceModule: run Bytes.copy(srcPath),
+                    memberName: run Bytes.copy(mSpell),
+                    kind: mKind,
+                    typeId: mTy,
+                    declId: res.declId,
+                    tagId: mTag,
+                    constVal: res.constVal,
+                    definingModule: move mDefMod,
+                    canonicalName: move mCanName,
+                    canonicalLinkSymbol: move mLinkSym,
+                    itemDigest: res.itemDigest,
+                  },
+                )
+              }
+              break
+            }
+          } else if !rec.isPublic && rec.originModuleId == NO_INDEX {
+            let isBehindStar = ti > usize.ZERO && isPunct(tokSlice[ti - usize.ONE], Tok.TK_STAR) && rec.kind == DeclKind.Typedef
+            if tmplIsPub && !isBehindStar {
+              run Parser.emitDiag(&mut self.*, DiagCode.PrivateSymbolInPublicGeneric, Span.fromToken(t))
+            }
+          } else {
+            let mut alreadySeen = false
+            k = usize.ZERO
+            while k < List<u32>.length(&seenIds) {
+              if List<u32>.get(&seenIds, k) == id {
+                alreadySeen = true
+                break
+              }
+              k = k + usize.ONE
+            }
+            if !alreadySeen {
+              run List<u32>.append(&mut seenIds, id)
+              let bKind = match rec.kind {
+                DeclKind.Typedef => TemplateEnvKind.Type
+                DeclKind.Function => TemplateEnvKind.Function
+                DeclKind.Object => TemplateEnvKind.Object
+                DeclKind.EnumConst => TemplateEnvKind.EnumConst
+                DeclKind.GenericType => TemplateEnvKind.GenericType
+                DeclKind.GenericFn => TemplateEnvKind.GenericFn
+                DeclKind.ModuleAlias => TemplateEnvKind.ModuleAlias
+              }
+              let bTy = TypeId { index: rec.typeId }
+              let mut bTag = TagId.invalid()
+              if bKind == TemplateEnvKind.Type && bTy.isValid() {
+                let uq = session.types.unqualified(bTy)
+                if session.types.node(uq).kind == TypeKind.Tag {
+                  bTag = session.types.node(uq).tag
+                }
+              }
+              let mut bDefMod = run Bytes.copy(Bytes.asSlice(&self.velModulePath))
+              let mut bCanName = run Bytes.copy(spell)
+              let mut bLink = Bytes.make()
+              let mut bConst: i64 = 0
+              if (bKind == TemplateEnvKind.GenericType || bKind == TemplateEnvKind.GenericFn)
+                && u32.toUsize(rec.declId) < List<GenericTemplate>.length(&session.generics.templates) {
+                let gt = &List<GenericTemplate>.asSlice(&session.generics.templates)[u32.toUsize(rec.declId)]
+                bDefMod = run Bytes.copy(Bytes.asSlice(&gt.definingModule))
+                bCanName = run Bytes.copy(Bytes.asSlice(&gt.name))
+              } else if bKind == TemplateEnvKind.Function || bKind == TemplateEnvKind.Object {
+                bLink = run Parser.resolveConstAddressSymbol(&self.*, rec.declId, id, &session.*, idents)
+              } else if bKind == TemplateEnvKind.EnumConst && u32.toUsize(rec.declId) < List<ConstVal>.length(&session.constVals) {
+                match &session.getConstVal(rec.declId).* {
+                  ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+                    bConst = if isSigned { signedVal.toI64Trunc() } else { u64.wrappingToI64(unsignedVal.lo) }
+                  }
+                  _ => {}
+                }
+              }
+              run List<TemplateEnvBinding>.append(
+                &mut newBindings,
+                TemplateEnvBinding {
+                  localName: run Bytes.copy(spell),
+                  localIdent: id,
+                  kind: bKind,
+                  typeId: bTy,
+                  declId: rec.declId,
+                  tagId: bTag,
+                  constVal: bConst,
+                  definingModule: move bDefMod,
+                  canonicalName: move bCanName,
+                  canonicalLinkSymbol: move bLink,
+                  itemDigest: rec.declDigest,
+                },
+              )
+            }
+          }
+        }
+        ti = ti + usize.ONE
+      }
+      drop tokSlice
+      let mut tMut = List<GenericTemplate>.asMutSlice(&mut session.generics.templates)
+      tMut[tIdx].envBindings = move newBindings
+      tMut[tIdx].aliasMembers = move newAliasMems
+      tIdx = tIdx + usize.ONE
+    }
+    return ()
+  }
+
+  // -------------------------------------------------------------------------
   // External declarations (`DE-1`–`DE-12`, `CON-1`–`CON-8`, `LEG-2`–`LEG-4`)
   // -------------------------------------------------------------------------
 
@@ -10674,6 +13038,11 @@ impl Parser {
         }
         isPub = true
       }
+    }
+
+    if self.velEnabled && (run Parser.peekIsVelGenericDecl(&mut self.*, chunkPool, embedPool, idents)) {
+      run Parser.parseVelGenericDecl(&mut self.*, isPub, &mut session.*, chunkPool, embedPool, idents)
+      return ()
     }
 
     let isVelFn = self.velEnabled && (run Parser.peekIsVelFnDecl(&mut self.*, chunkPool, embedPool, idents))
@@ -11310,6 +13679,8 @@ impl Parser {
               entryPack: entryPack,
               entryStdc: entryStdc,
               entryVisibility: entryVis,
+              monoTemplateIdx: TT.NO_MONO_TEMPLATE,
+              monoArgTypes: List<TypeId>.make(),
             })
             if self.recordingChunk
               && range.startChunkInstance == self.chunkStartInstance
@@ -11444,6 +13815,7 @@ pub effect fn parseTranslationUnit(
     velDeclIsPublic: false,
     noStructLit: false,
     funcNameIdent: Ident.NONE,
+    enclosingReturnTy: TypeId.invalid(),
     usedInternalNames: List<u32>.make(),
     usedInternalDecls: List<u32>.make(),
     usedInternalSpans: List<Span>.make(),
@@ -11470,8 +13842,172 @@ pub effect fn parseTranslationUnit(
     declConstexprVals: List<u32>.make(),
     declFuncSpecsNames: List<u32>.make(),
     declIsKrFunc: List<bool>.make(),
+    typeParamFrames: List<TypeParamFrame>.make(),
+    frameEnvTypeIdents: List<List<u32>>.make(),
+    frameEnvAliasIdents: List<List<u32>>.make(),
+    frameEnvAliasModIds: List<List<u32>>.make(),
+    depModIds: List<u32>.make(),
+    depModPaths: List<Bytes>.make(),
+    monoDepth: 0,
   }
   return run runParseTranslationUnit(move parser, modeHash, &mut session.*, chunkPool, embedPool, &idents.*)
+}
+
+struct PreludeTemplateInfo {
+  tmplIdx: u32,
+  nameIdent: u32,
+  tokensHash: ContentHash,
+}
+
+impl Copy for PreludeTemplateInfo {}
+
+fn makePreludePunct(p: u8) -> CToken {
+  let mut t = TS.makeBaseToken(
+    CTokenKind.Punct,
+    SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+    Loc.LineCol { line: 1, col: 1 },
+  )
+  t.punct = p
+  return t
+}
+
+effect fn makePreludeIdent(idents: &mut IdentTable, s: &[u8]) -> CToken
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let id = run idents.intern(s)
+  let mut t = TS.makeBaseToken(
+    CTokenKind.Ident,
+    SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+    Loc.LineCol { line: 1, col: 1 },
+  )
+  t.ident = id
+  return t
+}
+
+effect fn ensurePreludeEnumTemplate(
+  session: &mut DeclSession,
+  idents: &mut IdentTable,
+  name: &[u8],
+  isResult: bool,
+) -> PreludeTemplateInfo
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let nameIdent = run idents.intern(name)
+  let mut tpNames = List<Bytes>.make()
+  let mut tpIdents = List<u32>.make()
+  run List<Bytes>.append(&mut tpNames, run Bytes.copy(b"T"))
+  let tIdent = run idents.intern(b"T")
+  run List<u32>.append(&mut tpIdents, tIdent)
+  if isResult {
+    run List<Bytes>.append(&mut tpNames, run Bytes.copy(b"E"))
+    let eIdent = run idents.intern(b"E")
+    run List<u32>.append(&mut tpIdents, eIdent)
+  }
+
+  let mut toks = List<CToken>.make()
+  run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_LBRACE))
+  if isResult {
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"Ok"))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_LPAREN))
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"T"))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_RPAREN))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_COMMA))
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"Err"))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_LPAREN))
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"E"))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_RPAREN))
+  } else {
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"Some"))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_LPAREN))
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"T"))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_RPAREN))
+    run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_COMMA))
+    run List<CToken>.append(&mut toks, run makePreludeIdent(&mut idents.*, b"None"))
+  }
+  run List<CToken>.append(&mut toks, makePreludePunct(Tok.TK_RBRACE))
+
+  let tokHash = Gen.computeTemplateTokensHash(
+    GenericTemplateKind.Enum,
+    List<Bytes>.asSlice(&tpNames),
+    List<CToken>.asSlice(&toks),
+    b"",
+    &idents.*,
+  )
+
+  if let Option<u32>.Some { value: existingIdx } = session.generics.findTemplateByCanonical(Config.PRELUDE_MODULE, name) {
+    let mut slot = &mut List<GenericTemplate>.asMutSlice(&mut session.generics.templates)[u32.toUsize(existingIdx)]
+    slot.nameIdent = nameIdent
+    slot.typeParams = move tpNames
+    slot.typeParamIdents = move tpIdents
+    slot.tokens = move toks
+    slot.tokensHash = tokHash
+    return PreludeTemplateInfo { tmplIdx: existingIdx, nameIdent: nameIdent, tokensHash: tokHash }
+  }
+
+  let tmplIdx = usize.toU32(List<GenericTemplate>.length(&session.generics.templates))
+  run List<GenericTemplate>.append(
+    &mut session.generics.templates,
+    GenericTemplate {
+      kind: GenericTemplateKind.Enum,
+      name: run Bytes.copy(name),
+      nameIdent: nameIdent,
+      definingModule: run Bytes.copy(Config.PRELUDE_MODULE),
+      definingModuleId: Config.PRELUDE_MODULE_ID,
+      isPublic: true,
+      isImported: true,
+      isInline: false,
+      typeParams: move tpNames,
+      typeParamIdents: move tpIdents,
+      tokens: move toks,
+      dataArena: Bytes.make(),
+      sigEndIdx: usize.ZERO,
+      tokensHash: tokHash,
+      envBindings: List<TemplateEnvBinding>.make(),
+      aliasMembers: List<TemplateAliasMember>.make(),
+      span: Span.empty(),
+    },
+  )
+  return PreludeTemplateInfo { tmplIdx: tmplIdx, nameIdent: nameIdent, tokensHash: tokHash }
+}
+
+effect fn injectVelPrelude(
+  parser: &mut Parser,
+  session: &mut DeclSession,
+  idents: &mut IdentTable,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let loc0 = SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 }
+  let optInfo = run ensurePreludeEnumTemplate(&mut session.*, &mut idents.*, b"Option", false)
+  let recOpt = run ScopeTable.declareOrdinary(
+    &mut parser.scope,
+    optInfo.nameIdent,
+    DeclKind.GenericType,
+    Linkage.None,
+    TypeId.invalid().index,
+    optInfo.tmplIdx,
+    optInfo.tokensHash,
+    loc0,
+    false,
+    true,
+  )
+  ScopeTable.setDeclVisibility(&mut parser.scope, recOpt, false, Config.PRELUDE_MODULE_ID, false)
+
+  let resInfo = run ensurePreludeEnumTemplate(&mut session.*, &mut idents.*, b"Result", true)
+  let recRes = run ScopeTable.declareOrdinary(
+    &mut parser.scope,
+    resInfo.nameIdent,
+    DeclKind.GenericType,
+    Linkage.None,
+    TypeId.invalid().index,
+    resInfo.tmplIdx,
+    resInfo.tokensHash,
+    loc0,
+    false,
+    true,
+  )
+  ScopeTable.setDeclVisibility(&mut parser.scope, recRes, false, Config.PRELUDE_MODULE_ID, false)
+  return ()
 }
 
 /// Parses and checks one translation unit with optional `vel` module semantics (`M1`–`M6`,
@@ -11520,6 +14056,7 @@ pub effect fn parseUnitWithVel(
     velDeclIsPublic: false,
     noStructLit: false,
     funcNameIdent: Ident.NONE,
+    enclosingReturnTy: TypeId.invalid(),
     usedInternalNames: List<u32>.make(),
     usedInternalDecls: List<u32>.make(),
     usedInternalSpans: List<Span>.make(),
@@ -11546,15 +14083,30 @@ pub effect fn parseUnitWithVel(
     declConstexprVals: List<u32>.make(),
     declFuncSpecsNames: List<u32>.make(),
     declIsKrFunc: List<bool>.make(),
+    typeParamFrames: List<TypeParamFrame>.make(),
+    frameEnvTypeIdents: List<List<u32>>.make(),
+    frameEnvAliasIdents: List<List<u32>>.make(),
+    frameEnvAliasModIds: List<List<u32>>.make(),
+    depModIds: List<u32>.make(),
+    depModPaths: List<Bytes>.make(),
+    monoDepth: 0,
   }
 
   if velCfg.enabled {
+    run injectVelPrelude(&mut parser, &mut session.*, &mut idents.*)
+    let mut diMod = usize.ZERO
+    while diMod < depModuleIds.length && diMod < depInterfaces.length {
+      run List<u32>.append(&mut parser.depModIds, depModuleIds[diMod])
+      run List<Bytes>.append(&mut parser.depModPaths, run Bytes.copy(Bytes.asSlice(&depInterfaces[diMod].modulePath)))
+      diMod = diMod + usize.ONE
+    }
     let edgeSpecs = run buildImportEdgeSpecs(imports)
     let inj = run MI.injectImportedInterfaces(
       List<ImportEdgeSpec>.asSlice(&edgeSpecs),
       depInterfaces,
       depModuleIds,
       &mut session.types,
+      &mut session.generics,
       &mut parser.scope,
       &mut parser.typed,
       &mut session.linkNames,
@@ -11804,6 +14356,8 @@ effect fn runParseTranslationUnit(
                   entryPack: cb.entryPack,
                   entryStdc: cb.entryStdc,
                   entryVisibility: cb.entryVisibility,
+                  monoTemplateIdx: TT.NO_MONO_TEMPLATE,
+                  monoArgTypes: List<TypeId>.make(),
                 })
                 bi = bi + usize.ONE
               }
@@ -12048,6 +14602,8 @@ effect fn runParseTranslationUnit(
                       entryPack: b.entryPack,
                       entryStdc: b.entryStdc,
                       entryVisibility: b.entryVisibility,
+                      monoTemplateIdx: TT.NO_MONO_TEMPLATE,
+                      monoArgTypes: List<TypeId>.make(),
                     },
                   )
                   ci = ci + usize.ONE
@@ -12101,6 +14657,9 @@ effect fn runParseTranslationUnit(
   }
 
   run Parser.drainStreamDiags(&mut parser)
+  if parser.velEnabled {
+    run Parser.collectAndValidatePublicGenericEnvs(&mut parser, &mut session.*, idents)
+  }
 
   // Compute session-independent canonical summary digest of final file-scope declarations + tags +
   // pragma state (keyed by identifier spelling bytes, never session-local `IdentId`, for `--differential`).

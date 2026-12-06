@@ -1,0 +1,549 @@
+//! Generic declaration templates, type-parameter substitution frames, canonical monomorphization
+//! mangling, and per-session `MonoCache` registries for `vel` (`S6`).
+//!
+//! # Design Notes
+//! - Generic templates (`struct`, `union`, `enum`, `typedef`, `fn`) capture comment/whitespace-
+//!   stripped [`CToken`] slices plus defining-module public bindings (`envBindings`) so cross-module
+//!   instantiation works cleanly even across module aliases or transitive public re-exports (`I4`).
+//! - Concrete monomorphized types intern canonically into [`TypeArena`] via
+//!   `(definingModule, mangledTypeName)` so diamond imports always yield the identical `TagId`.
+//! - Concrete monomorphized functions emit as `Linkage.Internal` (`static`) `FunctionBodyRecord`s
+//!   with placeholder `MONO_DECL_FLAG | monoIdx` references resolved cleanly by `CompileUnit`
+//!   into real `TypedDecl`/`IdentTable` entries before SSA lowering, inlining, ICF, and `BodyCache`.
+
+import c.Ident as Ident { IdentTable }
+import lang.Config as Config
+import lang.TokenStream { CToken, CTokenKind }
+import lang.Type {
+  ArrayKind,
+  TagId,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import lang.TypedTree { Span }
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Flag bit marking unresolved monomorphized function `declId`s inside `ExprKind.DeclRef`
+/// prior to `CompileUnit`'s worklist drain (`0x4000_0000`).
+pub const MONO_DECL_FLAG: u32 = 0x4000_0000
+pub const MONO_DECL_MASK: u32 = 0x3FFF_FFFF
+
+/// Maximum recursive template instantiation depth (`S6`).
+pub const MAX_MONO_DEPTH: u32 = 64
+
+/// Kind of a captured `vel` generic declaration template (`S6`).
+pub enum GenericTemplateKind {
+  Struct,
+  Union,
+  Enum,
+  Typedef,
+  Function,
+}
+
+/// Kind of a captured defining-module symbol referenced by a generic template (`S6`).
+pub enum TemplateEnvKind {
+  Type,
+  Function,
+  Object,
+  EnumConst,
+  GenericType,
+  GenericFn,
+  ModuleAlias,
+}
+
+/// Self-contained defining-module binding captured alongside a [`GenericTemplate`].
+///
+/// Survives serialization across [`ModuleInterface`] v3 so importers instantiating a foreign generic
+/// template resolve the template's own helper types, functions, constants, and module aliases even
+/// when the caller never imported those helpers directly (`I4`, `I6`, `S6`).
+pub struct TemplateEnvBinding {
+  pub localName: Bytes,
+  pub localIdent: u32,
+  pub kind: TemplateEnvKind,
+  pub typeId: TypeId,
+  pub declId: u32,
+  pub tagId: TagId,
+  pub constVal: i64,
+  pub definingModule: Bytes,
+  pub canonicalName: Bytes,
+  pub canonicalLinkSymbol: Bytes,
+  pub itemDigest: ContentHash,
+}
+
+/// One public member accessed through a module alias (`M.foo`, `M.Box<T>`) inside a template (`S6`).
+pub struct TemplateAliasMember {
+  pub sourceModule: Bytes,
+  pub memberName: Bytes,
+  pub kind: TemplateEnvKind,
+  pub typeId: TypeId,
+  pub declId: u32,
+  pub tagId: TagId,
+  pub constVal: i64,
+  pub definingModule: Bytes,
+  pub canonicalName: Bytes,
+  pub canonicalLinkSymbol: Bytes,
+  pub itemDigest: ContentHash,
+}
+
+/// Complete captured definition of one generic `struct`, `union`, `enum`, `typedef`, or `fn`.
+pub struct GenericTemplate {
+  pub kind: GenericTemplateKind,
+  pub name: Bytes,
+  pub nameIdent: u32,
+  pub definingModule: Bytes,
+  pub definingModuleId: u32,
+  pub isPublic: bool,
+  pub isImported: bool,
+  pub isInline: bool,
+  pub typeParams: List<Bytes>,
+  pub typeParamIdents: List<u32>,
+  pub tokens: List<CToken>,
+  pub dataArena: Bytes,
+  /// For `Function`: index in `tokens` of the `{` opening the body (`0..sigEndIdx` is `(params) [-> Ret]`).
+  pub sigEndIdx: usize,
+  /// Position-independent hash over kind, type parameters, and stripped token payload (`P7`).
+  pub tokensHash: ContentHash,
+  pub envBindings: List<TemplateEnvBinding>,
+  pub aliasMembers: List<TemplateAliasMember>,
+  pub span: Span,
+}
+
+/// Memoized monomorphized type instantiation (`templateIdx` + `argTypes` -> `resultTy`).
+pub struct MonoTypeEntry {
+  pub templateIdx: u32,
+  pub argTypes: List<TypeId>,
+  pub resultTy: TypeId,
+  pub inProgress: bool,
+}
+
+/// Monomorphized generic function instantiation queued for body parsing/codegen in `CompileUnit`.
+pub struct MonoFnEntry {
+  pub templateIdx: u32,
+  pub argTypes: List<TypeId>,
+  pub declId: u32,
+  pub funcTy: TypeId,
+  pub linkNameIdx: u32,
+  pub mangledName: Bytes,
+  pub mangledIdent: u32,
+  pub paramNames: List<u32>,
+  pub paramTypes: List<TypeId>,
+  pub drained: bool,
+  pub span: Span,
+}
+
+/// Scoped type-parameter substitution frame pushed during generic template replay (`S6`).
+pub struct TypeParamFrame {
+  pub paramIdents: List<u32>,
+  pub argTypes: List<TypeId>,
+  pub templateIdx: u32,
+  pub ownerModuleId: u32,
+}
+
+/// Session-wide registry of generic templates and memoized monomorphizations (`S6`).
+pub struct GenericRegistry {
+  pub templates: List<GenericTemplate>,
+  pub monoTypes: List<MonoTypeEntry>,
+  pub monoFns: List<MonoFnEntry>,
+  /// Cached 1-byte completed marker types used during call-site generic type inference (`S6`).
+  pub inferTVars: List<TypeId>,
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn sameTypeArgSlice(a: &[TypeId], b: &[TypeId]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i].index != b[i].index { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+effect fn appendDecU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out.*, b"0")
+    return ()
+  }
+  let mut buf: [u8; 24] = [0; 24]
+  let mut n = usize.ZERO
+  let mut rem = v
+  while rem > 0 {
+    buf[n] = u64.toU8(rem % 10) + 48
+    rem = rem / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let ch: [u8; 1] = [buf[n]]
+    run Bytes.append(&mut out.*, &ch)
+  }
+  return ()
+}
+
+/// Appends `raw` replacing non-alphanumeric bytes with `_` for deterministic C-safe mangled names.
+pub effect fn appendSanitized(out: &mut Bytes, raw: &[u8]) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut i = usize.ZERO
+  while i < raw.length {
+    let c = raw[i]
+    let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+    if ok {
+      let one: [u8; 1] = [c]
+      run Bytes.append(&mut out.*, &one)
+    } else {
+      run Bytes.append(&mut out.*, b"_")
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+effect fn appendHexU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let hex = b"0123456789abcdef"
+  let mut i = usize.ZERO
+  while i < 16 {
+    let shift = usize.toU64((15 - i) * 4)
+    let nib = u64.toUsize(u64.bitAnd(u64.shiftRight(v, shift), 0xF))
+    let one: [u8; 1] = [hex[nib]]
+    run Bytes.append(&mut out.*, &one)
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Appends a collision-free canonical structural encoding of `ty` (unwrapping typedefs so
+/// `typedef MyInt = i32; Box<MyInt>` and `Box<i32>` share identical monomorphizations).
+pub effect fn encodeCanonicalTypeArg(out: &mut Bytes, ty: TypeId, types: &TypeArena, depth: u32) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !ty.isValid() || depth > 32 {
+    run Bytes.append(&mut out.*, b"X")
+    return ()
+  }
+  let n = types.node(ty)
+  match n.kind {
+    TypeKind.Typedef => {
+      return run encodeCanonicalTypeArg(&mut out.*, n.inner, types, depth + 1)
+    }
+    TypeKind.Scalar => {
+      run Bytes.append(&mut out.*, b"S")
+      run appendDecU64(&mut out.*, u32.toU64(ty.index))
+      return ()
+    }
+    TypeKind.BitInt => {
+      run Bytes.append(&mut out.*, if n.bitIntSigned { b"I" } else { b"U" })
+      run appendDecU64(&mut out.*, u32.toU64(n.bitIntWidth))
+      return ()
+    }
+    TypeKind.Tag => {
+      let rec = types.tagRecord(n.tag)
+      run Bytes.append(&mut out.*, b"T")
+      run appendDecU64(&mut out.*, usize.toU64(Bytes.length(&rec.identity.ownerModule)))
+      run Bytes.append(&mut out.*, b"_")
+      run Bytes.append(&mut out.*, Bytes.asSlice(&rec.identity.ownerModule))
+      run Bytes.append(&mut out.*, b"_")
+      run appendDecU64(&mut out.*, usize.toU64(Bytes.length(&rec.identity.tagName)))
+      run Bytes.append(&mut out.*, b"_")
+      run Bytes.append(&mut out.*, Bytes.asSlice(&rec.identity.tagName))
+      return ()
+    }
+    TypeKind.Pointer => {
+      run Bytes.append(&mut out.*, b"P")
+      run encodeCanonicalTypeArg(&mut out.*, n.inner, types, depth + 1)
+      return ()
+    }
+    TypeKind.Array => {
+      run Bytes.append(&mut out.*, b"A")
+      match n.arrayKind {
+        ArrayKind.Constant => {
+          run appendDecU64(&mut out.*, n.arrayLen)
+          run Bytes.append(&mut out.*, b"_")
+        }
+        ArrayKind.Incomplete => { run Bytes.append(&mut out.*, b"inc_") }
+        ArrayKind.Variable => { run Bytes.append(&mut out.*, b"var_") }
+        ArrayKind.Star => { run Bytes.append(&mut out.*, b"star_") }
+      }
+      run encodeCanonicalTypeArg(&mut out.*, n.inner, types, depth + 1)
+      return ()
+    }
+    TypeKind.Function => {
+      run Bytes.append(&mut out.*, b"F")
+      let ps = List<TypeId>.asSlice(&n.params)
+      run appendDecU64(&mut out.*, usize.toU64(ps.length))
+      run Bytes.append(&mut out.*, b"_")
+      let mut i = usize.ZERO
+      while i < ps.length {
+        run encodeCanonicalTypeArg(&mut out.*, ps[i], types, depth + 1)
+        run Bytes.append(&mut out.*, b"_")
+        i = i + usize.ONE
+      }
+      run Bytes.append(&mut out.*, if n.isVariadic { b"v_" } else { b"_" })
+      run encodeCanonicalTypeArg(&mut out.*, n.inner, types, depth + 1)
+      return ()
+    }
+    TypeKind.Qualified => {
+      run Bytes.append(&mut out.*, b"Q")
+      if n.quals.isConst() { run Bytes.append(&mut out.*, b"c") }
+      if n.quals.isVolatile() { run Bytes.append(&mut out.*, b"v") }
+      if n.quals.isRestrict() { run Bytes.append(&mut out.*, b"r") }
+      run Bytes.append(&mut out.*, b"_")
+      run encodeCanonicalTypeArg(&mut out.*, n.inner, types, depth + 1)
+      return ()
+    }
+    TypeKind.Atomic => {
+      run Bytes.append(&mut out.*, b"M")
+      run encodeCanonicalTypeArg(&mut out.*, n.inner, types, depth + 1)
+      return ()
+    }
+  }
+}
+
+/// Computes canonical type name for a monomorphized generic type (e.g. `Option__<hash16>`).
+pub effect fn mangleGenericTypeName(
+  templateName: &[u8],
+  argTypes: &[TypeId],
+  types: &TypeArena,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut enc = Bytes.make()
+  let mut i = usize.ZERO
+  while i < argTypes.length {
+    if i > usize.ZERO {
+      run Bytes.append(&mut enc, b"|")
+    }
+    run encodeCanonicalTypeArg(&mut enc, argTypes[i], types, 0)
+    i = i + usize.ONE
+  }
+  let h = ContentHash.of(Bytes.asSlice(&enc))
+  let mut out = run Bytes.copy(templateName)
+  run Bytes.append(&mut out, b"__")
+  run appendHexU64(&mut out, h.high)
+  return move out
+}
+
+/// Computes canonical link symbol for a monomorphized generic function (`<MANGLE_PREFIX>mono__...`).
+pub effect fn mangleGenericFnSymbol(
+  definingModule: &[u8],
+  fnName: &[u8],
+  argTypes: &[TypeId],
+  types: &TypeArena,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut enc = Bytes.make()
+  let mut i = usize.ZERO
+  while i < argTypes.length {
+    if i > usize.ZERO {
+      run Bytes.append(&mut enc, b"|")
+    }
+    run encodeCanonicalTypeArg(&mut enc, argTypes[i], types, 0)
+    i = i + usize.ONE
+  }
+  let h = ContentHash.of(Bytes.asSlice(&enc))
+  let mut out = run Bytes.copy(Config.MANGLE_PREFIX)
+  run Bytes.append(&mut out, b"mono__")
+  run appendSanitized(&mut out, definingModule)
+  run Bytes.append(&mut out, b"__")
+  run appendSanitized(&mut out, fnName)
+  run Bytes.append(&mut out, b"__")
+  run appendHexU64(&mut out, h.high)
+  return move out
+}
+
+pub fn genericTemplateKindTag(k: GenericTemplateKind) -> u8 {
+  return match k {
+    GenericTemplateKind.Struct => 1
+    GenericTemplateKind.Union => 2
+    GenericTemplateKind.Enum => 3
+    GenericTemplateKind.Typedef => 4
+    GenericTemplateKind.Function => 5
+  }
+}
+
+pub fn genericTemplateKindFromTag(tag: u8) -> Option<GenericTemplateKind> {
+  return match tag {
+    1 => Option<GenericTemplateKind>.some(GenericTemplateKind.Struct)
+    2 => Option<GenericTemplateKind>.some(GenericTemplateKind.Union)
+    3 => Option<GenericTemplateKind>.some(GenericTemplateKind.Enum)
+    4 => Option<GenericTemplateKind>.some(GenericTemplateKind.Typedef)
+    5 => Option<GenericTemplateKind>.some(GenericTemplateKind.Function)
+    _ => Option<GenericTemplateKind>.none()
+  }
+}
+
+pub fn templateEnvKindTag(k: TemplateEnvKind) -> u8 {
+  return match k {
+    TemplateEnvKind.Type => 1
+    TemplateEnvKind.Function => 2
+    TemplateEnvKind.Object => 3
+    TemplateEnvKind.EnumConst => 4
+    TemplateEnvKind.GenericType => 5
+    TemplateEnvKind.GenericFn => 6
+    TemplateEnvKind.ModuleAlias => 7
+  }
+}
+
+pub fn templateEnvKindFromTag(tag: u8) -> Option<TemplateEnvKind> {
+  return match tag {
+    1 => Option<TemplateEnvKind>.some(TemplateEnvKind.Type)
+    2 => Option<TemplateEnvKind>.some(TemplateEnvKind.Function)
+    3 => Option<TemplateEnvKind>.some(TemplateEnvKind.Object)
+    4 => Option<TemplateEnvKind>.some(TemplateEnvKind.EnumConst)
+    5 => Option<TemplateEnvKind>.some(TemplateEnvKind.GenericType)
+    6 => Option<TemplateEnvKind>.some(TemplateEnvKind.GenericFn)
+    7 => Option<TemplateEnvKind>.some(TemplateEnvKind.ModuleAlias)
+    _ => Option<TemplateEnvKind>.none()
+  }
+}
+
+fn tokenKindTag(k: CTokenKind) -> u8 {
+  return match k {
+    CTokenKind.Ident => 1
+    CTokenKind.Keyword => 2
+    CTokenKind.IntConst => 3
+    CTokenKind.FloatConst => 4
+    CTokenKind.CharConst => 5
+    CTokenKind.StringLit => 6
+    CTokenKind.Punct => 7
+    CTokenKind.Pragma => 8
+    CTokenKind.Invalid => 9
+    CTokenKind.Eof => 10
+  }
+}
+
+/// Computes position-independent semantic hash of a [`GenericTemplate`]'s tokens (`P7`).
+pub fn computeTemplateTokensHash(
+  kind: GenericTemplateKind,
+  typeParams: &[Bytes],
+  tokens: &[CToken],
+  dataArena: &[u8],
+  idents: &IdentTable,
+) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-gen-tmpl-v1:")
+  ContentHash.appendByte(&mut s, genericTemplateKindTag(kind))
+  ContentHash.appendWord(&mut s, usize.toU64(typeParams.length), 4)
+  let mut pi = usize.ZERO
+  while pi < typeParams.length {
+    let p = Bytes.asSlice(&typeParams[pi])
+    ContentHash.appendWord(&mut s, usize.toU64(p.length), 4)
+    ContentHash.append(&mut s, p)
+    pi = pi + usize.ONE
+  }
+  ContentHash.appendWord(&mut s, usize.toU64(tokens.length), 4)
+  let mut ti = usize.ZERO
+  while ti < tokens.length {
+    let t = tokens[ti]
+    ContentHash.appendByte(&mut s, tokenKindTag(t.kind))
+    match t.kind {
+      CTokenKind.Ident | CTokenKind.Keyword => {
+        if t.ident != Ident.NONE {
+          let sp = IdentTable.spelling(idents, t.ident)
+          ContentHash.appendWord(&mut s, usize.toU64(sp.length), 4)
+          ContentHash.append(&mut s, sp)
+        } else {
+          ContentHash.appendWord(&mut s, 0, 4)
+        }
+      }
+      CTokenKind.Punct => {
+        ContentHash.appendByte(&mut s, t.punct)
+      }
+      CTokenKind.IntConst => {
+        ContentHash.appendWord(&mut s, t.intVal.value, 8)
+        ContentHash.appendByte(&mut s, if t.intVal.isSigned { 1 } else { 0 })
+      }
+      CTokenKind.CharConst => {
+        ContentHash.appendWord(&mut s, t.charVal.unsignedValue, 8)
+        ContentHash.appendByte(&mut s, if t.charVal.isSigned { 1 } else { 0 })
+      }
+      CTokenKind.FloatConst | CTokenKind.StringLit | CTokenKind.Pragma => {
+        let ds = u32.toUsize(t.dataStart)
+        let dl = u32.toUsize(t.dataLen)
+        ContentHash.appendWord(&mut s, u32.toU64(t.stringUnitWidth), 4)
+        ContentHash.appendWord(&mut s, usize.toU64(dl), 4)
+        if ds + dl <= dataArena.length {
+          ContentHash.append(&mut s, Slice.view<u8>(dataArena, ds, dl))
+        }
+      }
+      _ => {}
+    }
+    ti = ti + usize.ONE
+  }
+  return ContentHash.finish(move s)
+}
+
+impl GenericRegistry {
+  pub fn make() -> GenericRegistry {
+    return GenericRegistry {
+      templates: List<GenericTemplate>.make(),
+      monoTypes: List<MonoTypeEntry>.make(),
+      monoFns: List<MonoFnEntry>.make(),
+      inferTVars: List<TypeId>.make(),
+    }
+  }
+
+  pub fn findTemplateByCanonical(self: &Self, definingModule: &[u8], name: &[u8]) -> Option<u32> {
+    let slice = List<GenericTemplate>.asSlice(&self.templates)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      if sameBytes(Bytes.asSlice(&slice[i].definingModule), definingModule)
+        && sameBytes(Bytes.asSlice(&slice[i].name), name) {
+        return Option<u32>.some(usize.toU32(i))
+      }
+      i = i + usize.ONE
+    }
+    return Option<u32>.none()
+  }
+
+  pub fn lookupMonoType(self: &Self, templateIdx: u32, argTypes: &[TypeId]) -> Option<usize> {
+    let slice = List<MonoTypeEntry>.asSlice(&self.monoTypes)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      if slice[i].templateIdx == templateIdx
+        && sameTypeArgSlice(List<TypeId>.asSlice(&slice[i].argTypes), argTypes) {
+        return Option<usize>.some(i)
+      }
+      i = i + usize.ONE
+    }
+    return Option<usize>.none()
+  }
+
+  pub fn lookupMonoFn(self: &Self, templateIdx: u32, argTypes: &[TypeId]) -> Option<usize> {
+    let slice = List<MonoFnEntry>.asSlice(&self.monoFns)
+    let mut i = usize.ZERO
+    while i < slice.length {
+      if slice[i].templateIdx == templateIdx
+        && sameTypeArgSlice(List<TypeId>.asSlice(&slice[i].argTypes), argTypes) {
+        return Option<usize>.some(i)
+      }
+      i = i + usize.ONE
+    }
+    return Option<usize>.none()
+  }
+}
