@@ -48,7 +48,7 @@ Multi-module pipeline showcasing generics, prelude error handling, pipes, interf
 ### 4. [`effects/`](effects/main.vel) (`log.vel`, `alloc.vel`, `config.vel`, `main.vel`)
 Multi-module example of `S10` synchronous effects and services (zero-overhead lowering, no allocation):
 - Lazy `effect fn` with a single `! E` error and `? Svc` service requirements; `run` executes, `fail` raises (`config.vel`)
-- Explicit services (`interface Allocator`, `Effect.provide(&impl)`) and tagged services (`Tag<.scratch, Allocator>`, `withTag(.scratch, &impl)`): two instances of one interface in the same effect (`alloc.vel`)
+- Explicit services (`interface Allocator`, `Effect.provide(&impl)`) and branded services (`Brand<.scratch, Allocator>`, `brand(.scratch, &impl)`): two instances of one interface in the same effect (`alloc.vel`)
 - Ambient services (`ambient interface Logger` + stateless `impl Logger { ... }`): callable from plain `fn` with no provider, overridden and restored by `Effect.provide(&memLog)` (`log.vel`, `main.vel`)
 - `|> Effect.map`, `Effect.mapErr`, `Effect.result` and the cold-path error trace (`Effect.traceLen()`, `Effect.traceKind(i)`)
 
