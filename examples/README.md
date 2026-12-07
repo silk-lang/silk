@@ -1,6 +1,6 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S9`) built with `silkc`.
+Runnable examples showcasing the `vel` language (`S1`–`S10`) built with `silkc`.
 
 ## Prerequisites
 
@@ -43,6 +43,17 @@ Multi-module pipeline showcasing generics, prelude error handling, pipes, interf
 
 ```sh
 ./build/aarch64-apple-darwin/release/silkc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
+```
+
+### 4. [`effects/`](effects/main.vel) (`log.vel`, `alloc.vel`, `config.vel`, `main.vel`)
+Multi-module example of `S10` synchronous effects and services (zero-overhead lowering, no allocation):
+- Lazy `effect fn` with a single `! E` error and `? Svc` service requirements; `run` executes, `fail` raises (`config.vel`)
+- Explicit services (`interface Allocator`, `Effect.provide(&impl)`) and tagged services (`Tag<.scratch, Allocator>`, `withTag(.scratch, &impl)`): two instances of one interface in the same effect (`alloc.vel`)
+- Ambient services (`ambient interface Logger` + stateless `impl Logger { ... }`): callable from plain `fn` with no provider, overridden and restored by `Effect.provide(&memLog)` (`log.vel`, `main.vel`)
+- `|> Effect.map`, `Effect.mapErr`, `Effect.result` and the cold-path error trace (`Effect.traceLen()`, `Effect.traceKind(i)`)
+
+```sh
+./build/aarch64-apple-darwin/release/silkc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
 ```
 
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.

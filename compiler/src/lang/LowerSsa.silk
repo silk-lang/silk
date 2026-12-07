@@ -37,6 +37,7 @@ import backend.SsaFunction {
   none,
 }
 import lang.Closures as Closures
+import lang.Effects as Effects
 import lang.ConstVal { ConstVal }
 import c.Embed { EmbedPool, EmbedRun }
 import c.Ident as Ident { IdentTable }
@@ -58,8 +59,10 @@ import lang.Stmt {
   TypedBody,
   TypedStmt,
 }
+import lang.Interfaces { InterfaceRecord }
 import lang.Type {
   ArrayKind,
+  EnumVariantSpec,
   FieldSpec,
   QUAL_VOLATILE,
   ScalarKind,
@@ -74,6 +77,10 @@ import lang.TypedTree {
   BinaryOpKind,
   BuiltinKind,
   ExprKind,
+  EffectCombData,
+  EffectCombKind,
+  EffectThunkKind,
+  EffectThunkRecord,
   FnThunkRecord,
   InitItem,
   InitKind,
@@ -92,6 +99,7 @@ import lang.TypedTree {
   SC_THREAD_LOCAL,
   Span,
   StmtExprNodeKind,
+  TraceReadKind,
   TypedDecl,
   TypedExpr,
   UnaryOpKind,
@@ -770,6 +778,61 @@ fn markFunctionAttributes(f: &mut SsaFunction, _returnsTwice: bool, strictFloat:
 // Lowering state for one function body
 // ---------------------------------------------------------------------------
 
+/// Physical layout of a prelude `Result<T, E>` wire value (`S10`): tag type and values, the byte offset of the
+/// payload union, and the `Ok` / `Err` payload types.
+struct ResultWire {
+  tagTy: TypeId,
+  okTagValue: i64,
+  errTagValue: i64,
+  payloadOff: u64,
+  okTy: TypeId,
+  errTy: TypeId,
+  valid: bool,
+}
+
+impl Copy for ResultWire {}
+
+/// Reads the `Result` layout of `wireTy` (`valid == false` when it is not a prelude-style two-variant enum).
+effect fn resultWireInfo(types: &TypeArena, wireTy: TypeId, target: &CTarget) -> ResultWire
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let bad = ResultWire {
+    tagTy: TypeId.invalid(),
+    okTagValue: 0,
+    errTagValue: 1,
+    payloadOff: 0,
+    okTy: TypeId.invalid(),
+    errTy: TypeId.invalid(),
+    valid: false,
+  }
+  let uq = types.unqualified(types.desugarTypedef(wireTy))
+  if !uq.isValid() || types.node(uq).kind != TypeKind.Tag {
+    return bad
+  }
+  let tag = types.node(uq).tag
+  let rec = types.tagRecord(tag)
+  if List<EnumVariantSpec>.length(&rec.variants) < 2 || List<TypeId>.length(&rec.genericArgTypes) < 2 {
+    return bad
+  }
+  let vs = List<EnumVariantSpec>.asSlice(&rec.variants)
+  let mut payloadOff: u64 = 0
+  if List<FieldSpec>.length(&rec.fields) > 1 {
+    if let Option<RecordLayout>.Some { value: rl } = run Layout.layoutRecord(types, tag, target) {
+      let fls = List<FieldLayout>.asSlice(&rl.fields)
+      if fls.length > 1 { payloadOff = fls[1].byteOffset }
+    }
+  }
+  return ResultWire {
+    tagTy: rec.enumUnderlying,
+    okTagValue: vs[usize.ZERO].tagValue.toI64Trunc(),
+    errTagValue: vs[usize.ONE].tagValue.toI64Trunc(),
+    payloadOff: payloadOff,
+    okTy: List<TypeId>.get(&rec.genericArgTypes, usize.ZERO),
+    errTy: List<TypeId>.get(&rec.genericArgTypes, usize.ONE),
+    valid: true,
+  }
+}
+
 struct SsaLowerer {
   f: SsaFunction,
   localAddrs: List<u64>,
@@ -823,6 +886,11 @@ struct SsaLowerer {
   envParamVal: u64,
   /// Top-level parent function's link symbol (used to mangle nested `__vel_lambda__<parent>__<idx>`).
   parentLinkSym: Bytes,
+  /// Index of the active `EffectThunkRecord` when lowering an `effect { ... }` thunk body, or `u32.MAX` (`S10`).
+  activeEffectThunkIdx: u32,
+  /// Physical `Result<T|u8, E>` return type when `return`/tail values must be wrapped into `Ok(..)`
+  /// (fallible `effect fn` / effect block), else `TypeId.invalid()` (`S10`).
+  effectWireTy: TypeId,
 }
 
 /// Which way a branch on C condition `exprId` usually goes, from `__builtin_expect(x, c)` under
@@ -1730,7 +1798,7 @@ impl SsaLowerer {
       ExprKind.DeclRef => {
         if ex.declScopeDepth > 0 && ex.declId != NO_DECL {
           // Local declared inside a GNU statement expression / match arm / lambda param (`stmtExprLocalIds`).
-          if u32.bitAnd(ex.declId, 0x80000000) != 0 || self.activeLambdaIdx != u32.MAX {
+          if u32.bitAnd(ex.declId, 0x80000000) != 0 || SsaLowerer.inClosureScope(&self.*) {
             let seIds = List<u32>.asSlice(&self.stmtExprLocalIds)
             let seAddrs = List<u64>.asSlice(&self.stmtExprLocalAddrs)
             let mut k = seIds.length
@@ -2227,6 +2295,30 @@ impl SsaLowerer {
       }
       ExprKind.FnToClosure => {
         return run SsaLowerer.lowerFnToClosure(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.EffectThunk => {
+        return run SsaLowerer.lowerEffectThunk(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.EffectRun => {
+        return run SsaLowerer.lowerEffectRun(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.EffectFail => {
+        return run SsaLowerer.lowerEffectFail(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.EffectComb => {
+        return run SsaLowerer.lowerEffectComb(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.ServiceGet => {
+        return run SsaLowerer.lowerServiceGet(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.AmbientCall => {
+        return run SsaLowerer.lowerAmbientCall(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.TagWrap => {
+        return run SsaLowerer.lowerTagWrap(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.TraceRead => {
+        return run SsaLowerer.lowerTraceRead(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
       }
       ExprKind.LabelAddr => {
         if self.useRealIndirectBr {
@@ -4069,9 +4161,8 @@ impl SsaLowerer {
     )
   }
 
-  /// Shared C-ABI call marshalling core for [`lowerCall`] and [`lowerDynCall`] (`sret`, coerced
-  /// register structs/HFAs, `byval`/indirect structs, narrow extensions, variadic default
-  /// argument promotions, and optional prepended pointer receiver `arg0` for `*dyn` dispatch).
+  /// Shared C-ABI call marshalling for [`lowerCall`], [`lowerDynCall`] and friends: arguments are
+  /// the expressions `callArgs[argStart..argStart + argCount)` (see [`lowerCallCore`]).
   effect fn lowerCallWithAbi(
     self: &mut Self,
     fnTy: TypeId,
@@ -4085,6 +4176,105 @@ impl SsaLowerer {
     prependPtrTy: TypeId,
     argStart: usize,
     argCount: usize,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let noVals = List<u64>.make()
+    let noTys = List<TypeId>.make()
+    return run SsaLowerer.lowerCallCore(
+      &mut self.*,
+      fnTy,
+      retTy,
+      isDirect,
+      isReturnsTwice,
+      directSym,
+      calleePtr,
+      hasPrependPtrArg,
+      prependPtrVal,
+      prependPtrTy,
+      argStart,
+      argCount,
+      false,
+      List<u64>.asSlice(&noVals),
+      List<TypeId>.asSlice(&noTys),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
+  /// Like [`lowerCallWithAbi`] but with already evaluated arguments: `preVals[i]` has the C type `preTys[i]`
+  /// (aggregates by address), used by synthetic effect thunks that have no argument expressions.
+  effect fn lowerCallValues(
+    self: &mut Self,
+    fnTy: TypeId,
+    retTy: TypeId,
+    isDirect: bool,
+    directSym: &[u8],
+    calleePtr: u64,
+    hasPrependPtrArg: bool,
+    prependPtrVal: u64,
+    prependPtrTy: TypeId,
+    preVals: &[u64],
+    preTys: &[TypeId],
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run SsaLowerer.lowerCallCore(
+      &mut self.*,
+      fnTy,
+      retTy,
+      isDirect,
+      false,
+      directSym,
+      calleePtr,
+      hasPrependPtrArg,
+      prependPtrVal,
+      prependPtrTy,
+      usize.ZERO,
+      preVals.length,
+      true,
+      preVals,
+      preTys,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
+  /// Shared C-ABI call marshalling core for [`lowerCall`] and [`lowerDynCall`] (`sret`, coerced
+  /// register structs/HFAs, `byval`/indirect structs, narrow extensions, variadic default
+  /// argument promotions, and optional prepended pointer receiver `arg0` for `*dyn` dispatch).
+  effect fn lowerCallCore(
+    self: &mut Self,
+    fnTy: TypeId,
+    retTy: TypeId,
+    isDirect: bool,
+    isReturnsTwice: bool,
+    directSym: &[u8],
+    calleePtr: u64,
+    hasPrependPtrArg: bool,
+    prependPtrVal: u64,
+    prependPtrTy: TypeId,
+    argStart: usize,
+    argCount: usize,
+    usePre: bool,
+    preVals: &[u64],
+    preTys: &[TypeId],
     body: &TypedBody,
     unitDecls: &[TypedDecl],
     session: &DeclSession,
@@ -4141,14 +4331,13 @@ impl SsaLowerer {
     let mut ai = usize.ZERO
     while ai < argCount {
       let paramIdx = if hasPrependPtrArg { ai + usize.ONE } else { ai }
-      let aExprId = callArgSlice[argStart + ai]
-      let aEx = body.typed.getExpr(aExprId)
-      let mut dstTy = aEx.ty
+      let aTy = if usePre { preTys[ai] } else { body.typed.getExpr(callArgSlice[argStart + ai]).ty }
+      let mut dstTy = aTy
       if fnNode.kind == TypeKind.Function && paramIdx < fixedParamCount {
-        dstTy = session.types.transparentUnionPassing(List<TypeId>.get(&fnNode.params, paramIdx), aEx.ty)
+        dstTy = session.types.transparentUnionPassing(List<TypeId>.get(&fnNode.params, paramIdx), aTy)
       } else {
         // Default argument promotions for variadic / unprototyped args (`CV-1`)!
-        let u = session.types.unqualified(aEx.ty)
+        let u = session.types.unqualified(aTy)
         let an = session.types.node(u)
         if an.kind == TypeKind.Scalar && an.scalar == ScalarKind.Float {
           dstTy = session.types.scalar(ScalarKind.Double)
@@ -4224,15 +4413,18 @@ impl SsaLowerer {
     ai = usize.ZERO
     while ai < argCount {
       let clsIdx = if hasPrependPtrArg { ai + usize.ONE } else { ai }
-      let aExprId = callArgSlice[argStart + ai]
-      let aEx = body.typed.getExpr(aExprId)
+      let aTy = if usePre { preTys[ai] } else { body.typed.getExpr(callArgSlice[argStart + ai]).ty }
       let dstTy = List<TypeId>.get(&argTargetTys, clsIdx)
       let isTail = isVariadic && clsIdx >= fixedParamCount
-      let rawVal = run SsaLowerer.lowerExpr(&mut self.*, aExprId, body, unitDecls, session, embedPool, idents)
+      let rawVal = if usePre {
+        preVals[ai]
+      } else {
+        run SsaLowerer.lowerExpr(&mut self.*, callArgSlice[argStart + ai], body, unitDecls, session, embedPool, idents)
+      }
       let cls = &List<Classification>.asSlice(&argClasses)[clsIdx]
 
       if isX87LongDoubleCType(&session.types, dstTy, &self.target) {
-        let conv = run SsaLowerer.convertValue(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+        let conv = run SsaLowerer.convertValue(&mut self.*, rawVal, aTy, dstTy, &session.types)
         if isTail {
           run List<u64>.append(&mut tailSsaArgs, conv)
         } else {
@@ -4261,10 +4453,10 @@ impl SsaLowerer {
             if self.f.kindOf(rawVal).isAddress() {
               rawVal
             } else {
-              run SsaLowerer.convertValue(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+              run SsaLowerer.convertValue(&mut self.*, rawVal, aTy, dstTy, &session.types)
             }
           } else {
-            run SsaLowerer.convertValue(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+            run SsaLowerer.convertValue(&mut self.*, rawVal, aTy, dstTy, &session.types)
           }
           if isTail {
             run List<u64>.append(&mut tailSsaArgs, conv)
@@ -4288,7 +4480,7 @@ impl SsaLowerer {
           // Load each coerced register piece from the aggregate's (or spilled scalar's) address,
           // converting `_Complex` or scalar arguments cleanly (e.g. Win64 `__int128` / `_BitInt`).
           let rawSrc = if isComplexType(&session.types, dstTy) {
-            run SsaLowerer.convertToComplex(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+            run SsaLowerer.convertToComplex(&mut self.*, rawVal, aTy, dstTy, &session.types)
           } else {
             rawVal
           }
@@ -4300,7 +4492,7 @@ impl SsaLowerer {
           } else {
             let spill = run self.f.slotOf(ext, maxU64(aLay.align, 8))
             run self.f.fill(spill, 0, ext)
-            let convScalar = run SsaLowerer.convertValue(&mut self.*, rawSrc, aEx.ty, dstTy, &session.types)
+            let convScalar = run SsaLowerer.convertValue(&mut self.*, rawSrc, aTy, dstTy, &session.types)
             let sAl = if aLay.align > 8 { 8 } else { u64.toUsize(aLay.align) }
             run self.f.store(convScalar, spill, 0, sAl)
             spill
@@ -4343,9 +4535,9 @@ impl SsaLowerer {
         Passing.Indirect => {
           // Copy aggregate into a fresh caller stack slot (callee may mutate its parameter copy!).
           let srcAddr = if isComplexType(&session.types, dstTy) {
-            run SsaLowerer.convertToComplex(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+            run SsaLowerer.convertToComplex(&mut self.*, rawVal, aTy, dstTy, &session.types)
           } else if isWideBitIntCType(&session.types, dstTy) {
-            run SsaLowerer.convertToWideBitInt(&mut self.*, rawVal, aEx.ty, dstTy, &session.types)
+            run SsaLowerer.convertToWideBitInt(&mut self.*, rawVal, aTy, dstTy, &session.types)
           } else {
             rawVal
           }
@@ -4357,7 +4549,7 @@ impl SsaLowerer {
             run self.f.copyBytes(copySlot, srcAddr, aSz)
           } else {
             run self.f.fill(copySlot, 0, aSz)
-            let convScalar = run SsaLowerer.convertValue(&mut self.*, srcAddr, aEx.ty, dstTy, &session.types)
+            let convScalar = run SsaLowerer.convertValue(&mut self.*, srcAddr, aTy, dstTy, &session.types)
             let sAl = if aAl > 8 { 8 } else { u64.toUsize(aAl) }
             run self.f.store(convScalar, copySlot, 0, sAl)
           }
@@ -6750,10 +6942,9 @@ impl SsaLowerer {
         if nd.exprId != NO_EXPR {
           let rv = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
           let rEx = body.typed.getExpr(nd.exprId)
-          run SsaLowerer.emitReturn(&mut self.*, rv, rEx.ty, &session.types)
+          run SsaLowerer.emitEffectReturn(&mut self.*, rv, rEx.ty, &session.types)
         } else {
-          let retTy = self.returnTy
-          run SsaLowerer.emitReturn(&mut self.*, none(), retTy, &session.types)
+          run SsaLowerer.emitEffectReturn(&mut self.*, none(), TypeId.invalid(), &session.types)
         }
         return none()
       }
@@ -7143,7 +7334,14 @@ impl SsaLowerer {
     return 0
   }
 
-  /// Computes the address of captured variable `captureIdx` inside `lambdaIdx`'s env struct.
+  /// True while lowering a synthetic closure or effect-thunk body, whose parameters and locals live in
+  /// `stmtExprLocalIds` / `stmtExprLocalAddrs`.
+  fn inClosureScope(self: &Self) -> bool {
+    return self.activeLambdaIdx != u32.MAX || self.activeEffectThunkIdx != u32.MAX
+  }
+
+  /// Computes the address of captured variable `captureIdx` inside `lambdaIdx`'s env struct (or, while
+  /// lowering an `effect { ... }` thunk body, inside the active thunk's env struct).
   effect fn captureVarAddr(
     self: &mut Self,
     lambdaIdx: u32,
@@ -7154,6 +7352,22 @@ impl SsaLowerer {
     ! OutOfMemoryError
     ? &mut Allocator {
     let envBase = self.envParamVal
+    if self.activeEffectThunkIdx != u32.MAX {
+      if envBase == none() || u32.toUsize(self.activeEffectThunkIdx) >= List<EffectThunkRecord>.length(&body.typed.effectThunks) {
+        return run self.f.null()
+      }
+      let th = body.typed.getEffectThunk(self.activeEffectThunkIdx)
+      if u32.toUsize(captureIdx) >= List<LambdaCapture>.length(&th.captures) {
+        return run self.f.null()
+      }
+      let tcap = List<LambdaCapture>.get(&th.captures, u32.toUsize(captureIdx))
+      let tOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, types, th.envTagId, th.envTy, tcap.envFieldIdx)
+      let tSlot = if tOff == 0 { envBase } else { run self.f.offset(envBase, tOff) }
+      if tcap.byValue {
+        return tSlot
+      }
+      return run self.f.load(Kind.address(self.ptrBits), tSlot, 0, u64.toUsize(self.ptrBytes))
+    }
     if envBase == none() || u32.toUsize(lambdaIdx) >= List<LambdaRecord>.length(&body.typed.lambdas) {
       return run self.f.null()
     }
@@ -7184,7 +7398,7 @@ impl SsaLowerer {
     if declId == NO_DECL {
       return none()
     }
-    if u32.bitAnd(declId, 0x80000000) != 0 || self.activeLambdaIdx != u32.MAX {
+    if u32.bitAnd(declId, 0x80000000) != 0 || SsaLowerer.inClosureScope(&self.*) {
       let seIds = List<u32>.asSlice(&self.stmtExprLocalIds)
       let seAddrs = List<u64>.asSlice(&self.stmtExprLocalAddrs)
       let mut k = seIds.length
@@ -7403,6 +7617,944 @@ impl SsaLowerer {
     )
   }
 
+  // -------------------------------------------------------------------------
+  // `S10`: synchronous effects, services and the cold-path error trace
+  // -------------------------------------------------------------------------
+
+  /// Stores the value `val` of C type `srcTy` into `dstAddr` as a `dstTy` object (aggregates are copied
+  /// bytewise, scalars converted and stored).
+  effect fn storeValueAt(
+    self: &mut Self,
+    dstAddr: u64,
+    val: u64,
+    srcTy: TypeId,
+    dstTy: TypeId,
+    types: &TypeArena,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if val == none() || !dstTy.isValid() || types.isVoid(dstTy) {
+      return ()
+    }
+    let lay = run SsaLowerer.layoutOf(&self.*, types, dstTy)
+    if isAggregateType(types, dstTy) {
+      if lay.size > 0 {
+        run self.f.copyBytes(dstAddr, val, lay.size)
+      }
+      return ()
+    }
+    let conv = run SsaLowerer.convertValue(&mut self.*, val, srcTy, dstTy, types)
+    if conv != none() {
+      let sAl = if lay.align > 8 { 8 } else { u64.toUsize(lay.align) }
+      run self.f.store(conv, dstAddr, 0, sAl)
+    }
+    return ()
+  }
+
+  /// The call argument form of the object at `addr`: aggregates by address, scalars loaded.
+  effect fn valueAt(self: &mut Self, addr: u64, ty: TypeId, types: &TypeArena) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if isAggregateType(types, ty) {
+      return addr
+    }
+    return run SsaLowerer.loadLValue(&mut self.*, plainLValue(addr, ty, false), types)
+  }
+
+  /// Builds `Result.Ok(val)` of the prelude `Result` wire type `wireTy` into a fresh stack slot (a `void`
+  /// or absent `val` leaves the zeroed placeholder payload).
+  effect fn buildOkResult(self: &mut Self, val: u64, valTy: TypeId, wireTy: TypeId, types: &TypeArena) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let info = run resultWireInfo(types, wireTy, &self.target)
+    let lay = run SsaLowerer.layoutOf(&self.*, types, wireTy)
+    let slot = run self.f.slotOf(lay.size, lay.align)
+    run self.f.fill(slot, 0, lay.size)
+    if !info.valid {
+      return slot
+    }
+    let tagKind = cTypeToSsaKind(types, info.tagTy, &self.target)
+    let tagC = run self.f.constant(tagKind, i64.wrappingToU64(info.okTagValue))
+    drop run SsaLowerer.storeLValue(&mut self.*, plainLValue(slot, info.tagTy, false), tagC, info.tagTy, types)
+    if val != none() && valTy.isValid() && !types.isVoid(valTy) {
+      let dst = if info.payloadOff == 0 { slot } else { run self.f.offset(slot, info.payloadOff) }
+      run SsaLowerer.storeValueAt(&mut self.*, dst, val, valTy, info.okTy, types)
+    }
+    return slot
+  }
+
+  /// Builds `Result.Err` of wire type `wireTy` into a fresh stack slot; the error payload is `errSize`
+  /// bytes copied from `errSrc` (`none()` leaves it zeroed).
+  effect fn buildErrResultFrom(
+    self: &mut Self,
+    wireTy: TypeId,
+    errSrc: u64,
+    errSize: u64,
+    types: &TypeArena,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let info = run resultWireInfo(types, wireTy, &self.target)
+    let lay = run SsaLowerer.layoutOf(&self.*, types, wireTy)
+    let slot = run self.f.slotOf(lay.size, lay.align)
+    run self.f.fill(slot, 0, lay.size)
+    if !info.valid {
+      return slot
+    }
+    let tagKind = cTypeToSsaKind(types, info.tagTy, &self.target)
+    let tagC = run self.f.constant(tagKind, i64.wrappingToU64(info.errTagValue))
+    drop run SsaLowerer.storeLValue(&mut self.*, plainLValue(slot, info.tagTy, false), tagC, info.tagTy, types)
+    if errSrc != none() && errSize > 0 {
+      let dst = if info.payloadOff == 0 { slot } else { run self.f.offset(slot, info.payloadOff) }
+      run self.f.copyBytes(dst, errSrc, errSize)
+    }
+    return slot
+  }
+
+  /// `return` of `retVal` (of C type `retValTy`, invalid for `void`/bare) from a function whose physical
+  /// return type is `self.returnTy`. In a fallible effect context (`effectWireTy`) a value that is not
+  /// already the `Result` wire type is wrapped into `Result.Ok(..)` first (`S10`).
+  effect fn emitEffectReturn(self: &mut Self, retVal: u64, retValTy: TypeId, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let wire = self.effectWireTy
+    if wire.isValid() {
+      let same = retValTy.isValid() && types.unqualified(retValTy).equals(types.unqualified(wire))
+      if !same {
+        let slot = run SsaLowerer.buildOkResult(&mut self.*, retVal, retValTy, wire, types)
+        run SsaLowerer.emitReturn(&mut self.*, slot, wire, types)
+        return ()
+      }
+    }
+    let rt = if retValTy.isValid() { retValTy } else { self.returnTy }
+    run SsaLowerer.emitReturn(&mut self.*, retVal, rt, types)
+    return ()
+  }
+
+  /// The C string symbol naming the source of error-trace frames (module path, else function name).
+  effect fn traceFileSymbol(self: &mut Self, session: &DeclSession, idents: &IdentTable) -> Bytes
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let path = Bytes.asSlice(&session.velModulePath)
+    if path.length > usize.ZERO {
+      return run LD.internStringLiteral(&mut self.localObjects, path, 1)
+    }
+    return run LD.internStringLiteral(&mut self.localObjects, IdentTable.spelling(idents, self.funcName), 1)
+  }
+
+  /// Address of the thread-local `__vel_error_trace` (`len: u32` at 0, frames from 8, 16 bytes each:
+  /// `file` at +0, `line` at +8, `kind` at +12).
+  effect fn errorTraceAddr(self: &mut Self) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return run self.f.symbolAddress(Effects.ERROR_TRACE_SYMBOL, 0, true)
+  }
+
+  /// Records an error-trace frame (`kind`: `TRACE_KIND_FAIL` restarts the trace, `TRACE_KIND_PROPAGATE`
+  /// appends while there is room). Only ever emitted on error paths.
+  effect fn pushErrorTraceFrame(
+    self: &mut Self,
+    line: u32,
+    kind: u32,
+    session: &DeclSession,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let trace = run SsaLowerer.errorTraceAddr(&mut self.*)
+    let fileSym = run SsaLowerer.traceFileSymbol(&mut self.*, session, idents)
+    let filePtr = run self.f.definedSymbolAddress(Bytes.asSlice(&fileSym), 0, false)
+    let lineC = run self.f.integer(32, u32.toU64(line))
+    let kindC = run self.f.integer(32, u32.toU64(kind))
+    if kind == Effects.TRACE_KIND_FAIL {
+      let frame0 = run self.f.offset(trace, 8)
+      run self.f.store(filePtr, frame0, 0, ptrAlign)
+      run self.f.store(lineC, frame0, 8, 4)
+      run self.f.store(kindC, frame0, 12, 4)
+      let one = run self.f.integer(32, 1)
+      run self.f.store(one, trace, 0, 4)
+      return ()
+    }
+    let len = run self.f.load(Kind.integer(32), trace, 0, 4)
+    let cap = run self.f.integer(32, u32.toU64(Effects.ERROR_TRACE_MAX_FRAMES))
+    let room = run self.f.compare(Predicate.Ult, len, cap)
+    let writeBlk = run self.f.newBlock()
+    let doneBlk = run self.f.newBlock()
+    run self.f.branchExpecting(room, writeBlk, doneBlk, expectNone)
+    self.f.startBlock(writeBlk)
+    let idx = run self.f.cast(Cast.ZExt, len, Kind.integer(self.ptrBits))
+    let stride = run self.f.word(16)
+    let byteOff = run self.f.binary(Binary.Mul, idx, stride)
+    let framesBase = run self.f.offset(trace, 8)
+    let frame = run self.f.indexed(framesBase, byteOff)
+    run self.f.store(filePtr, frame, 0, ptrAlign)
+    run self.f.store(lineC, frame, 8, 4)
+    run self.f.store(kindC, frame, 12, 4)
+    let one = run self.f.integer(32, 1)
+    let newLen = run self.f.binary(Binary.Add, len, one)
+    run self.f.store(newLen, trace, 0, 4)
+    run self.f.jump(doneBlk)
+    self.f.startBlock(doneBlk)
+    return ()
+  }
+
+  /// Calls the lazy `Effect` value stored at `effAddr` (type `effTy`: `{ env, run }`) with the already
+  /// evaluated service arguments `svcVals` (of types `svcTys`) and returns its physical result.
+  effect fn callEffectValue(
+    self: &mut Self,
+    effAddr: u64,
+    effTy: TypeId,
+    svcVals: &[u64],
+    svcTys: &[TypeId],
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let envVal = run emitLoad(&mut self.f, ptrKind, effAddr, 0, ptrAlign, false)
+    let runPtr = run emitLoad(&mut self.f, ptrKind, effAddr, self.ptrBytes, ptrAlign, false)
+    let fnPtrTy = Effects.effectRunFnPtrType(&session.types, effTy)
+    let fnPtrNode = session.types.node(session.types.unqualified(fnPtrTy))
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+      session.types.unqualified(fnPtrNode.inner)
+    } else {
+      session.types.unqualified(fnPtrTy)
+    }
+    let fnNode = session.types.node(fnTy)
+    let voidPtrTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) > usize.ZERO {
+      List<TypeId>.get(&fnNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    let wireTy = Effects.effectWireType(&session.types, effTy)
+    return run SsaLowerer.lowerCallValues(
+      &mut self.*,
+      fnTy,
+      wireTy,
+      false,
+      b"",
+      runPtr,
+      true,
+      envVal,
+      voidPtrTy,
+      svcVals,
+      svcTys,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
+  /// Calls the closure fat pointer stored at `clAddr` (type `clTy`) with already evaluated arguments;
+  /// `retTyOut` receives the closure's return type.
+  effect fn callClosureValue(
+    self: &mut Self,
+    clAddr: u64,
+    clTy: TypeId,
+    argVals: &[u64],
+    argTys: &[TypeId],
+    retTyOut: &mut TypeId,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let envVal = run emitLoad(&mut self.f, ptrKind, clAddr, 0, ptrAlign, false)
+    let callPtr = run emitLoad(&mut self.f, ptrKind, clAddr, self.ptrBytes, ptrAlign, false)
+    let fnPtrTy = Closures.closureCallFnPtrType(&session.types, clTy)
+    let fnPtrNode = session.types.node(session.types.unqualified(fnPtrTy))
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+      session.types.unqualified(fnPtrNode.inner)
+    } else {
+      session.types.unqualified(fnPtrTy)
+    }
+    let fnNode = session.types.node(fnTy)
+    let voidPtrTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) > usize.ZERO {
+      List<TypeId>.get(&fnNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    let retTy = if fnNode.kind == TypeKind.Function { fnNode.inner } else { session.types.voidType() }
+    retTyOut.* = retTy
+    return run SsaLowerer.lowerCallValues(
+      &mut self.*,
+      fnTy,
+      retTy,
+      false,
+      b"",
+      callPtr,
+      true,
+      envVal,
+      voidPtrTy,
+      argVals,
+      argTys,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
+  /// Lowers `fail err` (`ExprKind.EffectFail`): records the trace root and returns `Err(err)`.
+  effect fn lowerEffectFail(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let fd = body.typed.getEffectFail(ex.lhs)
+    let errEx = body.typed.getExpr(fd.errExprId)
+    let errRaw = run SsaLowerer.lowerExpr(&mut self.*, fd.errExprId, body, unitDecls, session, embedPool, idents)
+    if !self.f.isOpen() {
+      return none()
+    }
+    let retLay = run SsaLowerer.layoutOf(&self.*, &session.types, fd.wireRetTy)
+    let retSlot = run self.f.slotOf(retLay.size, retLay.align)
+    run self.f.fill(retSlot, 0, retLay.size)
+    let tagKind = cTypeToSsaKind(&session.types, fd.retTagTy, &self.target)
+    let tagC = run self.f.constant(tagKind, i64.wrappingToU64(fd.errTagValue))
+    drop run SsaLowerer.storeLValue(&mut self.*, plainLValue(retSlot, fd.retTagTy, false), tagC, fd.retTagTy, &session.types)
+    let dstErr = if fd.retPayloadOffset == 0 { retSlot } else { run self.f.offset(retSlot, fd.retPayloadOffset) }
+    run SsaLowerer.storeValueAt(&mut self.*, dstErr, errRaw, errEx.ty, fd.errTy, &session.types)
+    run SsaLowerer.pushErrorTraceFrame(&mut self.*, ex.span.line, fd.traceKind, session, idents)
+    run SsaLowerer.emitReturn(&mut self.*, retSlot, fd.wireRetTy, &session.types)
+    return none()
+  }
+
+  /// Lowers `run expr` (`ExprKind.EffectRun`): a direct call of the `effect fn` (zero overhead) or an
+  /// indirect call through a lazy `Effect`, with `Err` propagation to the enclosing effect context.
+  effect fn lowerEffectRun(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let er = body.typed.getEffectRun(ex.lhs)
+    let callArgSlice = List<u32>.asSlice(&body.typed.callArgs)
+
+    // A direct call's operand is the plain `Call` expression: its callee `DeclRef` (resolved, also for
+    // monomorphized generics) and user arguments (`rhs`/`extra`) win over the side-table copies.
+    let mut userStart = u32.toUsize(er.argsStart)
+    let mut userCount = u32.toUsize(er.argCount)
+    let mut calleeDeclId = er.calleeDeclId
+    let mut calleeSym = Ident.NONE
+    if er.isDirectCall && er.operandId != NO_EXPR && body.typed.getExpr(er.operandId).kind == ExprKind.Call {
+      let opEx = body.typed.getExpr(er.operandId)
+      userStart = u32.toUsize(opEx.rhs)
+      userCount = u32.toUsize(opEx.extra)
+      if opEx.lhs != NO_EXPR {
+        let ce = body.typed.getExpr(opEx.lhs)
+        if ce.kind == ExprKind.DeclRef {
+          calleeDeclId = ce.declId
+          calleeSym = ce.symIdent
+        }
+      }
+    }
+
+    // Evaluate service arguments (and, for direct calls, the user arguments before them).
+    let mut vals = List<u64>.make()
+    let mut tys = List<TypeId>.make()
+    if er.isDirectCall {
+      let mut ai = usize.ZERO
+      while ai < userCount {
+        let aId = callArgSlice[userStart + ai]
+        let aEx = body.typed.getExpr(aId)
+        let v = run SsaLowerer.lowerExpr(&mut self.*, aId, body, unitDecls, session, embedPool, idents)
+        run List<u64>.append(&mut vals, v)
+        run List<TypeId>.append(&mut tys, aEx.ty)
+        ai = ai + usize.ONE
+      }
+    }
+    let mut si = usize.ZERO
+    let mut svcOnlyVals = List<u64>.make()
+    let mut svcOnlyTys = List<TypeId>.make()
+    while si < u32.toUsize(er.svcArgCount) {
+      let sId = callArgSlice[u32.toUsize(er.svcArgsStart) + si]
+      let sEx = body.typed.getExpr(sId)
+      let v = run SsaLowerer.lowerExpr(&mut self.*, sId, body, unitDecls, session, embedPool, idents)
+      run List<u64>.append(&mut vals, v)
+      run List<TypeId>.append(&mut tys, sEx.ty)
+      run List<u64>.append(&mut svcOnlyVals, v)
+      run List<TypeId>.append(&mut svcOnlyTys, sEx.ty)
+      si = si + usize.ONE
+    }
+
+    let callRes = if er.isDirectCall {
+      let di = u32.toUsize(calleeDeclId)
+      let calleeName = if calleeSym != Ident.NONE {
+        calleeSym
+      } else if di < unitDecls.length {
+        unitDecls[di].name
+      } else {
+        Ident.NONE
+      }
+      let directSym = run resolveDeclLinkSymbol(
+        calleeDeclId,
+        calleeName,
+        unitDecls,
+        List<LinkFact>.asSlice(&self.linkFacts),
+        session,
+        idents,
+        &self.target,
+      )
+      let fnTy = if di < unitDecls.length { session.types.unqualified(unitDecls[di].ty) } else { er.operandTy }
+      run SsaLowerer.lowerCallValues(
+        &mut self.*,
+        fnTy,
+        er.wireRetTy,
+        true,
+        Bytes.asSlice(&directSym),
+        none(),
+        false,
+        none(),
+        TypeId.invalid(),
+        List<u64>.asSlice(&vals),
+        List<TypeId>.asSlice(&tys),
+        body,
+        unitDecls,
+        session,
+        embedPool,
+        idents,
+      )
+    } else {
+      let effAddr = run SsaLowerer.lowerExpr(&mut self.*, er.operandId, body, unitDecls, session, embedPool, idents)
+      run SsaLowerer.callEffectValue(
+        &mut self.*,
+        effAddr,
+        er.operandTy,
+        List<u64>.asSlice(&svcOnlyVals),
+        List<TypeId>.asSlice(&svcOnlyTys),
+        body,
+        unitDecls,
+        session,
+        embedPool,
+        idents,
+      )
+    }
+
+    if !er.errTy.isValid() || !er.propagatesErr {
+      if session.types.isVoid(er.resTy) && !er.errTy.isValid() {
+        return none()
+      }
+      return callRes
+    }
+
+    // Fallible operand inside a fallible effect context: unwrap `Ok`, return `Err` early (mirrors `try`).
+    let rawTagVal = run SsaLowerer.loadLValue(&mut self.*, plainLValue(callRes, er.srcTagTy, false), &session.types)
+    let srcTagKind = self.f.kindOf(rawTagVal)
+    let okConst = run self.f.constant(srcTagKind, i64.wrappingToU64(er.okTagValue))
+    let isOk = run self.f.compare(Predicate.Eq, rawTagVal, okConst)
+    let okBlk = run self.f.newBlock()
+    let errBlk = run self.f.newBlock()
+    run self.f.branchExpecting(isOk, okBlk, errBlk, expectTrue)
+
+    self.f.startBlock(errBlk)
+    let errLay = run SsaLowerer.layoutOf(&self.*, &session.types, er.errTy)
+    let srcErrAddr = if er.srcPayloadOffset == 0 { callRes } else { run self.f.offset(callRes, er.srcPayloadOffset) }
+    let retLay = run SsaLowerer.layoutOf(&self.*, &session.types, er.enclosingWireTy)
+    let retSlot = run self.f.slotOf(retLay.size, retLay.align)
+    run self.f.fill(retSlot, 0, retLay.size)
+    let retTagKind = cTypeToSsaKind(&session.types, er.retTagTy, &self.target)
+    let errTagConst = run self.f.constant(retTagKind, i64.wrappingToU64(er.errTagValue))
+    drop run SsaLowerer.storeLValue(&mut self.*, plainLValue(retSlot, er.retTagTy, false), errTagConst, er.retTagTy, &session.types)
+    if errLay.size > 0 {
+      let dstErrAddr = if er.retPayloadOffset == 0 { retSlot } else { run self.f.offset(retSlot, er.retPayloadOffset) }
+      run self.f.copyBytes(dstErrAddr, srcErrAddr, errLay.size)
+    }
+    run SsaLowerer.emitReturn(&mut self.*, retSlot, er.enclosingWireTy, &session.types)
+
+    self.f.startBlock(okBlk)
+    if session.types.isVoid(er.resTy) || session.types.isVoid(er.okTy) {
+      return none()
+    }
+    let srcOkAddr = if er.srcPayloadOffset == 0 { callRes } else { run self.f.offset(callRes, er.srcPayloadOffset) }
+    if isAggregateType(&session.types, er.okTy) {
+      let okLay = run SsaLowerer.layoutOf(&self.*, &session.types, er.okTy)
+      let resSlot = run self.f.slotOf(okLay.size, okLay.align)
+      if okLay.size > 0 {
+        run self.f.copyBytes(resSlot, srcOkAddr, okLay.size)
+      }
+      return resSlot
+    }
+    return run SsaLowerer.loadLValue(&mut self.*, plainLValue(srcOkAddr, er.okTy, false), &session.types)
+  }
+
+  /// Fills the closure/thunk env struct at `envSlot` from `caps` (reference captures store the address of the
+  /// outer binding, by-value captures copy it).
+  effect fn populateCaptureEnv(
+    self: &mut Self,
+    envSlot: u64,
+    caps: &[LambdaCapture],
+    envTagId: TagId,
+    envTy: TypeId,
+    body: &TypedBody,
+    session: &DeclSession,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let mut ci = usize.ZERO
+    while ci < caps.length {
+      let c = caps[ci]
+      let outerAddr = if c.outerIsCapture {
+        let activeIdx = self.activeLambdaIdx
+        run SsaLowerer.captureVarAddr(&mut self.*, activeIdx, c.outerCaptureIdx, body, &session.types)
+      } else {
+        run SsaLowerer.lookupLocalAddr(&mut self.*, c.outerDeclId, body, session, idents)
+      }
+      let fieldOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, &session.types, envTagId, envTy, c.envFieldIdx)
+      let envFieldAddr = if fieldOff == 0 { envSlot } else { run self.f.offset(envSlot, fieldOff) }
+      if c.byValue {
+        if outerAddr != none() {
+          if isAggregateType(&session.types, c.outerTy) {
+            let cLay = run SsaLowerer.layoutOf(&self.*, &session.types, c.outerTy)
+            if cLay.size > 0 {
+              run self.f.copyBytes(envFieldAddr, outerAddr, cLay.size)
+            }
+          } else {
+            let lv = plainLValue(outerAddr, c.outerTy, isVolatileType(&session.types, c.outerTy))
+            let val = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+            let cLay = run SsaLowerer.layoutOf(&self.*, &session.types, c.outerTy)
+            let sAl = if cLay.align > 8 { 8 } else { u64.toUsize(cLay.align) }
+            if val != none() {
+              run self.f.store(val, envFieldAddr, 0, sAl)
+            }
+          }
+        }
+      } else {
+        let ptrVal = if outerAddr != none() { outerAddr } else { run self.f.null() }
+        run self.f.store(ptrVal, envFieldAddr, 0, ptrAlign)
+      }
+      ci = ci + usize.ONE
+    }
+    return ()
+  }
+
+  /// Lowers a lazy effect value (`ExprKind.EffectThunk`): `{ env, &thunk }` where `env` packs the evaluated
+  /// call arguments (`FnCall`) or the captured bindings (`Block`).
+  effect fn lowerEffectThunk(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let th = body.typed.getEffectThunk(ex.lhs)
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, th.effectTy)
+    let resSlot = run self.f.slotOf(lay.size, lay.align)
+    run self.f.fill(resSlot, 0, lay.size)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+
+    let envPtrVal = if !th.envTy.isValid() {
+      run self.f.null()
+    } else {
+      let envLay = run SsaLowerer.layoutOf(&self.*, &session.types, th.envTy)
+      // An env of at most one pointer word is passed by value in the `env` word itself, so such an effect may
+      // outlive this frame (e.g. an effect returned from an `Effect.flatMap` closure); larger envs live here.
+      let inlineEnv = envLay.size <= self.ptrBytes
+      let envSlotSize = if inlineEnv { self.ptrBytes } else { envLay.size }
+      let envSlot = run self.f.slotOf(envSlotSize, maxU64(envLay.align, if inlineEnv { self.ptrBytes } else { 1 }))
+      run self.f.fill(envSlot, 0, envSlotSize)
+      match th.kind {
+        EffectThunkKind.FnCall => {
+          let callArgSlice = List<u32>.asSlice(&body.typed.callArgs)
+          let di = u32.toUsize(th.calleeDeclId)
+          let calleeNode = if di < unitDecls.length {
+            session.types.node(session.types.unqualified(unitDecls[di].ty))
+          } else {
+            session.types.node(session.types.voidType())
+          }
+          let mut ai = usize.ZERO
+          while ai < u32.toUsize(th.argCount) {
+            let aId = callArgSlice[u32.toUsize(th.argsStart) + ai]
+            let aEx = body.typed.getExpr(aId)
+            let raw = run SsaLowerer.lowerExpr(&mut self.*, aId, body, unitDecls, session, embedPool, idents)
+            let fieldTy = if calleeNode.kind == TypeKind.Function && ai < List<TypeId>.length(&calleeNode.params) {
+              List<TypeId>.get(&calleeNode.params, ai)
+            } else {
+              aEx.ty
+            }
+            let off = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, &session.types, th.envTagId, th.envTy, usize.toU32(ai))
+            let dst = if off == 0 { envSlot } else { run self.f.offset(envSlot, off) }
+            run SsaLowerer.storeValueAt(&mut self.*, dst, raw, aEx.ty, fieldTy, &session.types)
+            ai = ai + usize.ONE
+          }
+        }
+        EffectThunkKind.Block => {
+          run SsaLowerer.populateCaptureEnv(
+            &mut self.*,
+            envSlot,
+            List<LambdaCapture>.asSlice(&th.captures),
+            th.envTagId,
+            th.envTy,
+            body,
+            session,
+            idents,
+          )
+        }
+      }
+      if inlineEnv {
+        let word = run self.f.load(Kind.integer(self.ptrBits), envSlot, 0, ptrAlign)
+        run self.f.cast(Cast.IntToPtr, word, Kind.address(self.ptrBits))
+      } else {
+        envSlot
+      }
+    }
+
+    run self.f.store(envPtrVal, resSlot, 0, ptrAlign)
+    let thunkSym = run Effects.mangleEffectThunkSymbol(Bytes.asSlice(&self.parentLinkSym), th.idx)
+    let thunkAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&thunkSym), 0, false)
+    run self.f.store(thunkAddr, resSlot, self.ptrBytes, ptrAlign)
+    return resSlot
+  }
+
+  /// Lowers an `Effect.*` combinator application (`ExprKind.EffectComb`): `{ env{ src, arg }, &comb }`.
+  effect fn lowerEffectComb(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let cb = body.typed.getEffectComb(ex.lhs)
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, cb.dstEffectTy)
+    let resSlot = run self.f.slotOf(lay.size, lay.align)
+    run self.f.fill(resSlot, 0, lay.size)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+
+    let envLay = run SsaLowerer.layoutOf(&self.*, &session.types, cb.envTy)
+    let envSlot = run self.f.slotOf(envLay.size, envLay.align)
+    run self.f.fill(envSlot, 0, envLay.size)
+
+    let srcEx = body.typed.getExpr(cb.srcExprId)
+    let srcRaw = run SsaLowerer.lowerExpr(&mut self.*, cb.srcExprId, body, unitDecls, session, embedPool, idents)
+    let srcOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, &session.types, cb.envTagId, cb.envTy, 0)
+    let srcDst = if srcOff == 0 { envSlot } else { run self.f.offset(envSlot, srcOff) }
+    run SsaLowerer.storeValueAt(&mut self.*, srcDst, srcRaw, srcEx.ty, cb.srcEffectTy, &session.types)
+    if cb.argExprId != NO_EXPR {
+      let argEx = body.typed.getExpr(cb.argExprId)
+      let argRaw = run SsaLowerer.lowerExpr(&mut self.*, cb.argExprId, body, unitDecls, session, embedPool, idents)
+      let argOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, &session.types, cb.envTagId, cb.envTy, 1)
+      let argDst = if argOff == 0 { envSlot } else { run self.f.offset(envSlot, argOff) }
+      run SsaLowerer.storeValueAt(&mut self.*, argDst, argRaw, argEx.ty, cb.argTy, &session.types)
+    }
+
+    run self.f.store(envSlot, resSlot, 0, ptrAlign)
+    let combSym = run Effects.mangleCombinatorThunkSymbol(Bytes.asSlice(&self.parentLinkSym), cb.thunkIdx)
+    let combAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&combSym), 0, false)
+    run self.f.store(combAddr, resSlot, self.ptrBytes, ptrAlign)
+    return resSlot
+  }
+
+  /// Lowers a service access (`ExprKind.ServiceGet`): the service fat pointer itself, or a `dyn` method call
+  /// through it.
+  effect fn lowerServiceGet(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let sg = body.typed.getServiceGet(ex.lhs)
+    let svcAddr = run SsaLowerer.lookupLocalAddr(&mut self.*, sg.svcDeclId, body, session, idents)
+    let svcBase = if svcAddr == none() { run self.f.null() } else { svcAddr }
+    if sg.methodIdx == u32.MAX {
+      return svcBase
+    }
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let dataPtr = run emitLoad(&mut self.f, ptrKind, svcBase, 0, ptrAlign, false)
+    let vtablePtr = run emitLoad(&mut self.f, ptrKind, svcBase, self.ptrBytes, ptrAlign, false)
+    let fnPtrOffset = u32.toU64(sg.methodIdx) * self.ptrBytes
+    let fnPtr = run self.f.load(ptrKind, vtablePtr, fnPtrOffset, ptrAlign)
+    let fnPtrNode = session.types.node(session.types.unqualified(sg.fnPtrTy))
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+      session.types.unqualified(fnPtrNode.inner)
+    } else {
+      session.types.unqualified(sg.fnPtrTy)
+    }
+    let fnNode = session.types.node(fnTy)
+    let recvTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) > usize.ZERO {
+      List<TypeId>.get(&fnNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    return run SsaLowerer.lowerCallWithAbi(
+      &mut self.*,
+      fnTy,
+      ex.ty,
+      false,
+      false,
+      b"",
+      fnPtr,
+      true,
+      dataPtr,
+      recvTy,
+      u32.toUsize(sg.argsStart),
+      u32.toUsize(sg.argCount),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
+  /// Lowers an ambient service call (`ExprKind.AmbientCall`): dispatch through the thread-local slot's vtable
+  /// when an implementation is installed, else call the stateless default method.
+  effect fn lowerAmbientCall(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let ac = body.typed.getAmbientCall(ex.lhs)
+    let callArgSlice = List<u32>.asSlice(&body.typed.callArgs)
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+
+    // Evaluate the arguments once, before the branch.
+    let mut vals = List<u64>.make()
+    let mut tys = List<TypeId>.make()
+    let mut ai = usize.ZERO
+    while ai < u32.toUsize(ac.argCount) {
+      let aId = callArgSlice[u32.toUsize(ac.argsStart) + ai]
+      let aEx = body.typed.getExpr(aId)
+      let v = run SsaLowerer.lowerExpr(&mut self.*, aId, body, unitDecls, session, embedPool, idents)
+      run List<u64>.append(&mut vals, v)
+      run List<TypeId>.append(&mut tys, aEx.ty)
+      ai = ai + usize.ONE
+    }
+
+    let sdi = u32.toUsize(ac.slotDeclId)
+    let slotName = if sdi < unitDecls.length { unitDecls[sdi].name } else { Ident.NONE }
+    let slotSym = run resolveDeclLinkSymbol(
+      ac.slotDeclId,
+      slotName,
+      unitDecls,
+      List<LinkFact>.asSlice(&self.linkFacts),
+      session,
+      idents,
+      &self.target,
+    )
+    let slotAddr = run self.f.symbolAddress(Bytes.asSlice(&slotSym), 0, true)
+    let dataPtr = run self.f.load(ptrKind, slotAddr, 0, ptrAlign)
+    let vtablePtr = run self.f.load(ptrKind, slotAddr, self.ptrBytes, ptrAlign)
+
+    let retTy = ex.ty
+    let isVoid = session.types.isVoid(retTy)
+    let isAgg = isAggregateType(&session.types, retTy)
+    let retLay = run SsaLowerer.layoutOf(&self.*, &session.types, retTy)
+    let resSlot = if isVoid { none() } else { run self.f.slotOf(retLay.size, retLay.align) }
+
+    let nullP = run self.f.null()
+    let hasOverride = run self.f.compare(Predicate.Ne, vtablePtr, nullP)
+    let ovBlk = run self.f.newBlock()
+    let defBlk = run self.f.newBlock()
+    let mergeBlk = run self.f.newBlock()
+    run self.f.branchExpecting(hasOverride, ovBlk, defBlk, expectNone)
+
+    // Installed implementation: `vtable[methodIdx](data, args...)`.
+    self.f.startBlock(ovBlk)
+    let fnPtr = run self.f.load(ptrKind, vtablePtr, u32.toU64(ac.methodIdx) * self.ptrBytes, ptrAlign)
+    let fnPtrNode = session.types.node(session.types.unqualified(ac.fnPtrTy))
+    let ovFnTy = if fnPtrNode.kind == TypeKind.Pointer {
+      session.types.unqualified(fnPtrNode.inner)
+    } else {
+      session.types.unqualified(ac.fnPtrTy)
+    }
+    let ovNode = session.types.node(ovFnTy)
+    let recvTy = if ovNode.kind == TypeKind.Function && List<TypeId>.length(&ovNode.params) > usize.ZERO {
+      List<TypeId>.get(&ovNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    let ovRes = run SsaLowerer.lowerCallValues(
+      &mut self.*,
+      ovFnTy,
+      retTy,
+      false,
+      b"",
+      fnPtr,
+      true,
+      dataPtr,
+      recvTy,
+      List<u64>.asSlice(&vals),
+      List<TypeId>.asSlice(&tys),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+    if !isVoid {
+      run SsaLowerer.storeValueAt(&mut self.*, resSlot, ovRes, retTy, retTy, &session.types)
+    }
+    run self.f.jump(mergeBlk)
+
+    // No implementation installed: stateless default method (no receiver).
+    self.f.startBlock(defBlk)
+    let ddi = u32.toUsize(ac.defaultDeclId)
+    let defName = if ddi < unitDecls.length { unitDecls[ddi].name } else { Ident.NONE }
+    let defSym = run resolveDeclLinkSymbol(
+      ac.defaultDeclId,
+      defName,
+      unitDecls,
+      List<LinkFact>.asSlice(&self.linkFacts),
+      session,
+      idents,
+      &self.target,
+    )
+    let defFnTy = if ddi < unitDecls.length { session.types.unqualified(unitDecls[ddi].ty) } else { ovFnTy }
+    let defRes = run SsaLowerer.lowerCallValues(
+      &mut self.*,
+      defFnTy,
+      retTy,
+      true,
+      Bytes.asSlice(&defSym),
+      none(),
+      false,
+      none(),
+      TypeId.invalid(),
+      List<u64>.asSlice(&vals),
+      List<TypeId>.asSlice(&tys),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+    if !isVoid {
+      run SsaLowerer.storeValueAt(&mut self.*, resSlot, defRes, retTy, retTy, &session.types)
+    }
+    run self.f.jump(mergeBlk)
+
+    self.f.startBlock(mergeBlk)
+    if isVoid {
+      return none()
+    }
+    if isAgg {
+      return resSlot
+    }
+    return run SsaLowerer.loadLValue(&mut self.*, plainLValue(resSlot, retTy, false), &session.types)
+  }
+
+  /// Lowers `withTag(.label, &impl)` (`ExprKind.TagWrap`): copies the `*dyn` pair into the tagged service struct.
+  effect fn lowerTagWrap(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tw = body.typed.getTagWrap(ex.lhs)
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, tw.dstTy)
+    let slot = run self.f.slotOf(lay.size, lay.align)
+    let srcAddr = run SsaLowerer.lowerExpr(&mut self.*, tw.srcExprId, body, unitDecls, session, embedPool, idents)
+    if srcAddr != none() && lay.size > 0 {
+      run self.f.copyBytes(slot, srcAddr, lay.size)
+    } else {
+      run self.f.fill(slot, 0, lay.size)
+    }
+    return slot
+  }
+
+  /// Lowers `Effect.traceLen/traceLine/traceKind/traceFile` (`ExprKind.TraceRead`): bounds-checked, branch-free
+  /// reads of the thread-local error trace (out-of-range frames read as `0` / null).
+  effect fn lowerTraceRead(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let tr = body.typed.getTraceRead(ex.lhs)
+    let u32Ty = session.types.scalar(ScalarKind.UnsignedInt)
+    let k32 = Kind.integer(32)
+    let trace = run SsaLowerer.errorTraceAddr(&mut self.*)
+    let len = run self.f.load(k32, trace, 0, 4)
+    if tr.kind == TraceReadKind.Len {
+      return run SsaLowerer.convertValue(&mut self.*, len, u32Ty, ex.ty, &session.types)
+    }
+    let idxEx = body.typed.getExpr(tr.indexExprId)
+    let idxRaw = run SsaLowerer.lowerExpr(&mut self.*, tr.indexExprId, body, unitDecls, session, embedPool, idents)
+    let idx32 = run SsaLowerer.convertValue(&mut self.*, idxRaw, idxEx.ty, u32Ty, &session.types)
+    let inRange = run self.f.compare(Predicate.Ult, idx32, len)
+    let zero32 = run self.f.integer(32, 0)
+    let safeIdx = run self.f.select(inRange, idx32, zero32)
+    let idx = run self.f.cast(Cast.ZExt, safeIdx, Kind.integer(self.ptrBits))
+    let stride = run self.f.word(16)
+    let byteOff = run self.f.binary(Binary.Mul, idx, stride)
+    let framesBase = run self.f.offset(trace, 8)
+    let frame = run self.f.indexed(framesBase, byteOff)
+    if tr.kind == TraceReadKind.File {
+      let ptrKind = Kind.address(self.ptrBits)
+      let filePtr = run self.f.load(ptrKind, frame, 0, u64.toUsize(self.ptrBytes))
+      let nullP = run self.f.null()
+      return run self.f.select(inRange, filePtr, nullP)
+    }
+    let fieldOff: u64 = if tr.kind == TraceReadKind.Line { 8 } else { 12 }
+    let raw = run self.f.load(k32, frame, fieldOff, 4)
+    let masked32 = run self.f.select(inRange, raw, zero32)
+    return run SsaLowerer.convertValue(&mut self.*, masked32, u32Ty, ex.ty, &session.types)
+  }
+
   /// Lowers a GNU statement expression `({ ... })` (`EXT-1`).
   effect fn lowerStmtExpr(
     self: &mut Self,
@@ -7605,10 +8757,9 @@ impl SsaLowerer {
         if st.exprId != NO_EXPR {
           let rv = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
           let rEx = body.typed.getExpr(st.exprId)
-          run SsaLowerer.emitReturn(&mut self.*, rv, rEx.ty, &session.types)
+          run SsaLowerer.emitEffectReturn(&mut self.*, rv, rEx.ty, &session.types)
         } else {
-          let retTy = self.returnTy
-          run SsaLowerer.emitReturn(&mut self.*, none(), retTy, &session.types)
+          run SsaLowerer.emitEffectReturn(&mut self.*, none(), TypeId.invalid(), &session.types)
         }
         return ()
       }
@@ -7815,7 +8966,7 @@ pub effect fn lowerFunctionBody(
 ) -> LoweredBodySsa
   ! OutOfMemoryError
   ? &mut Allocator {
-  return run lowerFunctionBodyWith(linkSymbol, body, unitDecls, mode, target, session, embedPool, idents, false, false, false)
+  return run lowerFunctionBodyWith(linkSymbol, body, unitDecls, mode, target, session, embedPool, idents, false, false, false, TypeId.invalid())
 }
 
 /// `lowerFunctionBody`, giving statements and calls source places when `lines` is set: `(chunk
@@ -7837,6 +8988,7 @@ pub effect fn lowerFunctionBodyWith(
   lines: bool,
   keepLocals: bool,
   hasX86Fma: bool,
+  effectWireTy: TypeId,
 ) -> LoweredBodySsa
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -8220,6 +9372,8 @@ pub effect fn lowerFunctionBodyWith(
     activeLambdaIdx: u32.MAX,
     envParamVal: none(),
     parentLinkSym: run Bytes.copy(linkSymbol),
+    activeEffectThunkIdx: u32.MAX,
+    effectWireTy: effectWireTy,
   }
   if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
     lowerer.f.setStrictFloat(true)
@@ -8256,7 +9410,7 @@ pub effect fn lowerFunctionBodyWith(
     } else if session.types.isVoid(body.returnTy) {
       run lowerer.f.ret(none())
     } else {
-      run SsaLowerer.emitReturn(&mut lowerer, none(), body.returnTy, &session.types)
+      run SsaLowerer.emitEffectReturn(&mut lowerer, none(), TypeId.invalid(), &session.types)
     }
   }
 
@@ -8700,6 +9854,8 @@ effect fn lowerLambdaBody(
     activeLambdaIdx: lam.idx,
     envParamVal: envParamVal,
     parentLinkSym: run Bytes.copy(parentLinkSym),
+    activeEffectThunkIdx: u32.MAX,
+    effectWireTy: TypeId.invalid(),
   }
   if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
     lowerer.f.setStrictFloat(true)
@@ -9084,6 +10240,706 @@ fn containsBytes(list: &[Bytes], target: &[u8]) -> bool {
     i = i + usize.ONE
   }
   return false
+}
+
+/// A synthetic effect function under construction: its lowerer, the incoming `env: *void` argument (`none()`
+/// when absent) and the stack slot of every declared parameter.
+struct SynthFn {
+  lowerer: SsaLowerer,
+  envVal: u64,
+  paramSlots: List<u64>,
+}
+
+/// Starts a synthetic function `fnSymbol(env: *void?, paramTys...) -> retTy` (C ABI) whose body lives in `body`
+/// (effect thunks and combinator thunks, `S10`). Mirrors [`lowerLambdaBody`]'s prologue.
+effect fn beginSyntheticFn(
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  retTy: TypeId,
+  paramTys: &[TypeId],
+  hasEnv: bool,
+  effectWireTy: TypeId,
+  activeThunkIdx: u32,
+  span: Span,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> SynthFn
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ptrBytes = u32.toU64(target.pointerLayout().size)
+  let ptrBits = u32.toUsize(target.pointerLayout().size) * 8
+  let tObj = target.target()
+
+  let mut f = run SsaFunction.make(fnSymbol, ptrBits)
+  f.inboundsIndex = true
+  if lines && span.line != 0 && span.chunkInstance != Loc.NO_INSTANCE {
+    let file = u64.shiftLeft(u32.toU64(span.chunkInstance) + 1, 48)
+    f.locate(u64.bitOr(file, u64.bitOr(u64.shiftLeft(u32.toU64(span.line), 24), u32.toU64(span.col))))
+  }
+
+  let retCls = run classifyCAbiReturn(&session.types, retTy, target)
+  f.setCallingConvention(CallingConvention.C, false, toAbiExtension(retCls.extension))
+  markFunctionAttributes(&mut f, false, false)
+  setFunctionReturnAbi(&mut f, &session.types, retTy, &retCls, ptrBits, target)
+
+  let mut paramClasses = List<Classification>.make()
+  if hasEnv {
+    let envSh = Shape.pointer(u64.toUsize(ptrBytes))
+    let envCls = match run CAbi.classify(&envSh, &tObj, false) {
+      Option.Some { value } => move value
+      Option.None => CAbi.Classification {
+        size: u64.toUsize(ptrBytes), alignment: u64.toUsize(ptrBytes), extension: Extension.None,
+        passing: Passing.Direct, pieces: List<Piece>.make(), grouped: false,
+        byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Pointer, directRegisters: usize.ONE,
+      }
+    }
+    run List<Classification>.append(&mut paramClasses, move envCls)
+  }
+  let mut pi = usize.ZERO
+  while pi < paramTys.length {
+    let cls = run classifyCAbiParam(&session.types, paramTys[pi], ptrBytes, target)
+    run List<Classification>.append(&mut paramClasses, move cls)
+    pi = pi + usize.ONE
+  }
+  CAbi.assignArguments(&mut paramClasses, &retCls, &tObj)
+
+  let mut sretPtr = none()
+  if retCls.passing == Passing.Indirect {
+    sretPtr = run f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+        extension: AbiExtension.None,
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: true,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+    f.setReturnAddress(sretPtr)
+  }
+
+  let mut envVal = none()
+  if hasEnv {
+    let envCls = &List<Classification>.asSlice(&paramClasses)[0]
+    envVal = run f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      envVal,
+      ParameterAbi {
+        extension: toAbiExtension(envCls.extension),
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: false,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+  }
+
+  let mut paramArgStart = List<usize>.make()
+  let mut paramArgCount = List<usize>.make()
+  let mut allParamSsaVals = List<u64>.make()
+  pi = usize.ZERO
+  while pi < paramTys.length {
+    let clsIdx = if hasEnv { pi + usize.ONE } else { pi }
+    let cls = &List<Classification>.asSlice(&paramClasses)[clsIdx]
+    let start = List<u64>.length(&allParamSsaVals)
+    run declareAbiParam(&mut f, &session.types, paramTys[pi], cls, ptrBits, target, &mut allParamSsaVals)
+    run List<usize>.append(&mut paramArgStart, start)
+    run List<usize>.append(&mut paramArgCount, List<u64>.length(&allParamSsaVals) - start)
+    pi = pi + usize.ONE
+  }
+
+  let entryBlk = run f.newBlock()
+  f.startBlock(entryBlk)
+
+  // Keep static locals of the enclosing function reachable (indices stay aligned with `body.localDecls`).
+  let ldSlice = List<LocalDecl>.asSlice(&body.localDecls)
+  let slSlice = List<StaticLocalRecord>.asSlice(&body.staticLocals)
+  let mut localAddrs = List<u64>.make()
+  let mut vlaByteSizes = List<u64>.make()
+  let mut li = usize.ZERO
+  while li < ldSlice.length {
+    let ld = ldSlice[li]
+    run List<u64>.append(&mut vlaByteSizes, none())
+    if ld.isStaticLocal && ld.staticLocalIdx != NO_DECL {
+      let sl = &slSlice[u32.toUsize(ld.staticLocalIdx)]
+      let addr = run f.definedSymbolAddress(Bytes.asSlice(&sl.linkSymbol), 0, sl.isThreadLocal)
+      run List<u64>.append(&mut localAddrs, addr)
+    } else {
+      run List<u64>.append(&mut localAddrs, none())
+    }
+    li = li + usize.ONE
+  }
+
+  let mut paramSlots = List<u64>.make()
+  let allSsa = List<u64>.asSlice(&allParamSsaVals)
+  pi = usize.ZERO
+  while pi < paramTys.length {
+    let pLay = run targetSizeAlign(&session.types, paramTys[pi], target)
+    let slot = run f.slotOf(pLay.size, pLay.align)
+    let clsIdx = if hasEnv { pi + usize.ONE } else { pi }
+    let cls = &List<Classification>.asSlice(&paramClasses)[clsIdx]
+    let start = List<usize>.get(&paramArgStart, pi)
+    let count = List<usize>.get(&paramArgCount, pi)
+    run copyAbiParamToSlot(&mut f, &session.types, paramTys[pi], cls, slot, allSsa, start, count, ptrBits, target)
+    run List<u64>.append(&mut paramSlots, slot)
+    pi = pi + usize.ONE
+  }
+  drop allSsa
+
+  let mut lowerer = SsaLowerer {
+    f: move f,
+    localAddrs: move localAddrs,
+    vlaByteSizes: move vlaByteSizes,
+    labelBlocks: List<usize>.make(),
+    breakTargets: List<usize>.make(),
+    continueTargets: List<usize>.make(),
+    retClass: move retCls,
+    sretPtr: sretPtr,
+    localObjects: List<CDataObject>.make(),
+    target: target.*,
+    mode: mode,
+    ptrBytes: ptrBytes,
+    ptrBits: ptrBits,
+    funcName: body.funcName,
+    returnTy: retTy,
+    isMain: false,
+    cxLimitedRange: body.entryStdc.cxLimitedRange == StdcSwitch.On,
+    analyzable: session.features.analyzable,
+    funcNameSym: Bytes.make(),
+    stmtExprLocalIds: List<u32>.make(),
+    stmtExprLocalAddrs: List<u64>.make(),
+    useRealIndirectBr: false,
+    indirectDests: List<usize>.make(),
+    dispatchBlock: usize.MAX,
+    lines: lines,
+    hasX86Fma: hasX86Fma,
+    linkFacts: run linkFactsOf(unitDecls),
+    activeLambdaIdx: u32.MAX,
+    envParamVal: envVal,
+    parentLinkSym: run Bytes.copy(parentLinkSym),
+    activeEffectThunkIdx: activeThunkIdx,
+    effectWireTy: effectWireTy,
+  }
+  if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
+    lowerer.f.setStrictFloat(true)
+  }
+  return SynthFn { lowerer: move lowerer, envVal: envVal, paramSlots: move paramSlots }
+}
+
+/// Finishes a synthetic function into a [`LoweredBodySsa`].
+effect fn finishSyntheticFn(sf: SynthFn) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut lowerer = move sf.lowerer
+  run lowerer.f.finish()
+  return LoweredBodySsa {
+    function: move lowerer.f,
+    localObjects: move lowerer.localObjects,
+    localSlots: List<usize>.make(),
+  }
+}
+
+/// Lowers the body of one lazy effect thunk `__vel_eff_thunk__<parent>__<idx>`: `fn(env: *void, S0, ...) -> wire`.
+effect fn lowerEffectThunkBody(
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  th: &EffectThunkRecord,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let fallible = th.errTy.isValid()
+  let isBlock = th.kind == EffectThunkKind.Block
+  let mut sf = run beginSyntheticFn(
+    fnSymbol,
+    parentLinkSym,
+    th.wireRetTy,
+    List<TypeId>.asSlice(&th.services),
+    true,
+    if fallible { th.wireRetTy } else { TypeId.invalid() },
+    if isBlock { th.idx } else { u32.MAX },
+    th.span,
+    body,
+    unitDecls,
+    mode,
+    target,
+    session,
+    idents,
+    lines,
+    hasX86Fma,
+  )
+  let svcTys = List<TypeId>.asSlice(&th.services)
+
+  // A by-value env (at most one pointer word, see `lowerEffectThunk`) arrives in the `env` word: spill it.
+  let mut envBase = sf.envVal
+  if th.envTy.isValid() {
+    let envLay = run SsaLowerer.layoutOf(&sf.lowerer, &session.types, th.envTy)
+    if envLay.size <= sf.lowerer.ptrBytes {
+      let ptrBytes = sf.lowerer.ptrBytes
+      let spill = run sf.lowerer.f.slotOf(ptrBytes, ptrBytes)
+      let word = run sf.lowerer.f.cast(Cast.PtrToInt, sf.envVal, Kind.integer(sf.lowerer.ptrBits))
+      run sf.lowerer.f.store(word, spill, 0, u64.toUsize(ptrBytes))
+      envBase = spill
+      sf.lowerer.envParamVal = spill
+    }
+  }
+
+  if th.kind == EffectThunkKind.FnCall {
+    // Unpack the stored arguments and forward `(args..., services...)` to the callee.
+    let di = u32.toUsize(th.calleeDeclId)
+    let calleeTy = if di < unitDecls.length { session.types.unqualified(unitDecls[di].ty) } else { th.wireRetTy }
+    let calleeNode = session.types.node(calleeTy)
+    let mut vals = List<u64>.make()
+    let mut tys = List<TypeId>.make()
+    let mut ai = usize.ZERO
+    while ai < u32.toUsize(th.argCount) {
+      let fieldTy = if calleeNode.kind == TypeKind.Function && ai < List<TypeId>.length(&calleeNode.params) {
+        List<TypeId>.get(&calleeNode.params, ai)
+      } else {
+        session.types.intType()
+      }
+      let off = run SsaLowerer.recordTagOrTyFieldOffset(&sf.lowerer, &session.types, th.envTagId, th.envTy, usize.toU32(ai))
+      let addr = if off == 0 { envBase } else { run sf.lowerer.f.offset(envBase, off) }
+      let v = run SsaLowerer.valueAt(&mut sf.lowerer, addr, fieldTy, &session.types)
+      run List<u64>.append(&mut vals, v)
+      run List<TypeId>.append(&mut tys, fieldTy)
+      ai = ai + usize.ONE
+    }
+    let mut si = usize.ZERO
+    while si < svcTys.length {
+      run List<u64>.append(&mut vals, List<u64>.get(&sf.paramSlots, si))
+      run List<TypeId>.append(&mut tys, svcTys[si])
+      si = si + usize.ONE
+    }
+    let directSym = run resolveDeclLinkSymbol(
+      th.calleeDeclId,
+      th.calleeSymIdent,
+      unitDecls,
+      List<LinkFact>.asSlice(&sf.lowerer.linkFacts),
+      session,
+      idents,
+      target,
+    )
+    let res = run SsaLowerer.lowerCallValues(
+      &mut sf.lowerer,
+      calleeTy,
+      th.wireRetTy,
+      true,
+      Bytes.asSlice(&directSym),
+      none(),
+      false,
+      none(),
+      TypeId.invalid(),
+      List<u64>.asSlice(&vals),
+      List<TypeId>.asSlice(&tys),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+    run SsaLowerer.emitReturn(&mut sf.lowerer, res, th.wireRetTy, &session.types)
+    return run finishSyntheticFn(move sf)
+  }
+
+  // `effect { ... }` block: bind the service parameters, then lower the body.
+  let declIds = List<u32>.asSlice(&th.serviceParamDeclIds)
+  let mut bi = usize.ZERO
+  while bi < declIds.length && bi < List<u64>.length(&sf.paramSlots) {
+    run List<u32>.append(&mut sf.lowerer.stmtExprLocalIds, declIds[bi])
+    run List<u64>.append(&mut sf.lowerer.stmtExprLocalAddrs, List<u64>.get(&sf.paramSlots, bi))
+    bi = bi + usize.ONE
+  }
+  let resIsVoid = session.types.isVoid(th.resTy)
+  let mut tailVal = none()
+  let mut tailTy = th.resTy
+  if th.hasBlockBody {
+    tailVal = run SsaLowerer.lowerStmtExprNode(
+      &mut sf.lowerer,
+      th.bodyStmtNode,
+      !resIsVoid,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+    tailTy = stmtExprTailType(th.bodyStmtNode, body, th.resTy)
+  } else {
+    tailVal = run SsaLowerer.lowerExpr(&mut sf.lowerer, th.bodyExprId, body, unitDecls, session, embedPool, idents)
+    if th.bodyExprId != NO_EXPR {
+      tailTy = body.typed.getExpr(th.bodyExprId).ty
+    }
+  }
+  if sf.lowerer.f.isOpen() {
+    if resIsVoid {
+      run SsaLowerer.emitEffectReturn(&mut sf.lowerer, none(), TypeId.invalid(), &session.types)
+    } else {
+      run SsaLowerer.emitEffectReturn(&mut sf.lowerer, tailVal, tailTy, &session.types)
+    }
+  }
+  return run finishSyntheticFn(move sf)
+}
+
+/// Lowers the body of one effect combinator thunk `__vel_eff_comb__<parent>__<idx>` (`Effect.provide / map /
+/// flatMap / mapErr / result`): `fn(env: *void, D0, ...) -> dstWire` where `env = { src, arg }`.
+effect fn lowerEffectCombBody(
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  cb: EffectCombData,
+  span: Span,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let types = &session.types
+  let dstWire = Effects.effectWireType(types, cb.dstEffectTy)
+  let srcWire = Effects.effectWireType(types, cb.srcEffectTy)
+  let dstFallible = Effects.effectErrorType(types, cb.dstEffectTy).isValid()
+  let srcFallible = Effects.effectErrorType(types, cb.srcEffectTy).isValid()
+  let srcResIsVoid = types.isVoid(Effects.effectResultType(types, cb.srcEffectTy))
+  let dstSvcs = run Effects.effectServiceTypes(types, cb.dstEffectTy)
+  let srcSvcs = run Effects.effectServiceTypes(types, cb.srcEffectTy)
+  let dstSvcSlice = List<TypeId>.asSlice(&dstSvcs)
+  let srcSvcSlice = List<TypeId>.asSlice(&srcSvcs)
+
+  let mut sf = run beginSyntheticFn(
+    fnSymbol,
+    parentLinkSym,
+    dstWire,
+    dstSvcSlice,
+    true,
+    if dstFallible { dstWire } else { TypeId.invalid() },
+    u32.MAX,
+    span,
+    body,
+    unitDecls,
+    mode,
+    target,
+    session,
+    idents,
+    lines,
+    hasX86Fma,
+  )
+  let ptrBytes = sf.lowerer.ptrBytes
+  let ptrAlign = u64.toUsize(ptrBytes)
+  let srcOff = run SsaLowerer.recordTagOrTyFieldOffset(&sf.lowerer, types, cb.envTagId, cb.envTy, 0)
+  let argOff = run SsaLowerer.recordTagOrTyFieldOffset(&sf.lowerer, types, cb.envTagId, cb.envTy, 1)
+  let srcAddr = if srcOff == 0 { sf.envVal } else { run sf.lowerer.f.offset(sf.envVal, srcOff) }
+  let argAddr = if argOff == 0 { sf.envVal } else { run sf.lowerer.f.offset(sf.envVal, argOff) }
+
+  // Service arguments of the source effect: provided explicitly (`ProvideExplicit`) or taken from our own
+  // parameters (matched by canonical service identity).
+  let mut svcVals = List<u64>.make()
+  let mut svcTys = List<TypeId>.make()
+  let mut sj = usize.ZERO
+  while sj < srcSvcSlice.length {
+    let mut v = none()
+    if cb.kind == EffectCombKind.ProvideExplicit && usize.toU32(sj) == cb.svcIdx {
+      v = argAddr
+    } else if cb.kind == EffectCombKind.ProvideExplicit {
+      let k = if usize.toU32(sj) < cb.svcIdx { sj } else { sj - usize.ONE }
+      if k < List<u64>.length(&sf.paramSlots) { v = List<u64>.get(&sf.paramSlots, k) }
+    } else {
+      match run Effects.findServiceIndex(dstSvcSlice, srcSvcSlice[sj], types) {
+        Option<usize>.Some { value: k } => {
+          if k < List<u64>.length(&sf.paramSlots) { v = List<u64>.get(&sf.paramSlots, k) }
+        }
+        Option<usize>.None => {}
+      }
+    }
+    if v == none() { v = run sf.lowerer.f.null() }
+    run List<u64>.append(&mut svcVals, v)
+    run List<TypeId>.append(&mut svcTys, srcSvcSlice[sj])
+    sj = sj + usize.ONE
+  }
+
+  match cb.kind {
+    EffectCombKind.ProvideExplicit => {
+      let res = run SsaLowerer.callEffectValue(
+        &mut sf.lowerer, srcAddr, cb.srcEffectTy,
+        List<u64>.asSlice(&svcVals), List<TypeId>.asSlice(&svcTys),
+        body, unitDecls, session, embedPool, idents,
+      )
+      run SsaLowerer.emitReturn(&mut sf.lowerer, res, dstWire, types)
+    }
+    EffectCombKind.ProvideAmbient => {
+      // Install `arg` into the ambient TLS slot for the duration of the run, restoring it even on `Err`.
+      let ifaces = List<InterfaceRecord>.asSlice(&session.interfaces.interfaces)
+      let ii = u32.toUsize(cb.ifaceIdx)
+      let slotDeclId = if ii < ifaces.length { ifaces[ii].ambientSlotDeclId } else { NO_DECL }
+      let sdi = u32.toUsize(slotDeclId)
+      let slotName = if sdi < unitDecls.length { unitDecls[sdi].name } else { Ident.NONE }
+      let slotSym = run resolveDeclLinkSymbol(
+        slotDeclId, slotName, unitDecls,
+        List<LinkFact>.asSlice(&sf.lowerer.linkFacts), session, idents, target,
+      )
+      let slotAddr = run sf.lowerer.f.symbolAddress(Bytes.asSlice(&slotSym), 0, true)
+      // Word-wise access: a bytewise copy cannot take a thread-local symbol address as an operand.
+      let ptrKind = Kind.address(sf.lowerer.ptrBits)
+      let prevData = run sf.lowerer.f.load(ptrKind, slotAddr, 0, ptrAlign)
+      let prevVtable = run sf.lowerer.f.load(ptrKind, slotAddr, ptrBytes, ptrAlign)
+      let newData = run sf.lowerer.f.load(ptrKind, argAddr, 0, ptrAlign)
+      let newVtable = run sf.lowerer.f.load(ptrKind, argAddr, ptrBytes, ptrAlign)
+      run sf.lowerer.f.store(newData, slotAddr, 0, ptrAlign)
+      run sf.lowerer.f.store(newVtable, slotAddr, ptrBytes, ptrAlign)
+      let res = run SsaLowerer.callEffectValue(
+        &mut sf.lowerer, srcAddr, cb.srcEffectTy,
+        List<u64>.asSlice(&svcVals), List<TypeId>.asSlice(&svcTys),
+        body, unitDecls, session, embedPool, idents,
+      )
+      run sf.lowerer.f.store(prevData, slotAddr, 0, ptrAlign)
+      run sf.lowerer.f.store(prevVtable, slotAddr, ptrBytes, ptrAlign)
+      run SsaLowerer.emitReturn(&mut sf.lowerer, res, dstWire, types)
+    }
+    EffectCombKind.ToResult => {
+      let res = run SsaLowerer.callEffectValue(
+        &mut sf.lowerer, srcAddr, cb.srcEffectTy,
+        List<u64>.asSlice(&svcVals), List<TypeId>.asSlice(&svcTys),
+        body, unitDecls, session, embedPool, idents,
+      )
+      if srcFallible {
+        // `Result<T|u8, E>` of the source is already the `Result<T, E>` value (same layout).
+        run SsaLowerer.emitReturn(&mut sf.lowerer, res, dstWire, types)
+      } else {
+        sf.lowerer.effectWireTy = dstWire
+        run SsaLowerer.emitEffectReturn(&mut sf.lowerer, res, srcWire, types)
+      }
+    }
+    _ => {
+      // Map / FlatMap / MapErr: run the source, then branch on its `Result` tag when it is fallible.
+      let res = run SsaLowerer.callEffectValue(
+        &mut sf.lowerer, srcAddr, cb.srcEffectTy,
+        List<u64>.asSlice(&svcVals), List<TypeId>.asSlice(&svcTys),
+        body, unitDecls, session, embedPool, idents,
+      )
+      let srcInfo = run resultWireInfo(types, srcWire, target)
+      let dstInfo = run resultWireInfo(types, dstWire, target)
+      let mut okBlk = usize.MAX
+      let mut errBlk = usize.MAX
+      if srcFallible && srcInfo.valid {
+        let rawTag = run SsaLowerer.loadLValue(&mut sf.lowerer, plainLValue(res, srcInfo.tagTy, false), types)
+        let tagKind = sf.lowerer.f.kindOf(rawTag)
+        let okConst = run sf.lowerer.f.constant(tagKind, i64.wrappingToU64(srcInfo.okTagValue))
+        let isOk = run sf.lowerer.f.compare(Predicate.Eq, rawTag, okConst)
+        okBlk = run sf.lowerer.f.newBlock()
+        errBlk = run sf.lowerer.f.newBlock()
+        run sf.lowerer.f.branchExpecting(isOk, okBlk, errBlk, expectTrue)
+        sf.lowerer.f.startBlock(errBlk)
+        let srcErrAddr = if srcInfo.payloadOff == 0 { res } else { run sf.lowerer.f.offset(res, srcInfo.payloadOff) }
+        let errLay = run SsaLowerer.layoutOf(&sf.lowerer, types, srcInfo.errTy)
+        if cb.kind == EffectCombKind.MapErr {
+          // Error path only: record the propagation frame, then map the error value.
+          run SsaLowerer.pushErrorTraceFrame(&mut sf.lowerer, span.line, Effects.TRACE_KIND_PROPAGATE, session, idents)
+          let errArg = run SsaLowerer.valueAt(&mut sf.lowerer, srcErrAddr, srcInfo.errTy, types)
+          let mut vals1 = List<u64>.make()
+          let mut tys1 = List<TypeId>.make()
+          run List<u64>.append(&mut vals1, errArg)
+          run List<TypeId>.append(&mut tys1, srcInfo.errTy)
+          let mut mappedTy = types.voidType()
+          let mapped = run SsaLowerer.callClosureValue(
+            &mut sf.lowerer, argAddr, cb.argTy,
+            List<u64>.asSlice(&vals1), List<TypeId>.asSlice(&tys1), &mut mappedTy,
+            body, unitDecls, session, embedPool, idents,
+          )
+          let dstSlot = run SsaLowerer.buildErrResultFrom(&mut sf.lowerer, dstWire, none(), 0, types)
+          let dstErrAddr = if dstInfo.payloadOff == 0 { dstSlot } else { run sf.lowerer.f.offset(dstSlot, dstInfo.payloadOff) }
+          run SsaLowerer.storeValueAt(&mut sf.lowerer, dstErrAddr, mapped, mappedTy, dstInfo.errTy, types)
+          run SsaLowerer.emitReturn(&mut sf.lowerer, dstSlot, dstWire, types)
+        } else {
+          // Map / FlatMap: the source failure propagates unchanged (no closure call, no trace work).
+          let dstSlot = run SsaLowerer.buildErrResultFrom(&mut sf.lowerer, dstWire, srcErrAddr, errLay.size, types)
+          run SsaLowerer.emitReturn(&mut sf.lowerer, dstSlot, dstWire, types)
+        }
+        sf.lowerer.f.startBlock(okBlk)
+      }
+
+      if cb.kind == EffectCombKind.MapErr {
+        // Success path: forward the `Ok` payload into the new `Result<T, E2>`.
+        if srcFallible && srcInfo.valid && dstInfo.valid {
+          let okLay = run SsaLowerer.layoutOf(&sf.lowerer, types, srcInfo.okTy)
+          let srcOkAddr = if srcInfo.payloadOff == 0 { res } else { run sf.lowerer.f.offset(res, srcInfo.payloadOff) }
+          let dstSlot = run SsaLowerer.buildOkResult(&mut sf.lowerer, none(), TypeId.invalid(), dstWire, types)
+          if okLay.size > 0 {
+            let dstOkAddr = if dstInfo.payloadOff == 0 { dstSlot } else { run sf.lowerer.f.offset(dstSlot, dstInfo.payloadOff) }
+            run sf.lowerer.f.copyBytes(dstOkAddr, srcOkAddr, okLay.size)
+          }
+          run SsaLowerer.emitReturn(&mut sf.lowerer, dstSlot, dstWire, types)
+        } else {
+          run SsaLowerer.emitEffectReturn(&mut sf.lowerer, res, srcWire, types)
+        }
+      } else {
+        // The source value (payload of `Ok`, or the plain result when infallible).
+        let mut okVal = none()
+        let mut okTy = TypeId.invalid()
+        if !srcResIsVoid {
+          if srcFallible && srcInfo.valid {
+            let srcOkAddr = if srcInfo.payloadOff == 0 { res } else { run sf.lowerer.f.offset(res, srcInfo.payloadOff) }
+            okVal = run SsaLowerer.valueAt(&mut sf.lowerer, srcOkAddr, srcInfo.okTy, types)
+            okTy = srcInfo.okTy
+          } else {
+            okVal = res
+            okTy = srcWire
+          }
+        }
+        let mut vals1 = List<u64>.make()
+        let mut tys1 = List<TypeId>.make()
+        if !srcResIsVoid {
+          run List<u64>.append(&mut vals1, okVal)
+          run List<TypeId>.append(&mut tys1, okTy)
+        }
+        let mut mappedTy = types.voidType()
+        let mapped = run SsaLowerer.callClosureValue(
+          &mut sf.lowerer, argAddr, cb.argTy,
+          List<u64>.asSlice(&vals1), List<TypeId>.asSlice(&tys1), &mut mappedTy,
+          body, unitDecls, session, embedPool, idents,
+        )
+        if cb.kind == EffectCombKind.FlatMap {
+          // `mapped` is the inner `Effect`: run it with the services it requires.
+          let innerSvcs = run Effects.effectServiceTypes(types, mappedTy)
+          let innerSlice = List<TypeId>.asSlice(&innerSvcs)
+          let mut innerVals = List<u64>.make()
+          let mut innerTys = List<TypeId>.make()
+          let mut ik = usize.ZERO
+          while ik < innerSlice.length {
+            let mut v = none()
+            match run Effects.findServiceIndex(dstSvcSlice, innerSlice[ik], types) {
+              Option<usize>.Some { value: k } => {
+                if k < List<u64>.length(&sf.paramSlots) { v = List<u64>.get(&sf.paramSlots, k) }
+              }
+              Option<usize>.None => {}
+            }
+            if v == none() { v = run sf.lowerer.f.null() }
+            run List<u64>.append(&mut innerVals, v)
+            run List<TypeId>.append(&mut innerTys, innerSlice[ik])
+            ik = ik + usize.ONE
+          }
+          let innerRes = run SsaLowerer.callEffectValue(
+            &mut sf.lowerer, mapped, mappedTy,
+            List<u64>.asSlice(&innerVals), List<TypeId>.asSlice(&innerTys),
+            body, unitDecls, session, embedPool, idents,
+          )
+          let innerWire = Effects.effectWireType(types, mappedTy)
+          if Effects.effectErrorType(types, mappedTy).isValid() {
+            run SsaLowerer.emitReturn(&mut sf.lowerer, innerRes, dstWire, types)
+          } else {
+            run SsaLowerer.emitEffectReturn(&mut sf.lowerer, innerRes, innerWire, types)
+          }
+        } else {
+          // Map: the closure's value becomes the (wrapped) result.
+          if types.isVoid(mappedTy) {
+            run SsaLowerer.emitEffectReturn(&mut sf.lowerer, none(), TypeId.invalid(), types)
+          } else {
+            run SsaLowerer.emitEffectReturn(&mut sf.lowerer, mapped, mappedTy, types)
+          }
+        }
+      }
+    }
+  }
+  return run finishSyntheticFn(move sf)
+}
+
+/// Lowers every synthetic function of `body`'s effects (`S10`) and appends them to `out`:
+/// `__vel_eff_thunk__<parent>__<idx>` for each lazy effect thunk and `__vel_eff_comb__<parent>__<idx>` for
+/// each `Effect.*` combinator. Call right next to [`lowerLambdaFunctions`] with the same arguments.
+pub effect fn lowerEffectFunctions(
+  parentLinkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+  out: &mut List<LoweredBodySsa>,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let thunks = List<EffectThunkRecord>.asSlice(&body.typed.effectThunks)
+  let mut ti = usize.ZERO
+  while ti < thunks.length {
+    let th = &thunks[ti]
+    let sym = run Effects.mangleEffectThunkSymbol(parentLinkSymbol, th.idx)
+    let lowered = run lowerEffectThunkBody(
+      Bytes.asSlice(&sym),
+      parentLinkSymbol,
+      th,
+      body,
+      unitDecls,
+      mode,
+      target,
+      session,
+      embedPool,
+      idents,
+      lines,
+      hasX86Fma,
+    )
+    run List<LoweredBodySsa>.append(&mut out.*, move lowered)
+    ti = ti + usize.ONE
+  }
+
+  let combs = List<EffectCombData>.asSlice(&body.typed.effectCombs)
+  let exprs = List<TypedExpr>.asSlice(&body.typed.exprs)
+  let mut ci = usize.ZERO
+  while ci < combs.length {
+    let cb = combs[ci]
+    // The combinator's own source position (for its error-trace frame).
+    let mut span = Span.empty()
+    let mut ei = usize.ZERO
+    while ei < exprs.length {
+      if exprs[ei].kind == ExprKind.EffectComb && u32.toUsize(exprs[ei].lhs) == ci {
+        span = exprs[ei].span
+        break
+      }
+      ei = ei + usize.ONE
+    }
+    let sym = run Effects.mangleCombinatorThunkSymbol(parentLinkSymbol, cb.thunkIdx)
+    let lowered = run lowerEffectCombBody(
+      Bytes.asSlice(&sym),
+      parentLinkSymbol,
+      cb,
+      span,
+      body,
+      unitDecls,
+      mode,
+      target,
+      session,
+      embedPool,
+      idents,
+      lines,
+      hasX86Fma,
+    )
+    run List<LoweredBodySsa>.append(&mut out.*, move lowered)
+    ci = ci + usize.ONE
+  }
+  return ()
 }
 
 /// Lowers all synthetic lambda bodies (`__vel_lambda__*`, `__vel_lambda_dir__*`) and deduplicated

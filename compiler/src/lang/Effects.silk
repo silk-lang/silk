@@ -1,0 +1,688 @@
+//! Canonical synchronous-effect, service-requirement, and error-trace helpers for `vel` (`S10`).
+//!
+//! # Design Notes
+//! - A lazy `Effect` value (an un-`run` `effect fn` call or `effect { ... }` block) materializes as
+//!   the canonical complete struct tag `__vel_effect__<hash16>`
+//!   `{ env: *void, run: *fn(*void, S0, S1, ...) -> W }` with `TagRecord.isEffectVal = true`, where
+//!   `W` is the physical wire return type (`T`, or prelude `Result<T|u8, E>` for fallible effects)
+//!   and `S0..` are the canonically sorted service parameters.
+//! - A service type is `*dyn Iface` / `*const dyn Iface` (the canonical `__dyn_<I>`/`__cdyn_<I>`
+//!   fat-pointer struct) or a tagged service `Tag<.label, Iface>`, materialized as the canonical
+//!   16-byte struct `__vel_tagged_svc__<mod>__<iface>__<label>` `{ data: *void, vtable: *const void }`.
+//! - Service lists are sorted by `(ifaceOwnerModule, ifaceName, tagLabel, isConst)` so that
+//!   `? A, B` and `? B, A` always produce identical canonical order (and identical `Effect` types).
+//! - Effects never import the parser: callers instantiate the prelude `Result` wire type
+//!   themselves and pass it as `resultWireTy` to [`materializeEffectType`].
+
+import c.Ident { IdentTable }
+import lang.Config as Config
+import lang.Generics { appendSanitized, encodeCanonicalTypeArg }
+import lang.Interfaces { InterfaceRecord, InterfaceRegistry }
+import lang.Type { ArrayKind, FieldSpec, FuncAttrs, ScalarKind, TagId, TagKind, TypeArena, TypeId, TypeKind, QUAL_CONST, Quals }
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+/// Link symbol of the thread-local error trace (`{ len, _pad, frames[16] }`, 264 bytes).
+pub const ERROR_TRACE_SYMBOL: &'static [u8] = b"__vel_error_trace"
+
+/// Capacity of the thread-local error trace ring.
+pub const ERROR_TRACE_MAX_FRAMES: u32 = 16
+
+/// Total byte size of the canonical error-trace struct (`8` header + `16 * 16` frames).
+pub const ERROR_TRACE_SIZE: u32 = 264
+
+/// Trace frame kind: error originated at a `fail` statement.
+pub const TRACE_KIND_FAIL: u32 = 0
+
+/// Trace frame kind: error was propagated through a `run`.
+pub const TRACE_KIND_PROPAGATE: u32 = 1
+
+/// One service requirement (`? S`) of an effect (`S10`).
+///
+/// `svcTy` is the canonical `*dyn Iface`, `*const dyn Iface`, or `Tag<.label, Iface>` struct type.
+pub struct ServiceReq {
+  pub svcTy: TypeId,
+}
+
+impl Copy for ServiceReq {}
+
+impl ServiceReq {
+  pub fn of(svcTy: TypeId) -> ServiceReq {
+    return ServiceReq { svcTy: svcTy }
+  }
+
+  pub fn invalid() -> ServiceReq {
+    return ServiceReq { svcTy: TypeId.invalid() }
+  }
+
+  pub fn isValid(self: &Self) -> bool {
+    return self.svcTy.isValid()
+  }
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn bytesLess(a: &[u8], b: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < a.length && i < b.length {
+    if a[i] != b[i] { return a[i] < b[i] }
+    i = i + usize.ONE
+  }
+  return a.length < b.length
+}
+
+effect fn appendDecU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out.*, b"0")
+    return ()
+  }
+  let mut buf: [u8; 24] = [0; 24]
+  let mut n = usize.ZERO
+  let mut rem = v
+  while rem > 0 {
+    buf[n] = u64.toU8(rem % 10) + 48
+    rem = rem / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let ch: [u8; 1] = [buf[n]]
+    run Bytes.append(&mut out.*, &ch)
+  }
+  return ()
+}
+
+effect fn appendHexU64(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let hex = b"0123456789abcdef"
+  let mut i = usize.ZERO
+  while i < 16 {
+    let shift = usize.toU64((15 - i) * 4)
+    let nib = u64.toUsize(u64.bitAnd(u64.shiftRight(v, shift), 0xF))
+    let one: [u8; 1] = [hex[nib]]
+    run Bytes.append(&mut out.*, &one)
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+fn plainField(name: Bytes, ty: TypeId) -> FieldSpec {
+  return FieldSpec {
+    name: move name,
+    ty: ty,
+    isBitField: false,
+    bitWidth: 0,
+    explicitAlign: 0,
+    isAnonymousRecord: false,
+    isFlexibleArray: false,
+    isPublic: false,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Type probing
+// ---------------------------------------------------------------------------
+
+/// Resolves `ty` (through typedefs/qualifiers) to its struct/union/enum `TagId`, if any.
+pub fn tagIdOfType(types: &TypeArena, ty: TypeId) -> Option<TagId> {
+  if !ty.isValid() {
+    return Option<TagId>.none()
+  }
+  let uq = types.unqualified(types.desugarTypedef(ty))
+  if !uq.isValid() {
+    return Option<TagId>.none()
+  }
+  let n = types.node(uq)
+  if n.kind != TypeKind.Tag {
+    return Option<TagId>.none()
+  }
+  return Option<TagId>.some(n.tag)
+}
+
+fn dynTagIndex(types: &TypeArena, ty: TypeId) -> Option<TagId> {
+  if let Option<TagId>.Some { value } = tagIdOfType(types, ty) {
+    if types.tagRecord(value).isDynFatPtr {
+      return Option<TagId>.some(value)
+    }
+  }
+  return Option<TagId>.none()
+}
+
+fn taggedSvcTagIndex(types: &TypeArena, ty: TypeId) -> Option<TagId> {
+  if let Option<TagId>.Some { value } = tagIdOfType(types, ty) {
+    if types.tagRecord(value).isTaggedSvc {
+      return Option<TagId>.some(value)
+    }
+  }
+  return Option<TagId>.none()
+}
+
+/// Returns `true` if `ty` is a materialized tagged service `Tag<.label, Iface>`.
+pub fn isTaggedServiceType(types: &TypeArena, ty: TypeId) -> bool {
+  return match taggedSvcTagIndex(types, ty) {
+    Option<TagId>.Some { .. } => true
+    Option<TagId>.None => false
+  }
+}
+
+/// Returns `true` if `ty` is a `*dyn Iface` / `*const dyn Iface` fat-pointer type.
+pub fn isDynServiceType(types: &TypeArena, ty: TypeId) -> bool {
+  return match dynTagIndex(types, ty) {
+    Option<TagId>.Some { .. } => true
+    Option<TagId>.None => false
+  }
+}
+
+/// Returns `true` if `svcTy` is a legal service type: `*dyn Iface`, `*const dyn Iface`, or `Tag<.label, Iface>`.
+pub fn isValidServiceType(svcTy: TypeId, types: &TypeArena) -> bool {
+  return isDynServiceType(types, svcTy) || isTaggedServiceType(types, svcTy)
+}
+
+/// Returns the underlying `*dyn Iface` / `*const dyn Iface` type of a service type (the type itself for
+/// plain dyn services, the wrapped dyn type for tagged ones), or `TypeId.invalid()`.
+pub fn serviceDynTy(svcTy: TypeId, types: &TypeArena) -> TypeId {
+  if let Option<TagId>.Some { value } = taggedSvcTagIndex(types, svcTy) {
+    return types.tagRecord(value).taggedSvcDynTy
+  }
+  if isDynServiceType(types, svcTy) {
+    return types.unqualified(types.desugarTypedef(svcTy))
+  }
+  return TypeId.invalid()
+}
+
+/// Returns `true` if the service's underlying dyn type is `*const dyn`.
+pub fn serviceIsConst(svcTy: TypeId, types: &TypeArena) -> bool {
+  let dynTy = serviceDynTy(svcTy, types)
+  if let Option<TagId>.Some { value } = dynTagIndex(types, dynTy) {
+    return types.tagRecord(value).dynIsConst
+  }
+  return false
+}
+
+/// Returns the owner module of the service's interface (empty slice when `svcTy` is not a service).
+pub fn serviceInterfaceModule(svcTy: TypeId, types: &TypeArena) -> &[u8] {
+  let dynTy = serviceDynTy(svcTy, types)
+  if let Option<TagId>.Some { value } = dynTagIndex(types, dynTy) {
+    return Bytes.asSlice(&types.tagRecord(value).dynIfaceOwnerModule)
+  }
+  return b""
+}
+
+/// Returns the service's interface name (empty slice when `svcTy` is not a service).
+pub fn serviceInterfaceName(svcTy: TypeId, types: &TypeArena) -> &[u8] {
+  let dynTy = serviceDynTy(svcTy, types)
+  if let Option<TagId>.Some { value } = dynTagIndex(types, dynTy) {
+    return Bytes.asSlice(&types.tagRecord(value).dynIfaceName)
+  }
+  return b""
+}
+
+/// Returns the tag label of a tagged service (empty slice for plain dyn services).
+pub fn serviceTagLabel(svcTy: TypeId, types: &TypeArena) -> &[u8] {
+  if let Option<TagId>.Some { value } = taggedSvcTagIndex(types, svcTy) {
+    return Bytes.asSlice(&types.tagRecord(value).taggedSvcLabel)
+  }
+  return b""
+}
+
+/// Returns `true` if `svcTy` is a plain (untagged) service whose interface is declared `ambient`.
+pub fn isAmbientServiceType(svcTy: TypeId, types: &TypeArena, ifaces: &InterfaceRegistry) -> bool {
+  if isTaggedServiceType(types, svcTy) || !isDynServiceType(types, svcTy) {
+    return false
+  }
+  let owner = serviceInterfaceModule(svcTy, types)
+  let name = serviceInterfaceName(svcTy, types)
+  if let Option<u32>.Some { value } = ifaces.findInterfaceByCanonical(owner, name) {
+    return List<InterfaceRecord>.asSlice(&ifaces.interfaces)[u32.toUsize(value)].isAmbient
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Canonical service keys and ordering
+// ---------------------------------------------------------------------------
+
+/// Canonical encoded key `<ifaceOwnerModule>|<ifaceName>|<tagLabel>|<c|m>` used for ordering,
+/// de-duplication, and matching of service requirements; `invalid` for non-service types.
+pub effect fn canonicalServiceKey(svcTy: TypeId, types: &TypeArena) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = Bytes.make()
+  if !isValidServiceType(svcTy, types) {
+    run Bytes.append(&mut out, b"invalid")
+    return move out
+  }
+  run Bytes.append(&mut out, serviceInterfaceModule(svcTy, types))
+  run Bytes.append(&mut out, b"|")
+  run Bytes.append(&mut out, serviceInterfaceName(svcTy, types))
+  run Bytes.append(&mut out, b"|")
+  run Bytes.append(&mut out, serviceTagLabel(svcTy, types))
+  run Bytes.append(&mut out, b"|")
+  run Bytes.append(&mut out, if serviceIsConst(svcTy, types) { b"c" } else { b"m" })
+  return move out
+}
+
+/// Returns a new list with `svcTys` sorted by canonical service key with duplicates (identical keys) removed,
+/// so `? A, B` and `? B, A` produce identical lists.
+pub effect fn canonicalSortedServices(svcTys: &[TypeId], types: &TypeArena) -> List<TypeId>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let n = svcTys.length
+  let mut keys = run List<Bytes>.makeWithCapacity(n)
+  let mut perm = run List<usize>.makeWithCapacity(n)
+  let mut i = usize.ZERO
+  while i < n {
+    run List<Bytes>.append(&mut keys, run canonicalServiceKey(svcTys[i], types))
+    run List<usize>.append(&mut perm, i)
+    i = i + usize.ONE
+  }
+  let ks = List<Bytes>.asSlice(&keys)
+  let mut ps = List<usize>.asMutSlice(&mut perm)
+  let mut a = usize.ONE
+  while a < n {
+    let cur = ps[a]
+    let mut b = a
+    while b > usize.ZERO && bytesLess(Bytes.asSlice(&ks[cur]), Bytes.asSlice(&ks[ps[b - usize.ONE]])) {
+      ps[b] = ps[b - usize.ONE]
+      b = b - usize.ONE
+    }
+    ps[b] = cur
+    a = a + usize.ONE
+  }
+  let mut out = run List<TypeId>.makeWithCapacity(n)
+  let mut k = usize.ZERO
+  while k < n {
+    let keep = k == usize.ZERO
+      || !sameBytes(Bytes.asSlice(&ks[ps[k]]), Bytes.asSlice(&ks[ps[k - usize.ONE]]))
+    if keep {
+      run List<TypeId>.append(&mut out, svcTys[ps[k]])
+    }
+    k = k + usize.ONE
+  }
+  return move out
+}
+
+/// Sorts `svcTys` in place into canonical service order and removes duplicates.
+pub effect fn canonicalSortServices(svcTys: &mut List<TypeId>, types: &TypeArena) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let sorted = run canonicalSortedServices(List<TypeId>.asSlice(&svcTys.*), types)
+  List<TypeId>.clear(&mut svcTys.*)
+  run List<TypeId>.appendSlice(&mut svcTys.*, List<TypeId>.asSlice(&sorted))
+  return ()
+}
+
+/// Returns the position of `svcTy` within canonically sorted `svcTys` (by canonical key), if present.
+pub effect fn findServiceIndex(svcTys: &[TypeId], svcTy: TypeId, types: &TypeArena) -> Option<usize>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let key = run canonicalServiceKey(svcTy, types)
+  let mut i = usize.ZERO
+  while i < svcTys.length {
+    let k = run canonicalServiceKey(svcTys[i], types)
+    if sameBytes(Bytes.asSlice(&k), Bytes.asSlice(&key)) {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+// ---------------------------------------------------------------------------
+// Tagged services
+// ---------------------------------------------------------------------------
+
+/// Materializes (or reuses) the canonical 16-byte tagged service struct
+/// `__vel_tagged_svc__<mod>__<iface>__<label>` `{ data: *void, vtable: *const void }` for
+/// `Tag<.label, Iface>` wrapping `dynTy` (`S10`); the layout matches `dynTy`.
+pub effect fn materializeTaggedServiceType(
+  label: &[u8],
+  dynTy: TypeId,
+  types: &mut TypeArena,
+  idents: &mut IdentTable,
+) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !isDynServiceType(&types.*, dynTy) {
+    return TypeId.invalid()
+  }
+  let canonDyn = types.unqualified(types.desugarTypedef(dynTy))
+  let mut name = run Bytes.copy(b"__vel_tagged_svc__")
+  run appendSanitized(&mut name, serviceInterfaceModule(canonDyn, &types.*))
+  run Bytes.append(&mut name, b"__")
+  run appendSanitized(&mut name, serviceInterfaceName(canonDyn, &types.*))
+  run Bytes.append(&mut name, if serviceIsConst(canonDyn, &types.*) { b"__c__" } else { b"__m__" })
+  run appendSanitized(&mut name, label)
+  let nameSlice = Bytes.asSlice(&name)
+  drop run idents.intern(nameSlice)
+
+  let tagId = run types.internCanonicalTag(
+    TagKind.Struct,
+    Config.PRELUDE_MODULE,
+    nameSlice,
+    true,
+    Config.PRELUDE_MODULE_ID,
+  )
+  if types.tagRecord(tagId).isComplete && types.tagRecord(tagId).isTaggedSvc {
+    return run types.tagType(tagId)
+  }
+  if !types.tagRecord(tagId).isComplete {
+    let voidTy = types.voidType()
+    let voidPtrTy = run types.pointerTo(voidTy)
+    let constVoidTy = run types.qualify(voidTy, Quals.fromBits(QUAL_CONST))
+    let constVoidPtrTy = run types.pointerTo(constVoidTy)
+    let mut fields = run List<FieldSpec>.makeWithCapacity(2)
+    run List<FieldSpec>.append(&mut fields, plainField(run Bytes.copy(b"data"), voidPtrTy))
+    run List<FieldSpec>.append(&mut fields, plainField(run Bytes.copy(b"vtable"), constVoidPtrTy))
+    drop types.completeRecord(tagId, move fields, 0, 0)
+  }
+  types.setTagTaggedSvcInfo(tagId, run Bytes.copy(label), canonDyn)
+  return run types.tagType(tagId)
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `Effect` values
+// ---------------------------------------------------------------------------
+
+/// Returns the `u8` placeholder `Ok` payload type for `void` results (`Result<u8, E>`), else `resTy`.
+pub fn resultOkPayloadType(resTy: TypeId, types: &TypeArena) -> TypeId {
+  let uq = types.unqualified(types.desugarTypedef(resTy))
+  if uq.isValid() && uq.equals(types.voidType()) {
+    return types.scalar(ScalarKind.UnsignedChar)
+  }
+  return resTy
+}
+
+/// Computes the canonical struct tag name `__vel_effect__<hash16>` for an effect signature.
+pub effect fn canonicalEffectName(
+  resTy: TypeId,
+  errTy: TypeId,
+  svcTys: &[TypeId],
+  types: &TypeArena,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut enc = Bytes.make()
+  run Bytes.append(&mut enc, b"vel-effect-v1:")
+  run encodeCanonicalTypeArg(&mut enc, types.unqualified(types.desugarTypedef(resTy)), types, 0)
+  run Bytes.append(&mut enc, b"|!")
+  if errTy.isValid() {
+    run encodeCanonicalTypeArg(&mut enc, types.unqualified(types.desugarTypedef(errTy)), types, 0)
+  } else {
+    run Bytes.append(&mut enc, b"none")
+  }
+  run Bytes.append(&mut enc, b"|?")
+  run appendDecU64(&mut enc, usize.toU64(svcTys.length))
+  let mut i = usize.ZERO
+  while i < svcTys.length {
+    run Bytes.append(&mut enc, b"|")
+    run encodeCanonicalTypeArg(&mut enc, types.unqualified(types.desugarTypedef(svcTys[i])), types, 0)
+    i = i + usize.ONE
+  }
+  let h = ContentHash.of(Bytes.asSlice(&enc))
+  let mut out = run Bytes.copy(b"__vel_effect__")
+  run appendHexU64(&mut out, h.high)
+  return move out
+}
+
+/// Materializes (or reuses) the canonical lazy `Effect` struct
+/// `{ env: *void, run: *fn(*void, S0, S1, ...) -> resultWireTy }` (`S10`).
+///
+/// `errTy` is `TypeId.invalid()` for infallible effects. `svcTys` must already be in canonical order
+/// (see [`canonicalSortedServices`]). `resultWireTy` is the physical return type of the run function
+/// (`resTy` when infallible, else the instantiated prelude `Result<resOrU8, errTy>`), supplied by the caller.
+pub effect fn materializeEffectType(
+  resTy: TypeId,
+  errTy: TypeId,
+  resultWireTy: TypeId,
+  svcTys: &[TypeId],
+  types: &mut TypeArena,
+  idents: &mut IdentTable,
+) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !resTy.isValid() || !resultWireTy.isValid() {
+    return TypeId.invalid()
+  }
+  let canonName = run canonicalEffectName(resTy, errTy, svcTys, &types.*)
+  let canonSlice = Bytes.asSlice(&canonName)
+  drop run idents.intern(canonSlice)
+
+  let tagId = run types.internCanonicalTag(
+    TagKind.Struct,
+    Config.PRELUDE_MODULE,
+    canonSlice,
+    true,
+    Config.PRELUDE_MODULE_ID,
+  )
+  if types.tagRecord(tagId).isComplete && types.tagRecord(tagId).isEffectVal {
+    return run types.tagType(tagId)
+  }
+
+  if !types.tagRecord(tagId).isComplete {
+    let voidTy = types.voidType()
+    let voidPtrTy = run types.pointerTo(voidTy)
+    let mut runParams = run List<TypeId>.makeWithCapacity(usize.ONE + svcTys.length)
+    run List<TypeId>.append(&mut runParams, voidPtrTy)
+    let mut si = usize.ZERO
+    while si < svcTys.length {
+      run List<TypeId>.append(&mut runParams, svcTys[si])
+      si = si + usize.ONE
+    }
+    let runFnTy = run types.functionOf(resultWireTy, move runParams, false, true, FuncAttrs.none())
+    let runPtrTy = run types.pointerTo(runFnTy)
+    let mut fields = run List<FieldSpec>.makeWithCapacity(2)
+    run List<FieldSpec>.append(&mut fields, plainField(run Bytes.copy(b"env"), voidPtrTy))
+    run List<FieldSpec>.append(&mut fields, plainField(run Bytes.copy(b"run"), runPtrTy))
+    drop types.completeRecord(tagId, move fields, 0, 0)
+  }
+  let mut svcCopy = run List<TypeId>.makeWithCapacity(svcTys.length)
+  let mut ci = usize.ZERO
+  while ci < svcTys.length {
+    run List<TypeId>.append(&mut svcCopy, svcTys[ci])
+    ci = ci + usize.ONE
+  }
+  types.setTagEffectInfo(tagId, resTy, errTy, move svcCopy)
+  return run types.tagType(tagId)
+}
+
+fn effectTagIndex(types: &TypeArena, ty: TypeId) -> Option<TagId> {
+  if let Option<TagId>.Some { value } = tagIdOfType(types, ty) {
+    if types.tagRecord(value).isEffectVal {
+      return Option<TagId>.some(value)
+    }
+  }
+  return Option<TagId>.none()
+}
+
+/// Returns `true` if `ty` (through typedefs/qualifiers) is a materialized lazy `Effect` struct type.
+pub fn isEffectValType(types: &TypeArena, ty: TypeId) -> bool {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { .. } => true
+    Option<TagId>.None => false
+  }
+}
+
+/// Returns the logical success type of an `Effect` type, or `TypeId.invalid()`.
+pub fn effectResultType(types: &TypeArena, ty: TypeId) -> TypeId {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => types.tagRecord(value).effectResTy
+    Option<TagId>.None => TypeId.invalid()
+  }
+}
+
+/// Returns the error type of an `Effect` type (`TypeId.invalid()` if infallible or not an `Effect`).
+pub fn effectErrorType(types: &TypeArena, ty: TypeId) -> TypeId {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => types.tagRecord(value).effectErrTy
+    Option<TagId>.None => TypeId.invalid()
+  }
+}
+
+/// Returns a copy of the canonically sorted service types of an `Effect` type (empty if not an `Effect`).
+pub effect fn effectServiceTypes(types: &TypeArena, ty: TypeId) -> List<TypeId>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<TypeId>.make()
+  if let Option<TagId>.Some { value } = effectTagIndex(types, ty) {
+    run List<TypeId>.appendSlice(&mut out, List<TypeId>.asSlice(&types.tagRecord(value).effectSvcTys))
+  }
+  return move out
+}
+
+/// Returns the number of service parameters of an `Effect` type (`0` if not an `Effect`).
+pub fn effectServiceCount(types: &TypeArena, ty: TypeId) -> usize {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => types.tagRecord(value).effectSvcTys.length()
+    Option<TagId>.None => usize.ZERO
+  }
+}
+
+/// Returns the `i`-th canonical service type of an `Effect` type, or `TypeId.invalid()`.
+pub fn effectServiceAt(types: &TypeArena, ty: TypeId, i: usize) -> TypeId {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => {
+      let svcs = List<TypeId>.asSlice(&types.tagRecord(value).effectSvcTys)
+      if i < svcs.length { svcs[i] } else { TypeId.invalid() }
+    }
+    Option<TagId>.None => TypeId.invalid()
+  }
+}
+
+/// Returns the `run` field pointer type `*fn(*void, S0, ...) -> W` of an `Effect` type, or `TypeId.invalid()`.
+pub fn effectRunFnPtrType(types: &TypeArena, ty: TypeId) -> TypeId {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => {
+      let rec = types.tagRecord(value)
+      if rec.fields.length() < 2 {
+        TypeId.invalid()
+      } else {
+        rec.fields.asSlice()[usize.ONE].ty
+      }
+    }
+    Option<TagId>.None => TypeId.invalid()
+  }
+}
+
+/// Returns the physical return type `W` of an `Effect` type's `run` function, or `TypeId.invalid()`.
+pub fn effectWireType(types: &TypeArena, ty: TypeId) -> TypeId {
+  let ptrTy = effectRunFnPtrType(types, ty)
+  if !ptrTy.isValid() {
+    return TypeId.invalid()
+  }
+  let fnTy = types.node(ptrTy).inner
+  if !fnTy.isValid() {
+    return TypeId.invalid()
+  }
+  return types.node(fnTy).inner
+}
+
+/// Returns `true` if `ty` is an instantiation of the prelude `Result<T, E>` tagged enum.
+pub fn isPreludeResultType(types: &TypeArena, ty: TypeId) -> bool {
+  if let Option<TagId>.Some { value } = tagIdOfType(types, ty) {
+    let rec = types.tagRecord(value)
+    return rec.isTaggedEnum
+      && sameBytes(Bytes.asSlice(&rec.genericOwnerModule), Config.PRELUDE_MODULE)
+      && sameBytes(Bytes.asSlice(&rec.genericTemplateName), b"Result")
+      && rec.genericArgTypes.length() == 2
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Symbol mangling
+// ---------------------------------------------------------------------------
+
+/// Computes the canonical symbol of a lazy effect thunk body (`__vel_eff_thunk__<parent>__<idx>`).
+pub effect fn mangleEffectThunkSymbol(parentSym: &[u8], idx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_eff_thunk__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64(&mut out, u32.toU64(idx))
+  return move out
+}
+
+/// Computes the canonical symbol of an `Effect.*` combinator thunk body (`__vel_eff_comb__<parent>__<idx>`).
+pub effect fn mangleCombinatorThunkSymbol(parentSym: &[u8], idx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_eff_comb__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64(&mut out, u32.toU64(idx))
+  return move out
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local error trace
+// ---------------------------------------------------------------------------
+
+/// Materializes (or reuses) the canonical 264-byte thread-local error-trace struct
+/// `{ len: u32, _pad: u32, frames: [16]{ file: *const char, line: u32, kind: u32 } }` shared by
+/// `LowerData` (global definition) and `LowerSsa` (accesses) (`S10`).
+pub effect fn materializeErrorTraceType(types: &mut TypeArena, idents: &mut IdentTable) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let frameName = b"__vel_error_frame"
+  let traceName = b"__vel_error_trace_t"
+  drop run idents.intern(frameName)
+  drop run idents.intern(traceName)
+  let u32Ty = types.scalar(ScalarKind.UnsignedInt)
+
+  let frameTag = run types.internCanonicalTag(
+    TagKind.Struct,
+    Config.PRELUDE_MODULE,
+    frameName,
+    true,
+    Config.PRELUDE_MODULE_ID,
+  )
+  if !types.tagRecord(frameTag).isComplete {
+    let charTy = types.scalar(ScalarKind.Char)
+    let constCharTy = run types.qualify(charTy, Quals.fromBits(QUAL_CONST))
+    let constCharPtrTy = run types.pointerTo(constCharTy)
+    let mut ff = run List<FieldSpec>.makeWithCapacity(3)
+    run List<FieldSpec>.append(&mut ff, plainField(run Bytes.copy(b"file"), constCharPtrTy))
+    run List<FieldSpec>.append(&mut ff, plainField(run Bytes.copy(b"line"), u32Ty))
+    run List<FieldSpec>.append(&mut ff, plainField(run Bytes.copy(b"kind"), u32Ty))
+    drop types.completeRecord(frameTag, move ff, 0, 0)
+  }
+  let frameTy = run types.tagType(frameTag)
+
+  let traceTag = run types.internCanonicalTag(
+    TagKind.Struct,
+    Config.PRELUDE_MODULE,
+    traceName,
+    true,
+    Config.PRELUDE_MODULE_ID,
+  )
+  if !types.tagRecord(traceTag).isComplete {
+    let framesTy = run types.arrayOf(frameTy, ArrayKind.Constant, u32.toU64(ERROR_TRACE_MAX_FRAMES))
+    let mut tf = run List<FieldSpec>.makeWithCapacity(3)
+    run List<FieldSpec>.append(&mut tf, plainField(run Bytes.copy(b"len"), u32Ty))
+    run List<FieldSpec>.append(&mut tf, plainField(run Bytes.copy(b"_pad"), u32Ty))
+    run List<FieldSpec>.append(&mut tf, plainField(run Bytes.copy(b"frames"), framesTy))
+    drop types.completeRecord(traceTag, move tf, 0, 0)
+  }
+  return run types.tagType(traceTag)
+}
