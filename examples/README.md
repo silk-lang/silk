@@ -1,6 +1,6 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S8`) built with `silkc`.
+Runnable examples showcasing the `vel` language (`S1`–`S9`) built with `silkc`.
 
 ## Prerequisites
 
@@ -34,10 +34,11 @@ Multi-module project without header files (`import` + `pub`), demonstrating:
 ```
 
 ### 3. [`pipeline/`](pipeline/main.vel) (`errors.vel`, `stats.vel`, `transforms.vel`, `main.vel`)
-Multi-module pipeline showcasing generics, prelude error handling, pipes, and interfaces:
-- Generic structs and generic functions with `MonoCache` (`Pair<A, B>`, `unwrapOr<T>`, `makePair<A, B>`)
-- Built-in prelude `Option<T>` / `Result<T, E>` and prefix `try expr` propagation
-- Pipe operator `|>` chaining (`x |> checkedPositive` / `try (x |> fn) |> step(arg)`)
+Multi-module pipeline showcasing generics, prelude error handling, pipes, interfaces, and `S9` closures & combinators:
+- Generic structs and generic functions with `MonoCache` (`Pair<A, B>`, `makePair<A, B>`)
+- Built-in prelude `Option<T>` / `Result<T, E>` and combinators (`Result.flatMap`, `Result.map`, `Option.unwrapOrElse`)
+- Pipe operator `|>` chaining (`raw |> checkedPositive |> Result.flatMap(|x| checkedScale(x, 3)) |> Result.map(|x| addBias(x, 5))`)
+- Closures (`|x| ...`, `|| ...`) with automatic reference capture (`trackAccepted`, `|| defaultFallback`)
 - Interfaces (`interface Metric`), `impl Metric for Type`, static generic bounds (`<T: Metric>`), and dynamic dispatch (`*dyn Metric`, `*const dyn Metric`, `[2]*dyn Metric`)
 
 ```sh

@@ -36,6 +36,7 @@ import backend.SsaFunction {
   expectTrue,
   none,
 }
+import lang.Closures as Closures
 import lang.ConstVal { ConstVal }
 import c.Embed { EmbedPool, EmbedRun }
 import c.Ident as Ident { IdentTable }
@@ -73,8 +74,12 @@ import lang.TypedTree {
   BinaryOpKind,
   BuiltinKind,
   ExprKind,
+  FnThunkRecord,
   InitItem,
   InitKind,
+  LambdaCapture,
+  LambdaParam,
+  LambdaRecord,
   MatchArm,
   MatchArmCase,
   MatchBinding,
@@ -812,6 +817,12 @@ struct SsaLowerer {
   hasX86Fma: bool,
   /// The unit's declarations that give a name an asm label or `returns_twice` (`linkFactsOf`).
   linkFacts: List<LinkFact>,
+  /// Index of the active `LambdaRecord` when lowering a lambda body, or `u32.MAX` in a top-level fn.
+  activeLambdaIdx: u32,
+  /// SSA value of the leading `env: *void` argument inside a capturing lambda, or `none()`.
+  envParamVal: u64,
+  /// Top-level parent function's link symbol (used to mangle nested `__vel_lambda__<parent>__<idx>`).
+  parentLinkSym: Bytes,
 }
 
 /// Which way a branch on C condition `exprId` usually goes, from `__builtin_expect(x, c)` under
@@ -1718,8 +1729,8 @@ impl SsaLowerer {
     match ex.kind {
       ExprKind.DeclRef => {
         if ex.declScopeDepth > 0 && ex.declId != NO_DECL {
-          // Local declared inside a GNU statement expression `({ ... })` (`0x80000000` tag bit).
-          if u32.bitAnd(ex.declId, 0x80000000) != 0 {
+          // Local declared inside a GNU statement expression / match arm / lambda param (`stmtExprLocalIds`).
+          if u32.bitAnd(ex.declId, 0x80000000) != 0 || self.activeLambdaIdx != u32.MAX {
             let seIds = List<u32>.asSlice(&self.stmtExprLocalIds)
             let seAddrs = List<u64>.asSlice(&self.stmtExprLocalAddrs)
             let mut k = seIds.length
@@ -1739,8 +1750,12 @@ impl SsaLowerer {
               let addr = run self.f.symbolAddress(Bytes.asSlice(&linkSym), 0, isTls)
               return plainLValue(addr, ex.ty, isVol)
             }
-            let addr = List<u64>.get(&self.localAddrs, lid)
-            return plainLValue(addr, ex.ty, isVol)
+            if lid < List<u64>.length(&self.localAddrs) {
+              let addr = List<u64>.get(&self.localAddrs, lid)
+              if addr != none() {
+                return plainLValue(addr, ex.ty, isVol)
+              }
+            }
           }
         }
         // File-scope object or function (honoring `declId -> linkNameIdx` and GNU `__asm("label")`).
@@ -1876,6 +1891,10 @@ impl SsaLowerer {
           run SsaLowerer.emitRuntimeInit(&mut self.*, slotAddr, ex.ty, ex.lhs, body, unitDecls, session, embedPool, idents)
         }
         return plainLValue(slotAddr, ex.ty, isVol)
+      }
+      ExprKind.CaptureRef => {
+        let addr = run SsaLowerer.captureVarAddr(&mut self.*, ex.lhs, ex.rhs, body, &session.types)
+        return plainLValue(addr, ex.ty, isVol)
       }
       ExprKind.GenericSelection => {
         if ex.lhs != NO_EXPR {
@@ -2191,6 +2210,23 @@ impl SsaLowerer {
       }
       ExprKind.DynCall => {
         return run SsaLowerer.lowerDynCall(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.ClosurePack => {
+        return run SsaLowerer.lowerClosurePack(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.ClosureCall => {
+        return run SsaLowerer.lowerClosureCall(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.CaptureRef => {
+        let node = session.types.node(uqTy)
+        let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+        if node.kind == TypeKind.Array || node.kind == TypeKind.Function {
+          return lv.addr
+        }
+        return run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+      }
+      ExprKind.FnToClosure => {
+        return run SsaLowerer.lowerFnToClosure(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
       }
       ExprKind.LabelAddr => {
         if self.useRealIndirectBr {
@@ -4615,7 +4651,11 @@ impl SsaLowerer {
         let rt = self.returnTy
         let rLay = run SsaLowerer.layoutOf(&self.*, types, rt)
         let ext = coercedExtent(rLay.size, List<Piece>.asSlice(&self.retClass.pieces), self.ptrBits)
-        let mut srcAddr = if self.f.kindOf(rawSrc).isAddress() {
+        let mut srcAddr = if rawSrc == none() {
+          let spill = run self.f.slotOf(ext, maxU64(rLay.align, 8))
+          run self.f.fill(spill, 0, ext)
+          spill
+        } else if self.f.kindOf(rawSrc).isAddress() {
           rawSrc
         } else {
           let spill = run self.f.slotOf(ext, maxU64(rLay.align, 8))
@@ -4625,7 +4665,7 @@ impl SsaLowerer {
           run self.f.store(convScalar, spill, 0, sAl)
           spill
         }
-        if self.f.kindOf(rawSrc).isAddress() && ext > rLay.size {
+        if rawSrc != none() && self.f.kindOf(rawSrc).isAddress() && ext > rLay.size {
           let staging = run self.f.slotOf(ext, maxU64(rLay.align, 8))
           run self.f.fill(staging, 0, ext)
           run self.f.copyBytes(staging, srcAddr, rLay.size)
@@ -7074,6 +7114,295 @@ impl SsaLowerer {
     )
   }
 
+  /// Resolves the byte offset of field `fieldIdx` within a record tag or struct type.
+  effect fn recordTagOrTyFieldOffset(
+    self: &Self,
+    types: &TypeArena,
+    tagId: TagId,
+    recordTy: TypeId,
+    fieldIdx: u32,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let resolvedTag = if tagId.isValid() {
+      tagId
+    } else {
+      let uq = types.unqualified(types.desugarTypedef(recordTy))
+      if !uq.isValid() || types.node(uq).kind != TypeKind.Tag {
+        return 0
+      }
+      types.node(uq).tag
+    }
+    if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(types, resolvedTag, &self.target) {
+      let flays = List<FieldLayout>.asSlice(&rlay.fields)
+      let fi = u32.toUsize(fieldIdx)
+      if fi < flays.length {
+        return flays[fi].byteOffset
+      }
+    }
+    return 0
+  }
+
+  /// Computes the address of captured variable `captureIdx` inside `lambdaIdx`'s env struct.
+  effect fn captureVarAddr(
+    self: &mut Self,
+    lambdaIdx: u32,
+    captureIdx: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let envBase = self.envParamVal
+    if envBase == none() || u32.toUsize(lambdaIdx) >= List<LambdaRecord>.length(&body.typed.lambdas) {
+      return run self.f.null()
+    }
+    let lam = body.typed.getLambda(lambdaIdx)
+    if u32.toUsize(captureIdx) >= List<LambdaCapture>.length(&lam.captures) {
+      return run self.f.null()
+    }
+    let cap = List<LambdaCapture>.get(&lam.captures, u32.toUsize(captureIdx))
+    let fieldOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, types, lam.envTagId, lam.envTy, cap.envFieldIdx)
+    let slotAddr = if fieldOff == 0 { envBase } else { run self.f.offset(envBase, fieldOff) }
+    if cap.byValue {
+      return slotAddr
+    }
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    return run self.f.load(Kind.address(self.ptrBits), slotAddr, 0, ptrAlign)
+  }
+
+  /// Resolves the storage address of a non-capture local variable or parameter in the active scope.
+  effect fn lookupLocalAddr(
+    self: &mut Self,
+    declId: u32,
+    body: &TypedBody,
+    session: &DeclSession,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if declId == NO_DECL {
+      return none()
+    }
+    if u32.bitAnd(declId, 0x80000000) != 0 || self.activeLambdaIdx != u32.MAX {
+      let seIds = List<u32>.asSlice(&self.stmtExprLocalIds)
+      let seAddrs = List<u64>.asSlice(&self.stmtExprLocalAddrs)
+      let mut k = seIds.length
+      while k > usize.ZERO {
+        k = k - usize.ONE
+        if seIds[k] == declId {
+          return seAddrs[k]
+        }
+      }
+    }
+    let lid = u32.toUsize(declId)
+    if lid < List<LocalDecl>.length(&body.localDecls) {
+      let ld = List<LocalDecl>.get(&body.localDecls, lid)
+      if ld.isExtern {
+        let linkSym = run resolveFileLinkSymbol(ld.name, List<LinkFact>.asSlice(&self.linkFacts), session, idents, &self.target)
+        let isTls = u32.bitAnd(ld.storageClass, SC_THREAD_LOCAL) != 0
+        return run self.f.symbolAddress(Bytes.asSlice(&linkSym), 0, isTls)
+      }
+      if lid < List<u64>.length(&self.localAddrs) {
+        return List<u64>.get(&self.localAddrs, lid)
+      }
+    }
+    return none()
+  }
+
+  /// Converts an SSA value to a pointer-kind value (`Kind.address(ptrBits)`), mirroring `lowerDynPack`.
+  effect fn ensurePtrValue(self: &mut Self, rawVal: u64) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if rawVal == none() {
+      return run self.f.null()
+    }
+    if self.f.kindOf(rawVal).isAddress() {
+      return rawVal
+    }
+    let rk = self.f.kindOf(rawVal)
+    let word = if rk.bits < self.ptrBits {
+      run self.f.cast(Cast.ZExt, rawVal, Kind.integer(self.ptrBits))
+    } else if rk.bits > self.ptrBits {
+      run self.f.cast(Cast.Trunc, rawVal, Kind.integer(self.ptrBits))
+    } else {
+      rawVal
+    }
+    return run self.f.cast(Cast.IntToPtr, word, Kind.address(self.ptrBits))
+  }
+
+  /// Lowers a `vel` lambda closure literal or direct function pointer coercion (`ExprKind.ClosurePack`, `S9`).
+  effect fn lowerClosurePack(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    _unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    _embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let dp = body.typed.getClosurePack(ex.lhs)
+    let lam = body.typed.getLambda(dp.lambdaIdx)
+    if dp.asFnPtr {
+      let dirSym = run Closures.mangleLambdaSymbol(Bytes.asSlice(&self.parentLinkSym), dp.lambdaIdx, true)
+      return run self.f.definedSymbolAddress(Bytes.asSlice(&dirSym), 0, false)
+    }
+
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, dp.dstTy)
+    let resSlot = run self.f.slotOf(lay.size, lay.align)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+
+    let caps = List<LambdaCapture>.asSlice(&lam.captures)
+    let envPtrVal = if caps.length == usize.ZERO {
+      run self.f.null()
+    } else {
+      let envLay = run SsaLowerer.layoutOf(&self.*, &session.types, lam.envTy)
+      let envSlot = run self.f.slotOf(envLay.size, envLay.align)
+      run self.f.fill(envSlot, 0, envLay.size)
+      let mut ci = usize.ZERO
+      while ci < caps.length {
+        let c = caps[ci]
+        let outerAddr = if c.outerIsCapture {
+          let activeIdx = self.activeLambdaIdx
+          run SsaLowerer.captureVarAddr(&mut self.*, activeIdx, c.outerCaptureIdx, body, &session.types)
+        } else {
+          run SsaLowerer.lookupLocalAddr(&mut self.*, c.outerDeclId, body, session, idents)
+        }
+        let fieldOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, &session.types, lam.envTagId, lam.envTy, c.envFieldIdx)
+        let envFieldAddr = if fieldOff == 0 { envSlot } else { run self.f.offset(envSlot, fieldOff) }
+        if c.byValue {
+          if outerAddr != none() {
+            if isAggregateType(&session.types, c.outerTy) {
+              let cLay = run SsaLowerer.layoutOf(&self.*, &session.types, c.outerTy)
+              if cLay.size > 0 {
+                run self.f.copyBytes(envFieldAddr, outerAddr, cLay.size)
+              }
+            } else {
+              let lv = plainLValue(outerAddr, c.outerTy, isVolatileType(&session.types, c.outerTy))
+              let val = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+              let cLay = run SsaLowerer.layoutOf(&self.*, &session.types, c.outerTy)
+              let sAl = if cLay.align > 8 { 8 } else { u64.toUsize(cLay.align) }
+              if val != none() {
+                run self.f.store(val, envFieldAddr, 0, sAl)
+              }
+            }
+          }
+        } else {
+          let ptrVal = if outerAddr != none() { outerAddr } else { run self.f.null() }
+          run self.f.store(ptrVal, envFieldAddr, 0, ptrAlign)
+        }
+        ci = ci + usize.ONE
+      }
+      envSlot
+    }
+
+    run self.f.store(envPtrVal, resSlot, 0, ptrAlign)
+    let callSym = run Closures.mangleLambdaSymbol(Bytes.asSlice(&self.parentLinkSym), dp.lambdaIdx, false)
+    let callAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&callSym), 0, false)
+    run self.f.store(callAddr, resSlot, self.ptrBytes, ptrAlign)
+    return resSlot
+  }
+
+  /// Lowers a direct function or `*fn` coercion into a 16-byte closure fat pointer (`ExprKind.FnToClosure`, `S9`).
+  effect fn lowerFnToClosure(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let fc = body.typed.getFnToClosure(ex.lhs)
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, fc.dstTy)
+    let resSlot = run self.f.slotOf(lay.size, lay.align)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+
+    if fc.isDirectFn {
+      let nullEnv = run self.f.null()
+      run self.f.store(nullEnv, resSlot, 0, ptrAlign)
+      let targetSym = run resolveDeclLinkSymbol(
+        fc.fnDeclId,
+        fc.fnSymIdent,
+        unitDecls,
+        List<LinkFact>.asSlice(&self.linkFacts),
+        session,
+        idents,
+        &self.target,
+      )
+      let thunkSym = run Closures.mangleFnThunkSymbol(Bytes.asSlice(&targetSym))
+      let thunkAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&thunkSym), 0, false)
+      run self.f.store(thunkAddr, resSlot, self.ptrBytes, ptrAlign)
+    } else {
+      let fpRaw = run SsaLowerer.lowerExpr(&mut self.*, fc.srcExprId, body, unitDecls, session, embedPool, idents)
+      let fpPtr = run SsaLowerer.ensurePtrValue(&mut self.*, fpRaw)
+      run self.f.store(fpPtr, resSlot, 0, ptrAlign)
+      let thunkSym = run Closures.mangleFpThunkSymbol(fc.logicalFnTy, &session.types)
+      let thunkAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&thunkSym), 0, false)
+      run self.f.store(thunkAddr, resSlot, self.ptrBytes, ptrAlign)
+    }
+    return resSlot
+  }
+
+  /// Lowers a call through a `vel` closure fat pointer (`ExprKind.ClosureCall`, `S9`).
+  effect fn lowerClosureCall(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let cc = body.typed.getClosureCall(ex.lhs)
+    let clEx = body.typed.getExpr(cc.closureExprId)
+    let closureAddr = if clEx.isLvalue {
+      (run SsaLowerer.lowerLValue(&mut self.*, cc.closureExprId, body, unitDecls, session, embedPool, idents)).addr
+    } else {
+      run SsaLowerer.lowerExpr(&mut self.*, cc.closureExprId, body, unitDecls, session, embedPool, idents)
+    }
+
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let clVol = isVolatileType(&session.types, clEx.ty)
+    let envVal = run emitLoad(&mut self.f, ptrKind, closureAddr, 0, ptrAlign, clVol)
+    let callPtr = run emitLoad(&mut self.f, ptrKind, closureAddr, self.ptrBytes, ptrAlign, clVol)
+
+    let fnTy = session.types.unqualified(cc.callFnTy)
+    let fnNode = session.types.node(fnTy)
+    let voidPtrTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) > usize.ZERO {
+      List<TypeId>.get(&fnNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    return run SsaLowerer.lowerCallWithAbi(
+      &mut self.*,
+      fnTy,
+      ex.ty,
+      false,
+      false,
+      b"",
+      callPtr,
+      true,
+      envVal,
+      voidPtrTy,
+      u32.toUsize(cc.argsStart),
+      u32.toUsize(cc.argCount),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
   /// Lowers a GNU statement expression `({ ... })` (`EXT-1`).
   effect fn lowerStmtExpr(
     self: &mut Self,
@@ -7888,6 +8217,9 @@ pub effect fn lowerFunctionBodyWith(
     lines: lines,
     hasX86Fma: hasX86Fma,
     linkFacts: run linkFactsOf(unitDecls),
+    activeLambdaIdx: u32.MAX,
+    envParamVal: none(),
+    parentLinkSym: run Bytes.copy(linkSymbol),
   }
   if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
     lowerer.f.setStrictFloat(true)
@@ -7950,4 +8282,913 @@ pub effect fn lowerFunctionBodyWith(
     localObjects: move lowerer.localObjects,
     localSlots: move localSlots,
   }
+}
+
+effect fn classifyCAbiReturn(types: &TypeArena, retTy: TypeId, target: &CTarget) -> Classification
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tObj = target.target()
+  let retShape = match run Layout.toAbiShape(types, retTy, target) {
+    Option.Some { value } => move value
+    Option.None => Shape.unit()
+  }
+  return match run CAbi.classify(&retShape, &tObj, true) {
+    Option.Some { value } => move value
+    Option.None => CAbi.Classification {
+      size: usize.ZERO, alignment: usize.ONE, extension: Extension.None,
+      passing: Passing.Ignore, pieces: List<Piece>.make(), grouped: false,
+      byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Unit, directRegisters: usize.ZERO,
+    }
+  }
+}
+
+effect fn classifyCAbiParam(types: &TypeArena, paramTy: TypeId, ptrBytes: u64, target: &CTarget) -> Classification
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let tObj = target.target()
+  let sh = match run Layout.toAbiShape(types, paramTy, target) {
+    Option.Some { value } => move value
+    Option.None => Shape.pointer(u64.toUsize(ptrBytes))
+  }
+  return match run CAbi.classify(&sh, &tObj, false) {
+    Option.Some { value } => move value
+    Option.None => CAbi.Classification {
+      size: u64.toUsize(ptrBytes), alignment: u64.toUsize(ptrBytes), extension: Extension.None,
+      passing: Passing.Direct, pieces: List<Piece>.make(), grouped: false,
+      byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Pointer, directRegisters: usize.ONE,
+    }
+  }
+}
+
+fn setFunctionReturnAbi(
+  f: &mut SsaFunction,
+  types: &TypeArena,
+  retTy: TypeId,
+  retCls: &Classification,
+  ptrBits: usize,
+  target: &CTarget,
+) -> () {
+  match retCls.passing {
+    Passing.Ignore | Passing.Indirect => { f.setResult(Kind.unit()) }
+    Passing.Direct => {
+      f.setResult(cTypeToSsaKind(types, retTy, target))
+      if retCls.directClass == RegisterClass.X87 {
+        f.setResultClass(AbiValueClass.X87)
+      }
+    }
+    Passing.Coerce => {
+      let ps = List<Piece>.asSlice(&retCls.pieces)
+      let k0 = if ps.length >= 1 { pieceToSsaKind(ps[0], ptrBits) } else { Kind.unit() }
+      let k1 = if ps.length >= 2 { pieceToSsaKind(ps[1], ptrBits) } else { Kind.unit() }
+      let k2 = if ps.length >= 3 { pieceToSsaKind(ps[2], ptrBits) } else { Kind.unit() }
+      let k3 = if ps.length >= 4 { pieceToSsaKind(ps[3], ptrBits) } else { Kind.unit() }
+      f.setResults4(k0, k1, k2, k3)
+      if ps.length >= 1 && ps[0].class == RegisterClass.X87 {
+        f.setResultClass(AbiValueClass.X87)
+      }
+    }
+  }
+  return ()
+}
+
+effect fn declareAbiParam(
+  f: &mut SsaFunction,
+  types: &TypeArena,
+  pTy: TypeId,
+  cls: &Classification,
+  ptrBits: usize,
+  target: &CTarget,
+  allParamSsaVals: &mut List<u64>,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if isX87LongDoubleCType(types, pTy, target) {
+    let aVal = run f.argument(Kind.integer(128))
+    f.setArgumentValueClass(aVal, AbiValueClass.X87)
+    run List<u64>.append(&mut allParamSsaVals.*, aVal)
+    return ()
+  }
+  match cls.passing {
+    Passing.Ignore => {}
+    Passing.Direct => {
+      let aVal = run f.argument(cTypeToSsaKind(types, pTy, target))
+      f.setArgumentAbi(
+        aVal,
+        ParameterAbi {
+          extension: toAbiExtension(cls.extension),
+          byvalSize: 0,
+          byvalAlignment: usize.ZERO,
+          sret: false,
+          groupRemaining: 0,
+          stackAlignment: usize.ZERO,
+        },
+      )
+      if types.isPointer(pTy) && types.topQuals(pTy).isRestrict() {
+        run f.setExclusive(aVal)
+      }
+      run List<u64>.append(&mut allParamSsaVals.*, aVal)
+    }
+    Passing.Coerce => {
+      let ps = List<Piece>.asSlice(&cls.pieces)
+      let mut k = usize.ZERO
+      while k < ps.length {
+        let aVal = run f.argument(pieceToSsaKind(ps[k], ptrBits))
+        let grpRem: u8 = if cls.grouped { usize.toU8(ps.length - k) } else { 0 }
+        f.setArgumentAbi(
+          aVal,
+          ParameterAbi {
+            extension: AbiExtension.None,
+            byvalSize: 0,
+            byvalAlignment: usize.ZERO,
+            sret: false,
+            groupRemaining: grpRem,
+            stackAlignment: if cls.grouped && k == usize.ZERO { cls.stackAlignment } else { usize.ZERO },
+          },
+        )
+        run List<u64>.append(&mut allParamSsaVals.*, aVal)
+        k = k + usize.ONE
+      }
+    }
+    Passing.Indirect => {
+      let pLay = run targetSizeAlign(types, pTy, target)
+      let pSz = pLay.size
+      let pAl = pLay.align
+      let aVal = run f.argument(Kind.address(ptrBits))
+      f.setArgumentAbi(
+        aVal,
+        ParameterAbi {
+          extension: AbiExtension.None,
+          byvalSize: if cls.byval { pSz } else { 0 },
+          byvalAlignment: if cls.byval { u64.toUsize(pAl) } else { usize.ZERO },
+          sret: false,
+          groupRemaining: 0,
+          stackAlignment: usize.ZERO,
+        },
+      )
+      run List<u64>.append(&mut allParamSsaVals.*, aVal)
+    }
+  }
+  return ()
+}
+
+effect fn copyAbiParamToSlot(
+  f: &mut SsaFunction,
+  types: &TypeArena,
+  pTy: TypeId,
+  cls: &Classification,
+  slot: u64,
+  allSsa: &[u64],
+  start: usize,
+  count: usize,
+  ptrBits: usize,
+  target: &CTarget,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if isX87LongDoubleCType(types, pTy, target) {
+    if count >= 1 {
+      run f.store(allSsa[start], slot, 0, 8)
+    }
+    return ()
+  }
+  match cls.passing {
+    Passing.Ignore => {}
+    Passing.Direct => {
+      if count >= 1 {
+        let al = (run targetSizeAlign(types, pTy, target)).align
+        let sAl = if al > 8 { 8 } else { u64.toUsize(al) }
+        run f.store(allSsa[start], slot, 0, sAl)
+      }
+    }
+    Passing.Coerce => {
+      let sz = (run targetSizeAlign(types, pTy, target)).size
+      let ps = List<Piece>.asSlice(&cls.pieces)
+      let ext = coercedExtent(sz, ps, ptrBits)
+      if ext > sz {
+        let staging = run f.slotOf(ext, 8)
+        run f.fill(staging, 0, ext)
+        let mut k = usize.ZERO
+        while k < count && k < ps.length {
+          run f.store(allSsa[start + k], staging, usize.toU64(ps[k].offset), usize.ONE)
+          k = k + usize.ONE
+        }
+        run f.copyBytes(slot, staging, sz)
+      } else {
+        let mut k = usize.ZERO
+        while k < count && k < ps.length {
+          run f.store(allSsa[start + k], slot, usize.toU64(ps[k].offset), usize.ONE)
+          k = k + usize.ONE
+        }
+      }
+    }
+    Passing.Indirect => {
+      if count >= 1 {
+        let sz = (run targetSizeAlign(types, pTy, target)).size
+        run f.copyBytes(slot, allSsa[start], sz)
+      }
+    }
+  }
+  return ()
+}
+
+fn stmtExprTailType(nodeId: u32, body: &TypedBody, fallbackTy: TypeId) -> TypeId {
+  let mut cur = nodeId
+  let mut depth = usize.ZERO
+  while cur != u32.MAX && depth < 64 {
+    let nd = body.typed.getStmtExprNode(cur)
+    match nd.kind {
+      StmtExprNodeKind.Expr => {
+        if nd.exprId != NO_EXPR {
+          return body.typed.getExpr(nd.exprId).ty
+        }
+        return fallbackTy
+      }
+      StmtExprNodeKind.Block => {
+        if nd.childrenLen == 0 {
+          return fallbackTy
+        }
+        let children = List<u32>.asSlice(&body.typed.stmtExprChildren)
+        let lastIdx = u32.toUsize(nd.childrenStart) + u32.toUsize(nd.childrenLen) - usize.ONE
+        if lastIdx >= children.length {
+          return fallbackTy
+        }
+        cur = children[lastIdx]
+      }
+      _ => { return fallbackTy }
+    }
+    depth = depth + usize.ONE
+  }
+  return fallbackTy
+}
+
+effect fn lowerLambdaBody(
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  lam: &LambdaRecord,
+  isDirect: bool,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ptrBytes = u32.toU64(target.pointerLayout().size)
+  let ptrBits = u32.toUsize(target.pointerLayout().size) * 8
+  let tObj = target.target()
+
+  let mut f = run SsaFunction.make(fnSymbol, ptrBits)
+  f.inboundsIndex = true
+  if lines && lam.span.line != 0 && lam.span.chunkInstance != Loc.NO_INSTANCE {
+    let file = u64.shiftLeft(u32.toU64(lam.span.chunkInstance) + 1, 48)
+    f.locate(u64.bitOr(file, u64.bitOr(u64.shiftLeft(u32.toU64(lam.span.line), 24), u32.toU64(lam.span.col))))
+  }
+
+  let fnTy = session.types.unqualified(if isDirect { lam.logicalFnTy } else { lam.callFnTy })
+  let fnNode = session.types.node(fnTy)
+  let isVariadic = fnNode.kind == TypeKind.Function && fnNode.isVariadic
+
+  let retCls = run classifyCAbiReturn(&session.types, lam.retTy, target)
+  f.setCallingConvention(CallingConvention.C, isVariadic, toAbiExtension(retCls.extension))
+  markFunctionAttributes(&mut f, false, false)
+  setFunctionReturnAbi(&mut f, &session.types, lam.retTy, &retCls, ptrBits, target)
+
+  let lpSlice = List<LambdaParam>.asSlice(&lam.params)
+  let mut paramClasses = List<Classification>.make()
+  if !isDirect {
+    let envSh = Shape.pointer(u64.toUsize(ptrBytes))
+    let envCls = match run CAbi.classify(&envSh, &tObj, false) {
+      Option.Some { value } => move value
+      Option.None => CAbi.Classification {
+        size: u64.toUsize(ptrBytes), alignment: u64.toUsize(ptrBytes), extension: Extension.None,
+        passing: Passing.Direct, pieces: List<Piece>.make(), grouped: false,
+        byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Pointer, directRegisters: usize.ONE,
+      }
+    }
+    run List<Classification>.append(&mut paramClasses, move envCls)
+  }
+  let mut pi = usize.ZERO
+  while pi < lpSlice.length {
+    let cls = run classifyCAbiParam(&session.types, lpSlice[pi].ty, ptrBytes, target)
+    run List<Classification>.append(&mut paramClasses, move cls)
+    pi = pi + usize.ONE
+  }
+  CAbi.assignArguments(&mut paramClasses, &retCls, &tObj)
+
+  let mut sretPtr = none()
+  if retCls.passing == Passing.Indirect {
+    sretPtr = run f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+        extension: AbiExtension.None,
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: true,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+    f.setReturnAddress(sretPtr)
+  }
+
+  let mut envParamVal = none()
+  if !isDirect {
+    let envCls = &List<Classification>.asSlice(&paramClasses)[0]
+    envParamVal = run f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      envParamVal,
+      ParameterAbi {
+        extension: toAbiExtension(envCls.extension),
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: false,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+  }
+
+  let mut paramArgStart = List<usize>.make()
+  let mut paramArgCount = List<usize>.make()
+  let mut allParamSsaVals = List<u64>.make()
+  pi = usize.ZERO
+  while pi < lpSlice.length {
+    let clsIdx = if isDirect { pi } else { pi + usize.ONE }
+    let cls = &List<Classification>.asSlice(&paramClasses)[clsIdx]
+    let start = List<u64>.length(&allParamSsaVals)
+    run declareAbiParam(&mut f, &session.types, lpSlice[pi].ty, cls, ptrBits, target, &mut allParamSsaVals)
+    run List<usize>.append(&mut paramArgStart, start)
+    run List<usize>.append(&mut paramArgCount, List<u64>.length(&allParamSsaVals) - start)
+    pi = pi + usize.ONE
+  }
+
+  let entryBlk = run f.newBlock()
+  f.startBlock(entryBlk)
+
+  // Preserve access to static locals of the enclosing top-level function if referenced.
+  let ldSlice = List<LocalDecl>.asSlice(&body.localDecls)
+  let slSlice = List<StaticLocalRecord>.asSlice(&body.staticLocals)
+  let mut localAddrs = List<u64>.make()
+  let mut vlaByteSizes = List<u64>.make()
+  let mut li = usize.ZERO
+  while li < ldSlice.length {
+    let ld = ldSlice[li]
+    run List<u64>.append(&mut vlaByteSizes, none())
+    if ld.isStaticLocal && ld.staticLocalIdx != NO_DECL {
+      let sl = &slSlice[u32.toUsize(ld.staticLocalIdx)]
+      let addr = run f.definedSymbolAddress(Bytes.asSlice(&sl.linkSymbol), 0, sl.isThreadLocal)
+      run List<u64>.append(&mut localAddrs, addr)
+    } else {
+      run List<u64>.append(&mut localAddrs, none())
+    }
+    li = li + usize.ONE
+  }
+
+  let mut stmtExprLocalIds = List<u32>.make()
+  let mut stmtExprLocalAddrs = List<u64>.make()
+  let allSsa = List<u64>.asSlice(&allParamSsaVals)
+  pi = usize.ZERO
+  while pi < lpSlice.length {
+    let pTy = lpSlice[pi].ty
+    let pLay = run targetSizeAlign(&session.types, pTy, target)
+    let slot = run f.slotOf(pLay.size, pLay.align)
+    let clsIdx = if isDirect { pi } else { pi + usize.ONE }
+    let cls = &List<Classification>.asSlice(&paramClasses)[clsIdx]
+    let start = List<usize>.get(&paramArgStart, pi)
+    let count = List<usize>.get(&paramArgCount, pi)
+    run copyAbiParamToSlot(&mut f, &session.types, pTy, cls, slot, allSsa, start, count, ptrBits, target)
+    run List<u32>.append(&mut stmtExprLocalIds, lpSlice[pi].declId)
+    run List<u64>.append(&mut stmtExprLocalAddrs, slot)
+    pi = pi + usize.ONE
+  }
+  drop allSsa
+
+  let mut lowerer = SsaLowerer {
+    f: move f,
+    localAddrs: move localAddrs,
+    vlaByteSizes: move vlaByteSizes,
+    labelBlocks: List<usize>.make(),
+    breakTargets: List<usize>.make(),
+    continueTargets: List<usize>.make(),
+    retClass: move retCls,
+    sretPtr: sretPtr,
+    localObjects: List<CDataObject>.make(),
+    target: target.*,
+    mode: mode,
+    ptrBytes: ptrBytes,
+    ptrBits: ptrBits,
+    funcName: body.funcName,
+    returnTy: lam.retTy,
+    isMain: false,
+    cxLimitedRange: body.entryStdc.cxLimitedRange == StdcSwitch.On,
+    analyzable: session.features.analyzable,
+    funcNameSym: Bytes.make(),
+    stmtExprLocalIds: move stmtExprLocalIds,
+    stmtExprLocalAddrs: move stmtExprLocalAddrs,
+    useRealIndirectBr: false,
+    indirectDests: List<usize>.make(),
+    dispatchBlock: usize.MAX,
+    lines: lines,
+    hasX86Fma: hasX86Fma,
+    linkFacts: run linkFactsOf(unitDecls),
+    activeLambdaIdx: lam.idx,
+    envParamVal: envParamVal,
+    parentLinkSym: run Bytes.copy(parentLinkSym),
+  }
+  if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
+    lowerer.f.setStrictFloat(true)
+  }
+
+  let retIsVoid = session.types.isVoid(lam.retTy)
+  if lam.hasBlockBody {
+    let tailVal = run SsaLowerer.lowerStmtExprNode(
+      &mut lowerer,
+      lam.bodyStmtNode,
+      !retIsVoid,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+    if lowerer.f.isOpen() {
+      if retIsVoid {
+        run lowerer.f.ret(none())
+      } else {
+        let tailTy = stmtExprTailType(lam.bodyStmtNode, body, lam.retTy)
+        run SsaLowerer.emitReturn(&mut lowerer, tailVal, tailTy, &session.types)
+      }
+    }
+  } else {
+    let exprVal = run SsaLowerer.lowerExpr(&mut lowerer, lam.bodyExprId, body, unitDecls, session, embedPool, idents)
+    if lowerer.f.isOpen() {
+      if retIsVoid {
+        run lowerer.f.ret(none())
+      } else {
+        let exprTy = if lam.bodyExprId != NO_EXPR { body.typed.getExpr(lam.bodyExprId).ty } else { lam.retTy }
+        run SsaLowerer.emitReturn(&mut lowerer, exprVal, exprTy, &session.types)
+      }
+    }
+  }
+
+  run lowerer.f.finish()
+  return LoweredBodySsa {
+    function: move lowerer.f,
+    localObjects: move lowerer.localObjects,
+    localSlots: List<usize>.make(),
+  }
+}
+
+effect fn lowerFnThunk(
+  thunkSym: &[u8],
+  targetSym: &[u8],
+  th: FnThunkRecord,
+  target: &CTarget,
+  session: &DeclSession,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ptrBytes = u32.toU64(target.pointerLayout().size)
+  let ptrBits = u32.toUsize(target.pointerLayout().size) * 8
+  let tObj = target.target()
+
+  let logicalFnTy = session.types.unqualified(th.logicalFnTy)
+  let fnNode = session.types.node(logicalFnTy)
+  let retTy = if fnNode.kind == TypeKind.Function { fnNode.inner } else { session.types.voidType() }
+  let isVariadic = fnNode.kind == TypeKind.Function && fnNode.isVariadic
+  let paramCount = if fnNode.kind == TypeKind.Function { List<TypeId>.length(&fnNode.params) } else { usize.ZERO }
+
+  let mut f = run SsaFunction.make(thunkSym, ptrBits)
+  f.inboundsIndex = true
+
+  let retCls = run classifyCAbiReturn(&session.types, retTy, target)
+  f.setCallingConvention(CallingConvention.C, isVariadic, toAbiExtension(retCls.extension))
+  markFunctionAttributes(&mut f, false, false)
+  setFunctionReturnAbi(&mut f, &session.types, retTy, &retCls, ptrBits, target)
+
+  let mut inClasses = List<Classification>.make()
+  let mut outClasses = List<Classification>.make()
+  let envSh = Shape.pointer(u64.toUsize(ptrBytes))
+  let envCls = match run CAbi.classify(&envSh, &tObj, false) {
+    Option.Some { value } => move value
+    Option.None => CAbi.Classification {
+      size: u64.toUsize(ptrBytes), alignment: u64.toUsize(ptrBytes), extension: Extension.None,
+      passing: Passing.Direct, pieces: List<Piece>.make(), grouped: false,
+      byval: false, stackAlignment: usize.ZERO, directClass: RegisterClass.Pointer, directRegisters: usize.ONE,
+    }
+  }
+  run List<Classification>.append(&mut inClasses, move envCls)
+
+  let mut pi = usize.ZERO
+  while pi < paramCount {
+    let pTy = List<TypeId>.get(&fnNode.params, pi)
+    let clsIn = run classifyCAbiParam(&session.types, pTy, ptrBytes, target)
+    let clsOut = run classifyCAbiParam(&session.types, pTy, ptrBytes, target)
+    run List<Classification>.append(&mut inClasses, move clsIn)
+    run List<Classification>.append(&mut outClasses, move clsOut)
+    pi = pi + usize.ONE
+  }
+  CAbi.assignArguments(&mut inClasses, &retCls, &tObj)
+  CAbi.assignArguments(&mut outClasses, &retCls, &tObj)
+
+  let mut sretPtr = none()
+  if retCls.passing == Passing.Indirect {
+    sretPtr = run f.argument(Kind.address(ptrBits))
+    f.setArgumentAbi(
+      sretPtr,
+      ParameterAbi {
+        extension: AbiExtension.None,
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: true,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+    f.setReturnAddress(sretPtr)
+  }
+
+  let envClsRef = &List<Classification>.asSlice(&inClasses)[0]
+  let envArg = run f.argument(Kind.address(ptrBits))
+  f.setArgumentAbi(
+    envArg,
+    ParameterAbi {
+      extension: toAbiExtension(envClsRef.extension),
+      byvalSize: 0,
+      byvalAlignment: usize.ZERO,
+      sret: false,
+      groupRemaining: 0,
+      stackAlignment: usize.ZERO,
+    },
+  )
+
+  let mut paramArgStart = List<usize>.make()
+  let mut paramArgCount = List<usize>.make()
+  let mut allParamSsaVals = List<u64>.make()
+  pi = usize.ZERO
+  while pi < paramCount {
+    let pTy = List<TypeId>.get(&fnNode.params, pi)
+    let cls = &List<Classification>.asSlice(&inClasses)[pi + usize.ONE]
+    let start = List<u64>.length(&allParamSsaVals)
+    run declareAbiParam(&mut f, &session.types, pTy, cls, ptrBits, target, &mut allParamSsaVals)
+    run List<usize>.append(&mut paramArgStart, start)
+    run List<usize>.append(&mut paramArgCount, List<u64>.length(&allParamSsaVals) - start)
+    pi = pi + usize.ONE
+  }
+
+  let entryBlk = run f.newBlock()
+  f.startBlock(entryBlk)
+
+  let allSsa = List<u64>.asSlice(&allParamSsaVals)
+  let mut paramSlots = List<u64>.make()
+  pi = usize.ZERO
+  while pi < paramCount {
+    let pTy = List<TypeId>.get(&fnNode.params, pi)
+    let pLay = run targetSizeAlign(&session.types, pTy, target)
+    let slot = run f.slotOf(pLay.size, pLay.align)
+    let cls = &List<Classification>.asSlice(&inClasses)[pi + usize.ONE]
+    let start = List<usize>.get(&paramArgStart, pi)
+    let count = List<usize>.get(&paramArgCount, pi)
+    run copyAbiParamToSlot(&mut f, &session.types, pTy, cls, slot, allSsa, start, count, ptrBits, target)
+    run List<u64>.append(&mut paramSlots, slot)
+    pi = pi + usize.ONE
+  }
+  drop allSsa
+
+  // Marshal outgoing target call arguments!
+  let mut fixedSsaArgs = List<u64>.make()
+  let mut paramAbis = List<ParameterAbi>.make()
+  let mut paramValueClasses = List<AbiValueClass>.make()
+
+  let mut callSretSlot = none()
+  if retCls.passing == Passing.Indirect {
+    let rLay = run targetSizeAlign(&session.types, retTy, target)
+    callSretSlot = run f.slotOf(rLay.size, rLay.align)
+    run List<u64>.append(&mut fixedSsaArgs, callSretSlot)
+    run List<ParameterAbi>.append(
+      &mut paramAbis,
+      ParameterAbi {
+        extension: AbiExtension.None,
+        byvalSize: 0,
+        byvalAlignment: usize.ZERO,
+        sret: true,
+        groupRemaining: 0,
+        stackAlignment: usize.ZERO,
+      },
+    )
+    run List<AbiValueClass>.append(&mut paramValueClasses, AbiValueClass.Default)
+  }
+
+  pi = usize.ZERO
+  while pi < paramCount {
+    let pTy = List<TypeId>.get(&fnNode.params, pi)
+    let pSlot = List<u64>.get(&paramSlots, pi)
+    let cls = &List<Classification>.asSlice(&outClasses)[pi]
+    if isX87LongDoubleCType(&session.types, pTy, target) {
+      let xVal = run f.load(Kind.integer(128), pSlot, 0, 8)
+      run List<u64>.append(&mut fixedSsaArgs, xVal)
+      run List<ParameterAbi>.append(
+        &mut paramAbis,
+        ParameterAbi {
+          extension: AbiExtension.None,
+          byvalSize: 0,
+          byvalAlignment: usize.ZERO,
+          sret: false,
+          groupRemaining: 0,
+          stackAlignment: usize.ZERO,
+        },
+      )
+      run List<AbiValueClass>.append(&mut paramValueClasses, AbiValueClass.X87)
+      pi = pi + usize.ONE
+      continue
+    }
+    match cls.passing {
+      Passing.Ignore => {}
+      Passing.Direct => {
+        let pLay = run targetSizeAlign(&session.types, pTy, target)
+        let sAl = if pLay.align > 8 { 8 } else { u64.toUsize(pLay.align) }
+        let pKind = cTypeToSsaKind(&session.types, pTy, target)
+        let pVal = run f.load(pKind, pSlot, 0, sAl)
+        run List<u64>.append(&mut fixedSsaArgs, pVal)
+        run List<ParameterAbi>.append(
+          &mut paramAbis,
+          ParameterAbi {
+            extension: toAbiExtension(cls.extension),
+            byvalSize: 0,
+            byvalAlignment: usize.ZERO,
+            sret: false,
+            groupRemaining: 0,
+            stackAlignment: usize.ZERO,
+          },
+        )
+        run List<AbiValueClass>.append(&mut paramValueClasses, AbiValueClass.Default)
+      }
+      Passing.Coerce => {
+        let pLay = run targetSizeAlign(&session.types, pTy, target)
+        let pieces = List<Piece>.asSlice(&cls.pieces)
+        let ext = coercedExtent(pLay.size, pieces, ptrBits)
+        let mut srcAddr = pSlot
+        if ext > pLay.size {
+          let staging = run f.slotOf(ext, maxU64(pLay.align, 8))
+          run f.fill(staging, 0, ext)
+          run f.copyBytes(staging, pSlot, pLay.size)
+          srcAddr = staging
+        }
+        let mut ki = usize.ZERO
+        while ki < pieces.length {
+          let p = pieces[ki]
+          let pk = pieceToSsaKind(p, ptrBits)
+          let pVal = run f.load(pk, srcAddr, usize.toU64(p.offset), usize.ONE)
+          run List<u64>.append(&mut fixedSsaArgs, pVal)
+          let grpRem: u8 = if cls.grouped { usize.toU8(pieces.length - ki) } else { 0 }
+          run List<ParameterAbi>.append(
+            &mut paramAbis,
+            ParameterAbi {
+              extension: AbiExtension.None,
+              byvalSize: 0,
+              byvalAlignment: usize.ZERO,
+              sret: false,
+              groupRemaining: grpRem,
+              stackAlignment: if cls.grouped && ki == usize.ZERO { cls.stackAlignment } else { usize.ZERO },
+            },
+          )
+          run List<AbiValueClass>.append(
+            &mut paramValueClasses,
+            if p.class == RegisterClass.X87 { AbiValueClass.X87 } else { AbiValueClass.Default },
+          )
+          ki = ki + usize.ONE
+        }
+      }
+      Passing.Indirect => {
+        let pLay = run targetSizeAlign(&session.types, pTy, target)
+        let copySlot = run f.slotOf(pLay.size, pLay.align)
+        run f.copyBytes(copySlot, pSlot, pLay.size)
+        run List<u64>.append(&mut fixedSsaArgs, copySlot)
+        run List<ParameterAbi>.append(
+          &mut paramAbis,
+          ParameterAbi {
+            extension: AbiExtension.None,
+            byvalSize: if cls.byval { pLay.size } else { 0 },
+            byvalAlignment: if cls.byval { u64.toUsize(pLay.align) } else { usize.ZERO },
+            sret: false,
+            groupRemaining: 0,
+            stackAlignment: usize.ZERO,
+          },
+        )
+        run List<AbiValueClass>.append(&mut paramValueClasses, AbiValueClass.Default)
+      }
+    }
+    pi = pi + usize.ONE
+  }
+
+  let mut r1 = Kind.unit()
+  let mut r2 = Kind.unit()
+  let mut r3 = Kind.unit()
+  let mut r4 = Kind.unit()
+  let mut retValueClass = AbiValueClass.Default
+  match retCls.passing {
+    Passing.Direct => {
+      r1 = cTypeToSsaKind(&session.types, retTy, target)
+      if retCls.directClass == RegisterClass.X87 {
+        retValueClass = AbiValueClass.X87
+      }
+    }
+    Passing.Coerce => {
+      let ps = List<Piece>.asSlice(&retCls.pieces)
+      if ps.length >= 1 {
+        r1 = pieceToSsaKind(ps[0], ptrBits)
+        if ps[0].class == RegisterClass.X87 { retValueClass = AbiValueClass.X87 }
+      }
+      if ps.length >= 2 { r2 = pieceToSsaKind(ps[1], ptrBits) }
+      if ps.length >= 3 { r3 = pieceToSsaKind(ps[2], ptrBits) }
+      if ps.length >= 4 { r4 = pieceToSsaKind(ps[3], ptrBits) }
+    }
+    Passing.Indirect | Passing.Ignore => {}
+  }
+
+  let abiIdx = run f.addCallAbiWithClasses(
+    CallingConvention.C,
+    toAbiExtension(retCls.extension),
+    retValueClass,
+    List<ParameterAbi>.asSlice(&paramAbis),
+    List<AbiValueClass>.asSlice(&paramValueClasses),
+  )
+
+  let noTail: [u64; 0] = []
+  let firstRes = if th.isDirectFn {
+    if isVariadic {
+      run f.callVariadicWithAbi4(targetSym, List<u64>.asSlice(&fixedSsaArgs), &noTail, r1, r2, r3, r4, abiIdx)
+    } else {
+      run f.callWithAbi4(targetSym, List<u64>.asSlice(&fixedSsaArgs), r1, r2, r3, r4, abiIdx)
+    }
+  } else {
+    run emitCallIndirect(
+      &mut f,
+      envArg,
+      List<u64>.asSlice(&fixedSsaArgs),
+      if isVariadic { List<u64>.length(&fixedSsaArgs) } else { usize.MAX },
+      r1, r2, r3, r4, abiIdx,
+    )
+  }
+
+  match retCls.passing {
+    Passing.Ignore => {
+      run f.ret(none())
+    }
+    Passing.Indirect => {
+      let rLay = run targetSizeAlign(&session.types, retTy, target)
+      if sretPtr != none() && callSretSlot != none() && rLay.size > 0 {
+        run f.copyBytes(sretPtr, callSretSlot, rLay.size)
+      }
+      run f.ret(none())
+    }
+    Passing.Direct => {
+      run f.ret(firstRes)
+    }
+    Passing.Coerce => {
+      let ps = List<Piece>.asSlice(&retCls.pieces)
+      if ps.length == 0 {
+        run f.ret(none())
+      } else if ps.length == 1 {
+        run f.ret(firstRes)
+      } else if ps.length == 2 {
+        run f.retPair(firstRes, firstRes + 1)
+      } else {
+        let v2 = if ps.length >= 3 { firstRes + 2 } else { none() }
+        let v3 = if ps.length >= 4 { firstRes + 3 } else { none() }
+        run f.retValues(firstRes, firstRes + 1, v2, v3)
+      }
+    }
+  }
+
+  run f.finish()
+  return LoweredBodySsa {
+    function: move f,
+    localObjects: List<CDataObject>.make(),
+    localSlots: List<usize>.make(),
+  }
+}
+
+fn containsBytes(list: &[Bytes], target: &[u8]) -> bool {
+  let mut i = usize.ZERO
+  while i < list.length {
+    if sameBytesSsa(Bytes.asSlice(&list[i]), target) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// Lowers all synthetic lambda bodies (`__vel_lambda__*`, `__vel_lambda_dir__*`) and deduplicated
+/// function-to-closure thunks (`__vel_fn_thunk__*`, `__vel_fp_thunk__*`) belonging to `body` (`S9`).
+pub effect fn lowerLambdaFunctions(
+  parentLinkSymbol: &[u8],
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+  seenThunkSyms: &mut List<Bytes>,
+) -> List<LoweredBodySsa>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = List<LoweredBodySsa>.make()
+
+  let lams = List<LambdaRecord>.asSlice(&body.typed.lambdas)
+  let mut li = usize.ZERO
+  while li < lams.length {
+    let lam = &lams[li]
+    let callSym = run Closures.mangleLambdaSymbol(parentLinkSymbol, lam.idx, false)
+    let loweredCall = run lowerLambdaBody(
+      Bytes.asSlice(&callSym),
+      parentLinkSymbol,
+      lam,
+      false,
+      body,
+      unitDecls,
+      mode,
+      target,
+      session,
+      embedPool,
+      idents,
+      lines,
+      hasX86Fma,
+    )
+    run List<LoweredBodySsa>.append(&mut out, move loweredCall)
+
+    if lam.needsDirectFn {
+      let dirSym = run Closures.mangleLambdaSymbol(parentLinkSymbol, lam.idx, true)
+      let loweredDir = run lowerLambdaBody(
+        Bytes.asSlice(&dirSym),
+        parentLinkSymbol,
+        lam,
+        true,
+        body,
+        unitDecls,
+        mode,
+        target,
+        session,
+        embedPool,
+        idents,
+        lines,
+        hasX86Fma,
+      )
+      run List<LoweredBodySsa>.append(&mut out, move loweredDir)
+    }
+    li = li + usize.ONE
+  }
+
+  let thunks = List<FnThunkRecord>.asSlice(&body.typed.fnThunks)
+  if thunks.length > usize.ZERO {
+    let facts = run linkFactsOf(unitDecls)
+    let factSlice = List<LinkFact>.asSlice(&facts)
+    let mut ti = usize.ZERO
+    while ti < thunks.length {
+      let th = thunks[ti]
+      let targetSym = if th.isDirectFn {
+        run resolveDeclLinkSymbol(
+          th.fnDeclId,
+          th.fnSymIdent,
+          unitDecls,
+          factSlice,
+          session,
+          idents,
+          target,
+        )
+      } else {
+        Bytes.make()
+      }
+      let thunkSym = if th.isDirectFn {
+        run Closures.mangleFnThunkSymbol(Bytes.asSlice(&targetSym))
+      } else {
+        run Closures.mangleFpThunkSymbol(th.logicalFnTy, &session.types)
+      }
+      let thunkSlice = Bytes.asSlice(&thunkSym)
+      if !containsBytes(List<Bytes>.asSlice(&seenThunkSyms.*), thunkSlice) {
+        run List<Bytes>.append(&mut seenThunkSyms.*, run Bytes.copy(thunkSlice))
+        let loweredThunk = run lowerFnThunk(
+          thunkSlice,
+          Bytes.asSlice(&targetSym),
+          th,
+          target,
+          session,
+        )
+        run List<LoweredBodySsa>.append(&mut out, move loweredThunk)
+      }
+      ti = ti + usize.ONE
+    }
+  }
+
+  return move out
 }
