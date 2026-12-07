@@ -1164,12 +1164,13 @@ fn positionIn(function: &SsaFunction, block: usize, instruction: usize) -> usize
 
 // Forwarding.
 
-// What memory holds at a place: `size` bytes of `kind`, the value `value`.
+// What memory holds at a place: `size` bytes of `kind`, the value `value`, recorded at loop depth `depth`.
 struct Held {
   place: Place,
   size: u64,
   kind: Kind,
   value: u64,
+  depth: usize,
   alive: bool,
 }
 
@@ -1179,14 +1180,15 @@ impl Copy for Held {}
 fn window() -> usize { return 128 }
 
 // What an earlier load read through an address whose place is not known: the address value,
-// the load's offset and kind, the value it read, what is known of its place, and whether no
-// write since may have changed it.
+// the load's offset and kind, the value it read, what is known of its place, the loop depth where
+// it was recorded, and whether no write since may have changed it.
 struct Read {
   address: u64,
   offset: u64,
   kind: Kind,
   value: u64,
   place: Place,
+  depth: usize,
   alive: bool,
 }
 
@@ -1227,6 +1229,11 @@ struct Forwarding {
   // Lazily memoized `placeOf(function, value, 0)` per SSA value id for this pass.
   placeKnown: List<bool>,
   places: List<Place>,
+  // Natural loop nesting depth per block (empty when the function has no natural loops).
+  loopDepth: List<usize>,
+  // Deepest natural loop nesting depth of any `Load` or `CopyBytes` read of each private slot
+  // (empty when `loopDepth` is empty or the function has no slots).
+  slotMaxReadDepth: List<usize>,
   bits: usize,
   changed: bool,
 }
@@ -1273,6 +1280,94 @@ fn cachedPlaceOf(state: &mut Forwarding, function: &SsaFunction, address: u64, o
   return placeOf(function, address, offset)
 }
 
+// Computes natural loop nesting depth per block; returns an empty list when the function has no
+// natural loops so acyclic functions incur zero extra allocations.
+effect fn computeLoopDepths(blockCount: usize, graph: &SsaGraph) -> List<usize> ! OutOfMemoryError ? &mut Allocator {
+  if !graph.hasBackEdge() || blockCount == usize.ZERO { return List<usize>.make() }
+  let mut depths = run List<usize>.makeWithCapacity(blockCount)
+  run List<usize>.appendRepeated(&mut depths, usize.ZERO, blockCount)
+  let mut stamp = run List<usize>.makeWithCapacity(blockCount)
+  run List<usize>.appendRepeated(&mut stamp, usize.ZERO, blockCount)
+  let mut stack = List<usize>.make()
+  let mut curStamp = usize.ZERO
+  let rpo = graph.reversePostorder()
+  let mut ri = usize.ZERO
+  while ri < rpo.length {
+    let header = rpo[ri]
+    ri = ri + usize.ONE
+    let preds = graph.predecessorsOf(header)
+    List<usize>.truncate(&mut stack, usize.ZERO)
+    let mut hasBack = false
+    let mut pi = usize.ZERO
+    while pi < preds.length {
+      let pred = preds[pi]
+      pi = pi + usize.ONE
+      if graph.reaches(pred) && graph.dominates(header, pred) {
+        if !hasBack {
+          hasBack = true
+          curStamp = curStamp + usize.ONE
+          List<usize>.set(&mut stamp, header, curStamp)
+          let nextDepth = List<usize>.get(&depths, header) + usize.ONE
+          List<usize>.set(&mut depths, header, nextDepth)
+        }
+        if List<usize>.get(&stamp, pred) != curStamp {
+          List<usize>.set(&mut stamp, pred, curStamp)
+          let nextDepth = List<usize>.get(&depths, pred) + usize.ONE
+          List<usize>.set(&mut depths, pred, nextDepth)
+          run List<usize>.append(&mut stack, pred)
+        }
+      }
+    }
+    while let Option<usize>.Some {value: cur} = List<usize>.pop(&mut stack) {
+      let curPreds = graph.predecessorsOf(cur)
+      let mut cp = usize.ZERO
+      while cp < curPreds.length {
+        let pred = curPreds[cp]
+        cp = cp + usize.ONE
+        if graph.reaches(pred) && List<usize>.get(&stamp, pred) != curStamp {
+          List<usize>.set(&mut stamp, pred, curStamp)
+          let nextDepth = List<usize>.get(&depths, pred) + usize.ONE
+          List<usize>.set(&mut depths, pred, nextDepth)
+          run List<usize>.append(&mut stack, pred)
+        }
+      }
+    }
+  }
+  if curStamp == usize.ZERO { return List<usize>.make() }
+  return move depths
+}
+
+fn loopDepthOf(state: &Forwarding, block: usize) -> usize {
+  let depths = List<usize>.asSlice(&state.loopDepth)
+  if block < depths.length { return depths[block] }
+  return usize.ZERO
+}
+
+// Whether forwarding a value recorded at loop depth `entryDepth` into a load at loop depth
+// `loadDepth` should be skipped. Crossing out of a deeper loop with a non-constant value keeps
+// that value live across the loop exit (inflating loop register pressure and blocking in-loop
+// RMW) without enabling dead-store removal whenever the address is non-slot, escaped, or still
+// read inside a loop deeper than `loadDepth`.
+fn skipCrossLoopForward(
+  state: &Forwarding,
+  function: &SsaFunction,
+  place: Place,
+  value: u64,
+  entryDepth: usize,
+  loadDepth: usize,
+) -> bool {
+  if entryDepth <= loadDepth { return false }
+  if function.isConstant(value) { return false }
+  if place.form == BaseForm.Slot {
+    let slot = u64.toUsize(place.base)
+    if slot < List<bool>.length(&state.escaped) && !List<bool>.get(&state.escaped, slot) {
+      let maxRead = if slot < List<usize>.length(&state.slotMaxReadDepth) { List<usize>.get(&state.slotMaxReadDepth, slot) } else { usize.ZERO }
+      return maxRead > loadDepth
+    }
+  }
+  return true
+}
+
 /// Forwards stored and loaded values to the loads that read them again, removes stores of the
 /// value a place holds, then removes stores into slots that do not escape that nothing reads;
 /// answers whether it changed anything.
@@ -1296,22 +1391,65 @@ pub effect fn forward(function: &mut SsaFunction, graph: &SsaGraph) -> bool ! Ou
   let bypassed = run bypassTemporaryCopies(&mut function.*, List<bool>.asSlice(&escaped))
   let promotedRo = run promoteReadOnlyCopies(&mut function.*, List<bool>.asSlice(&escaped))
   let valCount = function.valueCount()
+  let blocks = function.blockCount()
+  let loopDepth = run computeLoopDepths(blocks, graph)
   let emptyPlace = Place {form: BaseForm.Value, base: 0, offset: 0, known: false}
   let mut state = Forwarding {reads: List<Read>.make(), killedReads: List<usize>.make(), readFloor: usize.ZERO, held: List<Held>.make(), floor: usize.ZERO, killed: List<usize>.make(),
     snapshots: List<Snapshot>.make(), killedSnapshots: List<usize>.make(), endedSnapshots: List<usize>.make(), snapshotFloor: usize.ZERO,
     unmarkSlots: run List<bool>.makeWithCapacity(function.slotCount()), anyUnmark: false,
     substitution: List<u64>.make(), escaped: move escaped, captured: move captured,
     placeKnown: run List<bool>.makeWithCapacity(valCount), places: run List<Place>.makeWithCapacity(valCount),
+    loopDepth: move loopDepth, slotMaxReadDepth: List<usize>.make(),
     bits: function.addressBits, changed: coalesced || bypassed || promotedRo}
   run List<bool>.appendRepeated(&mut state.unmarkSlots, false, function.slotCount())
   run List<u64>.appendRepeated(&mut state.substitution, none(), valCount)
   run List<bool>.appendRepeated(&mut state.placeKnown, false, valCount)
   run List<Place>.appendRepeated(&mut state.places, emptyPlace, valCount)
+  let slotCount = function.slotCount()
+  if List<usize>.length(&state.loopDepth) > usize.ZERO && slotCount > usize.ZERO {
+    run List<usize>.appendRepeated(&mut state.slotMaxReadDepth, usize.ZERO, slotCount)
+    let rpo = graph.reversePostorder()
+    let mut ri = usize.ZERO
+    while ri < rpo.length {
+      let b = rpo[ri]
+      ri = ri + usize.ONE
+      let d = loopDepthOf(&state, b)
+      if d == usize.ZERO { continue }
+      let listed = List<usize>.asSlice(&function.block(b).instructions)
+      let mut ii = usize.ZERO
+      while ii < listed.length {
+        let id = listed[ii]
+        ii = ii + usize.ONE
+        let inst = function.instruction(id)
+        if inst.removed { continue }
+        match inst.operation {
+          Operation.Load {..} => {
+            let p = cachedPlaceOf(&mut state, &function.*, function.operandsOf(id)[usize.ZERO], 0)
+            if p.form == BaseForm.Slot {
+              let s = u64.toUsize(p.base)
+              if s < slotCount && !List<bool>.get(&state.escaped, s) && d > List<usize>.get(&state.slotMaxReadDepth, s) {
+                List<usize>.set(&mut state.slotMaxReadDepth, s, d)
+              }
+            }
+          }
+          Operation.CopyBytes {..} => {
+            let p = cachedPlaceOf(&mut state, &function.*, function.operandsOf(id)[usize.ONE], 0)
+            if p.form == BaseForm.Slot {
+              let s = u64.toUsize(p.base)
+              if s < slotCount && !List<bool>.get(&state.escaped, s) && d > List<usize>.get(&state.slotMaxReadDepth, s) {
+                List<usize>.set(&mut state.slotMaxReadDepth, s, d)
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
   // Entries: a block to enter, or `usize.MAX - mark` to leave the mark at that position.
   let mut marks = List<usize>.make()
   let mut walk = List<usize>.make()
   run List<usize>.append(&mut walk, usize.ZERO)
-  let blocks = function.blockCount()
   while let Option<usize>.Some {value: next} = List<usize>.pop(&mut walk) {
     if next > blocks {
       let mark = usize.MAX - next
@@ -1656,7 +1794,7 @@ impl Copy for WidenedPlan {}
 // `size` (`2`, `4`, or `8`) bytes of `[place.offset, place.offset + size)` with at most 2 dynamic
 // (non-constant) pieces, so tagged-union return-word packing (`store8(tag) + zero pads -> load32`)
 // assembles directly in SSA registers and drops the backing slot/frame without inflating live ranges.
-fn widenedHeldAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind) -> WidenedPlan {
+fn widenedHeldAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind, curDepth: usize) -> WidenedPlan {
   let missing = WidenedPlan {parts: [usize.MAX; 8], count: usize.ZERO, found: false}
   if !isPrivateSlotPlace(state, place) || !isScalarStorageKind(kind) { return missing }
   if size != 2 && size != 4 && size != 8 { return missing }
@@ -1682,7 +1820,9 @@ fn widenedHeldAt(state: &Forwarding, function: &SsaFunction, place: Place, size:
     if entry.kind.bits != 1 && usize.toU64(entry.kind.bits) != entry.size * 8 { continue }
     let entryMask = u64.shiftLeft(u64.shiftLeft(1, entry.size) - 1, rel)
     if u64.bitAnd(covered, entryMask) != 0 { continue }
-    if !function.isBits(resolved(state, entry.value)) {
+    let entryVal = resolved(state, entry.value)
+    if !function.isBits(entryVal) {
+      if skipCrossLoopForward(state, function, entry.place, entryVal, entry.depth, curDepth) { return missing }
       dynCount = dynCount + usize.ONE
       if dynCount > 2 { return missing }
     }
@@ -1715,7 +1855,7 @@ struct NarrowedValue {
 
 impl Copy for NarrowedValue {}
 
-fn narrowedValueAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind) -> NarrowedValue {
+fn narrowedValueAt(state: &Forwarding, function: &SsaFunction, place: Place, size: u64, kind: Kind, curDepth: usize) -> NarrowedValue {
   let missing = NarrowedValue {source: none(), sourceKind: Kind.unit(), shiftBits: 0, found: false}
   if !place.known || !isScalarStorageKind(kind) || kind.bits > 64 || usize.toU64(kind.bits) != size * 8 { return missing }
   let privateSlot = isPrivateSlotPlace(state, place)
@@ -1733,6 +1873,7 @@ fn narrowedValueAt(state: &Forwarding, function: &SsaFunction, place: Place, siz
       && entry.kind.bits > kind.bits && (entry.kind.isInteger() || privateSlot) {
       let value = resolved(state, entry.value)
       if !function.isBits(value) {
+        if skipCrossLoopForward(state, function, entry.place, value, entry.depth, curDepth) { return missing }
         return NarrowedValue {source: value, sourceKind: entry.kind, shiftBits: (place.offset - entry.place.offset) * 8, found: true}
       }
     }
@@ -4387,6 +4528,7 @@ fn privateSlotContains(function: &SsaFunction, escaped: &[bool], place: Place, s
 }
 
 effect fn forwardBlock(state: &mut Forwarding, function: &mut SsaFunction, block: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let curDepth = loopDepthOf(&state.*, block)
   let mut count = List<usize>.length(&function.block(block).instructions)
   let mut at = usize.ZERO
   while at < count {
@@ -4433,153 +4575,180 @@ effect fn forwardBlock(state: &mut Forwarding, function: &mut SsaFunction, block
             }
           }
         }
+        let mut forwarded = false
+        let mut blockedCrossLoop = false
         let earlier = heldAt(&state.*, place, size, found.kind)
         if earlier != usize.MAX {
-          List<u64>.set(&mut state.substitution, u64.toUsize(found.result), List<Held>.get(&state.held, earlier).value)
-          function.remove(instruction)
-          state.changed = true
-        } else {
+          let entry = List<Held>.get(&state.held, earlier)
+          let heldVal = resolved(&state.*, entry.value)
+          if skipCrossLoopForward(&state.*, &function.*, entry.place, heldVal, entry.depth, curDepth) {
+            blockedCrossLoop = true
+          } else {
+            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), entry.value)
+            function.remove(instruction)
+            state.changed = true
+            forwarded = true
+          }
+        }
+        if !forwarded && !blockedCrossLoop {
           let bitcastIdx = bitcastHeldAt(&state.*, place, size, found.kind)
           if bitcastIdx != usize.MAX {
             let entry = List<Held>.get(&state.held, bitcastIdx)
             let srcVal = resolved(&state.*, entry.value)
-            let mut added = usize.ZERO
-            let castVal = run emitScalarReinterpret(&mut function.*, block, at, srcVal, entry.kind, found.kind, found.place, &mut added)
+            if skipCrossLoopForward(&state.*, &function.*, entry.place, srcVal, entry.depth, curDepth) {
+              blockedCrossLoop = true
+            } else {
+              let mut added = usize.ZERO
+              let castVal = run emitScalarReinterpret(&mut function.*, block, at, srcVal, entry.kind, found.kind, found.place, &mut added)
+              while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
+              List<u64>.set(&mut state.substitution, u64.toUsize(found.result), castVal)
+              function.remove(instruction)
+              at = at + added
+              count = count + added
+              state.changed = true
+              forwarded = true
+            }
+          }
+        }
+        if !forwarded && !blockedCrossLoop {
+          let narrowed = narrowedAt(&state.*, &function.*, place, size, found.kind)
+          if narrowed.found {
+            // The bytes lie inside a wider constant a store put there, so the load cannot trap.
+            let constant = run function.constant(found.kind, narrowed.bits)
             while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
-            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), castVal)
+            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), constant)
+            function.remove(instruction)
+            state.changed = true
+            forwarded = true
+          }
+        }
+        if !forwarded && !blockedCrossLoop {
+          let dynNarrowed = narrowedValueAt(&state.*, &function.*, place, size, found.kind, curDepth)
+          if dynNarrowed.found {
+            let mut cur = dynNarrowed.source
+            let mut added = usize.ZERO
+            let srcIntKind = Kind.integer(dynNarrowed.sourceKind.bits)
+            if !dynNarrowed.sourceKind.isInteger() {
+              cur = run emitScalarReinterpret(&mut function.*, block, at, cur, dynNarrowed.sourceKind, srcIntKind, found.place, &mut added)
+            }
+            if dynNarrowed.shiftBits > 0 {
+              let shiftConst = run function.constant(srcIntKind, dynNarrowed.shiftBits)
+              cur = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.LShr}, srcIntKind, &[cur, shiftConst], found.place)
+              added = added + usize.ONE
+            }
+            let dstIntKind = Kind.integer(found.kind.bits)
+            let mut outVal = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.Trunc}, dstIntKind, &[cur], found.place)
+            added = added + usize.ONE
+            if !found.kind.isInteger() {
+              outVal = run emitScalarReinterpret(&mut function.*, block, at, outVal, dstIntKind, found.kind, found.place, &mut added)
+            }
+            while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
+            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), outVal)
             function.remove(instruction)
             at = at + added
             count = count + added
             state.changed = true
+            forwarded = true
+          }
+        }
+        if !forwarded && !blockedCrossLoop {
+          let widened = widenedHeldAt(&state.*, &function.*, place, size, found.kind, curDepth)
+          if widened.found {
+            let intKind = Kind.integer(found.kind.bits)
+            let mut added = usize.ZERO
+            let mut constBits: u64 = 0
+            let mut acc = none()
+            let mut pi = usize.ZERO
+            while pi < widened.count {
+              let entry = List<Held>.get(&state.held, widened.parts[pi])
+              let relBits = (entry.place.offset - place.offset) * 8
+              let pVal = resolved(&state.*, entry.value)
+              if function.isBits(pVal) {
+                let raw = masked(function.constantOf(pVal).low, entry.kind.bits)
+                constBits = u64.bitOr(constBits, u64.shiftLeft(raw, relBits))
+              } else {
+                let mut piece = pVal
+                if !entry.kind.isInteger() {
+                  let pIntKind = Kind.integer(entry.kind.bits)
+                  piece = run emitScalarReinterpret(&mut function.*, block, at, piece, entry.kind, pIntKind, found.place, &mut added)
+                }
+                if entry.kind.bits < found.kind.bits {
+                  piece = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.ZExt}, intKind, &[piece], found.place)
+                  added = added + usize.ONE
+                }
+                if relBits > 0 {
+                  let sh = run function.constant(intKind, relBits)
+                  piece = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Shl}, intKind, &[piece, sh], found.place)
+                  added = added + usize.ONE
+                }
+                if acc == none() {
+                  acc = piece
+                } else {
+                  acc = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Or}, intKind, &[acc, piece], found.place)
+                  added = added + usize.ONE
+                }
+              }
+              pi = pi + usize.ONE
+            }
+            let mut outVal = none()
+            if acc == none() {
+              if found.kind.isAddress() {
+                let ic = run function.constant(intKind, constBits)
+                outVal = run emitScalarReinterpret(&mut function.*, block, at, ic, intKind, found.kind, found.place, &mut added)
+              } else {
+                outVal = run function.constant(found.kind, constBits)
+              }
+            } else {
+              if constBits != 0 {
+                let cc = run function.constant(intKind, constBits)
+                acc = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Or}, intKind, &[acc, cc], found.place)
+                added = added + usize.ONE
+              }
+              if found.kind.isInteger() {
+                outVal = acc
+              } else {
+                outVal = run emitScalarReinterpret(&mut function.*, block, at, acc, intKind, found.kind, found.place, &mut added)
+              }
+            }
+            while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
+            List<u64>.set(&mut state.substitution, u64.toUsize(found.result), outVal)
+            function.remove(instruction)
+            at = at + added
+            count = count + added
+            state.changed = true
+            forwarded = true
+          }
+        }
+        if !forwarded {
+          if place.known {
+            if foldableOffset(&function.*, place, address, displacement, size) {
+              function.setOperand(instruction, usize.ZERO, place.base)
+              function.setOperation(instruction, Operation.Load {offset: place.offset, alignment: aligned, isVolatile: false})
+              state.changed = true
+            }
+            run List<Held>.append(&mut state.held, Held {place: place, size: size, kind: found.kind, value: found.result, depth: curDepth, alive: true})
           } else {
-            let narrowed = narrowedAt(&state.*, &function.*, place, size, found.kind)
-            if narrowed.found {
-              // The bytes lie inside a wider constant a store put there, so the load cannot trap.
-              let constant = run function.constant(found.kind, narrowed.bits)
-              while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
-              List<u64>.set(&mut state.substitution, u64.toUsize(found.result), constant)
+            // The same address value read again, with no write between that may alias it, reads
+            // the same bytes, wherever they are.
+            let address = resolved(&state.*, function.operandsOf(instruction)[usize.ZERO])
+            let reads = List<Read>.asSlice(&state.reads)
+            let mut earlierRead = none()
+            let mut read = reads.length
+            let mut seen = usize.ZERO
+            while read > state.readFloor && seen < window() && earlierRead == none() {
+              read = read - usize.ONE
+              seen = seen + usize.ONE
+              if reads[read].alive && reads[read].address == address && reads[read].offset == displacement && reads[read].kind.equals(found.kind) {
+                if reads[read].depth <= curDepth { earlierRead = reads[read].value }
+                break
+              }
+            }
+            if earlierRead != none() {
+              List<u64>.set(&mut state.substitution, u64.toUsize(found.result), earlierRead)
               function.remove(instruction)
               state.changed = true
             } else {
-              let dynNarrowed = narrowedValueAt(&state.*, &function.*, place, size, found.kind)
-              if dynNarrowed.found {
-                let mut cur = dynNarrowed.source
-                let mut added = usize.ZERO
-                let srcIntKind = Kind.integer(dynNarrowed.sourceKind.bits)
-                if !dynNarrowed.sourceKind.isInteger() {
-                  cur = run emitScalarReinterpret(&mut function.*, block, at, cur, dynNarrowed.sourceKind, srcIntKind, found.place, &mut added)
-                }
-                if dynNarrowed.shiftBits > 0 {
-                  let shiftConst = run function.constant(srcIntKind, dynNarrowed.shiftBits)
-                  cur = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.LShr}, srcIntKind, &[cur, shiftConst], found.place)
-                  added = added + usize.ONE
-                }
-                let dstIntKind = Kind.integer(found.kind.bits)
-                let mut outVal = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.Trunc}, dstIntKind, &[cur], found.place)
-                added = added + usize.ONE
-                if !found.kind.isInteger() {
-                  outVal = run emitScalarReinterpret(&mut function.*, block, at, outVal, dstIntKind, found.kind, found.place, &mut added)
-                }
-                while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
-                List<u64>.set(&mut state.substitution, u64.toUsize(found.result), outVal)
-                function.remove(instruction)
-                at = at + added
-                count = count + added
-                state.changed = true
-              } else {
-                let widened = widenedHeldAt(&state.*, &function.*, place, size, found.kind)
-                if widened.found {
-                  let intKind = Kind.integer(found.kind.bits)
-                  let mut added = usize.ZERO
-                  let mut constBits: u64 = 0
-                  let mut acc = none()
-                  let mut pi = usize.ZERO
-                  while pi < widened.count {
-                    let entry = List<Held>.get(&state.held, widened.parts[pi])
-                    let relBits = (entry.place.offset - place.offset) * 8
-                    let pVal = resolved(&state.*, entry.value)
-                    if function.isBits(pVal) {
-                      let raw = masked(function.constantOf(pVal).low, entry.kind.bits)
-                      constBits = u64.bitOr(constBits, u64.shiftLeft(raw, relBits))
-                    } else {
-                      let mut piece = pVal
-                      if !entry.kind.isInteger() {
-                        let pIntKind = Kind.integer(entry.kind.bits)
-                        piece = run emitScalarReinterpret(&mut function.*, block, at, piece, entry.kind, pIntKind, found.place, &mut added)
-                      }
-                      if entry.kind.bits < found.kind.bits {
-                        piece = run function.insertInstruction(block, at + added, Operation.Cast {operation: Cast.ZExt}, intKind, &[piece], found.place)
-                        added = added + usize.ONE
-                      }
-                      if relBits > 0 {
-                        let sh = run function.constant(intKind, relBits)
-                        piece = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Shl}, intKind, &[piece, sh], found.place)
-                        added = added + usize.ONE
-                      }
-                      if acc == none() {
-                        acc = piece
-                      } else {
-                        acc = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Or}, intKind, &[acc, piece], found.place)
-                        added = added + usize.ONE
-                      }
-                    }
-                    pi = pi + usize.ONE
-                  }
-                  let mut outVal = none()
-                  if acc == none() {
-                    if found.kind.isAddress() {
-                      let ic = run function.constant(intKind, constBits)
-                      outVal = run emitScalarReinterpret(&mut function.*, block, at, ic, intKind, found.kind, found.place, &mut added)
-                    } else {
-                      outVal = run function.constant(found.kind, constBits)
-                    }
-                  } else {
-                    if constBits != 0 {
-                      let cc = run function.constant(intKind, constBits)
-                      acc = run function.insertInstruction(block, at + added, Operation.Binary {operation: Binary.Or}, intKind, &[acc, cc], found.place)
-                      added = added + usize.ONE
-                    }
-                    if found.kind.isInteger() {
-                      outVal = acc
-                    } else {
-                      outVal = run emitScalarReinterpret(&mut function.*, block, at, acc, intKind, found.kind, found.place, &mut added)
-                    }
-                  }
-                  while List<u64>.length(&state.substitution) < function.valueCount() { run List<u64>.append(&mut state.substitution, none()) }
-                  List<u64>.set(&mut state.substitution, u64.toUsize(found.result), outVal)
-                  function.remove(instruction)
-                  at = at + added
-                  count = count + added
-                  state.changed = true
-                } else if place.known {
-                  if foldableOffset(&function.*, place, address, displacement, size) {
-                    function.setOperand(instruction, usize.ZERO, place.base)
-                    function.setOperation(instruction, Operation.Load {offset: place.offset, alignment: aligned, isVolatile: false})
-                    state.changed = true
-                  }
-                  run List<Held>.append(&mut state.held, Held {place: place, size: size, kind: found.kind, value: found.result, alive: true})
-                } else {
-                  // The same address value read again, with no write between that may alias it, reads
-                  // the same bytes, wherever they are.
-                  let address = resolved(&state.*, function.operandsOf(instruction)[usize.ZERO])
-                  let reads = List<Read>.asSlice(&state.reads)
-                  let mut earlier = none()
-                  let mut read = reads.length
-                  let mut seen = usize.ZERO
-                  while read > state.readFloor && seen < window() && earlier == none() {
-                    read = read - usize.ONE
-                    seen = seen + usize.ONE
-                    if reads[read].alive && reads[read].address == address && reads[read].offset == displacement && reads[read].kind.equals(found.kind) { earlier = reads[read].value }
-                  }
-                  if earlier != none() {
-                    List<u64>.set(&mut state.substitution, u64.toUsize(found.result), earlier)
-                    function.remove(instruction)
-                    state.changed = true
-                  } else {
-                    run List<Read>.append(&mut state.reads, Read {address: address, offset: displacement, kind: found.kind, value: found.result, place: place, alive: true})
-                  }
-                }
-              }
+              run List<Read>.append(&mut state.reads, Read {address: address, offset: displacement, kind: found.kind, value: found.result, place: place, depth: curDepth, alive: true})
             }
           }
         }
@@ -4604,7 +4773,7 @@ effect fn forwardBlock(state: &mut Forwarding, function: &mut SsaFunction, block
           run killReads(&mut state.*, place, size)
           run kill(&mut state.*, place, size)
           run killSnapshots(&mut state.*, place, size)
-          if place.known { run List<Held>.append(&mut state.held, Held {place: place, size: size, kind: kind, value: value, alive: true}) }
+          if place.known { run List<Held>.append(&mut state.held, Held {place: place, size: size, kind: kind, value: value, depth: curDepth, alive: true}) }
         }
       }
       Operation.CopyBytes {size, ..} => {
