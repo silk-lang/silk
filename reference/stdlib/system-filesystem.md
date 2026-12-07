@@ -898,8 +898,8 @@ directory, synchronize its parent too. This does not synchronize the contents of
 effect fn stat(path: &Path) -> FileInfo | DirectoryInfo ! FileError ? &mut FileSystem
 ```
 
-Returns [`FileInfo`](#FileInfo) for a regular file or [`DirectoryInfo`](#DirectoryInfo) for a directory. It does not open
-the file.
+Returns [`DirectoryInfo`](#DirectoryInfo) for a directory and [`FileInfo`](#FileInfo) for any other entry. A socket, named
+pipe or device is a [`FileInfo`](#FileInfo) of length 0. It does not open the file.
 
 #### Errors
 
@@ -1578,7 +1578,8 @@ pub effect fn exists(path: &Path) -> bool
     ? &mut FileSystem
 ```
 
-Returns `true` if a file or directory exists at `path`.
+Returns `true` if an entry exists at `path`: a file, a directory, or a socket, named pipe or
+device.
 
 #### Errors
 
