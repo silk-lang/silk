@@ -1,0 +1,47 @@
+# vel Examples
+
+Runnable examples showcasing the `vel` language (`S1`–`S8`) built with `silkc`.
+
+## Prerequisites
+
+Build `silkc` from `compiler/`:
+
+```sh
+silk-compiler build --release
+```
+
+(Or use the built binary at `build/<target>/release/silkc`.)
+
+## Examples
+
+### 1. [`hello/main.vel`](hello/main.vel)
+Single-file starter program:
+- `fn` declarations, `:=` type inference, `const`, modern scalars (`i32`, `i64`, `usize`)
+- `for` loops and C interop (`extern fn printf`)
+
+```sh
+./build/aarch64-apple-darwin/release/silkc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
+```
+
+### 2. [`shapes/`](shapes/main.vel) (`geo.vel`, `shapes.vel`, `main.vel`)
+Multi-module project without header files (`import` + `pub`), demonstrating:
+- `pub struct`, private helpers, `*const Vec2` pointers, `->` field access (`geo.vel`)
+- Tagged `enum` (unit, tuple, and struct-payload variants), `: u8` enum, exhaustive `match` with qualified/shorthand variants and `..` partial struct patterns (`shapes.vel`)
+- Fixed-size arrays `[N]T` and zero-`#include` module compilation (`main.vel`)
+
+```sh
+./build/aarch64-apple-darwin/release/silkc --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
+```
+
+### 3. [`pipeline/`](pipeline/main.vel) (`errors.vel`, `stats.vel`, `transforms.vel`, `main.vel`)
+Multi-module pipeline showcasing generics, prelude error handling, pipes, and interfaces:
+- Generic structs and generic functions with `MonoCache` (`Pair<A, B>`, `unwrapOr<T>`, `makePair<A, B>`)
+- Built-in prelude `Option<T>` / `Result<T, E>` and prefix `try expr` propagation
+- Pipe operator `|>` chaining (`x |> checkedPositive` / `try (x |> fn) |> step(arg)`)
+- Interfaces (`interface Metric`), `impl Metric for Type`, static generic bounds (`<T: Metric>`), and dynamic dispatch (`*dyn Metric`, `*const dyn Metric`, `[2]*dyn Metric`)
+
+```sh
+./build/aarch64-apple-darwin/release/silkc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
+```
+
+Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
