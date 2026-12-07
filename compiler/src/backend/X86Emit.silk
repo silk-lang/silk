@@ -125,6 +125,28 @@ struct ColdBranchStub {
 
 impl Copy for ColdBranchStub {}
 
+// Deduplicated switch edge-copy stub (`copyLen` bytes of position-independent edge copies at
+// `codeOff` followed by `jmp targetBlock`), shared across arms and across switches in a function.
+struct SwitchStubEntry {
+  hash: u64,
+  targetBlock: usize,
+  codeOff: usize,
+  copyLen: usize,
+  next: usize,
+}
+
+impl Copy for SwitchStubEntry {}
+
+// Deduplicated `.rodata` jump table shared by switches with identical `(span, slots[], stubs[])`.
+struct SwitchTableEntry {
+  hash: u64,
+  tableOff: usize,
+  span: usize,
+  jumpRefStart: usize,
+}
+
+impl Copy for SwitchTableEntry {}
+
 struct Emitter {
   code: Bytes,
   relocations: List<Relocation>,
@@ -139,6 +161,9 @@ struct Emitter {
   hoistedSwitchDispAt: usize,
   firstEpilogueOff: usize,
   jumpRefs: List<JumpEntryRef>,
+  switchStubs: List<SwitchStubEntry>,
+  switchStubBuckets: List<usize>,
+  switchTables: List<SwitchTableEntry>,
   locations: List<u64>,
   blockOffsets: List<usize>,
   emittedBlk: List<u8>,
@@ -174,6 +199,7 @@ struct Emitter {
   skipFlagSpillVal: u64,
   curBlock: usize,
   loopHoistBodyOff: usize,
+  loopXmmHoistBodyOff: usize,
   shrinkWrapMode: bool,
   didShrinkWrap: bool,
   shrinkLeafBlk: usize,
@@ -271,6 +297,9 @@ pub effect fn emitWithSlots(
     hoistedSwitchDispAt: usize.MAX,
     firstEpilogueOff: usize.MAX,
     jumpRefs: List<JumpEntryRef>.make(),
+    switchStubs: List<SwitchStubEntry>.make(),
+    switchStubBuckets: List<usize>.make(),
+    switchTables: List<SwitchTableEntry>.make(),
     locations: List<u64>.make(),
     blockOffsets: move blockOffsets,
     emittedBlk: move emittedBlk,
@@ -306,6 +335,7 @@ pub effect fn emitWithSlots(
     skipFlagSpillVal: none(),
     curBlock: usize.ZERO,
     loopHoistBodyOff: usize.MAX,
+    loopXmmHoistBodyOff: usize.MAX,
     shrinkWrapMode: false,
     didShrinkWrap: false,
     shrinkLeafBlk: usize.MAX,
@@ -379,9 +409,13 @@ pub effect fn emitWithSlots(
         em.rodataF32Offs = List<usize>.make()
         em.rodataJumps = List<RodataJumpEntry>.make()
         em.jumpRefs = List<JumpEntryRef>.make()
+        em.switchStubs = List<SwitchStubEntry>.make()
+        em.switchStubBuckets = List<usize>.make()
+        em.switchTables = List<SwitchTableEntry>.make()
         em.locations = List<u64>.make()
         em.localBranches = List<LocalBranch>.make()
         em.coldBranchStubs = List<ColdBranchStub>.make()
+        em.loopXmmHoistBodyOff = usize.MAX
         em.retTargetVal = none()
         em.flagsVal = none()
         em.flagsBits = usize.ZERO
@@ -498,6 +532,24 @@ pub effect fn emitWithSlots(
       run X86Encode.movImm64(&mut em.code, em.frame.hoistedLoopIntReg, em.frame.hoistedLoopIntVal)
       em.loopHoistBodyOff = Bytes.length(&em.code)
     }
+    if b == em.frame.hoistedLoopXmmBlock && em.frame.hoistedLoopXmmCount > usize.ZERO {
+      let mut hxi = usize.ZERO
+      while hxi < em.frame.hoistedLoopXmmCount {
+        let hv = em.frame.hoistedLoopXmmVals[hxi]
+        let hr = em.frame.hoistedLoopXmmRegs[hxi]
+        let hOff = valOff(&em, hv)
+        if hOff != 0 && hr != X86Frame.regNone() {
+          let lmHx = localMem(&em.frame, hOff)
+          if function.value(hv).kind.bits == 64 {
+            drop run emitMovsdRm(&mut em, hr, lmHx)
+          } else {
+            drop run emitMovssRm(&mut em, hr, lmHx)
+          }
+        }
+        hxi = hxi + usize.ONE
+      }
+      em.loopXmmHoistBodyOff = Bytes.length(&em.code)
+    }
     let blk = function.block(b)
     if blk.startPlace != 0 {
       run recordLocation(&mut em, blk.startPlace)
@@ -528,6 +580,7 @@ pub effect fn emitWithSlots(
   while si < stubCount {
     let stub = List<ColdBranchStub>.asSlice(&em.coldBranchStubs)[si]
     patchHere(&mut em, stub.patchIdx)
+    em.curBlock = usize.MAX
     em.flagsVal = none()
     em.cmpFlagsVal = none()
     em.cmpOpsLhs = none()
@@ -1841,6 +1894,162 @@ fn isValDefinedInBlock(em: &Emitter, blockIdx: usize, val: u64) -> bool {
   return idx < s.length && s[idx] == blockIdx
 }
 
+fn isFusedVecMulAcc(em: &Emitter, val: u64) -> bool {
+  if val == none() { return false }
+  let idx = u64.toUsize(val)
+  let s = List<u8>.asSlice(&em.frame.fusedNot)
+  return idx < s.length && s[idx] == 4
+}
+
+fn isFusedBit7Mask(em: &Emitter, val: u64) -> bool {
+  if val == none() { return false }
+  let idx = u64.toUsize(val)
+  let s = List<u8>.asSlice(&em.frame.fusedNot)
+  return idx < s.length && s[idx] == 5
+}
+
+fn addrValUsesReg(em: &Emitter, function: &SsaFunction, addrVal: u64, reg: u8) -> bool {
+  if addrVal == none() || function.isConstant(addrVal) { return false }
+  if valReg(em, addrVal) == reg { return true }
+  let fk = foldedAddrKind(em, addrVal)
+  if fk == 1 || fk == 2 {
+    let b = foldedAddrBase(em, addrVal)
+    if b != none() && !function.isConstant(b) && valReg(em, b) == reg { return true }
+    if fk == 2 {
+      let ix = foldedAddrIndex(em, addrVal)
+      if ix != none() && !function.isConstant(ix) && valReg(em, ix) == reg { return true }
+    }
+  }
+  return false
+}
+
+// Returns true when emitting a compare reading `val` (including folded loads/truncs/byte-zexts)
+// may read GPR `reg`, used to guard pre-`cmp` `xorl dst32, dst32` zeroing (`P1-A`).
+fn cmpOperandUsesReg(em: &Emitter, function: &SsaFunction, val: u64, reg: u8) -> bool {
+  if val == none() || function.isConstant(val) { return false }
+  if valReg(em, val) == reg { return true }
+  if isFoldedMemLoad(em, val) {
+    let prod = function.producerOf(val)
+    if prod != usize.MAX {
+      let ops = function.operandsOf(prod)
+      if ops.length >= usize.ONE && addrValUsesReg(em, function, ops[0], reg) { return true }
+    }
+    return false
+  }
+  if isFoldedByteCmpZext(em, val) {
+    let zProd = function.producerOf(val)
+    if zProd != usize.MAX {
+      let zOps = function.operandsOf(zProd)
+      if zOps.length >= usize.ONE {
+        let lProd = function.producerOf(zOps[0])
+        if lProd != usize.MAX {
+          let lOps = function.operandsOf(lProd)
+          if lOps.length >= usize.ONE && addrValUsesReg(em, function, lOps[0], reg) { return true }
+        }
+      }
+    }
+    return false
+  }
+  if isFusedTrunc(em, val) {
+    let tProd = function.producerOf(val)
+    if tProd != usize.MAX {
+      let tOps = function.operandsOf(tProd)
+      if tOps.length >= usize.ONE && !function.isConstant(tOps[0]) && valReg(em, tOps[0]) == reg { return true }
+    }
+    return false
+  }
+  if addrValUsesReg(em, function, val, reg) { return true }
+  return false
+}
+
+// Returns true when `fusedCmp` reads XMM register `xmmReg`.
+fn fusedCmpReadsXmm(em: &Emitter, function: &SsaFunction, fusedCmp: usize, xmmReg: u8) -> bool {
+  let cmpInst = function.instruction(fusedCmp)
+  let cmpOps = function.operandsOf(fusedCmp)
+  match cmpInst.operation {
+    Operation.Compare {..} => {
+      if cmpOps.length >= 2 && function.value(cmpOps[0]).kind.isFloat() {
+        let mut oi = usize.ZERO
+        while oi < 2 {
+          if !function.isConstant(cmpOps[oi]) && valXmm(em, cmpOps[oi]) == xmmReg { return true }
+          oi = oi + usize.ONE
+        }
+      }
+      return false
+    }
+    Operation.Reduce {..} => {
+      return cmpOps.length >= usize.ONE && valXmm(em, cmpOps[0]) == xmmReg
+    }
+    _ => { return false }
+  }
+}
+
+// Branchless 3-instruction lowering for `Select(Compare.{Ne,Eq}(And(x, 0x80), 0), constC, 0)`
+// (`19_aes_ctr` `xtime`): `movsbl x8, dst32; sarl $31, dst32; andl $constC, dst32`.
+effect fn tryEmitBit7MaskSelect(
+  em: &mut Emitter,
+  function: &SsaFunction,
+  kind: Kind,
+  condVal: u64,
+  yesVal: u64,
+  noVal: u64,
+  result: u64,
+) -> bool ! Unsupported | OutOfMemoryError ? &mut Allocator {
+  if condVal == none() || function.isConstant(condVal) { return false }
+  let cIdx = u64.toUsize(condVal)
+  let uses = List<usize>.asSlice(&em.frame.valueUses)
+  if cIdx >= uses.length || uses[cIdx] != usize.ONE { return false }
+  let cProd = function.producerOf(condVal)
+  if cProd == usize.MAX { return false }
+  let cInst = function.instruction(cProd)
+  let cPred = match cInst.operation {
+    Operation.Compare {predicate} => predicate
+    _ => { return false }
+  }
+  if cPred != Predicate.Ne && cPred != Predicate.Eq { return false }
+  let cOps = function.operandsOf(cProd)
+  if cOps.length < 2 { return false }
+  let zeroOnFalse = cPred == Predicate.Ne && function.isBits(noVal) && maskBits(function.constantOf(noVal).low, kind.bits) == 0
+  let zeroOnTrue = cPred == Predicate.Eq && function.isBits(yesVal) && maskBits(function.constantOf(yesVal).low, kind.bits) == 0
+  if !zeroOnFalse && !zeroOnTrue { return false }
+  let nzVal = if zeroOnFalse { yesVal } else { noVal }
+  let nzImm = constBitsImm32(function, nzVal, kind.bits)
+  if !nzImm.ok { return false }
+  let cOpK = function.value(cOps[0]).kind
+  if cOpK.isVector() || cOpK.isFloat() || cOpK.bits < 8 || cOpK.bits > 64 { return false }
+  let c0Zero = function.isBits(cOps[0]) && maskBits(function.constantOf(cOps[0]).low, cOpK.bits) == 0
+  let c1Zero = function.isBits(cOps[1]) && maskBits(function.constantOf(cOps[1]).low, cOpK.bits) == 0
+  let tVal = if c1Zero && !function.isConstant(cOps[0]) { cOps[0] } else if c0Zero && !function.isConstant(cOps[1]) { cOps[1] } else { none() }
+  if tVal == none() { return false }
+  let tProd = function.producerOf(tVal)
+  if tProd == usize.MAX { return false }
+  let tInst = function.instruction(tProd)
+  if tInst.removed || tInst.result != tVal { return false }
+  if let Operation.Binary {operation: Binary.And} = tInst.operation {
+    let tOps = function.operandsOf(tProd)
+    if tOps.length < 2 { return false }
+    let m0 = function.isBits(tOps[0]) && maskBits(function.constantOf(tOps[0]).low, cOpK.bits) == 0x80
+    let m1 = function.isBits(tOps[1]) && maskBits(function.constantOf(tOps[1]).low, cOpK.bits) == 0x80
+    let xVal = if m1 && !function.isConstant(tOps[0]) { tOps[0] } else if m0 && !function.isConstant(tOps[1]) { tOps[1] } else { none() }
+    if xVal == none() { return false }
+    let srcVal = if isFusedBit7Mask(&em.*, tVal) { xVal } else { tVal }
+    let srcReg = run regOrLoad(&mut em.*, function, srcVal, X86Encode.rax())
+    let dst = dstRegOrScratch(&em.*, result, X86Encode.rax())
+    if kind.bits == 64 && nzImm.value < 0 {
+      run X86Encode.movsxRr8(&mut em.code, dst, srcReg)
+      run X86Encode.shiftImm64(&mut em.code, Shift.Sar, dst, 63)
+      run X86Encode.aluRi64(&mut em.code, Alu.And, dst, nzImm.value)
+    } else {
+      run X86Encode.movsxRr8_32(&mut em.code, dst, srcReg)
+      run X86Encode.shiftImm32(&mut em.code, Shift.Sar, dst, 31)
+      run X86Encode.aluRi32(&mut em.code, Alu.And, dst, nzImm.value)
+    }
+    run storeGp(&mut em.*, result, dst)
+    return true
+  }
+  return false
+}
+
 fn foldedLeaScale(em: &Emitter, val: u64) -> u8 {
   if val == none() { return 0 }
   let idx = u64.toUsize(val)
@@ -2305,6 +2514,85 @@ fn isXmmMask16(em: &Emitter, val: u64) -> bool {
 // add r10, r11; jmp r10`. An edge that carries copies goes through a stub after the jump. A
 // compare chain costs one compare per case before the taken one, which for an interpreter's
 // dispatch (a desugared computed goto over 200 handlers) was most of its time.
+// Emits a switch edge-copy stub (`emitEdgeCopies + jmp target`) or reuses an identical earlier
+// stub anywhere in the function (`em.switchStubs`), returning `usize.MAX` when the edge needs
+// zero copies (so the table slot jumps straight to `edge.block`).
+effect fn emitOrReuseSwitchStub(em: &mut Emitter, function: &SsaFunction, edge: &Edge) -> usize
+! Unsupported | OutOfMemoryError ? &mut Allocator {
+  if List<u64>.length(&edge.arguments) == usize.ZERO { return usize.MAX }
+  em.r11CacheVal = none()
+  em.lastXmm0Val = none()
+  em.xmm1Zero = false
+  em.lastSpillGpVal = none()
+  let stubAt = Bytes.length(&em.code)
+  let relocsBefore = List<Relocation>.length(&em.relocations)
+  let branchesBefore = List<LocalBranch>.length(&em.localBranches)
+  let jumpsBefore = List<JumpEntryRef>.length(&em.jumpRefs)
+  run emitEdgeCopies(&mut em.*, function, edge)
+  let copyLen = Bytes.length(&em.code) - stubAt
+  if copyLen == usize.ZERO { return usize.MAX }
+  em.r11CacheVal = none()
+  em.lastXmm0Val = none()
+  em.xmm1Zero = false
+  em.lastSpillGpVal = none()
+  let isHoistedSelfBack = edge.block == em.curBlock
+    && (edge.block == em.frame.hoistedLoopIntBlock || edge.block == em.frame.hoistedLoopXmmBlock)
+  if !isHoistedSelfBack
+    && List<Relocation>.length(&em.relocations) == relocsBefore
+    && List<LocalBranch>.length(&em.localBranches) == branchesBefore
+    && List<JumpEntryRef>.length(&em.jumpRefs) == jumpsBefore {
+    let codeBytes = Bytes.asSlice(&em.code)
+    let mut h: u64 = 14695981039346656037
+    h = u64.wrappingMultiply(h ^ usize.toU64(edge.block), 1099511628211)
+    h = u64.wrappingMultiply(h ^ usize.toU64(copyLen), 1099511628211)
+    let mut bi = usize.ZERO
+    while bi < copyLen {
+      h = u64.wrappingMultiply(h ^ u8.toU64(codeBytes[stubAt + bi]), 1099511628211)
+      bi = bi + usize.ONE
+    }
+    if List<usize>.length(&em.switchStubBuckets) == usize.ZERO {
+      run List<usize>.appendRepeated(&mut em.switchStubBuckets, usize.MAX, 512)
+    }
+    let bkt = u64.toUsize(h & 511)
+    let stubsSl = List<SwitchStubEntry>.asSlice(&em.switchStubs)
+    let mut cur = List<usize>.asSlice(&em.switchStubBuckets)[bkt]
+    let mut reusedOff = usize.MAX
+    while cur != usize.MAX {
+      let ent = stubsSl[cur]
+      if ent.hash == h && ent.targetBlock == edge.block && ent.copyLen == copyLen {
+        let mut eq = true
+        let mut k = usize.ZERO
+        while k < copyLen {
+          if codeBytes[ent.codeOff + k] != codeBytes[stubAt + k] {
+            eq = false
+            break
+          }
+          k = k + usize.ONE
+        }
+        if eq {
+          reusedOff = ent.codeOff
+          break
+        }
+      }
+      cur = ent.next
+    }
+    if reusedOff != usize.MAX {
+      Bytes.truncate(&mut em.code, stubAt)
+      return reusedOff
+    }
+    run emitJmpBlock(&mut em.*, edge.block)
+    let oldHead = List<usize>.asSlice(&em.switchStubBuckets)[bkt]
+    let newIdx = List<SwitchStubEntry>.length(&em.switchStubs)
+    run List<SwitchStubEntry>.append(&mut em.switchStubs, SwitchStubEntry {
+      hash: h, targetBlock: edge.block, codeOff: stubAt, copyLen: copyLen, next: oldHead,
+    })
+    List<usize>.set(&mut em.switchStubBuckets, bkt, newIdx)
+    return stubAt
+  }
+  run emitJmpBlock(&mut em.*, edge.block)
+  return stubAt
+}
+
 effect fn emitSwitchTable(
   em: &mut Emitter,
   function: &SsaFunction,
@@ -2331,6 +2619,81 @@ effect fn emitSwitchTable(
     return false
   }
   let spanU = u64.toUsize(span)
+  // Resolve which edge index owns each table slot `0 .. spanU - 1` (first of duplicate cases wins).
+  let mut slotEdges = run List<usize>.makeWithCapacity(spanU)
+  run List<usize>.appendRepeated(&mut slotEdges, usize.ZERO, spanU)
+  c = cases.length
+  while c > usize.ZERO {
+    c = c - usize.ONE
+    let slot = u64.toUsize(maskBits(cases[c], bits) - minCase)
+    List<usize>.set(&mut slotEdges, slot, c + usize.ONE)
+  }
+  let slotEdgeSl = List<usize>.asSlice(&slotEdges)
+  // A value widened from fewer bits than the table covers (a byte into 256 entries) cannot
+  // miss it.
+  let mut checked = true
+  if minCase == 0 && (bits == 32 || bits == 64) {
+    let producer = function.producerOf(value)
+    if producer != usize.MAX {
+      if let Operation.Cast {operation: Cast.ZExt} = function.instruction(producer).operation {
+        let narrow = function.kindOf(function.operandsOf(producer)[0])
+        if !narrow.isVector() && narrow.bits < 16 && u64.shiftLeft(1, usize.toU64(narrow.bits)) <= span { checked = false }
+      }
+    }
+  }
+  let mut defaultInTable = false
+  let mut at = usize.ZERO
+  while at < spanU {
+    if slotEdgeSl[at] == usize.ZERO { defaultInTable = true break }
+    at = at + usize.ONE
+  }
+  let defaultReachable = checked || defaultInTable
+  // Common switch-arm edge-copy hoisting: if ALL reachable arms (hoistMode=1) — or all in-table
+  // case arms when default is unreachable in-table and minCase==0 (hoistMode=2) — perform the
+  // exact same non-empty parallel edge copies without clobbering `swReg`, hoist them once before
+  // the indirect jump so every arm jumps straight to its target block with zero stub/double-jump.
+  let mut hoistMode: u8 = 0
+  let mut hoistEdgeIdx = usize.ZERO
+  let hoistBanReg = if blockIdx == em.frame.hoistedSwitchBlock { em.frame.hoistedSwitchReg } else { X86Frame.regNone() }
+  let sampleIdx = if defaultReachable { usize.ZERO } else { slotEdgeSl[0] }
+  if hasEffectiveEdgeCopies(&em.*, function, &edges[sampleIdx]) && canHoistSwitchEdgeCopies(&em.*, function, &edges[sampleIdx], swReg, hoistBanReg) {
+    let mut allSame = true
+    at = usize.ZERO
+    while at < spanU {
+      let ei = slotEdgeSl[at]
+      if ei != sampleIdx && !edgesHaveSameCopies(&em.*, function, &edges[sampleIdx], &edges[ei]) {
+        allSame = false
+        break
+      }
+      at = at + usize.ONE
+    }
+    if allSame {
+      hoistMode = 1
+      hoistEdgeIdx = sampleIdx
+    }
+  }
+  if hoistMode == 0 && checked && !defaultInTable && minCase == 0 {
+    let sampleCase = slotEdgeSl[0]
+    if hasEffectiveEdgeCopies(&em.*, function, &edges[sampleCase]) && canHoistSwitchEdgeCopies(&em.*, function, &edges[sampleCase], swReg, hoistBanReg) {
+      let mut allCaseSame = true
+      at = usize.ZERO
+      while at < spanU {
+        let ei = slotEdgeSl[at]
+        if ei != sampleCase && !edgesHaveSameCopies(&em.*, function, &edges[sampleCase], &edges[ei]) {
+          allCaseSame = false
+          break
+        }
+        at = at + usize.ONE
+      }
+      if allCaseSame {
+        hoistMode = 2
+        hoistEdgeIdx = sampleCase
+      }
+    }
+  }
+  if hoistMode == 1 {
+    run emitEdgeCopies(&mut em.*, function, &edges[hoistEdgeIdx])
+  }
   // Cases from 0 index the table with the value's own register.
   let indexReg = if minCase == 0 { swReg } else { X86Encode.r11() }
   if minCase != 0 {
@@ -2356,19 +2719,7 @@ effect fn emitSwitchTable(
       }
     }
   }
-  // A value widened from fewer bits than the table covers (a byte into 256 entries) cannot
-  // miss it.
-  let mut checked = true
-  if minCase == 0 && (bits == 32 || bits == 64) {
-    let producer = function.producerOf(value)
-    if producer != usize.MAX {
-      if let Operation.Cast {operation: Cast.ZExt} = function.instruction(producer).operation {
-        let narrow = function.kindOf(function.operandsOf(producer)[0])
-        if !narrow.isVector() && narrow.bits < 16 && u64.shiftLeft(1, usize.toU64(narrow.bits)) <= span { checked = false }
-      }
-    }
-  }
-  let defaultCopies = List<u64>.length(&edges[0].arguments) > usize.ZERO
+  let defaultCopies = defaultReachable && hoistMode != 1 && hasEffectiveEdgeCopies(&em.*, function, &edges[0])
   let mut defaultJump = usize.MAX
   if checked {
     if bits == 32 {
@@ -2382,71 +2733,122 @@ effect fn emitSwitchTable(
       run emitJccBlock(&mut em.*, X86Encode.ccAe(), edges[0].block)
     }
   }
-  // Its own bytes, never shared: `addRodata16` would hand two 4-entry tables (or a table and a
-  // zero vector constant) the same 16 zeroed bytes before the entries are filled in.
+  if hoistMode == 2 {
+    run emitEdgeCopies(&mut em.*, function, &edges[hoistEdgeIdx])
+  }
+  let mut tableDispAt = usize.MAX
+  if blockIdx == em.frame.hoistedSwitchBlock && em.frame.hoistedSwitchReg != X86Frame.regNone() && em.hoistedSwitchDispAt != usize.MAX {
+    let baseReg = em.frame.hoistedSwitchReg
+    tableDispAt = em.hoistedSwitchDispAt
+    em.hoistedSwitchDispAt = usize.MAX
+    drop run X86Encode.movsxdRm(&mut em.code, X86Encode.r11(), Mem.baseIndex(baseReg, indexReg, 4, 0))
+    run X86Encode.aluRr64(&mut em.code, Alu.Add, X86Encode.r11(), baseReg)
+    run X86Encode.jmpReg64(&mut em.code, X86Encode.r11())
+  } else {
+    tableDispAt = run X86Encode.lea64(&mut em.code, X86Encode.r10(), Mem.ripRel(0))
+    drop run X86Encode.movsxdRm(&mut em.code, X86Encode.r11(), Mem.baseIndex(X86Encode.r10(), indexReg, 4, 0))
+    run X86Encode.aluRr64(&mut em.code, Alu.Add, X86Encode.r10(), X86Encode.r11())
+    run X86Encode.jmpReg64(&mut em.code, X86Encode.r10())
+  }
+  // Each slot holds a target block, or `usize.MAX` and a deduplicated stub's pre-relaxation offset.
+  let mut slots = run List<usize>.makeWithCapacity(spanU)
+  let mut stubs = run List<usize>.makeWithCapacity(spanU)
+  let mut defaultSlotVal = edges[0].block
+  let mut defaultStubVal = usize.ZERO
+  if defaultCopies {
+    let dOff = run emitOrReuseSwitchStub(&mut em.*, function, &edges[0])
+    if dOff != usize.MAX {
+      defaultSlotVal = usize.MAX
+      defaultStubVal = dOff
+      if defaultJump != usize.MAX { patchTo(&mut em.*, defaultJump, dOff) }
+    } else if defaultJump != usize.MAX {
+      let fallOff = Bytes.length(&em.code)
+      run emitJmpBlock(&mut em.*, edges[0].block)
+      patchTo(&mut em.*, defaultJump, fallOff)
+    }
+  }
+  run List<usize>.appendRepeated(&mut slots, defaultSlotVal, spanU)
+  run List<usize>.appendRepeated(&mut stubs, defaultStubVal, spanU)
+  at = usize.ZERO
+  while at < spanU {
+    let ei = slotEdgeSl[at]
+    if ei != usize.ZERO {
+      let edge = &edges[ei]
+      if hoistMode == 1 || hoistMode == 2 || List<u64>.length(&edge.arguments) == usize.ZERO {
+        List<usize>.set(&mut slots, at, edge.block)
+      } else {
+        let sOff = run emitOrReuseSwitchStub(&mut em.*, function, edge)
+        if sOff == usize.MAX {
+          List<usize>.set(&mut slots, at, edge.block)
+        } else {
+          List<usize>.set(&mut slots, at, usize.MAX)
+          List<usize>.set(&mut stubs, at, sOff)
+        }
+      }
+    }
+    at = at + usize.ONE
+  }
+  // Deduplicate identical `.rodata` jump tables across switches in the same function (critical
+  // for threaded interpreters like QuickJS `JS_CallInternal` with 216 identical dispatch tables).
+  let slotList = List<usize>.asSlice(&slots)
+  let stubList = List<usize>.asSlice(&stubs)
+  let mut th: u64 = 14695981039346656037
+  th = u64.wrappingMultiply(th ^ usize.toU64(spanU), 1099511628211)
+  at = usize.ZERO
+  while at < spanU {
+    let tb = slotList[at]
+    th = u64.wrappingMultiply(th ^ usize.toU64(tb), 1099511628211)
+    if tb == usize.MAX {
+      th = u64.wrappingMultiply(th ^ usize.toU64(stubList[at]), 1099511628211)
+    }
+    at = at + usize.ONE
+  }
+  let mut reusedTableOff = usize.MAX
+  let tablesSl = List<SwitchTableEntry>.asSlice(&em.switchTables)
+  let jRefsSl = List<JumpEntryRef>.asSlice(&em.jumpRefs)
+  let mut ti = usize.ZERO
+  while ti < tablesSl.length {
+    let ent = tablesSl[ti]
+    if ent.hash == th && ent.span == spanU {
+      let mut eq = true
+      let mut k = usize.ZERO
+      while k < spanU {
+        let jr = jRefsSl[ent.jumpRefStart + k]
+        if jr.targetBlock != slotList[k] || (slotList[k] == usize.MAX && jr.stubOffset != stubList[k]) {
+          eq = false
+          break
+        }
+        k = k + usize.ONE
+      }
+      if eq {
+        reusedTableOff = ent.tableOff
+        break
+      }
+    }
+    ti = ti + usize.ONE
+  }
+  if reusedTableOff != usize.MAX {
+    run addRodataReloc(&mut em.*, tableDispAt, reusedTableOff)
+    return true
+  }
   while Bytes.length(&em.rodata) % 16 != usize.ZERO {
     run X86Encode.byte(&mut em.rodata, 0)
   }
   let tableOff = Bytes.length(&em.rodata)
   let table = run Bytes.zeroed(spanU * 4)
   run Bytes.append(&mut em.rodata, Bytes.asSlice(&table))
-  if blockIdx == em.frame.hoistedSwitchBlock && em.frame.hoistedSwitchReg != X86Frame.regNone() && em.hoistedSwitchDispAt != usize.MAX {
-    let baseReg = em.frame.hoistedSwitchReg
-    let dispAt = em.hoistedSwitchDispAt
-    em.hoistedSwitchDispAt = usize.MAX
-    run addRodataReloc(&mut em.*, dispAt, tableOff)
-    drop run X86Encode.movsxdRm(&mut em.code, X86Encode.r11(), Mem.baseIndex(baseReg, indexReg, 4, 0))
-    run X86Encode.aluRr64(&mut em.code, Alu.Add, X86Encode.r11(), baseReg)
-    run X86Encode.jmpReg64(&mut em.code, X86Encode.r11())
-  } else {
-    let dispAt = run X86Encode.lea64(&mut em.code, X86Encode.r10(), Mem.ripRel(0))
-    run addRodataReloc(&mut em.*, dispAt, tableOff)
-    drop run X86Encode.movsxdRm(&mut em.code, X86Encode.r11(), Mem.baseIndex(X86Encode.r10(), indexReg, 4, 0))
-    run X86Encode.aluRr64(&mut em.code, Alu.Add, X86Encode.r10(), X86Encode.r11())
-    run X86Encode.jmpReg64(&mut em.code, X86Encode.r10())
-  }
-  // Each slot holds a block, or usize.MAX and a stub's offset.
-  let mut slots = run List<usize>.makeWithCapacity(spanU)
-  let mut stubs = run List<usize>.makeWithCapacity(spanU)
-  let mut defaultStub = usize.ZERO
-  if defaultCopies {
-    if defaultJump != usize.MAX { patchHere(&mut em.*, defaultJump) }
-    defaultStub = Bytes.length(&em.code)
-    run emitEdgeCopies(&mut em.*, function, &edges[0])
-    run emitJmpBlock(&mut em.*, edges[0].block)
-  }
-  run List<usize>.appendRepeated(&mut slots, if defaultCopies { usize.MAX } else { edges[0].block }, spanU)
-  run List<usize>.appendRepeated(&mut stubs, defaultStub, spanU)
-  // The first of duplicate cases wins, as in the compare chain.
-  c = cases.length
-  while c > usize.ZERO {
-    c = c - usize.ONE
-    let slot = u64.toUsize(maskBits(cases[c], bits) - minCase)
-    let edge = &edges[c + usize.ONE]
-    if List<u64>.length(&edge.arguments) > usize.ZERO {
-      let stubAt = Bytes.length(&em.code)
-      run emitEdgeCopies(&mut em.*, function, edge)
-      if Bytes.length(&em.code) == stubAt {
-        // Every argument already sits where the block wants it: jump straight there.
-        List<usize>.set(&mut slots, slot, edge.block)
-      } else {
-        List<usize>.set(&mut slots, slot, usize.MAX)
-        List<usize>.set(&mut stubs, slot, stubAt)
-        run emitJmpBlock(&mut em.*, edge.block)
-      }
-    } else {
-      List<usize>.set(&mut slots, slot, edge.block)
-    }
-  }
-  let slotList = List<usize>.asSlice(&slots)
-  let stubList = List<usize>.asSlice(&stubs)
-  let mut at = usize.ZERO
+  let jrStart = List<JumpEntryRef>.length(&em.jumpRefs)
+  at = usize.ZERO
   while at < spanU {
     run List<JumpEntryRef>.append(&mut em.jumpRefs, JumpEntryRef {
       rodataOffset: tableOff + at * 4, tableOffset: tableOff, targetBlock: slotList[at], stubOffset: stubList[at],
     })
     at = at + usize.ONE
   }
+  run List<SwitchTableEntry>.append(&mut em.switchTables, SwitchTableEntry {
+    hash: th, tableOff: tableOff, span: spanU, jumpRefStart: jrStart,
+  })
+  run addRodataReloc(&mut em.*, tableDispAt, tableOff)
   return true
 }
 
@@ -2485,6 +2887,11 @@ effect fn emitJmpBlock(em: &mut Emitter, targetBlock: usize) -> () ! OutOfMemory
       opcodeAt: opAt, isJcc: false, cc: 0, targetBlock: usize.MAX, targetOffset: em.loopHoistBodyOff, shortened: false,
     })
   }
+  if targetBlock == em.curBlock && targetBlock == em.frame.hoistedLoopXmmBlock && em.loopXmmHoistBodyOff != usize.MAX {
+    return run List<LocalBranch>.append(&mut em.localBranches, LocalBranch {
+      opcodeAt: opAt, isJcc: false, cc: 0, targetBlock: usize.MAX, targetOffset: em.loopXmmHoistBodyOff, shortened: false,
+    })
+  }
   return run List<LocalBranch>.append(&mut em.localBranches, LocalBranch {
     opcodeAt: opAt, isJcc: false, cc: 0, targetBlock: targetBlock, targetOffset: usize.ZERO, shortened: false,
   })
@@ -2496,6 +2903,11 @@ effect fn emitJccBlock(em: &mut Emitter, cc: u8, targetBlock: usize) -> () ! Out
   if targetBlock == em.curBlock && targetBlock == em.frame.hoistedLoopIntBlock && em.loopHoistBodyOff != usize.MAX {
     return run List<LocalBranch>.append(&mut em.localBranches, LocalBranch {
       opcodeAt: opAt, isJcc: true, cc: cc, targetBlock: usize.MAX, targetOffset: em.loopHoistBodyOff, shortened: false,
+    })
+  }
+  if targetBlock == em.curBlock && targetBlock == em.frame.hoistedLoopXmmBlock && em.loopXmmHoistBodyOff != usize.MAX {
+    return run List<LocalBranch>.append(&mut em.localBranches, LocalBranch {
+      opcodeAt: opAt, isJcc: true, cc: cc, targetBlock: usize.MAX, targetOffset: em.loopXmmHoistBodyOff, shortened: false,
     })
   }
   return run List<LocalBranch>.append(&mut em.localBranches, LocalBranch {
@@ -2730,6 +3142,9 @@ effect fn relaxBranches(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Alloca
       } else if tb == usize.MAX && em.loopHoistBodyOff != usize.MAX && em.frame.hoistedLoopIntBlock < bOffs.length
         && brsScan[i].targetOffset == em.loopHoistBodyOff && brsScan[i].targetOffset <= brsScan[i].opcodeAt {
         isHdrMut[em.frame.hoistedLoopIntBlock] = 1
+      } else if tb == usize.MAX && em.loopXmmHoistBodyOff != usize.MAX && em.frame.hoistedLoopXmmBlock < bOffs.length
+        && brsScan[i].targetOffset == em.loopXmmHoistBodyOff && brsScan[i].targetOffset <= brsScan[i].opcodeAt {
+        isHdrMut[em.frame.hoistedLoopXmmBlock] = 1
       }
       i = i + usize.ONE
     }
@@ -2743,6 +3158,8 @@ effect fn relaxBranches(em: &mut Emitter) -> () ! OutOfMemoryError ? &mut Alloca
       if blk < hdrSlice.length && hdrSlice[blk] != 0 {
         let off = if blk == em.frame.hoistedLoopIntBlock && em.loopHoistBodyOff != usize.MAX {
           em.loopHoistBodyOff
+        } else if blk == em.frame.hoistedLoopXmmBlock && em.loopXmmHoistBodyOff != usize.MAX {
+          em.loopXmmHoistBodyOff
         } else {
           bOffs[blk]
         }
@@ -3573,6 +3990,10 @@ effect fn storePair(em: &mut Emitter, value: u64, loReg: u8, hiReg: u8) -> () ! 
 
 fn valXmm(em: &Emitter, value: u64) -> u8 {
   if value == none() { return X86Frame.regNone() }
+  if em.curBlock == em.frame.hoistedLoopXmmBlock && em.frame.hoistedLoopXmmCount > usize.ZERO {
+    if value == em.frame.hoistedLoopXmmVals[0] { return em.frame.hoistedLoopXmmRegs[0] }
+    if em.frame.hoistedLoopXmmCount >= 2 && value == em.frame.hoistedLoopXmmVals[1] { return em.frame.hoistedLoopXmmRegs[1] }
+  }
   let idx = u64.toUsize(value)
   let xmms = List<u8>.asSlice(&em.frame.valueXmms)
   if idx >= xmms.length { return X86Frame.regNone() }
@@ -4619,7 +5040,7 @@ effect fn emitBlockInstructions(
         i = i + usize.ONE
         continue
       }
-      if inst.result != none() && (fusedBranchCondKind(&em.*, inst.result) == 6 || isFusedBlsrSub(&em.*, inst.result) || isFusedFmaNeg(&em.*, inst.result)) {
+      if inst.result != none() && (fusedBranchCondKind(&em.*, inst.result) == 6 || isFusedBlsrSub(&em.*, inst.result) || isFusedFmaNeg(&em.*, inst.result) || isFusedVecMulAcc(&em.*, inst.result) || isFusedBit7Mask(&em.*, inst.result)) {
         i = i + usize.ONE
         continue
       }
@@ -4810,6 +5231,12 @@ effect fn emitBlockInstructions(
             em.cmpFlagsVal = none()
             em.cmpOpsLhs = none()
             em.lastXmm0Val = none()
+          } else if !inst.kind.isFloat() && !inst.kind.isVector() && (inst.kind.bits == 32 || inst.kind.bits == 64)
+            && ops[0] != activeSelCond && run tryEmitBit7MaskSelect(&mut em.*, function, inst.kind, ops[0], ops[1], ops[2], inst.result) {
+            activeSelCond = none()
+            em.flagsVal = none()
+            em.cmpFlagsVal = none()
+            em.cmpOpsLhs = none()
           } else {
             if ops[0] != activeSelCond {
               let mut trueCc = X86Encode.ccNe()
@@ -6405,8 +6832,8 @@ effect fn emitBinary(em: &mut Emitter, function: &SsaFunction, op: Binary, kind:
       if isNegLive {
         let invCc = X86Encode.invertCc(em.cmpFlagsCc)
         let workDst = dstRegOrScratch(&em.*, result, X86Encode.rax())
+        run X86Encode.movImm32(&mut em.code, workDst, 0)
         run X86Encode.setcc(&mut em.code, invCc, workDst)
-        run X86Encode.movzxRr8(&mut em.code, workDst, workDst)
         run storeGp(&mut em.*, result, workDst)
         em.preservedFlags = true
         return ()
@@ -8036,10 +8463,17 @@ effect fn emitCompare(em: &mut Emitter, function: &SsaFunction, pred: Predicate,
   }
   if opKind.isFloat() {
     if X86Frame.isSingleCcFloatPred(pred) {
-      let cc = run emitScalarFloatCmpFlags(&mut em.*, function, pred, left, right)
       let dst = dstRegOrScratch(&em.*, result, X86Encode.rax())
+      let preZeroF = dst != X86Encode.rax() && dst != X86Encode.r10() && dst != X86Encode.r11()
+        && !cmpOperandUsesReg(&em.*, function, left, dst) && !cmpOperandUsesReg(&em.*, function, right, dst)
+      if preZeroF {
+        run X86Encode.aluRr32(&mut em.code, Alu.Xor, dst, dst)
+      }
+      let cc = run emitScalarFloatCmpFlags(&mut em.*, function, pred, left, right)
       run X86Encode.setcc(&mut em.code, cc, dst)
-      run X86Encode.movzxRr8(&mut em.code, dst, dst)
+      if !preZeroF {
+        run X86Encode.movzxRr8(&mut em.code, dst, dst)
+      }
       run storeGp(&mut em.*, result, dst)
       em.cmpFlagsVal = result
       em.cmpFlagsCc = cc
@@ -8101,10 +8535,25 @@ effect fn emitCompare(em: &mut Emitter, function: &SsaFunction, pred: Predicate,
       return run storeGp(&mut em.*, result, dst)
     }
   }
-  let cc = run emitScalarIntCmpFlags(&mut em.*, function, pred, left, right)
   let dst = dstRegOrScratch(&em.*, result, X86Encode.rax())
+  let mut preZeroed = false
+  if reuseLiveCmpFlags {
+    // EFLAGS are already live from the preceding `cmp`: `movl $0, dst32` preserves EFLAGS and
+    // executes off the critical path, eliminating the serial `movzbl` after `setcc` (`13_mergesort`).
+    run X86Encode.movImm32(&mut em.code, dst, 0)
+    preZeroed = true
+  } else if dst != X86Encode.rax() && dst != X86Encode.r10() && dst != X86Encode.r11()
+    && (em.flagsVal == none() || (left != em.flagsVal && right != em.flagsVal))
+    && !cmpOperandUsesReg(&em.*, function, left, dst)
+    && !cmpOperandUsesReg(&em.*, function, right, dst) {
+    run X86Encode.aluRr32(&mut em.code, Alu.Xor, dst, dst)
+    preZeroed = true
+  }
+  let cc = run emitScalarIntCmpFlags(&mut em.*, function, pred, left, right)
   run X86Encode.setcc(&mut em.code, cc, dst)
-  run X86Encode.movzxRr8(&mut em.code, dst, dst)
+  if !preZeroed {
+    run X86Encode.movzxRr8(&mut em.code, dst, dst)
+  }
   run storeGp(&mut em.*, result, dst)
   em.cmpFlagsVal = result
   em.cmpFlagsCc = cc
@@ -12060,6 +12509,66 @@ effect fn emitVectorBinary(em: &mut Emitter, function: &SsaFunction, op: Binary,
           let dstOff = valOff(&em.*, result)
           if rDst == X86Frame.regNone() && dstOff == 0 { return () }
           let workDst = dstXmmOrScratch(&em.*, result, 0)
+          if op == Binary.Add && kind.bits == 64 && (isFusedVecMulAcc(&em.*, left) || isFusedVecMulAcc(&em.*, right)) {
+            let mulVal = if isFusedVecMulAcc(&em.*, left) { left } else { right }
+            let accVal = if isFusedVecMulAcc(&em.*, left) { right } else { left }
+            let mOps = function.operandsOf(function.producerOf(mulVal))
+            let mut mLeft = mOps[0]
+            let mut mRight = mOps[1]
+            let mut aHome = if function.value(mLeft).definition != Definition.Constant { valXmm(&em.*, mLeft) } else { X86Frame.regNone() }
+            let mut bHome = if function.value(mRight).definition != Definition.Constant { valXmm(&em.*, mRight) } else { X86Frame.regNone() }
+            if aHome == X86Frame.regNone() && bHome != X86Frame.regNone() {
+              let tmpV = mLeft
+              mLeft = mRight
+              mRight = tmpV
+              aHome = bHome
+              bHome = X86Frame.regNone()
+            }
+            let accHome = if function.value(accVal).definition != Definition.Constant { valXmm(&em.*, accVal) } else { X86Frame.regNone() }
+            if aHome != X86Frame.regNone() && bHome != X86Frame.regNone() && rDst != X86Frame.regNone() && rDst != aHome && rDst != bHome {
+              // Fast path (`02_dot_i64`): accumulate `a_lo * b_lo` directly into `rDst` BEFORE
+              // finishing `(a_hi*b_lo + b_hi*a_lo) << 32`, taking `lo` off the critical path.
+              if accHome != rDst {
+                run loadVec256(&mut em.*, function, accVal, rDst)
+              }
+              run X86Encode.vpmuludqYmm(&mut em.code, 0, aHome, bHome)
+              run X86Encode.vpsrlImmYmm(&mut em.code, 8, 1, aHome, 32)
+              run X86Encode.vpmuludqYmm(&mut em.code, 1, 1, bHome)
+              run X86Encode.vpaddYmm(&mut em.code, 8, rDst, rDst, 0)
+              run X86Encode.vpsrlImmYmm(&mut em.code, 8, 0, bHome, 32)
+              run X86Encode.vpmuludqYmm(&mut em.code, 0, 0, aHome)
+              run X86Encode.vpaddYmm(&mut em.code, 8, 0, 0, 1)
+              run X86Encode.vpsllImmYmm(&mut em.code, 8, 0, 0, 32)
+              run X86Encode.vpaddYmm(&mut em.code, 8, rDst, rDst, 0)
+              return ()
+            }
+            let aReg = if aHome != X86Frame.regNone() {
+              aHome
+            } else {
+              run loadVec256(&mut em.*, function, mLeft, 2)
+              2
+            }
+            let bReg = if bHome != X86Frame.regNone() {
+              bHome
+            } else {
+              run loadVec256(&mut em.*, function, mRight, 1)
+              1
+            }
+            run X86Encode.vpsrlImmYmm(&mut em.code, 8, 0, aReg, 32)
+            run X86Encode.vpmuludqYmm(&mut em.code, 0, 0, bReg)
+            run X86Encode.vpsrlImmYmm(&mut em.code, 8, 1, bReg, 32)
+            run X86Encode.vpmuludqYmm(&mut em.code, 1, 1, aReg)
+            run X86Encode.vpaddYmm(&mut em.code, 8, 0, 0, 1)
+            run X86Encode.vpsllImmYmm(&mut em.code, 8, 0, 0, 32)
+            if bHome == X86Frame.regNone() {
+              run loadVec256(&mut em.*, function, mRight, 1)
+            }
+            run X86Encode.vpmuludqYmm(&mut em.code, 1, aReg, bReg)
+            run X86Encode.vpaddYmm(&mut em.code, 8, 0, 0, 1)
+            let accReg = run ymmOrLoadVec256(&mut em.*, function, accVal, 1)
+            run X86Encode.vpaddYmm(&mut em.code, 8, workDst, accReg, 0)
+            return run storeVec256(&mut em.*, result, workDst)
+          }
           if op == Binary.Mul && kind.bits == 64 {
             // 256-bit `v4i64` multiply via 32x32->64 `vpmuludq` (`a*b = a_lo*b_lo + ((a_hi*b_lo + b_hi*a_lo) << 32)`).
             // Uses only scratch `ymm0..ymm2` (`ymm2` reserved via `instClobbersXmm23` when spilled).
@@ -14417,7 +14926,7 @@ effect fn tryEmitHeaderLatchCascade(
   headerBlk: usize,
   ordIdx: usize,
 ) -> () ! Unsupported | OutOfMemoryError ? &mut Allocator {
-  if headerBlk == usize.ZERO || headerBlk == em.frame.hoistedLoopIntBlock || (em.didShrinkWrap && headerBlk == em.shrinkLeafBlk) {
+  if headerBlk == usize.ZERO || headerBlk == em.frame.hoistedLoopIntBlock || headerBlk == em.frame.hoistedLoopXmmBlock || (em.didShrinkWrap && headerBlk == em.shrinkLeafBlk) {
     return ()
   }
   if List<usize>.asSlice(&em.predCounts)[headerBlk] < 3 {
@@ -14722,7 +15231,7 @@ effect fn tryEmitTailDupHeaderBranch(
 ) -> bool ! Unsupported | OutOfMemoryError ? &mut Allocator {
   if em.frame.level == Level.None || em.frame.hasInlineAsm { return false }
   let blockCount = function.blockCount()
-  if targetH == nextBlk || targetH == blockIdx || targetH == em.frame.hoistedLoopIntBlock || targetH >= blockCount { return false }
+  if targetH == nextBlk || targetH == blockIdx || targetH == em.frame.hoistedLoopIntBlock || targetH == em.frame.hoistedLoopXmmBlock || targetH >= blockCount { return false }
   if List<u8>.asSlice(&em.emittedBlk)[targetH] == 0 { return false }
   if em.didShrinkWrap && (targetH == usize.ZERO || targetH == em.shrinkLeafBlk) { return false }
   if List<usize>.asSlice(&em.predCounts)[targetH] > 6 { return false }
@@ -15201,21 +15710,55 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
       }
       let mut trueHasCopies = hasEffectiveEdgeCopies(&em.*, function, &edges[0]) || (latchAdd.instIdx != usize.MAX && latchAdd.branchSide == 0)
       let mut falseHasCopies = hasEffectiveEdgeCopies(&em.*, function, &edges[1]) || (latchAdd.instIdx != usize.MAX && latchAdd.branchSide == 1)
-      // If both branch arms perform the exact same single GPR-to-GPR edge copy, hoist it BEFORE
-      // `cmp`/`test` when `cDst` does not clobber compare operands so `cmp`/`test` + `jcc` stay
-      // adjacent for Intel macro-fusion (falling back to post-compare `mov` if `cDst` clashes).
+      // If both branch arms perform the exact same single GPR/XMM reg-to-reg edge copy — OR a
+      // self-loop back-edge performs a single XMM reg-to-reg copy whose destination XMM is provably
+      // dead at the exit block — hoist it BEFORE `cmp`/`test` when `cDst` does not clobber compare
+      // operands so `cmp`/`test` + `jcc` stay adjacent for Intel macro-fusion (falling back to
+      // post-compare `mov`/`vmovaps` before `jcc` if `cDst` clashes).
       let mut hoistCopy = u64.MAX
+      let mut hoistIsXmm = false
+      let mut hoistArmMask: u8 = 0 // bit 0 = true arm, bit 1 = false arm
       if latchAdd.instIdx == usize.MAX && trueHasCopies && falseHasCopies {
         let c0 = singleEffectiveGpEdgeCopy(&em.*, function, &edges[0])
         if c0 != u64.MAX && c0 == singleEffectiveGpEdgeCopy(&em.*, function, &edges[1]) {
           hoistCopy = c0
+          hoistArmMask = 3
+        } else {
+          let x0 = singleEffectiveXmmEdgeCopy(&em.*, function, &edges[0])
+          if x0 != u64.MAX && x0 == singleEffectiveXmmEdgeCopy(&em.*, function, &edges[1]) {
+            hoistCopy = x0
+            hoistIsXmm = true
+            hoistArmMask = 3
+          }
+        }
+      } else if latchAdd.instIdx == usize.MAX && trueHasCopies != falseHasCopies {
+        let deadSl = List<u64>.asSlice(&em.frame.selfLoopDeadXmmMask)
+        if blockIdx < deadSl.length && deadSl[blockIdx] != 0 {
+          let backSide: usize = if trueHasCopies { usize.ZERO } else { usize.ONE }
+          if edges[backSide].block == blockIdx {
+            let xB = singleEffectiveXmmEdgeCopy(&em.*, function, &edges[backSide])
+            if xB != u64.MAX {
+              let xDst = u64.wrappingToU8(xB & 0xFF)
+              if xDst < 16 && (deadSl[blockIdx] & u64.shiftLeft(1, u8.toU64(xDst))) != 0 {
+                hoistCopy = xB
+                hoistIsXmm = true
+                hoistArmMask = if backSide == usize.ZERO { 1 } else { 2 }
+              }
+            }
+          }
         }
       }
       let mut hoistedPreCmp = false
       if hoistCopy != u64.MAX {
         let cSrc = u64.wrappingToU8(u64.shiftRight(hoistCopy, 8))
         let cDst = u64.wrappingToU8(hoistCopy & 0xFF)
-        let canHoistPre = if fusedCmp != usize.MAX {
+        let canHoistPre = if hoistIsXmm {
+          if fusedCmp != usize.MAX {
+            !fusedCmpReadsXmm(&em.*, function, fusedCmp, cDst)
+          } else {
+            true
+          }
+        } else if fusedCmp != usize.MAX {
           match function.instruction(fusedCmp).operation {
             Operation.Compare {..} => !fusedCmpReadsReg(&em.*, function, fusedCmp, cDst)
             _ => false
@@ -15226,9 +15769,13 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
           blk.value == none() || valReg(&em.*, blk.value) != cDst
         }
         if canHoistPre {
-          run X86Encode.movRr64(&mut em.code, cDst, cSrc)
-          trueHasCopies = false
-          falseHasCopies = false
+          if hoistIsXmm {
+            run emitMovapsRr(&mut em.*, cDst, cSrc)
+          } else {
+            run X86Encode.movRr64(&mut em.code, cDst, cSrc)
+          }
+          if (hoistArmMask & 1) != 0 { trueHasCopies = false }
+          if (hoistArmMask & 2) != 0 { falseHasCopies = false }
           hoistedPreCmp = true
         }
       }
@@ -15299,9 +15846,13 @@ effect fn emitExit(em: &mut Emitter, function: &SsaFunction, blockIdx: usize, ne
       if hoistCopy != u64.MAX && !hoistedPreCmp {
         let cSrc = u64.wrappingToU8(u64.shiftRight(hoistCopy, 8))
         let cDst = u64.wrappingToU8(hoistCopy & 0xFF)
-        run X86Encode.movRr64(&mut em.code, cDst, cSrc)
-        trueHasCopies = false
-        falseHasCopies = false
+        if hoistIsXmm {
+          run emitMovapsRr(&mut em.*, cDst, cSrc)
+        } else {
+          run X86Encode.movRr64(&mut em.code, cDst, cSrc)
+        }
+        if (hoistArmMask & 1) != 0 { trueHasCopies = false }
+        if (hoistArmMask & 2) != 0 { falseHasCopies = false }
       }
       if !trueHasCopies && !falseHasCopies && edges[0].block == nextBlk {
         return run emitJccBlock(&mut em.*, falseCc, edges[1].block)
@@ -15940,6 +16491,162 @@ fn singleEffectiveGpEdgeCopy(em: &Emitter, function: &SsaFunction, edge: &Edge) 
   }
   if !found { return u64.MAX }
   return u64.shiftLeft(u8.toU64(srcR), 8) | u8.toU64(dstR)
+}
+
+// Returns `(srcXmm << 8) | dstXmm` when `edge` performs exactly one effective scalar float or
+// 128-bit XMM register-to-register copy (and no GPR, constant, stack, or 256-bit copies), else `u64.MAX`.
+fn singleEffectiveXmmEdgeCopy(em: &Emitter, function: &SsaFunction, edge: &Edge) -> u64 {
+  let args = List<u64>.asSlice(&edge.arguments)
+  if args.length == usize.ZERO { return u64.MAX }
+  let params = List<u64>.asSlice(&function.block(edge.block).parameters)
+  let mut found = false
+  let mut srcX = X86Frame.regNone()
+  let mut dstX = X86Frame.regNone()
+  let mut i = usize.ZERO
+  while i < args.length && i < params.length {
+    let dst = params[i]
+    let src = args[i]
+    let k = function.value(dst).kind
+    if !k.isUnit() && src != dst {
+      let srcInfo = function.value(src)
+      if srcInfo.definition == Definition.Constant || valSlotBase(em, src) != 0 { return u64.MAX }
+      if k.isFloat() || (k.isVector() && k.storeSize() == 16) {
+        let sx = valXmm(em, src)
+        let dx = valXmm(em, dst)
+        if dx != X86Frame.regNone() {
+          if sx != dx {
+            if sx == X86Frame.regNone() || found { return u64.MAX }
+            found = true
+            srcX = sx
+            dstX = dx
+          }
+        } else {
+          let so = valOff(em, src)
+          let doff = valOff(em, dst)
+          if doff != 0 && (sx != X86Frame.regNone() || so != doff) { return u64.MAX }
+        }
+      } else if !k.isVector() && k.bits <= 64 {
+        let sr = valReg(em, src)
+        let dr = valReg(em, dst)
+        if dr != X86Frame.regNone() {
+          if sr != dr { return u64.MAX }
+        } else {
+          let so = valOff(em, src)
+          let doff = valOff(em, dst)
+          if doff != 0 && (sr != X86Frame.regNone() || so != doff) { return u64.MAX }
+        }
+      } else {
+        return u64.MAX
+      }
+    }
+    i = i + usize.ONE
+  }
+  if !found { return u64.MAX }
+  return u64.shiftLeft(u8.toU64(srcX), 8) | u8.toU64(dstX)
+}
+
+// Returns true when `edge`'s copies can be safely hoisted before a switch table lookup indexed by
+// `swReg` (and base `banReg` when hoisted): only parallel scalar/float/XMM moves, never writing `swReg` or `banReg`.
+fn canHoistSwitchEdgeCopies(em: &Emitter, function: &SsaFunction, edge: &Edge, swReg: u8, banReg: u8) -> bool {
+  if swReg == X86Encode.rax() || swReg == X86Encode.r10() || swReg == X86Encode.r11() { return false }
+  let args = List<u64>.asSlice(&edge.arguments)
+  let params = List<u64>.asSlice(&function.block(edge.block).parameters)
+  let hasAvx2 = hasFeat(em, X86Frame.featAvx2())
+  let mut i = usize.ZERO
+  while i < args.length && i < params.length {
+    let dst = params[i]
+    let k = function.value(dst).kind
+    if !k.isUnit() {
+      if k.isVector() {
+        let sz = k.storeSize()
+        let okVec = sz == 16 || (hasAvx2 && sz == 32 && (k.isInteger() || (k.isFloat() && (k.bits == 32 || k.bits == 64))))
+        if !okVec { return false }
+      } else if !k.isFloat() {
+        if k.bits > 64 { return false }
+        let dr = valReg(em, dst)
+        if dr == swReg || (banReg != X86Frame.regNone() && dr == banReg) { return false }
+      }
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn isEdgeArgEffective(em: &Emitter, function: &SsaFunction, src: u64, dst: u64) -> bool {
+  let k = function.value(dst).kind
+  if k.isUnit() || src == dst { return false }
+  let srcInfo = function.value(src)
+  if srcInfo.definition == Definition.Constant || valSlotBase(em, src) != 0 { return true }
+  if k.isFloat() || k.isVector() {
+    let sx = valXmm(em, src)
+    let dx = valXmm(em, dst)
+    if dx != X86Frame.regNone() { return sx != dx }
+    let doff = valOff(em, dst)
+    return doff != 0 && (sx != X86Frame.regNone() || valOff(em, src) != doff)
+  }
+  if k.bits <= 64 {
+    let sr = valReg(em, src)
+    let dr = valReg(em, dst)
+    if dr != X86Frame.regNone() { return sr != dr }
+    let doff = valOff(em, dst)
+    return doff != 0 && (sr != X86Frame.regNone() || valOff(em, src) != doff)
+  }
+  return true
+}
+
+// Returns true when `edgeA` and `edgeB` (from the same source block) perform the exact same set
+// of effective parallel machine copies (same destinations and same SSA sources).
+fn edgesHaveSameCopies(em: &Emitter, function: &SsaFunction, edgeA: &Edge, edgeB: &Edge) -> bool {
+  let argsA = List<u64>.asSlice(&edgeA.arguments)
+  let paramsA = List<u64>.asSlice(&function.block(edgeA.block).parameters)
+  let argsB = List<u64>.asSlice(&edgeB.arguments)
+  let paramsB = List<u64>.asSlice(&function.block(edgeB.block).parameters)
+  let mut cntA = usize.ZERO
+  let mut i = usize.ZERO
+  while i < argsA.length && i < paramsA.length {
+    if isEdgeArgEffective(em, function, argsA[i], paramsA[i]) { cntA = cntA + usize.ONE }
+    i = i + usize.ONE
+  }
+  let mut cntB = usize.ZERO
+  i = usize.ZERO
+  while i < argsB.length && i < paramsB.length {
+    if isEdgeArgEffective(em, function, argsB[i], paramsB[i]) { cntB = cntB + usize.ONE }
+    i = i + usize.ONE
+  }
+  if cntA != cntB { return false }
+  if cntA == usize.ZERO { return true }
+  i = usize.ZERO
+  while i < argsA.length && i < paramsA.length {
+    if isEdgeArgEffective(em, function, argsA[i], paramsA[i]) {
+      let dA = paramsA[i]
+      let kA = function.value(dA).kind
+      let isXmmA = kA.isFloat() || kA.isVector()
+      let rA = if isXmmA { valXmm(em, dA) } else { valReg(em, dA) }
+      let oA = valOff(em, dA)
+      let mut matched = false
+      let mut j = usize.ZERO
+      while j < argsB.length && j < paramsB.length {
+        if argsB[j] == argsA[i] && isEdgeArgEffective(em, function, argsB[j], paramsB[j]) {
+          let dB = paramsB[j]
+          let kB = function.value(dB).kind
+          let isXmmB = kB.isFloat() || kB.isVector()
+          if isXmmA == isXmmB && kA.bits == kB.bits && kA.elements == kB.elements {
+            let rB = if isXmmB { valXmm(em, dB) } else { valReg(em, dB) }
+            if rA != X86Frame.regNone() {
+              if rA == rB { matched = true break }
+            } else if rB == X86Frame.regNone() && oA == valOff(em, dB) {
+              matched = true
+              break
+            }
+          }
+        }
+        j = j + usize.ONE
+      }
+      if !matched { return false }
+    }
+    i = i + usize.ONE
+  }
+  return true
 }
 
 fn hasEffectiveEdgeCopies(em: &Emitter, function: &SsaFunction, edge: &Edge) -> bool {
