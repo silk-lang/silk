@@ -38,6 +38,7 @@ import backend.SsaFunction {
   Operation,
   Predicate,
   SsaFunction,
+  masked,
   none,
 }
 import backend.SsaGraph {SsaGraph}
@@ -328,6 +329,9 @@ pub struct InlinerDecisions {
   pub postDigest: u64,
   /// Total number of call sites spliced into this function.
   pub inlinedCallCount: usize,
+  /// Hash of the constant arguments propagated into this function by interprocedural constant
+  /// propagation (`0` when no parameters were specialized; mixed into `BodyCache` keys).
+  pub constArgHash: u64,
   /// Every unique callee considered while inlining this function (inlined or declined).
   pub reads: List<CalleeDecision>,
 }
@@ -337,6 +341,7 @@ pub struct InlineCandidate {
   pub function: SsaFunction,
   pub hint: InlineHint,
   pub internal: bool,
+  pub addressTaken: bool,
   pub trapOrigins: TrapOriginTable,
 }
 
@@ -1927,6 +1932,341 @@ effect fn recordDecision(
   )
 }
 
+struct ConstArgEval {
+  ok: bool,
+  low: u64,
+  high: u64,
+}
+
+impl Copy for ConstArgEval {}
+
+// Evaluates a scalar `ConstantForm.Bits` argument, unwrapping up to 4 pure scalar
+// `Cast.{ZExt, SExt, Trunc, Bitcast}` instructions (e.g. C `int` literals widened via `Cast.SExt`
+// to `size_t` before full `SsaFolding` runs in `prepare`).
+fn evalConstArgBits(f: &SsaFunction, val: u64, depth: usize) -> ConstArgEval {
+  let no = ConstArgEval {ok: false, low: 0, high: 0}
+  if val == none() { return no }
+  let kind = f.kindOf(val)
+  if kind.isVector() || kind.isAddress() || (!kind.isInteger() && !kind.isFloat())
+    || kind.bits == usize.ZERO || kind.bits > 64 {
+    return no
+  }
+  if f.isBits(val) {
+    let kc = f.constantOf(val)
+    let low = if kind.isInteger() { masked(kc.low, kind.bits) } else { kc.low }
+    return ConstArgEval {ok: true, low: low, high: kc.high}
+  }
+  if depth == usize.ZERO { return no }
+  let prod = f.producerOf(val)
+  if prod == usize.MAX { return no }
+  let inst = f.instruction(prod)
+  if inst.removed { return no }
+  if let Operation.Cast {operation} = inst.operation {
+    let ops = f.operandsOf(prod)
+    if ops.length != usize.ONE { return no }
+    let src = ops[usize.ZERO]
+    let srcKind = f.kindOf(src)
+    let inner = evalConstArgBits(f, src, depth - usize.ONE)
+    if !inner.ok { return no }
+    if operation == Cast.ZExt && kind.isInteger() && srcKind.isInteger() && srcKind.bits <= kind.bits {
+      return ConstArgEval {ok: true, low: masked(inner.low, srcKind.bits), high: 0}
+    }
+    if operation == Cast.SExt && kind.isInteger() && srcKind.isInteger() && srcKind.bits <= kind.bits {
+      let raw = masked(inner.low, srcKind.bits)
+      let signBit = u64.shiftLeft(1, usize.toU64(srcKind.bits - usize.ONE))
+      let ext = if (raw & signBit) != 0 {
+        u64.bitOr(raw, u64.bitNot(masked(u64.MAX, srcKind.bits)))
+      } else {
+        raw
+      }
+      return ConstArgEval {ok: true, low: masked(ext, kind.bits), high: 0}
+    }
+    if operation == Cast.Trunc && kind.isInteger() && srcKind.isInteger() && kind.bits <= srcKind.bits {
+      return ConstArgEval {ok: true, low: masked(inner.low, kind.bits), high: 0}
+    }
+    if operation == Cast.Bitcast && srcKind.bits == kind.bits {
+      let low = if kind.isInteger() { masked(inner.low, kind.bits) } else { inner.low }
+      return ConstArgEval {ok: true, low: low, high: inner.high}
+    }
+  }
+  return no
+}
+
+// Propagates uniform scalar `ConstantForm.Bits` call-site arguments into non-exported,
+// non-address-taken, non-variadic internal callees (handling self-recursive invariant pass-through
+// and up to 4 transitive rounds) without altering callee ABI/signatures. Returns a per-candidate
+// specialization hash (`0` when unspecialized) for `BodyCache` key invalidation.
+effect fn propagateInternalConstArgs(
+  candidates: &mut List<InlineCandidate>,
+  addrTaken: &[bool],
+  callSiteCounts: &[usize],
+) -> List<u64> ! OutOfMemoryError ? &mut Allocator {
+  let n = List<InlineCandidate>.length(&candidates.*)
+  let mut hashes = run List<u64>.makeWithCapacity(n)
+  run List<u64>.appendRepeated(&mut hashes, 0, n)
+  if n == usize.ZERO { return move hashes }
+
+  // Zero-alloc fast exit: skip if any candidate uses inline asm (conservatively might reference a
+  // local symbol by raw name) or if no internal non-address-taken callee with scalar params exists.
+  let mut anyEligible = false
+  let mut ci0 = usize.ZERO
+  while ci0 < n {
+    let candSlice0 = List<InlineCandidate>.asSlice(&candidates.*)
+    let f0 = &candSlice0[ci0].function
+    if f0.asmCount() > usize.ZERO { return move hashes }
+    if candSlice0[ci0].internal && !addrTaken[ci0] && callSiteCounts[ci0] > usize.ZERO
+      && !f0.variadic && !f0.hasReturnsTwice() && f0.blockCount() > usize.ZERO
+      && List<u64>.length(&f0.arguments) > usize.ZERO {
+      anyEligible = true
+    }
+    ci0 = ci0 + usize.ONE
+  }
+  if !anyEligible { return move hashes }
+
+  // Build flat CSR parameter index table across all `n` candidates.
+  let mut paramStart = run List<usize>.makeWithCapacity(n + usize.ONE)
+  let mut totalParams = usize.ZERO
+  let mut ci = usize.ZERO
+  while ci < n {
+    run List<usize>.append(&mut paramStart, totalParams)
+    let candSlice = List<InlineCandidate>.asSlice(&candidates.*)
+    totalParams = totalParams + List<u64>.length(&candSlice[ci].function.arguments)
+    ci = ci + usize.ONE
+  }
+  run List<usize>.append(&mut paramStart, totalParams)
+  if totalParams == usize.ZERO { return move hashes }
+
+  let mut eligible = run List<bool>.makeWithCapacity(totalParams)
+  run List<bool>.appendRepeated(&mut eligible, false, totalParams)
+  let mut appliedState = run List<u8>.makeWithCapacity(totalParams)
+  run List<u8>.appendRepeated(&mut appliedState, 0, totalParams)
+  let mut appliedLow = run List<u64>.makeWithCapacity(totalParams)
+  run List<u64>.appendRepeated(&mut appliedLow, 0, totalParams)
+  let mut appliedHigh = run List<u64>.makeWithCapacity(totalParams)
+  run List<u64>.appendRepeated(&mut appliedHigh, 0, totalParams)
+  let mut pState = run List<u8>.makeWithCapacity(totalParams)
+  run List<u8>.appendRepeated(&mut pState, 2, totalParams)
+  let mut pLow = run List<u64>.makeWithCapacity(totalParams)
+  run List<u64>.appendRepeated(&mut pLow, 0, totalParams)
+  let mut pHigh = run List<u64>.makeWithCapacity(totalParams)
+  run List<u64>.appendRepeated(&mut pHigh, 0, totalParams)
+
+  let mut anyParamEligible = false
+  ci = usize.ZERO
+  while ci < n {
+    let candSlice = List<InlineCandidate>.asSlice(&candidates.*)
+    let f = &candSlice[ci].function
+    if candSlice[ci].internal && !addrTaken[ci] && callSiteCounts[ci] > usize.ZERO
+      && !f.variadic && !f.hasReturnsTwice() && f.blockCount() > usize.ZERO {
+      let cStart = List<usize>.get(&paramStart, ci)
+      let args = List<u64>.asSlice(&f.arguments)
+      let mut p = usize.ZERO
+      while p < args.length {
+        let pKind = f.kindOf(args[p])
+        let okKind = !pKind.isVector() && !pKind.isAddress()
+          && (pKind.isInteger() || pKind.isFloat())
+          && pKind.bits > usize.ZERO && pKind.bits <= 64
+        if okKind && f.argumentAbi(p).byvalSize == 0 {
+          List<bool>.set(&mut eligible, cStart + p, true)
+          anyParamEligible = true
+        }
+        p = p + usize.ONE
+      }
+    }
+    ci = ci + usize.ONE
+  }
+  if !anyParamEligible { return move hashes }
+
+  let eligSlice = List<bool>.asSlice(&eligible)
+  let pStartSlice = List<usize>.asSlice(&paramStart)
+  let mut round = usize.ZERO
+  while round < 4 {
+    // Reset non-applied eligible parameters to `Unseen` (`0`).
+    let mut slot = usize.ZERO
+    while slot < totalParams {
+      if eligSlice[slot] && List<u8>.get(&appliedState, slot) == 0 {
+        List<u8>.set(&mut pState, slot, 0)
+      } else {
+        List<u8>.set(&mut pState, slot, 2)
+      }
+      slot = slot + usize.ONE
+    }
+
+    // Scan every direct `Operation.Call` site across every candidate in the module.
+    let candSlice = List<InlineCandidate>.asSlice(&candidates.*)
+    let mut callerIdx = usize.ZERO
+    while callerIdx < n {
+      let caller = &candSlice[callerIdx].function
+      let bc = caller.blockCount()
+      let mut b = usize.ZERO
+      while b < bc {
+        let insts = List<usize>.asSlice(&caller.block(b).instructions)
+        let mut ii = usize.ZERO
+        while ii < insts.length {
+          let id = insts[ii]
+          let inst = caller.instruction(id)
+          if !inst.removed {
+            if let Operation.Call {symbol, fixed, abi, ..} = inst.operation {
+              let calleeIdx = findCandidateBySymbol(candSlice, caller.symbolName(symbol))
+              if calleeIdx != usize.MAX {
+                let cStart = pStartSlice[calleeIdx]
+                let cEnd = pStartSlice[calleeIdx + usize.ONE]
+                let pCount = cEnd - cStart
+                if pCount > usize.ZERO {
+                  let callee = &candSlice[calleeIdx].function
+                  let ops = caller.operandsOf(id)
+                  let cArgs = List<u64>.asSlice(&callee.arguments)
+                  if fixed != usize.MAX || ops.length != pCount {
+                    let mut p = usize.ZERO
+                    while p < pCount {
+                      List<u8>.set(&mut pState, cStart + p, 2)
+                      p = p + usize.ONE
+                    }
+                  } else {
+                    let hasAbi = abi != usize.MAX && abi < caller.callAbiCount()
+                    let mut p = usize.ZERO
+                    while p < pCount {
+                      let ps = cStart + p
+                      if List<u8>.get(&pState, ps) != 2 {
+                        let mut okParam = true
+                        if hasAbi {
+                          let callAbis = caller.callParameterAbisOf(abi)
+                          if p < callAbis.length && callAbis[p].byvalSize != 0 { okParam = false }
+                        }
+                        let arg = ops[p]
+                        let cParam = cArgs[p]
+                        let cKind = callee.kindOf(cParam)
+                        if !okParam || !caller.kindOf(arg).equals(cKind) {
+                          List<u8>.set(&mut pState, ps, 2)
+                        } else if callerIdx == calleeIdx && arg == cParam {
+                          // Self-recursive invariant pass-through leaves the lattice state unchanged.
+                        } else {
+                          let ev = evalConstArgBits(caller, arg, 4)
+                          if !ev.ok {
+                            List<u8>.set(&mut pState, ps, 2)
+                          } else {
+                            let curSt = List<u8>.get(&pState, ps)
+                            if curSt == 0 {
+                              List<u8>.set(&mut pState, ps, 1)
+                              List<u64>.set(&mut pLow, ps, ev.low)
+                              List<u64>.set(&mut pHigh, ps, ev.high)
+                            } else if List<u64>.get(&pLow, ps) != ev.low || List<u64>.get(&pHigh, ps) != ev.high {
+                              List<u8>.set(&mut pState, ps, 2)
+                            }
+                          }
+                        }
+                      }
+                      p = p + usize.ONE
+                    }
+                  }
+                }
+              }
+            }
+          }
+          ii = ii + usize.ONE
+        }
+        b = b + usize.ONE
+      }
+      callerIdx = callerIdx + usize.ONE
+    }
+    drop candSlice
+
+    // Replace all uses of every newly constant parameter inside its callee.
+    let mut roundChanged = false
+    ci = usize.ZERO
+    while ci < n {
+      let cStart = pStartSlice[ci]
+      let cEnd = pStartSlice[ci + usize.ONE]
+      let pCount = cEnd - cStart
+      let mut hasConst = false
+      let mut p = usize.ZERO
+      while p < pCount {
+        if List<u8>.get(&pState, cStart + p) == 1 {
+          hasConst = true
+          break
+        }
+        p = p + usize.ONE
+      }
+      if hasConst {
+        let candMut = List<InlineCandidate>.asMutSlice(&mut candidates.*)
+        let f = &mut candMut[ci].function
+        let uses = run f.useCounts()
+        let usesSlice = List<usize>.asSlice(&uses)
+        let mut replParams = List<u64>.make()
+        let mut replConsts = List<u64>.make()
+        p = usize.ZERO
+        while p < pCount {
+          let ps = cStart + p
+          if List<u8>.get(&pState, ps) == 1 {
+            let paramVal = List<u64>.get(&f.arguments, p)
+            let pIdx = u64.toUsize(paramVal)
+            if pIdx < usesSlice.length && usesSlice[pIdx] > usize.ZERO {
+              let pKind = f.kindOf(paramVal)
+              let low = List<u64>.get(&pLow, ps)
+              let high = List<u64>.get(&pHigh, ps)
+              let cVal = run f.exactConstant(pKind, low, high)
+              run List<u64>.append(&mut replParams, paramVal)
+              run List<u64>.append(&mut replConsts, cVal)
+              List<u8>.set(&mut appliedState, ps, 1)
+              List<u64>.set(&mut appliedLow, ps, low)
+              List<u64>.set(&mut appliedHigh, ps, high)
+            }
+          }
+          p = p + usize.ONE
+        }
+        let rLen = List<u64>.length(&replParams)
+        if rLen > usize.ZERO {
+          let vc = f.valueCount()
+          let mut sub = run List<u64>.makeWithCapacity(vc)
+          run List<u64>.appendRepeated(&mut sub, none(), vc)
+          let mut ri = usize.ZERO
+          while ri < rLen {
+            List<u64>.set(&mut sub, u64.toUsize(List<u64>.get(&replParams, ri)), List<u64>.get(&replConsts, ri))
+            ri = ri + usize.ONE
+          }
+          f.substitute(&mut sub)
+          roundChanged = true
+        }
+        drop candMut
+      }
+      ci = ci + usize.ONE
+    }
+    if !roundChanged { break }
+    round = round + usize.ONE
+  }
+
+  // Compute deterministic per-candidate specialization hashes for `BodyCache` invalidation.
+  let candSliceFinal = List<InlineCandidate>.asSlice(&candidates.*)
+  ci = usize.ZERO
+  while ci < n {
+    let cStart = pStartSlice[ci]
+    let cEnd = pStartSlice[ci + usize.ONE]
+    let pCount = cEnd - cStart
+    let f = &candSliceFinal[ci].function
+    let mut h: u64 = 0xcbf29ce484222325
+    let mut anyApplied = false
+    let mut p = usize.ZERO
+    while p < pCount {
+      let ps = cStart + p
+      if List<u8>.get(&appliedState, ps) == 1 {
+        anyApplied = true
+        let paramVal = List<u64>.get(&f.arguments, p)
+        h = Hash.combine(h, usize.toU64(p))
+        h = hashKind(h, f.kindOf(paramVal))
+        h = Hash.combine(h, List<u64>.get(&appliedLow, ps))
+        h = Hash.combine(h, List<u64>.get(&appliedHigh, ps))
+      }
+      p = p + usize.ONE
+    }
+    if anyApplied {
+      if h == 0 { h = 1 }
+      List<u64>.set(&mut hashes, ci, h)
+    }
+    ci = ci + usize.ONE
+  }
+  return move hashes
+}
+
 /// Runs bottom-up SCC-ordered SSA inlining across `candidates` under `budget`.
 ///
 /// - Acyclic callees are inlined before callers; callers record each consulted callee's
@@ -1942,11 +2282,16 @@ pub effect fn inlineModule(
   let scc = run computeCallGraphSccs(List<InlineCandidate>.asSlice(&candidates.*))
 
   // Count direct call sites and address-taken symbols across the module so single-callsite
-  // internal (`static`) callees receive a zero-growth inlining bonus.
+  // internal (`static`) callees receive a zero-growth inlining bonus and constant-arg propagation.
   let mut callSiteCounts = run List<usize>.makeWithCapacity(n)
   run List<usize>.appendRepeated(&mut callSiteCounts, usize.ZERO, n)
   let mut addrTaken = run List<bool>.makeWithCapacity(n)
-  run List<bool>.appendRepeated(&mut addrTaken, false, n)
+  let mut initIdx = usize.ZERO
+  while initIdx < n {
+    let candSlice0 = List<InlineCandidate>.asSlice(&candidates.*)
+    run List<bool>.append(&mut addrTaken, candSlice0[initIdx].addressTaken)
+    initIdx = initIdx + usize.ONE
+  }
   let mut scanIdx = usize.ZERO
   while scanIdx < n {
     let candSlice = List<InlineCandidate>.asSlice(&candidates.*)
@@ -1983,12 +2328,18 @@ pub effect fn inlineModule(
         }
         ii = ii + usize.ONE
       }
-      if blk.value != none() && f.isConstant(blk.value) {
-        let kc = f.constantOf(blk.value)
-        if kc.form == ConstantForm.Symbol {
-          let ci = findCandidateBySymbol(candSlice, f.symbolName(kc.symbol))
-          if ci != usize.MAX { List<bool>.set(&mut addrTaken, ci, true) }
+      let exitVals: [u64; 4] = [blk.value, blk.secondValue, blk.thirdValue, blk.fourthValue]
+      let mut xvi = usize.ZERO
+      while xvi < 4 {
+        let xv = exitVals[xvi]
+        if xv != none() && f.isConstant(xv) {
+          let kc = f.constantOf(xv)
+          if kc.form == ConstantForm.Symbol {
+            let ci = findCandidateBySymbol(candSlice, f.symbolName(kc.symbol))
+            if ci != usize.MAX { List<bool>.set(&mut addrTaken, ci, true) }
+          }
         }
+        xvi = xvi + usize.ONE
       }
       let edges = List<Edge>.asSlice(&blk.edges)
       let mut ei = usize.ZERO
@@ -2012,6 +2363,14 @@ pub effect fn inlineModule(
     scanIdx = scanIdx + usize.ONE
   }
 
+  // Propagate uniform constant arguments into non-address-taken internal callees before
+  // snapshotting pre-inlining digests and running SCC inlining.
+  let constArgHashes = run propagateInternalConstArgs(
+    &mut candidates.*,
+    List<bool>.asSlice(&addrTaken),
+    List<usize>.asSlice(&callSiteCounts),
+  )
+
   // Snapshot pre-inlining digests for all functions.
   let mut preDigests = run List<u64>.makeWithCapacity(n)
   let mut postDigests = run List<u64>.makeWithCapacity(n)
@@ -2032,6 +2391,7 @@ pub effect fn inlineModule(
         preDigest: d,
         postDigest: d,
         inlinedCallCount: usize.ZERO,
+        constArgHash: List<u64>.get(&constArgHashes, i),
         reads: List<CalleeDecision>.make(),
       },
     )
