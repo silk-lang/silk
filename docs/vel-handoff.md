@@ -18,11 +18,11 @@ Milestones **S1 through S10** of the `vel` language front end, incremental modul
 *(Prior milestones on `main` include `S1`–`S5`, `S6` generics & `MonoCache`, `S7` prelude `Option`/`Result` & `try`, `S8` pipe `|>` & interfaces, and `examples/`.)*
 
 ### Verification Baseline
-- **`silk-compiler check`** (`165 modules`): exit `0` (`0` errors, `0` warnings; re-run post-rebase on `127ec9f`).
-- **`silk-compiler test --root src/lang/ModuleCases.silk`**: `13 passed, 0 failed` (`velClosuresAndCombinators` `PASS 2370 ms`, `velEffectsAndServices` `PASS 2245 ms`; re-run post-rebase on `127ec9f`).
-- **`silk-compiler task bench-vel --release`** (verified right before final backend Round 25–34 rebase on identical S1–S10 compiler): `22/22 PASS`, `0` unnecessary misses, `57` modules in `31 ms` cold / `0 ms` warm no-op / `5–6 ms` body-only edits.
-- **`examples/{hello,shapes,pipeline,effects}/main.vel`** at both `-O0` and `-O2` with `release/silkc`: all 8 runs exit `0`.
-- **`compiler/src/c/` diff vs `origin/main`:** empty (`0` changes; C baseline `silkc cc` remains strictly isolated).
+- **`silk-compiler check`** (`165 modules`): exit `0` (`0` errors, `0` warnings).
+- **`silk-compiler test --root src/lang/ModuleCases.silk`**: `15 passed, 0 failed` (`velBrandTypes` `PASS 1234 ms`, `velClosuresAndCombinators` `PASS 1698 ms`, `velEffectsAndServices` `PASS 1565 ms`, `velRealisticFeatureCacheInvalidation` `PASS 1474 ms`).
+- **`silk-compiler task bench-vel`** (dev `vel-bench` on `x86_64-unknown-linux-gnu`): `30/30 PASS`, `0` unnecessary misses, `61` modules (`152 ms` cold / `2 ms` warm no-op / `19–34 ms` body and single-module feature edits; `-g` warm edit `52 ms`).
+- **`examples/{hello,shapes,pipeline,effects}/main.vel`** with `release/silkc` across `--backend=direct -O0`, `--backend=direct -O2`, and `--backend=llvm -O2`: all `12/12` runs exit `0`.
+- **`compiler/src/c/` and `compiler/src/backend/` isolation:** `compiler/src/backend/` has `0` changes vs `HEAD`; `compiler/src/c/` touches only `CompileUnit.silk` for pure-C multi-TU ELF64 local-symbol qualification (`qualifyX86LocalSymbols`, mirroring `qualifyA64LocalSymbols`, per `AGENTS.md`; zero `vel`-specific features).
 
 ---
 
@@ -41,7 +41,7 @@ Milestones **S1 through S10** of the `vel` language front end, incremental modul
 
 ### Key Architectural Details (S8–S10)
 - **Diagnostic Catalog (`compiler/src/lang/Diag.silk`):** `DiagCode` is `pub enum (u16) DiagCode` (avoiding Silk's default `u8` 256-variant cap). Catalog count is `277` (`V0001`–`V0057` for `vel`; `C0001`–`C0220` for C).
-- **Module Interface Version:** `MOD_IFACE_VERSION = 7` in `compiler/src/lang/ModuleInterface.silk`. Serializes/hashes generics, interfaces/impls, closure fat-pointer provenance, `Effect` provenance, `ExportedTypeKind.Brand` wrapper types, `effect fn` metadata, and ambient TLS slot / default method decls.
+- **Module Interface & Cache Formats:** `MOD_IFACE_VERSION = 8` in `compiler/src/lang/ModuleInterface.silk` and `MAGIC_VEL_SCAN = 0x32534D56` (`VMS2`) in `compiler/src/lang/PersistCache.silk`. Serializes/hashes generics, interfaces/impls, `*dyn` and bounded-generic referenced `ExportedInterface` hashes (Step `4b-2`), closure fat-pointer provenance, `Effect` provenance, `ExportedTypeKind.Brand` wrapper types, `effect fn` metadata, ambient TLS slot / default method decls, and per-member namespace import usage (`ModuleGraph.silk`/`Driver.silk`); `CompileUnit.silk` records typedef/alias/interface identifier reads for `-O0` `BodyCache` soundness and qualifies TU-local ELF64 symbols via `qualifyX86LocalSymbols`.
 - **Zero-Cost Services Design:**
   - Explicit (`? Allocator`) and branded (`? Brand<.scratch, Allocator>`) services lower to hidden `*dyn` parameters in canonical sorted order.
   - `ambient interface Logger` + stateless `impl Logger { ... }` avoids dummy structs and avoids Silk's whole-program `AmbientTable` (`Intrinsic.ambientCount()`), keeping one module-owned 16-byte `SC_THREAD_LOCAL` slot (`__vel_ambient__<mod>__<Iface>`) per ambient interface so unrelated modules never recompile when new ambient interfaces are added.
@@ -58,8 +58,8 @@ Milestones **S1 through S10** of the `vel` language front end, incremental modul
   - `Parser.silk`, `Stmt.silk`, `Scope.silk`, `Type.silk`, `TypedTree.silk`, `Diag.silk` — frontend, scoping, type arena, typed IR, diagnostics.
   - `Generics.silk`, `Interfaces.silk`, `Closures.silk`, `Effects.silk` — `S6`/`S8`/`S9`/`S10` semantic & canonical mangling subsystems.
   - `LowerSsa.silk`, `LowerData.silk`, `CompileUnit.silk` — SSA/data lowering, synthetic lambda/effect thunks, direct/LLVM emission.
-  - `ModuleCases.silk` — end-to-end multi-module compiler test suite (13 tests, `S1`–`S10`).
-  - `BenchVel.silk` — 22-scenario / 57-module incremental build benchmark (`vel` vs `silkc cc` vs `clang+ninja`).
+  - `ModuleCases.silk` — end-to-end multi-module compiler test suite (15 tests, `S1`–`S10`, `Brand`, realistic cache invalidation).
+  - `BenchVel.silk` — 30-scenario / 61-module incremental build benchmark (`vel` vs `silkc cc` vs `clang+ninja`).
 - **Backend fix:** `compiler/src/backend/AArch64Emit.silk` (lines ~2129–2172).
 - **Documentation:** `docs/invariants.md`, `docs/vel-handoff.md` (this file).
 - **Runnable Examples (camelCase):** `examples/`
@@ -89,13 +89,13 @@ Run from `compiler/` inside `silk-lite` (adjust `silk` compiler & `--stdlib` pat
 # 1. Type & borrow check the compiler
 silk-compiler check
 
-# 2. Run all 13 vel language/compiler end-to-end tests
+# 2. Run all 15 vel language/compiler end-to-end tests
 silk-compiler test --root src/lang/ModuleCases.silk
 
 # 3. Build release silkc binary
 silk-compiler build --release
 
-# 4. Run the 22-scenario / 57-module vel incremental benchmark
+# 4. Run the 30-scenario / 61-module vel incremental benchmark
 silk-compiler task bench-vel --release
 ```
 
@@ -132,5 +132,4 @@ Run the examples with `silkc`:
 - **Future Borrow Checker & `unsafe` Gating:** Evolve `*Self`/`*const Self`, `*dyn`, closure ref captures, and stack `Effect` / closure envs toward checked references (`&T`/`&mut T`) and lifetime safety (with explicit allocator-backed escaping closures/effects), while moving raw C pointers/casts behind `unsafe`.
 - **Incremental Fixups & Polish:**
   - Emit `V0056` diagnostic for out-of-scope `Iface.m()`.
-  - Add `S8`/`S9`/`S10` modules/scenarios into `BenchVel.silk` to guard cold/warm incremental latency on interfaces, closures, and effects.
   - Standard library building blocks in `.vel`: slices (`[]T`), strings, standard `Allocator`/`Arena`, and `Logger`.
