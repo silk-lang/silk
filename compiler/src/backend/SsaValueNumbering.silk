@@ -706,6 +706,8 @@ effect fn visitBlock(state: &mut Numbering, function: &mut SsaFunction, graph: &
     added = added + run uncheck(&mut state.*, &mut function.*, graph, block, at + added, instruction)
     added = added + run reassociateIndexOffset(&mut state.*, &mut function.*, graph, block, at + added, instruction)
     added = added + run foldIndexedAccess(&mut state.*, &mut function.*, graph, block, at + added, instruction)
+    added = added + run foldBitfieldCompare(&mut state.*, &mut function.*, graph, block, at + added, instruction)
+    added = added + run simplifyRotateShiftAmt(&mut state.*, &mut function.*, graph, block, at + added, instruction)
     added = added + run foldRangeAnd(&mut state.*, &mut function.*, block, at + added, instruction)
     added = added + run foldBitMaskOr(&mut state.*, &mut function.*, block, at + added, instruction)
     added = added + run strengthReduceSignedDivRem(&mut state.*, &mut function.*, graph, block, at + added, instruction)
@@ -785,12 +787,216 @@ effect fn visitBlock(state: &mut Numbering, function: &mut SsaFunction, graph: &
   return ()
 }
 
-// Reassociates `Index(Offset(base, c1), idx)` -> `Offset(Index(base, idx), c1)` so constant
-// struct/array base offsets move outside `Index`, merge with adjacent `Offset(..., c2)` via
-// `SsaFolding.offsetOf`, and fold directly into `Load`/`Store` memory offsets.
-// When `function.inboundsIndex` is set (`SsaLlvm` `gep inbounds`), requires `c1` and `idx` to
-// share the same sign so `base + idx` stays strictly inside `[base, base + c1 + idx]`.
-effect fn reassociateIndexOffset(
+// Whether `base + (x << shift)` stays provably inbounds of the object reached by
+// `indexResult = base + ((x + delta) << shift)`, so `function.inboundsIndex` may stay enabled.
+fn isScaledIndexReassocInboundsSafe(
+  state: &Numbering,
+  graph: &SsaGraph,
+  function: &SsaFunction,
+  block: usize,
+  instruction: usize,
+  indexResult: u64,
+  x: u64,
+  deltaBits: u64,
+  shift: u64,
+  dispSigned: i64,
+) -> bool {
+  if dispSigned > 0 {
+    let deltaSigned = u64.wrappingToI64(deltaBits)
+    if deltaSigned <= 0 { return false }
+    let xRange = rangeOf(state, graph, function, x, rangeDepth())
+    let maxPos = u64.shiftRight(0x7FFFFFFFFFFFFFFF, shift)
+    let cPos = i64.wrappingToU64(deltaSigned)
+    return xRange.high <= maxPos && cPos <= maxPos - xRange.high
+  }
+  if dispSigned < 0 && dispSigned > -4096 && indexResult != none() {
+    let needBytes = i64.wrappingToU64(0 - dispSigned)
+    let insts = List<usize>.asSlice(&function.block(block).instructions)
+    let mut at = usize.ZERO
+    while at < insts.length && insts[at] != instruction { at = at + usize.ONE }
+    at = at + usize.ONE
+    while at < insts.length {
+      let id = insts[at]
+      let inst = function.instruction(id)
+      if !inst.removed {
+        match inst.operation {
+          Operation.Load {offset, isVolatile, ..} => {
+            if !isVolatile {
+              let ops = function.operandsOf(id)
+              if ops.length >= usize.ONE && resolve(state, ops[usize.ZERO]) == indexResult {
+                let sz = usize.toU64(inst.kind.storeSize())
+                if offset < 4096 && sz > 0 && sz <= 64 && offset + sz >= needBytes {
+                  return true
+                }
+              }
+            }
+          }
+          Operation.Store {offset, isVolatile, ..} => {
+            if !isVolatile {
+              let ops = function.operandsOf(id)
+              if ops.length >= 2 && resolve(state, ops[usize.ONE]) == indexResult {
+                let sz = usize.toU64(function.kindOf(ops[usize.ZERO]).storeSize())
+                if offset < 4096 && sz > 0 && sz <= 64 && offset + sz >= needBytes {
+                  return true
+                }
+              }
+            }
+          }
+          _ => {}
+        }
+        if inst.operation.hasSideEffects() || function.mayTrap(id) { return false }
+      }
+      at = at + usize.ONE
+    }
+  }
+  return false
+}
+
+// Reassociates 64-bit `Index(base, Shl/Mul(Add/Sub(x, c), s))` (with `s` in `{0, 1, 2, 3}`,
+// strictly 64-bit `Add`/`Sub` without peeking through `ZExt`, and signed `disp = (c << s)`
+// fitting `i32`) into `Offset(Index(base, Shl(x, s)), disp)` so `lea disp(base, x, 1<<s)` and
+// BaseIndex+disp memory operands fold directly and eliminate `x + c`.
+effect fn reassociateIndexScaled(
+  state: &mut Numbering,
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  block: usize,
+  position: usize,
+  instruction: usize,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  if function.addressBits != 64 { return usize.ZERO }
+  let found = function.instruction(instruction)
+  if found.removed { return usize.ZERO }
+  if let Operation.Index = found.operation {} else { return usize.ZERO }
+  let ops = function.operandsOf(instruction)
+  if ops.length != 2 { return usize.ZERO }
+  let base = resolve(&state.*, ops[usize.ZERO])
+  let scaled = resolve(&state.*, ops[usize.ONE])
+  if base == none() || function.isBits(base) || scaled == none() || function.isConstant(scaled) { return usize.ZERO }
+  let scaledKind = function.kindOf(scaled)
+  if !scaledKind.isInteger() || scaledKind.isVector() || scaledKind.bits != 64 { return usize.ZERO }
+
+  let mut shift: u64 = 0
+  let mut addVal = scaled
+  let pScaled = function.producerOf(scaled)
+  if pScaled != usize.MAX {
+    let sInst = function.instruction(pScaled)
+    if !sInst.removed && sInst.kind.equals(scaledKind) {
+      match sInst.operation {
+        Operation.Binary {operation: Binary.Shl} => {
+          let sOps = function.operandsOf(pScaled)
+          if sOps.length == 2 {
+            let amt = resolve(&state.*, sOps[usize.ONE])
+            if function.isBits(amt) {
+              let sh = masked(function.constantOf(amt).low, 64)
+              if sh >= 1 && sh <= 3 {
+                shift = sh
+                addVal = resolve(&state.*, sOps[usize.ZERO])
+              }
+            }
+          }
+        }
+        Operation.Binary {operation: Binary.Mul} => {
+          let mOps = function.operandsOf(pScaled)
+          if mOps.length == 2 {
+            let m0 = resolve(&state.*, mOps[usize.ZERO])
+            let m1 = resolve(&state.*, mOps[usize.ONE])
+            let mut factor: u64 = 0
+            let mut inner = none()
+            if function.isBits(m1) && !function.isConstant(m0) {
+              factor = masked(function.constantOf(m1).low, 64)
+              inner = m0
+            } else if function.isBits(m0) && !function.isConstant(m1) {
+              factor = masked(function.constantOf(m0).low, 64)
+              inner = m1
+            }
+            if inner != none() {
+              if factor == 2 { shift = 1 addVal = inner }
+              else if factor == 4 { shift = 2 addVal = inner }
+              else if factor == 8 { shift = 3 addVal = inner }
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+
+  if addVal == none() || function.isConstant(addVal) { return usize.ZERO }
+  let addKind = function.kindOf(addVal)
+  // Strictly 64-bit `Add`/`Sub`: NEVER peek through `Cast.ZExt(32->64)` because
+  // `(uint32_t)(0 - 1) == 0xFFFFFFFF != -1`.
+  if !addKind.isInteger() || addKind.isVector() || addKind.bits != 64 { return usize.ZERO }
+  let addProd = function.producerOf(addVal)
+  if addProd == usize.MAX { return usize.ZERO }
+  let addInst = function.instruction(addProd)
+  if addInst.removed || !addInst.kind.equals(addKind) { return usize.ZERO }
+  let aOps = function.operandsOf(addProd)
+  if aOps.length != 2 { return usize.ZERO }
+  let a0 = resolve(&state.*, aOps[usize.ZERO])
+  let a1 = resolve(&state.*, aOps[usize.ONE])
+  let mut x = none()
+  let mut deltaBits: u64 = 0
+  match addInst.operation {
+    Operation.Binary {operation: Binary.Add} => {
+      if function.isBits(a1) && !function.isConstant(a0) {
+        x = a0
+        deltaBits = masked(function.constantOf(a1).low, 64)
+      } else if function.isBits(a0) && !function.isConstant(a1) {
+        x = a1
+        deltaBits = masked(function.constantOf(a0).low, 64)
+      } else {
+        return usize.ZERO
+      }
+    }
+    Operation.Binary {operation: Binary.Sub} => {
+      if function.isBits(a1) && !function.isConstant(a0) {
+        x = a0
+        deltaBits = u64.wrappingSubtract(0, masked(function.constantOf(a1).low, 64))
+      } else {
+        return usize.ZERO
+      }
+    }
+    _ => { return usize.ZERO }
+  }
+  if x == none() || function.isConstant(x) { return usize.ZERO }
+  let xKind = function.kindOf(x)
+  if !xKind.isInteger() || xKind.isVector() || xKind.bits != 64 { return usize.ZERO }
+  let dispBits = u64.shiftLeft(deltaBits, shift)
+  if dispBits == 0 { return usize.ZERO }
+  let dispSigned = u64.wrappingToI64(dispBits)
+  if dispSigned < -2147483648 || dispSigned > 2147483647 { return usize.ZERO }
+  if addInst.block != block && (dispSigned < -4096 || dispSigned > 4096) { return usize.ZERO }
+
+  if function.inboundsIndex
+    && !isScaledIndexReassocInboundsSafe(&state.*, graph, &function.*, block, instruction, found.result, x, deltaBits, shift, dispSigned) {
+    function.inboundsIndex = false
+  }
+
+  let addrKind = found.kind
+  let place = found.place
+  let mut added = usize.ZERO
+  let mut idxOperand = x
+  if shift > 0 {
+    let shiftConst = run function.constant(Kind.integer(64), shift)
+    let newShl = run function.insertInstruction(block, position, Operation.Binary {operation: Binary.Shl}, Kind.integer(64), &[x, shiftConst], place)
+    run grow(&mut state.*, newShl)
+    let newShlId = List<usize>.get(&function.block(block).instructions, position)
+    run visitInstruction(&mut state.*, &mut function.*, graph, newShlId)
+    idxOperand = resolve(&state.*, newShl)
+    added = usize.ONE
+  }
+  let newIdx = run function.insertInstruction(block, position + added, Operation.Index, addrKind, &[base, idxOperand], place)
+  run grow(&mut state.*, newIdx)
+  let newIdxId = List<usize>.get(&function.block(block).instructions, position + added)
+  run visitInstruction(&mut state.*, &mut function.*, graph, newIdxId)
+  let resolvedIdx = resolve(&state.*, newIdx)
+  function.replaceWithUnary(instruction, Operation.Offset {offset: dispBits}, resolvedIdx)
+  state.changed = true
+  return added + usize.ONE
+}
+
+effect fn reassociateIndexBaseOffset(
   state: &mut Numbering,
   function: &mut SsaFunction,
   graph: &SsaGraph,
@@ -840,8 +1046,203 @@ effect fn reassociateIndexOffset(
   let newIdx = run function.insertInstruction(block, position, Operation.Index, addrKind, &[rootBase, idx], place)
   run grow(&mut state.*, newIdx)
   let newIdxId = List<usize>.get(&function.block(block).instructions, position)
+  let extra = run reassociateIndexScaled(&mut state.*, &mut function.*, graph, block, position, newIdxId)
   run visitInstruction(&mut state.*, &mut function.*, graph, newIdxId)
-  function.replaceWithUnary(instruction, Operation.Offset {offset: c1Masked}, newIdx)
+  function.replaceWithUnary(instruction, Operation.Offset {offset: c1Masked}, resolve(&state.*, newIdx))
+  state.changed = true
+  return usize.ONE + extra
+}
+
+// Reassociates `Index(Offset(base, c1), idx)` -> `Offset(Index(base, idx), c1)` and 64-bit
+// `Index(base, Shl/Mul(Add/Sub(x, c), s))` -> `Offset(Index(base, Shl(x, s)), c << s)` so constant
+// displacements move outside `Index`, merge via `SsaFolding.offsetOf`, and fold into `lea`/memory ops.
+effect fn reassociateIndexOffset(
+  state: &mut Numbering,
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  block: usize,
+  position: usize,
+  instruction: usize,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let addedBase = run reassociateIndexBaseOffset(&mut state.*, &mut function.*, graph, block, position, instruction)
+  if addedBase > usize.ZERO { return addedBase }
+  return run reassociateIndexScaled(&mut state.*, &mut function.*, graph, block, position, instruction)
+}
+
+// Verifies that each `(chainVals[i], chainUsers[i])` link has strictly one use in `function`
+// (scanning live and not-yet-swept removed instructions, exits, and edge arguments).
+fn hasSingleUseChain(function: &SsaFunction, vals: &[u64], users: &[usize], count: usize, cmpInst: usize) -> bool {
+  if count == usize.ZERO || count > 4 { return false }
+  let mut seen: [usize; 4] = [usize.ZERO; 4]
+  let blockCount = function.blockCount()
+  let mut b = usize.ZERO
+  while b < blockCount {
+    let blk = function.block(b)
+    let mut ci = usize.ZERO
+    while ci < count {
+      let v = vals[ci]
+      if blk.value == v || blk.secondValue == v || blk.thirdValue == v || blk.fourthValue == v {
+        return false
+      }
+      ci = ci + usize.ONE
+    }
+    let insts = List<usize>.asSlice(&blk.instructions)
+    let mut ii = usize.ZERO
+    while ii < insts.length {
+      let id = insts[ii]
+      let ops = function.operandsOf(id)
+      let mut oi = usize.ZERO
+      while oi < ops.length {
+        let op = ops[oi]
+        ci = usize.ZERO
+        while ci < count {
+          if op == vals[ci] {
+            let expected = if users[ci] == usize.MAX { cmpInst } else { users[ci] }
+            if id != expected { return false }
+            seen[ci] = seen[ci] + usize.ONE
+            if seen[ci] > usize.ONE { return false }
+          }
+          ci = ci + usize.ONE
+        }
+        oi = oi + usize.ONE
+      }
+      ii = ii + usize.ONE
+    }
+    let edges = List<Edge>.asSlice(&blk.edges)
+    let mut ei = usize.ZERO
+    while ei < edges.length {
+      let args = List<u64>.asSlice(&edges[ei].arguments)
+      let mut ai = usize.ZERO
+      while ai < args.length {
+        let arg = args[ai]
+        ci = usize.ZERO
+        while ci < count {
+          if arg == vals[ci] { return false }
+          ci = ci + usize.ONE
+        }
+        ai = ai + usize.ONE
+      }
+      ei = ei + usize.ONE
+    }
+    b = b + usize.ONE
+  }
+  let mut ci = usize.ZERO
+  while ci < count {
+    if seen[ci] != usize.ONE { return false }
+    ci = ci + usize.ONE
+  }
+  return true
+}
+
+// Strength-reduces bitfield shift+mask/trunc equality/inequality comparisons (both `k == 0` and
+// `k != 0`, optional `Cast.Trunc` to `8`/`16` bits and optional outer `Cast.ZExt`) into
+// `Compare(Eq/Ne, And(x, shiftedMask), shiftedK)` in `x`'s width by inserting a fresh `And`
+// (never mutating earlier instructions in place, so GVN substitutions can never alias).
+effect fn foldBitfieldCompare(
+  state: &mut Numbering,
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  block: usize,
+  position: usize,
+  instruction: usize,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let found = function.instruction(instruction)
+  if found.removed || found.kind.isVector() { return usize.ZERO }
+  let pred = match found.operation {
+    Operation.Compare {predicate} => predicate
+    _ => { return usize.ZERO }
+  }
+  if pred != Predicate.Eq && pred != Predicate.Ne { return usize.ZERO }
+  let ops = function.operandsOf(instruction)
+  if ops.length != 2 { return usize.ZERO }
+  let left = resolve(&state.*, ops[usize.ZERO])
+  let right = resolve(&state.*, ops[usize.ONE])
+  let bf = SsaFolding.matchBitfieldCompare(&function.*, left, right)
+  if !bf.valid { return usize.ZERO }
+  // Constant-result cases are folded cleanly by `SsaFolding.comparison` during `visitInstruction`.
+  if u64.bitAnd(bf.k, u64.bitNot(bf.effectiveMask)) != 0 || bf.effectiveMask == 0 || function.isBits(bf.x) {
+    return usize.ZERO
+  }
+  let srcBits = bf.srcKind.bits
+  let shiftedMask = masked(u64.shiftLeft(bf.effectiveMask, bf.shift), srcBits)
+  let shiftedK = masked(u64.shiftLeft(bf.k, bf.shift), srcBits)
+  if shiftedMask == 0 { return usize.ZERO }
+  // For 64-bit operands, keep both immediates within x86-64 `imm32` (`<= 0x7FFFFFFF`).
+  if srcBits == 64 && (shiftedMask > 0x7FFFFFFF || shiftedK > 0x7FFFFFFF) { return usize.ZERO }
+  if !hasSingleUseChain(&function.*, &bf.chainVals, &bf.chainUsers, bf.chainLen, instruction) {
+    return usize.ZERO
+  }
+  let maskConst = run function.constant(bf.srcKind, shiftedMask)
+  let kConst = run function.constant(bf.srcKind, shiftedK)
+  let newAnd = run function.insertInstruction(block, position, Operation.Binary {operation: Binary.And}, bf.srcKind, &[bf.x, maskConst], found.place)
+  run grow(&mut state.*, newAnd)
+  let newAndId = List<usize>.get(&function.block(block).instructions, position)
+  run visitInstruction(&mut state.*, &mut function.*, graph, newAndId)
+  let resolvedAnd = resolve(&state.*, newAnd)
+  function.setOperand(instruction, usize.ZERO, resolvedAnd)
+  function.setOperand(instruction, usize.ONE, kConst)
+  state.changed = true
+  return usize.ONE
+}
+
+// Strips a redundant modulo-width shift mask wrapped inside `Cast.ZExt` on a scalar 32/64-bit
+// `Operation.Rotate` (`Rotate(v, ZExt(And(x, M)))` -> `Rotate(v, ZExt(x))`) when both the `ZExt`
+// and `And` are single-use, inserting a fresh `ZExt` (never mutating earlier instructions).
+effect fn simplifyRotateShiftAmt(
+  state: &mut Numbering,
+  function: &mut SsaFunction,
+  graph: &SsaGraph,
+  block: usize,
+  position: usize,
+  instruction: usize,
+) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let found = function.instruction(instruction)
+  if found.removed || found.kind.isVector() || !found.kind.isInteger() { return usize.ZERO }
+  if found.kind.bits != 32 && found.kind.bits != 64 { return usize.ZERO }
+  if let Operation.Rotate {..} = found.operation {} else { return usize.ZERO }
+  let ops = function.operandsOf(instruction)
+  if ops.length != 2 { return usize.ZERO }
+  let amt = resolve(&state.*, ops[usize.ONE])
+  if amt == none() || function.isConstant(amt) { return usize.ZERO }
+  let zProd = function.producerOf(amt)
+  if zProd == usize.MAX { return usize.ZERO }
+  let zInst = function.instruction(zProd)
+  if zInst.removed { return usize.ZERO }
+  if let Operation.Cast {operation: Cast.ZExt} = zInst.operation {} else { return usize.ZERO }
+  let zOps = function.operandsOf(zProd)
+  if zOps.length != usize.ONE { return usize.ZERO }
+  let andVal = resolve(&state.*, zOps[usize.ZERO])
+  if andVal == none() || function.isConstant(andVal) { return usize.ZERO }
+  let andKind = function.kindOf(andVal)
+  let minBits: usize = if found.kind.bits == 64 { 6 } else { 5 }
+  if andKind.isVector() || !andKind.isInteger() || andKind.bits < minBits || andKind.bits >= found.kind.bits {
+    return usize.ZERO
+  }
+  let andProd = function.producerOf(andVal)
+  if andProd == usize.MAX { return usize.ZERO }
+  let andInst = function.instruction(andProd)
+  if andInst.removed { return usize.ZERO }
+  if let Operation.Binary {operation: Binary.And} = andInst.operation {} else { return usize.ZERO }
+  let aOps = function.operandsOf(andProd)
+  if aOps.length != 2 { return usize.ZERO }
+  let a0 = resolve(&state.*, aOps[usize.ZERO])
+  let a1 = resolve(&state.*, aOps[usize.ONE])
+  let mask = usize.toU64(found.kind.bits - usize.ONE)
+  let mut rawShift = none()
+  if function.isBits(a1) && !function.isConstant(a0) && (masked(function.constantOf(a1).low, andKind.bits) & mask) == mask {
+    rawShift = a0
+  } else if function.isBits(a0) && !function.isConstant(a1) && (masked(function.constantOf(a0).low, andKind.bits) & mask) == mask {
+    rawShift = a1
+  }
+  if rawShift == none() { return usize.ZERO }
+  let vals: [u64; 4] = [amt, andVal, none(), none()]
+  let users: [usize; 4] = [usize.MAX, zProd, usize.MAX, usize.MAX]
+  if !hasSingleUseChain(&function.*, &vals, &users, 2, instruction) { return usize.ZERO }
+  let newZExt = run function.insertInstruction(block, position, Operation.Cast {operation: Cast.ZExt}, found.kind, &[rawShift], found.place)
+  run grow(&mut state.*, newZExt)
+  let newZExtId = List<usize>.get(&function.block(block).instructions, position)
+  run visitInstruction(&mut state.*, &mut function.*, graph, newZExtId)
+  function.setOperand(instruction, usize.ONE, resolve(&state.*, newZExt))
   state.changed = true
   return usize.ONE
 }

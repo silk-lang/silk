@@ -38,6 +38,7 @@
 //! reach. Blocks keep their relative order, so numbering depends only on the function.
 
 import backend.SsaDeadCode
+import backend.SsaFolding
 import backend.SsaFunction {Binary, Cast, Definition, Edge, Exit, Kind, Operation, Predicate, SsaFunction, expectFalse, expectTrue, masked, none}
 import backend.SsaGraph {SsaGraph}
 import backend.SsaPromotion
@@ -69,6 +70,7 @@ pub effect fn simplify(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? 
     if run collapseIdentitySwitches(&mut function.*) { now = true }
     if run fuseCorrelatedBranches(&mut function.*) { now = true }
     if run sinkCommonDiamondStores(&mut function.*) { now = true }
+    if run collapseGuardedRotates(&mut function.*) { now = true }
     if run speculateBranches(&mut function.*) { now = true }
     if run joinBranches(&mut function.*) { now = true }
     if run function.compact() { now = true }
@@ -230,12 +232,50 @@ fn valueDependsOnConstParamInBlock(function: &SsaFunction, block: usize, value: 
 }
 
 fn defersForThreading(function: &SsaFunction, target: usize, first: &[u64], second: &[u64], differing: usize) -> bool {
-  if differing < 2 { return false }
   let tb = function.block(target)
-  if tb.exit != Exit.Branch && tb.exit != Exit.Switch { return false }
   let params = List<u64>.asSlice(&tb.parameters)
   if params.length != first.length { return false }
-  return valueDependsOnConstParamInBlock(function, target, tb.value, params, first, second, 8)
+  if differing >= 2 {
+    if tb.exit != Exit.Branch && tb.exit != Exit.Switch { return false }
+    return valueDependsOnConstParamInBlock(function, target, tb.value, params, first, second, 8)
+  }
+  // Defer a 1-parameter scalar float join when one edge passes a float constant and `target`
+  // branches on a constant float comparison of that parameter (e.g. `hit_sphere` `-1.0` -> `t > 0.0`),
+  // so `SsaThreading` threads the constant edge directly to its target without hiding it in a
+  // `Select` (while leaving non-constant compares like `tmax >= dmax(0.001, tmin)` untouched).
+  if differing == usize.ONE && tb.exit == Exit.Branch && List<usize>.length(&tb.instructions) <= 6 {
+    let cProd = function.producerOf(tb.value)
+    if cProd != usize.MAX && !function.isStrictFloatOp(cProd) {
+      let cInst = function.instruction(cProd)
+      if !cInst.removed && cInst.block == target {
+        if let Operation.Compare {..} = cInst.operation {
+          let cOps = function.operandsOf(cProd)
+          if cOps.length == 2 {
+            let mut testedParam = none()
+            if function.isBits(cOps[usize.ONE]) && !function.isBits(cOps[usize.ZERO]) {
+              testedParam = cOps[usize.ZERO]
+            } else if function.isBits(cOps[usize.ZERO]) && !function.isBits(cOps[usize.ONE]) {
+              testedParam = cOps[usize.ONE]
+            }
+            if testedParam != none() {
+              let tk = function.kindOf(testedParam)
+              if tk.isFloat() && !tk.isVector() && (tk.bits == 32 || tk.bits == 64) {
+                let mut i = usize.ZERO
+                while i < params.length {
+                  if params[i] == testedParam && first[i] != second[i]
+                    && (function.isBits(first[i]) || function.isBits(second[i])) {
+                    return true
+                  }
+                  i = i + usize.ONE
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return false
 }
 
 effect fn joinedBranch(function: &mut SsaFunction, uses: &[usize], block: usize) -> bool ! OutOfMemoryError ? &mut Allocator {
@@ -1336,6 +1376,341 @@ pub effect fn sinkCommonDiamondStores(function: &mut SsaFunction) -> bool ! OutO
     block = block + usize.ONE
   }
   if changed { function.sweep() }
+  return changed
+}
+
+fn hasInstInSlice(ids: &[usize], len: usize, target: usize) -> bool {
+  let mut i = usize.ZERO
+  while i < len {
+    if ids[i] == target { return true }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+struct RotateArmMatch {
+  rot: [usize; 12],
+  pass: [usize; 12],
+  len: usize,
+}
+
+impl Copy for RotateArmMatch {}
+
+fn matchRotateArmTree(
+  function: &SsaFunction,
+  rotBlk: usize,
+  passBlk: usize,
+  vR: u64,
+  vP: u64,
+  depth: usize,
+  matched: &mut RotateArmMatch,
+) -> bool {
+  if vR == none() || vP == none() { return false }
+  if vR == vP {
+    return !valueDefinedInBlock(function, vR, rotBlk) && !valueDefinedInBlock(function, vR, passBlk)
+  }
+  if function.isBits(vR) && function.isBits(vP) && function.kindOf(vR).equals(function.kindOf(vP)) {
+    let cR = function.constantOf(vR)
+    let cP = function.constantOf(vP)
+    return cR.low == cP.low && cR.high == cP.high
+  }
+  if depth == usize.ZERO { return false }
+  let pR = function.producerOf(vR)
+  let pP = function.producerOf(vP)
+  if pR == usize.MAX || pP == usize.MAX { return false }
+  let iR = function.instruction(pR)
+  let iP = function.instruction(pP)
+  if iR.removed || iP.removed || iR.block != rotBlk || iP.block != passBlk { return false }
+  if !iR.kind.equals(iP.kind) || iR.resultCount() != usize.ONE || iP.resultCount() != usize.ONE { return false }
+  if function.isStrictFloatOp(pR) || function.isStrictFloatOp(pP) { return false }
+  if !sameArmOp(iR.operation, iP.operation) { return false }
+  let opsR = function.operandsOf(pR)
+  let opsP = function.operandsOf(pP)
+  if opsR.length != opsP.length || opsR.length > 2 { return false }
+  let mut ok = false
+  if opsR.length == usize.ZERO {
+    ok = true
+  } else if opsR.length == usize.ONE {
+    ok = matchRotateArmTree(function, rotBlk, passBlk, opsR[usize.ZERO], opsP[usize.ZERO], depth - usize.ONE, &mut matched.*)
+  } else {
+    let saved = matched.len
+    if matchRotateArmTree(function, rotBlk, passBlk, opsR[usize.ZERO], opsP[usize.ZERO], depth - usize.ONE, &mut matched.*)
+      && matchRotateArmTree(function, rotBlk, passBlk, opsR[usize.ONE], opsP[usize.ONE], depth - usize.ONE, &mut matched.*) {
+      ok = true
+    } else {
+      matched.len = saved
+      if let Operation.Binary {operation: bop} = iR.operation {
+        if isCommutativeBinary(bop) {
+          if matchRotateArmTree(function, rotBlk, passBlk, opsR[usize.ZERO], opsP[usize.ONE], depth - usize.ONE, &mut matched.*)
+            && matchRotateArmTree(function, rotBlk, passBlk, opsR[usize.ONE], opsP[usize.ZERO], depth - usize.ONE, &mut matched.*) {
+            ok = true
+          } else {
+            matched.len = saved
+          }
+        }
+      }
+    }
+  }
+  if !ok { return false }
+  let mut k = usize.ZERO
+  while k < matched.len {
+    if matched.rot[k] == pR && matched.pass[k] == pP { return true }
+    k = k + usize.ONE
+  }
+  if matched.len >= 12 { return false }
+  matched.rot[matched.len] = pR
+  matched.pass[matched.len] = pP
+  matched.len = matched.len + usize.ONE
+  return true
+}
+
+fn isRotateArmBlockValid(
+  function: &SsaFunction,
+  uses: &[usize],
+  arm: usize,
+  allowedLoads: &[usize],
+  allowedLoadLen: usize,
+) -> bool {
+  let blk = function.block(arm)
+  let insts = List<usize>.asSlice(&blk.instructions)
+  let edgeArgs = List<u64>.asSlice(&List<Edge>.asSlice(&blk.edges)[usize.ZERO].arguments)
+  let mut liveCount = usize.ZERO
+  let mut i = usize.ZERO
+  while i < insts.length {
+    let id = insts[i]
+    let inst = function.instruction(id)
+    if !inst.removed {
+      liveCount = liveCount + usize.ONE
+      if liveCount > 10 || inst.resultCount() != usize.ONE || function.isStrictFloatOp(id) || inst.operation.hasSideEffects() {
+        return false
+      }
+      if let Operation.Load {isVolatile, ..} = inst.operation {
+        if isVolatile || !hasInstInSlice(allowedLoads, allowedLoadLen, id) { return false }
+      } else if let Operation.SlotAddress {..} = inst.operation {
+      } else if speculatableCost(function, id) == usize.MAX {
+        return false
+      }
+      let res = inst.result
+      if res != none() {
+        let rIdx = u64.toUsize(res)
+        if rIdx >= uses.length { return false }
+        let mut localUses = usize.ZERO
+        let mut j = i + usize.ONE
+        while j < insts.length {
+          let jId = insts[j]
+          if !function.instruction(jId).removed {
+            let jOps = function.operandsOf(jId)
+            let mut oi = usize.ZERO
+            while oi < jOps.length {
+              if jOps[oi] == res { localUses = localUses + usize.ONE }
+              oi = oi + usize.ONE
+            }
+          }
+          j = j + usize.ONE
+        }
+        let mut ai = usize.ZERO
+        while ai < edgeArgs.length {
+          if edgeArgs[ai] == res { localUses = localUses + usize.ONE }
+          ai = ai + usize.ONE
+        }
+        if uses[rIdx] != localUses { return false }
+      }
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn blockHasRotate(function: &SsaFunction, blk: usize) -> bool {
+  let insts = List<usize>.asSlice(&function.block(blk).instructions)
+  let mut i = usize.ZERO
+  while i < insts.length {
+    let inst = function.instruction(insts[i])
+    if !inst.removed {
+      if let Operation.Rotate {..} = inst.operation { return true }
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+// Collapses guarded rotate triangles `if (s != 0) y = Rotate(v, s') else y = v` and diamonds
+// where both arms share an identical leading pure/non-volatile-`Load` computation of `v` (such as
+// `s ? ((r[b] << s) | (r[b] >> (64U - s))) : r[b]`). Sound because `Operation.Rotate` takes its
+// shift amount modulo width and returns `v` identically when `(s' mod W) == 0`.
+pub effect fn collapseGuardedRotates(function: &mut SsaFunction) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let count = function.blockCount()
+  if count < 3 { return false }
+  // Zero-allocation fast exit when no branch targets a block containing `Operation.Rotate`.
+  let mut hasCandidate = false
+  let mut scan = usize.ZERO
+  while scan < count {
+    let sb = function.block(scan)
+    if sb.exit == Exit.Branch {
+      let sEdges = List<Edge>.asSlice(&sb.edges)
+      if sEdges.length == 2 && (blockHasRotate(&function.*, sEdges[usize.ZERO].block) || blockHasRotate(&function.*, sEdges[usize.ONE].block)) {
+        hasCandidate = true
+        break
+      }
+    }
+    scan = scan + usize.ONE
+  }
+  if !hasCandidate { return false }
+
+  let graph = run SsaGraph.of(&function.*)
+  let uses = run function.useCounts()
+  let useSlice = List<usize>.asSlice(&uses)
+  let mut touched = run List<bool>.makeWithCapacity(count)
+  run List<bool>.appendRepeated(&mut touched, false, count)
+  let mut changed = false
+  let mut block = usize.ZERO
+  while block < count {
+    if !List<bool>.get(&touched, block) && graph.reaches(block) && function.block(block).exit == Exit.Branch {
+      let cond = function.block(block).value
+      let cProd = if cond != none() { function.producerOf(cond) } else { usize.MAX }
+      if cProd != usize.MAX && !function.instruction(cProd).removed {
+        if let Operation.Compare {predicate} = function.instruction(cProd).operation {
+          let cOps = function.operandsOf(cProd)
+          if cOps.length == 2 {
+            let x = cOps[usize.ZERO]
+            let y = cOps[usize.ONE]
+            let xk = function.kindOf(x)
+            if xk.isInteger() && !xk.isVector() && xk.bits <= 64 {
+              let xZero = function.isBits(x) && masked(function.constantOf(x).low, xk.bits) == 0
+              let yZero = function.isBits(y) && masked(function.constantOf(y).low, xk.bits) == 0
+              let mut testedShift = none()
+              let mut nonZeroWhenTrue = false
+              let mut validGuard = false
+              if predicate == Predicate.Ne {
+                if yZero && !xZero { testedShift = x nonZeroWhenTrue = true validGuard = true }
+                else if xZero && !yZero { testedShift = y nonZeroWhenTrue = true validGuard = true }
+              } else if predicate == Predicate.Eq {
+                if yZero && !xZero { testedShift = x nonZeroWhenTrue = false validGuard = true }
+                else if xZero && !yZero { testedShift = y nonZeroWhenTrue = false validGuard = true }
+              } else if predicate == Predicate.Ugt && yZero && !xZero {
+                testedShift = x
+                nonZeroWhenTrue = true
+                validGuard = true
+              } else if predicate == Predicate.Ult && xZero && !yZero {
+                testedShift = y
+                nonZeroWhenTrue = true
+                validGuard = true
+              } else if predicate == Predicate.Ule && yZero && !xZero {
+                testedShift = x
+                nonZeroWhenTrue = false
+                validGuard = true
+              } else if predicate == Predicate.Uge && xZero && !yZero {
+                testedShift = y
+                nonZeroWhenTrue = false
+                validGuard = true
+              }
+              if validGuard {
+                let rotSide = if nonZeroWhenTrue { usize.ZERO } else { usize.ONE }
+                let passSide = usize.ONE - rotSide
+                let bEdges = List<Edge>.asSlice(&function.block(block).edges)
+                let rotBlk = bEdges[rotSide].block
+                let passTarget = bEdges[passSide].block
+                if rotBlk != block && rotBlk != usize.ZERO && rotBlk != passTarget
+                  && !List<bool>.get(&touched, rotBlk) && !List<bool>.get(&touched, passTarget)
+                  && graph.predecessorsOf(rotBlk).length == usize.ONE
+                  && List<u64>.length(&function.block(rotBlk).parameters) == usize.ZERO
+                  && function.block(rotBlk).addressTag == 0
+                  && function.block(rotBlk).exit == Exit.Jump {
+                  let join = List<Edge>.asSlice(&function.block(rotBlk).edges)[usize.ZERO].block
+                  if join != rotBlk && join != block {
+                    let mut passBlk = usize.MAX
+                    let mut shapeOk = false
+                    if passTarget == join {
+                      shapeOk = true
+                    } else if passTarget != block && passTarget != usize.ZERO
+                      && graph.predecessorsOf(passTarget).length == usize.ONE
+                      && List<u64>.length(&function.block(passTarget).parameters) == usize.ZERO
+                      && function.block(passTarget).addressTag == 0
+                      && function.block(passTarget).exit == Exit.Jump
+                      && List<Edge>.asSlice(&function.block(passTarget).edges)[usize.ZERO].block == join {
+                      passBlk = passTarget
+                      shapeOk = true
+                    }
+                    if shapeOk {
+                      let rotArgs = List<u64>.asSlice(&List<Edge>.asSlice(&function.block(rotBlk).edges)[usize.ZERO].arguments)
+                      let passArgs = if passBlk == usize.MAX {
+                        List<u64>.asSlice(&List<Edge>.asSlice(&function.block(block).edges)[passSide].arguments)
+                      } else {
+                        List<u64>.asSlice(&List<Edge>.asSlice(&function.block(passBlk).edges)[usize.ZERO].arguments)
+                      }
+                      if rotArgs.length == passArgs.length && rotArgs.length > usize.ZERO {
+                        let mut diffCount = usize.ZERO
+                        let mut diffIdx = usize.ZERO
+                        let mut ai = usize.ZERO
+                        while ai < rotArgs.length {
+                          if rotArgs[ai] != passArgs[ai] {
+                            diffIdx = ai
+                            diffCount = diffCount + usize.ONE
+                          }
+                          ai = ai + usize.ONE
+                        }
+                        if diffCount == usize.ONE {
+                          let rotVal = rotArgs[diffIdx]
+                          let passVal = passArgs[diffIdx]
+                          let rotId = if rotVal != none() { function.producerOf(rotVal) } else { usize.MAX }
+                          if rotId != usize.MAX {
+                            let rotInst = function.instruction(rotId)
+                            if !rotInst.removed && rotInst.block == rotBlk && rotInst.result == rotVal && rotInst.resultCount() == usize.ONE
+                              && !rotInst.kind.isVector() && rotInst.kind.isInteger()
+                              && (rotInst.kind.bits == 8 || rotInst.kind.bits == 16 || rotInst.kind.bits == 32 || rotInst.kind.bits == 64) {
+                              if let Operation.Rotate {..} = rotInst.operation {
+                                let rOps = function.operandsOf(rotId)
+                                if rOps.length == 2
+                                  && SsaFolding.zeroImpliesRotateIdentity(&function.*, testedShift, rOps[usize.ONE], usize.toU64(rotInst.kind.bits)) {
+                                  let vRot = rOps[usize.ZERO]
+                                  let mut matched = RotateArmMatch {
+                                    rot: [usize.MAX; 12],
+                                    pass: [usize.MAX; 12],
+                                    len: usize.ZERO,
+                                  }
+                                  let mut treesOk = false
+                                  if passBlk == usize.MAX {
+                                    treesOk = vRot == passVal && !valueDefinedInBlock(&function.*, passVal, rotBlk)
+                                  } else {
+                                    treesOk = matchRotateArmTree(
+                                      &function.*,
+                                      rotBlk,
+                                      passBlk,
+                                      vRot,
+                                      passVal,
+                                      6,
+                                      &mut matched,
+                                    )
+                                  }
+                                  if treesOk
+                                    && isRotateArmBlockValid(&function.*, useSlice, rotBlk, &matched.rot, matched.len)
+                                    && (passBlk == usize.MAX || isRotateArmBlockValid(&function.*, useSlice, passBlk, &matched.pass, matched.len)) {
+                                    let mut finalArgs = run List<u64>.makeWithCapacity(rotArgs.length)
+                                    run List<u64>.appendSlice(&mut finalArgs, rotArgs)
+                                    run hoistArmInstructions(&mut function.*, rotBlk, block)
+                                    run function.setJump(block, join, List<u64>.asSlice(&finalArgs))
+                                    List<bool>.set(&mut touched, block, true)
+                                    List<bool>.set(&mut touched, rotBlk, true)
+                                    if passBlk != usize.MAX { List<bool>.set(&mut touched, passBlk, true) }
+                                    changed = true
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    block = block + usize.ONE
+  }
   return changed
 }
 
@@ -4553,6 +4928,19 @@ pub effect fn sinkOffsets(function: &mut SsaFunction, graph: &SsaGraph) -> bool 
         let res = function.instruction(id).result
         let rIdx = u64.toUsize(res)
         if rIdx >= valCount || List<usize>.get(&totalUses, rIdx) == usize.ZERO { continue }
+        let ops = function.operandsOf(id)
+        let base = if ops.length >= usize.ONE { ops[usize.ZERO] } else { none() }
+        // Keep `Offset(Index(p, idx), disp)` glued to its same-block single-use `Index` so x86-64
+        // `foldedLea` (`lea disp(p, idx, scale)`) stays eligible.
+        if base != none() && !function.isConstant(base) {
+          let baseIdxPre = u64.toUsize(base)
+          if baseIdxPre < valCount && List<usize>.get(&totalUses, baseIdxPre) == usize.ONE {
+            let bProd = function.producerOf(base)
+            if bProd != usize.MAX && !function.instruction(bProd).removed && function.instruction(bProd).block == cur {
+              if let Operation.Index = function.instruction(bProd).operation { continue }
+            }
+          }
+        }
         let target = List<usize>.get(&useBlock, rIdx)
         if target >= blockCount || target == cur || !graph.reaches(target) || !graph.dominates(cur, target) {
           continue
@@ -4562,8 +4950,6 @@ pub effect fn sinkOffsets(function: &mut SsaFunction, graph: &SsaGraph) -> bool 
         let loopOk = dTarget == usize.ZERO
           || (dTarget <= dCur && List<usize>.get(&innerLoop, target) == List<usize>.get(&innerLoop, cur))
         if !loopOk { continue }
-        let ops = function.operandsOf(id)
-        let base = if ops.length >= usize.ONE { ops[usize.ZERO] } else { none() }
         run function.moveInstruction(id, target, usize.ZERO)
         changed = true
         if base != none() && !function.isConstant(base) {
@@ -4592,6 +4978,16 @@ pub effect fn sinkOffsets(function: &mut SsaFunction, graph: &SsaGraph) -> bool 
       let res = function.instruction(id).result
       let rIdx = u64.toUsize(res)
       if rIdx >= valCount || List<usize>.get(&totalUses, rIdx) == usize.ZERO { continue }
+      let ops = function.operandsOf(id)
+      if ops.length >= usize.ONE && ops[usize.ZERO] != none() && !function.isConstant(ops[usize.ZERO]) {
+        let baseIdxPre = u64.toUsize(ops[usize.ZERO])
+        if baseIdxPre < valCount && List<usize>.get(&totalUses, baseIdxPre) == usize.ONE {
+          let bProd = function.producerOf(ops[usize.ZERO])
+          if bProd != usize.MAX && !function.instruction(bProd).removed && function.instruction(bProd).block == cur {
+            if let Operation.Index = function.instruction(bProd).operation { continue }
+          }
+        }
+      }
       let mut usePos = n
       let mut hasWork = false
       let mut j = pos + usize.ONE
