@@ -1,26 +1,27 @@
 # `vel` Language & Compiler — Session Handoff Report
 
-**Date:** 2026-12-07  
+**Date:** 2026-12-08  
 **Repository:** `silk-lang/silk-lite` (`/Users/juliaortiz/Documents/dev.nosync/silk-projects/repos/silk-lite`)  
-**Branch:** `main` (rebased cleanly onto `origin/main` `3d66684`, backend Rounds 25–34)
+**Branch:** `main` (`origin/main` at `7155cfe`, backend Rounds 25–34)
 
 ---
 
 ## 1. Executive Summary & Current Git State
 
-Milestones **S1 through S11a** of the `vel` language front end, compile-time static evaluation, reserved `stdlib/`, general-purpose & arena allocators, incremental module/interface/body caching pipeline, dual-backend lowering (`direct` AArch64/x86-64 + LLVM), runnable examples, and test/benchmark harness are complete and verified.
+Milestones **S1 through S11a** of the `vel` language front end, compile-time static evaluation, reserved `stdlib/`, general-purpose & arena allocators, `silkc fmt` (`vel` & `C`) formatter, incremental module/interface/body caching pipeline, dual-backend lowering (`direct` AArch64/x86-64 + LLVM), runnable examples, and test/benchmark harness are complete and verified.
 
 ### Rebased `main` Commits
 - `70835dd` — `vel: closures, fn(...) fat pointers, and Option/Result combinators (S9)`
 - `127ec9f` — `vel: synchronous lazy effects, error trace, and explicit/Tag/ambient services (S10)`
 - `8efe795` — `vel: static eval (S11a), std.* stdlib discovery, and GeneralAllocator`
-- *(Working tree)* — `std.mem.arena` (Zig-style `ArenaAllocator` + `ResetMode`/`ArenaMark`/retention utilities) & `GeneralAllocator.{preallocate, releaseUnused}`
+- `7155cfe` — `vel: add Zig-style ArenaAllocator and allocator retention/preallocate utilities`
+- *(Working tree)* — `silkc fmt` / `silkc format` lossless & idempotent formatter for `vel` and `C` (`compiler/src/lang/Format.silk`)
 
 *(Prior milestones on `main` include `S1`–`S5`, `S6` generics & `MonoCache`, `S7` prelude `Option`/`Result` & `try`, `S8` pipe `|>` & interfaces, `S9` closures, `S10` effects/services/brands, and `examples/`.)*
 
 ### Verification Baseline
-- **`silk-compiler check`** (`compiler/`): exit `0` (`0` errors).
-- **`silk-compiler test --root src/lang/ModuleCases.silk`**: `17 passed, 0 failed` (`3` cached, `14` executed; incl. `velStaticEvalAndStdlib` `PASS 435 ms` and `velGeneralAllocator` `PASS 9032 ms` covering `GeneralAllocator` + `ArenaAllocator` across `direct -O0`, `direct -O2`, `llvm -O2`, and `--cfg allocChecks`).
+- **`silk-compiler check`** (`compiler/`): exit `0` (`0` errors, `0` warnings).
+- **`silk-compiler test --root src/lang/ModuleCases.silk`**: `18 passed, 0 failed` (`3` cached, `15` executed; incl. `velStaticEvalAndStdlib` `PASS 279 ms`, `velGeneralAllocator` `PASS 8434 ms`, and `velAndCFormatter` `PASS 142 ms` covering messy `vel`/`C` formatting + compile/run parity, `stdlib/mem` idempotence, and CLI flags).
 - **`silk-compiler task --stdlib ... bench-vel`** (`x86_64-unknown-linux-gnu`): `30/30 PASS`, `0` unnecessary misses, `61` modules (`181 ms` cold / `3 ms` warm no-op / `21–77 ms` feature & body edits; `-g` warm edit `61 ms`).
 - **`examples/allocator/main.vel`** with `release/silkc` across `--backend=direct -O0`, `--backend=direct -O2`, `--backend=llvm -O2`, `--backend=direct -O2 --cfg allocChecks`, and `--backend=llvm -O2 --cfg allocChecks`: all `5/5` runs exit `0` (under `llvm -O2`: `GeneralAllocator=2,577,194 ns`, `SystemAllocator=2,944,411 ns`, `ArenaAllocator cold=6,280,467 ns`, `consolidated=5,750,601 ns`, `warm_retained=575,702 ns`; under `direct -O2`: `GeneralAllocator=2,721,622 ns`, `SystemAllocator=3,245,592 ns`, `ArenaAllocator warm_retained=847,741 ns`; under `--cfg allocChecks`: `liveAlloc=0, liveBytes=0, totalAlloc=24115, totalFree=24115`).
 - **`compiler/src/c/` and `compiler/src/backend/` isolation:** Verified via `git diff --stat -- compiler/src/c/ compiler/src/backend/` (empty diff).
@@ -57,17 +58,18 @@ Milestones **S1 through S11a** of the `vel` language front end, compile-time sta
   - `Effect.provide(&impl)` handles explicit, branded (`brand(.scratch, &arena)`), and ambient (`&memLog`) uniformly.
 - **Cold-Path Error Trace:** Single error type `! E` with one `Effect.mapErr` combinator. Happy path (`Ok`) never touches TLS; `fail` resets and pushes frame `(file, line, kind=0)` and `Effect.mapErr` pushes `(file, line, kind=1)` to a fixed 16-frame (`264`-byte) TLS buffer `__vel_error_trace` defined in the `main` TU (`SC_EXTERN | SC_THREAD_LOCAL` in library TUs).
 - **Darwin ARM64 Direct Backend TLS Fix:** In `compiler/src/backend/AArch64Emit.silk` (`ConstantForm.ThreadLocal`), `blr x17` (`_tlv_get_addr`) preserves `x1..x15`/`x19..x28` but clobbers `x0`, `x16` (`scratchGpCycle()`), and `x17`. Preserving `x16` alongside `x0` across the TLV call fixed paired `stp x15, x16, [x17]` stores when restoring ambient TLS slots.
+- **Lossless `vel` + `C` Formatter (`compiler/src/lang/Format.silk`, `compiler/src/main.silk`):** Wired `silkc fmt` and `silkc format` (documented in `Driver.helpText()`) prior to toolchain probing. Tokenizes and formats `.vel`, `.c`, `.h`, and `.i` source files while preserving comments, string/char literals, numeric formats, and C preprocessor directives (`#include`/`#define`/conditionals), splitting `vel` nested `>>`/`>=`/`>>=` generic closers cleanly, guaranteeing strict idempotence (`fmt(fmt(x)) == fmt(x)`), and supporting `--check`, `--stdout`, `--stdin` / `-`, `--lang=<vel|c|auto>` / `-x <vel|c>`, `--indent <N>`, `--tabs`, `--width <N>`, and `-h` / `--help`.
 
 ---
 
 ## 3. Repository & Key File Map
 
 - **Compiler (`vel` + shared C23 core):** `compiler/src/lang/`
-  - `Driver.silk`, `ProjectSession.silk`, `ModuleGraph.silk`, `ModuleInterface.silk`, `BodyCache.silk`, `PersistCache.silk` — orchestration, graph, caching.
+  - `Driver.silk`, `Format.silk`, `ProjectSession.silk`, `ModuleGraph.silk`, `ModuleInterface.silk`, `BodyCache.silk`, `PersistCache.silk` — CLI orchestration, `silkc fmt` formatter, graph, caching.
   - `Parser.silk`, `Stmt.silk`, `Scope.silk`, `Type.silk`, `TypedTree.silk`, `Diag.silk` — frontend, scoping, type arena, typed IR, diagnostics.
   - `Generics.silk`, `Interfaces.silk`, `Closures.silk`, `Effects.silk` — `S6`/`S8`/`S9`/`S10` semantic & canonical mangling subsystems.
   - `LowerSsa.silk`, `LowerData.silk`, `CompileUnit.silk` — SSA/data lowering, synthetic lambda/effect thunks, direct/LLVM emission.
-  - `ModuleCases.silk` — end-to-end multi-module compiler test suite (17 tests, `S1`–`S11a`, `Brand`, realistic cache invalidation, `std.*`, `GeneralAllocator`, `ArenaAllocator`).
+  - `ModuleCases.silk` — end-to-end multi-module compiler test suite (18 tests, `S1`–`S11a`, `Brand`, realistic cache invalidation, `std.*`, `GeneralAllocator`, `ArenaAllocator`, `velAndCFormatter`).
   - `BenchVel.silk` — 30-scenario / 61-module incremental build benchmark (`vel` vs `silkc cc` vs `clang+ninja`).
 - **Standard Library (`stdlib/`):**
   - `stdlib/os/mem.vel` (`std.os.mem`), `stdlib/mem/layout.vel` (`std.mem.layout`), `stdlib/mem/allocator.vel` (`std.mem.allocator`), `stdlib/mem/system.vel` (`std.mem.system`), `stdlib/mem/general.vel` (`std.mem.general`), `stdlib/mem/arena.vel` (`std.mem.arena`).
@@ -101,7 +103,7 @@ Run from `compiler/` inside `silk-lite` (adjust `silk` compiler & `--stdlib` pat
 # 1. Type & borrow check the compiler
 silk-compiler check
 
-# 2. Run all 17 vel language/compiler end-to-end tests
+# 2. Run all 18 vel language/compiler end-to-end tests
 silk-compiler test --root src/lang/ModuleCases.silk
 
 # 3. Build release silkc binary
@@ -109,6 +111,14 @@ silk-compiler build --release
 
 # 4. Run the 30-scenario / 61-module vel incremental benchmark
 silk-compiler task --stdlib <silk-stdlib> bench-vel
+```
+
+Format `vel` and `C` files via `silkc fmt` (`silkc format`):
+```sh
+./build/<target>/release/silkc fmt --check path/to/src
+./build/<target>/release/silkc fmt path/to/src
+printf 'fn add(a:i32,b:i32)->i32{return a+b;}\n' | ./build/<target>/release/silkc fmt --stdin --lang=vel
+printf 'int add(int*a,int b){return *a+b;}\n' | ./build/<target>/release/silkc fmt --stdin --lang=c
 ```
 
 Run the examples with `silkc` from the repository root (`stdlib/` auto-discovered):
