@@ -1,0 +1,535 @@
+// Zig-style bump arena allocator backed by any `*dyn Allocator` (`std.mem.arena`).
+
+import std.mem.layout { AllocError, Layout, isValid, alignUp }
+import std.mem.allocator { Allocator }
+
+const DEFAULT_MIN_CHUNK_CAP: usize = 4096;
+const CHUNK_HEADER_ALIGN: usize = 16;
+
+struct ArenaChunk {
+  next: *ArenaChunk,
+  allocSize: usize,
+  allocAlign: usize,
+  usableStart: usize,
+  endAddr: usize,
+};
+
+pub enum ResetMode {
+  FreeAll,
+  RetainCapacity,
+  RetainWithLimit(usize),
+};
+
+pub struct ArenaMark {
+  chunk: *ArenaChunk,
+  cursor: usize,
+  usedBytes: usize,
+  allocCount: usize,
+  static if (Build.cfg("allocChecks")) {
+    liveAllocCount: usize,
+  }
+};
+
+pub struct ArenaAllocator {
+  backing: *dyn Allocator,
+  head: *ArenaChunk,
+  cursor: usize,
+  lastPtr: *void,
+  totalCapacity: usize,
+  usedBytes: usize,
+  chunkCount: usize,
+  minChunkSize: usize,
+  allocCount: usize,
+  static if (Build.cfg("allocChecks")) {
+    pub liveAllocCount: usize,
+    pub totalAllocCount: usize,
+    pub totalResetCount: usize,
+  }
+};
+
+fn chunkHeaderSize() -> usize {
+  return match alignUp(sizeof(ArenaChunk), CHUNK_HEADER_ALIGN) {
+    .Some(sz) => sz,
+    .None => (usize)64,
+  };
+}
+
+fn alignChunkUsable(usableTarget: usize) -> Result<usize, AllocError> {
+  base := (usableTarget < CHUNK_HEADER_ALIGN) ? CHUNK_HEADER_ALIGN : usableTarget;
+  return match alignUp(base, CHUNK_HEADER_ALIGN) {
+    .Some(sz) => Result<usize, AllocError>.Ok(sz),
+    .None => Result<usize, AllocError>.Err(AllocError.Overflow),
+  };
+}
+
+fn clampChunkLimit(limit: usize) -> usize {
+  if (limit >= CHUNK_HEADER_ALIGN) {
+    return limit & ~(CHUNK_HEADER_ALIGN - 1);
+  }
+  return CHUNK_HEADER_ALIGN;
+}
+
+fn allocChunk(self: *ArenaAllocator, usableTarget: usize) -> Result<*ArenaChunk, AllocError> {
+  alignedUsable := try alignChunkUsable(usableTarget);
+  hdrSize := chunkHeaderSize();
+  totalSize := hdrSize + alignedUsable;
+  if (totalSize < alignedUsable) {
+    return Result<*ArenaChunk, AllocError>.Err(AllocError.Overflow);
+  }
+  chunkLay: Layout = { totalSize, CHUNK_HEADER_ALIGN };
+  raw := try self->backing.alloc(chunkLay);
+  chunk := (*ArenaChunk)raw;
+  chunk->next = self->head;
+  chunk->allocSize = totalSize;
+  chunk->allocAlign = CHUNK_HEADER_ALIGN;
+  chunk->usableStart = (usize)raw + hdrSize;
+  chunk->endAddr = (usize)raw + totalSize;
+
+  self->head = chunk;
+  self->cursor = chunk->usableStart;
+  self->lastPtr = nullptr;
+  self->totalCapacity += (chunk->endAddr - chunk->usableStart);
+  self->chunkCount += 1;
+  return Result<*ArenaChunk, AllocError>.Ok(chunk);
+}
+
+fn freeAllChunks(self: *ArenaAllocator) {
+  cur := self->head;
+  while (cur != nullptr) {
+    nxt := cur->next;
+    lay: Layout = { cur->allocSize, cur->allocAlign };
+    self->backing.free((*void)cur, lay);
+    cur = nxt;
+  }
+  self->head = nullptr;
+  self->cursor = 0;
+  self->lastPtr = nullptr;
+  self->totalCapacity = 0;
+  self->usedBytes = 0;
+  self->chunkCount = 0;
+  self->allocCount = 0;
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount = 0;
+  }
+}
+
+fn finishBump(self: *ArenaAllocator, aligned: usize, size: usize, zero: bool) -> *void {
+  self->cursor = aligned + size;
+  self->lastPtr = (*void)aligned;
+  self->usedBytes += size;
+  self->allocCount += 1;
+  ptr := (*void)aligned;
+  if (zero) {
+    _ := __builtin_memset(ptr, 0, size);
+  } else {
+    static if (Build.cfg("allocChecks")) {
+      _ := __builtin_memset(ptr, 0xCD, size);
+    }
+  }
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount += 1;
+    self->totalAllocCount += 1;
+  }
+  return ptr;
+}
+
+fn arenaAllocInternal(self: *ArenaAllocator, layout: Layout, zero: bool) -> Result<*void, AllocError> {
+  if (!isValid(layout)) {
+    return Result<*void, AllocError>.Err(AllocError.InvalidLayout);
+  }
+  if (layout.size == 0) {
+    return Result<*void, AllocError>.Ok((*void)layout.align);
+  }
+
+  if (self->head != nullptr) {
+    aligned: usize = 0;
+    fits := false;
+    match alignUp(self->cursor, layout.align) {
+      .Some(cand) => {
+        if (cand <= self->head->endAddr && layout.size <= self->head->endAddr - cand) {
+          aligned = cand;
+          fits = true;
+        }
+      }
+      .None => {}
+    }
+    if (fits) {
+      return Result<*void, AllocError>.Ok(finishBump(self, aligned, layout.size, zero));
+    }
+  }
+
+  slack := (layout.align > CHUNK_HEADER_ALIGN) ? (layout.align - CHUNK_HEADER_ALIGN) : (usize)0;
+  minUsable := layout.size + slack;
+  if (minUsable < layout.size) {
+    return Result<*void, AllocError>.Err(AllocError.Overflow);
+  }
+
+  target: usize = 0;
+  if (self->head == nullptr) {
+    target = (minUsable > self->minChunkSize) ? minUsable : self->minChunkSize;
+  } else {
+    prevUsable := self->head->endAddr - self->head->usableStart;
+    maxHalf := (~(usize)0) >> 1;
+    doubled := (prevUsable <= maxHalf) ? (prevUsable * 2) : prevUsable;
+    base := (doubled > self->minChunkSize) ? doubled : self->minChunkSize;
+    target = (minUsable > base) ? minUsable : base;
+  }
+
+  match allocChunk(self, target) {
+    .Ok(_) => {}
+    .Err(err) => {
+      if (err == AllocError.OutOfMemory && target > minUsable) {
+        _ := try allocChunk(self, minUsable);
+      } else {
+        return Result<*void, AllocError>.Err(err);
+      }
+    }
+  }
+
+  alignedNew: usize = 0;
+  okNew := false;
+  match alignUp(self->cursor, layout.align) {
+    .Some(cand) => {
+      alignedNew = cand;
+      okNew = true;
+    }
+    .None => {}
+  }
+  if (!okNew) {
+    return Result<*void, AllocError>.Err(AllocError.Overflow);
+  }
+  if (alignedNew > self->head->endAddr || layout.size > self->head->endAddr - alignedNew) {
+    return Result<*void, AllocError>.Err(AllocError.OutOfMemory);
+  }
+  return Result<*void, AllocError>.Ok(finishBump(self, alignedNew, layout.size, zero));
+}
+
+fn arenaFree(self: *ArenaAllocator, ptr: *void, layout: Layout) {
+  if (ptr == nullptr || layout.size == 0) {
+    return;
+  }
+  if (ptr == self->lastPtr && self->head != nullptr && ((usize)ptr + layout.size) == self->cursor) {
+    static if (Build.cfg("allocChecks")) {
+      _ := __builtin_memset(ptr, 0xDD, layout.size);
+      if (self->liveAllocCount > 0) {
+        self->liveAllocCount -= 1;
+      }
+    }
+    self->cursor = (usize)ptr;
+    self->lastPtr = nullptr;
+    self->usedBytes -= layout.size;
+  }
+}
+
+fn arenaResizeInPlace(self: *ArenaAllocator, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+  if (!isValid(newLayout)) {
+    return false;
+  }
+  if (ptr == nullptr || oldLayout.size == 0) {
+    return newLayout.size == 0 && newLayout.align <= oldLayout.align;
+  }
+  if (newLayout.size == 0) {
+    return false;
+  }
+  if (((usize)ptr & (newLayout.align - 1)) != 0) {
+    return false;
+  }
+
+  if (ptr == self->lastPtr && self->head != nullptr && ((usize)ptr + oldLayout.size) == self->cursor) {
+    if (newLayout.size <= oldLayout.size) {
+      shrink := oldLayout.size - newLayout.size;
+      newEnd := (usize)ptr + newLayout.size;
+      static if (Build.cfg("allocChecks")) {
+        if (shrink > 0) {
+          _ := __builtin_memset((*void)newEnd, 0xDD, shrink);
+        }
+      }
+      self->cursor = newEnd;
+      self->usedBytes -= shrink;
+      return true;
+    }
+    if (newLayout.size <= self->head->endAddr - (usize)ptr) {
+      grow := newLayout.size - oldLayout.size;
+      oldEnd := (usize)ptr + oldLayout.size;
+      static if (Build.cfg("allocChecks")) {
+        _ := __builtin_memset((*void)oldEnd, 0xCD, grow);
+      }
+      self->cursor = (usize)ptr + newLayout.size;
+      self->usedBytes += grow;
+      return true;
+    }
+    return false;
+  }
+
+  if (newLayout.size <= oldLayout.size) {
+    static if (Build.cfg("allocChecks")) {
+      if (oldLayout.size > newLayout.size) {
+        _ := __builtin_memset((*void)((usize)ptr + newLayout.size), 0xDD, oldLayout.size - newLayout.size);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+fn arenaRealloc(self: *ArenaAllocator, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+  if (!isValid(newLayout)) {
+    return Result<*void, AllocError>.Err(AllocError.InvalidLayout);
+  }
+  if (ptr == nullptr || oldLayout.size == 0) {
+    return arenaAllocInternal(self, newLayout, false);
+  }
+  if (newLayout.size == 0) {
+    arenaFree(self, ptr, oldLayout);
+    return Result<*void, AllocError>.Ok((*void)newLayout.align);
+  }
+  if (arenaResizeInPlace(self, ptr, oldLayout, newLayout)) {
+    return Result<*void, AllocError>.Ok(ptr);
+  }
+  newPtr := try arenaAllocInternal(self, newLayout, false);
+  copyLen := (oldLayout.size < newLayout.size) ? oldLayout.size : newLayout.size;
+  _ := __builtin_memcpy(newPtr, ptr, copyLen);
+  arenaFree(self, ptr, oldLayout);
+  return Result<*void, AllocError>.Ok(newPtr);
+}
+
+pub fn makeArena(backing: *dyn Allocator) -> ArenaAllocator {
+  static if (Build.cfg("allocChecks")) {
+    a: ArenaAllocator = { backing, nullptr, 0, nullptr, 0, 0, 0, DEFAULT_MIN_CHUNK_CAP, 0, 0, 0, 0 };
+    return a;
+  } else {
+    a: ArenaAllocator = { backing, nullptr, 0, nullptr, 0, 0, 0, DEFAULT_MIN_CHUNK_CAP, 0 };
+    return a;
+  }
+}
+
+pub fn makeArenaWithCapacity(backing: *dyn Allocator, initialCapacity: usize) -> Result<ArenaAllocator, AllocError> {
+  a := makeArena(backing);
+  if (initialCapacity > 0) {
+    match allocChunk(&a, initialCapacity) {
+      .Ok(_) => {}
+      .Err(err) => { return Result<ArenaAllocator, AllocError>.Err(err); }
+    }
+  }
+  return Result<ArenaAllocator, AllocError>.Ok(a);
+}
+
+pub fn reserve(self: *ArenaAllocator, additionalBytes: usize) -> Result<usize, AllocError> {
+  rem: usize = (self->head != nullptr) ? (self->head->endAddr - self->cursor) : (usize)0;
+  if (additionalBytes == 0 || (self->head != nullptr && rem >= additionalBytes)) {
+    return Result<usize, AllocError>.Ok(rem);
+  }
+  _ := try allocChunk(self, additionalBytes);
+  return Result<usize, AllocError>.Ok(self->head->endAddr - self->cursor);
+}
+
+fn bumpResetCount(self: *ArenaAllocator) {
+  static if (Build.cfg("allocChecks")) {
+    self->totalResetCount += 1;
+  }
+}
+
+fn rewindHeadChunk(self: *ArenaAllocator) {
+  h := self->head;
+  if (h == nullptr) {
+    self->cursor = 0;
+  } else {
+    hUsable := h->endAddr - h->usableStart;
+    static if (Build.cfg("allocChecks")) {
+      _ := __builtin_memset((*void)h->usableStart, 0xDD, hUsable);
+    }
+    self->cursor = h->usableStart;
+  }
+  self->lastPtr = nullptr;
+  self->usedBytes = 0;
+  self->allocCount = 0;
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount = 0;
+  }
+}
+
+fn resetRetainCapImpl(self: *ArenaAllocator) -> bool {
+  if (self->head == nullptr || self->head->next == nullptr) {
+    rewindHeadChunk(self);
+    return true;
+  }
+  target := self->totalCapacity;
+  freeAllChunks(self);
+  return match allocChunk(self, target) {
+    .Ok(_) => true,
+    .Err(_) => false,
+  };
+}
+
+fn resetRetainLimitImpl(self: *ArenaAllocator, limit: usize) -> bool {
+  if (limit == 0) {
+    freeAllChunks(self);
+    return true;
+  }
+  if (self->head == nullptr) {
+    rewindHeadChunk(self);
+    return true;
+  }
+  clamped := clampChunkLimit(limit);
+  if (self->head->next == nullptr) {
+    h := self->head;
+    curUsable := h->endAddr - h->usableStart;
+    if (curUsable <= clamped) {
+      rewindHeadChunk(self);
+      return true;
+    }
+    hdrSize := chunkHeaderSize();
+    newTotal := hdrSize + clamped;
+    oldLay: Layout = { h->allocSize, h->allocAlign };
+    newLay: Layout = { newTotal, h->allocAlign };
+    if (self->backing.resizeInPlace((*void)h, oldLay, newLay)) {
+      h->allocSize = newTotal;
+      h->endAddr = (usize)h + newTotal;
+      self->totalCapacity = h->endAddr - h->usableStart;
+      rewindHeadChunk(self);
+      return true;
+    }
+    freeAllChunks(self);
+    return match allocChunk(self, clamped) {
+      .Ok(_) => true,
+      .Err(_) => false,
+    };
+  }
+  desired := (self->totalCapacity < clamped) ? self->totalCapacity : clamped;
+  freeAllChunks(self);
+  return match allocChunk(self, desired) {
+    .Ok(_) => true,
+    .Err(_) => false,
+  };
+}
+
+pub fn reset(self: *ArenaAllocator, mode: ResetMode) -> bool {
+  ok := true;
+  match mode {
+    .FreeAll => {
+      freeAllChunks(self);
+    }
+    .RetainCapacity => {
+      ok = resetRetainCapImpl(self);
+    }
+    .RetainWithLimit(limit) => {
+      ok = resetRetainLimitImpl(self, limit);
+    }
+  }
+  bumpResetCount(self);
+  return ok;
+}
+
+pub fn resetRetainingCapacity(self: *ArenaAllocator) -> bool {
+  return reset(self, ResetMode.RetainCapacity);
+}
+
+pub fn resetRetainingLimit(self: *ArenaAllocator, limitBytes: usize) -> bool {
+  return reset(self, ResetMode.RetainWithLimit(limitBytes));
+}
+
+pub fn resetFreeAll(self: *ArenaAllocator) {
+  _ := reset(self, ResetMode.FreeAll);
+}
+
+pub fn saveMark(self: *const ArenaAllocator) -> ArenaMark {
+  static if (Build.cfg("allocChecks")) {
+    m: ArenaMark = { self->head, self->cursor, self->usedBytes, self->allocCount, self->liveAllocCount };
+    return m;
+  } else {
+    m: ArenaMark = { self->head, self->cursor, self->usedBytes, self->allocCount };
+    return m;
+  }
+}
+
+pub fn restoreMark(self: *ArenaAllocator, mark: ArenaMark) {
+  if (mark.chunk != nullptr) {
+    probe := self->head;
+    found := false;
+    while (probe != nullptr) {
+      if (probe == mark.chunk) {
+        found = true;
+        break;
+      }
+      probe = probe->next;
+    }
+    if (!found) {
+      return;
+    }
+  }
+
+  popped := false;
+  while (self->head != nullptr && self->head != mark.chunk) {
+    cur := self->head;
+    self->head = cur->next;
+    self->totalCapacity -= (cur->endAddr - cur->usableStart);
+    self->chunkCount -= 1;
+    lay: Layout = { cur->allocSize, cur->allocAlign };
+    self->backing.free((*void)cur, lay);
+    popped = true;
+  }
+
+  if (self->head != nullptr) {
+    static if (Build.cfg("allocChecks")) {
+      tailEnd := popped ? self->head->endAddr : self->cursor;
+      if (tailEnd > mark.cursor) {
+        _ := __builtin_memset((*void)mark.cursor, 0xDD, tailEnd - mark.cursor);
+      }
+    }
+    self->cursor = mark.cursor;
+  } else {
+    self->cursor = 0;
+  }
+  self->lastPtr = nullptr;
+  self->usedBytes = mark.usedBytes;
+  self->allocCount = mark.allocCount;
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount = mark.liveAllocCount;
+  }
+}
+
+pub fn queryCapacity(self: *const ArenaAllocator) -> usize {
+  return self->totalCapacity;
+}
+
+pub fn queryUsed(self: *const ArenaAllocator) -> usize {
+  return self->usedBytes;
+}
+
+pub fn queryRemaining(self: *const ArenaAllocator) -> usize {
+  if (self->head == nullptr || self->cursor >= self->head->endAddr) {
+    return 0;
+  }
+  return self->head->endAddr - self->cursor;
+}
+
+pub fn queryChunkCount(self: *const ArenaAllocator) -> usize {
+  return self->chunkCount;
+}
+
+pub fn deinitArena(self: *ArenaAllocator) {
+  resetFreeAll(self);
+  _ := __builtin_memset(self, 0, sizeof(ArenaAllocator));
+}
+
+impl Allocator for ArenaAllocator {
+  fn alloc(self: *Self, layout: Layout) -> Result<*void, AllocError> {
+    return arenaAllocInternal(self, layout, false);
+  }
+
+  fn allocZeroed(self: *Self, layout: Layout) -> Result<*void, AllocError> {
+    return arenaAllocInternal(self, layout, true);
+  }
+
+  fn realloc(self: *Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+    return arenaRealloc(self, ptr, oldLayout, newLayout);
+  }
+
+  fn resizeInPlace(self: *Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+    return arenaResizeInPlace(self, ptr, oldLayout, newLayout);
+  }
+
+  fn free(self: *Self, ptr: *void, layout: Layout) {
+    arenaFree(self, ptr, layout);
+  }
+}

@@ -56,9 +56,9 @@ Multi-module example of `S10` synchronous effects and services (zero-overhead lo
 ./build/aarch64-apple-darwin/release/silkc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
 ```
 
-### 5. [`allocator/`](allocator/main.vel) (`std.mem.{layout, allocator, system, general}`)
+### 5. [`allocator/`](allocator/main.vel) (`std.mem.{layout, allocator, system, general, arena}`)
 Standard library allocator benchmark and verifier built with auto-discovered `stdlib/` (`--stdlib <dir>` optional when invoked from the repo root or next to `stdlib/`):
-- Polymorphic `*dyn Allocator` workload running identically on `GeneralAllocator` and `SystemAllocator` across small churn, a mixed-size rolling pool, over-aligned allocations (`4 KiB`–`64 KiB`), medium page runs + `resizeInPlace`, `1 MiB` huge `mmap` allocations, and ZST / generic typed helpers (`create`, `createInit`, `allocArrayZeroed`, `reallocArray`, `freeArray`)
+- Polymorphic `*dyn Allocator` workload comparing `GeneralAllocator`, `SystemAllocator`, and Zig-style `ArenaAllocator` (cold chunk growth + warm `resetRetainingCapacity` reuse, backed by `GeneralAllocator`) across small churn, a mixed-size rolling pool, over-aligned allocations (`4 KiB`–`64 KiB`), medium page runs + `resizeInPlace`, `1 MiB` huge `mmap` allocations, and ZST / generic typed helpers (`create`, `createInit`, `allocArrayZeroed`, `reallocArray`, `freeArray`)
 - Compile-time clock selection via `static if (Target.os == TargetOs.Darwin)` and optional poisoning / leak-balance assertions gated on `static if (Build.cfg("allocChecks"))`
 
 ```sh

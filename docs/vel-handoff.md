@@ -8,21 +8,22 @@
 
 ## 1. Executive Summary & Current Git State
 
-Milestones **S1 through S11a** of the `vel` language front end, compile-time static evaluation, reserved `stdlib/`, general-purpose allocator, incremental module/interface/body caching pipeline, dual-backend lowering (`direct` AArch64/x86-64 + LLVM), runnable examples, and test/benchmark harness are complete and verified.
+Milestones **S1 through S11a** of the `vel` language front end, compile-time static evaluation, reserved `stdlib/`, general-purpose & arena allocators, incremental module/interface/body caching pipeline, dual-backend lowering (`direct` AArch64/x86-64 + LLVM), runnable examples, and test/benchmark harness are complete and verified.
 
 ### Rebased `main` Commits
 - `70835dd` — `vel: closures, fn(...) fat pointers, and Option/Result combinators (S9)`
 - `127ec9f` — `vel: synchronous lazy effects, error trace, and explicit/Tag/ambient services (S10)`
-- *(Follow-up)* — `S11a`: compile-time static evaluation (`static if`, `Target`/`Build`/`Type`, `compileError`), `std.*` stdlib discovery, and `std.os.mem` / `std.mem.{layout, allocator, system, general}`
+- `8efe795` — `vel: static eval (S11a), std.* stdlib discovery, and GeneralAllocator`
+- *(Working tree)* — `std.mem.arena` (Zig-style `ArenaAllocator` + `ResetMode`/`ArenaMark`/retention utilities) & `GeneralAllocator.{preallocate, releaseUnused}`
 
 *(Prior milestones on `main` include `S1`–`S5`, `S6` generics & `MonoCache`, `S7` prelude `Option`/`Result` & `try`, `S8` pipe `|>` & interfaces, `S9` closures, `S10` effects/services/brands, and `examples/`.)*
 
 ### Verification Baseline
-- **`silk-compiler check`** (`165 modules`): exit `0` (`0` errors, `0` warnings).
-- **`silk-compiler test --root src/lang/ModuleCases.silk`**: `17 passed, 0 failed` (incl. `velStaticEvalAndStdlib` `PASS 298 ms` and `velGeneralAllocator` `PASS 6539 ms` across `direct -O0`, `direct -O2`, `llvm -O2`, and `--cfg allocChecks`).
+- **`silk-compiler check`** (`compiler/`): exit `0` (`0` errors).
+- **`silk-compiler test --root src/lang/ModuleCases.silk`**: `17 passed, 0 failed` (`3` cached, `14` executed; incl. `velStaticEvalAndStdlib` `PASS 435 ms` and `velGeneralAllocator` `PASS 9032 ms` covering `GeneralAllocator` + `ArenaAllocator` across `direct -O0`, `direct -O2`, `llvm -O2`, and `--cfg allocChecks`).
 - **`silk-compiler task --stdlib ... bench-vel`** (`x86_64-unknown-linux-gnu`): `30/30 PASS`, `0` unnecessary misses, `61` modules (`181 ms` cold / `3 ms` warm no-op / `21–77 ms` feature & body edits; `-g` warm edit `61 ms`).
-- **`examples/{hello,shapes,pipeline,effects,allocator}/main.vel`** with `release/silkc` across `--backend=direct -O0`, `--backend=direct -O2`, and `--backend=llvm -O2` (without `-std=c23`, auto-discovering `stdlib/`): all `15/15` runs exit `0`, plus `examples/allocator/main.vel` with `--cfg allocChecks` (`direct -O2` & `llvm -O2`): `2/2` exit `0` (`liveAlloc=0, liveBytes=0, totalAlloc=24108, totalFree=24108`; `GeneralAllocator=2,647,308 ns` vs `SystemAllocator=3,319,862 ns` under `llvm -O2`).
-- **`compiler/src/c/` and `compiler/src/backend/` isolation:** Verified via `git diff --stat -- compiler/src/c/ compiler/src/backend/` (empty diff vs current base).
+- **`examples/allocator/main.vel`** with `release/silkc` across `--backend=direct -O0`, `--backend=direct -O2`, `--backend=llvm -O2`, `--backend=direct -O2 --cfg allocChecks`, and `--backend=llvm -O2 --cfg allocChecks`: all `5/5` runs exit `0` (under `llvm -O2`: `GeneralAllocator=2,577,194 ns`, `SystemAllocator=2,944,411 ns`, `ArenaAllocator cold=6,280,467 ns`, `consolidated=5,750,601 ns`, `warm_retained=575,702 ns`; under `direct -O2`: `GeneralAllocator=2,721,622 ns`, `SystemAllocator=3,245,592 ns`, `ArenaAllocator warm_retained=847,741 ns`; under `--cfg allocChecks`: `liveAlloc=0, liveBytes=0, totalAlloc=24115, totalFree=24115`).
+- **`compiler/src/c/` and `compiler/src/backend/` isolation:** Verified via `git diff --stat -- compiler/src/c/ compiler/src/backend/` (empty diff).
 
 ---
 
@@ -38,7 +39,7 @@ Milestones **S1 through S11a** of the `vel` language front end, compile-time sta
 | **S8** | Pipe Operator `\|>` & Interfaces | Left-associative `x \|> f \|> g(a)`, `[pub] interface` (`*Self` / `*const Self` receivers), `impl Iface for Type`, `<T: Bound + ...>` generic bounds, `*dyn Iface` / `*const dyn Iface` fat-pointer dispatch |
 | **S9** | First-Class Closures & Combinators | `fn(A) -> R` 16B closure fat pointers (`{ env, call }`), `\|...\|`, `\|\|`, contextual `move \|...\|`, ref capture default + `move` snapshot capture + nested bubbling, plain `fn`/`*fn` thunks, captureless `-> *fn`, progressive generic lambda inference, 9 prelude combinators (`Option.{map, flatMap, unwrapOr, unwrapOrElse}`, `Result.{map, flatMap, mapErr, unwrapOr, unwrapOrElse}`) |
 | **S10** | Synchronous Lazy Effects & Services | `effect fn` (incl. generic), `effect { ... }`, direct `run` fast path + `run ... \|> Effect.*`, `fail`, single `! E` backed by `Result` + cold-path TLS `__vel_error_trace` (`Effect.traceLen/Line/Kind/File`), explicit services (`? Svc`), `Brand<.label, T>` + `brand(.label, e)` / `brand<T>(e)` (general zero-cost brands usable on any type & services), `ambient interface` + stateless `impl Iface { ... }` default + per-module TLS slot, unified `Effect.{provide, map, flatMap, mapErr, result}`, Darwin ARM64 `_tlv_get_addr` `x16` preservation fix in `AArch64Emit.silk` |
-| **S11a** | Static Eval, `stdlib/` Discovery & `GeneralAllocator` | Braced `static if` / `else static if` / `else` across 4 scopes (top-level, `struct`/`union`, `impl`/default `impl`, compound & statement scopes incl. generics), prelude `: u8` enums `TargetOs` & `TargetArch`, queries `Target.{os, arch, ptrSize, isLittleEndian, hosted}`, `Build.{optLevel, debugInfo, cfg("...")}`, `Type.{same, isInt, isSigned, isUnsigned, isFloat, isBool, isPtr, isStruct, isEnum}<...>()`, `compileError("...")`, cross-module `pub const` folding, `--stdlib` / `--cfg` flags (sorted & hashed into `modeHash`/`velNoOpKey`), reserved `std.*` namespace (`Config.STD_ROOT`) with auto-probing, `velMode = CStandard.C23`, and `std.os.mem`, `std.mem.layout`, `std.mem.allocator`, `std.mem.system`, `std.mem.general` (`GeneralAllocator`) |
+| **S11a** | Static Eval, `stdlib/` Discovery & Allocators | Braced `static if` / `else static if` / `else` across 4 scopes (top-level, `struct`/`union`, `impl`/default `impl`, compound & statement scopes incl. generics), prelude `: u8` enums `TargetOs` & `TargetArch`, queries `Target.{os, arch, ptrSize, isLittleEndian, hosted}`, `Build.{optLevel, debugInfo, cfg("...")}`, `Type.{same, isInt, isSigned, isUnsigned, isFloat, isBool, isPtr, isStruct, isEnum}<...>()`, `compileError("...")`, cross-module `pub const` folding, `--stdlib` / `--cfg` flags (sorted & hashed into `modeHash`/`velNoOpKey`), reserved `std.*` namespace (`Config.STD_ROOT`) with auto-probing, `velMode = CStandard.C23`, and `std.os.mem`, `std.mem.{layout, allocator, system, general, arena}` |
 
 ### Key Architectural Details (S8–S11a)
 - **Diagnostic Catalog (`compiler/src/lang/Diag.silk`):** `DiagCode` is `pub enum (u16) DiagCode` (avoiding Silk's default `u8` 256-variant cap). Catalog count is `281` (`V0001`–`V0061` for `vel`, adding `V0058` `CompileError`, `V0059` `InvalidStaticIfCond`, `V0060` `InvalidCompileQuery`, `V0061` `StdlibNotFound`; `C0001`–`C0220` for C).
@@ -48,7 +49,8 @@ Milestones **S1 through S11a** of the `vel` language front end, compile-time sta
 - **Allocator Architecture (`stdlib/`):**
   - `std.os.mem`: OS `mmap`/`munmap`/`madvise` selected at compile time via `static if (Target.os / Target.arch)` (`4096` vs `16384` `PAGE_SIZE`).
   - `std.mem.layout` & `std.mem.allocator`: `Layout`, `AllocError`, `Allocator` interface (`alloc`, `allocZeroed`, `realloc`, `resizeInPlace`, `free`), and `pub` ZST-safe generic helpers (`create`, `createInit`, `destroy`, `allocArray`, `allocArrayZeroed`, `reallocArray`, `freeArray`).
-  - `std.mem.system` & `std.mem.general`: `SystemAllocator` (`malloc`/`calloc`/`realloc`/`posix_memalign`/`free`) and `GeneralAllocator` (`2 MiB` aligned segments, `64 KiB` pages, `40` small size classes `8..=8192` with `129`-entry LUT, lock-free CAS `threadFree` remote free + `collectRemoteFrees`, contiguous `1..=8`-page medium runs with `freePageMask` bitmap `resizeInPlace`, `HugeHeader` doubly-linked list, `adviseFree`/`unmap` 1-segment hysteresis, and `--cfg allocChecks` `0xCD`/`0xDD` poisoning & live stats).
+  - `std.mem.system` & `std.mem.general`: `SystemAllocator` (`malloc`/`calloc`/`realloc`/`posix_memalign`/`free`) and `GeneralAllocator` (`2 MiB` aligned segments, `64 KiB` pages, `40` small size classes `8..=8192` with `129`-entry LUT, lock-free CAS `threadFree` remote free + `collectRemoteFrees`, contiguous `1..=8`-page medium runs with `freePageMask` bitmap `resizeInPlace`, `HugeHeader` doubly-linked list, `adviseFree`/`unmap` 1-segment hysteresis, `preallocate`/`releaseUnused`, and `--cfg allocChecks` `0xCD`/`0xDD` poisoning & live stats).
+  - `std.mem.arena`: Zig-style `ArenaAllocator` backed by `*dyn Allocator` (`makeArena`, `makeArenaWithCapacity`, `reserve`), geometric chunk growth (`4096` default min chunk, arbitrary alignment slack handling), LIFO top `free`, top/shrink `resizeInPlace`, `reset` (`ResetMode.{FreeAll, RetainCapacity, RetainWithLimit(usize)}`, `resetRetainingCapacity`, `resetRetainingLimit`, `resetFreeAll`), `saveMark`/`restoreMark` (`ArenaMark`), introspection (`queryCapacity`, `queryUsed`, `queryRemaining`, `queryChunkCount`), `deinitArena`, and `--cfg allocChecks` `0xCD`/`0xDD` poisoning & live/reset counters.
 - **Zero-Cost Services Design:**
   - Explicit (`? Allocator`) and branded (`? Brand<.scratch, Allocator>`) services lower to hidden `*dyn` parameters in canonical sorted order.
   - `ambient interface Logger` + stateless `impl Logger { ... }` avoids dummy structs and avoids Silk's whole-program `AmbientTable` (`Intrinsic.ambientCount()`), keeping one module-owned 16-byte `SC_THREAD_LOCAL` slot (`__vel_ambient__<mod>__<Iface>`) per ambient interface so unrelated modules never recompile when new ambient interfaces are added.
@@ -65,10 +67,10 @@ Milestones **S1 through S11a** of the `vel` language front end, compile-time sta
   - `Parser.silk`, `Stmt.silk`, `Scope.silk`, `Type.silk`, `TypedTree.silk`, `Diag.silk` — frontend, scoping, type arena, typed IR, diagnostics.
   - `Generics.silk`, `Interfaces.silk`, `Closures.silk`, `Effects.silk` — `S6`/`S8`/`S9`/`S10` semantic & canonical mangling subsystems.
   - `LowerSsa.silk`, `LowerData.silk`, `CompileUnit.silk` — SSA/data lowering, synthetic lambda/effect thunks, direct/LLVM emission.
-  - `ModuleCases.silk` — end-to-end multi-module compiler test suite (17 tests, `S1`–`S11a`, `Brand`, realistic cache invalidation, `std.*` & `GeneralAllocator`).
+  - `ModuleCases.silk` — end-to-end multi-module compiler test suite (17 tests, `S1`–`S11a`, `Brand`, realistic cache invalidation, `std.*`, `GeneralAllocator`, `ArenaAllocator`).
   - `BenchVel.silk` — 30-scenario / 61-module incremental build benchmark (`vel` vs `silkc cc` vs `clang+ninja`).
 - **Standard Library (`stdlib/`):**
-  - `stdlib/os/mem.vel` (`std.os.mem`), `stdlib/mem/layout.vel` (`std.mem.layout`), `stdlib/mem/allocator.vel` (`std.mem.allocator`), `stdlib/mem/system.vel` (`std.mem.system`), `stdlib/mem/general.vel` (`std.mem.general`).
+  - `stdlib/os/mem.vel` (`std.os.mem`), `stdlib/mem/layout.vel` (`std.mem.layout`), `stdlib/mem/allocator.vel` (`std.mem.allocator`), `stdlib/mem/system.vel` (`std.mem.system`), `stdlib/mem/general.vel` (`std.mem.general`), `stdlib/mem/arena.vel` (`std.mem.arena`).
 - **Backend fix:** `compiler/src/backend/AArch64Emit.silk` (lines ~2129–2172).
 - **Documentation:** `docs/invariants.md`, `docs/vel-handoff.md` (this file).
 - **Runnable Examples (camelCase):** `examples/`
@@ -142,4 +144,4 @@ Run the examples with `silkc` from the repository root (`stdlib/` auto-discovere
 - **Future Borrow Checker & `unsafe` Gating:** Evolve `*Self`/`*const Self`, `*dyn`, closure ref captures, and stack `Effect` / closure envs toward checked references (`&T`/`&mut T`) and lifetime safety (with explicit allocator-backed escaping closures/effects), while moving raw C pointers/casts behind `unsafe`.
 - **Incremental Fixups & Stdlib Growth:**
   - Emit `V0056` diagnostic for out-of-scope `Iface.m()`.
-  - Expand `stdlib/` beyond `S11a` (`std.os.mem`, `std.mem.{layout, allocator, system, general}`): slices (`[]T`), `ArenaAllocator`, strings, collections, and `Logger`.
+  - Expand `stdlib/` beyond `S11a` (`std.os.mem`, `std.mem.{layout, allocator, system, general, arena}`): slices (`[]T`), strings, collections, and `Logger`.
