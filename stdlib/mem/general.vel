@@ -1,0 +1,958 @@
+// Segregated slab + medium page-run + huge mmap general-purpose allocator (`std.mem.general`).
+
+import std.os.mem as os_mem
+import std.mem.layout { AllocError, Layout, isValid }
+import std.mem.allocator { Allocator }
+
+extern fn abort();
+
+const SEG_SIZE: usize = 2097152;
+const SEG_MASK: usize = 2097151;
+const SLAB_PAGE_SIZE: usize = 65536;
+const SLAB_PAGE_SHIFT: usize = 16;
+const PAGES_PER_SEG: usize = 32;
+const SMALL_MAX_SIZE: usize = 8192;
+const MEDIUM_MAX_PAGES: usize = 8;
+const MEDIUM_MAX_SIZE: usize = 524288;
+const NUM_SMALL_CLASSES: usize = 40;
+
+const PAGE_FREE: u8 = 0;
+const PAGE_SMALL: u8 = 1;
+const PAGE_MEDIUM_HEAD: u8 = 2;
+const PAGE_MEDIUM_CONT: u8 = 3;
+
+const PAGE_LIST_NONE: u8 = 0;
+const PAGE_LIST_ACTIVE: u8 = 1;
+const PAGE_LIST_PARTIAL: u8 = 2;
+const PAGE_LIST_FULL: u8 = 3;
+
+const SEG_MAGIC: u64 = (u64)0x5345474D5F4D454D;
+const HUGE_MAGIC: u64 = (u64)0x485547455F4D454D;
+
+const SMALL_CLASS_SIZES: [40]u16 = {
+  8, 16, 24, 32, 40, 48, 56, 64,
+  72, 80, 88, 96, 104, 112, 120, 128,
+  160, 192, 224, 256,
+  320, 384, 448, 512,
+  640, 768, 896, 1024,
+  1280, 1536, 1792, 2048,
+  2560, 3072, 3584, 4096,
+  5120, 6144, 7168, 8192,
+};
+
+// Maps `(size + 7) >> 3` (for `size <= 1024, align <= 8`) to small class index `0..27`.
+const SMALL_LUT: [129]u8 = {
+  0,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  16, 16, 16, 16,
+  17, 17, 17, 17,
+  18, 18, 18, 18,
+  19, 19, 19, 19,
+  20, 20, 20, 20, 20, 20, 20, 20,
+  21, 21, 21, 21, 21, 21, 21, 21,
+  22, 22, 22, 22, 22, 22, 22, 22,
+  23, 23, 23, 23, 23, 23, 23, 23,
+  24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+  25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+  26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+  27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+};
+
+struct SegmentHeader;
+pub struct GeneralAllocator;
+
+struct PageMeta {
+  kind: u8,
+  classIdx: u8,
+  runPages: u8,
+  headPage: u8,
+  listState: u8,
+  usedCount: u16,
+  capacity: u16,
+  pageIdx: u16,
+  bumpOff: u32,
+  reqSize: usize,
+  localFree: usize,
+  threadFree: usize,
+  nextPage: *PageMeta,
+  prevPage: *PageMeta,
+  seg: *SegmentHeader,
+};
+
+struct SegmentHeader {
+  static if (Build.cfg("allocChecks")) {
+    magic: u64,
+  }
+  freePageMask: u32,
+  usedPageCount: u8,
+  isEmpty: bool,
+  prev: *SegmentHeader,
+  next: *SegmentHeader,
+  owner: *GeneralAllocator,
+  pages: [32]PageMeta,
+};
+
+struct HugeHeader {
+  magic: u64,
+  userPtr: *void,
+  mapBase: *void,
+  mapSize: usize,
+  userSize: usize,
+  userAlign: usize,
+  owner: *GeneralAllocator,
+  prev: *HugeHeader,
+  next: *HugeHeader,
+};
+
+pub struct GeneralAllocator {
+  activePages: [40]*PageMeta,
+  partialPages: [40]*PageMeta,
+  fullPages: [40]*PageMeta,
+  segHead: *SegmentHeader,
+  segTail: *SegmentHeader,
+  segCount: usize,
+  emptySegCount: usize,
+  hugeHead: *HugeHeader,
+  static if (Build.cfg("allocChecks")) {
+    pub liveAllocCount: usize,
+    pub liveByteCount: usize,
+    pub totalAllocCount: usize,
+    pub totalFreeCount: usize,
+  }
+};
+
+pub fn makeGeneralAllocator() -> GeneralAllocator {
+  g: GeneralAllocator = { 0 };
+  _ := __builtin_memset(&g, 0, sizeof(GeneralAllocator));
+  return g;
+}
+
+fn alignUpPageSize(n: usize) -> usize {
+  ps := os_mem.PAGE_SIZE;
+  if (n == 0) return ps;
+  rem := n % ps;
+  if (rem == 0) return n;
+  aligned := n + (ps - rem);
+  if (aligned < n) return 0;
+  return aligned;
+}
+
+fn selectSmallClass(size: usize, align: usize) -> usize {
+  if (size <= 1024 && align <= 8) {
+    return (usize)SMALL_LUT[(size + 7) >> 3];
+  }
+  effSize := (size > align) ? size : align;
+  idx: usize = 0;
+  if (effSize <= 1024) {
+    idx = (usize)SMALL_LUT[(effSize + 7) >> 3];
+  } else if (effSize <= 2048) {
+    idx = 28;
+  } else if (effSize <= 4096) {
+    idx = 32;
+  } else {
+    idx = 36;
+  }
+  alignMask := align - 1;
+  while (idx < NUM_SMALL_CLASSES) {
+    cs := (usize)SMALL_CLASS_SIZES[idx];
+    if (cs >= size && (cs & alignMask) == 0) {
+      return idx;
+    }
+    idx += 1;
+  }
+  return NUM_SMALL_CLASSES;
+}
+
+fn linkPageHead(head: **PageMeta, page: *PageMeta, state: u8) {
+  oldHead := *head;
+  page->prevPage = nullptr;
+  page->nextPage = oldHead;
+  page->listState = state;
+  if (oldHead != nullptr) {
+    oldHead->prevPage = page;
+  }
+  *head = page;
+}
+
+fn unlinkPage(head: **PageMeta, page: *PageMeta) {
+  p := page->prevPage;
+  n := page->nextPage;
+  if (p != nullptr) {
+    p->nextPage = n;
+  } else {
+    *head = n;
+  }
+  if (n != nullptr) {
+    n->prevPage = p;
+  }
+  page->prevPage = nullptr;
+  page->nextPage = nullptr;
+  page->listState = PAGE_LIST_NONE;
+}
+
+fn drainThreadFree(self: *GeneralAllocator, page: *PageMeta) -> usize {
+  tHead := __atomic_exchange_n(&page->threadFree, (usize)0, 4);
+  if (tHead == 0) {
+    return 0;
+  }
+  count: usize = 0;
+  cur := tHead;
+  tail: usize = 0;
+  while (cur != 0) {
+    tail = cur;
+    count += 1;
+    cur = *((*usize)cur);
+  }
+  *((*usize)tail) = page->localFree;
+  page->localFree = tHead;
+  page->usedCount = page->usedCount - (u16)count;
+  static if (Build.cfg("allocChecks")) {
+    blkSize := (usize)SMALL_CLASS_SIZES[page->classIdx];
+    self->liveAllocCount -= count;
+    self->liveByteCount -= count * blkSize;
+    self->totalFreeCount += count;
+  }
+  return count;
+}
+
+fn unlinkSegment(self: *GeneralAllocator, seg: *SegmentHeader) {
+  p := seg->prev;
+  n := seg->next;
+  if (p != nullptr) {
+    p->next = n;
+  } else {
+    self->segHead = n;
+  }
+  if (n != nullptr) {
+    n->prev = p;
+  } else {
+    self->segTail = p;
+  }
+  seg->prev = nullptr;
+  seg->next = nullptr;
+  self->segCount -= 1;
+}
+
+fn onSegmentPageFreed(self: *GeneralAllocator, seg: *SegmentHeader) {
+  if (seg->usedPageCount != 0) {
+    return;
+  }
+  seg->isEmpty = true;
+  self->emptySegCount += 1;
+  if (self->emptySegCount > 1) {
+    unlinkSegment(self, seg);
+    self->emptySegCount -= 1;
+    _ := os_mem.unmap((*void)seg, SEG_SIZE);
+    return;
+  }
+  _ := os_mem.adviseFree((*void)((usize)seg + SLAB_PAGE_SIZE), SEG_SIZE - SLAB_PAGE_SIZE);
+}
+
+fn releaseSmallPage(self: *GeneralAllocator, seg: *SegmentHeader, pageIdx: usize) {
+  pm := &seg->pages[pageIdx];
+  pm->kind = PAGE_FREE;
+  pm->classIdx = 0;
+  pm->runPages = 0;
+  pm->headPage = 0;
+  pm->listState = PAGE_LIST_NONE;
+  pm->usedCount = 0;
+  pm->capacity = 0;
+  pm->bumpOff = 0;
+  pm->reqSize = 0;
+  pm->localFree = 0;
+  pm->threadFree = 0;
+  pm->nextPage = nullptr;
+  pm->prevPage = nullptr;
+  seg->freePageMask |= ((u32)1 << (u32)pageIdx);
+  seg->usedPageCount -= 1;
+  onSegmentPageFreed(self, seg);
+}
+
+fn allocNewSegment(self: *GeneralAllocator) -> *SegmentHeader {
+  raw := os_mem.mapAligned(SEG_SIZE, SEG_SIZE);
+  if (raw == nullptr) {
+    return nullptr;
+  }
+  seg := (*SegmentHeader)raw;
+  static if (Build.cfg("allocChecks")) {
+    seg->magic = SEG_MAGIC;
+  }
+  seg->freePageMask = (u32)0xFFFFFFFE;
+  seg->usedPageCount = 0;
+  seg->isEmpty = false;
+  seg->owner = self;
+  i: usize = 0;
+  while (i < PAGES_PER_SEG) {
+    seg->pages[i].seg = seg;
+    seg->pages[i].pageIdx = (u16)i;
+    i += 1;
+  }
+  seg->prev = self->segTail;
+  seg->next = nullptr;
+  if (self->segTail != nullptr) {
+    self->segTail->next = seg;
+  } else {
+    self->segHead = seg;
+  }
+  self->segTail = seg;
+  self->segCount += 1;
+  return seg;
+}
+
+fn claimFreePages(self: *GeneralAllocator, numPages: usize) -> *PageMeta {
+  // Prefer active non-empty segments first so a hysteresis empty segment stays cold if possible.
+  pass: usize = 0;
+  while (pass < 2) {
+    seg := self->segHead;
+    while (seg != nullptr) {
+      wantEmpty := (pass == 1);
+      if (seg->isEmpty == wantEmpty && seg->freePageMask != 0) {
+        if (numPages == 1) {
+          pageIdx := (usize)__builtin_ctz(seg->freePageMask);
+          seg->freePageMask &= ~((u32)1 << (u32)pageIdx);
+          seg->usedPageCount += 1;
+          if (seg->isEmpty) {
+            seg->isEmpty = false;
+            self->emptySegCount -= 1;
+          }
+          return &seg->pages[pageIdx];
+        } else {
+          cand := seg->freePageMask;
+          step: usize = 1;
+          while (step < numPages) {
+            cand &= (cand >> 1);
+            step += 1;
+          }
+          if (cand != 0) {
+            startIdx := (usize)__builtin_ctz(cand);
+            allocMask := (u32)(((((u64)1 << numPages) - (u64)1) << startIdx));
+            seg->freePageMask &= ~allocMask;
+            seg->usedPageCount += (u8)numPages;
+            if (seg->isEmpty) {
+              seg->isEmpty = false;
+              self->emptySegCount -= 1;
+            }
+            return &seg->pages[startIdx];
+          }
+        }
+      }
+      seg = seg->next;
+    }
+    pass += 1;
+  }
+
+  newSeg := allocNewSegment(self);
+  if (newSeg == nullptr) {
+    return nullptr;
+  }
+  startIdx: usize = 1;
+  allocMask := (u32)(((((u64)1 << numPages) - (u64)1) << startIdx));
+  newSeg->freePageMask &= ~allocMask;
+  newSeg->usedPageCount += (u8)numPages;
+  return &newSeg->pages[startIdx];
+}
+
+fn initSmallPage(page: *PageMeta, classIdx: usize) {
+  blkSize := (usize)SMALL_CLASS_SIZES[classIdx];
+  page->kind = PAGE_SMALL;
+  page->classIdx = (u8)classIdx;
+  page->runPages = 1;
+  page->headPage = (u8)page->pageIdx;
+  page->usedCount = 0;
+  page->capacity = (u16)(SLAB_PAGE_SIZE / blkSize);
+  page->bumpOff = 0;
+  page->reqSize = 0;
+  page->localFree = 0;
+  page->threadFree = 0;
+  page->nextPage = nullptr;
+  page->prevPage = nullptr;
+}
+
+fn popFromPage(page: *PageMeta) -> *void {
+  if (page->localFree != 0) {
+    blk := page->localFree;
+    page->localFree = *((*usize)blk);
+    page->usedCount += 1;
+    return (*void)blk;
+  }
+  blkSize := (u32)SMALL_CLASS_SIZES[page->classIdx];
+  if (page->bumpOff + blkSize <= (u32)SLAB_PAGE_SIZE) {
+    blkAddr := (usize)page->seg + ((usize)page->pageIdx << SLAB_PAGE_SHIFT) + (usize)page->bumpOff;
+    page->bumpOff += blkSize;
+    page->usedCount += 1;
+    return (*void)blkAddr;
+  }
+  return nullptr;
+}
+
+fn smallAllocSlow(self: *GeneralAllocator, classIdx: usize) -> *void {
+  cur := self->activePages[classIdx];
+  if (cur != nullptr) {
+    if (drainThreadFree(self, cur) > 0) {
+      p := popFromPage(cur);
+      if (p != nullptr) return p;
+    }
+    self->activePages[classIdx] = nullptr;
+    linkPageHead(&self->fullPages[classIdx], cur, PAGE_LIST_FULL);
+  }
+
+  partial := self->partialPages[classIdx];
+  if (partial != nullptr) {
+    unlinkPage(&self->partialPages[classIdx], partial);
+    partial->listState = PAGE_LIST_ACTIVE;
+    self->activePages[classIdx] = partial;
+    p := popFromPage(partial);
+    if (p != nullptr) return p;
+    if (drainThreadFree(self, partial) > 0) {
+      p2 := popFromPage(partial);
+      if (p2 != nullptr) return p2;
+    }
+  }
+
+  fullCur := self->fullPages[classIdx];
+  while (fullCur != nullptr) {
+    fullNext := fullCur->nextPage;
+    if (drainThreadFree(self, fullCur) > 0) {
+      unlinkPage(&self->fullPages[classIdx], fullCur);
+      fullCur->listState = PAGE_LIST_ACTIVE;
+      self->activePages[classIdx] = fullCur;
+      p := popFromPage(fullCur);
+      if (p != nullptr) return p;
+    }
+    fullCur = fullNext;
+  }
+
+  fresh := claimFreePages(self, 1);
+  if (fresh == nullptr) {
+    return nullptr;
+  }
+  initSmallPage(fresh, classIdx);
+  fresh->listState = PAGE_LIST_ACTIVE;
+  self->activePages[classIdx] = fresh;
+  return popFromPage(fresh);
+}
+
+fn allocSmall(self: *GeneralAllocator, classIdx: usize, zero: bool) -> Result<*void, AllocError> {
+  page := self->activePages[classIdx];
+  ptr: *void = nullptr;
+  if (page != nullptr) {
+    ptr = popFromPage(page);
+  }
+  if (ptr == nullptr) {
+    ptr = smallAllocSlow(self, classIdx);
+    if (ptr == nullptr) {
+      return Result<*void, AllocError>.Err(AllocError.OutOfMemory);
+    }
+  }
+  blkSize := (usize)SMALL_CLASS_SIZES[classIdx];
+  if (zero) {
+    _ := __builtin_memset(ptr, 0, blkSize);
+  } else static if (Build.cfg("allocChecks")) {
+    _ := __builtin_memset(ptr, 0xCD, blkSize);
+  }
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount += 1;
+    self->liveByteCount += blkSize;
+    self->totalAllocCount += 1;
+  }
+  return Result<*void, AllocError>.Ok(ptr);
+}
+
+fn allocMedium(self: *GeneralAllocator, layout: Layout, zero: bool) -> Result<*void, AllocError> {
+  numPages := (layout.size + SLAB_PAGE_SIZE - 1) >> SLAB_PAGE_SHIFT;
+  if (numPages == 0) numPages = 1;
+  head := claimFreePages(self, numPages);
+  if (head == nullptr) {
+    return Result<*void, AllocError>.Err(AllocError.OutOfMemory);
+  }
+  seg := head->seg;
+  startIdx := (usize)head->pageIdx;
+  head->kind = PAGE_MEDIUM_HEAD;
+  head->runPages = (u8)numPages;
+  head->headPage = (u8)startIdx;
+  head->listState = PAGE_LIST_NONE;
+  head->reqSize = layout.size;
+
+  i: usize = 1;
+  while (i < numPages) {
+    cont := &seg->pages[startIdx + i];
+    cont->kind = PAGE_MEDIUM_CONT;
+    cont->runPages = 0;
+    cont->headPage = (u8)startIdx;
+    cont->listState = PAGE_LIST_NONE;
+    cont->reqSize = 0;
+    i += 1;
+  }
+
+  ptr := (*void)((usize)seg + (startIdx << SLAB_PAGE_SHIFT));
+  if (zero) {
+    _ := __builtin_memset(ptr, 0, layout.size);
+  } else static if (Build.cfg("allocChecks")) {
+    _ := __builtin_memset(ptr, 0xCD, layout.size);
+  }
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount += 1;
+    self->liveByteCount += layout.size;
+    self->totalAllocCount += 1;
+  }
+  return Result<*void, AllocError>.Ok(ptr);
+}
+
+fn allocHuge(self: *GeneralAllocator, layout: Layout) -> Result<*void, AllocError> {
+  ps := os_mem.PAGE_SIZE;
+  effAlign := (layout.align > ps) ? layout.align : ps;
+  totalReq := effAlign + layout.size;
+  if (totalReq < layout.size) {
+    return Result<*void, AllocError>.Err(AllocError.Overflow);
+  }
+  mapSize := alignUpPageSize(totalReq);
+  if (mapSize == 0) {
+    return Result<*void, AllocError>.Err(AllocError.Overflow);
+  }
+  mapBase := os_mem.mapAligned(mapSize, effAlign);
+  if (mapBase == nullptr) {
+    return Result<*void, AllocError>.Err(AllocError.OutOfMemory);
+  }
+  userAddr := (usize)mapBase + effAlign;
+  hdr := (*HugeHeader)(userAddr - ps);
+  hdr->magic = HUGE_MAGIC;
+  hdr->userPtr = (*void)userAddr;
+  hdr->mapBase = mapBase;
+  hdr->mapSize = mapSize;
+  hdr->userSize = layout.size;
+  hdr->userAlign = layout.align;
+  hdr->owner = self;
+  hdr->prev = nullptr;
+  hdr->next = self->hugeHead;
+  if (self->hugeHead != nullptr) {
+    self->hugeHead->prev = hdr;
+  }
+  self->hugeHead = hdr;
+
+  ptr := (*void)userAddr;
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount += 1;
+    self->liveByteCount += layout.size;
+    self->totalAllocCount += 1;
+  }
+  return Result<*void, AllocError>.Ok(ptr);
+}
+
+fn isHugeLayout(layout: Layout) -> bool {
+  return layout.size > MEDIUM_MAX_SIZE || layout.align > SLAB_PAGE_SIZE;
+}
+
+fn allocInternal(self: *GeneralAllocator, layout: Layout, zero: bool) -> Result<*void, AllocError> {
+  if (!isValid(layout)) {
+    return Result<*void, AllocError>.Err(AllocError.InvalidLayout);
+  }
+  if (layout.size == 0) {
+    return Result<*void, AllocError>.Ok((*void)layout.align);
+  }
+  if (layout.size <= SMALL_MAX_SIZE && layout.align <= SMALL_MAX_SIZE) {
+    classIdx := selectSmallClass(layout.size, layout.align);
+    if (classIdx < NUM_SMALL_CLASSES) {
+      return allocSmall(self, classIdx, zero);
+    }
+  }
+  if (layout.size <= MEDIUM_MAX_SIZE && layout.align <= SLAB_PAGE_SIZE) {
+    return allocMedium(self, layout, zero);
+  }
+  res := allocHuge(self, layout);
+  static if (Build.cfg("allocChecks")) {
+    if (!zero) {
+      match (res) {
+        .Ok(p) => { _ := __builtin_memset(p, 0xCD, layout.size); }
+        .Err(_) => {}
+      }
+    }
+  }
+  return res;
+}
+
+fn freeHugeHeader(self: *GeneralAllocator, hdr: *HugeHeader) {
+  if (hdr->owner != self) {
+    return;
+  }
+  if (hdr->prev != nullptr) {
+    hdr->prev->next = hdr->next;
+  } else {
+    self->hugeHead = hdr->next;
+  }
+  if (hdr->next != nullptr) {
+    hdr->next->prev = hdr->prev;
+  }
+  static if (Build.cfg("allocChecks")) {
+    self->liveAllocCount -= 1;
+    self->liveByteCount -= hdr->userSize;
+    self->totalFreeCount += 1;
+  }
+  base := hdr->mapBase;
+  sz := hdr->mapSize;
+  hdr->magic = 0;
+  _ := os_mem.unmap(base, sz);
+}
+
+fn freeSegmentPtr(self: *GeneralAllocator, ptr: *void, seg: *SegmentHeader, pageIdx: usize) {
+  page := &seg->pages[pageIdx];
+  if (page->kind == PAGE_SMALL) {
+    if (seg->owner == self) {
+      blkSize := (usize)SMALL_CLASS_SIZES[page->classIdx];
+      static if (Build.cfg("allocChecks")) {
+        _ := __builtin_memset(ptr, 0xDD, blkSize);
+        self->liveAllocCount -= 1;
+        self->liveByteCount -= blkSize;
+        self->totalFreeCount += 1;
+      }
+      *((*usize)ptr) = page->localFree;
+      page->localFree = (usize)ptr;
+      page->usedCount -= 1;
+
+      c := (usize)page->classIdx;
+      if (page->listState == PAGE_LIST_FULL) {
+        unlinkPage(&self->fullPages[c], page);
+        linkPageHead(&self->partialPages[c], page, PAGE_LIST_PARTIAL);
+      } else if (page->listState == PAGE_LIST_PARTIAL) {
+        if (page->usedCount == 0) {
+          unlinkPage(&self->partialPages[c], page);
+          releaseSmallPage(self, seg, pageIdx);
+        }
+      } else if (page->listState == PAGE_LIST_ACTIVE) {
+        if (page->usedCount == 0 && seg->usedPageCount == 1 && self->segCount > 1) {
+          self->activePages[c] = nullptr;
+          releaseSmallPage(self, seg, pageIdx);
+        }
+      }
+      return;
+    } else {
+      // Remote free: push atomically onto page->threadFree via CAS.
+      oldHead := page->threadFree;
+      while (true) {
+        *((*usize)ptr) = oldHead;
+        if (__atomic_compare_exchange_n(&page->threadFree, &oldHead, (usize)ptr, false, 3, 0)) {
+          break;
+        }
+      }
+      return;
+    }
+  }
+
+  if (page->kind == PAGE_MEDIUM_HEAD) {
+    if (seg->owner != self) {
+      return;
+    }
+    numPages := (usize)page->runPages;
+    static if (Build.cfg("allocChecks")) {
+      _ := __builtin_memset(ptr, 0xDD, page->reqSize);
+      self->liveAllocCount -= 1;
+      self->liveByteCount -= page->reqSize;
+      self->totalFreeCount += 1;
+    }
+    i: usize = 0;
+    while (i < numPages) {
+      pm := &seg->pages[pageIdx + i];
+      pm->kind = PAGE_FREE;
+      pm->runPages = 0;
+      pm->headPage = 0;
+      pm->listState = PAGE_LIST_NONE;
+      pm->reqSize = 0;
+      i += 1;
+    }
+    freeMask := (u32)(((((u64)1 << numPages) - (u64)1) << pageIdx));
+    seg->freePageMask |= freeMask;
+    seg->usedPageCount -= (u8)numPages;
+    onSegmentPageFreed(self, seg);
+    return;
+  }
+
+  static if (Build.cfg("allocChecks")) {
+    abort();
+  }
+}
+
+fn freeSegmentRaw(self: *GeneralAllocator, ptr: *void) {
+  seg := (*SegmentHeader)((usize)ptr & ~SEG_MASK);
+  static if (Build.cfg("allocChecks")) {
+    if (seg->magic != SEG_MAGIC) {
+      abort();
+    }
+  }
+  pageIdx := ((usize)ptr & SEG_MASK) >> SLAB_PAGE_SHIFT;
+  static if (Build.cfg("allocChecks")) {
+    if (pageIdx == 0 || pageIdx >= PAGES_PER_SEG) {
+      abort();
+    }
+  }
+  freeSegmentPtr(self, ptr, seg, pageIdx);
+}
+
+fn freePtrCommon(self: *GeneralAllocator, ptr: *void) {
+  if (ptr == nullptr || (usize)ptr <= SLAB_PAGE_SIZE) {
+    return;
+  }
+  if (self->hugeHead != nullptr && ((usize)ptr & (os_mem.PAGE_SIZE - 1)) == 0) {
+    maybeHuge := (*HugeHeader)((usize)ptr - os_mem.PAGE_SIZE);
+    if (maybeHuge->magic == HUGE_MAGIC && maybeHuge->userPtr == ptr && maybeHuge->owner == self) {
+      freeHugeHeader(self, maybeHuge);
+      return;
+    }
+  }
+  freeSegmentRaw(self, ptr);
+}
+
+fn resizeInPlaceInternal(self: *GeneralAllocator, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+  if (!isValid(newLayout)) {
+    return false;
+  }
+  if (ptr == nullptr || oldLayout.size == 0) {
+    return newLayout.size == 0 && newLayout.align <= oldLayout.align;
+  }
+  if (newLayout.size == 0) {
+    return false;
+  }
+  if (((usize)ptr & (newLayout.align - 1)) != 0) {
+    return false;
+  }
+
+  if (isHugeLayout(oldLayout)) {
+    if (((usize)ptr & (os_mem.PAGE_SIZE - 1)) != 0) {
+      return false;
+    }
+    maybeHuge := (*HugeHeader)((usize)ptr - os_mem.PAGE_SIZE);
+    if (maybeHuge->magic != HUGE_MAGIC || maybeHuge->userPtr != ptr || maybeHuge->owner != self) {
+      return false;
+    }
+    if (newLayout.size <= MEDIUM_MAX_SIZE) {
+      return false;
+    }
+    prefix := (usize)ptr - (usize)maybeHuge->mapBase;
+    userCap := maybeHuge->mapSize - prefix;
+    if (newLayout.size > userCap) {
+      return false;
+    }
+    static if (Build.cfg("allocChecks")) {
+      if (newLayout.size > maybeHuge->userSize) {
+        _ := __builtin_memset((*void)((usize)ptr + maybeHuge->userSize), 0xCD, newLayout.size - maybeHuge->userSize);
+      } else if (newLayout.size < maybeHuge->userSize) {
+        _ := __builtin_memset((*void)((usize)ptr + newLayout.size), 0xDD, maybeHuge->userSize - newLayout.size);
+      }
+      self->liveByteCount = (self->liveByteCount - maybeHuge->userSize) + newLayout.size;
+    }
+    maybeHuge->userSize = newLayout.size;
+    maybeHuge->userAlign = newLayout.align;
+    return true;
+  }
+
+  seg := (*SegmentHeader)((usize)ptr & ~SEG_MASK);
+  static if (Build.cfg("allocChecks")) {
+    if (seg->magic != SEG_MAGIC) {
+      abort();
+    }
+  }
+  if (seg->owner != self) {
+    return false;
+  }
+  pageIdx := ((usize)ptr & SEG_MASK) >> SLAB_PAGE_SHIFT;
+  if (pageIdx == 0 || pageIdx >= PAGES_PER_SEG) {
+    return false;
+  }
+  page := &seg->pages[pageIdx];
+
+  if (page->kind == PAGE_SMALL) {
+    blkSize := (usize)SMALL_CLASS_SIZES[page->classIdx];
+    if (newLayout.size > blkSize) {
+      return false;
+    }
+    static if (Build.cfg("allocChecks")) {
+      if (newLayout.size > oldLayout.size) {
+        _ := __builtin_memset((*void)((usize)ptr + oldLayout.size), 0xCD, newLayout.size - oldLayout.size);
+      } else if (newLayout.size < oldLayout.size) {
+        _ := __builtin_memset((*void)((usize)ptr + newLayout.size), 0xDD, oldLayout.size - newLayout.size);
+      }
+    }
+    return true;
+  }
+
+  if (page->kind == PAGE_MEDIUM_HEAD) {
+    if (newLayout.size > MEDIUM_MAX_SIZE || newLayout.align > SLAB_PAGE_SIZE) {
+      return false;
+    }
+    oldPages := (usize)page->runPages;
+    neededPages := (newLayout.size + SLAB_PAGE_SIZE - 1) >> SLAB_PAGE_SHIFT;
+    if (neededPages == 0) neededPages = 1;
+
+    if (neededPages < oldPages) {
+      shrinkCount := oldPages - neededPages;
+      k := neededPages;
+      while (k < oldPages) {
+        pm := &seg->pages[pageIdx + k];
+        pm->kind = PAGE_FREE;
+        pm->runPages = 0;
+        pm->headPage = 0;
+        pm->listState = PAGE_LIST_NONE;
+        pm->reqSize = 0;
+        k += 1;
+      }
+      relMask := (u32)(((((u64)1 << shrinkCount) - (u64)1) << (pageIdx + neededPages)));
+      seg->freePageMask |= relMask;
+      seg->usedPageCount -= (u8)shrinkCount;
+      page->runPages = (u8)neededPages;
+      _ := os_mem.adviseFree((*void)((usize)seg + ((pageIdx + neededPages) << SLAB_PAGE_SHIFT)), shrinkCount << SLAB_PAGE_SHIFT);
+    } else if (neededPages > oldPages) {
+      if (pageIdx + neededPages > PAGES_PER_SEG) {
+        return false;
+      }
+      growCount := neededPages - oldPages;
+      startExtra := pageIdx + oldPages;
+      needMask := (u32)(((((u64)1 << growCount) - (u64)1) << startExtra));
+      if ((seg->freePageMask & needMask) != needMask) {
+        return false;
+      }
+      seg->freePageMask &= ~needMask;
+      seg->usedPageCount += (u8)growCount;
+      k: usize = 0;
+      while (k < growCount) {
+        pm := &seg->pages[startExtra + k];
+        pm->kind = PAGE_MEDIUM_CONT;
+        pm->runPages = 0;
+        pm->headPage = (u8)pageIdx;
+        pm->listState = PAGE_LIST_NONE;
+        pm->reqSize = 0;
+        k += 1;
+      }
+      page->runPages = (u8)neededPages;
+    }
+
+    static if (Build.cfg("allocChecks")) {
+      if (newLayout.size > page->reqSize) {
+        _ := __builtin_memset((*void)((usize)ptr + page->reqSize), 0xCD, newLayout.size - page->reqSize);
+      } else if (newLayout.size < page->reqSize) {
+        _ := __builtin_memset((*void)((usize)ptr + newLayout.size), 0xDD, page->reqSize - newLayout.size);
+      }
+      self->liveByteCount = (self->liveByteCount - page->reqSize) + newLayout.size;
+    }
+    page->reqSize = newLayout.size;
+    return true;
+  }
+
+  return false;
+}
+
+fn reallocInternal(self: *GeneralAllocator, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+  if (!isValid(newLayout)) {
+    return Result<*void, AllocError>.Err(AllocError.InvalidLayout);
+  }
+  if (ptr == nullptr || oldLayout.size == 0) {
+    return allocInternal(self, newLayout, false);
+  }
+  if (newLayout.size == 0) {
+    freePtrCommon(self, ptr);
+    return Result<*void, AllocError>.Ok((*void)newLayout.align);
+  }
+  if (resizeInPlaceInternal(self, ptr, oldLayout, newLayout)) {
+    return Result<*void, AllocError>.Ok(ptr);
+  }
+  newPtr := try allocInternal(self, newLayout, false);
+  copyLen := (oldLayout.size < newLayout.size) ? oldLayout.size : newLayout.size;
+  _ := __builtin_memcpy(newPtr, ptr, copyLen);
+  freePtrCommon(self, ptr);
+  return Result<*void, AllocError>.Ok(newPtr);
+}
+
+pub fn freeRaw(self: *GeneralAllocator, ptr: *void) {
+  freePtrCommon(self, ptr);
+}
+
+pub fn collectRemoteFrees(self: *GeneralAllocator) {
+  c: usize = 0;
+  while (c < NUM_SMALL_CLASSES) {
+    act := self->activePages[c];
+    if (act != nullptr) {
+      _ := drainThreadFree(self, act);
+      if (act->usedCount == 0 && act->seg->usedPageCount == 1 && self->segCount > 1) {
+        s := act->seg;
+        pi := (usize)act->pageIdx;
+        self->activePages[c] = nullptr;
+        releaseSmallPage(self, s, pi);
+      }
+    }
+    p := self->partialPages[c];
+    while (p != nullptr) {
+      pn := p->nextPage;
+      _ := drainThreadFree(self, p);
+      if (p->usedCount == 0) {
+        s := p->seg;
+        pi := (usize)p->pageIdx;
+        unlinkPage(&self->partialPages[c], p);
+        releaseSmallPage(self, s, pi);
+      }
+      p = pn;
+    }
+    f := self->fullPages[c];
+    while (f != nullptr) {
+      fn_next := f->nextPage;
+      if (drainThreadFree(self, f) > 0) {
+        unlinkPage(&self->fullPages[c], f);
+        if (f->usedCount == 0) {
+          releaseSmallPage(self, f->seg, (usize)f->pageIdx);
+        } else {
+          linkPageHead(&self->partialPages[c], f, PAGE_LIST_PARTIAL);
+        }
+      }
+      f = fn_next;
+    }
+    c += 1;
+  }
+}
+
+pub fn deinitGeneralAllocator(self: *GeneralAllocator) {
+  seg := self->segHead;
+  while (seg != nullptr) {
+    nextSeg := seg->next;
+    _ := os_mem.unmap((*void)seg, SEG_SIZE);
+    seg = nextSeg;
+  }
+  huge := self->hugeHead;
+  while (huge != nullptr) {
+    nextHuge := huge->next;
+    _ := os_mem.unmap(huge->mapBase, huge->mapSize);
+    huge = nextHuge;
+  }
+  _ := __builtin_memset(self, 0, sizeof(GeneralAllocator));
+}
+
+impl Allocator for GeneralAllocator {
+  fn alloc(self: *Self, layout: Layout) -> Result<*void, AllocError> {
+    return allocInternal(self, layout, false);
+  }
+
+  fn allocZeroed(self: *Self, layout: Layout) -> Result<*void, AllocError> {
+    return allocInternal(self, layout, true);
+  }
+
+  fn realloc(self: *Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+    return reallocInternal(self, ptr, oldLayout, newLayout);
+  }
+
+  fn resizeInPlace(self: *Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+    return resizeInPlaceInternal(self, ptr, oldLayout, newLayout);
+  }
+
+  fn free(self: *Self, ptr: *void, layout: Layout) {
+    if (layout.size == 0 || ptr == nullptr) return;
+    if (isHugeLayout(layout)) {
+      if (((usize)ptr & (os_mem.PAGE_SIZE - 1)) == 0) {
+        maybeHuge := (*HugeHeader)((usize)ptr - os_mem.PAGE_SIZE);
+        if (maybeHuge->magic == HUGE_MAGIC && maybeHuge->userPtr == ptr && maybeHuge->owner == self) {
+          freeHugeHeader(self, maybeHuge);
+          return;
+        }
+      }
+      static if (Build.cfg("allocChecks")) {
+        abort();
+      }
+      return;
+    }
+    freeSegmentRaw(self, ptr);
+  }
+}

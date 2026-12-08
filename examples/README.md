@@ -1,6 +1,6 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S10`) built with `silkc`.
+Runnable examples showcasing the `vel` language (`S1`–`S11a`) built with `silkc`.
 
 ## Prerequisites
 
@@ -54,6 +54,16 @@ Multi-module example of `S10` synchronous effects and services (zero-overhead lo
 
 ```sh
 ./build/aarch64-apple-darwin/release/silkc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
+```
+
+### 5. [`allocator/`](allocator/main.vel) (`std.mem.{layout, allocator, system, general}`)
+Standard library allocator benchmark and verifier built with auto-discovered `stdlib/` (`--stdlib <dir>` optional when invoked from the repo root or next to `stdlib/`):
+- Polymorphic `*dyn Allocator` workload running identically on `GeneralAllocator` and `SystemAllocator` across small churn, a mixed-size rolling pool, over-aligned allocations (`4 KiB`–`64 KiB`), medium page runs + `resizeInPlace`, `1 MiB` huge `mmap` allocations, and ZST / generic typed helpers (`create`, `createInit`, `allocArrayZeroed`, `reallocArray`, `freeArray`)
+- Compile-time clock selection via `static if (Target.os == TargetOs.Darwin)` and optional poisoning / leak-balance assertions gated on `static if (Build.cfg("allocChecks"))`
+
+```sh
+./build/<target>/release/silkc -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
+./build/<target>/release/silkc -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
 ```
 
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
