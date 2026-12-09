@@ -1,16 +1,16 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S11a`) built with `silkc`.
+Runnable examples showcasing the `vel` language (`S1`–`S11a`) built with `velc`.
 
 ## Prerequisites
 
-Build `silkc` from `compiler/`:
+Build `velc` from `compiler/`:
 
 ```sh
 silk-compiler build --release
 ```
 
-(Or use the built binary at `build/<target>/release/silkc`.)
+(Or use the built binary at `build/<target>/release/velc`.)
 
 ## Examples
 
@@ -20,7 +20,7 @@ Single-file starter program:
 - `for` loops and C interop (`extern fn printf`)
 
 ```sh
-./build/aarch64-apple-darwin/release/silkc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
+./build/aarch64-apple-darwin/release/velc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
 ```
 
 ### 2. [`shapes/`](shapes/main.vel) (`geo.vel`, `shapes.vel`, `main.vel`)
@@ -30,7 +30,7 @@ Multi-module project without header files (`import` + `pub`), demonstrating:
 - Fixed-size arrays `[N]T` and zero-`#include` module compilation (`main.vel`)
 
 ```sh
-./build/aarch64-apple-darwin/release/silkc --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
+./build/aarch64-apple-darwin/release/velc --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
 ```
 
 ### 3. [`pipeline/`](pipeline/main.vel) (`errors.vel`, `stats.vel`, `transforms.vel`, `main.vel`)
@@ -42,7 +42,7 @@ Multi-module pipeline showcasing generics, prelude error handling, pipes, interf
 - Interfaces (`interface Metric`), `impl Metric for Type`, static generic bounds (`<T: Metric>`), and dynamic dispatch (`*dyn Metric`, `*const dyn Metric`, `[2]*dyn Metric`)
 
 ```sh
-./build/aarch64-apple-darwin/release/silkc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
+./build/aarch64-apple-darwin/release/velc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
 ```
 
 ### 4. [`effects/`](effects/main.vel) (`log.vel`, `alloc.vel`, `config.vel`, `main.vel`)
@@ -53,7 +53,7 @@ Multi-module example of `S10` synchronous effects and services (zero-overhead lo
 - `|> Effect.map`, `Effect.mapErr`, `Effect.result` and the cold-path error trace (`Effect.traceLen()`, `Effect.traceKind(i)`)
 
 ```sh
-./build/aarch64-apple-darwin/release/silkc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
+./build/aarch64-apple-darwin/release/velc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
 ```
 
 ### 5. [`allocator/`](allocator/main.vel) (`std.mem.{layout, allocator, system, general, arena}`)
@@ -62,8 +62,8 @@ Standard library allocator benchmark and verifier built with auto-discovered `st
 - Compile-time clock selection via `static if (Target.os == TargetOs.Darwin)` and optional poisoning / leak-balance assertions gated on `static if (Build.cfg("allocChecks"))`
 
 ```sh
-./build/<target>/release/silkc -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
-./build/<target>/release/silkc -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
+./build/<target>/release/velc -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
+./build/<target>/release/velc -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
 ```
 
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
