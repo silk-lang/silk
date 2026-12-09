@@ -137,36 +137,25 @@ api_message() {
   [ -z "$message" ] || printf ': %s' "$message"
 }
 
+# Release listings carry every release's notes and assets, megabytes per page, so the newest dev
+# release is found from the tag names alone and only that release's metadata is fetched. A tag
+# with no published release (404) is skipped.
 select_dev() {
-  : > "$tmp/dev-tags"
-  page=1
-  while :; do
-    # GitHub's release listing sometimes answers 200 with an empty list, most often right after
-    # a release is published. An empty first page is retried rather than read as "no releases".
-    attempt=1
-    while :; do
-      api "releases?per_page=100&page=$page" "$tmp/listing.json" || fail "cannot list the releases of $repo"
-      count=$(grep -o '"tag_name"' "$tmp/listing.json" | wc -l | tr -d ' ')
-      [ "$count" = 0 ] && [ "$page" = 1 ] || break
-      [ "$attempt" -lt 5 ] ||
-        fail "GitHub keeps returning an empty release list for $repo; try again in a minute"
-      sleep "$attempt"
-      attempt=$((attempt + 1))
-    done
-    grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.[1-9][0-9]*\+[a-f0-9]{12}"' "$tmp/listing.json" |
-      cut -d'"' -f4 | cut -c2- >> "$tmp/dev-tags" || true
-    [ "$count" -ge 100 ] || break
-    page=$((page + 1))
-  done
+  api "git/matching-refs/tags/v" "$tmp/tags.json" || fail "cannot list the release tags of $repo"
+  grep -Eo '"ref"[[:space:]]*:[[:space:]]*"refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.[1-9][0-9]*\+[a-f0-9]{12}"' "$tmp/tags.json" |
+    cut -d'"' -f4 | cut -c12- > "$tmp/dev-tags" || true
   # POSIX numeric keys order core and dev counter; no platform-specific sort -V.
   LC_ALL=C sort -t. -k1,1nr -k2,2nr -k3,3nr -k4,4nr "$tmp/dev-tags" > "$tmp/sorted-dev-tags"
   while IFS= read -r candidate; do
     encoded=$(printf '%s' "$candidate" | sed 's/+/%2B/g')
-    api "releases/tags/v$encoded" "$tmp/metadata.json" || fail "cannot inspect dev release v$candidate"
-    if grep -Eq '"draft"[[:space:]]*:[[:space:]]*false' "$tmp/metadata.json" &&
-      grep -Eq '"prerelease"[[:space:]]*:[[:space:]]*true' "$tmp/metadata.json"; then
-      release="v$candidate"
-      return 0
+    if api "releases/tags/v$encoded" "$tmp/metadata.json"; then
+      if grep -Eq '"draft"[[:space:]]*:[[:space:]]*false' "$tmp/metadata.json" &&
+        grep -Eq '"prerelease"[[:space:]]*:[[:space:]]*true' "$tmp/metadata.json"; then
+        release="v$candidate"
+        return 0
+      fi
+    else
+      [ "$?" = 4 ] || fail "cannot inspect dev release v$candidate"
     fi
   done < "$tmp/sorted-dev-tags"
   fail "$repo has no published dev compiler release"

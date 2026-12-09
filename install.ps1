@@ -50,13 +50,13 @@ function Get-SilkRelease([string]$Requested, [string]$Channel) {
     }
   }
   # GitHub returns releases in descending creation order. Choose the newest published dev
-  # release, excluding drafts and the separate bootstrap seed namespace.
+  # release, excluding drafts and the separate bootstrap seed namespace. Each release carries its
+  # notes and assets, so pages hold one release: the first is almost always the answer.
   for ($page = 1; ; $page++) {
-    $releases = @(Get-SilkApi "releases?per_page=100&page=$page")
-    foreach ($candidate in $releases) {
-      if (!$candidate.draft -and $candidate.prerelease -and (Test-SilkTag $candidate.tag_name) -and $candidate.tag_name -match '-dev\.') { return $candidate }
-    }
-    if ($releases.Count -lt 100) { throw 'There is no published Windows-compatible development release' }
+    $releases = @(Get-SilkApi "releases?per_page=1&page=$page")
+    if ($releases.Count -eq 0) { throw 'There is no published Windows-compatible development release' }
+    $candidate = $releases[0]
+    if (!$candidate.draft -and $candidate.prerelease -and (Test-SilkTag $candidate.tag_name) -and $candidate.tag_name -match '-dev\.') { return $candidate }
   }
 }
 
