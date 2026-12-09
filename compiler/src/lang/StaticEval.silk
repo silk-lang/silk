@@ -1,0 +1,2878 @@
+//! Fuel-bounded compile-time evaluator (CTFE) for `vel` (`S12a`).
+//!
+//! Evaluates `const fn` bodies, `static { ... }` blocks, `const` initializers, and
+//! `static assert` / `compileError` expressions directly over `TypedUnit` AST nodes
+//! (`StmtExprNode` / `TypedExpr`) using pure leaf data (`ConstVal`, `TypeArena`,
+//! `TypedDecl`, `ConstFnBody`), keeping parsing and SSA codegen decoupled.
+
+import c.Ident { IdentTable }
+import c.Int128 { I128, U128 }
+import lang.ConstEval {
+  ConstEvalOutcome,
+  cloneConstVal,
+  constValDigest,
+  evalBinaryConst,
+  evalCastConst,
+  evalUnaryConst,
+  zeroConstVal,
+}
+import lang.ConstVal { ConstVal, RoundMode }
+import lang.Diag { DiagCode }
+import lang.Layout as Layout { FieldLayout, RecordLayout, TypeLayout }
+import lang.Scope { DeclKind }
+import lang.Slices as Slices
+import lang.Type {
+  EnumVariantSpec,
+  EnumeratorSpec,
+  FieldSpec,
+  ScalarKind,
+  TagKind,
+  TypeArena,
+  TypeId,
+  TypeKind,
+}
+import lang.Config as Config
+import lang.TypedTree {
+  BinaryOpKind,
+  ComptimeOpKind,
+  ExprKind,
+  InitItem,
+  InitKind,
+  LOCAL_MODULE,
+  MatchArm,
+  MatchArmCase,
+  MatchBinding,
+  NO_CONST,
+  NO_DECL,
+  NO_EXPR,
+  NO_INIT,
+  NO_LINK_NAME,
+  Span,
+  StmtExprNodeKind,
+  TypeTableReadKind,
+  TypedDecl,
+  TypedExpr,
+  TypedUnit,
+  UnaryOpKind,
+}
+import semantic.CTarget { CTarget }
+import semantic.ContentHash { ContentHash }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+
+pub const DEFAULT_MAX_STEPS: u64 = 2000000
+pub const DEFAULT_MAX_DEPTH: u32 = 128
+
+const CTFE_PTR_SYMBOL: &[u8] = b"__ctfe_ptr__"
+const CTFE_RO_SYMBOL: &[u8] = b"__ctfe_ro_slice__"
+
+/// Compiled `const fn` / instantiated generic `const fn<T>` AST stored in `DeclSession.constFnBodies`.
+pub struct ConstFnBody {
+  pub keyDeclId: u32,
+  pub keyTemplateIdx: u32,
+  pub monoArgTypes: List<TypeId>,
+  pub paramLocalIds: List<u32>,
+  pub paramTypes: List<TypeId>,
+  pub retTy: TypeId,
+  pub bodyTyped: TypedUnit,
+  pub rootStmtId: u32,
+  pub inProgress: bool,
+  pub evaluatedOk: bool,
+  pub depIdents: List<u32>,
+  pub depTypes: List<TypeId>,
+}
+
+/// Content-addressed CTFE call memoization entry stored in `DeclSession.evalCache`.
+pub struct EvalCacheEntry {
+  pub fnKeyHash: ContentHash,
+  pub argsHash: ContentHash,
+  pub resultConstIdx: u32,
+  pub failed: bool,
+  pub errCode: DiagCode,
+  pub errDetailIdx: u32,
+}
+
+/// Outcome returned by top-level CTFE evaluation (`evalConstFnCall` / `evalStaticBlock` / `evalSingleExpr`).
+pub union EvalOutcome {
+  Ok {
+    pub val: ConstVal,
+  },
+  Error {
+    pub code: DiagCode,
+    pub detail: Bytes,
+    pub span: Span,
+  },
+}
+
+/// Immutable session view passed into CTFE execution (keeps `StaticEval` decoupled from `Parser`).
+pub struct EvalContext<'a> {
+  pub types: &'a TypeArena,
+  pub constVals: &'a [ConstVal],
+  pub constFnBodies: &'a [ConstFnBody],
+  pub unitDecls: &'a [TypedDecl],
+  pub linkNames: &'a [Bytes],
+  pub target: &'a CTarget,
+  pub idents: &'a IdentTable,
+}
+
+enum PlaceStepKind {
+  Field,
+  UnionField,
+  Index,
+}
+
+struct PlaceStep {
+  kind: PlaceStepKind,
+  index: u32,
+}
+
+impl Copy for PlaceStep {}
+
+struct EvalPtr {
+  isConstSliceBase: bool,
+  frameIdx: usize,
+  slotIdx: usize,
+  roSliceIdx: usize,
+  steps: List<PlaceStep>,
+  elemIndexOffset: i64,
+}
+
+struct FrameSlotLoc {
+  frameIdx: usize,
+  slotIdx: usize,
+}
+
+impl Copy for FrameSlotLoc {}
+
+struct CtfeVec {
+  elemTy: TypeId,
+  items: List<ConstVal>,
+}
+
+struct CtfeStr {
+  buf: Bytes,
+}
+
+struct EvalFrame {
+  declIds: List<u32>,
+  slots: List<ConstVal>,
+}
+
+enum FlowKind {
+  Normal,
+  Break,
+  Continue,
+  Return,
+}
+
+struct EvalState {
+  frames: List<EvalFrame>,
+  ptrs: List<EvalPtr>,
+  roSlices: List<ConstVal>,
+  vecs: List<CtfeVec>,
+  strs: List<CtfeStr>,
+  steps: u64,
+  maxSteps: u64,
+  depth: u32,
+  maxDepth: u32,
+  flow: FlowKind,
+  retVal: ConstVal,
+  failed: bool,
+  errCode: DiagCode,
+  errDetail: Bytes,
+  errSpan: Span,
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length { return false }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] { return false }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn placeholderConstVal() -> ConstVal {
+  return ConstVal.NullPtr { ty: TypeId.invalid() }
+}
+
+effect fn clonePlaceSteps(steps: &[PlaceStep]) -> List<PlaceStep>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run List<PlaceStep>.makeWithCapacity(steps.length)
+  let mut i = usize.ZERO
+  while i < steps.length {
+    run List<PlaceStep>.append(&mut out, steps[i])
+    i = i + usize.ONE
+  }
+  return move out
+}
+
+effect fn clonePtrRecord(src: &EvalPtr) -> EvalPtr
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return EvalPtr {
+    isConstSliceBase: src.isConstSliceBase,
+    frameIdx: src.frameIdx,
+    slotIdx: src.slotIdx,
+    roSliceIdx: src.roSliceIdx,
+    steps: run clonePlaceSteps(List<PlaceStep>.asSlice(&src.steps)),
+    elemIndexOffset: src.elemIndexOffset,
+  }
+}
+
+fn setEvalError(state: &mut EvalState, code: DiagCode, detail: Bytes, span: Span) -> () {
+  if !state.failed {
+    state.failed = true
+    state.errCode = code
+    state.errDetail = move detail
+    state.errSpan = span
+  }
+  return ()
+}
+
+effect fn setEvalErrorStr(state: &mut EvalState, code: DiagCode, msg: &[u8], span: Span) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !state.failed {
+    setEvalError(&mut state.*, code, run Bytes.copy(msg), span)
+  }
+  return ()
+}
+
+effect fn tickStep(state: &mut EvalState, span: Span) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if state.failed {
+    return false
+  }
+  state.steps = state.steps + 1
+  if state.steps > state.maxSteps {
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalStepLimit, b"", span)
+    return false
+  }
+  return true
+}
+
+fn findSlotInFrame(frame: &EvalFrame, declId: u32) -> Option<usize> {
+  let ds = List<u32>.asSlice(&frame.declIds)
+  let mut i = usize.ZERO
+  while i < ds.length {
+    if ds[i] == declId {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+effect fn bindLocalSlot(state: &mut EvalState, declId: u32, val: ConstVal) -> usize
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let fLen = List<EvalFrame>.length(&state.frames)
+  let fIdx = fLen - usize.ONE
+  let mut fSlice = List<EvalFrame>.asMutSlice(&mut state.frames)
+  if let Option<usize>.Some { value: existing } = findSlotInFrame(&fSlice[fIdx], declId) {
+    let mut sl = List<ConstVal>.asMutSlice(&mut fSlice[fIdx].slots)
+    sl[existing] = move val
+    return existing
+  }
+  let idx = List<ConstVal>.length(&fSlice[fIdx].slots)
+  run List<u32>.append(&mut fSlice[fIdx].declIds, declId)
+  run List<ConstVal>.append(&mut fSlice[fIdx].slots, move val)
+  return idx
+}
+
+fn findLocalFrameAndSlot(state: &EvalState, declId: u32) -> Option<FrameSlotLoc> {
+  let fs = List<EvalFrame>.asSlice(&state.frames)
+  if fs.length == usize.ZERO {
+    return Option<FrameSlotLoc>.none()
+  }
+  let top = fs.length - usize.ONE
+  if let Option<usize>.Some { value: sIdx } = findSlotInFrame(&fs[top], declId) {
+    return Option<FrameSlotLoc>.some(FrameSlotLoc { frameIdx: top, slotIdx: sIdx })
+  }
+  return Option<FrameSlotLoc>.none()
+}
+
+fn extractIntI64(cv: &ConstVal) -> Option<i64> {
+  return match &cv.* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+      if isSigned {
+        Option<i64>.some(signedVal.toI64Trunc())
+      } else {
+        Option<i64>.some(u64.wrappingToI64(unsignedVal.toU64Trunc()))
+      }
+    }
+    _ => Option<i64>.none()
+  }
+}
+
+fn extractIntU64(cv: &ConstVal) -> Option<u64> {
+  return match &cv.* {
+    ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => {
+      if isSigned {
+        Option<u64>.some(i64.wrappingToU64(signedVal.toI64Trunc()))
+      } else {
+        Option<u64>.some(unsignedVal.toU64Trunc())
+      }
+    }
+    _ => Option<u64>.none()
+  }
+}
+
+fn makeIntOfTy(v: i64, ty: TypeId, types: &TypeArena, target: &CTarget) -> ConstVal {
+  let uq = types.unbrandValue(ty)
+  if !uq.isValid() {
+    return ConstVal.fromSigned(I128.fromI64(v), types.intType())
+  }
+  if types.isBool(uq) {
+    return ConstVal.fromBool(v != 0, ty)
+  }
+  if types.isInteger(uq) {
+    let signed = types.isSignedInteger(uq, target)
+    if signed {
+      return ConstVal.fromSigned(I128.fromI64(v), ty)
+    }
+    return ConstVal.fromUnsigned(U128.fromU64(i64.wrappingToU64(v)), ty)
+  }
+  return ConstVal.fromSigned(I128.fromI64(v), ty)
+}
+
+fn makeU64OfTy(v: u64, ty: TypeId, types: &TypeArena, target: &CTarget) -> ConstVal {
+  let uq = types.unbrandValue(ty)
+  if !uq.isValid() {
+    return ConstVal.fromUnsigned(U128.fromU64(v), types.unsignedIntType())
+  }
+  if types.isBool(uq) {
+    return ConstVal.fromBool(v != 0, ty)
+  }
+  if types.isInteger(uq) && types.isSignedInteger(uq, target) {
+    return ConstVal.fromSigned(I128.fromI64(u64.wrappingToI64(v)), ty)
+  }
+  return ConstVal.fromUnsigned(U128.fromU64(v), ty)
+}
+
+effect fn readBytesFromConst(cv: &ConstVal) -> Option<Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return match &cv.* {
+    ConstVal.Str { bytes, .. } => Option<Bytes>.some(run Bytes.copy(Bytes.asSlice(&bytes)))
+    ConstVal.Slice { elements, .. } => {
+      let es = List<ConstVal>.asSlice(&elements)
+      let mut out = run Bytes.zeroed(es.length)
+      let dst = Bytes.asMutSlice(&mut out)
+      let mut i = usize.ZERO
+      while i < es.length {
+        if let Option<u64>.Some { value: byteV } = extractIntU64(&es[i]) {
+          dst[i] = u64.wrappingToU8(byteV)
+        } else {
+          drop dst
+          return Option<Bytes>.none()
+        }
+        i = i + usize.ONE
+      }
+      drop dst
+      Option<Bytes>.some(move out)
+    }
+    _ => Option<Bytes>.none()
+  }
+}
+
+effect fn appendDecimalU64(out: &mut Bytes, mut v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    let z: [u8; 1] = [48]
+    run Bytes.append(&mut out.*, &z)
+    return ()
+  }
+  let mut rev = List<u8>.make()
+  while v > 0 {
+    let rem = u64.wrappingToU8(v % 10)
+    run List<u8>.append(&mut rev, 48 + rem)
+    v = v / 10
+  }
+  let rs = List<u8>.asSlice(&rev)
+  let mut i = rs.length
+  while i > usize.ZERO {
+    i = i - usize.ONE
+    let ch: [u8; 1] = [rs[i]]
+    run Bytes.append(&mut out.*, &ch)
+  }
+  return ()
+}
+
+effect fn appendDecimalI64(out: &mut Bytes, v: i64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v < 0 {
+    let minus: [u8; 1] = [45]
+    run Bytes.append(&mut out.*, &minus)
+    let mag = if v == i64.MIN {
+      u64.shiftLeft(1, 63)
+    } else {
+      i64.wrappingToU64(0 - v)
+    }
+    run appendDecimalU64(&mut out.*, mag)
+    return ()
+  }
+  run appendDecimalU64(&mut out.*, i64.wrappingToU64(v))
+  return ()
+}
+
+effect fn makeCtfePtrVal(state: &mut EvalState, ptr: EvalPtr, ptrTy: TypeId) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let pid = usize.toU32(List<EvalPtr>.length(&state.ptrs))
+  let off = ptr.elemIndexOffset
+  run List<EvalPtr>.append(&mut state.ptrs, move ptr)
+  return run ConstVal.address(pid, CTFE_PTR_SYMBOL, off, false, ptrTy)
+}
+
+fn parseCtfePtrId(cv: &ConstVal) -> Option<u32> {
+  if let ConstVal.Address { addr, .. } = &cv.* {
+    if sameBytes(Bytes.asSlice(&addr.symbolName), CTFE_PTR_SYMBOL) {
+      return Option<u32>.some(addr.symbolId)
+    }
+  }
+  return Option<u32>.none()
+}
+
+effect fn readAtSteps(cv: &ConstVal, steps: &[PlaceStep], idx: usize) -> Option<ConstVal>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if idx >= steps.length {
+    return Option<ConstVal>.some(run cloneConstVal(cv))
+  }
+  let st = steps[idx]
+  return match &cv.* {
+    ConstVal.Aggregate { elements, .. } => {
+      let es = List<ConstVal>.asSlice(&elements)
+      let ui = u32.toUsize(st.index)
+      if ui < es.length {
+        run readAtSteps(&es[ui], steps, idx + usize.ONE)
+      } else {
+        Option<ConstVal>.none()
+      }
+    }
+    ConstVal.Slice { elements, .. } => {
+      if st.kind == PlaceStepKind.Index {
+        let es = List<ConstVal>.asSlice(&elements)
+        let ui = u32.toUsize(st.index)
+        if ui < es.length {
+          run readAtSteps(&es[ui], steps, idx + usize.ONE)
+        } else {
+          Option<ConstVal>.none()
+        }
+      } else {
+        Option<ConstVal>.none()
+      }
+    }
+    ConstVal.Str { bytes, .. } => {
+      if st.kind == PlaceStepKind.Index && idx + usize.ONE == steps.length {
+        let bs = Bytes.asSlice(&bytes)
+        let ui = u32.toUsize(st.index)
+        if ui < bs.length {
+          Option<ConstVal>.some(ConstVal.fromUnsigned(U128.fromU64(u8.toU64(bs[ui])), TypeId.invalid()))
+        } else if ui == bs.length {
+          Option<ConstVal>.some(ConstVal.fromUnsigned(U128.zero(), TypeId.invalid()))
+        } else {
+          Option<ConstVal>.none()
+        }
+      } else {
+        Option<ConstVal>.none()
+      }
+    }
+    _ => Option<ConstVal>.none()
+  }
+}
+
+effect fn writeAtSteps(slot: &mut ConstVal, steps: &[PlaceStep], idx: usize, newVal: ConstVal) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if idx >= steps.length {
+    slot.* = move newVal
+    return true
+  }
+  let isAgg = match &slot.* {
+    ConstVal.Aggregate { .. } => true
+    _ => false
+  }
+  if !isAgg {
+    return false
+  }
+  let st = steps[idx]
+  let cur = Intrinsic.replace(slot.*, placeholderConstVal())
+  return match move cur {
+    ConstVal.Aggregate { elements, activeUnionMember, isUnion, ty } => {
+      let mut elems = move elements
+      let ui = u32.toUsize(st.index)
+      let len = List<ConstVal>.length(&elems)
+      let mut ok = false
+      let mut nextUnion = activeUnionMember
+      if ui < len {
+        let mut elSlice = List<ConstVal>.asMutSlice(&mut elems)
+        let mut child = Intrinsic.replace(elSlice[ui], placeholderConstVal())
+        drop elSlice
+        ok = run writeAtSteps(&mut child, steps, idx + usize.ONE, move newVal)
+        let mut elSlice2 = List<ConstVal>.asMutSlice(&mut elems)
+        elSlice2[ui] = move child
+        drop elSlice2
+        if st.kind == PlaceStepKind.UnionField || isUnion {
+          nextUnion = u32.wrappingToI32(st.index)
+        }
+      }
+      slot.* = ConstVal.Aggregate {
+        elements: move elems,
+        activeUnionMember: nextUnion,
+        isUnion: isUnion,
+        ty: ty,
+      }
+      ok
+    }
+    _ => false
+  }
+}
+
+effect fn evalReadPtr(state: &mut EvalState, ptr: &EvalPtr, types: &TypeArena, span: Span) -> Option<ConstVal>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let steps = List<PlaceStep>.asSlice(&ptr.steps)
+  if ptr.isConstSliceBase {
+    let baseSlice = &List<ConstVal>.asSlice(&state.roSlices)[ptr.roSliceIdx]
+    if steps.length == usize.ZERO && ptr.elemIndexOffset == 0 {
+      if let ConstVal.Slice { elements, .. } = &baseSlice.* {
+        let es = List<ConstVal>.asSlice(&elements)
+        if es.length > usize.ZERO {
+          return Option<ConstVal>.some(run cloneConstVal(&es[0]))
+        }
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"out-of-bounds static dereference", span)
+        return Option<ConstVal>.none()
+      }
+      if let ConstVal.Str { bytes, .. } = &baseSlice.* {
+        let bs = Bytes.asSlice(&bytes)
+        let bVal: u64 = if bs.length > usize.ZERO { u8.toU64(bs[0]) } else { 0 }
+        return Option<ConstVal>.some(ConstVal.fromUnsigned(U128.fromU64(bVal), TypeId.invalid()))
+      }
+    }
+    if ptr.elemIndexOffset < 0 {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative index in static evaluation", span)
+      return Option<ConstVal>.none()
+    }
+    let offU = i64.wrappingToU64(ptr.elemIndexOffset)
+    if let ConstVal.Slice { elements, .. } = &baseSlice.* {
+      let es = List<ConstVal>.asSlice(&elements)
+      if u64.toUsize(offU) < es.length {
+        return run readAtSteps(&es[u64.toUsize(offU)], steps, usize.ZERO)
+      }
+    } else if let ConstVal.Str { bytes, .. } = &baseSlice.* {
+      let bs = Bytes.asSlice(&bytes)
+      let u = u64.toUsize(offU)
+      if steps.length == usize.ZERO && u <= bs.length {
+        let bVal: u64 = if u < bs.length { u8.toU64(bs[u]) } else { 0 }
+        return Option<ConstVal>.some(ConstVal.fromUnsigned(U128.fromU64(bVal), TypeId.invalid()))
+      }
+    } else {
+      if offU == 0 {
+        return run readAtSteps(baseSlice, steps, usize.ZERO)
+      }
+    }
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"out-of-bounds static pointer access", span)
+    return Option<ConstVal>.none()
+  }
+
+  let fs = List<EvalFrame>.asSlice(&state.frames)
+  if ptr.frameIdx >= fs.length || ptr.slotIdx >= List<ConstVal>.length(&fs[ptr.frameIdx].slots) {
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid stack slot in static evaluation", span)
+    return Option<ConstVal>.none()
+  }
+  let slotRef = &List<ConstVal>.asSlice(&fs[ptr.frameIdx].slots)[ptr.slotIdx]
+  if ptr.elemIndexOffset == 0 {
+    let r = run readAtSteps(slotRef, steps, usize.ZERO)
+    if r.isNone() {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"out-of-bounds static place read", span)
+    }
+    return move r
+  }
+  if steps.length > usize.ZERO {
+    let lastIdx = steps.length - usize.ONE
+    if steps[lastIdx].kind == PlaceStepKind.Index {
+      let adjusted = i64.wrappingToU64(u32.toI64(steps[lastIdx].index) + ptr.elemIndexOffset)
+      let mut modSteps = run clonePlaceSteps(steps)
+      let mut mSlice = List<PlaceStep>.asMutSlice(&mut modSteps)
+      mSlice[lastIdx].index = u64.wrappingToU32(adjusted)
+      drop mSlice
+      let r = run readAtSteps(slotRef, List<PlaceStep>.asSlice(&modSteps), usize.ZERO)
+      if r.isNone() {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"out-of-bounds static pointer read", span)
+      }
+      return move r
+    }
+  }
+  drop types
+  run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid pointer arithmetic offset in static evaluation", span)
+  return Option<ConstVal>.none()
+}
+
+effect fn evalWritePtr(state: &mut EvalState, ptr: &EvalPtr, newVal: ConstVal, span: Span) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if ptr.isConstSliceBase {
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot mutate read-only constant data in static evaluation", span)
+    return false
+  }
+  let steps = List<PlaceStep>.asSlice(&ptr.steps)
+  let mut modSteps = run clonePlaceSteps(steps)
+  if ptr.elemIndexOffset != 0 {
+    let len = List<PlaceStep>.length(&modSteps)
+    if len == usize.ZERO {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid offset write in static evaluation", span)
+      return false
+    }
+    let last = List<PlaceStep>.get(&modSteps, len - usize.ONE)
+    if last.kind != PlaceStepKind.Index {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid offset write in static evaluation", span)
+      return false
+    }
+    let adjusted = u32.toI64(last.index) + ptr.elemIndexOffset
+    if adjusted < 0 {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative index write in static evaluation", span)
+      return false
+    }
+    let mut ms = List<PlaceStep>.asMutSlice(&mut modSteps)
+    ms[len - usize.ONE].index = i64.wrappingToU32(adjusted)
+    drop ms
+  }
+  let mut fSlice = List<EvalFrame>.asMutSlice(&mut state.frames)
+  if ptr.frameIdx >= fSlice.length || ptr.slotIdx >= List<ConstVal>.length(&fSlice[ptr.frameIdx].slots) {
+    drop fSlice
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid stack slot write in static evaluation", span)
+    return false
+  }
+  let mut sSlice = List<ConstVal>.asMutSlice(&mut fSlice[ptr.frameIdx].slots)
+  let mut slot = Intrinsic.replace(sSlice[ptr.slotIdx], placeholderConstVal())
+  drop sSlice
+  drop fSlice
+  let ok = run writeAtSteps(&mut slot, List<PlaceStep>.asSlice(&modSteps), usize.ZERO, move newVal)
+  let mut fSlice2 = List<EvalFrame>.asMutSlice(&mut state.frames)
+  let mut sSlice2 = List<ConstVal>.asMutSlice(&mut fSlice2[ptr.frameIdx].slots)
+  sSlice2[ptr.slotIdx] = move slot
+  drop sSlice2
+  drop fSlice2
+  if !ok {
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"out-of-bounds static place write", span)
+  }
+  return ok
+}
+
+/// Extracts a sub-value at byte offset `targetOff` inside `cv` of type `ty` (handles structs, unions, tagged enums, arrays).
+effect fn readAtByteOffset(
+  cv: &ConstVal,
+  ty: TypeId,
+  targetOff: u64,
+  wantTy: TypeId,
+  types: &TypeArena,
+  target: &CTarget,
+) -> Option<ConstVal>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let uq = types.unbrandValue(ty)
+  let uqWant = types.unbrandValue(wantTy)
+  if targetOff == 0 && uq.isValid() && uqWant.isValid() && uq.equals(uqWant) {
+    return Option<ConstVal>.some(run cloneConstVal(cv))
+  }
+  let node = types.node(uq)
+  if node.kind == TypeKind.Array {
+    let es = match &cv.* {
+      ConstVal.Aggregate { elements, .. } => List<ConstVal>.asSlice(&elements)
+      _ => { return Option<ConstVal>.none() }
+    }
+    let elemLay = match run Layout.typeLayout(types, node.inner, target) {
+      Option<TypeLayout>.Some { value } => value
+      Option<TypeLayout>.None => { return Option<ConstVal>.none() }
+    }
+    if elemLay.size == 0 {
+      return Option<ConstVal>.none()
+    }
+    let idx = u64.toUsize(targetOff / elemLay.size)
+    let remOff = targetOff % elemLay.size
+    if idx < es.length {
+      return run readAtByteOffset(&es[idx], node.inner, remOff, wantTy, types, target)
+    }
+    return Option<ConstVal>.none()
+  }
+  if node.kind == TypeKind.Tag {
+    let rec = types.tagRecord(node.tag)
+    if rec.kind == TagKind.Struct || rec.kind == TagKind.Union {
+      let lay = match run Layout.layoutRecord(types, node.tag, target) {
+        Option<RecordLayout>.Some { value } => move value
+        Option<RecordLayout>.None => { return Option<ConstVal>.none() }
+      }
+      let fs = List<FieldSpec>.asSlice(&rec.fields)
+      let fls = List<FieldLayout>.asSlice(&lay.fields)
+      let es = match &cv.* {
+        ConstVal.Aggregate { elements, .. } => List<ConstVal>.asSlice(&elements)
+        _ => { return Option<ConstVal>.none() }
+      }
+      if rec.kind == TagKind.Union {
+        let mut activeIdx: i32 = -1
+        if let ConstVal.Aggregate { activeUnionMember, .. } = &cv.* {
+          activeIdx = activeUnionMember
+        }
+        let mut i = usize.ZERO
+        if activeIdx >= 0 && i32.toUsize(activeIdx) < fs.length && i32.toUsize(activeIdx) < es.length {
+          i = i32.toUsize(activeIdx)
+          if let Option<ConstVal>.Some { value } = run readAtByteOffset(&es[i], fs[i].ty, targetOff, wantTy, types, target) {
+            return Option<ConstVal>.some(move value)
+          }
+        }
+        i = usize.ZERO
+        while i < fs.length && i < es.length {
+          if let Option<ConstVal>.Some { value } = run readAtByteOffset(&es[i], fs[i].ty, targetOff, wantTy, types, target) {
+            return Option<ConstVal>.some(move value)
+          }
+          i = i + usize.ONE
+        }
+        return Option<ConstVal>.none()
+      }
+      let mut i = usize.ZERO
+      while i < fs.length && i < fls.length && i < es.length {
+        let fOff = fls[i].byteOffset
+        let fSize = match run Layout.typeLayout(types, fs[i].ty, target) {
+          Option<TypeLayout>.Some { value } => value.size
+          Option<TypeLayout>.None => 0
+        }
+        if targetOff >= fOff && targetOff < fOff + (if fSize == 0 { 1 } else { fSize }) {
+          if let Option<ConstVal>.Some { value } = run readAtByteOffset(&es[i], fs[i].ty, targetOff - fOff, wantTy, types, target) {
+            return Option<ConstVal>.some(move value)
+          }
+        }
+        i = i + usize.ONE
+      }
+    }
+  }
+  if targetOff == 0 {
+    return Option<ConstVal>.some(run cloneConstVal(cv))
+  }
+  return Option<ConstVal>.none()
+}
+
+effect fn writeAtByteOffset(
+  slot: &mut ConstVal,
+  ty: TypeId,
+  targetOff: u64,
+  newVal: ConstVal,
+  types: &TypeArena,
+  target: &CTarget,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let uq = types.unbrandValue(ty)
+  let uqWant = types.unbrandValue(newVal.typeId())
+  if targetOff == 0 && uq.isValid() && uqWant.isValid() && uq.equals(uqWant) {
+    slot.* = move newVal
+    return true
+  }
+  let node = types.node(uq)
+  if node.kind == TypeKind.Tag {
+    let rec = types.tagRecord(node.tag)
+    if rec.kind == TagKind.Struct || rec.kind == TagKind.Union {
+      let isAgg = match &slot.* {
+        ConstVal.Aggregate { .. } => true
+        _ => false
+      }
+      if !isAgg {
+        return false
+      }
+      let lay = match run Layout.layoutRecord(types, node.tag, target) {
+        Option<RecordLayout>.Some { value } => move value
+        Option<RecordLayout>.None => { return false }
+      }
+      let fs = List<FieldSpec>.asSlice(&rec.fields)
+      let fls = List<FieldLayout>.asSlice(&lay.fields)
+      let isUni = rec.kind == TagKind.Union
+      let cur = Intrinsic.replace(slot.*, placeholderConstVal())
+      return match move cur {
+        ConstVal.Aggregate { elements, activeUnionMember, isUnion, ty: aggTy } => {
+          let mut elems = move elements
+          let mut wrote = false
+          let mut nextActive = activeUnionMember
+          let mut i = usize.ZERO
+          while i < fs.length && i < fls.length && i < List<ConstVal>.length(&elems) && !wrote {
+            let fOff = fls[i].byteOffset
+            let fSize = match run Layout.typeLayout(types, fs[i].ty, target) {
+              Option<TypeLayout>.Some { value } => value.size
+              Option<TypeLayout>.None => 0
+            }
+            let fits = if isUni {
+              targetOff == 0 && types.unbrandValue(fs[i].ty).equals(uqWant)
+            } else {
+              targetOff >= fOff && targetOff < fOff + (if fSize == 0 { 1 } else { fSize })
+            }
+            if fits {
+              let mut esMut = List<ConstVal>.asMutSlice(&mut elems)
+              let mut child = Intrinsic.replace(esMut[i], placeholderConstVal())
+              drop esMut
+              let childClone = run cloneConstVal(&newVal)
+              if run writeAtByteOffset(&mut child, fs[i].ty, targetOff - fOff, move childClone, types, target) {
+                wrote = true
+                if isUni {
+                  nextActive = usize.wrappingToI32(i)
+                }
+              }
+              let mut esMut2 = List<ConstVal>.asMutSlice(&mut elems)
+              esMut2[i] = move child
+              drop esMut2
+            }
+            i = i + usize.ONE
+          }
+          slot.* = ConstVal.Aggregate {
+            elements: move elems,
+            activeUnionMember: nextActive,
+            isUnion: isUnion,
+            ty: aggTy,
+          }
+          wrote
+        }
+        _ => false
+      }
+    }
+  }
+  return false
+}
+
+fn findDeclById(decls: &[TypedDecl], declId: u32) -> Option<TypedDecl> {
+  if declId == NO_DECL { return Option<TypedDecl>.none() }
+  let u = u32.toUsize(declId)
+  if u < decls.length {
+    return Option<TypedDecl>.some(decls[u])
+  }
+  return Option<TypedDecl>.none()
+}
+
+fn findConstFnBodyIdx(bodies: &[ConstFnBody], declId: u32) -> Option<usize> {
+  let mut i = usize.ZERO
+  while i < bodies.length {
+    if bodies[i].keyDeclId == declId {
+      return Option<usize>.some(i)
+    }
+    i = i + usize.ONE
+  }
+  return Option<usize>.none()
+}
+
+fn resolveDeclIdForAddress(decls: &[TypedDecl], linkNames: &[Bytes], symId: u32, symName: &[u8]) -> Option<u32> {
+  if symId != u32.MAX && u32.toUsize(symId) < decls.length && decls[u32.toUsize(symId)].kind == DeclKind.Function {
+    if decls[u32.toUsize(symId)].isConstFn {
+      return Option<u32>.some(symId)
+    }
+  }
+  if symName.length > usize.ZERO {
+    let mut i = usize.ZERO
+    while i < decls.length {
+      let d = decls[i]
+      if d.kind == DeclKind.Function && d.linkNameIdx != NO_LINK_NAME {
+        let li = u32.toUsize(d.linkNameIdx)
+        if li < linkNames.length && sameBytes(Bytes.asSlice(&linkNames[li]), symName) {
+          return Option<u32>.some(usize.toU32(i))
+        }
+      }
+      i = i + usize.ONE
+    }
+  }
+  if symId != u32.MAX {
+    let mut i = usize.ZERO
+    while i < decls.length {
+      if decls[i].kind == DeclKind.Function && decls[i].name == symId {
+        return Option<u32>.some(usize.toU32(i))
+      }
+      i = i + usize.ONE
+    }
+  }
+  return Option<u32>.none()
+}
+
+effect fn resolveMemberFieldIdx(types: &TypeArena, recTy: TypeId, ex: TypedExpr, idents: &IdentTable) -> Option<usize>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let uq = types.unbrandValue(recTy)
+  let node = types.node(uq)
+  if node.kind != TypeKind.Tag {
+    return Option<usize>.none()
+  }
+  let rec = types.tagRecord(node.tag)
+  let fs = List<FieldSpec>.asSlice(&rec.fields)
+  if ex.symIdent != u32.MAX {
+    let sp = IdentTable.spelling(idents, ex.symIdent)
+    let mut i = usize.ZERO
+    while i < fs.length {
+      if sameBytes(Bytes.asSlice(&fs[i].name), sp) {
+        return Option<usize>.some(i)
+      }
+      i = i + usize.ONE
+    }
+  }
+  let fi = u32.toUsize(ex.fieldIndex)
+  if fi < fs.length {
+    return Option<usize>.some(fi)
+  }
+  return Option<usize>.none()
+}
+
+effect fn evalLValuePlace(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  exprId: u32,
+  ctx: &EvalContext<'_>,
+) -> Option<EvalPtr>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if state.failed || exprId == NO_EXPR {
+    return Option<EvalPtr>.none()
+  }
+  let ex = unit.getExpr(exprId)
+  match ex.kind {
+    ExprKind.DeclRef => {
+      if ex.declScopeDepth > 0 && ex.declId != NO_DECL {
+        if let Option<FrameSlotLoc>.Some { value: loc } = findLocalFrameAndSlot(&state.*, ex.declId) {
+          return Option<EvalPtr>.some(EvalPtr {
+            isConstSliceBase: false,
+            frameIdx: loc.frameIdx,
+            slotIdx: loc.slotIdx,
+            roSliceIdx: 0,
+            steps: List<PlaceStep>.make(),
+            elemIndexOffset: 0,
+          })
+        }
+      }
+      if ex.declId != NO_DECL {
+        if let Option<TypedDecl>.Some { value: d } = findDeclById(ctx.unitDecls, ex.declId) {
+          if d.isConstexpr && d.constValIdx != NO_CONST {
+            let roIdx = List<ConstVal>.length(&state.roSlices)
+            run List<ConstVal>.append(&mut state.roSlices, run cloneConstVal(&ctx.constVals[u32.toUsize(d.constValIdx)]))
+            return Option<EvalPtr>.some(EvalPtr {
+              isConstSliceBase: true,
+              frameIdx: 0,
+              slotIdx: 0,
+              roSliceIdx: roIdx,
+              steps: List<PlaceStep>.make(),
+              elemIndexOffset: 0,
+            })
+          }
+        }
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot take mutable place of external or uninitialized declaration in static evaluation", ex.span)
+      return Option<EvalPtr>.none()
+    }
+    ExprKind.StaticVal => {
+      if ex.constValIdx != NO_CONST {
+        let roIdx = List<ConstVal>.length(&state.roSlices)
+        run List<ConstVal>.append(&mut state.roSlices, run cloneConstVal(&ctx.constVals[u32.toUsize(ex.constValIdx)]))
+        return Option<EvalPtr>.some(EvalPtr {
+          isConstSliceBase: true,
+          frameIdx: 0,
+          slotIdx: 0,
+          roSliceIdx: roIdx,
+          steps: List<PlaceStep>.make(),
+          elemIndexOffset: 0,
+        })
+      }
+      return Option<EvalPtr>.none()
+    }
+    ExprKind.BrandWrap | ExprKind.GenericSelection => {
+      return run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx)
+    }
+    ExprKind.UnaryOp => {
+      if ex.unaryOp == UnaryOpKind.Deref {
+        let pv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return Option<EvalPtr>.none() }
+        if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pv) {
+          let ps = List<EvalPtr>.asSlice(&state.ptrs)
+          if u32.toUsize(pid) < ps.length {
+            return Option<EvalPtr>.some(run clonePtrRecord(&ps[u32.toUsize(pid)]))
+          }
+        }
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot dereference non-comptime or null pointer in static evaluation", ex.span)
+        return Option<EvalPtr>.none()
+      }
+      return Option<EvalPtr>.none()
+    }
+    ExprKind.MemberAccess => {
+      let mut basePtr = if ex.isArrow {
+        let pv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return Option<EvalPtr>.none() }
+        if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pv) {
+          let ps = List<EvalPtr>.asSlice(&state.ptrs)
+          if u32.toUsize(pid) < ps.length {
+            run clonePtrRecord(&ps[u32.toUsize(pid)])
+          } else {
+            run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid pointer dereference in static evaluation", ex.span)
+            return Option<EvalPtr>.none()
+          }
+        } else {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"null or non-comptime arrow dereference in static evaluation", ex.span)
+          return Option<EvalPtr>.none()
+        }
+      } else {
+        match move run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return Option<EvalPtr>.none() }
+        }
+      }
+      let baseEx = unit.getExpr(ex.lhs)
+      let recTy = if ex.isArrow {
+        ctx.types.node(ctx.types.unbrandValue(baseEx.ty)).inner
+      } else {
+        baseEx.ty
+      }
+      let uqRec = ctx.types.unbrandValue(recTy)
+      let recNode = ctx.types.node(uqRec)
+      if let Option<usize>.Some { value: fi } = run resolveMemberFieldIdx(ctx.types, recTy, ex, ctx.idents) {
+        let isU = recNode.kind == TypeKind.Tag && ctx.types.tagRecord(recNode.tag).kind == TagKind.Union
+        let sk = if isU { PlaceStepKind.UnionField } else { PlaceStepKind.Field }
+        run List<PlaceStep>.append(&mut basePtr.steps, PlaceStep { kind: sk, index: usize.toU32(fi) })
+        return Option<EvalPtr>.some(move basePtr)
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"unresolved member place in static evaluation", ex.span)
+      return Option<EvalPtr>.none()
+    }
+    ExprKind.Subscript => {
+      let baseEx = unit.getExpr(ex.lhs)
+      let uqBase = ctx.types.unbrandValue(baseEx.ty)
+      let bNode = ctx.types.node(uqBase)
+      if Slices.isSliceFatPtrType(ctx.types, uqBase) {
+        let sliceVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        let idxVal = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return Option<EvalPtr>.none() }
+        let idx = match extractIntI64(&idxVal) {
+          Option<i64>.Some { value } => value
+          Option<i64>.None => {
+            run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"non-integer subscript index in static evaluation", ex.span)
+            return Option<EvalPtr>.none()
+          }
+        }
+        if idx < 0 {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative slice index in static evaluation", ex.span)
+          return Option<EvalPtr>.none()
+        }
+        let roIdx = List<ConstVal>.length(&state.roSlices)
+        run List<ConstVal>.append(&mut state.roSlices, move sliceVal)
+        return Option<EvalPtr>.some(EvalPtr {
+          isConstSliceBase: true,
+          frameIdx: 0,
+          slotIdx: 0,
+          roSliceIdx: roIdx,
+          steps: List<PlaceStep>.make(),
+          elemIndexOffset: idx,
+        })
+      }
+      let baseIsPtrOrArr = bNode.kind == TypeKind.Pointer || bNode.kind == TypeKind.Array
+      let ptrExprId = if baseIsPtrOrArr { ex.lhs } else { ex.rhs }
+      let intExprId = if baseIsPtrOrArr { ex.rhs } else { ex.lhs }
+      let pEx = unit.getExpr(ptrExprId)
+      let pNode = ctx.types.node(ctx.types.unbrandValue(pEx.ty))
+      let idxVal = run evalExpr(&mut state.*, unit, intExprId, ctx)
+      if state.failed { return Option<EvalPtr>.none() }
+      let idx = match extractIntI64(&idxVal) {
+        Option<i64>.Some { value } => value
+        Option<i64>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"non-integer index in static evaluation", ex.span)
+          return Option<EvalPtr>.none()
+        }
+      }
+      if pNode.kind == TypeKind.Array {
+        let mut basePtr = match move run evalLValuePlace(&mut state.*, unit, ptrExprId, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return Option<EvalPtr>.none() }
+        }
+        if idx < 0 {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative array index in static evaluation", ex.span)
+          return Option<EvalPtr>.none()
+        }
+        run List<PlaceStep>.append(&mut basePtr.steps, PlaceStep { kind: PlaceStepKind.Index, index: i64.wrappingToU32(idx) })
+        return Option<EvalPtr>.some(move basePtr)
+      }
+      let pv = run evalExpr(&mut state.*, unit, ptrExprId, ctx)
+      if state.failed { return Option<EvalPtr>.none() }
+      if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pv) {
+        let ps = List<EvalPtr>.asSlice(&state.ptrs)
+        if u32.toUsize(pid) < ps.length {
+          let mut pRec = run clonePtrRecord(&ps[u32.toUsize(pid)])
+          pRec.elemIndexOffset = pRec.elemIndexOffset + idx
+          return Option<EvalPtr>.some(move pRec)
+        }
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid pointer subscript in static evaluation", ex.span)
+      return Option<EvalPtr>.none()
+    }
+    _ => {
+      let rv = run evalExpr(&mut state.*, unit, exprId, ctx)
+      if state.failed { return Option<EvalPtr>.none() }
+      let roIdx = List<ConstVal>.length(&state.roSlices)
+      run List<ConstVal>.append(&mut state.roSlices, move rv)
+      return Option<EvalPtr>.some(EvalPtr {
+        isConstSliceBase: true,
+        frameIdx: 0,
+        slotIdx: 0,
+        roSliceIdx: roIdx,
+        steps: List<PlaceStep>.make(),
+        elemIndexOffset: 0,
+      })
+    }
+  }
+}
+
+effect fn evalStringLitConst(
+  unit: &TypedUnit,
+  ex: TypedExpr,
+  types: &TypeArena,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let raw = Slice.view<u8>(
+    Bytes.asSlice(&unit.stringData),
+    u32.toUsize(ex.stringDataStart),
+    u32.toUsize(ex.stringDataLen),
+  )
+  if Slices.isStrType(types, ex.ty) || Slices.isSliceFatPtrType(types, ex.ty) {
+    let unitLen = u32.toUsize(ex.stringUnitCount)
+    let strLen = if unitLen < raw.length { unitLen } else { raw.length }
+    return run ConstVal.fromStr(Slice.view<u8>(raw, usize.ZERO, strLen), ex.ty)
+  }
+  let uq = types.unbrandValue(ex.ty)
+  let n = types.node(uq)
+  if n.kind == TypeKind.Array {
+    let arrLen = u64.toUsize(n.arrayLen)
+    let elemTy = if n.inner.isValid() { n.inner } else { types.scalar(ScalarKind.UnsignedChar) }
+    let mut els = run List<ConstVal>.makeWithCapacity(arrLen)
+    let mut i = usize.ZERO
+    while i < arrLen {
+      let b: u64 = if i < raw.length { u8.toU64(raw[i]) } else { 0 }
+      run List<ConstVal>.append(&mut els, ConstVal.fromUnsigned(U128.fromU64(b), elemTy))
+      i = i + usize.ONE
+    }
+    return ConstVal.Aggregate {
+      elements: move els,
+      activeUnionMember: -1,
+      isUnion: false,
+      ty: ex.ty,
+    }
+  }
+  return run ConstVal.fromStr(raw, ex.ty)
+}
+
+effect fn evalComptimeOp(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  ex: TypedExpr,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let op = unit.getComptimeOp(ex.lhs)
+  match op.kind {
+    ComptimeOpKind.VecNew => {
+      let hid = usize.toU32(List<CtfeVec>.length(&state.vecs))
+      run List<CtfeVec>.append(&mut state.vecs, CtfeVec {
+        elemTy: op.elemTy,
+        items: List<ConstVal>.make(),
+      })
+      return ConstVal.fromComptimeHandle(hid, false, ex.ty)
+    }
+    ComptimeOpKind.StrNew => {
+      let hid = usize.toU32(List<CtfeStr>.length(&state.strs))
+      run List<CtfeStr>.append(&mut state.strs, CtfeStr { buf: Bytes.make() })
+      return ConstVal.fromComptimeHandle(hid, true, ex.ty)
+    }
+    _ => {}
+  }
+
+  let recvPtrOpt = run evalLValuePlace(&mut state.*, unit, op.recvExprId, ctx)
+  let recvVal = match move recvPtrOpt {
+    Option<EvalPtr>.Some { value: p } => {
+      match move run evalReadPtr(&mut state.*, &p, ctx.types, ex.span) {
+        Option<ConstVal>.Some { value } => move value
+        Option<ConstVal>.None => { return placeholderConstVal() }
+      }
+    }
+    Option<EvalPtr>.None => run evalExpr(&mut state.*, unit, op.recvExprId, ctx)
+  }
+  if state.failed { return placeholderConstVal() }
+
+  let mut resolvedRecv = move recvVal
+  if let Option<u32>.Some { value: pid } = parseCtfePtrId(&resolvedRecv) {
+    let ps = List<EvalPtr>.asSlice(&state.ptrs)
+    if u32.toUsize(pid) < ps.length {
+      let pCopy = run clonePtrRecord(&ps[u32.toUsize(pid)])
+      if let Option<ConstVal>.Some { value: inner } = move run evalReadPtr(&mut state.*, &pCopy, ctx.types, ex.span) {
+        resolvedRecv = move inner
+      }
+    }
+  }
+  if state.failed { return placeholderConstVal() }
+
+  let handleId = match &resolvedRecv {
+    ConstVal.ComptimeHandle { handle, .. } => handle
+    _ => {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"expected comptime StaticVec/StaticStr handle", ex.span)
+      return placeholderConstVal()
+    }
+  }
+  let hu = u32.toUsize(handleId)
+
+  match op.kind {
+    ComptimeOpKind.VecPush => {
+      let argVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let cloned = run cloneConstVal(&argVal)
+      let mut vs = List<CtfeVec>.asMutSlice(&mut state.vecs)
+      if hu >= vs.length {
+        drop vs
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticVec handle", ex.span)
+        return placeholderConstVal()
+      }
+      run List<ConstVal>.append(&mut vs[hu].items, move cloned)
+      drop vs
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    ComptimeOpKind.VecLen => {
+      let vs = List<CtfeVec>.asSlice(&state.vecs)
+      if hu >= vs.length {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticVec handle", ex.span)
+        return placeholderConstVal()
+      }
+      let len = usize.toU64(List<ConstVal>.length(&vs[hu].items))
+      return makeU64OfTy(len, ex.ty, ctx.types, ctx.target)
+    }
+    ComptimeOpKind.VecGet => {
+      let idxVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let idx = match extractIntI64(&idxVal) {
+        Option<i64>.Some { value } => value
+        Option<i64>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticVec.get index is not an integer", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      let vs = List<CtfeVec>.asSlice(&state.vecs)
+      if hu >= vs.length || idx < 0 || i64.toUsize(idx) >= List<ConstVal>.length(&vs[hu].items) {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticVec.get index out of bounds", ex.span)
+        return placeholderConstVal()
+      }
+      return run cloneConstVal(&List<ConstVal>.asSlice(&vs[hu].items)[i64.toUsize(idx)])
+    }
+    ComptimeOpKind.VecSet => {
+      let idxVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      let val = run evalExpr(&mut state.*, unit, op.arg1ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let idx = match extractIntI64(&idxVal) {
+        Option<i64>.Some { value } => value
+        Option<i64>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticVec.set index is not an integer", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      let cloned = run cloneConstVal(&val)
+      let mut vs = List<CtfeVec>.asMutSlice(&mut state.vecs)
+      if hu >= vs.length || idx < 0 || i64.toUsize(idx) >= List<ConstVal>.length(&vs[hu].items) {
+        drop vs
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticVec.set index out of bounds", ex.span)
+        return placeholderConstVal()
+      }
+      let mut itemsMut = List<ConstVal>.asMutSlice(&mut vs[hu].items)
+      itemsMut[i64.toUsize(idx)] = move cloned
+      drop itemsMut
+      drop vs
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    ComptimeOpKind.VecFreeze => {
+      let vs = List<CtfeVec>.asSlice(&state.vecs)
+      if hu >= vs.length {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticVec handle", ex.span)
+        return placeholderConstVal()
+      }
+      let elemTy = vs[hu].elemTy
+      let srcItems = List<ConstVal>.asSlice(&vs[hu].items)
+      let mut out = run List<ConstVal>.makeWithCapacity(srcItems.length)
+      let mut i = usize.ZERO
+      while i < srcItems.length {
+        run List<ConstVal>.append(&mut out, run cloneConstVal(&srcItems[i]))
+        i = i + usize.ONE
+      }
+      return ConstVal.Slice {
+        elements: move out,
+        elemTy: elemTy,
+        isConst: true,
+        ty: ex.ty,
+      }
+    }
+    ComptimeOpKind.StrPushStr => {
+      let argVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let raw = match move run readBytesFromConst(&argVal) {
+        Option<Bytes>.Some { value } => move value
+        Option<Bytes>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticStr.pushStr argument is not a compile-time str", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      let mut ss = List<CtfeStr>.asMutSlice(&mut state.strs)
+      if hu >= ss.length {
+        drop ss
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticStr handle", ex.span)
+        return placeholderConstVal()
+      }
+      run Bytes.append(&mut ss[hu].buf, Bytes.asSlice(&raw))
+      drop ss
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    ComptimeOpKind.StrPushByte => {
+      let argVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let bV = match extractIntU64(&argVal) {
+        Option<u64>.Some { value } => value
+        Option<u64>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticStr.pushByte argument is not an integer", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      let mut ss = List<CtfeStr>.asMutSlice(&mut state.strs)
+      if hu >= ss.length {
+        drop ss
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticStr handle", ex.span)
+        return placeholderConstVal()
+      }
+      let one: [u8; 1] = [u64.wrappingToU8(bV)]
+      run Bytes.append(&mut ss[hu].buf, &one)
+      drop ss
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    ComptimeOpKind.StrPushInt => {
+      let argVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let iV = match extractIntI64(&argVal) {
+        Option<i64>.Some { value } => value
+        Option<i64>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticStr.pushInt argument is not an integer", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      let mut ss = List<CtfeStr>.asMutSlice(&mut state.strs)
+      if hu >= ss.length {
+        drop ss
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticStr handle", ex.span)
+        return placeholderConstVal()
+      }
+      run appendDecimalI64(&mut ss[hu].buf, iV)
+      drop ss
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    ComptimeOpKind.StrPushUint => {
+      let argVal = run evalExpr(&mut state.*, unit, op.arg0ExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let uV = match extractIntU64(&argVal) {
+        Option<u64>.Some { value } => value
+        Option<u64>.None => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"StaticStr.pushUint argument is not an integer", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      let mut ss = List<CtfeStr>.asMutSlice(&mut state.strs)
+      if hu >= ss.length {
+        drop ss
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticStr handle", ex.span)
+        return placeholderConstVal()
+      }
+      run appendDecimalU64(&mut ss[hu].buf, uV)
+      drop ss
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    ComptimeOpKind.StrLen => {
+      let ss = List<CtfeStr>.asSlice(&state.strs)
+      if hu >= ss.length {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticStr handle", ex.span)
+        return placeholderConstVal()
+      }
+      let len = usize.toU64(Bytes.length(&ss[hu].buf))
+      return makeU64OfTy(len, ex.ty, ctx.types, ctx.target)
+    }
+    ComptimeOpKind.StrFreeze => {
+      let ss = List<CtfeStr>.asSlice(&state.strs)
+      if hu >= ss.length {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid StaticStr handle", ex.span)
+        return placeholderConstVal()
+      }
+      return run ConstVal.fromStr(Bytes.asSlice(&ss[hu].buf), ex.ty)
+    }
+    _ => {
+      return placeholderConstVal()
+    }
+  }
+}
+
+effect fn evalTypedInit(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  initId: u32,
+  targetTy: TypeId,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if initId == NO_INIT {
+    return run zeroConstVal(ctx.types, targetTy, ctx.target)
+  }
+  let init = unit.getInit(initId)
+  if init.isConst && init.constValIdx != NO_CONST {
+    return run cloneConstVal(&ctx.constVals[u32.toUsize(init.constValIdx)])
+  }
+  match init.kind {
+    InitKind.Zero | InitKind.Error => {
+      return run zeroConstVal(ctx.types, init.ty, ctx.target)
+    }
+    InitKind.StringLit => {
+      if init.exprId != NO_EXPR {
+        let sEx = unit.getExpr(init.exprId)
+        let mut sExTyped = sEx
+        sExTyped.ty = init.ty
+        return run evalStringLitConst(unit, sExTyped, ctx.types)
+      }
+      return run zeroConstVal(ctx.types, init.ty, ctx.target)
+    }
+    InitKind.Expr => {
+      let ev = run evalExpr(&mut state.*, unit, init.exprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let vTy = ev.typeId()
+      let dst = ctx.types.unbrandValue(init.ty)
+      if vTy.isValid() && dst.isValid() && !ctx.types.unbrandValue(vTy).equals(dst) {
+        match move run evalCastConst(&ev, vTy, dst, ctx.types, ctx.target, RoundMode.Tonearest) {
+          ConstEvalOutcome.Value { val } => { return move val }
+          _ => {}
+        }
+      }
+      return move ev
+    }
+    InitKind.EmbedRun => {
+      return run zeroConstVal(ctx.types, init.ty, ctx.target)
+    }
+    InitKind.Aggregate => {
+      let agg = run zeroConstVal(ctx.types, init.ty, ctx.target)
+      let items = List<InitItem>.asSlice(&unit.initItems)
+      let start = u32.toUsize(init.itemsStart)
+      let len = u32.toUsize(init.itemsLen)
+      let uq = ctx.types.unbrandValue(init.ty)
+      let node = ctx.types.node(uq)
+      let isAggVal = match &agg {
+        ConstVal.Aggregate { .. } => true
+        _ => false
+      }
+      if !isAggVal {
+        return move agg
+      }
+      return match move agg {
+        ConstVal.Aggregate { elements, activeUnionMember, isUnion, ty } => {
+          let mut elems = move elements
+          let mut actUni = if init.activeUnionMember >= 0 { init.activeUnionMember } else { activeUnionMember }
+          let mut ii = usize.ZERO
+          while ii < len && start + ii < items.length && !state.failed {
+            let item = items[start + ii]
+            let idx = u32.toUsize(item.index)
+            let elTy = if node.kind == TypeKind.Array {
+              node.inner
+            } else if node.kind == TypeKind.Tag {
+              let fs = List<FieldSpec>.asSlice(&ctx.types.tagRecord(node.tag).fields)
+              if idx < fs.length { fs[idx].ty } else { TypeId.invalid() }
+            } else {
+              TypeId.invalid()
+            }
+            let itemVal = run evalTypedInit(&mut state.*, unit, item.initId, elTy, ctx)
+            if state.failed {
+              return placeholderConstVal()
+            }
+            if idx < List<ConstVal>.length(&elems) {
+              let mut mutEls = List<ConstVal>.asMutSlice(&mut elems)
+              mutEls[idx] = move itemVal
+              drop mutEls
+              if isUnion {
+                actUni = u32.wrappingToI32(item.index)
+              }
+            }
+            ii = ii + usize.ONE
+          }
+          ConstVal.Aggregate {
+            elements: move elems,
+            activeUnionMember: actUni,
+            isUnion: isUnion,
+            ty: ty,
+          }
+        }
+        _ => placeholderConstVal()
+      }
+    }
+  }
+}
+
+effect fn evalCall(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  ex: TypedExpr,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let argsSlice = List<u32>.asSlice(&unit.callArgs)
+  let aStart = u32.toUsize(ex.rhs)
+  let aCnt = u32.toUsize(ex.extra)
+  let mut argVals = run List<ConstVal>.makeWithCapacity(aCnt)
+  let mut ai = usize.ZERO
+  while ai < aCnt && aStart + ai < argsSlice.length {
+    let av = run evalExpr(&mut state.*, unit, argsSlice[aStart + ai], ctx)
+    if state.failed { return placeholderConstVal() }
+    run List<ConstVal>.append(&mut argVals, move av)
+    ai = ai + usize.ONE
+  }
+
+  let calleeEx = unit.getExpr(ex.lhs)
+  let mut targetDeclId: u32 = NO_DECL
+  if calleeEx.kind == ExprKind.DeclRef && calleeEx.declKind == DeclKind.Function {
+    targetDeclId = calleeEx.declId
+  } else {
+    let fnVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+    if state.failed { return placeholderConstVal() }
+    if let ConstVal.Address { addr, .. } = &fnVal {
+      if let Option<u32>.Some { value: did } = resolveDeclIdForAddress(
+        ctx.unitDecls,
+        ctx.linkNames,
+        addr.symbolId,
+        Bytes.asSlice(&addr.symbolName),
+      ) {
+        targetDeclId = did
+      } else {
+        run setEvalErrorStr(&mut state.*, DiagCode.NonConstFnInStaticEval, b"", ex.span)
+        return placeholderConstVal()
+      }
+    } else {
+      run setEvalErrorStr(&mut state.*, DiagCode.NonConstFnInStaticEval, b"", ex.span)
+      return placeholderConstVal()
+    }
+  }
+
+  let bodyIdx = match findConstFnBodyIdx(ctx.constFnBodies, targetDeclId) {
+    Option<usize>.Some { value } => value
+    Option<usize>.None => {
+      if let Option<TypedDecl>.Some { value: d } = findDeclById(ctx.unitDecls, targetDeclId) {
+        if !d.isConstFn {
+          run setEvalErrorStr(&mut state.*, DiagCode.NonConstFnInStaticEval, b"", ex.span)
+          return placeholderConstVal()
+        }
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"const fn body not available during static evaluation", ex.span)
+      return placeholderConstVal()
+    }
+  }
+
+  if state.depth >= state.maxDepth {
+    run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalRecursionLimit, b"", ex.span)
+    return placeholderConstVal()
+  }
+
+  let fnBody = &ctx.constFnBodies[bodyIdx]
+  let mut frame = EvalFrame {
+    declIds: List<u32>.make(),
+    slots: List<ConstVal>.make(),
+  }
+  let pIds = List<u32>.asSlice(&fnBody.paramLocalIds)
+  let aVals = List<ConstVal>.asSlice(&argVals)
+  let mut pi = usize.ZERO
+  while pi < pIds.length && pi < aVals.length {
+    run List<u32>.append(&mut frame.declIds, pIds[pi])
+    run List<ConstVal>.append(&mut frame.slots, run cloneConstVal(&aVals[pi]))
+    pi = pi + usize.ONE
+  }
+
+  run List<EvalFrame>.append(&mut state.frames, move frame)
+  let savedFlow = state.flow
+  state.flow = FlowKind.Normal
+  state.depth = state.depth + 1
+  drop run evalStmtNode(&mut state.*, &fnBody.bodyTyped, fnBody.rootStmtId, false, ctx)
+  state.depth = state.depth - 1
+  drop List<EvalFrame>.pop(&mut state.frames)
+  if state.failed {
+    return placeholderConstVal()
+  }
+  let mut result = placeholderConstVal()
+  if state.flow == FlowKind.Return {
+    result = Intrinsic.replace(state.retVal, placeholderConstVal())
+  } else {
+    result = if ctx.types.isVoid(fnBody.retTy) {
+      ConstVal.fromBool(false, fnBody.retTy)
+    } else {
+      run zeroConstVal(ctx.types, fnBody.retTy, ctx.target)
+    }
+  }
+  state.flow = savedFlow
+  return move result
+}
+
+effect fn evalMatch(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  ex: TypedExpr,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let md = unit.getMatchExpr(ex.lhs)
+  let scrutVal = run evalExpr(&mut state.*, unit, md.scrutineeId, ctx)
+  if state.failed { return placeholderConstVal() }
+  let tagNumOpt = if md.isTaggedEnum {
+    if let ConstVal.Aggregate { elements, .. } = &scrutVal {
+      let es = List<ConstVal>.asSlice(&elements)
+      if es.length > usize.ZERO { extractIntI64(&es[0]) } else { Option<i64>.none() }
+    } else {
+      Option<i64>.none()
+    }
+  } else {
+    extractIntI64(&scrutVal)
+  }
+  let tagNum = match tagNumOpt {
+    Option<i64>.Some { value } => value
+    Option<i64>.None => {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"non-scalar enum discriminant in static match", ex.span)
+      return placeholderConstVal()
+    }
+  }
+
+  let arms = List<MatchArm>.asSlice(&unit.matchArms)
+  let cases = List<MatchArmCase>.asSlice(&unit.matchCases)
+  let binds = List<MatchBinding>.asSlice(&unit.matchBindings)
+  let aStart = u32.toUsize(md.armsStart)
+  let aLen = u32.toUsize(md.armsLen)
+  let mut matchedArmIdx = usize.MAX
+  let mut ai = usize.ZERO
+  while ai < aLen && aStart + ai < arms.length && matchedArmIdx == usize.MAX {
+    let arm = arms[aStart + ai]
+    let cStart = u32.toUsize(arm.casesStart)
+    let cLen = u32.toUsize(arm.casesLen)
+    let mut ci = usize.ZERO
+    while ci < cLen && cStart + ci < cases.length {
+      let c = cases[cStart + ci]
+      if c.isWildcard || c.value == tagNum {
+        matchedArmIdx = aStart + ai
+        break
+      }
+      ci = ci + usize.ONE
+    }
+    ai = ai + usize.ONE
+  }
+  if matchedArmIdx == usize.MAX {
+    return run zeroConstVal(ctx.types, ex.ty, ctx.target)
+  }
+
+  let arm = arms[matchedArmIdx]
+  let bStart = u32.toUsize(arm.bindingsStart)
+  let bLen = u32.toUsize(arm.bindingsLen)
+  let mut bi = usize.ZERO
+  while bi < bLen && bStart + bi < binds.length {
+    let b = binds[bStart + bi]
+    let bVal = match move run readAtByteOffset(&scrutVal, md.scrutineeTy, b.byteOffset, b.ty, ctx.types, ctx.target) {
+      Option<ConstVal>.Some { value } => move value
+      Option<ConstVal>.None => run zeroConstVal(ctx.types, b.ty, ctx.target)
+    }
+    drop run bindLocalSlot(&mut state.*, b.localDeclId, move bVal)
+    bi = bi + usize.ONE
+  }
+
+  if arm.hasBlockBody {
+    return run evalStmtNode(&mut state.*, unit, arm.bodyId, !ctx.types.isVoid(ex.ty), ctx)
+  }
+  return run evalExpr(&mut state.*, unit, arm.bodyId, ctx)
+}
+
+effect fn evalTry(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  ex: TypedExpr,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let td = unit.getTryExpr(ex.lhs)
+  let opVal = run evalExpr(&mut state.*, unit, td.operandId, ctx)
+  if state.failed { return placeholderConstVal() }
+  let tagOpt = if let ConstVal.Aggregate { elements, .. } = &opVal {
+    let es = List<ConstVal>.asSlice(&elements)
+    if es.length > usize.ZERO { extractIntI64(&es[0]) } else { Option<i64>.none() }
+  } else {
+    Option<i64>.none()
+  }
+  let tagNum = match tagOpt {
+    Option<i64>.Some { value } => value
+    Option<i64>.None => {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid try operand in static evaluation", ex.span)
+      return placeholderConstVal()
+    }
+  }
+  if tagNum == td.okTagValue {
+    if ctx.types.isVoid(td.okTy) {
+      return ConstVal.fromBool(false, ex.ty)
+    }
+    if let Option<ConstVal>.Some { value } = move run readAtByteOffset(&opVal, td.operandTy, td.srcPayloadOffset, td.okTy, ctx.types, ctx.target) {
+      return move value
+    }
+    return run zeroConstVal(ctx.types, td.okTy, ctx.target)
+  }
+  let mut errRet = run zeroConstVal(ctx.types, td.retTy, ctx.target)
+  let tagCv = makeIntOfTy(td.errTagValue, td.retTagTy, ctx.types, ctx.target)
+  drop run writeAtByteOffset(&mut errRet, td.retTy, 0, move tagCv, ctx.types, ctx.target)
+  if td.isResult {
+    let errPay = match move run readAtByteOffset(&opVal, td.operandTy, td.srcPayloadOffset, td.errTy, ctx.types, ctx.target) {
+      Option<ConstVal>.Some { value } => move value
+      Option<ConstVal>.None => run zeroConstVal(ctx.types, td.errTy, ctx.target)
+    }
+    drop run writeAtByteOffset(&mut errRet, td.retTy, td.retPayloadOffset, move errPay, ctx.types, ctx.target)
+  }
+  state.retVal = move errRet
+  state.flow = FlowKind.Return
+  return placeholderConstVal()
+}
+
+fn compoundAssignToBinOp(op: BinaryOpKind) -> BinaryOpKind {
+  return match op {
+    BinaryOpKind.MulAssign => BinaryOpKind.Mul
+    BinaryOpKind.DivAssign => BinaryOpKind.Div
+    BinaryOpKind.ModAssign => BinaryOpKind.Mod
+    BinaryOpKind.AddAssign => BinaryOpKind.Add
+    BinaryOpKind.SubAssign => BinaryOpKind.Sub
+    BinaryOpKind.ShlAssign => BinaryOpKind.Shl
+    BinaryOpKind.ShrAssign => BinaryOpKind.Shr
+    BinaryOpKind.AndAssign => BinaryOpKind.BitAnd
+    BinaryOpKind.XorAssign => BinaryOpKind.BitXor
+    BinaryOpKind.OrAssign => BinaryOpKind.BitOr
+    _ => op
+  }
+}
+
+effect fn applyBinaryValue(
+  state: &mut EvalState,
+  binOp: BinaryOpKind,
+  lhsVal: &ConstVal,
+  rhsVal: &ConstVal,
+  lhsTy: TypeId,
+  rhsTy: TypeId,
+  resTy: TypeId,
+  ctx: &EvalContext<'_>,
+  span: Span,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if let Option<u32>.Some { value: lPid } = parseCtfePtrId(lhsVal) {
+    if (binOp == BinaryOpKind.Add || binOp == BinaryOpKind.Sub) && ctx.types.isInteger(ctx.types.unbrandValue(rhsTy)) {
+      if let Option<i64>.Some { value: delta } = extractIntI64(rhsVal) {
+        let ps = List<EvalPtr>.asSlice(&state.ptrs)
+        if u32.toUsize(lPid) < ps.length {
+          let mut copyPtr = run clonePtrRecord(&ps[u32.toUsize(lPid)])
+          copyPtr.elemIndexOffset = if binOp == BinaryOpKind.Add {
+            copyPtr.elemIndexOffset + delta
+          } else {
+            copyPtr.elemIndexOffset - delta
+          }
+          return run makeCtfePtrVal(&mut state.*, move copyPtr, resTy)
+        }
+      }
+    }
+    if let Option<u32>.Some { value: rPid } = parseCtfePtrId(rhsVal) {
+      let ps = List<EvalPtr>.asSlice(&state.ptrs)
+      if u32.toUsize(lPid) < ps.length && u32.toUsize(rPid) < ps.length {
+        let lp = &ps[u32.toUsize(lPid)]
+        let rp = &ps[u32.toUsize(rPid)]
+        let sameBase = lp.isConstSliceBase == rp.isConstSliceBase
+          && lp.frameIdx == rp.frameIdx
+          && lp.slotIdx == rp.slotIdx
+          && lp.roSliceIdx == rp.roSliceIdx
+        if binOp == BinaryOpKind.Sub && sameBase {
+          return makeIntOfTy(lp.elemIndexOffset - rp.elemIndexOffset, resTy, ctx.types, ctx.target)
+        }
+        if binOp == BinaryOpKind.Eq || binOp == BinaryOpKind.Ne {
+          let eq = sameBase && lp.elemIndexOffset == rp.elemIndexOffset
+          return ConstVal.fromBool(if binOp == BinaryOpKind.Eq { eq } else { !eq }, resTy)
+        }
+      }
+    }
+  }
+  if let Option<u32>.Some { value: rPid } = parseCtfePtrId(rhsVal) {
+    if binOp == BinaryOpKind.Add && ctx.types.isInteger(ctx.types.unbrandValue(lhsTy)) {
+      if let Option<i64>.Some { value: delta } = extractIntI64(lhsVal) {
+        let ps = List<EvalPtr>.asSlice(&state.ptrs)
+        if u32.toUsize(rPid) < ps.length {
+          let mut copyPtr = run clonePtrRecord(&ps[u32.toUsize(rPid)])
+          copyPtr.elemIndexOffset = copyPtr.elemIndexOffset + delta
+          return run makeCtfePtrVal(&mut state.*, move copyPtr, resTy)
+        }
+      }
+    }
+  }
+
+  match move run evalBinaryConst(binOp, lhsVal, rhsVal, lhsTy, rhsTy, resTy, ctx.types, ctx.target, RoundMode.Tonearest) {
+    ConstEvalOutcome.Value { val } => { return move val }
+    _ => {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"binary operation cannot be folded in static evaluation", span)
+      return placeholderConstVal()
+    }
+  }
+}
+
+effect fn evalExpr(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  exprId: u32,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if state.failed || state.flow == FlowKind.Return {
+    return placeholderConstVal()
+  }
+  if exprId == NO_EXPR {
+    return placeholderConstVal()
+  }
+  let ex = unit.getExpr(exprId)
+  if !run tickStep(&mut state.*, ex.span) {
+    return placeholderConstVal()
+  }
+
+  match ex.kind {
+    ExprKind.IntLit | ExprKind.CharLit | ExprKind.BoolLit | ExprKind.FloatLit
+    | ExprKind.EnumConstRef | ExprKind.SizeofExpr
+    | ExprKind.SizeofType | ExprKind.AlignofType | ExprKind.StaticVal => {
+      if ex.constValIdx != NO_CONST {
+        return run cloneConstVal(&ctx.constVals[u32.toUsize(ex.constValIdx)])
+      }
+      if ex.kind == ExprKind.SizeofType || ex.kind == ExprKind.SizeofExpr {
+        let tgtTy = if ex.kind == ExprKind.SizeofType {
+          TypeId { index: ex.extra }
+        } else {
+          unit.getExpr(ex.lhs).ty
+        }
+        let sz = match run Layout.typeLayout(ctx.types, tgtTy, ctx.target) {
+          Option<TypeLayout>.Some { value } => value.size
+          Option<TypeLayout>.None => 0
+        }
+        return makeU64OfTy(sz, ex.ty, ctx.types, ctx.target)
+      }
+      if ex.kind == ExprKind.AlignofType {
+        let tgtTy = TypeId { index: ex.extra }
+        let al = match run Layout.typeLayout(ctx.types, tgtTy, ctx.target) {
+          Option<TypeLayout>.Some { value } => u32.toU64(value.alignment)
+          Option<TypeLayout>.None => 1
+        }
+        return makeU64OfTy(al, ex.ty, ctx.types, ctx.target)
+      }
+      return run zeroConstVal(ctx.types, ex.ty, ctx.target)
+    }
+    ExprKind.StringLit => {
+      return run evalStringLitConst(unit, ex, ctx.types)
+    }
+    ExprKind.DeclRef => {
+      if ex.declScopeDepth > 0 && ex.declId != NO_DECL {
+        if let Option<FrameSlotLoc>.Some { value: loc } = findLocalFrameAndSlot(&state.*, ex.declId) {
+          let fs = List<EvalFrame>.asSlice(&state.frames)
+          let slotRef = &List<ConstVal>.asSlice(&fs[loc.frameIdx].slots)[loc.slotIdx]
+          return run cloneConstVal(slotRef)
+        }
+      }
+      if ex.constValIdx != NO_CONST {
+        return run cloneConstVal(&ctx.constVals[u32.toUsize(ex.constValIdx)])
+      }
+      if ex.declId != NO_DECL {
+        if let Option<TypedDecl>.Some { value: d } = findDeclById(ctx.unitDecls, ex.declId) {
+          if d.kind == DeclKind.Function {
+            let linkSym = if d.linkNameIdx != NO_LINK_NAME && u32.toUsize(d.linkNameIdx) < ctx.linkNames.length {
+              Bytes.asSlice(&ctx.linkNames[u32.toUsize(d.linkNameIdx)])
+            } else {
+              IdentTable.spelling(ctx.idents, d.name)
+            }
+            return run ConstVal.address(ex.declId, linkSym, 0, true, ex.ty)
+          }
+          if d.isConstexpr && d.constValIdx != NO_CONST {
+            return run cloneConstVal(&ctx.constVals[u32.toUsize(d.constValIdx)])
+          }
+        }
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot read runtime variable during static evaluation", ex.span)
+      return placeholderConstVal()
+    }
+    ExprKind.BrandWrap => {
+      let inner = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      return match move inner {
+        ConstVal.Int { signedVal, unsignedVal, isSigned, .. } => ConstVal.Int { signedVal: signedVal, unsignedVal: unsignedVal, isSigned: isSigned, ty: ex.ty }
+        ConstVal.Float { value, bits, isFloat32, .. } => ConstVal.Float { value: value, bits: bits, isFloat32: isFloat32, ty: ex.ty }
+        ConstVal.NullPtr { .. } => ConstVal.NullPtr { ty: ex.ty }
+        ConstVal.Address { addr, .. } => ConstVal.Address { addr: move addr, ty: ex.ty }
+        ConstVal.Str { bytes, .. } => ConstVal.Str { bytes: move bytes, ty: ex.ty }
+        ConstVal.Slice { elements, elemTy, isConst, .. } => ConstVal.Slice { elements: move elements, elemTy: elemTy, isConst: isConst, ty: ex.ty }
+        ConstVal.Aggregate { elements, activeUnionMember, isUnion, .. } => ConstVal.Aggregate { elements: move elements, activeUnionMember: activeUnionMember, isUnion: isUnion, ty: ex.ty }
+        ConstVal other => move other
+      }
+    }
+    ExprKind.GenericSelection => {
+      if ex.lhs != NO_EXPR {
+        return run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      }
+      return placeholderConstVal()
+    }
+    ExprKind.Cast => {
+      let lhsEx = unit.getExpr(ex.lhs)
+      let uqSrc = ctx.types.unbrandValue(lhsEx.ty)
+      let uqDst = ctx.types.unbrandValue(ex.ty)
+      if ctx.types.node(uqSrc).kind == TypeKind.Array && ctx.types.node(uqDst).kind == TypeKind.Pointer {
+        let mut arrPtr = match move run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return placeholderConstVal() }
+        }
+        if !arrPtr.isConstSliceBase {
+          run List<PlaceStep>.append(&mut arrPtr.steps, PlaceStep { kind: PlaceStepKind.Index, index: 0 })
+        }
+        return run makeCtfePtrVal(&mut state.*, move arrPtr, ex.ty)
+      }
+      let inner = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      if Slices.isSliceFatPtrType(ctx.types, uqDst) {
+        let dstIsConst = Slices.sliceIsConst(ctx.types, uqDst)
+        let innerKind = match &inner {
+          ConstVal.Str { .. } => 1
+          ConstVal.Slice { .. } => 2
+          _ => 0
+        }
+        if innerKind == 1 {
+          return match move inner {
+            ConstVal.Str { bytes, .. } => ConstVal.Str { bytes: move bytes, ty: ex.ty }
+            _ => placeholderConstVal()
+          }
+        }
+        if innerKind == 2 {
+          return match move inner {
+            ConstVal.Slice { elements, elemTy, .. } => ConstVal.Slice { elements: move elements, elemTy: elemTy, isConst: dstIsConst, ty: ex.ty }
+            _ => placeholderConstVal()
+          }
+        }
+        return placeholderConstVal()
+      }
+      match move run evalCastConst(&inner, lhsEx.ty, ex.ty, ctx.types, ctx.target, RoundMode.Tonearest) {
+        ConstEvalOutcome.Value { val } => { return move val }
+        _ => {
+          if let ConstVal.Address { .. } = &inner {
+            return match move inner {
+              ConstVal.Address { addr, .. } => ConstVal.Address { addr: move addr, ty: ex.ty }
+              _ => placeholderConstVal()
+            }
+          }
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cast not supported in static evaluation", ex.span)
+          return placeholderConstVal()
+        }
+      }
+    }
+    ExprKind.UnaryOp => {
+      if ex.unaryOp == UnaryOpKind.AddrOf {
+        let lv = match move run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return placeholderConstVal() }
+        }
+        return run makeCtfePtrVal(&mut state.*, move lv, ex.ty)
+      }
+      if ex.unaryOp == UnaryOpKind.Deref {
+        let pv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pv) {
+          let ps = List<EvalPtr>.asSlice(&state.ptrs)
+          if u32.toUsize(pid) < ps.length {
+            let pCopy = run clonePtrRecord(&ps[u32.toUsize(pid)])
+            return match move run evalReadPtr(&mut state.*, &pCopy, ctx.types, ex.span) {
+              Option<ConstVal>.Some { value } => move value
+              Option<ConstVal>.None => placeholderConstVal()
+            }
+          }
+        }
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot dereference pointer in static evaluation", ex.span)
+        return placeholderConstVal()
+      }
+      if ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PreDec
+        || ex.unaryOp == UnaryOpKind.PostInc || ex.unaryOp == UnaryOpKind.PostDec {
+        let isPost = ex.unaryOp == UnaryOpKind.PostInc || ex.unaryOp == UnaryOpKind.PostDec
+        let isInc = ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PostInc
+        let ptr = match move run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return placeholderConstVal() }
+        }
+        let cur = match move run evalReadPtr(&mut state.*, &ptr, ctx.types, ex.span) {
+          Option<ConstVal>.Some { value } => move value
+          Option<ConstVal>.None => { return placeholderConstVal() }
+        }
+        let one = makeIntOfTy(1, ex.ty, ctx.types, ctx.target)
+        let next = run applyBinaryValue(
+          &mut state.*,
+          if isInc { BinaryOpKind.Add } else { BinaryOpKind.Sub },
+          &cur,
+          &one,
+          ex.ty,
+          ex.ty,
+          ex.ty,
+          ctx,
+          ex.span,
+        )
+        if state.failed { return placeholderConstVal() }
+        let nextCopy = run cloneConstVal(&next)
+        drop run evalWritePtr(&mut state.*, &ptr, move nextCopy, ex.span)
+        return if isPost { move cur } else { move next }
+      }
+      let inner = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      match move run evalUnaryConst(ex.unaryOp, &inner, ex.ty, ctx.types, ctx.target, RoundMode.Tonearest) {
+        ConstEvalOutcome.Value { val } => { return move val }
+        _ => {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"unary operator failed in static evaluation", ex.span)
+          return placeholderConstVal()
+        }
+      }
+    }
+    ExprKind.BinaryOp => {
+      if ex.binaryOp == BinaryOpKind.Comma {
+        drop run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        return run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+      }
+      if ex.binaryOp == BinaryOpKind.LogAnd {
+        let lv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let b1 = Option<bool>.unwrapOr(lv.toBool(), false)
+        if !b1 {
+          return makeIntOfTy(0, ex.ty, ctx.types, ctx.target)
+        }
+        let rv = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let b2 = Option<bool>.unwrapOr(rv.toBool(), false)
+        return makeIntOfTy(if b2 { 1 } else { 0 }, ex.ty, ctx.types, ctx.target)
+      }
+      if ex.binaryOp == BinaryOpKind.LogOr {
+        let lv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let b1 = Option<bool>.unwrapOr(lv.toBool(), false)
+        if b1 {
+          return makeIntOfTy(1, ex.ty, ctx.types, ctx.target)
+        }
+        let rv = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let b2 = Option<bool>.unwrapOr(rv.toBool(), false)
+        return makeIntOfTy(if b2 { 1 } else { 0 }, ex.ty, ctx.types, ctx.target)
+      }
+      if ex.binaryOp == BinaryOpKind.Assign {
+        let lhsPtr = match move run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return placeholderConstVal() }
+        }
+        let rhsVal = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let rhsCopy = run cloneConstVal(&rhsVal)
+        drop run evalWritePtr(&mut state.*, &lhsPtr, move rhsCopy, ex.span)
+        return move rhsVal
+      }
+      let isCompAssign = match ex.binaryOp {
+        BinaryOpKind.MulAssign | BinaryOpKind.DivAssign | BinaryOpKind.ModAssign
+        | BinaryOpKind.AddAssign | BinaryOpKind.SubAssign | BinaryOpKind.ShlAssign
+        | BinaryOpKind.ShrAssign | BinaryOpKind.AndAssign | BinaryOpKind.XorAssign
+        | BinaryOpKind.OrAssign => true
+        _ => false
+      }
+      if isCompAssign {
+        let lhsPtr = match move run evalLValuePlace(&mut state.*, unit, ex.lhs, ctx) {
+          Option<EvalPtr>.Some { value } => move value
+          Option<EvalPtr>.None => { return placeholderConstVal() }
+        }
+        let rhsVal = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let curVal = match move run evalReadPtr(&mut state.*, &lhsPtr, ctx.types, ex.span) {
+          Option<ConstVal>.Some { value } => move value
+          Option<ConstVal>.None => { return placeholderConstVal() }
+        }
+        let lhsEx = unit.getExpr(ex.lhs)
+        let rhsEx = unit.getExpr(ex.rhs)
+        let binOp = compoundAssignToBinOp(ex.binaryOp)
+        let computed = run applyBinaryValue(&mut state.*, binOp, &curVal, &rhsVal, lhsEx.ty, rhsEx.ty, lhsEx.ty, ctx, ex.span)
+        if state.failed { return placeholderConstVal() }
+        let compCopy = run cloneConstVal(&computed)
+        drop run evalWritePtr(&mut state.*, &lhsPtr, move compCopy, ex.span)
+        return move computed
+      }
+      let lv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      let rv = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      let lhsEx = unit.getExpr(ex.lhs)
+      let rhsEx = unit.getExpr(ex.rhs)
+      return run applyBinaryValue(&mut state.*, ex.binaryOp, &lv, &rv, lhsEx.ty, rhsEx.ty, ex.ty, ctx, ex.span)
+    }
+    ExprKind.Conditional => {
+      let cVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      let cond = Option<bool>.unwrapOr(cVal.toBool(), false)
+      return run evalExpr(&mut state.*, unit, if cond { ex.rhs } else { ex.extra }, ctx)
+    }
+    ExprKind.MemberAccess => {
+      let baseEx = unit.getExpr(ex.lhs)
+      let recTy = if ex.isArrow {
+        ctx.types.node(ctx.types.unbrandValue(baseEx.ty)).inner
+      } else {
+        baseEx.ty
+      }
+      let baseVal = if ex.isArrow {
+        let pv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pv) {
+          let ps = List<EvalPtr>.asSlice(&state.ptrs)
+          if u32.toUsize(pid) < ps.length {
+            let pCopy = run clonePtrRecord(&ps[u32.toUsize(pid)])
+            match move run evalReadPtr(&mut state.*, &pCopy, ctx.types, ex.span) {
+              Option<ConstVal>.Some { value } => move value
+              Option<ConstVal>.None => { return placeholderConstVal() }
+            }
+          } else {
+            run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"invalid arrow base pointer in static evaluation", ex.span)
+            return placeholderConstVal()
+          }
+        } else {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"null arrow dereference in static evaluation", ex.span)
+          return placeholderConstVal()
+        }
+      } else {
+        run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      }
+      if state.failed { return placeholderConstVal() }
+
+      if Slices.isSliceFatPtrType(ctx.types, recTy) {
+        let memName = if ex.symIdent != u32.MAX { IdentTable.spelling(ctx.idents, ex.symIdent) } else { b"" }
+        if sameBytes(memName, b"len") || ex.fieldIndex == 1 {
+          let len: u64 = match &baseVal {
+            ConstVal.Str { bytes, .. } => usize.toU64(Bytes.length(&bytes))
+            ConstVal.Slice { elements, .. } => usize.toU64(List<ConstVal>.length(&elements))
+            ConstVal.Aggregate { elements, .. } => {
+              let es = List<ConstVal>.asSlice(&elements)
+              if es.length > 1 { Option<u64>.unwrapOr(extractIntU64(&es[1]), 0) } else { 0 }
+            }
+            _ => 0
+          }
+          return makeU64OfTy(len, ex.ty, ctx.types, ctx.target)
+        }
+        let roIdx = List<ConstVal>.length(&state.roSlices)
+        run List<ConstVal>.append(&mut state.roSlices, move baseVal)
+        return run makeCtfePtrVal(
+          &mut state.*,
+          EvalPtr {
+            isConstSliceBase: true,
+            frameIdx: 0,
+            slotIdx: 0,
+            roSliceIdx: roIdx,
+            steps: List<PlaceStep>.make(),
+            elemIndexOffset: 0,
+          },
+          ex.ty,
+        )
+      }
+
+      if let Option<usize>.Some { value: fi } = run resolveMemberFieldIdx(ctx.types, recTy, ex, ctx.idents) {
+        if let Option<&ConstVal>.Some { value: fv } = baseVal.accessMember(fi) {
+          return run cloneConstVal(fv)
+        }
+      }
+      if let Option<ConstVal>.Some { value: fv } = move run readAtByteOffset(&baseVal, recTy, u32.toU64(ex.extra), ex.ty, ctx.types, ctx.target) {
+        return move fv
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot read struct/union member in static evaluation", ex.span)
+      return placeholderConstVal()
+    }
+    ExprKind.Subscript => {
+      let baseEx = unit.getExpr(ex.lhs)
+      let uqBase = ctx.types.unbrandValue(baseEx.ty)
+      let bNode = ctx.types.node(uqBase)
+      if Slices.isSliceFatPtrType(ctx.types, uqBase) || bNode.kind == TypeKind.Array {
+        let baseVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        let idxVal = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let idx = match extractIntI64(&idxVal) {
+          Option<i64>.Some { value } => value
+          Option<i64>.None => {
+            run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"non-integer subscript in static evaluation", ex.span)
+            return placeholderConstVal()
+          }
+        }
+        if idx < 0 {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative index in static evaluation", ex.span)
+          return placeholderConstVal()
+        }
+        let ui = i64.toUsize(idx)
+        match &baseVal {
+          ConstVal.Str { bytes, .. } => {
+            let bs = Bytes.asSlice(&bytes)
+            if ui < bs.length {
+              return makeU64OfTy(u8.toU64(bs[ui]), ex.ty, ctx.types, ctx.target)
+            }
+          }
+          ConstVal.Slice { elements, .. } => {
+            let es = List<ConstVal>.asSlice(&elements)
+            if ui < es.length {
+              return run cloneConstVal(&es[ui])
+            }
+          }
+          ConstVal.Aggregate { elements, .. } => {
+            let es = List<ConstVal>.asSlice(&elements)
+            if ui < es.length {
+              return run cloneConstVal(&es[ui])
+            }
+          }
+          _ => {}
+        }
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"subscript index out of bounds in static evaluation", ex.span)
+        return placeholderConstVal()
+      }
+      let lv = match move run evalLValuePlace(&mut state.*, unit, exprId, ctx) {
+        Option<EvalPtr>.Some { value } => move value
+        Option<EvalPtr>.None => { return placeholderConstVal() }
+      }
+      return match move run evalReadPtr(&mut state.*, &lv, ctx.types, ex.span) {
+        Option<ConstVal>.Some { value } => move value
+        Option<ConstVal>.None => placeholderConstVal()
+      }
+    }
+    ExprKind.SlicePack => {
+      let ptrExpr = unit.getExpr(ex.lhs)
+      let lenVal = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      let lenU64 = Option<u64>.unwrapOr(extractIntU64(&lenVal), 0)
+      let lenU = u64.toUsize(lenU64)
+      let elemTy = Slices.sliceElemType(ctx.types, ex.ty)
+      let isC = Slices.sliceIsConst(ctx.types, ex.ty)
+
+      if ctx.types.node(ctx.types.unbrandValue(ptrExpr.ty)).kind == TypeKind.Array {
+        let arrVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        if Slices.isStrType(ctx.types, ex.ty) {
+          if let Option<Bytes>.Some { value: raw } = move run readBytesFromConst(&arrVal) {
+            let bs = Bytes.asSlice(&raw)
+            let take = if lenU < bs.length { lenU } else { bs.length }
+            return run ConstVal.fromStr(Slice.view<u8>(bs, 0, take), ex.ty)
+          }
+        }
+        let mut out = run List<ConstVal>.makeWithCapacity(lenU)
+        if let ConstVal.Aggregate { elements, .. } = &arrVal {
+          let es = List<ConstVal>.asSlice(&elements)
+          let mut i = usize.ZERO
+          while i < lenU && i < es.length {
+            run List<ConstVal>.append(&mut out, run cloneConstVal(&es[i]))
+            i = i + usize.ONE
+          }
+        }
+        return ConstVal.Slice { elements: move out, elemTy: elemTy, isConst: isC, ty: ex.ty }
+      }
+
+      let pv = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pv) {
+        let ps = List<EvalPtr>.asSlice(&state.ptrs)
+        if u32.toUsize(pid) < ps.length {
+          let pRec = run clonePtrRecord(&ps[u32.toUsize(pid)])
+          let mut out = run List<ConstVal>.makeWithCapacity(lenU)
+          let mut i = usize.ZERO
+          while i < lenU {
+            let mut elPtr = run clonePtrRecord(&pRec)
+            elPtr.elemIndexOffset = elPtr.elemIndexOffset + usize.toI64(i)
+            let elem = match move run evalReadPtr(&mut state.*, &elPtr, ctx.types, ex.span) {
+              Option<ConstVal>.Some { value } => move value
+              Option<ConstVal>.None => { return placeholderConstVal() }
+            }
+            run List<ConstVal>.append(&mut out, move elem)
+            i = i + usize.ONE
+          }
+          if Slices.isStrType(ctx.types, ex.ty) {
+            let dummy = ConstVal.Slice { elements: move out, elemTy: elemTy, isConst: true, ty: ex.ty }
+            if let Option<Bytes>.Some { value: bs } = move run readBytesFromConst(&dummy) {
+              return ConstVal.Str { bytes: move bs, ty: ex.ty }
+            }
+            return move dummy
+          }
+          return ConstVal.Slice { elements: move out, elemTy: elemTy, isConst: isC, ty: ex.ty }
+        }
+      }
+      if lenU == usize.ZERO {
+        if Slices.isStrType(ctx.types, ex.ty) {
+          return run ConstVal.fromStr(b"", ex.ty)
+        }
+        return ConstVal.Slice { elements: List<ConstVal>.make(), elemTy: elemTy, isConst: isC, ty: ex.ty }
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"cannot construct slice from runtime pointer in static evaluation", ex.span)
+      return placeholderConstVal()
+    }
+    ExprKind.SliceRange => {
+      let baseVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      let baseLen: u64 = match &baseVal {
+        ConstVal.Str { bytes, .. } => usize.toU64(Bytes.length(&bytes))
+        ConstVal.Slice { elements, .. } => usize.toU64(List<ConstVal>.length(&elements))
+        ConstVal.Aggregate { elements, .. } => usize.toU64(List<ConstVal>.length(&elements))
+        _ => 0
+      }
+      let loU: u64 = if ex.rhs != NO_EXPR {
+        let lv = run evalExpr(&mut state.*, unit, ex.rhs, ctx)
+        if state.failed { return placeholderConstVal() }
+        let li = Option<i64>.unwrapOr(extractIntI64(&lv), 0)
+        if li < 0 {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative slice start index in static evaluation", ex.span)
+          return placeholderConstVal()
+        }
+        i64.wrappingToU64(li)
+      } else {
+        0
+      }
+      let hiU: u64 = if ex.extra != NO_EXPR {
+        let hv = run evalExpr(&mut state.*, unit, ex.extra, ctx)
+        if state.failed { return placeholderConstVal() }
+        let hi = Option<i64>.unwrapOr(extractIntI64(&hv), 0)
+        if hi < 0 {
+          run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"negative slice end index in static evaluation", ex.span)
+          return placeholderConstVal()
+        }
+        i64.wrappingToU64(hi)
+      } else {
+        baseLen
+      }
+      if loU > hiU || hiU > baseLen {
+        run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"slice range out of bounds in static evaluation", ex.span)
+        return placeholderConstVal()
+      }
+      let lo = u64.toUsize(loU)
+      let hi = u64.toUsize(hiU)
+      if Slices.isStrType(ctx.types, ex.ty) {
+        if let ConstVal.Str { bytes, .. } = &baseVal {
+          return run ConstVal.fromStr(Slice.view<u8>(Bytes.asSlice(&bytes), lo, hi - lo), ex.ty)
+        }
+      }
+      let elemTy = Slices.sliceElemType(ctx.types, ex.ty)
+      let isC = Slices.sliceIsConst(ctx.types, ex.ty)
+      let mut out = run List<ConstVal>.makeWithCapacity(hi - lo)
+      match &baseVal {
+        ConstVal.Slice { elements, .. } => {
+          let es = List<ConstVal>.asSlice(&elements)
+          let mut k = lo
+          while k < hi && k < es.length {
+            run List<ConstVal>.append(&mut out, run cloneConstVal(&es[k]))
+            k = k + usize.ONE
+          }
+        }
+        ConstVal.Aggregate { elements, .. } => {
+          let es = List<ConstVal>.asSlice(&elements)
+          let mut k = lo
+          while k < hi && k < es.length {
+            run List<ConstVal>.append(&mut out, run cloneConstVal(&es[k]))
+            k = k + usize.ONE
+          }
+        }
+        ConstVal.Str { bytes, .. } => {
+          let bs = Bytes.asSlice(&bytes)
+          let mut k = lo
+          while k < hi && k < bs.length {
+            run List<ConstVal>.append(&mut out, ConstVal.fromUnsigned(U128.fromU64(u8.toU64(bs[k])), elemTy))
+            k = k + usize.ONE
+          }
+        }
+        _ => {}
+      }
+      return ConstVal.Slice { elements: move out, elemTy: elemTy, isConst: isC, ty: ex.ty }
+    }
+    ExprKind.CompoundLit => {
+      return run evalTypedInit(&mut state.*, unit, ex.lhs, ex.ty, ctx)
+    }
+    ExprKind.Call => {
+      return run evalCall(&mut state.*, unit, ex, ctx)
+    }
+    ExprKind.Match => {
+      return run evalMatch(&mut state.*, unit, ex, ctx)
+    }
+    ExprKind.Try => {
+      return run evalTry(&mut state.*, unit, ex, ctx)
+    }
+    ExprKind.StmtExpr => {
+      return run evalStmtNode(&mut state.*, unit, ex.lhs, !ctx.types.isVoid(ex.ty), ctx)
+    }
+    ExprKind.ComptimeOp => {
+      return run evalComptimeOp(&mut state.*, unit, ex, ctx)
+    }
+    ExprKind.CompileError => {
+      let msgVal = run evalExpr(&mut state.*, unit, ex.lhs, ctx)
+      if state.failed { return placeholderConstVal() }
+      let msgBytes = match move run readBytesFromConst(&msgVal) {
+        Option<Bytes>.Some { value } => move value
+        Option<Bytes>.None => run Bytes.copy(b"compileError invoked in static evaluation")
+      }
+      setEvalError(&mut state.*, DiagCode.StaticEvalError, move msgBytes, ex.span)
+      return placeholderConstVal()
+    }
+    ExprKind.InitVariant => {
+      let iv = unit.getInitVariant(ex.lhs)
+      let pVal = run evalExpr(&mut state.*, unit, iv.outPtrExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      if let Option<u32>.Some { value: pid } = parseCtfePtrId(&pVal) {
+        let ps = List<EvalPtr>.asSlice(&state.ptrs)
+        if u32.toUsize(pid) < ps.length {
+          let ptrCopy = run clonePtrRecord(&ps[u32.toUsize(pid)])
+          let mut freshEnum = run zeroConstVal(ctx.types, iv.enumTy, ctx.target)
+          let tagCv = ConstVal.fromSigned(I128.fromI64(iv.tagValue), ctx.types.intType())
+          drop run writeAtByteOffset(&mut freshEnum, iv.enumTy, 0, move tagCv, ctx.types, ctx.target)
+          drop run evalWritePtr(&mut state.*, &ptrCopy, move freshEnum, ex.span)
+          return ConstVal.fromBool(false, ex.ty)
+        }
+      }
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"Type.initVariant target must be a local pointer in static evaluation", ex.span)
+      return placeholderConstVal()
+    }
+    ExprKind.TypeTableRead => {
+      let ttr = unit.getTypeTableRead(ex.lhs)
+      let keyVal = run evalExpr(&mut state.*, unit, ttr.keyExprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let key = match extractIntI64(&keyVal) {
+        Option<i64>.Some { value } => value
+        Option<i64>.None => -1
+      }
+      let uqT = ctx.types.unbrandValue(ttr.targetTy)
+      let tn = ctx.types.node(uqT)
+      if key >= 0 && tn.kind == TypeKind.Tag {
+        let ku = i64.toUsize(key)
+        let rec = ctx.types.tagRecord(tn.tag)
+        if ttr.kind == TypeTableReadKind.FieldName {
+          let allowPrivate = rec.originModuleId == LOCAL_MODULE || rec.originModuleId == Config.PRELUDE_MODULE_ID
+          let fs = List<FieldSpec>.asSlice(&rec.fields)
+          if ku < fs.length && (allowPrivate || fs[ku].isPublic) {
+            return run ConstVal.fromStr(Bytes.asSlice(&fs[ku].name), ex.ty)
+          }
+        } else if rec.isTaggedEnum {
+          let vs = List<EnumVariantSpec>.asSlice(&rec.variants)
+          if ku < vs.length {
+            return run ConstVal.fromStr(Bytes.asSlice(&vs[ku].name), ex.ty)
+          }
+        } else {
+          let es = List<EnumeratorSpec>.asSlice(&rec.enumerators)
+          if ku < es.length {
+            return run ConstVal.fromStr(Bytes.asSlice(&es[ku].name), ex.ty)
+          }
+        }
+      }
+      return run ConstVal.fromStr(b"", ex.ty)
+    }
+    _ => {
+      run setEvalErrorStr(&mut state.*, DiagCode.StaticEvalError, b"expression kind is not supported in compile-time evaluation", ex.span)
+      return placeholderConstVal()
+    }
+  }
+}
+
+effect fn evalStmtNode(
+  state: &mut EvalState,
+  unit: &TypedUnit,
+  nodeId: u32,
+  yieldResult: bool,
+  ctx: &EvalContext<'_>,
+) -> ConstVal
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if state.failed || nodeId == u32.MAX || state.flow != FlowKind.Normal {
+    return placeholderConstVal()
+  }
+  let nd = unit.getStmtExprNode(nodeId)
+  if !run tickStep(&mut state.*, nd.span) {
+    return placeholderConstVal()
+  }
+
+  match nd.kind {
+    StmtExprNodeKind.Null => {
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.Break => {
+      state.flow = FlowKind.Break
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.Continue => {
+      state.flow = FlowKind.Continue
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.Return => {
+      if nd.exprId != NO_EXPR {
+        let rv = run evalExpr(&mut state.*, unit, nd.exprId, ctx)
+        if state.failed { return placeholderConstVal() }
+        state.retVal = move rv
+      } else {
+        state.retVal = ConstVal.fromBool(false, ctx.types.voidType())
+      }
+      state.flow = FlowKind.Return
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.Expr => {
+      if nd.exprId != NO_EXPR {
+        let v = run evalExpr(&mut state.*, unit, nd.exprId, ctx)
+        if yieldResult && state.flow == FlowKind.Normal && !state.failed {
+          return move v
+        }
+      }
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.LocalDecl => {
+      let initV = run evalTypedInit(&mut state.*, unit, nd.localInitId, nd.localTy, ctx)
+      if state.failed { return placeholderConstVal() }
+      drop run bindLocalSlot(&mut state.*, nd.localDeclId, move initV)
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.Block => {
+      let children = List<u32>.asSlice(&unit.stmtExprChildren)
+      let st = u32.toUsize(nd.childrenStart)
+      let len = u32.toUsize(nd.childrenLen)
+      let mut lastV = placeholderConstVal()
+      let mut i = usize.ZERO
+      while i < len && st + i < children.length && state.flow == FlowKind.Normal && !state.failed {
+        let isLast = yieldResult && (i + usize.ONE == len)
+        let r = run evalStmtNode(&mut state.*, unit, children[st + i], isLast, ctx)
+        if isLast {
+          lastV = move r
+        }
+        i = i + usize.ONE
+      }
+      return move lastV
+    }
+    StmtExprNodeKind.If => {
+      let cVal = run evalExpr(&mut state.*, unit, nd.exprId, ctx)
+      if state.failed { return placeholderConstVal() }
+      let cBool = Option<bool>.unwrapOr(cVal.toBool(), false)
+      if cBool {
+        drop run evalStmtNode(&mut state.*, unit, nd.bodyNode, false, ctx)
+      } else if nd.auxNode != u32.MAX {
+        drop run evalStmtNode(&mut state.*, unit, nd.auxNode, false, ctx)
+      }
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.While => {
+      while state.flow == FlowKind.Normal && !state.failed {
+        let cVal = run evalExpr(&mut state.*, unit, nd.exprId, ctx)
+        if state.failed { return placeholderConstVal() }
+        if !Option<bool>.unwrapOr(cVal.toBool(), false) {
+          break
+        }
+        drop run evalStmtNode(&mut state.*, unit, nd.bodyNode, false, ctx)
+        if state.flow == FlowKind.Break {
+          state.flow = FlowKind.Normal
+          break
+        }
+        if state.flow == FlowKind.Continue {
+          state.flow = FlowKind.Normal
+        }
+      }
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.DoWhile => {
+      while state.flow == FlowKind.Normal && !state.failed {
+        drop run evalStmtNode(&mut state.*, unit, nd.bodyNode, false, ctx)
+        if state.flow == FlowKind.Break {
+          state.flow = FlowKind.Normal
+          break
+        }
+        if state.flow == FlowKind.Continue {
+          state.flow = FlowKind.Normal
+        }
+        if state.flow != FlowKind.Normal || state.failed {
+          break
+        }
+        let cVal = run evalExpr(&mut state.*, unit, nd.exprId, ctx)
+        if state.failed { return placeholderConstVal() }
+        if !Option<bool>.unwrapOr(cVal.toBool(), false) {
+          break
+        }
+      }
+      return placeholderConstVal()
+    }
+    StmtExprNodeKind.For => {
+      if nd.auxNode != u32.MAX {
+        drop run evalStmtNode(&mut state.*, unit, nd.auxNode, false, ctx)
+      } else if nd.expr2Id != NO_EXPR {
+        drop run evalExpr(&mut state.*, unit, nd.expr2Id, ctx)
+      }
+      while state.flow == FlowKind.Normal && !state.failed {
+        if nd.exprId != NO_EXPR {
+          let cVal = run evalExpr(&mut state.*, unit, nd.exprId, ctx)
+          if state.failed { return placeholderConstVal() }
+          if !Option<bool>.unwrapOr(cVal.toBool(), false) {
+            break
+          }
+        }
+        drop run evalStmtNode(&mut state.*, unit, nd.bodyNode, false, ctx)
+        if state.flow == FlowKind.Break {
+          state.flow = FlowKind.Normal
+          break
+        }
+        if state.flow == FlowKind.Continue {
+          state.flow = FlowKind.Normal
+        }
+        if state.flow != FlowKind.Normal || state.failed {
+          break
+        }
+        if nd.expr3Id != NO_EXPR {
+          drop run evalExpr(&mut state.*, unit, nd.expr3Id, ctx)
+        }
+      }
+      return placeholderConstVal()
+    }
+  }
+}
+
+/// Returns `true` if `cv` (or any nested element/field) contains a comptime-only handle,
+/// comptime-only type (`StaticVec`/`StaticStr`), or stack-local CTFE pointer (`V0067`).
+pub fn containsEscapingComptimeValue(cv: &ConstVal, types: &TypeArena, depth: u32) -> bool {
+  if depth > 64 {
+    return true
+  }
+  let ty = cv.typeId()
+  if ty.isValid() && Slices.containsComptimeOnlyType(types, ty, 0) {
+    return true
+  }
+  return match &cv.* {
+    ConstVal.ComptimeHandle { .. } => true
+    ConstVal.Address { addr, .. } => {
+      sameBytes(Bytes.asSlice(&addr.symbolName), CTFE_PTR_SYMBOL)
+        || sameBytes(Bytes.asSlice(&addr.symbolName), CTFE_RO_SYMBOL)
+    }
+    ConstVal.Slice { elements, .. } => {
+      let es = List<ConstVal>.asSlice(&elements)
+      let mut i = usize.ZERO
+      while i < es.length {
+        if containsEscapingComptimeValue(&es[i], types, depth + 1) {
+          return true
+        }
+        i = i + usize.ONE
+      }
+      false
+    }
+    ConstVal.Aggregate { elements, .. } => {
+      let es = List<ConstVal>.asSlice(&elements)
+      let mut i = usize.ZERO
+      while i < es.length {
+        if containsEscapingComptimeValue(&es[i], types, depth + 1) {
+          return true
+        }
+        i = i + usize.ONE
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+effect fn makeInitialState() -> EvalState
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return EvalState {
+    frames: List<EvalFrame>.make(),
+    ptrs: List<EvalPtr>.make(),
+    roSlices: List<ConstVal>.make(),
+    vecs: List<CtfeVec>.make(),
+    strs: List<CtfeStr>.make(),
+    steps: 0,
+    maxSteps: DEFAULT_MAX_STEPS,
+    depth: 0,
+    maxDepth: DEFAULT_MAX_DEPTH,
+    flow: FlowKind.Normal,
+    retVal: placeholderConstVal(),
+    failed: false,
+    errCode: DiagCode.StaticEvalError,
+    errDetail: Bytes.make(),
+    errSpan: Span.empty(),
+  }
+}
+
+/// Evaluates a compiled `const fn` (indexed by `keyDeclId`) at compile time with constant arguments.
+pub effect fn evalConstFnCall(
+  fnDeclId: u32,
+  args: &[ConstVal],
+  callSpan: Span,
+  ctx: &EvalContext<'_>,
+) -> EvalOutcome
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let bodyIdx = match findConstFnBodyIdx(ctx.constFnBodies, fnDeclId) {
+    Option<usize>.Some { value } => value
+    Option<usize>.None => {
+      return EvalOutcome.Error {
+        code: DiagCode.StaticEvalError,
+        detail: run Bytes.copy(b"const fn body not available"),
+        span: callSpan,
+      }
+    }
+  }
+  let mut state = run makeInitialState()
+  let fnBody = &ctx.constFnBodies[bodyIdx]
+  let mut frame = EvalFrame {
+    declIds: List<u32>.make(),
+    slots: List<ConstVal>.make(),
+  }
+  let pIds = List<u32>.asSlice(&fnBody.paramLocalIds)
+  let mut pi = usize.ZERO
+  while pi < pIds.length && pi < args.length {
+    run List<u32>.append(&mut frame.declIds, pIds[pi])
+    run List<ConstVal>.append(&mut frame.slots, run cloneConstVal(&args[pi]))
+    pi = pi + usize.ONE
+  }
+  run List<EvalFrame>.append(&mut state.frames, move frame)
+  drop run evalStmtNode(&mut state, &fnBody.bodyTyped, fnBody.rootStmtId, false, ctx)
+  drop List<EvalFrame>.pop(&mut state.frames)
+  if state.failed {
+    return EvalOutcome.Error {
+      code: state.errCode,
+      detail: move state.errDetail,
+      span: state.errSpan,
+    }
+  }
+  let res = if state.flow == FlowKind.Return {
+    Intrinsic.replace(state.retVal, placeholderConstVal())
+  } else if ctx.types.isVoid(fnBody.retTy) {
+    ConstVal.fromBool(false, fnBody.retTy)
+  } else {
+    run zeroConstVal(ctx.types, fnBody.retTy, ctx.target)
+  }
+  if containsEscapingComptimeValue(&res, ctx.types, 0) {
+    return EvalOutcome.Error {
+      code: DiagCode.ComptimeOnlyTypeEscape,
+      detail: Bytes.make(),
+      span: callSpan,
+    }
+  }
+  return EvalOutcome.Ok { val: move res }
+}
+
+/// Evaluates a checked `static { ... }` statement block (allowing local `StaticVec`/`StaticStr`
+/// internally as long as the final yielded value does not escape).
+pub effect fn evalStaticBlock(
+  unit: &TypedUnit,
+  rootStmtId: u32,
+  expectedRetTy: TypeId,
+  blockSpan: Span,
+  ctx: &EvalContext<'_>,
+) -> EvalOutcome
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut state = run makeInitialState()
+  run List<EvalFrame>.append(&mut state.frames, EvalFrame {
+    declIds: List<u32>.make(),
+    slots: List<ConstVal>.make(),
+  })
+  let yieldLast = expectedRetTy.isValid() && !ctx.types.isVoid(expectedRetTy)
+  let lastVal = run evalStmtNode(&mut state, unit, rootStmtId, yieldLast, ctx)
+  drop List<EvalFrame>.pop(&mut state.frames)
+  if state.failed {
+    return EvalOutcome.Error {
+      code: state.errCode,
+      detail: move state.errDetail,
+      span: state.errSpan,
+    }
+  }
+  let res = if state.flow == FlowKind.Return {
+    Intrinsic.replace(state.retVal, placeholderConstVal())
+  } else if yieldLast {
+    move lastVal
+  } else {
+    ConstVal.fromBool(false, ctx.types.voidType())
+  }
+  if containsEscapingComptimeValue(&res, ctx.types, 0) {
+    return EvalOutcome.Error {
+      code: DiagCode.ComptimeOnlyTypeEscape,
+      detail: Bytes.make(),
+      span: blockSpan,
+    }
+  }
+  return EvalOutcome.Ok { val: move res }
+}
+
+/// Evaluates one checked `TypedExpr` in CTFE (for file-scope `const` initializers and `static assert`).
+pub effect fn evalSingleExpr(
+  unit: &TypedUnit,
+  exprId: u32,
+  ctx: &EvalContext<'_>,
+) -> EvalOutcome
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let sp = if exprId != NO_EXPR { unit.getExpr(exprId).span } else { Span.empty() }
+  let mut state = run makeInitialState()
+  run List<EvalFrame>.append(&mut state.frames, EvalFrame {
+    declIds: List<u32>.make(),
+    slots: List<ConstVal>.make(),
+  })
+  let val = run evalExpr(&mut state, unit, exprId, ctx)
+  drop List<EvalFrame>.pop(&mut state.frames)
+  if state.failed {
+    return EvalOutcome.Error {
+      code: state.errCode,
+      detail: move state.errDetail,
+      span: state.errSpan,
+    }
+  }
+  if state.flow == FlowKind.Return {
+    return EvalOutcome.Error {
+      code: DiagCode.StaticEvalError,
+      detail: run Bytes.copy(b"unexpected return in constant expression"),
+      span: sp,
+    }
+  }
+  if containsEscapingComptimeValue(&val, ctx.types, 0) {
+    return EvalOutcome.Error {
+      code: DiagCode.ComptimeOnlyTypeEscape,
+      detail: Bytes.make(),
+      span: sp,
+    }
+  }
+  return EvalOutcome.Ok { val: move val }
+}
+
+/// Computes a deterministic key hash for memoizing `const fn` calls in `DeclSession.evalCache`.
+pub fn computeFnKeyHash(declId: u32, templateIdx: u32, monoArgTypes: &[TypeId], types: &TypeArena) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-ctfe-fn-v1:")
+  ContentHash.appendWord(&mut s, u32.toU64(declId), 4)
+  ContentHash.appendWord(&mut s, u32.toU64(templateIdx), 4)
+  ContentHash.appendWord(&mut s, usize.toU64(monoArgTypes.length), 4)
+  let mut i = usize.ZERO
+  while i < monoArgTypes.length {
+    let th = Slices.canonicalTypeHash128(monoArgTypes[i], types)
+    ContentHash.appendWord(&mut s, th.high, 8)
+    ContentHash.appendWord(&mut s, th.low, 8)
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move s)
+}
+
+/// Computes a deterministic argument-tuple hash for CTFE call memoization (`DeclSession.evalCache`).
+pub fn computeArgsHash(args: &[ConstVal]) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-ctfe-args-v1:")
+  ContentHash.appendWord(&mut s, usize.toU64(args.length), 4)
+  let mut i = usize.ZERO
+  while i < args.length {
+    let ah = constValDigest(&args[i])
+    ContentHash.appendWord(&mut s, ah.high, 8)
+    ContentHash.appendWord(&mut s, ah.low, 8)
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move s)
+}
