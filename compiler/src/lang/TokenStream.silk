@@ -28,8 +28,10 @@ import c.CharSet as CharSet {
   CharPrefix,
   StringEncodeResult,
 }
+import c.Depfile { DepEntry }
 import c.Embed { EmbedCursor, EmbedPool, EmbedRun }
 import c.Ident as Ident { IdentTable }
+import c.IncludeMemo { UnitTelemetry }
 import lang.Literal as Lit {
   FloatLiteralInfo,
   FloatLiteralResult,
@@ -42,11 +44,13 @@ import lang.Literal as Lit {
   Keyword,
   WideBitIntLiteral,
 }
-import c.Loc as Loc { LineCol, LineDirectiveMark, Loc as SourceLoc }
+import c.Loc as Loc { LineCol, LineDirectiveMark, Loc as SourceLoc, PositionMap, PpDiag }
 import c.MacroTable as MT { ChunkPool, PpToken, TokenChunk }
+import c.Preprocessor { PreprocessedUnit }
 import lang.PragmaState as PS { PragmaDiagKind, PragmaEvent, PragmaState }
 import c.Standard { CStandard, LanguageMode }
 import c.Token as Tok
+import c.Uax31 as Uax31 { UcnContext, UcnResult, Utf8Decode }
 import semantic.ContentHash { ContentHash }
 import semantic.CTarget { CTarget, IntKind }
 import silk.collections.bytes { Bytes }
@@ -59,8 +63,14 @@ import silk.num.u8
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
+import silk.simd.byte_scan as ByteScan
 
-/// Phase 7 C token kind.
+/// `vel` explicit lifetime preprocessing token kind (`'a`, `'cfg`, `'static`), strictly outside
+/// `c/Token.silk`'s `TK_*` range (`0..=60`). `PpToken.textStart..+textLen` stores the exact `'name`
+/// bytes and `PpToken.ident` interns the bare name without leading `'`.
+pub const TK_VEL_LIFETIME: u8 = 61
+
+/// Phase 7 C / `vel` token kind.
 pub enum CTokenKind {
   Eof,
   Keyword,
@@ -72,6 +82,7 @@ pub enum CTokenKind {
   Punct,
   Pragma,
   Invalid,
+  Lifetime,
 }
 
 /// Diagnostic kind produced by `TokenStream` during Phase 6–7 conversion or body skipping.
@@ -107,6 +118,8 @@ pub struct SyntheticStreamFrame {
   pub savedPeekTok: CToken,
   pub savedPendingGt: bool,
   pub savedPendingGtTok: CToken,
+  pub savedPendingAmp: bool,
+  pub savedPendingAmpTok: CToken,
 }
 
 /// Lightweight O(1) speculative lookahead checkpoint for `TokenStream` (used by `c.Parser` for
@@ -124,6 +137,8 @@ pub struct StreamCheckpoint {
   peekTok: CToken,
   pendingGt: bool,
   pendingGtTok: CToken,
+  pendingAmp: bool,
+  pendingAmpTok: CToken,
   bufFrameDepth: usize,
   bufIdx: usize,
   diagsLen: usize,
@@ -139,6 +154,7 @@ impl StreamCheckpoint {
       && a.hasPeek == b.hasPeek
       && a.inEmbed == b.inEmbed
       && a.pendingGt == b.pendingGt
+      && a.pendingAmp == b.pendingAmp
       && a.bufFrameDepth == b.bufFrameDepth
       && a.bufIdx == b.bufIdx
   }
@@ -447,6 +463,9 @@ pub struct TokenStream {
   /// Pending second `>` split from a `>>` (`TK_RSHIFT`) token inside generic argument lists (`S6`).
   pendingGt: bool,
   pendingGtTok: CToken,
+  /// Pending second `&` split from a leading `&&` (`TK_AMP_AMP`) token in `vel` types/borrows (`B1`).
+  pendingAmp: bool,
+  pendingAmpTok: CToken,
   /// Stack of active synthetic token replay frames for monomorphizing generic templates (`S6`).
   bufFrames: List<SyntheticStreamFrame>,
   /// Arena storing encoded string literal bytes, float spellings, and pragma payloads.
@@ -497,6 +516,12 @@ impl TokenStream {
         SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
         LineCol { line: 1, col: 1 },
       ),
+      pendingAmp: false,
+      pendingAmpTok: makeBaseToken(
+        CTokenKind.Eof,
+        SourceLoc { chunkInstance: Loc.NO_INSTANCE, tokenIndex: 0 },
+        LineCol { line: 1, col: 1 },
+      ),
       bufFrames: List<SyntheticStreamFrame>.make(),
       dataArena: Bytes.make(),
       diags: List<StreamDiag>.make(),
@@ -534,6 +559,8 @@ impl TokenStream {
     self.chunkConsumedAny = range.startTokenIndex > 0
     self.inEmbed = false
     self.hasPeek = false
+    self.pendingGt = false
+    self.pendingAmp = false
     return ()
   }
 
@@ -575,10 +602,13 @@ impl TokenStream {
         savedPeekTok: self.peekTok,
         savedPendingGt: self.pendingGt,
         savedPendingGtTok: self.pendingGtTok,
+        savedPendingAmp: self.pendingAmp,
+        savedPendingAmpTok: self.pendingAmpTok,
       },
     )
     self.hasPeek = false
     self.pendingGt = false
+    self.pendingAmp = false
     return ()
   }
 
@@ -594,6 +624,8 @@ impl TokenStream {
       self.peekTok = frame.savedPeekTok
       self.pendingGt = frame.savedPendingGt
       self.pendingGtTok = frame.savedPendingGtTok
+      self.pendingAmp = frame.savedPendingAmp
+      self.pendingAmpTok = frame.savedPendingAmpTok
     }
     return ()
   }
@@ -663,7 +695,7 @@ impl TokenStream {
 
   /// Returns `true` when no semantic tokens remain in the stream.
   pub fn isAtEnd(self: &mut Self, chunkPool: &ChunkPool) -> bool {
-    if self.pendingGt {
+    if self.pendingGt || self.pendingAmp {
       return false
     }
     if self.hasPeek {
@@ -684,7 +716,7 @@ impl TokenStream {
   /// Returns `true` if the stream is cleanly positioned at the start of a non-empty chunk with no
   /// tokens yet consumed from it and no lookahead/embed active (§4.3 chunk-cache attachment point).
   pub fn atChunkStart(self: &mut Self, chunkPool: &ChunkPool) -> bool {
-    if self.hasPeek || self.inEmbed {
+    if self.pendingGt || self.pendingAmp || self.hasPeek || self.inEmbed {
       return false
     }
     TokenStream.skipTrivia(&mut self.*, chunkPool)
@@ -696,6 +728,12 @@ impl TokenStream {
 
   /// Returns the current chunk instance index (`u32.MAX` at EOF).
   pub fn currentChunkInstance(self: &mut Self, chunkPool: &ChunkPool) -> u32 {
+    if self.pendingGt {
+      return self.pendingGtTok.loc.chunkInstance
+    }
+    if self.pendingAmp {
+      return self.pendingAmpTok.loc.chunkInstance
+    }
     if self.hasPeek {
       return self.peekTok.loc.chunkInstance
     }
@@ -711,6 +749,28 @@ impl TokenStream {
 
   /// Returns the shared `ChunkPool` ID of the current chunk (`Option.None` at EOF).
   pub fn currentChunkId(self: &mut Self, chunkPool: &ChunkPool) -> Option<u32> {
+    if self.pendingGt {
+      let inst = self.pendingGtTok.loc.chunkInstance
+      if inst == Loc.NO_INSTANCE {
+        return Option<u32>.none()
+      }
+      let idx = u32.toUsize(inst)
+      if idx >= List<u32>.length(&self.chunkIds) {
+        return Option<u32>.none()
+      }
+      return Option<u32>.some(List<u32>.get(&self.chunkIds, idx))
+    }
+    if self.pendingAmp {
+      let inst = self.pendingAmpTok.loc.chunkInstance
+      if inst == Loc.NO_INSTANCE {
+        return Option<u32>.none()
+      }
+      let idx = u32.toUsize(inst)
+      if idx >= List<u32>.length(&self.chunkIds) {
+        return Option<u32>.none()
+      }
+      return Option<u32>.some(List<u32>.get(&self.chunkIds, idx))
+    }
     if self.hasPeek {
       let inst = self.peekTok.loc.chunkInstance
       if inst == Loc.NO_INSTANCE {
@@ -751,6 +811,8 @@ impl TokenStream {
   /// hit so none of the chunk's tokens are lexed or parsed.
   pub fn skipCurrentChunk(self: &mut Self, chunkPool: &ChunkPool) -> () {
     self.hasPeek = false
+    self.pendingGt = false
+    self.pendingAmp = false
     self.inEmbed = false
     TokenStream.skipTrivia(&mut self.*, chunkPool)
     if self.chunkIdx < List<u32>.length(&self.chunkIds) {
@@ -769,7 +831,7 @@ impl TokenStream {
     chunkPool: &ChunkPool,
     embedPool: &EmbedPool,
   ) -> Option<EmbedRunRef> {
-    if self.hasPeek || self.inEmbed {
+    if self.pendingGt || self.pendingAmp || self.hasPeek || self.inEmbed {
       return Option<EmbedRunRef>.none()
     }
     TokenStream.skipTrivia(&mut self.*, chunkPool)
@@ -799,7 +861,7 @@ impl TokenStream {
 
   /// Consumes the `TK_EMBED_RUN` inspected by `peekEmbedRun` in O(1) without materializing tokens.
   pub fn consumeEmbedRun(self: &mut Self, chunkPool: &ChunkPool) -> bool {
-    if self.hasPeek || self.inEmbed {
+    if self.pendingGt || self.pendingAmp || self.hasPeek || self.inEmbed {
       return false
     }
     TokenStream.skipTrivia(&mut self.*, chunkPool)
@@ -838,6 +900,8 @@ impl TokenStream {
       peekTok: self.peekTok,
       pendingGt: self.pendingGt,
       pendingGtTok: self.pendingGtTok,
+      pendingAmp: self.pendingAmp,
+      pendingAmpTok: self.pendingAmpTok,
       bufFrameDepth: depth,
       bufIdx: bufIdx,
       diagsLen: List<StreamDiag>.length(&self.diags),
@@ -859,6 +923,8 @@ impl TokenStream {
     self.peekTok = cp.peekTok
     self.pendingGt = cp.pendingGt
     self.pendingGtTok = cp.pendingGtTok
+    self.pendingAmp = cp.pendingAmp
+    self.pendingAmpTok = cp.pendingAmpTok
     while List<SyntheticStreamFrame>.length(&self.bufFrames) > cp.bufFrameDepth {
       drop List<SyntheticStreamFrame>.pop(&mut self.bufFrames)
     }
@@ -1327,6 +1393,13 @@ impl TokenStream {
         }
       }
 
+      if raw.kind == TK_VEL_LIFETIME {
+        let mut t = makeBaseToken(CTokenKind.Lifetime, loc, lc)
+        t.ident = raw.ident
+        setTokSpan(&mut t, lc, u32.toUsize(raw.textLen))
+        return t
+      }
+
       if isValidCPhase7Punct(raw.kind) {
         let mut t = makeBaseToken(CTokenKind.Punct, loc, lc)
         t.punct = raw.kind
@@ -1370,6 +1443,9 @@ impl TokenStream {
     if self.pendingGt {
       return self.pendingGtTok
     }
+    if self.pendingAmp {
+      return self.pendingAmpTok
+    }
     if !self.hasPeek {
       let tok = if List<SyntheticStreamFrame>.length(&self.bufFrames) > usize.ZERO {
         TokenStream.readNextSynthetic(&mut self.*)
@@ -1385,7 +1461,7 @@ impl TokenStream {
   /// Non-mutating two-token lookahead checking whether the next two semantic tokens are `[` `[`
   /// (introducing a C23 `[[ ... ]]` attribute specifier sequence, `AT-1`).
   pub fn peekIsDoubleLBracket(self: &Self, chunkPool: &ChunkPool) -> bool {
-    if self.inEmbed {
+    if self.pendingGt || self.pendingAmp || self.inEmbed {
       return false
     }
     let numChunks = List<u32>.length(&self.chunkIds)
@@ -1444,6 +1520,10 @@ impl TokenStream {
       self.pendingGt = false
       return self.pendingGtTok
     }
+    if self.pendingAmp {
+      self.pendingAmp = false
+      return self.pendingAmpTok
+    }
     if self.hasPeek {
       self.hasPeek = false
       return self.peekTok
@@ -1487,6 +1567,41 @@ impl TokenStream {
     return Option<CToken>.none()
   }
 
+  /// Consumes `&` (`TK_AMP`) or splits leading `&&` (`TK_AMP_AMP`) into two `&` tokens (returning
+  /// the first `&` and buffering the second in `pendingAmpTok`) so `&&T`, `&&mut T`, and `&&x`
+  /// parse cleanly in `.vel` mode without breaking C GNU `&&label` (`B1`).
+  pub effect fn splitLeadingAmpAmp(
+    self: &mut Self,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+    target: &CTarget,
+  ) -> Option<CToken>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let t = run TokenStream.peek(&mut self.*, chunkPool, embedPool, idents, target)
+    if t.kind == CTokenKind.Punct && t.punct == Tok.TK_AMP {
+      let c = run TokenStream.next(&mut self.*, chunkPool, embedPool, idents, target)
+      return Option<CToken>.some(c)
+    }
+    if t.kind == CTokenKind.Punct && t.punct == Tok.TK_AMP_AMP {
+      let aa = run TokenStream.next(&mut self.*, chunkPool, embedPool, idents, target)
+      let mut firstAmp = aa
+      firstAmp.punct = Tok.TK_AMP
+      firstAmp.endLine = aa.lineCol.line
+      firstAmp.endCol = aa.lineCol.col + 1
+      let mut secondAmp = aa
+      secondAmp.punct = Tok.TK_AMP
+      secondAmp.lineCol = LineCol { line: aa.lineCol.line, col: aa.lineCol.col + 1 }
+      secondAmp.endLine = aa.lineCol.line
+      secondAmp.endCol = aa.lineCol.col + 2
+      self.pendingAmp = true
+      self.pendingAmpTok = secondAmp
+      return Option<CToken>.some(firstAmp)
+    }
+    return Option<CToken>.none()
+  }
+
   /// Fast iterative brace-matching skip for a function body when the opening `{` has ALREADY been
   /// consumed at `openBraceLoc` (§3.2).
   ///
@@ -1505,6 +1620,8 @@ impl TokenStream {
     let mut outlivingCount: u32 = 0
     let mut lastChunk = openBraceLoc.chunkInstance
     let mut lastTok = openBraceLoc.tokenIndex
+    self.pendingGt = false
+    self.pendingAmp = false
 
     // Check buffered lookahead token first if caller peeked after `{`.
     if self.hasPeek {
@@ -1679,6 +1796,34 @@ impl TokenStream {
   }
 }
 
+fn sameBytesLocal(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
+fn startsWithBytesLocal(a: &[u8], prefix: &[u8]) -> bool {
+  if a.length < prefix.length {
+    return false
+  }
+  let mut i = usize.ZERO
+  while i < prefix.length {
+    if a[i] != prefix[i] {
+      return false
+    }
+    i = i + usize.ONE
+  }
+  return true
+}
+
 fn containsDotDotBytes(s: &[u8]) -> bool {
   let mut i = usize.ZERO
   while i + usize.ONE < s.length {
@@ -1690,12 +1835,1206 @@ fn containsDotDotBytes(s: &[u8]) -> bool {
   return false
 }
 
+fn isVelAsciiDigit(b: u8) -> bool {
+  return b >= 48 && b <= 57
+}
+
+fn isVelHexDigit(b: u8) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
 fn isVelIdentStartByte(b: u8) -> bool {
   return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
 }
 
 fn isVelIdentContByte(b: u8) -> bool {
-  return isVelIdentStartByte(b) || (b >= 48 && b <= 57)
+  return isVelIdentStartByte(b) || isVelAsciiDigit(b)
+}
+
+fn isVelHSpace(b: u8) -> bool {
+  return b == 32 || b == 9 || b == 11 || b == 12
+}
+
+fn velLiteralPrefixLen(src: &[u8], at: usize) -> usize {
+  let n = src.length
+  let b = src[at]
+  if b == 76 && at + usize.ONE < n && (src[at + usize.ONE] == 34 || src[at + usize.ONE] == 39) {
+    return usize.ONE
+  }
+  if b == 117
+    && at + 2 < n
+    && src[at + usize.ONE] == 56
+    && (src[at + 2] == 34 || src[at + 2] == 39) {
+    return 2
+  }
+  if (b == 117 || b == 85)
+    && at + usize.ONE < n
+    && (src[at + usize.ONE] == 34 || src[at + usize.ONE] == 39) {
+    return usize.ONE
+  }
+  return usize.ZERO
+}
+
+fn scanVelQuotedBody(src: &[u8], start: usize, quote: u8) -> usize {
+  let mut at = start
+  while at < src.length {
+    at = ByteScan.scanStringLiteral(src, at, quote)
+    if at >= src.length {
+      break
+    }
+    let b = src[at]
+    if b == quote || b == 10 {
+      break
+    }
+    if b == 92 && at + usize.ONE < src.length && src[at + usize.ONE] != 10 {
+      at = at + 2
+    } else {
+      at = at + usize.ONE
+    }
+  }
+  return at
+}
+
+fn scanVelNumberEnd(src: &[u8], start: usize) -> usize {
+  let mut at = start + usize.ONE
+  while at < src.length {
+    let c = src[at]
+    if (c == 101 || c == 69 || c == 112 || c == 80) && at + usize.ONE < src.length {
+      let s = src[at + usize.ONE]
+      if s == 43 || s == 45 {
+        at = at + 2
+        continue
+      }
+    }
+    if c == 39 && at + usize.ONE < src.length && isVelIdentContByte(src[at + usize.ONE]) {
+      at = at + 2
+      continue
+    }
+    if c == 46 {
+      if at + usize.ONE < src.length && src[at + usize.ONE] == 46 {
+        break
+      }
+      at = at + usize.ONE
+      continue
+    }
+    if isVelIdentContByte(c) {
+      at = at + usize.ONE
+      continue
+    }
+    break
+  }
+  return at
+}
+
+fn matchVelUcnLen(src: &[u8], at: usize) -> usize {
+  if at + 5 >= src.length || src[at] != 92 {
+    return usize.ZERO
+  }
+  let tag = src[at + usize.ONE]
+  let hexCount: usize = if tag == 117 {
+    4
+  } else if tag == 85 {
+    8
+  } else {
+    return usize.ZERO
+  }
+  if at + 2 + hexCount > src.length {
+    return usize.ZERO
+  }
+  let mut k = usize.ZERO
+  while k < hexCount {
+    if !isVelHexDigit(src[at + 2 + k]) {
+      return usize.ZERO
+    }
+    k = k + usize.ONE
+  }
+  return 2 + hexCount
+}
+
+/// Returns `true` iff `id` is an actual ISO C / GCC / Clang / platform predefined macro or
+/// preprocessor operator defined by `c/Predefs.silk` or `c/Preprocessor.silk` — never arbitrary
+/// user identifiers like `_Foo`, `__foo`, `__vel_*`, or `__builtin_*`.
+fn isCPredefinedMacroName(id: &[u8]) -> bool {
+  if id.length < 4 || id[0] != 95 {
+    return false
+  }
+  if id[usize.ONE] != 95 {
+    return sameBytesLocal(id, b"_LP64")
+      || sameBytesLocal(id, b"_WIN32")
+      || sameBytesLocal(id, b"_WIN64")
+      || sameBytesLocal(id, b"_M_X64")
+      || sameBytesLocal(id, b"_M_AMD64")
+      || sameBytesLocal(id, b"_Pragma")
+  }
+  let c2 = id[2]
+  if c2 >= 65 && c2 <= 90 {
+    return sameBytesLocal(id, b"__LINE__")
+      || sameBytesLocal(id, b"__FILE__")
+      || sameBytesLocal(id, b"__FILE_NAME__")
+      || sameBytesLocal(id, b"__BASE_FILE__")
+      || sameBytesLocal(id, b"__INCLUDE_LEVEL__")
+      || sameBytesLocal(id, b"__COUNTER__")
+      || sameBytesLocal(id, b"__DATE__")
+      || sameBytesLocal(id, b"__TIME__")
+      || sameBytesLocal(id, b"__TIMESTAMP__")
+      || startsWithBytesLocal(id, b"__STDC")
+      || startsWithBytesLocal(id, b"__GNUC")
+      || sameBytesLocal(id, b"__BITINT_MAXWIDTH__")
+      || sameBytesLocal(id, b"__CHAR_BIT__")
+      || sameBytesLocal(id, b"__CHAR_UNSIGNED__")
+      || sameBytesLocal(id, b"__SCHAR_MAX__")
+      || sameBytesLocal(id, b"__BOOL_WIDTH__")
+      || sameBytesLocal(id, b"__DECIMAL_DIG__")
+      || startsWithBytesLocal(id, b"__SHRT_")
+      || startsWithBytesLocal(id, b"__INT_")
+      || startsWithBytesLocal(id, b"__INT8_")
+      || startsWithBytesLocal(id, b"__INT16_")
+      || startsWithBytesLocal(id, b"__INT32_")
+      || startsWithBytesLocal(id, b"__INT64_")
+      || startsWithBytesLocal(id, b"__INTPTR_")
+      || startsWithBytesLocal(id, b"__INTMAX_")
+      || startsWithBytesLocal(id, b"__UINT")
+      || startsWithBytesLocal(id, b"__LONG_")
+      || startsWithBytesLocal(id, b"__LLONG_")
+      || startsWithBytesLocal(id, b"__SIZEOF_")
+      || startsWithBytesLocal(id, b"__SIZE_")
+      || startsWithBytesLocal(id, b"__PTRDIFF_")
+      || startsWithBytesLocal(id, b"__SIG_ATOMIC_")
+      || startsWithBytesLocal(id, b"__WCHAR_")
+      || startsWithBytesLocal(id, b"__WINT_")
+      || startsWithBytesLocal(id, b"__FLT_")
+      || startsWithBytesLocal(id, b"__DBL_")
+      || startsWithBytesLocal(id, b"__LDBL_")
+      || startsWithBytesLocal(id, b"__ORDER_")
+      || sameBytesLocal(id, b"__BYTE_ORDER__")
+      || sameBytesLocal(id, b"__LITTLE_ENDIAN__")
+      || sameBytesLocal(id, b"__AARCH64EL__")
+      || startsWithBytesLocal(id, b"__ARM_")
+      || startsWithBytesLocal(id, b"__APPLE")
+      || sameBytesLocal(id, b"__MACH__")
+      || sameBytesLocal(id, b"__LP64__")
+      || sameBytesLocal(id, b"__ILP32__")
+      || sameBytesLocal(id, b"__USER_LABEL_PREFIX__")
+      || startsWithBytesLocal(id, b"__ENVIRONMENT_")
+      || sameBytesLocal(id, b"__PIC__")
+      || sameBytesLocal(id, b"__DYNAMIC__")
+      || sameBytesLocal(id, b"__ELF__")
+      || startsWithBytesLocal(id, b"__ATOMIC_")
+      || startsWithBytesLocal(id, b"__GCC_ATOMIC_")
+  }
+  return startsWithBytesLocal(id, b"__has_")
+    || sameBytesLocal(id, b"__pragma")
+    || sameBytesLocal(id, b"__building_module")
+    || sameBytesLocal(id, b"__is_identifier")
+    || sameBytesLocal(id, b"__aarch64__")
+    || sameBytesLocal(id, b"__arm64__")
+    || sameBytesLocal(id, b"__arm64")
+    || sameBytesLocal(id, b"__x86_64__")
+    || sameBytesLocal(id, b"__x86_64")
+    || sameBytesLocal(id, b"__amd64__")
+    || sameBytesLocal(id, b"__amd64")
+    || sameBytesLocal(id, b"__llvm__")
+    || sameBytesLocal(id, b"__pic__")
+    || sameBytesLocal(id, b"__linux__")
+    || sameBytesLocal(id, b"__gnu_linux__")
+    || sameBytesLocal(id, b"__unix__")
+    || sameBytesLocal(id, b"__wasm__")
+    || sameBytesLocal(id, b"__wasm32__")
+    || sameBytesLocal(id, b"__wasm64__")
+    || sameBytesLocal(id, b"__wasi__")
+}
+
+/// Returns `true` ONLY when `src` contains a `#` preprocessing directive at start-of-line outside
+/// comments/strings/chars OR an actual C predefined macro / preprocessor operator (`__LINE__`,
+/// `__FILE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__`, `__STDC*`, `__COUNTER__`, `_LP64`, etc.).
+/// Ordinary `_Foo`, `__foo`, `__builtin_*`, and `'a` lifetimes return `false` so `.vel` modules
+/// take the single-pass [`lexVelUnit`] fast path (`B1`, `V4`).
+pub fn hasVelPreprocessorDirective(src: &[u8]) -> bool {
+  let n = src.length
+  let mut i = usize.ZERO
+  if n >= 3 && src[0] == 0xef && src[usize.ONE] == 0xbb && src[2] == 0xbf {
+    i = 3
+  }
+  let mut atLineStart = true
+  while i < n {
+    let b = src[i]
+    if isVelHSpace(b) {
+      i = i + usize.ONE
+      while i < n && isVelHSpace(src[i]) {
+        i = i + usize.ONE
+      }
+      continue
+    }
+    if b == 10 || b == 13 {
+      if b == 13 && i + usize.ONE < n && src[i + usize.ONE] == 10 {
+        i = i + 2
+      } else {
+        i = i + usize.ONE
+      }
+      atLineStart = true
+      continue
+    }
+    if b == 47 && i + usize.ONE < n {
+      let next = src[i + usize.ONE]
+      if next == 47 {
+        i = ByteScan.scanLineComment(src, i + 2)
+        while i < n && src[i] != 10 && src[i] != 13 {
+          i = i + usize.ONE
+        }
+        continue
+      }
+      if next == 42 {
+        i = i + 2
+        while i < n {
+          if src[i] == 42 && i + usize.ONE < n && src[i + usize.ONE] == 47 {
+            i = i + 2
+            break
+          }
+          if src[i] == 10 || src[i] == 13 {
+            atLineStart = true
+          }
+          i = i + usize.ONE
+        }
+        continue
+      }
+    }
+    if b == 35 {
+      if atLineStart {
+        return true
+      }
+      atLineStart = false
+      i = i + usize.ONE
+      continue
+    }
+    // Prefixed string / char literals (`L`, `u`, `U`, `u8`).
+    let prefLen = velLiteralPrefixLen(src, i)
+    if prefLen > usize.ZERO {
+      let quote = src[i + prefLen]
+      i = scanVelQuotedBody(src, i + prefLen + usize.ONE, quote)
+      if i < n && src[i] == quote {
+        i = i + usize.ONE
+      }
+      atLineStart = false
+      continue
+    }
+    // Bare string literal `"..."`.
+    if b == 34 {
+      i = scanVelQuotedBody(src, i + usize.ONE, 34)
+      if i < n && src[i] == 34 {
+        i = i + usize.ONE
+      }
+      atLineStart = false
+      continue
+    }
+    // Numeric literal (including C23 `1'000` digit separators, stopping before `..`).
+    if isVelAsciiDigit(b) || (b == 46 && i + usize.ONE < n && isVelAsciiDigit(src[i + usize.ONE])) {
+      i = scanVelNumberEnd(src, i)
+      atLineStart = false
+      continue
+    }
+    // Bare `'`: `'ident` lifetime vs `'...'` char literal (exact §1.1 rule).
+    if b == 39 {
+      if i + usize.ONE < n && isVelIdentStartByte(src[i + usize.ONE]) {
+        let mut end = i + 2
+        while end < n && isVelIdentContByte(src[end]) {
+          end = end + usize.ONE
+        }
+        if end < n && src[end] == 39 {
+          i = end + usize.ONE
+        } else {
+          i = end
+        }
+      } else {
+        i = scanVelQuotedBody(src, i + usize.ONE, 39)
+        if i < n && src[i] == 39 {
+          i = i + usize.ONE
+        }
+      }
+      atLineStart = false
+      continue
+    }
+    // Identifiers: check only actual C predefined macros.
+    if isVelIdentStartByte(b) || b == 36 {
+      let start = i
+      i = ByteScan.scanAsciiIdentDollar(src, i + usize.ONE)
+      if b == 95 && isCPredefinedMacroName(Slice.view<u8>(src, start, i - start)) {
+        return true
+      }
+      atLineStart = false
+      continue
+    }
+    atLineStart = false
+    i = i + usize.ONE
+  }
+  return false
+}
+
+effect fn addVelLexDiag(
+  diags: &mut List<PpDiag>,
+  diagStrings: &mut Bytes,
+  errorCount: &mut u64,
+  code: u16,
+  group: u16,
+  severity: u8,
+  tokenIndex: u32,
+  line: u32,
+  col: u32,
+  message: &[u8],
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if severity == Loc.SEV_ERROR {
+    errorCount.* = errorCount.* + 1
+  }
+  let msgStart = usize.toU32(Bytes.length(&diagStrings.*))
+  run Bytes.append(&mut diagStrings.*, message)
+  run List<PpDiag>.append(
+    &mut diags.*,
+    PpDiag {
+      code: code,
+      warningGroup: group,
+      defaultSeverity: severity,
+      localPragmaOverride: Loc.PRAGMA_NONE,
+      fromSystemHeaderMacro: false,
+      inSystemHeader: false,
+      chunkInstance: 0,
+      tokenIndex: tokenIndex,
+      line: line,
+      col: col,
+      messageStart: msgStart,
+      messageLen: usize.toU32(message.length),
+    },
+  )
+  return ()
+}
+
+/// Single-pass `.vel` tokenizer producing one `TokenChunk` + `PositionMap` entry directly without
+/// invoking `c.Preprocessor` (`B1` §1.1).
+///
+/// Natively handles C23 `1'000` digit separators, prefixed char/string literals (`L`, `u`, `U`,
+/// `u8`), bare `'ident` lifetimes (`TK_VEL_LIFETIME = 61`) vs `'c'` char literals (`TK_CHAR`),
+/// and inline `..` range token splitting into adjacent `TK_DOT` tokens.
+pub effect fn lexVelUnit(
+  filePath: &[u8],
+  src: &[u8],
+  chunkPool: &mut ChunkPool,
+  idents: &mut IdentTable,
+) -> PreprocessedUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let n = src.length
+  let estTokens = n / 5 + 16
+  let mut tokens = run List<PpToken>.makeWithCapacity(estTokens)
+  let mut locs = run List<LineCol>.makeWithCapacity(estTokens)
+  let chunkText = run Bytes.copy(src)
+  let mut diagnostics = List<PpDiag>.make()
+  let mut diagStrings = Bytes.make()
+  let mut errorCount: u64 = 0
+
+  let mut at = usize.ZERO
+  if n >= 3 && src[0] == 0xef && src[usize.ONE] == 0xbb && src[2] == 0xbf {
+    at = 3
+  }
+  let mut curLine: u32 = 1
+  let mut lineStartOffset = at
+  let mut atBol = true
+  let mut hadSpace = false
+  let c23Mode = LanguageMode { standard: CStandard.C23, gnuExtensions: false }
+
+  while at < n {
+    let b = src[at]
+
+    if isVelHSpace(b) {
+      hadSpace = true
+      at = ByteScan.skipHorizontalWhitespace(src, at + usize.ONE)
+      while at < n && isVelHSpace(src[at]) {
+        at = at + usize.ONE
+      }
+      continue
+    }
+
+    if b == 10 || b == 13 {
+      if b == 13 && at + usize.ONE < n && src[at + usize.ONE] == 10 {
+        at = at + 2
+      } else {
+        at = at + usize.ONE
+      }
+      curLine = curLine + 1
+      lineStartOffset = at
+      atBol = true
+      hadSpace = false
+      continue
+    }
+
+    if b == 47 && at + usize.ONE < n {
+      let next = src[at + usize.ONE]
+      if next == 47 {
+        hadSpace = true
+        at = ByteScan.scanLineComment(src, at + 2)
+        while at < n && src[at] != 10 && src[at] != 13 {
+          at = at + usize.ONE
+        }
+        continue
+      }
+      if next == 42 {
+        let cLine = curLine
+        let cCol = usize.toU32(at - lineStartOffset) + 1
+        hadSpace = true
+        at = at + 2
+        let mut closed = false
+        while at < n {
+          if src[at] == 42 && at + usize.ONE < n && src[at + usize.ONE] == 47 {
+            at = at + 2
+            closed = true
+            break
+          }
+          if src[at] == 10 || src[at] == 13 {
+            if src[at] == 13 && at + usize.ONE < n && src[at + usize.ONE] == 10 {
+              at = at + 2
+            } else {
+              at = at + usize.ONE
+            }
+            curLine = curLine + 1
+            lineStartOffset = at
+            continue
+          }
+          at = at + usize.ONE
+        }
+        if !closed {
+          run addVelLexDiag(
+            &mut diagnostics,
+            &mut diagStrings,
+            &mut errorCount,
+            Loc.DIAG_UNTERMINATED_COMMENT,
+            Loc.GRP_NONE,
+            Loc.SEV_ERROR,
+            usize.toU32(List<PpToken>.length(&tokens)),
+            cLine,
+            cCol,
+            b"unterminated /* comment",
+          )
+        }
+        continue
+      }
+    }
+
+    let start = at
+    let lineNo = curLine
+    let colNo = usize.toU32(start - lineStartOffset) + 1
+    let mut flags = Tok.FLAG_NONE
+    if hadSpace {
+      flags = u8.bitOr(flags, Tok.FLAG_SPACE)
+    }
+    if atBol {
+      flags = u8.bitOr(flags, Tok.FLAG_BOL)
+    }
+    atBol = false
+    hadSpace = false
+
+    // 1. Numeric literal (C23 digit separators `1'000`, `0xFF'FF`, `1'000.5'0`; stops before `..`).
+    if isVelAsciiDigit(b) || (b == 46 && at + usize.ONE < n && isVelAsciiDigit(src[at + usize.ONE])) {
+      at = at + usize.ONE
+      while at < n {
+        let c = src[at]
+        if (c == 101 || c == 69 || c == 112 || c == 80) && at + usize.ONE < n {
+          let s = src[at + usize.ONE]
+          if s == 43 || s == 45 {
+            at = at + 2
+            continue
+          }
+        }
+        if c == 39 && at + usize.ONE < n {
+          if isVelIdentContByte(src[at + usize.ONE]) || src[at + usize.ONE] == 36 {
+            at = at + 2
+            continue
+          }
+          if src[at + usize.ONE] == 39 && at + 2 < n && (isVelIdentContByte(src[at + 2]) || src[at + 2] == 36) {
+            run addVelLexDiag(
+              &mut diagnostics,
+              &mut diagStrings,
+              &mut errorCount,
+              Loc.DIAG_INVALID_DIGIT_SEP,
+              Loc.GRP_NONE,
+              Loc.SEV_ERROR,
+              usize.toU32(List<PpToken>.length(&tokens)),
+              lineNo,
+              colNo,
+              b"adjacent digit separators in numeric constant",
+            )
+            at = at + 3
+            continue
+          }
+        }
+        if c == 46 {
+          if at + usize.ONE < n && src[at + usize.ONE] == 46 {
+            break
+          }
+          at = at + usize.ONE
+          continue
+        }
+        if isVelIdentContByte(c) || c == 36 {
+          at = at + usize.ONE
+          continue
+        }
+        let uLen = matchVelUcnLen(src, at)
+        if uLen > usize.ZERO {
+          at = at + uLen
+          continue
+        }
+        break
+      }
+      run List<PpToken>.append(
+        &mut tokens,
+        PpToken {
+          kind: Tok.TK_PP_NUMBER,
+          flags: flags,
+          pad: 0,
+          ident: Ident.NONE,
+          textStart: usize.toU32(start),
+          textLen: usize.toU32(at - start),
+        },
+      )
+      run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+      continue
+    }
+
+    // 2. Prefixed string / char literals (`L".."`, `L'..'`, `u".."`, `u'..'`, `U".."`, `U'..'`, `u8".."`, `u8'..'`)
+    //    and bare string literals (`"..."`).
+    let prefLen = velLiteralPrefixLen(src, at)
+    if prefLen > usize.ZERO || b == 34 {
+      let quote = src[at + prefLen]
+      at = scanVelQuotedBody(src, at + prefLen + usize.ONE, quote)
+      if at < n && src[at] == quote {
+        at = at + usize.ONE
+        if quote == 39 && at == start + prefLen + 2 {
+          run addVelLexDiag(
+            &mut diagnostics,
+            &mut diagStrings,
+            &mut errorCount,
+            Loc.DIAG_EMPTY_CHAR,
+            Loc.GRP_NONE,
+            Loc.SEV_ERROR,
+            usize.toU32(List<PpToken>.length(&tokens)),
+            lineNo,
+            colNo,
+            b"empty character constant",
+          )
+        }
+      } else {
+        let diagCode = if quote == 34 { Loc.DIAG_UNTERMINATED_STRING } else { Loc.DIAG_UNTERMINATED_CHAR }
+        let diagMsg = if quote == 34 {
+          b"missing terminating '\"' character"
+        } else {
+          b"missing terminating ''' character"
+        }
+        run addVelLexDiag(
+          &mut diagnostics,
+          &mut diagStrings,
+          &mut errorCount,
+          diagCode,
+          Loc.GRP_COMMENT,
+          Loc.SEV_WARNING,
+          usize.toU32(List<PpToken>.length(&tokens)),
+          lineNo,
+          colNo,
+          diagMsg,
+        )
+      }
+      let kind = if quote == 34 { Tok.TK_STRING } else { Tok.TK_CHAR }
+      run List<PpToken>.append(
+        &mut tokens,
+        PpToken {
+          kind: kind,
+          flags: flags,
+          pad: 0,
+          ident: Ident.NONE,
+          textStart: usize.toU32(start),
+          textLen: usize.toU32(at - start),
+        },
+      )
+      run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+      continue
+    }
+
+    // 3. Bare `'` at token start: `'ident` lifetime (`TK_VEL_LIFETIME`) vs `'c'` char literal (`TK_CHAR`).
+    if b == 39 {
+      if at + usize.ONE < n && isVelIdentStartByte(src[at + usize.ONE]) {
+        let mut end = at + 2
+        while end < n && isVelIdentContByte(src[end]) {
+          end = end + usize.ONE
+        }
+        if end < n && src[end] == 39 {
+          at = end + usize.ONE
+          run List<PpToken>.append(
+            &mut tokens,
+            PpToken {
+              kind: Tok.TK_CHAR,
+              flags: flags,
+              pad: 0,
+              ident: Ident.NONE,
+              textStart: usize.toU32(start),
+              textLen: usize.toU32(at - start),
+            },
+          )
+          run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+        } else {
+          let nameBytes = Slice.view<u8>(src, start + usize.ONE, end - (start + usize.ONE))
+          let symId = run IdentTable.intern(&mut idents.*, nameBytes)
+          at = end
+          run List<PpToken>.append(
+            &mut tokens,
+            PpToken {
+              kind: TK_VEL_LIFETIME,
+              flags: flags,
+              pad: 0,
+              ident: symId,
+              textStart: usize.toU32(start),
+              textLen: usize.toU32(at - start),
+            },
+          )
+          run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+        }
+        continue
+      }
+      at = scanVelQuotedBody(src, at + usize.ONE, 39)
+      if at < n && src[at] == 39 {
+        at = at + usize.ONE
+        if at == start + 2 {
+          run addVelLexDiag(
+            &mut diagnostics,
+            &mut diagStrings,
+            &mut errorCount,
+            Loc.DIAG_EMPTY_CHAR,
+            Loc.GRP_NONE,
+            Loc.SEV_ERROR,
+            usize.toU32(List<PpToken>.length(&tokens)),
+            lineNo,
+            colNo,
+            b"empty character constant",
+          )
+        }
+      } else {
+        run addVelLexDiag(
+          &mut diagnostics,
+          &mut diagStrings,
+          &mut errorCount,
+          Loc.DIAG_UNTERMINATED_CHAR,
+          Loc.GRP_COMMENT,
+          Loc.SEV_WARNING,
+          usize.toU32(List<PpToken>.length(&tokens)),
+          lineNo,
+          colNo,
+          b"missing terminating ''' character",
+        )
+      }
+      run List<PpToken>.append(
+        &mut tokens,
+        PpToken {
+          kind: Tok.TK_CHAR,
+          flags: flags,
+          pad: 0,
+          ident: Ident.NONE,
+          textStart: usize.toU32(start),
+          textLen: usize.toU32(at - start),
+        },
+      )
+      run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+      continue
+    }
+
+    // 4. Identifiers (ASCII / `$`, UTF-8 UAX #31, or UCN `\uXXXX` / `\UXXXXXXXX`).
+    let startUcn = matchVelUcnLen(src, at)
+    let mut utf8StartNext = usize.ZERO
+    if b >= 128 {
+      if let Utf8Decode.Scalar { codepoint, next } = Uax31.decodeUtf8(src, at) {
+        if Uax31.isCIdentifierStart(codepoint) {
+          utf8StartNext = next
+        }
+      }
+    }
+    if isVelIdentStartByte(b) || b == 36 || utf8StartNext > usize.ZERO || startUcn > usize.ZERO {
+      let mut hasUcn = false
+      if startUcn > usize.ZERO {
+        hasUcn = true
+        if let UcnResult.Error { .. } = Uax31.parseUcn(src, at, UcnContext.IdentifierStart, c23Mode) {
+          run addVelLexDiag(
+            &mut diagnostics,
+            &mut diagStrings,
+            &mut errorCount,
+            Loc.DIAG_INVALID_UCN,
+            Loc.GRP_NONE,
+            Loc.SEV_ERROR,
+            usize.toU32(List<PpToken>.length(&tokens)),
+            lineNo,
+            colNo,
+            b"invalid universal character name in identifier",
+          )
+        }
+        at = at + startUcn
+      } else if utf8StartNext > usize.ZERO {
+        at = ByteScan.scanAsciiIdentDollar(src, utf8StartNext)
+      } else {
+        at = ByteScan.scanAsciiIdentDollar(src, at + usize.ONE)
+      }
+      while at < n {
+        let cb = src[at]
+        if cb < 128 {
+          if isVelIdentContByte(cb) || cb == 36 {
+            at = ByteScan.scanAsciiIdentDollar(src, at + usize.ONE)
+            continue
+          }
+          let uLen = matchVelUcnLen(src, at)
+          if uLen > usize.ZERO {
+            hasUcn = true
+            if let UcnResult.Error { .. } = Uax31.parseUcn(src, at, UcnContext.IdentifierContinue, c23Mode) {
+              run addVelLexDiag(
+                &mut diagnostics,
+                &mut diagStrings,
+                &mut errorCount,
+                Loc.DIAG_INVALID_UCN,
+                Loc.GRP_NONE,
+                Loc.SEV_ERROR,
+                usize.toU32(List<PpToken>.length(&tokens)),
+                lineNo,
+                colNo,
+                b"invalid universal character name in identifier",
+              )
+            }
+            at = at + uLen
+            continue
+          }
+          break
+        }
+        if let Utf8Decode.Scalar { codepoint, next } = Uax31.decodeUtf8(src, at) {
+          if Uax31.isCIdentifierContinue(codepoint) {
+            at = ByteScan.scanAsciiIdentDollar(src, next)
+            continue
+          }
+        }
+        break
+      }
+      let symId = if !hasUcn {
+        run IdentTable.intern(&mut idents.*, Slice.view<u8>(src, start, at - start))
+      } else {
+        let mut canon = Bytes.make()
+        let mut p = start
+        while p < at {
+          let uLen = matchVelUcnLen(src, p)
+          if uLen > usize.ZERO {
+            let ctx = if p == start { UcnContext.IdentifierStart } else { UcnContext.IdentifierContinue }
+            match Uax31.parseUcn(src, p, ctx, c23Mode) {
+              UcnResult.Scalar { codepoint, .. } => {
+                drop run Uax31.encodeUtf8(&mut canon, codepoint)
+              }
+              UcnResult.Error { .. } => {
+                run Bytes.append(&mut canon, Slice.view<u8>(src, p, uLen))
+              }
+            }
+            p = p + uLen
+          } else {
+            let one: [u8; 1] = [src[p]]
+            run Bytes.append(&mut canon, &one)
+            p = p + usize.ONE
+          }
+        }
+        run IdentTable.intern(&mut idents.*, Bytes.asSlice(&canon))
+      }
+      run List<PpToken>.append(
+        &mut tokens,
+        PpToken {
+          kind: Tok.TK_IDENT,
+          flags: flags,
+          pad: 0,
+          ident: symId,
+          textStart: usize.toU32(start),
+          textLen: usize.toU32(at - start),
+        },
+      )
+      run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+      continue
+    }
+
+    // 5. Punctuators (inline `..` range split into two adjacent `TK_DOT` tokens).
+    let rem = n - at
+    if b == 46 {
+      if rem >= 3 && src[at + usize.ONE] == 46 && src[at + 2] == 46 {
+        at = at + 3
+        run List<PpToken>.append(
+          &mut tokens,
+          PpToken {
+            kind: Tok.TK_ELLIPSIS,
+            flags: flags,
+            pad: 0,
+            ident: Ident.NONE,
+            textStart: usize.toU32(start),
+            textLen: 3,
+          },
+        )
+        run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+        continue
+      }
+      if rem >= 2 && src[at + usize.ONE] == 46 {
+        run List<PpToken>.append(
+          &mut tokens,
+          PpToken {
+            kind: Tok.TK_DOT,
+            flags: flags,
+            pad: 0,
+            ident: Ident.NONE,
+            textStart: usize.toU32(start),
+            textLen: 1,
+          },
+        )
+        run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+        run List<PpToken>.append(
+          &mut tokens,
+          PpToken {
+            kind: Tok.TK_DOT,
+            flags: Tok.FLAG_NONE,
+            pad: 0,
+            ident: Ident.NONE,
+            textStart: usize.toU32(start + usize.ONE),
+            textLen: 1,
+          },
+        )
+        run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo + 1 })
+        at = at + 2
+        continue
+      }
+      at = at + usize.ONE
+      run List<PpToken>.append(
+        &mut tokens,
+        PpToken {
+          kind: Tok.TK_DOT,
+          flags: flags,
+          pad: 0,
+          ident: Ident.NONE,
+          textStart: usize.toU32(start),
+          textLen: 1,
+        },
+      )
+      run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+      continue
+    }
+
+    let mut kind = Tok.TK_OTHER
+    if b == 40 {
+      kind = Tok.TK_LPAREN
+      at = at + usize.ONE
+    } else if b == 41 {
+      kind = Tok.TK_RPAREN
+      at = at + usize.ONE
+    } else if b == 91 {
+      kind = Tok.TK_LBRACKET
+      at = at + usize.ONE
+    } else if b == 93 {
+      kind = Tok.TK_RBRACKET
+      at = at + usize.ONE
+    } else if b == 123 {
+      kind = Tok.TK_LBRACE
+      at = at + usize.ONE
+    } else if b == 125 {
+      kind = Tok.TK_RBRACE
+      at = at + usize.ONE
+    } else if b == 45 {
+      if rem >= 2 && src[at + usize.ONE] == 62 {
+        kind = Tok.TK_ARROW
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 45 {
+        kind = Tok.TK_MINUS_MINUS
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_MINUS_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_MINUS
+        at = at + usize.ONE
+      }
+    } else if b == 43 {
+      if rem >= 2 && src[at + usize.ONE] == 43 {
+        kind = Tok.TK_PLUS_PLUS
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_PLUS_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_PLUS
+        at = at + usize.ONE
+      }
+    } else if b == 38 {
+      if rem >= 2 && src[at + usize.ONE] == 38 {
+        kind = Tok.TK_AMP_AMP
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_AMP_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_AMP
+        at = at + usize.ONE
+      }
+    } else if b == 42 {
+      if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_STAR_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_STAR
+        at = at + usize.ONE
+      }
+    } else if b == 126 {
+      kind = Tok.TK_TILDE
+      at = at + usize.ONE
+    } else if b == 33 {
+      if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_BANG_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_BANG
+        at = at + usize.ONE
+      }
+    } else if b == 47 {
+      if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_SLASH_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_SLASH
+        at = at + usize.ONE
+      }
+    } else if b == 37 {
+      if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_PERCENT_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_PERCENT
+        at = at + usize.ONE
+      }
+    } else if b == 60 {
+      if rem >= 3 && src[at + usize.ONE] == 60 && src[at + 2] == 61 {
+        kind = Tok.TK_LSHIFT_EQ
+        at = at + 3
+      } else if rem >= 2 && src[at + usize.ONE] == 60 {
+        kind = Tok.TK_LSHIFT
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_LE
+        at = at + 2
+      } else {
+        kind = Tok.TK_LT
+        at = at + usize.ONE
+      }
+    } else if b == 62 {
+      if rem >= 3 && src[at + usize.ONE] == 62 && src[at + 2] == 61 {
+        kind = Tok.TK_RSHIFT_EQ
+        at = at + 3
+      } else if rem >= 2 && src[at + usize.ONE] == 62 {
+        kind = Tok.TK_RSHIFT
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_GE
+        at = at + 2
+      } else {
+        kind = Tok.TK_GT
+        at = at + usize.ONE
+      }
+    } else if b == 61 {
+      if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_EQ_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_EQ
+        at = at + usize.ONE
+      }
+    } else if b == 94 {
+      if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_CARET_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_CARET
+        at = at + usize.ONE
+      }
+    } else if b == 124 {
+      if rem >= 2 && src[at + usize.ONE] == 124 {
+        kind = Tok.TK_PIPE_PIPE
+        at = at + 2
+      } else if rem >= 2 && src[at + usize.ONE] == 61 {
+        kind = Tok.TK_PIPE_EQ
+        at = at + 2
+      } else {
+        kind = Tok.TK_PIPE
+        at = at + usize.ONE
+      }
+    } else if b == 63 {
+      kind = Tok.TK_QUESTION
+      at = at + usize.ONE
+    } else if b == 58 {
+      if rem >= 2 && src[at + usize.ONE] == 58 {
+        kind = Tok.TK_COLON_COLON
+        at = at + 2
+      } else {
+        kind = Tok.TK_COLON
+        at = at + usize.ONE
+      }
+    } else if b == 59 {
+      kind = Tok.TK_SEMI
+      at = at + usize.ONE
+    } else if b == 44 {
+      kind = Tok.TK_COMMA
+      at = at + usize.ONE
+    } else if b == 35 {
+      if rem >= 2 && src[at + usize.ONE] == 35 {
+        kind = Tok.TK_HASH_HASH
+        at = at + 2
+      } else {
+        kind = Tok.TK_HASH
+        at = at + usize.ONE
+      }
+    } else {
+      kind = Tok.TK_OTHER
+      at = at + usize.ONE
+    }
+
+    run List<PpToken>.append(
+      &mut tokens,
+      PpToken {
+        kind: kind,
+        flags: flags,
+        pad: 0,
+        ident: Ident.NONE,
+        textStart: usize.toU32(start),
+        textLen: usize.toU32(at - start),
+      },
+    )
+    run List<LineCol>.append(&mut locs, LineCol { line: lineNo, col: colNo })
+  }
+
+  let totalTokens = usize.toU64(List<PpToken>.length(&tokens))
+  let chunkId = usize.toU32(List<TokenChunk>.length(&chunkPool.chunks))
+  run List<TokenChunk>.append(
+    &mut chunkPool.chunks,
+    TokenChunk {
+      tokens: move tokens,
+      text: move chunkText,
+      locs: move locs,
+      lineMarks: List<LineDirectiveMark>.make(),
+      lineFileStrings: Bytes.make(),
+    },
+  )
+  let emptyEmbeds = EmbedPool.make()
+  let outHash = computeChunkSpellingDigest(
+    &List<TokenChunk>.asSlice(&chunkPool.chunks)[u32.toUsize(chunkId)],
+    &emptyEmbeds,
+    &idents.*,
+  )
+  let mut unitChunks = run List<u32>.makeWithCapacity(1)
+  run List<u32>.append(&mut unitChunks, chunkId)
+  let mut positionMap = PositionMap.make()
+  drop run PositionMap.addInstance(&mut positionMap, chunkId, 0, filePath, Loc.NO_INSTANCE, 0, false)
+  let mut telemetry = UnitTelemetry.zero()
+  telemetry.filesLexed = 1
+  return PreprocessedUnit {
+    chunks: move unitChunks,
+    totalTokens: totalTokens,
+    outputHash: outHash,
+    errorCount: errorCount,
+    positionMap: move positionMap,
+    diagnostics: move diagnostics,
+    diagStrings: move diagStrings,
+    dependencies: List<DepEntry>.make(),
+    telemetry: telemetry,
+    isTimeDependent: false,
+  }
+}
+
+/// Replaces ONLY the leading `'` of bare `'ident` lifetimes (outside comments, strings,
+/// prefixed char literals, `'...'` char literals, and C23 numeric digit separators) with ASCII
+/// `0x1F` (Unit Separator) so unmodified `c.Preprocessor` can preprocess legacy `#`-directive
+/// `.vel` units while preserving exact byte offsets, lines, and columns (`B1` §1.1).
+pub effect fn maskVelLifetimesForCPreproc(src: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(src)
+  let outMut = Bytes.asMutSlice(&mut out)
+  let n = src.length
+  let mut i = usize.ZERO
+  if n >= 3 && src[0] == 0xef && src[usize.ONE] == 0xbb && src[2] == 0xbf {
+    i = 3
+  }
+  while i < n {
+    let b = src[i]
+    // Skip `//` line comments and `/* ... */` block comments.
+    if b == 47 && i + usize.ONE < n {
+      let next = src[i + usize.ONE]
+      if next == 47 {
+        i = ByteScan.scanLineComment(src, i + 2)
+        while i < n && src[i] != 10 && src[i] != 13 {
+          i = i + usize.ONE
+        }
+        continue
+      }
+      if next == 42 {
+        i = i + 2
+        while i < n {
+          if src[i] == 42 && i + usize.ONE < n && src[i + usize.ONE] == 47 {
+            i = i + 2
+            break
+          }
+          i = i + usize.ONE
+        }
+        continue
+      }
+    }
+    // Skip numbers (including C23 digit separators `1'000`, `0x1'abc`).
+    if isVelAsciiDigit(b) || (b == 46 && i + usize.ONE < n && isVelAsciiDigit(src[i + usize.ONE])) {
+      i = scanVelNumberEnd(src, i)
+      continue
+    }
+    // Skip prefixed string / char literals (`L`, `u`, `U`, `u8`).
+    let prefLen = velLiteralPrefixLen(src, i)
+    if prefLen > usize.ZERO {
+      let quote = src[i + prefLen]
+      i = scanVelQuotedBody(src, i + prefLen + usize.ONE, quote)
+      if i < n && src[i] == quote {
+        i = i + usize.ONE
+      }
+      continue
+    }
+    // Skip bare string literals `"..."`.
+    if b == 34 {
+      i = scanVelQuotedBody(src, i + usize.ONE, 34)
+      if i < n && src[i] == 34 {
+        i = i + usize.ONE
+      }
+      continue
+    }
+    // Bare `'`: mask leading `'` of bare `'ident` lifetime to `0x1F`, leave char literals intact.
+    if b == 39 {
+      if i + usize.ONE < n && isVelIdentStartByte(src[i + usize.ONE]) {
+        let mut end = i + 2
+        while end < n && isVelIdentContByte(src[end]) {
+          end = end + usize.ONE
+        }
+        if end < n && src[end] == 39 {
+          i = end + usize.ONE
+        } else {
+          outMut[i] = 31
+          i = end
+        }
+      } else {
+        i = scanVelQuotedBody(src, i + usize.ONE, 39)
+        if i < n && src[i] == 39 {
+          i = i + usize.ONE
+        }
+      }
+      continue
+    }
+    // Skip ordinary identifiers so suffixes/prefixes are scanned cleanly.
+    if isVelIdentStartByte(b) || b == 36 {
+      i = ByteScan.scanAsciiIdentDollar(src, i + usize.ONE)
+      continue
+    }
+    i = i + usize.ONE
+  }
+  drop outMut
+  return move out
 }
 
 effect fn emitSplitVelPpNumber(
@@ -1787,6 +3126,10 @@ effect fn emitSplitVelPpNumber(
         }
         break
       }
+      if c == 39 && end + usize.ONE < spelling.length && isVelIdentContByte(spelling[end + usize.ONE]) {
+        end = end + 2
+        continue
+      }
       if isVelIdentContByte(c) {
         end = end + usize.ONE
         continue
@@ -1810,7 +3153,27 @@ effect fn emitSplitVelPpNumber(
   return ()
 }
 
-fn velChunkNeedsRangeSplit(chunk: &TokenChunk, idents: &IdentTable) -> bool {
+fn isMaskedLifetimePair(
+  t: PpToken,
+  nt: PpToken,
+  lc0: LineCol,
+  lc1: LineCol,
+  text: &[u8],
+) -> bool {
+  if t.kind != Tok.TK_OTHER || t.textLen != 1 || nt.kind != Tok.TK_IDENT {
+    return false
+  }
+  let ts = u32.toUsize(t.textStart)
+  if ts >= text.length || text[ts] != 31 {
+    return false
+  }
+  if u8.bitAnd(nt.flags, Tok.FLAG_SPACE) != 0 {
+    return false
+  }
+  return lc1.line == lc0.line && (lc1.col == lc0.col + 1 || lc1.col == lc0.col)
+}
+
+fn velChunkNeedsNorm(chunk: &TokenChunk, idents: &IdentTable) -> bool {
   let toks = List<PpToken>.asSlice(&chunk.tokens)
   let locs = List<LineCol>.asSlice(&chunk.locs)
   let text = Bytes.asSlice(&chunk.text)
@@ -1834,15 +3197,22 @@ fn velChunkNeedsRangeSplit(chunk: &TokenChunk, idents: &IdentTable) -> bool {
           }
         }
       }
+    } else if t.kind == Tok.TK_OTHER && ti + usize.ONE < toks.length && ti < locs.length && ti + usize.ONE < locs.length {
+      if isMaskedLifetimePair(t, toks[ti + usize.ONE], locs[ti], locs[ti + usize.ONE], text) {
+        return true
+      }
     }
     ti = ti + usize.ONE
   }
   return false
 }
 
-/// Splits C `TK_PP_NUMBER` tokens containing `..` (e.g. `1..4`, `3..`, `0..n`) and adjacent
-/// `.` + `.N` (`..2`) into separate `vel` range-slice tokens for units in `unitChunks`.
-pub effect fn normalizeVelRangeTokens(
+/// Normalizes preprocessed `vel` token chunks produced by `c.Preprocessor`:
+/// 1. Splits C `TK_PP_NUMBER` tokens containing `..` (e.g. `1..4`, `3..`, `0..n`, `1'000..2'000`)
+///    and adjacent `.` + `.N` (`..2`) into separate `vel` range-slice tokens.
+/// 2. Fuses adjacent `TK_OTHER(0x1F)` + `TK_IDENT` pairs (emitted by [`maskVelLifetimesForCPreproc`])
+///    on the same line into `TK_VEL_LIFETIME` tokens (`'name`, `ident = nt.ident`).
+pub effect fn normalizeVelTokens(
   unitChunks: &mut List<u32>,
   chunkPool: &mut ChunkPool,
   idents: &mut IdentTable,
@@ -1853,16 +3223,17 @@ pub effect fn normalizeVelRangeTokens(
   let mut ci = usize.ZERO
   while ci < numChunks {
     let cid = u32.toUsize(List<u32>.get(&unitChunks.*, ci))
-    let mut needSplit = false
+    let mut needNorm = false
     let mut oldToks = List<PpToken>.make()
     let mut oldLocs = List<LineCol>.make()
+    let mut oldText = Bytes.make()
     let mut newText = Bytes.make()
     let mut newMarks = List<LineDirectiveMark>.make()
     let mut newLineFiles = Bytes.make()
     if cid < List<TokenChunk>.length(&chunkPool.chunks) {
       let chunk = &List<TokenChunk>.asSlice(&chunkPool.chunks)[cid]
-      needSplit = velChunkNeedsRangeSplit(chunk, &idents.*)
-      if needSplit {
+      needNorm = velChunkNeedsNorm(chunk, &idents.*)
+      if needNorm {
         let ts = List<PpToken>.asSlice(&chunk.tokens)
         let ls = List<LineCol>.asSlice(&chunk.locs)
         let ms = List<LineDirectiveMark>.asSlice(&chunk.lineMarks)
@@ -1884,18 +3255,19 @@ pub effect fn normalizeVelRangeTokens(
           run List<LineDirectiveMark>.append(&mut newMarks, ms[i])
           i = i + usize.ONE
         }
+        oldText = run Bytes.copy(Bytes.asSlice(&chunk.text))
         newText = run Bytes.copy(Bytes.asSlice(&chunk.text))
         newLineFiles = run Bytes.copy(Bytes.asSlice(&chunk.lineFileStrings))
       }
     }
-    if !needSplit {
+    if !needNorm {
       ci = ci + usize.ONE
       continue
     }
 
     let tokSlice = List<PpToken>.asSlice(&oldToks)
     let locSlice = List<LineCol>.asSlice(&oldLocs)
-    let textSlice = Bytes.asSlice(&newText)
+    let textSlice = Bytes.asSlice(&oldText)
     let markSlice = List<LineDirectiveMark>.asMutSlice(&mut newMarks)
     let mut newToks = run List<PpToken>.makeWithCapacity(tokSlice.length + 8)
     let mut newLocs = run List<LineCol>.makeWithCapacity(locSlice.length + 8)
@@ -1908,6 +3280,32 @@ pub effect fn normalizeVelRangeTokens(
       }
       let t = tokSlice[ti]
       let lc = if ti < locSlice.length { locSlice[ti] } else { LineCol { line: 1, col: 1 } }
+      if t.kind == Tok.TK_OTHER && ti + usize.ONE < tokSlice.length && ti + usize.ONE < locSlice.length {
+        let nt = tokSlice[ti + usize.ONE]
+        let nlc = locSlice[ti + usize.ONE]
+        if isMaskedLifetimePair(t, nt, lc, nlc, textSlice) {
+          let nameBytes = IdentTable.spelling(&idents.*, nt.ident)
+          let ltStart = usize.toU32(Bytes.length(&newText))
+          let quoteOne: [u8; 1] = [39]
+          run Bytes.append(&mut newText, &quoteOne)
+          run Bytes.append(&mut newText, nameBytes)
+          let ltLen = usize.toU32(usize.ONE + nameBytes.length)
+          run List<PpToken>.append(
+            &mut newToks,
+            PpToken {
+              kind: TK_VEL_LIFETIME,
+              flags: t.flags,
+              pad: 0,
+              ident: nt.ident,
+              textStart: ltStart,
+              textLen: ltLen,
+            },
+          )
+          run List<LineCol>.append(&mut newLocs, lc)
+          ti = ti + 2
+          continue
+        }
+      }
       if t.kind == Tok.TK_PP_NUMBER && u32.toUsize(t.textStart) + u32.toUsize(t.textLen) <= textSlice.length {
         let sp = Slice.view<u8>(textSlice, u32.toUsize(t.textStart), u32.toUsize(t.textLen))
         if containsDotDotBytes(sp) {
@@ -1963,3 +3361,15 @@ pub effect fn normalizeVelRangeTokens(
   }
   return ()
 }
+
+/// Backward-compatible alias for [`normalizeVelTokens`].
+pub effect fn normalizeVelRangeTokens(
+  unitChunks: &mut List<u32>,
+  chunkPool: &mut ChunkPool,
+  idents: &mut IdentTable,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run normalizeVelTokens(&mut unitChunks.*, &mut chunkPool.*, &mut idents.*)
+}
+

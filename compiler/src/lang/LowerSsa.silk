@@ -42,6 +42,7 @@ import lang.Slices as Slices
 import lang.ConstVal { ConstVal }
 import c.Embed { EmbedPool, EmbedRun }
 import c.Ident as Ident { IdentTable }
+import lang.Generics { appendSanitized, encodeCanonicalTypeArg }
 import lang.Layout as Layout { FieldLayout, RecordLayout }
 import lang.LowerData as LD { CDataObject }
 import lang.Parser as P { DeclSession }
@@ -53,14 +54,17 @@ import lang.Stmt {
   LocalDecl,
   NO_LABEL,
   NO_STMT,
+  OverwriteDropEntry,
+  OverwriteDropKind,
   StaticLocalRecord,
   StmtKind,
   SwitchCaseEntry,
   SwitchRecord,
+  TempDropEntry,
   TypedBody,
   TypedStmt,
 }
-import lang.Interfaces { InterfaceRecord }
+import lang.Interfaces { ImplRecord, InterfaceMethodSpec, InterfaceRecord }
 import lang.Type {
   ArrayKind,
   EnumeratorSpec,
@@ -85,6 +89,8 @@ import lang.TypedTree {
   EffectThunkKind,
   EffectThunkRecord,
   FnThunkRecord,
+  HeapClosureAllocRecord,
+  HeapEffectAllocRecord,
   InitItem,
   InitKind,
   LOCAL_MODULE,
@@ -102,6 +108,7 @@ import lang.TypedTree {
   NO_LINK_NAME,
   SC_THREAD_LOCAL,
   Span,
+  StmtExprNode,
   StmtExprNodeKind,
   TraceReadKind,
   TypeTableReadKind,
@@ -110,6 +117,7 @@ import lang.TypedTree {
   UnaryOpKind,
 }
 import semantic.CTarget { CTarget, LongDoubleFormat, VaListShape }
+import semantic.ContentHash { ContentHash }
 import semantic.Target { Id }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
@@ -245,7 +253,8 @@ fn coercedExtent(minSize: u64, pieces: &[Piece], ptrBits: usize) -> u64 {
 
 fn isVolatileType(types: &TypeArena, ty: TypeId) -> bool {
   if !ty.isValid() { return false }
-  let n = types.node(ty)
+  let u = types.unwrapLifetimeApp(ty)
+  let n = types.node(u)
   return n.kind == TypeKind.Qualified && (n.quals.bits & QUAL_VOLATILE) != 0
 }
 
@@ -505,7 +514,7 @@ fn isLocallyDefinedFunc(symIdent: u32, unitDecls: &[TypedDecl]) -> bool {
 /// suitable as a `dst`/`src` argument to `memcpy`/`memset`/`memmove`.
 fn isPointerLikeArg(ex: TypedExpr, types: &TypeArena) -> bool {
   let uq = types.unbrandValue(ex.ty)
-  if types.isPointer(uq) || types.isNullPtrT(uq) || ex.isNullPtrConst {
+  if types.isPointerOrRef(uq) || types.isNullPtrT(uq) || ex.isNullPtrConst {
     return true
   }
   return types.node(uq).kind == TypeKind.Array
@@ -578,7 +587,7 @@ fn isReturnsTwiceTarget(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) 
 fn scalarBitWidth(types: &TypeArena, ty: TypeId, target: &CTarget) -> usize {
   let u = types.unbrandValue(ty)
   let n = types.node(u)
-  if n.kind == TypeKind.Pointer {
+  if n.kind == TypeKind.Pointer || n.kind == TypeKind.Ref {
     return u32.toUsize(target.pointerLayout().size) * 8
   }
   if n.kind == TypeKind.BitInt {
@@ -634,7 +643,7 @@ fn cTypeToSsaKind(types: &TypeArena, ty: TypeId, target: &CTarget) -> Kind {
       }
     }
   }
-  if n.kind == TypeKind.Pointer || n.kind == TypeKind.Function {
+  if n.kind == TypeKind.Pointer || n.kind == TypeKind.Ref || n.kind == TypeKind.Function {
     return Kind.address(ptrBits)
   }
   if n.kind == TypeKind.BitInt {
@@ -838,6 +847,562 @@ effect fn resultWireInfo(types: &TypeArena, wireTy: TypeId, target: &CTarget) ->
   }
 }
 
+/// One live value registered on `SsaLowerer.dropEntries` for deterministic LIFO drop (`#6` §3.3).
+struct DropEntry {
+  addr: u64,
+  ty: TypeId,
+  /// Index into `body.localDecls`, or `NO_DECL` for `stmtExprLocal` / `MatchBinding` / temp / capture env.
+  localId: u32,
+  /// Dynamic drop flag slot address (`none()` for static unconditional drop).
+  /// When `partialMask == 0`: 1-byte `u8` (`0` = dead/moved, `1` = live).
+  /// When `partialMask != 0`: 8-byte `u64` field-liveness bitmask.
+  flagAddr: u64,
+  /// `0` = whole-object drop via `__vel_drop__<ty>`; non-zero = bitmask of struct fields that may drop.
+  partialMask: u64,
+  /// `stmtExprLocalId` (for `StmtExprNodeKind.LocalDecl` / `MatchBinding`), or `NO_DECL`.
+  stmtLocalId: u32,
+}
+
+impl Copy for DropEntry {}
+
+/// Resolved `Allocator.alloc` / `Allocator.free` dispatch metadata for `Closure.alloc` / `Effect.alloc` / `Effect.allocIn`.
+struct AllocatorDispatch {
+  isDyn: bool,
+  valid: bool,
+  allocMethodIdx: u32,
+  freeMethodIdx: u32,
+  allocFnTy: TypeId,
+  freeFnTy: TypeId,
+  allocDirectSym: Bytes,
+  freeDirectSym: Bytes,
+  layoutTy: TypeId,
+  allocRetTy: TypeId,
+}
+
+/// Tracks one heap-allocated node during `Effect.alloc` construction for OOM rollback cleanup.
+struct HeapAllocCleanupItem {
+  slotByteOff: u64,
+  ty: TypeId,
+  size: u64,
+  align: u64,
+}
+
+impl Copy for HeapAllocCleanupItem {}
+
+/// Lowered `(envPtr, runPtr, envSize, envAlign)` pair returned by `lowerHeapEffectNode`.
+struct EffectPair {
+  envPtr: u64,
+  runPtr: u64,
+  envSize: u64,
+  envAlign: u64,
+}
+
+impl Copy for EffectPair {}
+
+effect fn appendDecU64Ssa(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if v == 0 {
+    run Bytes.append(&mut out.*, b"0")
+    return ()
+  }
+  let mut buf: [u8; 24] = [0; 24]
+  let mut n = usize.ZERO
+  let mut rem = v
+  while rem > 0 {
+    buf[n] = u64.toU8(rem % 10) + 48
+    rem = rem / 10
+    n = n + usize.ONE
+  }
+  while n > usize.ZERO {
+    n = n - usize.ONE
+    let ch: [u8; 1] = [buf[n]]
+    run Bytes.append(&mut out.*, &ch)
+  }
+  return ()
+}
+
+effect fn appendHexU64Ssa(out: &mut Bytes, v: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let hex = b"0123456789abcdef"
+  let mut i = usize.ZERO
+  while i < 16 {
+    let shift = usize.toU64((15 - i) * 4)
+    let nib = u64.toUsize(u64.bitAnd(u64.shiftRight(v, shift), 0xF))
+    let one: [u8; 1] = [hex[nib]]
+    run Bytes.append(&mut out.*, &one)
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+/// Computes the canonical deduplicated per-type drop glue symbol `__vel_drop__<canonicalMangled>` (`#6` §3.3).
+pub effect fn mangleDropGlueSymbol(ty: TypeId, types: &TypeArena) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let uq = types.unbrandValue(ty)
+  let mut enc = Bytes.make()
+  run Bytes.append(&mut enc, b"vel-drop-v1:")
+  run encodeCanonicalTypeArg(&mut enc, uq, types, 0)
+  let h = ContentHash.of(Bytes.asSlice(&enc))
+  let mut out = run Bytes.copy(b"__vel_drop__")
+  let n = types.node(uq)
+  if n.kind == TypeKind.Tag {
+    let rec = types.tagRecord(n.tag)
+    if Bytes.length(&rec.identity.tagName) > usize.ZERO {
+      run appendSanitized(&mut out, Bytes.asSlice(&rec.identity.tagName))
+      run Bytes.append(&mut out, b"__")
+    }
+  }
+  run appendHexU64Ssa(&mut out, h.high)
+  return move out
+}
+
+/// Computes the synthetic `dropEnv` thunk symbol for `Closure.alloc` site `allocIdx`.
+pub effect fn mangleHeapClosureDropSymbol(parentSym: &[u8], allocIdx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_hclos_drop__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64Ssa(&mut out, u32.toU64(allocIdx))
+  return move out
+}
+
+/// Computes the synthetic `dropEnv` thunk symbol for `Effect.alloc` site `allocIdx`.
+pub effect fn mangleHeapEffectDropSymbol(parentSym: &[u8], allocIdx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_heff_drop__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64Ssa(&mut out, u32.toU64(allocIdx))
+  return move out
+}
+
+/// Bitmask of all fields `< 64` of struct `ty` whose field type has `hasDrop` (`0` for non-structs).
+fn allDropFieldsMask(types: &TypeArena, ty: TypeId) -> u64 {
+  if !ty.isValid() { return 0 }
+  let uq = types.unbrandValue(ty)
+  let n = types.node(uq)
+  if n.kind != TypeKind.Tag { return 0 }
+  let rec = types.tagRecord(n.tag)
+  if rec.kind != TagKind.Struct || rec.isTaggedEnum { return 0 }
+  let fs = List<FieldSpec>.asSlice(&rec.fields)
+  let mut mask: u64 = 0
+  let mut i = usize.ZERO
+  while i < fs.length && i < 64 {
+    if !fs[i].isBitField && types.hasDrop(fs[i].ty) {
+      mask = u64.bitOr(mask, u64.shiftLeft(1, usize.toU64(i)))
+    }
+    i = i + usize.ONE
+  }
+  return mask
+}
+
+/// Returns `true` if `lam` is a non-mutating `move` closure (all captures by value, none mutated)
+/// whose env fits in one pointer word and has `!hasDrop(envTy)` — packed inline in the `env` word
+/// with zero stack slot (`#6` §2.3).
+effect fn isInlineClosureEnv(
+  lam: &LambdaRecord,
+  types: &TypeArena,
+  target: &CTarget,
+  ptrBytes: u64,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let caps = List<LambdaCapture>.asSlice(&lam.captures)
+  if caps.length == usize.ZERO || !lam.envTy.isValid() {
+    return false
+  }
+  let mut ci = usize.ZERO
+  while ci < caps.length {
+    if !caps[ci].byValue || caps[ci].isMutated {
+      return false
+    }
+    ci = ci + usize.ONE
+  }
+  if types.hasDrop(lam.envTy) {
+    return false
+  }
+  let envLay = run targetSizeAlign(types, lam.envTy, target)
+  return envLay.size <= ptrBytes
+}
+
+/// Returns `true` if lazy effect thunk `th` packs its env inline in the `env` pointer word
+/// (`!hasDrop`, no mutated by-value captures, and `size <= ptrBytes`).
+effect fn isInlineEffectEnv(
+  th: &EffectThunkRecord,
+  types: &TypeArena,
+  target: &CTarget,
+  ptrBytes: u64,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !th.envTy.isValid() || types.hasDrop(th.envTy) {
+    return false
+  }
+  if th.kind == EffectThunkKind.Block {
+    let caps = List<LambdaCapture>.asSlice(&th.captures)
+    let mut ci = usize.ZERO
+    while ci < caps.length {
+      if caps[ci].byValue && caps[ci].isMutated {
+        return false
+      }
+      ci = ci + usize.ONE
+    }
+  }
+  let envLay = run targetSizeAlign(types, th.envTy, target)
+  return envLay.size <= ptrBytes
+}
+
+/// Fast O(small) check for whether `body` has any non-escaping closure/effect env or `stmtExpr`/`match`
+/// local that requires `Drop`, even if `body.dropPlan.hasAnyDrops` was `false`.
+fn bodyHasExtraDrops(body: &TypedBody, types: &TypeArena) -> bool {
+  let lams = List<LambdaRecord>.asSlice(&body.typed.lambdas)
+  let mut i = usize.ZERO
+  while i < lams.length {
+    if lams[i].envTy.isValid() && types.hasDrop(lams[i].envTy) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  let thunks = List<EffectThunkRecord>.asSlice(&body.typed.effectThunks)
+  i = usize.ZERO
+  while i < thunks.length {
+    if thunks[i].envTy.isValid() && types.hasDrop(thunks[i].envTy) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  let combs = List<EffectCombData>.asSlice(&body.typed.effectCombs)
+  i = usize.ZERO
+  while i < combs.length {
+    if combs[i].envTy.isValid() && types.hasDrop(combs[i].envTy) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  let seNodes = List<StmtExprNode>.asSlice(&body.typed.stmtExprNodes)
+  i = usize.ZERO
+  while i < seNodes.length {
+    if seNodes[i].kind == StmtExprNodeKind.LocalDecl && types.hasDrop(seNodes[i].localTy) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  let mbs = List<MatchBinding>.asSlice(&body.typed.matchBindings)
+  i = usize.ZERO
+  while i < mbs.length {
+    if types.hasDrop(mbs[i].ty) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// Returns `true` iff `exprId` is an assignment target passing through a raw `*T` dereference
+/// (NEVER a checked `&mut T` or checked `[]T` slice!). Overwrite-drops MUST NOT fire on raw `*T` (`#9` #3).
+fn isRawPointerDerefExpr(body: &TypedBody, exprId: u32, types: &TypeArena) -> bool {
+  let mut cur = exprId
+  let mut depth: u32 = 0
+  while cur != NO_EXPR && depth < 32 {
+    let ex = body.typed.getExpr(cur)
+    match ex.kind {
+      ExprKind.UnaryOp => {
+        if ex.unaryOp == UnaryOpKind.Deref && ex.lhs != NO_EXPR {
+          let ptrEx = body.typed.getExpr(ex.lhs)
+          if types.isPointer(ptrEx.ty) {
+            return true
+          }
+          return false
+        }
+        if ex.unaryOp == UnaryOpKind.Move && ex.lhs != NO_EXPR {
+          cur = ex.lhs
+          depth = depth + 1
+        } else {
+          return false
+        }
+      }
+      ExprKind.MemberAccess => {
+        if ex.isArrow && ex.lhs != NO_EXPR {
+          let baseEx = body.typed.getExpr(ex.lhs)
+          if types.isPointer(baseEx.ty) {
+            return true
+          }
+          return false
+        }
+        cur = ex.lhs
+        depth = depth + 1
+      }
+      ExprKind.Subscript => {
+        if ex.lhs != NO_EXPR {
+          let baseEx = body.typed.getExpr(ex.lhs)
+          if Slices.isSliceFatPtrType(types, baseEx.ty) {
+            return false
+          }
+          if types.isPointer(baseEx.ty) {
+            return true
+          }
+          if ex.rhs != NO_EXPR && types.isPointer(body.typed.getExpr(ex.rhs).ty) {
+            return true
+          }
+          cur = ex.lhs
+          depth = depth + 1
+        } else {
+          return false
+        }
+      }
+      ExprKind.BrandWrap => {
+        cur = ex.lhs
+        depth = depth + 1
+      }
+      _ => {
+        return false
+      }
+    }
+  }
+  return false
+}
+
+/// Unwraps transparent `UnaryOpKind.Move` / `ExprKind.BrandWrap` wrappers around `exprId`.
+fn unwrapMoveAndBrandExpr(body: &TypedBody, exprId: u32) -> u32 {
+  let mut cur = exprId
+  let mut depth: u32 = 0
+  while cur != NO_EXPR && depth < 16 {
+    let ex = body.typed.getExpr(cur)
+    if (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.Move) || ex.kind == ExprKind.BrandWrap {
+      if ex.lhs == NO_EXPR { break }
+      cur = ex.lhs
+      depth = depth + 1
+    } else {
+      break
+    }
+  }
+  return cur
+}
+
+/// Resolves the field index of a member access expression on `recTy`.
+fn resolveMemberFieldIndex(
+  types: &TypeArena,
+  recTy: TypeId,
+  symIdent: u32,
+  fallbackIdx: u32,
+  idents: &IdentTable,
+) -> u32 {
+  if !recTy.isValid() { return fallbackIdx }
+  let uq = types.unbrandValue(recTy)
+  let n = types.node(uq)
+  if n.kind == TypeKind.Tag {
+    let rec = types.tagRecord(n.tag)
+    if symIdent != Ident.NONE {
+      let sp = IdentTable.spelling(idents, symIdent)
+      let fs = List<FieldSpec>.asSlice(&rec.fields)
+      let mut i = usize.ZERO
+      while i < fs.length {
+        if memberBytesEq(Bytes.asSlice(&fs[i].name), sp) {
+          return usize.toU32(i)
+        }
+        i = i + usize.ONE
+      }
+    }
+  }
+  return fallbackIdx
+}
+
+/// Looks up `OverwriteDropKind` for an assignment expression `exprId` in `body.dropPlan.overwriteDrops`.
+fn findOverwriteDropEntry(body: &TypedBody, exprId: u32) -> OverwriteDropEntry {
+  let entries = List<OverwriteDropEntry>.asSlice(&body.dropPlan.overwriteDrops)
+  let mut i = usize.ZERO
+  while i < entries.length {
+    if entries[i].exprId == exprId {
+      return entries[i]
+    }
+    i = i + usize.ONE
+  }
+  return OverwriteDropEntry { exprId: NO_EXPR, targetPlace: u32.MAX, localId: NO_DECL, kind: OverwriteDropKind.None }
+}
+
+/// Returns `true` if `exprId` is registered as an unconsumed `Drop` temporary in `body.dropPlan.tempDropExprs`.
+fn isPlannedTempDropExpr(body: &TypedBody, exprId: u32) -> bool {
+  let temps = List<TempDropEntry>.asSlice(&body.dropPlan.tempDropExprs)
+  let mut i = usize.ZERO
+  while i < temps.length {
+    if temps[i].exprId == exprId {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
+/// Resolves `alloc` and `free` methods (either dynamic vtable dispatch for `&mut dyn Allocator` /
+/// `*dyn Allocator` or direct `impl Allocator` dispatch for `&mut ArenaAllocator` / `*ArenaAllocator`).
+effect fn resolveAllocatorMethods(
+  allocTy: TypeId,
+  session: &DeclSession,
+  unitDecls: &[TypedDecl],
+  facts: &[LinkFact],
+  idents: &IdentTable,
+  target: &CTarget,
+) -> AllocatorDispatch
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = AllocatorDispatch {
+    isDyn: false,
+    valid: false,
+    allocMethodIdx: u32.MAX,
+    freeMethodIdx: u32.MAX,
+    allocFnTy: TypeId.invalid(),
+    freeFnTy: TypeId.invalid(),
+    allocDirectSym: Bytes.make(),
+    freeDirectSym: Bytes.make(),
+    layoutTy: TypeId.invalid(),
+    allocRetTy: TypeId.invalid(),
+  }
+  if !allocTy.isValid() {
+    return move out
+  }
+  let types = &session.types
+  let uq = types.unbrandValue(allocTy)
+  let uNode = types.node(uq)
+  let ifaces = List<InterfaceRecord>.asSlice(&session.interfaces.interfaces)
+
+  // Case 1: `&mut dyn Allocator` or `*dyn Allocator` fat pointer struct.
+  if uNode.kind == TypeKind.Tag && types.tagRecord(uNode.tag).isDynFatPtr {
+    let rec = types.tagRecord(uNode.tag)
+    if let Option<u32>.Some { value: ifaceIdx } = session.interfaces.findInterfaceByCanonical(
+      Bytes.asSlice(&rec.dynIfaceOwnerModule),
+      Bytes.asSlice(&rec.dynIfaceName),
+    ) {
+      let iface = &ifaces[u32.toUsize(ifaceIdx)]
+      let methods = List<InterfaceMethodSpec>.asSlice(&iface.methods)
+      let vFields = List<FieldSpec>.asSlice(&types.tagRecord(iface.vtableTagId).fields)
+      let mut mi = usize.ZERO
+      while mi < methods.length && mi < vFields.length {
+        let mName = Bytes.asSlice(&methods[mi].name)
+        if sameBytesSsa(mName, b"alloc") {
+          out.allocMethodIdx = usize.toU32(mi)
+          let fpNode = types.node(types.unbrandValue(vFields[mi].ty))
+          let fnTy = if fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref {
+            types.unbrandValue(fpNode.inner)
+          } else {
+            types.unbrandValue(vFields[mi].ty)
+          }
+          out.allocFnTy = fnTy
+          let fNode = types.node(fnTy)
+          if fNode.kind == TypeKind.Function {
+            out.allocRetTy = fNode.inner
+            if List<TypeId>.length(&fNode.params) >= 2 {
+              out.layoutTy = List<TypeId>.get(&fNode.params, usize.ONE)
+            }
+          }
+        } else if sameBytesSsa(mName, b"free") {
+          out.freeMethodIdx = usize.toU32(mi)
+          let fpNode = types.node(types.unbrandValue(vFields[mi].ty))
+          out.freeFnTy = if fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref {
+            types.unbrandValue(fpNode.inner)
+          } else {
+            types.unbrandValue(vFields[mi].ty)
+          }
+        }
+        mi = mi + usize.ONE
+      }
+      out.isDyn = true
+      out.valid = out.allocMethodIdx != u32.MAX && out.allocFnTy.isValid() && out.layoutTy.isValid()
+      return move out
+    }
+  }
+
+  // Case 2: Concrete allocator reference/pointer (`&mut ArenaAllocator<'a>`, `*ArenaAllocator`, etc.).
+  let concreteTy = if uNode.kind == TypeKind.Ref || uNode.kind == TypeKind.Pointer {
+    types.unbrandValue(uNode.inner)
+  } else {
+    uq
+  }
+  let impls = List<ImplRecord>.asSlice(&session.interfaces.impls)
+  let mut ii = usize.ZERO
+  while ii < impls.length {
+    let imp = &impls[ii]
+    if sameBytesSsa(Bytes.asSlice(&imp.ifaceName), b"Allocator")
+      && types.unbrandValue(imp.targetTy).equals(concreteTy) {
+      if let Option<u32>.Some { value: ifaceIdx } = session.interfaces.findInterfaceByCanonical(
+        Bytes.asSlice(&imp.ifaceOwnerModule),
+        Bytes.asSlice(&imp.ifaceName),
+      ) {
+        let iface = &ifaces[u32.toUsize(ifaceIdx)]
+        let methods = List<InterfaceMethodSpec>.asSlice(&iface.methods)
+        let vFields = List<FieldSpec>.asSlice(&types.tagRecord(iface.vtableTagId).fields)
+        let mSyms = List<Bytes>.asSlice(&imp.methodLinkSymbols)
+        let mDecls = List<u32>.asSlice(&imp.methodDeclIds)
+        let mut mi = usize.ZERO
+        while mi < methods.length && mi < vFields.length {
+          let mName = Bytes.asSlice(&methods[mi].name)
+          if sameBytesSsa(mName, b"alloc") {
+            out.allocMethodIdx = usize.toU32(mi)
+            let fpNode = types.node(types.unbrandValue(vFields[mi].ty))
+            let vFnTy = if fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref {
+              types.unbrandValue(fpNode.inner)
+            } else {
+              types.unbrandValue(vFields[mi].ty)
+            }
+            let mut fnTy = vFnTy
+            if mi < mDecls.length && mDecls[mi] != NO_DECL && u32.toUsize(mDecls[mi]) < unitDecls.length {
+              let dTy = types.unbrandValue(unitDecls[u32.toUsize(mDecls[mi])].ty)
+              if types.node(dTy).kind == TypeKind.Function { fnTy = dTy }
+            }
+            out.allocFnTy = fnTy
+            let fNode = types.node(fnTy)
+            if fNode.kind == TypeKind.Function {
+              out.allocRetTy = fNode.inner
+              if List<TypeId>.length(&fNode.params) >= 2 {
+                out.layoutTy = List<TypeId>.get(&fNode.params, usize.ONE)
+              }
+            }
+            if mi < mSyms.length && Bytes.length(&mSyms[mi]) > usize.ZERO {
+              out.allocDirectSym = run Bytes.copy(Bytes.asSlice(&mSyms[mi]))
+            } else if mi < mDecls.length && mDecls[mi] != NO_DECL {
+              let did = mDecls[mi]
+              let dName = if u32.toUsize(did) < unitDecls.length { unitDecls[u32.toUsize(did)].name } else { Ident.NONE }
+              out.allocDirectSym = run resolveDeclLinkSymbol(did, dName, unitDecls, facts, session, idents, target)
+            }
+          } else if sameBytesSsa(mName, b"free") {
+            out.freeMethodIdx = usize.toU32(mi)
+            let fpNode = types.node(types.unbrandValue(vFields[mi].ty))
+            let vFnTy = if fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref {
+              types.unbrandValue(fpNode.inner)
+            } else {
+              types.unbrandValue(vFields[mi].ty)
+            }
+            let mut fnTy = vFnTy
+            if mi < mDecls.length && mDecls[mi] != NO_DECL && u32.toUsize(mDecls[mi]) < unitDecls.length {
+              let dTy = types.unbrandValue(unitDecls[u32.toUsize(mDecls[mi])].ty)
+              if types.node(dTy).kind == TypeKind.Function { fnTy = dTy }
+            }
+            out.freeFnTy = fnTy
+            if mi < mSyms.length && Bytes.length(&mSyms[mi]) > usize.ZERO {
+              out.freeDirectSym = run Bytes.copy(Bytes.asSlice(&mSyms[mi]))
+            } else if mi < mDecls.length && mDecls[mi] != NO_DECL {
+              let did = mDecls[mi]
+              let dName = if u32.toUsize(did) < unitDecls.length { unitDecls[u32.toUsize(did)].name } else { Ident.NONE }
+              out.freeDirectSym = run resolveDeclLinkSymbol(did, dName, unitDecls, facts, session, idents, target)
+            }
+          }
+          mi = mi + usize.ONE
+        }
+        out.isDyn = false
+        out.valid = out.allocMethodIdx != u32.MAX && out.allocFnTy.isValid() && out.layoutTy.isValid()
+          && Bytes.length(&out.allocDirectSym) > usize.ZERO
+        return move out
+      }
+    }
+    ii = ii + usize.ONE
+  }
+  return move out
+}
+
 struct SsaLowerer {
   f: SsaFunction,
   localAddrs: List<u64>,
@@ -896,6 +1461,25 @@ struct SsaLowerer {
   /// Physical `Result<T|u8, E>` return type when `return`/tail values must be wrapped into `Ok(..)`
   /// (fallible `effect fn` / effect block), else `TypeId.invalid()` (`S10`).
   effectWireTy: TypeId,
+  /// O(1) fast-path guard for `DropPlan` lowering (`false` => zero drop SSA overhead, `#6` §3.3).
+  hasActiveDrops: bool,
+  /// `true` iff `body.dropPlan.overwriteDrops` is non-empty.
+  hasOverwriteDrops: bool,
+  /// `true` iff `body.dropPlan.tempDropExprs` is non-empty.
+  hasTempDrops: bool,
+  /// Dynamic drop flag slot address per `body.localDecls` index (`none()` if static or no drop).
+  localDropFlags: List<u64>,
+  /// Partial-field drop mask per `body.localDecls` index (`0` = whole-object drop).
+  localPartialMasks: List<u64>,
+  /// Active lexical-scope drop entries in declaration order (unwound LIFO).
+  dropEntries: List<DropEntry>,
+  /// Start index into `dropEntries` for each nested lexical drop scope.
+  dropScopeStarts: List<usize>,
+  /// Saved `dropScopeStarts.length` at each loop/switch entry (parallel to `breakTargets`/`continueTargets`).
+  breakDropDepths: List<usize>,
+  continueDropDepths: List<usize>,
+  /// Statement-level unconsumed `Drop` temporaries dropped LIFO at full-statement end.
+  tempDrops: List<DropEntry>,
 }
 
 /// Which way a branch on C condition `exprId` usually goes, from `__builtin_expect(x, c)` under
@@ -1167,6 +1751,586 @@ impl SsaLowerer {
     ! OutOfMemoryError
     ? &mut Allocator {
     return run targetSizeAlign(types, ty, &self.target)
+  }
+
+  /// Calls the deduplicated per-type drop glue `__vel_drop__<T>(addr)` if `types.hasDrop(ty)`.
+  effect fn emitCallDropGlue(self: &mut Self, addr: u64, ty: TypeId, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if addr == none() || !ty.isValid() || !types.hasDrop(ty) || !self.f.isOpen() {
+      return ()
+    }
+    let sym = run mangleDropGlueSymbol(ty, types)
+    let args = [addr]
+    drop run SsaLowerer.emitSimpleCCall(&mut self.*, Bytes.asSlice(&sym), &args, Kind.unit())
+    return ()
+  }
+
+  /// Emits drop code for one `DropEntry` (handling whole-object static drop, 1-byte `u8` dynamic
+  /// drop flag, and partial-field `u64` mask drops on non-`impl Drop` structs, `#6` §3.3).
+  effect fn emitDropEntry(self: &mut Self, entry: DropEntry, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if entry.addr == none() || !entry.ty.isValid() || !types.hasDrop(entry.ty) || !self.f.isOpen() {
+      return ()
+    }
+    if entry.partialMask != 0 {
+      let uq = types.unbrandValue(entry.ty)
+      let n = types.node(uq)
+      if n.kind == TypeKind.Tag {
+        let rec = types.tagRecord(n.tag)
+        if rec.kind == TagKind.Struct && !rec.isTaggedEnum {
+          if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(types, n.tag, &self.target) {
+            let fields = List<FieldSpec>.asSlice(&rec.fields)
+            let flays = List<FieldLayout>.asSlice(&rlay.fields)
+            let mut fi = usize.ZERO
+            while fi < fields.length && fi < flays.length && fi < 64 {
+              let bit = u64.shiftLeft(1, usize.toU64(fi))
+              if u64.bitAnd(entry.partialMask, bit) != 0 && !flays[fi].isBitField && types.hasDrop(fields[fi].ty) {
+                let fAddr = if flays[fi].byteOffset == 0 {
+                  entry.addr
+                } else {
+                  run self.f.offset(entry.addr, flays[fi].byteOffset)
+                }
+                if entry.flagAddr != none() {
+                  let curMask = run self.f.load(Kind.integer(64), entry.flagAddr, 0, 8)
+                  let bitC = run self.f.integer(64, bit)
+                  let masked = run self.f.binary(Binary.And, curMask, bitC)
+                  let z64 = run self.f.integer(64, 0)
+                  let isLive = run self.f.compare(Predicate.Ne, masked, z64)
+                  let doBlk = run self.f.newBlock()
+                  let skipBlk = run self.f.newBlock()
+                  run self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue)
+                  self.f.startBlock(doBlk)
+                  run SsaLowerer.emitCallDropGlue(&mut self.*, fAddr, fields[fi].ty, types)
+                  run self.f.jump(skipBlk)
+                  self.f.startBlock(skipBlk)
+                } else {
+                  run SsaLowerer.emitCallDropGlue(&mut self.*, fAddr, fields[fi].ty, types)
+                }
+              }
+              fi = fi + usize.ONE
+            }
+          }
+          if entry.flagAddr != none() {
+            let z64 = run self.f.integer(64, 0)
+            run self.f.store(z64, entry.flagAddr, 0, 8)
+          }
+          return ()
+        }
+      }
+    }
+    if entry.flagAddr != none() {
+      let flag = run self.f.load(Kind.integer(8), entry.flagAddr, 0, usize.ONE)
+      let z8 = run self.f.integer(8, 0)
+      let isLive = run self.f.compare(Predicate.Ne, flag, z8)
+      let doBlk = run self.f.newBlock()
+      let skipBlk = run self.f.newBlock()
+      run self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue)
+      self.f.startBlock(doBlk)
+      run self.f.store(z8, entry.flagAddr, 0, usize.ONE)
+      run SsaLowerer.emitCallDropGlue(&mut self.*, entry.addr, entry.ty, types)
+      run self.f.jump(skipBlk)
+      self.f.startBlock(skipBlk)
+      return ()
+    }
+    run SsaLowerer.emitCallDropGlue(&mut self.*, entry.addr, entry.ty, types)
+    return ()
+  }
+
+  /// Pushes a new lexical drop scope marker onto `dropScopeStarts`.
+  effect fn pushDropScope(self: &mut Self) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops {
+      return ()
+    }
+    let mark = List<DropEntry>.length(&self.dropEntries)
+    run List<usize>.append(&mut self.dropScopeStarts, mark)
+    return ()
+  }
+
+  /// Pops the innermost lexical drop scope, emitting LIFO drops if the current SSA block is open.
+  effect fn popDropScope(self: &mut Self, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || List<usize>.length(&self.dropScopeStarts) == usize.ZERO {
+      return ()
+    }
+    let scopeStart = match List<usize>.pop(&mut self.dropScopeStarts) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => usize.ZERO
+    }
+    if self.f.isOpen() {
+      let mut i = List<DropEntry>.length(&self.dropEntries)
+      while i > scopeStart {
+        i = i - usize.ONE
+        let ent = List<DropEntry>.get(&self.dropEntries, i)
+        run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+      }
+    }
+    while List<DropEntry>.length(&self.dropEntries) > scopeStart {
+      drop List<DropEntry>.pop(&mut self.dropEntries)
+    }
+    return ()
+  }
+
+  /// Unwinds live drop scopes from top down to `targetDepth` (LIFO) WITHOUT mutating scope stacks
+  /// (used by `break`, `continue`, `return`, `try`, `fail`, `run` early exits).
+  effect fn emitUnwindDropsToDepth(self: &mut Self, targetDepth: usize, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() {
+      return ()
+    }
+    let scopeCount = List<usize>.length(&self.dropScopeStarts)
+    let stopIdx = if targetDepth == usize.ZERO {
+      usize.ZERO
+    } else if targetDepth < scopeCount {
+      List<usize>.get(&self.dropScopeStarts, targetDepth)
+    } else {
+      List<DropEntry>.length(&self.dropEntries)
+    }
+    let mut i = List<DropEntry>.length(&self.dropEntries)
+    while i > stopIdx {
+      i = i - usize.ONE
+      let ent = List<DropEntry>.get(&self.dropEntries, i)
+      run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+    }
+    return ()
+  }
+
+  /// Drops statement-level unconsumed `Drop` temporaries accumulated since `tempStart` (LIFO) and pops them.
+  effect fn emitTempDropsSince(self: &mut Self, tempStart: usize, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops {
+      return ()
+    }
+    let curLen = List<DropEntry>.length(&self.tempDrops)
+    if curLen <= tempStart {
+      return ()
+    }
+    if self.f.isOpen() {
+      let mut i = curLen
+      while i > tempStart {
+        i = i - usize.ONE
+        let ent = List<DropEntry>.get(&self.tempDrops, i)
+        run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+      }
+    }
+    while List<DropEntry>.length(&self.tempDrops) > tempStart {
+      drop List<DropEntry>.pop(&mut self.tempDrops)
+    }
+    return ()
+  }
+
+  /// Drops all currently active temporaries (LIFO) without mutating `tempDrops` (for early-exit paths).
+  effect fn emitActiveTempDropsNoPop(self: &mut Self, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() {
+      return ()
+    }
+    let mut i = List<DropEntry>.length(&self.tempDrops)
+    while i > usize.ZERO {
+      i = i - usize.ONE
+      let ent = List<DropEntry>.get(&self.tempDrops, i)
+      run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+    }
+    return ()
+  }
+
+  /// Marks `body.localDecls[lid]` live in its dynamic drop flag (1-byte `u8` or `u64` field mask).
+  effect fn setLocalDropFlagLive(self: &mut Self, lid: usize, ty: TypeId, types: &TypeArena) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() || lid >= List<u64>.length(&self.localDropFlags) {
+      return ()
+    }
+    let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+    if flagAddr == none() {
+      return ()
+    }
+    let pMask = if lid < List<u64>.length(&self.localPartialMasks) {
+      List<u64>.get(&self.localPartialMasks, lid)
+    } else {
+      0
+    }
+    if pMask != 0 {
+      let fullMask = allDropFieldsMask(types, ty)
+      let v = run self.f.integer(64, fullMask)
+      run self.f.store(v, flagAddr, 0, 8)
+    } else {
+      let one8 = run self.f.integer(8, 1)
+      run self.f.store(one8, flagAddr, 0, usize.ONE)
+    }
+    return ()
+  }
+
+  /// Clears `body.localDecls[lid]`'s dynamic drop flag to `0`.
+  effect fn clearLocalDropFlag(self: &mut Self, lid: usize) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() || lid >= List<u64>.length(&self.localDropFlags) {
+      return ()
+    }
+    let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+    if flagAddr == none() {
+      return ()
+    }
+    let pMask = if lid < List<u64>.length(&self.localPartialMasks) {
+      List<u64>.get(&self.localPartialMasks, lid)
+    } else {
+      0
+    }
+    if pMask != 0 {
+      let z64 = run self.f.integer(64, 0)
+      run self.f.store(z64, flagAddr, 0, 8)
+    } else {
+      let z8 = run self.f.integer(8, 0)
+      run self.f.store(z8, flagAddr, 0, usize.ONE)
+    }
+    return ()
+  }
+
+  /// Updates the dynamic `u8` drop flag of a `stmtExprLocal` or `MatchBinding` local in `dropEntries`.
+  effect fn setStmtLocalDropFlag(self: &mut Self, stmtDeclId: u32, live: bool) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() || stmtDeclId == NO_DECL {
+      return ()
+    }
+    let mut i = List<DropEntry>.length(&self.dropEntries)
+    while i > usize.ZERO {
+      i = i - usize.ONE
+      let ent = List<DropEntry>.get(&self.dropEntries, i)
+      if ent.stmtLocalId == stmtDeclId && ent.flagAddr != none() {
+        let v = run self.f.integer(8, if live { 1 } else { 0 })
+        run self.f.store(v, ent.flagAddr, 0, usize.ONE)
+        return ()
+      }
+    }
+    return ()
+  }
+
+  /// Clears the dynamic drop flag (or single field bit for partial-move structs) when a non-`Copy`
+  /// local or struct field is moved (`#6` §3.3).
+  effect fn clearDropFlagOnMoveExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() || exprId == NO_EXPR {
+      return ()
+    }
+    let innerId = unwrapMoveAndBrandExpr(body, exprId)
+    if innerId == NO_EXPR {
+      return ()
+    }
+    let ex = body.typed.getExpr(innerId)
+    if ex.kind == ExprKind.DeclRef && ex.declScopeDepth > 0 && ex.declId != NO_DECL {
+      if !types.isCopy(ex.ty) {
+        if u32.bitAnd(ex.declId, 0x80000000) != 0 || SsaLowerer.inClosureScope(&self.*) {
+          run SsaLowerer.setStmtLocalDropFlag(&mut self.*, ex.declId, false)
+        } else {
+          run SsaLowerer.clearLocalDropFlag(&mut self.*, u32.toUsize(ex.declId))
+        }
+      }
+      return ()
+    }
+    if ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR && !types.isCopy(ex.ty) {
+      let baseId = unwrapMoveAndBrandExpr(body, ex.lhs)
+      if baseId != NO_EXPR {
+        let baseEx = body.typed.getExpr(baseId)
+        if baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
+          && u32.bitAnd(baseEx.declId, 0x80000000) == 0 && !SsaLowerer.inClosureScope(&self.*) {
+          let lid = u32.toUsize(baseEx.declId)
+          if lid < List<u64>.length(&self.localDropFlags) && lid < List<u64>.length(&self.localPartialMasks) {
+            let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+            let pMask = List<u64>.get(&self.localPartialMasks, lid)
+            if flagAddr != none() && pMask != 0 {
+              let fi = resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents)
+              if fi < 64 {
+                let cur = run self.f.load(Kind.integer(64), flagAddr, 0, 8)
+                let clearC = run self.f.integer(64, u64.bitNot(u64.shiftLeft(1, u32.toU64(fi))))
+                let next = run self.f.binary(Binary.And, cur, clearC)
+                run self.f.store(next, flagAddr, 0, 8)
+              }
+            }
+          }
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Sets the dynamic drop flag (or single field bit for partial-move structs) to live when an
+  /// assignment initializes or re-initializes a local or struct field.
+  effect fn setDropFlagOnAssignLhs(
+    self: &mut Self,
+    lhsExprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasActiveDrops || !self.f.isOpen() || lhsExprId == NO_EXPR {
+      return ()
+    }
+    let innerId = unwrapMoveAndBrandExpr(body, lhsExprId)
+    if innerId == NO_EXPR {
+      return ()
+    }
+    let ex = body.typed.getExpr(innerId)
+    if ex.kind == ExprKind.DeclRef && ex.declScopeDepth > 0 && ex.declId != NO_DECL {
+      if u32.bitAnd(ex.declId, 0x80000000) != 0 || SsaLowerer.inClosureScope(&self.*) {
+        run SsaLowerer.setStmtLocalDropFlag(&mut self.*, ex.declId, true)
+      } else {
+        run SsaLowerer.setLocalDropFlagLive(&mut self.*, u32.toUsize(ex.declId), ex.ty, types)
+      }
+      return ()
+    }
+    if ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR {
+      let baseId = unwrapMoveAndBrandExpr(body, ex.lhs)
+      if baseId != NO_EXPR {
+        let baseEx = body.typed.getExpr(baseId)
+        if baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
+          && u32.bitAnd(baseEx.declId, 0x80000000) == 0 && !SsaLowerer.inClosureScope(&self.*) {
+          let lid = u32.toUsize(baseEx.declId)
+          if lid < List<u64>.length(&self.localDropFlags) && lid < List<u64>.length(&self.localPartialMasks) {
+            let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+            let pMask = List<u64>.get(&self.localPartialMasks, lid)
+            if flagAddr != none() && pMask != 0 {
+              let fi = resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents)
+              if fi < 64 {
+                let cur = run self.f.load(Kind.integer(64), flagAddr, 0, 8)
+                let setC = run self.f.integer(64, u64.shiftLeft(1, u32.toU64(fi)))
+                let next = run self.f.binary(Binary.Or, cur, setC)
+                run self.f.store(next, flagAddr, 0, 8)
+              }
+            }
+          }
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Emits conditional flag-checked overwrite-drop for an `Assign` target when `OverwriteDropKind.FlagDrop`.
+  effect fn emitOverwriteFlagDrop(
+    self: &mut Self,
+    lhsExprId: u32,
+    lv: LValue,
+    entryLocalId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let innerId = unwrapMoveAndBrandExpr(body, lhsExprId)
+    if innerId != NO_EXPR {
+      let ex = body.typed.getExpr(innerId)
+      if ex.kind == ExprKind.DeclRef && ex.declScopeDepth > 0 && ex.declId != NO_DECL {
+        if u32.bitAnd(ex.declId, 0x80000000) != 0 || SsaLowerer.inClosureScope(&self.*) {
+          let mut i = List<DropEntry>.length(&self.dropEntries)
+          while i > usize.ZERO {
+            i = i - usize.ONE
+            let ent = List<DropEntry>.get(&self.dropEntries, i)
+            if ent.stmtLocalId == ex.declId && ent.flagAddr != none() {
+              run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+              return ()
+            }
+          }
+        } else {
+          let lid = u32.toUsize(ex.declId)
+          if lid < List<u64>.length(&self.localDropFlags) {
+            let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+            let pMask = if lid < List<u64>.length(&self.localPartialMasks) {
+              List<u64>.get(&self.localPartialMasks, lid)
+            } else {
+              0
+            }
+            if flagAddr != none() {
+              let ent = DropEntry {
+                addr: lv.addr,
+                ty: lv.ty,
+                localId: ex.declId,
+                flagAddr: flagAddr,
+                partialMask: pMask,
+                stmtLocalId: NO_DECL,
+              }
+              run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+              return ()
+            }
+          }
+        }
+      } else if ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR {
+        let baseId = unwrapMoveAndBrandExpr(body, ex.lhs)
+        if baseId != NO_EXPR {
+          let baseEx = body.typed.getExpr(baseId)
+          if baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
+            && u32.bitAnd(baseEx.declId, 0x80000000) == 0 && !SsaLowerer.inClosureScope(&self.*) {
+            let lid = u32.toUsize(baseEx.declId)
+            if lid < List<u64>.length(&self.localDropFlags) && lid < List<u64>.length(&self.localPartialMasks) {
+              let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+              let pMask = List<u64>.get(&self.localPartialMasks, lid)
+              if flagAddr != none() {
+                if pMask != 0 {
+                  let fi = resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents)
+                  if fi < 64 {
+                    let cur = run self.f.load(Kind.integer(64), flagAddr, 0, 8)
+                    let bitC = run self.f.integer(64, u64.shiftLeft(1, u32.toU64(fi)))
+                    let masked = run self.f.binary(Binary.And, cur, bitC)
+                    let z64 = run self.f.integer(64, 0)
+                    let isLive = run self.f.compare(Predicate.Ne, masked, z64)
+                    let doBlk = run self.f.newBlock()
+                    let skipBlk = run self.f.newBlock()
+                    run self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue)
+                    self.f.startBlock(doBlk)
+                    run SsaLowerer.emitCallDropGlue(&mut self.*, lv.addr, lv.ty, types)
+                    run self.f.jump(skipBlk)
+                    self.f.startBlock(skipBlk)
+                    return ()
+                  }
+                } else {
+                  let flag = run self.f.load(Kind.integer(8), flagAddr, 0, usize.ONE)
+                  let z8 = run self.f.integer(8, 0)
+                  let isLive = run self.f.compare(Predicate.Ne, flag, z8)
+                  let doBlk = run self.f.newBlock()
+                  let skipBlk = run self.f.newBlock()
+                  run self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue)
+                  self.f.startBlock(doBlk)
+                  run SsaLowerer.emitCallDropGlue(&mut self.*, lv.addr, lv.ty, types)
+                  run self.f.jump(skipBlk)
+                  self.f.startBlock(skipBlk)
+                  return ()
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if entryLocalId != NO_DECL {
+      let lid = u32.toUsize(entryLocalId)
+      if lid < List<u64>.length(&self.localDropFlags) {
+        let flagAddr = List<u64>.get(&self.localDropFlags, lid)
+        let pMask = if lid < List<u64>.length(&self.localPartialMasks) {
+          List<u64>.get(&self.localPartialMasks, lid)
+        } else {
+          0
+        }
+        if flagAddr != none() {
+          let ent = DropEntry {
+            addr: lv.addr,
+            ty: lv.ty,
+            localId: entryLocalId,
+            flagAddr: flagAddr,
+            partialMask: pMask,
+            stmtLocalId: NO_DECL,
+          }
+          run SsaLowerer.emitDropEntry(&mut self.*, ent, types)
+          return ()
+        }
+      }
+    }
+    run SsaLowerer.emitCallDropGlue(&mut self.*, lv.addr, lv.ty, types)
+    return ()
+  }
+
+  /// Records `exprId` as a statement-level unconsumed `Drop` temporary if listed in `body.dropPlan.tempDropExprs`.
+  effect fn maybeRecordTempDrop(
+    self: &mut Self,
+    exprId: u32,
+    val: u64,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.hasTempDrops || exprId == NO_EXPR || val == none() || !self.f.isOpen() {
+      return ()
+    }
+    if !isPlannedTempDropExpr(body, exprId) {
+      return ()
+    }
+    let ex = body.typed.getExpr(exprId)
+    if !types.hasDrop(ex.ty) {
+      return ()
+    }
+    let addr = if self.f.kindOf(val).isAddress() {
+      val
+    } else {
+      let lay = run SsaLowerer.layoutOf(&self.*, types, ex.ty)
+      let slot = run self.f.slotOf(lay.size, lay.align)
+      run self.f.store(val, slot, 0, u64.toUsize(lay.align))
+      slot
+    }
+    run List<DropEntry>.append(
+      &mut self.tempDrops,
+      DropEntry {
+        addr: addr,
+        ty: ex.ty,
+        localId: NO_DECL,
+        flagAddr: none(),
+        partialMask: 0,
+        stmtLocalId: NO_DECL,
+      },
+    )
+    return ()
+  }
+
+  /// Lowers `unsafe Mem.dropInPlace<T>(ptr)` (`ExprKind.DropInPlace`, `#9` #3).
+  effect fn lowerDropInPlace(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if ex.lhs == NO_EXPR {
+      return none()
+    }
+    let ptrEx = body.typed.getExpr(ex.lhs)
+    let ptrVal = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+    if !self.f.isOpen() || ptrVal == none() {
+      return none()
+    }
+    let uqPtr = session.types.unbrandValue(ptrEx.ty)
+    let ptrNode = session.types.node(uqPtr)
+    let mut targetTy = TypeId.invalid()
+    if ex.extra != 0 && ex.extra != u32.MAX {
+      let cand = TypeId { index: ex.extra }
+      if cand.isValid() && session.types.hasDrop(cand) {
+        targetTy = cand
+      }
+    }
+    if !targetTy.isValid() && (ptrNode.kind == TypeKind.Pointer || ptrNode.kind == TypeKind.Ref) {
+      targetTy = ptrNode.inner
+    }
+    if targetTy.isValid() && session.types.hasDrop(targetTy) {
+      let nullP = run self.f.null()
+      let nonNull = run self.f.compare(Predicate.Ne, ptrVal, nullP)
+      let doBlk = run self.f.newBlock()
+      let doneBlk = run self.f.newBlock()
+      run self.f.branchExpecting(nonNull, doBlk, doneBlk, expectTrue)
+      self.f.startBlock(doBlk)
+      run SsaLowerer.emitCallDropGlue(&mut self.*, ptrVal, targetTy, &session.types)
+      run self.f.jump(doneBlk)
+      self.f.startBlock(doneBlk)
+    }
+    return none()
   }
 
   /// Ensures `val` has exact SSA `Kind` corresponding to `dstTy` (from `srcTy`), applying C
@@ -1862,6 +3026,9 @@ impl SsaLowerer {
           let ptr = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
           return plainLValue(ptr, ex.ty, isVol)
         }
+        if ex.unaryOp == UnaryOpKind.Move && ex.lhs != NO_EXPR {
+          return run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        }
         if (ex.unaryOp == UnaryOpKind.ComplexReal || ex.unaryOp == UnaryOpKind.ComplexImag) && ex.lhs != NO_EXPR {
           let subLv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
           if ex.unaryOp == UnaryOpKind.ComplexImag && isComplexType(&session.types, subLv.ty) {
@@ -1894,7 +3061,7 @@ impl SsaLowerer {
           let addr = run self.f.indexed(ptrVal, byteOff)
           return plainLValue(addr, ex.ty, isVol)
         }
-        let baseIsPtrOrArr = session.types.isPointer(baseEx.ty)
+        let baseIsPtrOrArr = session.types.isPointerOrRef(baseEx.ty)
           || session.types.node(session.types.unbrandValue(baseEx.ty)).kind == TypeKind.Array
         let ptrExprId = if baseIsPtrOrArr { ex.lhs } else { ex.rhs }
         let intExprId = if baseIsPtrOrArr { ex.rhs } else { ex.lhs }
@@ -2027,8 +3194,26 @@ impl SsaLowerer {
   }
 
   /// Evaluates a C expression into an SSA value (for scalars/pointers) or an object address (for
-  /// aggregates & decayed arrays/functions).
+  /// aggregates & decayed arrays/functions), recording any planned unconsumed `Drop` temporaries.
   effect fn lowerExpr(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let val = run SsaLowerer.lowerExprCore(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+    if self.hasTempDrops && exprId != NO_EXPR && val != none() && self.f.isOpen() {
+      run SsaLowerer.maybeRecordTempDrop(&mut self.*, exprId, val, body, &session.types)
+    }
+    return val
+  }
+
+  effect fn lowerExprCore(
     self: &mut Self,
     exprId: u32,
     body: &TypedBody,
@@ -2239,14 +3424,22 @@ impl SsaLowerer {
           return lv.addr
         }
         let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
-        return run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+        let loaded = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+        if self.hasActiveDrops && !session.types.isCopy(ex.ty) {
+          run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, exprId, body, &session.types, idents)
+        }
+        return loaded
       }
       ExprKind.Subscript | ExprKind.MemberAccess => {
         let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
         if session.types.node(uqTy).kind == TypeKind.Array {
           return lv.addr
         }
-        return run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+        let loaded = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
+        if self.hasActiveDrops && ex.kind == ExprKind.MemberAccess && !ex.isArrow && !session.types.isCopy(ex.ty) {
+          run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, exprId, body, &session.types, idents)
+        }
+        return loaded
       }
       ExprKind.CompoundLit => {
         let lv = run SsaLowerer.lowerLValue(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
@@ -2270,7 +3463,7 @@ impl SsaLowerer {
         return run SsaLowerer.lowerUnaryOp(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
       }
       ExprKind.BinaryOp => {
-        return run SsaLowerer.lowerBinaryOp(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+        return run SsaLowerer.lowerBinaryOp(&mut self.*, exprId, ex, body, unitDecls, session, embedPool, idents)
       }
       ExprKind.Conditional => {
         return run SsaLowerer.lowerConditional(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
@@ -2301,7 +3494,7 @@ impl SsaLowerer {
       ExprKind.BuiltinCall => {
         return run SsaLowerer.lowerBuiltinCall(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
       }
-      ExprKind.StmtExpr => {
+      ExprKind.StmtExpr | ExprKind.UnsafeBlock => {
         return run SsaLowerer.lowerStmtExpr(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
       }
       ExprKind.Match => {
@@ -2372,6 +3565,15 @@ impl SsaLowerer {
       ExprKind.TypeTableRead => {
         return run SsaLowerer.lowerTypeTableRead(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
       }
+      ExprKind.ClosureAlloc => {
+        return run SsaLowerer.lowerClosureAlloc(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.EffectAlloc => {
+        return run SsaLowerer.lowerEffectAlloc(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
+      ExprKind.DropInPlace => {
+        return run SsaLowerer.lowerDropInPlace(&mut self.*, ex, body, unitDecls, session, embedPool, idents)
+      }
       ExprKind.CompileError | ExprKind.ComptimeOp => {
         let k = cTypeToSsaKind(&session.types, uqTy, &self.target)
         if k.isUnit() { return none() }
@@ -2417,7 +3619,8 @@ impl SsaLowerer {
     if self.target.vaListShape() == VaListShape.SysVAMD64TagArray {
       let apEx = body.typed.getExpr(exprId)
       let apTy = session.types.unbrandValue(apEx.ty)
-      if session.types.node(apTy).kind == TypeKind.Pointer {
+      let apKind = session.types.node(apTy).kind
+      if apKind == TypeKind.Pointer || apKind == TypeKind.Ref {
         return run SsaLowerer.lowerExpr(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
       }
     }
@@ -2960,9 +4163,16 @@ impl SsaLowerer {
     ! OutOfMemoryError
     ? &mut Allocator {
     match ex.unaryOp {
-      UnaryOpKind.AddrOf => {
+      UnaryOpKind.AddrOf | UnaryOpKind.BorrowShared | UnaryOpKind.BorrowMut => {
         let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
         return lv.addr
+      }
+      UnaryOpKind.Move => {
+        let v = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
+        if self.hasActiveDrops {
+          run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, ex.lhs, body, &session.types, idents)
+        }
+        return v
       }
       UnaryOpKind.Deref => {
         let ptr = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
@@ -3397,6 +4607,7 @@ impl SsaLowerer {
 
   effect fn lowerBinaryOp(
     self: &mut Self,
+    exprId: u32,
     ex: TypedExpr,
     body: &TypedBody,
     unitDecls: &[TypedDecl],
@@ -3438,12 +4649,38 @@ impl SsaLowerer {
       return resParam
     }
 
-    // 3. Simple assignment `lhs = rhs` (`EX-16`).
+    // 3. Simple assignment `lhs = rhs` (`EX-16`, `#6` §3.3 overwrite drops).
     if ex.binaryOp == BinaryOpKind.Assign {
       let lv = run SsaLowerer.lowerLValue(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
       let rhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
       let rhsEx = body.typed.getExpr(ex.rhs)
-      return run SsaLowerer.storeLValue(&mut self.*, lv, rhsV, rhsEx.ty, &session.types)
+      if !self.hasActiveDrops {
+        return run SsaLowerer.storeLValue(&mut self.*, lv, rhsV, rhsEx.ty, &session.types)
+      }
+      let mut rhsToStore = rhsV
+      if self.hasOverwriteDrops && session.types.hasDrop(lv.ty)
+        && !isRawPointerDerefExpr(body, ex.lhs, &session.types) {
+        let ow = findOverwriteDropEntry(body, exprId)
+        if ow.kind != OverwriteDropKind.None {
+          // Evaluate/copy RHS into an independent temp BEFORE dropping old LHS so `x = transform(x)` is safe!
+          if isAggregateType(&session.types, lv.ty) && rhsV != none() {
+            let lay = run SsaLowerer.layoutOf(&self.*, &session.types, lv.ty)
+            let tmpSlot = run self.f.slotOf(lay.size, lay.align)
+            if lay.size > 0 {
+              run self.f.copyBytes(tmpSlot, rhsV, lay.size)
+            }
+            rhsToStore = tmpSlot
+          }
+          if ow.kind == OverwriteDropKind.FlagDrop || ow.localId != NO_DECL {
+            run SsaLowerer.emitOverwriteFlagDrop(&mut self.*, ex.lhs, lv, ow.localId, body, &session.types, idents)
+          } else {
+            run SsaLowerer.emitCallDropGlue(&mut self.*, lv.addr, lv.ty, &session.types)
+          }
+        }
+      }
+      let stored = run SsaLowerer.storeLValue(&mut self.*, lv, rhsToStore, rhsEx.ty, &session.types)
+      run SsaLowerer.setDropFlagOnAssignLhs(&mut self.*, ex.lhs, body, &session.types, idents)
+      return stored
     }
 
     // 4. Compound assignment `lhs op= rhs` with SINGLE evaluation of LHS address (`EX-16`)!
@@ -3656,10 +4893,10 @@ impl SsaLowerer {
     let lhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.lhs, body, unitDecls, session, embedPool, idents)
     let rhsV = run SsaLowerer.lowerExpr(&mut self.*, ex.rhs, body, unitDecls, session, embedPool, idents)
 
-    let lhsIsPtr = session.types.isPointer(lhsEx.ty)
+    let lhsIsPtr = session.types.isPointerOrRef(lhsEx.ty)
       || session.types.node(session.types.unbrandValue(lhsEx.ty)).kind == TypeKind.Array
       || session.types.isFunction(lhsEx.ty)
-    let rhsIsPtr = session.types.isPointer(rhsEx.ty)
+    let rhsIsPtr = session.types.isPointerOrRef(rhsEx.ty)
       || session.types.node(session.types.unbrandValue(rhsEx.ty)).kind == TypeKind.Array
       || session.types.isFunction(rhsEx.ty)
 
@@ -4099,7 +5336,7 @@ impl SsaLowerer {
     self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
     let calleeEx = body.typed.getExpr(ex.lhs)
     let calleeNode = session.types.node(session.types.unbrandValue(calleeEx.ty))
-    let fnTy = if calleeNode.kind == TypeKind.Pointer {
+    let fnTy = if calleeNode.kind == TypeKind.Pointer || calleeNode.kind == TypeKind.Ref {
       session.types.unbrandValue(calleeNode.inner)
     } else {
       session.types.unbrandValue(calleeEx.ty)
@@ -4147,7 +5384,7 @@ impl SsaLowerer {
     let fnNode = session.types.node(fnTy)
     let isVariadic = fnNode.kind == TypeKind.Function && fnNode.isVariadic
     let fixedParamCount = if fnNode.kind == TypeKind.Function { List<TypeId>.length(&fnNode.params) } else { usize.ZERO }
-    if isDirect && u32.toUsize(ex.extra) == 3 && session.types.isPointer(retTy)
+    if isDirect && u32.toUsize(ex.extra) == 3 && session.types.isPointerOrRef(retTy)
       && fnNode.kind == TypeKind.Function && !isVariadic
       && (fixedParamCount == usize.ZERO || fixedParamCount == 3) {
       let symBytes = Bytes.asSlice(&directSym)
@@ -4513,7 +5750,7 @@ impl SsaLowerer {
       match cls.passing {
         Passing.Ignore => {}
         Passing.Direct => {
-          let conv = if session.types.isPointer(dstTy) || self.f.kindOf(rawVal).isAddress() {
+          let conv = if session.types.isPointerOrRef(dstTy) || self.f.kindOf(rawVal).isAddress() {
             if self.f.kindOf(rawVal).isAddress() {
               rawVal
             } else {
@@ -6194,7 +7431,7 @@ impl SsaLowerer {
       BuiltinKind.AddOverflow | BuiltinKind.SubOverflow | BuiltinKind.MulOverflow => {
         if vSlice.length >= 3 {
           let ptrNode = session.types.node(session.types.unbrandValue(tSlice[2]))
-          let resTy = if ptrNode.kind == TypeKind.Pointer { ptrNode.inner } else { session.types.intType() }
+          let resTy = if ptrNode.kind == TypeKind.Pointer || ptrNode.kind == TypeKind.Ref { ptrNode.inner } else { session.types.intType() }
           let isSig = isSignedCType(&session.types, resTy, &self.target)
           let lhsC = run SsaLowerer.convertValue(&mut self.*, vSlice[0], tSlice[0], resTy, &session.types)
           let rhsC = run SsaLowerer.convertValue(&mut self.*, vSlice[1], tSlice[1], resTy, &session.types)
@@ -6424,7 +7661,7 @@ impl SsaLowerer {
         if (ex.builtinKind == BuiltinKind.Memcpy || ex.builtinKind == BuiltinKind.Memset
           || ex.builtinKind == BuiltinKind.Memmove)
           && vSlice.length >= 3 && argStart + 3 <= callArgs.length
-          && session.types.isPointer(ex.ty) {
+          && session.types.isPointerOrRef(ex.ty) {
           let memKind: u8 = if ex.builtinKind == BuiltinKind.Memcpy {
             0
           } else if ex.builtinKind == BuiltinKind.Memset {
@@ -6538,7 +7775,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicInit => {
         if vSlice.length >= 2 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { tSlice[1] }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { tSlice[1] }
           drop run SsaLowerer.storeLValue(&mut self.*, plainLValue(vSlice[0], objTy, false), vSlice[1], tSlice[1], &session.types)
         }
         return none()
@@ -6562,7 +7799,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicLoadPtr => {
         if vSlice.length >= 2 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let ord = clampLoadOrdering(extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst))
           if lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8 {
@@ -6578,7 +7815,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicStore => {
         if vSlice.length >= 2 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { tSlice[1] }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { tSlice[1] }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let ord = clampStoreOrdering(extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst))
           if !isAggregateType(&session.types, objTy) && (lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8) {
@@ -6595,7 +7832,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicStorePtr => {
         if vSlice.length >= 2 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let ord = clampStoreOrdering(extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst))
           if lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8 {
@@ -6629,7 +7866,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicExchangePtr => {
         if vSlice.length >= 3 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let ord = extractAtomicOrdering(body, ex, 3, session, AtomicOrdering.SeqCst)
           if lay.size == 1 || lay.size == 2 || lay.size == 4 || lay.size == 8 {
@@ -6646,7 +7883,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicCompareExchangeStrong | BuiltinKind.AtomicCompareExchangeWeak => {
         if vSlice.length >= 3 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { tSlice[2] }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { tSlice[2] }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let succIdx: usize = if argCount >= 6 { 4 } else { 3 }
           let failIdx: usize = if argCount >= 6 { 5 } else { 4 }
@@ -6683,7 +7920,7 @@ impl SsaLowerer {
       BuiltinKind.AtomicCompareExchangePtr => {
         if vSlice.length >= 3 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { session.types.intType() }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let succIdx: usize = if argCount >= 6 { 4 } else { 3 }
           let failIdx: usize = if argCount >= 6 { 5 } else { 4 }
@@ -6719,7 +7956,7 @@ impl SsaLowerer {
           let ord = extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst)
           let isAddOrSub = ex.builtinKind == BuiltinKind.AtomicFetchAdd || ex.builtinKind == BuiltinKind.AtomicFetchSub
             || ex.builtinKind == BuiltinKind.AtomicAddFetch || ex.builtinKind == BuiltinKind.AtomicSubFetch
-          let rawDelta = if session.types.isPointer(ex.ty) && isAddOrSub {
+          let rawDelta = if session.types.isPointerOrRef(ex.ty) && isAddOrSub {
             let pNode = session.types.node(session.types.unbrandValue(ex.ty))
             let stride = (run SsaLowerer.layoutOf(&self.*, &session.types, pNode.inner)).size
             let pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
@@ -6775,7 +8012,7 @@ impl SsaLowerer {
         if vSlice.length >= 1 {
           let ord = clampStoreOrdering(extractAtomicOrdering(body, ex, 1, session, AtomicOrdering.SeqCst))
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { session.types.charType() }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { session.types.charType() }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let bits: usize = if lay.size == 2 { 16 } else if lay.size == 4 { 32 } else if lay.size == 8 { 64 } else { 8 }
           let zeroV = run self.f.integer(bits, 0)
@@ -6799,7 +8036,7 @@ impl SsaLowerer {
       BuiltinKind.SyncBoolCompareAndSwap => {
         if vSlice.length >= 3 {
           let pNode = session.types.node(session.types.unbrandValue(tSlice[0]))
-          let objTy = if pNode.kind == TypeKind.Pointer { session.types.unbrandValue(pNode.inner) } else { tSlice[1] }
+          let objTy = if pNode.kind == TypeKind.Pointer || pNode.kind == TypeKind.Ref { session.types.unbrandValue(pNode.inner) } else { tSlice[1] }
           let lay = run SsaLowerer.layoutOf(&self.*, &session.types, objTy)
           let expConv = run SsaLowerer.convertValue(&mut self.*, vSlice[1], tSlice[1], objTy, &session.types)
           let desConv = run SsaLowerer.convertValue(&mut self.*, vSlice[2], tSlice[2], objTy, &session.types)
@@ -6848,6 +8085,68 @@ impl SsaLowerer {
     }
   }
 
+  /// Evaluates a `return [expr]` expression FIRST (clearing moved locals' drop flags and staging
+  /// any aggregate/Ok return value), unwinds all active temps and drop scopes down to depth `0`
+  /// in LIFO order, and then emits the ABI return (`#6` §3.3).
+  effect fn emitReturnWithDrops(
+    self: &mut Self,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !self.f.isOpen() { return () }
+    let mut rv = none()
+    let mut rTy = TypeId.invalid()
+    if exprId != NO_EXPR {
+      rv = run SsaLowerer.lowerExpr(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+      rTy = body.typed.getExpr(exprId).ty
+    }
+    if !self.f.isOpen() { return () }
+    if !self.hasActiveDrops {
+      run SsaLowerer.emitEffectReturn(&mut self.*, rv, rTy, &session.types)
+      return ()
+    }
+    let types = &session.types
+    let wire = self.effectWireTy
+    if wire.isValid() {
+      let same = rTy.isValid() && types.unbrandValue(rTy).equals(types.unbrandValue(wire))
+      let mut stagedWire = rv
+      if !same {
+        stagedWire = run SsaLowerer.buildOkResult(&mut self.*, rv, rTy, wire, types)
+      } else if rv != none() && isAggregateType(types, wire) {
+        let wLay = run SsaLowerer.layoutOf(&self.*, types, wire)
+        let copySlot = run self.f.slotOf(wLay.size, wLay.align)
+        if wLay.size > 0 {
+          run self.f.copyBytes(copySlot, rv, wLay.size)
+        }
+        stagedWire = copySlot
+      }
+      run SsaLowerer.emitActiveTempDropsNoPop(&mut self.*, types)
+      run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, usize.ZERO, types)
+      run SsaLowerer.emitReturn(&mut self.*, stagedWire, wire, types)
+      return ()
+    }
+    let mut staged = rv
+    if rv != none() && rTy.isValid() && isAggregateType(types, rTy) {
+      let rLay = run SsaLowerer.layoutOf(&self.*, types, rTy)
+      let copySlot = run self.f.slotOf(rLay.size, rLay.align)
+      if rLay.size > 0 {
+        run self.f.copyBytes(copySlot, rv, rLay.size)
+      }
+      staged = copySlot
+    }
+    run SsaLowerer.emitActiveTempDropsNoPop(&mut self.*, types)
+    run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, usize.ZERO, types)
+    let rt = if rTy.isValid() { rTy } else { self.returnTy }
+    run SsaLowerer.emitReturn(&mut self.*, staged, rt, types)
+    return ()
+  }
+
   /// Lowers one nested statement node inside a GNU statement expression `({ ... })` (`EXT-1`).
   effect fn lowerStmtExprNode(
     self: &mut Self,
@@ -6867,7 +8166,25 @@ impl SsaLowerer {
       StmtExprNodeKind.Null => { return none() }
       StmtExprNodeKind.Expr => {
         if self.f.isOpen() && nd.exprId != NO_EXPR {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           let v = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
+          if self.hasActiveDrops {
+            if yieldResult {
+              let mut res = v
+              let ex = body.typed.getExpr(nd.exprId)
+              if List<DropEntry>.length(&self.tempDrops) > tempStart {
+                if v != none() && isAggregateType(&session.types, ex.ty) {
+                  let lay = run SsaLowerer.layoutOf(&self.*, &session.types, ex.ty)
+                  let cp = run self.f.slotOf(lay.size, lay.align)
+                  if lay.size > 0 { run self.f.copyBytes(cp, v, lay.size) }
+                  res = cp
+                }
+                run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+              }
+              return res
+            }
+            run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+          }
           if yieldResult { return v }
         }
         return none()
@@ -6877,12 +8194,35 @@ impl SsaLowerer {
         let slot = run self.f.slotOf(lay.size, lay.align)
         run List<u32>.append(&mut self.stmtExprLocalIds, nd.localDeclId)
         run List<u64>.append(&mut self.stmtExprLocalAddrs, slot)
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         if self.f.isOpen() && nd.localInitId != NO_INIT {
           run SsaLowerer.emitRuntimeInit(&mut self.*, slot, nd.localTy, nd.localInitId, body, unitDecls, session, embedPool, idents)
+        }
+        if self.hasActiveDrops {
+          if session.types.hasDrop(nd.localTy) && self.f.isOpen() {
+            let flagSlot = run self.f.slotOf(1, 1)
+            let initFlag = run self.f.integer(8, if nd.localInitId != NO_INIT { 1 } else { 0 })
+            run self.f.store(initFlag, flagSlot, 0, usize.ONE)
+            run List<DropEntry>.append(
+              &mut self.dropEntries,
+              DropEntry {
+                addr: slot,
+                ty: nd.localTy,
+                localId: NO_DECL,
+                flagAddr: flagSlot,
+                partialMask: 0,
+                stmtLocalId: nd.localDeclId,
+              },
+            )
+          }
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
         }
         return none()
       }
       StmtExprNodeKind.Block => {
+        if self.hasActiveDrops {
+          run SsaLowerer.pushDropScope(&mut self.*)
+        }
         let children = List<u32>.asSlice(&body.typed.stmtExprChildren)
         let st = u32.toUsize(nd.childrenStart)
         let len = u32.toUsize(nd.childrenLen)
@@ -6894,12 +8234,30 @@ impl SsaLowerer {
           if isLast { lastVal = r }
           i = i + usize.ONE
         }
+        if self.hasActiveDrops {
+          if yieldResult && lastVal != none() && self.f.isOpen() {
+            let tailTy = stmtExprTailType(nodeId, body, TypeId.invalid())
+            if tailTy.isValid() && isAggregateType(&session.types, tailTy) {
+              let lay = run SsaLowerer.layoutOf(&self.*, &session.types, tailTy)
+              let copySlot = run self.f.slotOf(lay.size, lay.align)
+              if lay.size > 0 {
+                run self.f.copyBytes(copySlot, lastVal, lay.size)
+              }
+              lastVal = copySlot
+            }
+          }
+          run SsaLowerer.popDropScope(&mut self.*, &session.types)
+        }
         return lastVal
       }
       StmtExprNodeKind.If => {
         if !self.f.isOpen() { return none() }
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         let condV = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
         let condF = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(nd.exprId).ty, &session.types)
+        if self.hasActiveDrops {
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+        }
         let thenBlk = run self.f.newBlock()
         let mergeBlk = run self.f.newBlock()
         let elseBlk = if nd.auxNode != u32.MAX { run self.f.newBlock() } else { mergeBlk }
@@ -6921,13 +8279,22 @@ impl SsaLowerer {
         let afterBlk = run self.f.newBlock()
         if self.f.isOpen() { run self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         let condV = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
         let condF = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(nd.exprId).ty, &session.types)
+        if self.hasActiveDrops {
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+        }
         run self.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
         self.f.startBlock(bodyBlk)
+        let loopDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
         run List<usize>.append(&mut self.continueTargets, condBlk)
+        run List<usize>.append(&mut self.breakDropDepths, loopDepth)
+        run List<usize>.append(&mut self.continueDropDepths, loopDepth)
         drop run SsaLowerer.lowerStmtExprNode(&mut self.*, nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueDropDepths)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.continueTargets)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(condBlk) }
@@ -6940,24 +8307,38 @@ impl SsaLowerer {
         let afterBlk = run self.f.newBlock()
         if self.f.isOpen() { run self.f.jump(bodyBlk) }
         self.f.startBlock(bodyBlk)
+        let loopDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
         run List<usize>.append(&mut self.continueTargets, condBlk)
+        run List<usize>.append(&mut self.breakDropDepths, loopDepth)
+        run List<usize>.append(&mut self.continueDropDepths, loopDepth)
         drop run SsaLowerer.lowerStmtExprNode(&mut self.*, nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueDropDepths)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.continueTargets)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         let condV = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
         let condF = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(nd.exprId).ty, &session.types)
+        if self.hasActiveDrops {
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+        }
         run self.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
         self.f.startBlock(afterBlk)
         return none()
       }
       StmtExprNodeKind.For => {
+        if self.hasActiveDrops {
+          run SsaLowerer.pushDropScope(&mut self.*)
+        }
         if nd.auxNode != u32.MAX {
           drop run SsaLowerer.lowerStmtExprNode(&mut self.*, nd.auxNode, false, body, unitDecls, session, embedPool, idents)
         } else if nd.expr2Id != NO_EXPR && self.f.isOpen() {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           drop run SsaLowerer.lowerExpr(&mut self.*, nd.expr2Id, body, unitDecls, session, embedPool, idents)
+          if self.hasActiveDrops { run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types) }
         }
         let condBlk = run self.f.newBlock()
         let bodyBlk = run self.f.newBlock()
@@ -6966,50 +8347,65 @@ impl SsaLowerer {
         if self.f.isOpen() { run self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
         if nd.exprId != NO_EXPR {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           let condV = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
           let condF = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(nd.exprId).ty, &session.types)
+          if self.hasActiveDrops { run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types) }
           run self.f.branchExpecting(condF, bodyBlk, afterBlk, conditionExpectation(nd.exprId, body, session))
         } else {
           run self.f.jump(bodyBlk)
         }
         self.f.startBlock(bodyBlk)
+        let loopDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
         run List<usize>.append(&mut self.continueTargets, stepBlk)
+        run List<usize>.append(&mut self.breakDropDepths, loopDepth)
+        run List<usize>.append(&mut self.continueDropDepths, loopDepth)
         drop run SsaLowerer.lowerStmtExprNode(&mut self.*, nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueDropDepths)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.continueTargets)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(stepBlk) }
         self.f.startBlock(stepBlk)
         if nd.expr3Id != NO_EXPR {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           drop run SsaLowerer.lowerExpr(&mut self.*, nd.expr3Id, body, unitDecls, session, embedPool, idents)
+          if self.hasActiveDrops { run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types) }
         }
         if self.f.isOpen() { run self.f.jump(condBlk) }
         self.f.startBlock(afterBlk)
+        if self.hasActiveDrops {
+          run SsaLowerer.popDropScope(&mut self.*, &session.types)
+        }
         return none()
       }
       StmtExprNodeKind.Break => {
         if self.f.isOpen() && List<usize>.length(&self.breakTargets) > usize.ZERO {
-          let dst = List<usize>.get(&self.breakTargets, List<usize>.length(&self.breakTargets) - usize.ONE)
+          let idx = List<usize>.length(&self.breakTargets) - usize.ONE
+          let dst = List<usize>.get(&self.breakTargets, idx)
+          if self.hasActiveDrops && idx < List<usize>.length(&self.breakDropDepths) {
+            let depth = List<usize>.get(&self.breakDropDepths, idx)
+            run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, depth, &session.types)
+          }
           run self.f.jump(dst)
         }
         return none()
       }
       StmtExprNodeKind.Continue => {
         if self.f.isOpen() && List<usize>.length(&self.continueTargets) > usize.ZERO {
-          let dst = List<usize>.get(&self.continueTargets, List<usize>.length(&self.continueTargets) - usize.ONE)
+          let idx = List<usize>.length(&self.continueTargets) - usize.ONE
+          let dst = List<usize>.get(&self.continueTargets, idx)
+          if self.hasActiveDrops && idx < List<usize>.length(&self.continueDropDepths) {
+            let depth = List<usize>.get(&self.continueDropDepths, idx)
+            run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, depth, &session.types)
+          }
           run self.f.jump(dst)
         }
         return none()
       }
       StmtExprNodeKind.Return => {
-        if !self.f.isOpen() { return none() }
-        if nd.exprId != NO_EXPR {
-          let rv = run SsaLowerer.lowerExpr(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
-          let rEx = body.typed.getExpr(nd.exprId)
-          run SsaLowerer.emitEffectReturn(&mut self.*, rv, rEx.ty, &session.types)
-        } else {
-          run SsaLowerer.emitEffectReturn(&mut self.*, none(), TypeId.invalid(), &session.types)
-        }
+        run SsaLowerer.emitReturnWithDrops(&mut self.*, nd.exprId, body, unitDecls, session, embedPool, idents)
         return none()
       }
     }
@@ -7128,9 +8524,13 @@ impl SsaLowerer {
     while ai < aLen && aStart + ai < armsSlice.length {
       let arm = armsSlice[aStart + ai]
       self.f.startBlock(armBlkSlice[ai])
+      if self.hasActiveDrops {
+        run SsaLowerer.pushDropScope(&mut self.*)
+      }
 
       let bStart = u32.toUsize(arm.bindingsStart)
       let bLen = u32.toUsize(arm.bindingsLen)
+      let mut movedScrutinee = false
       let mut bi = usize.ZERO
       while bi < bLen && bStart + bi < bindsSlice.length {
         let b = bindsSlice[bStart + bi]
@@ -7142,7 +8542,29 @@ impl SsaLowerer {
           let srcAddr = if b.byteOffset == 0 { scrutAddr } else { run self.f.offset(scrutAddr, b.byteOffset) }
           run self.f.copyBytes(bSlot, srcAddr, bLay.size)
         }
+        if self.hasActiveDrops && !session.types.isCopy(b.ty) {
+          movedScrutinee = true
+          if session.types.hasDrop(b.ty) {
+            let bFlag = run self.f.slotOf(1, 1)
+            let one8 = run self.f.integer(8, 1)
+            run self.f.store(one8, bFlag, 0, usize.ONE)
+            run List<DropEntry>.append(
+              &mut self.dropEntries,
+              DropEntry {
+                addr: bSlot,
+                ty: b.ty,
+                localId: NO_DECL,
+                flagAddr: bFlag,
+                partialMask: 0,
+                stmtLocalId: b.localDeclId,
+              },
+            )
+          }
+        }
         bi = bi + usize.ONE
+      }
+      if self.hasActiveDrops && movedScrutinee && md.isTaggedEnum && scrutEx.isLvalue {
+        run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, md.scrutineeId, body, &session.types, idents)
       }
 
       let armVal = if arm.hasBlockBody {
@@ -7152,17 +8574,22 @@ impl SsaLowerer {
       }
       if self.f.isOpen() {
         if isVoid {
+          if self.hasActiveDrops { run SsaLowerer.popDropScope(&mut self.*, &session.types) }
           run self.f.jump(mergeBlk)
         } else if isAgg {
           if armVal != none() && resAggSize > 0 {
             run self.f.copyBytes(resSlot, armVal, resAggSize)
           }
+          if self.hasActiveDrops { run SsaLowerer.popDropScope(&mut self.*, &session.types) }
           run self.f.jump(mergeBlk)
         } else {
           let conv = run SsaLowerer.convertValue(&mut self.*, armVal, arm.bodyTy, ex.ty, &session.types)
+          if self.hasActiveDrops { run SsaLowerer.popDropScope(&mut self.*, &session.types) }
           let args = [conv]
           run self.f.jumpWith(mergeBlk, &args)
         }
+      } else if self.hasActiveDrops {
+        run SsaLowerer.popDropScope(&mut self.*, &session.types)
       }
       ai = ai + usize.ONE
     }
@@ -7206,7 +8633,7 @@ impl SsaLowerer {
     let errBlk = run self.f.newBlock()
     run self.f.branchExpecting(isOk, okBlk, errBlk, expectTrue)
 
-    // Error propagation block: construct Err / None of `enclosingReturnTy` and return early.
+    // Error propagation block: construct Err / None of `enclosingReturnTy`, unwind drops LIFO, then return early.
     self.f.startBlock(errBlk)
     let retLay = run SsaLowerer.layoutOf(&self.*, &session.types, td.retTy)
     let retSlot = run self.f.slotOf(retLay.size, retLay.align)
@@ -7222,11 +8649,21 @@ impl SsaLowerer {
         run self.f.copyBytes(dstErrAddr, srcErrAddr, errLay.size)
       }
     }
+    if self.hasActiveDrops {
+      if opEx.isLvalue && session.types.hasDrop(opEx.ty) {
+        run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, td.operandId, body, &session.types, idents)
+      }
+      run SsaLowerer.emitActiveTempDropsNoPop(&mut self.*, &session.types)
+      run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, usize.ZERO, &session.types)
+    }
     run SsaLowerer.emitReturn(&mut self.*, retSlot, td.retTy, &session.types)
 
     // Happy unwrap block: extract `Some` / `Ok` payload value.
     self.f.startBlock(okBlk)
     if session.types.isVoid(td.okTy) {
+      if self.hasActiveDrops && opEx.isLvalue && session.types.hasDrop(opEx.ty) {
+        run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, td.operandId, body, &session.types, idents)
+      }
       return none()
     }
     let srcOkAddr = if td.srcPayloadOffset == 0 { opAddr } else { run self.f.offset(opAddr, td.srcPayloadOffset) }
@@ -7236,9 +8673,16 @@ impl SsaLowerer {
       if okLay.size > 0 {
         run self.f.copyBytes(resSlot, srcOkAddr, okLay.size)
       }
+      if self.hasActiveDrops && opEx.isLvalue && session.types.hasDrop(opEx.ty) {
+        run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, td.operandId, body, &session.types, idents)
+      }
       return resSlot
     }
-    return run SsaLowerer.loadLValue(&mut self.*, plainLValue(srcOkAddr, td.okTy, false), &session.types)
+    let okVal = run SsaLowerer.loadLValue(&mut self.*, plainLValue(srcOkAddr, td.okTy, false), &session.types)
+    if self.hasActiveDrops && opEx.isLvalue && session.types.hasDrop(opEx.ty) {
+      run SsaLowerer.clearDropFlagOnMoveExpr(&mut self.*, td.operandId, body, &session.types, idents)
+    }
+    return okVal
   }
 
   /// Lowers a `*T` / `*dyn` -> `*dyn` / `*const dyn` coercion (`ExprKind.DynPack`, `S8`).
@@ -7307,7 +8751,7 @@ impl SsaLowerer {
     return slot
   }
 
-  /// Lowers a dynamic dispatch call through `*dyn` / `*const dyn` (`ExprKind.DynCall`, `S8`).
+  /// Lowers a dynamic dispatch call through `*dyn` / `*const dyn` / `&dyn` / `&mut dyn` (`ExprKind.DynCall`, `S8`).
   effect fn lowerDynCall(
     self: &mut Self,
     ex: TypedExpr,
@@ -7337,7 +8781,7 @@ impl SsaLowerer {
     let fnPtr = run self.f.load(ptrKind, vtablePtr, fnPtrOffset, ptrAlign)
 
     let fnPtrNode = session.types.node(session.types.unbrandValue(dc.fnPtrTy))
-    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer || fnPtrNode.kind == TypeKind.Ref {
       session.types.unbrandValue(fnPtrNode.inner)
     } else {
       session.types.unbrandValue(dc.fnPtrTy)
@@ -7537,43 +8981,40 @@ impl SsaLowerer {
       run self.f.null()
     } else {
       let envLay = run SsaLowerer.layoutOf(&self.*, &session.types, lam.envTy)
-      let envSlot = run self.f.slotOf(envLay.size, envLay.align)
-      run self.f.fill(envSlot, 0, envLay.size)
-      let mut ci = usize.ZERO
-      while ci < caps.length {
-        let c = caps[ci]
-        let outerAddr = if c.outerIsCapture {
-          let activeIdx = self.activeLambdaIdx
-          run SsaLowerer.captureVarAddr(&mut self.*, activeIdx, c.outerCaptureIdx, body, &session.types)
-        } else {
-          run SsaLowerer.lookupLocalAddr(&mut self.*, c.outerDeclId, body, session, idents)
+      let inlineEnv = run isInlineClosureEnv(lam, &session.types, &self.target, self.ptrBytes)
+      let envSlotSize = if inlineEnv { self.ptrBytes } else { envLay.size }
+      let envSlotAlign = maxU64(envLay.align, if inlineEnv { self.ptrBytes } else { 1 })
+      let envSlot = run self.f.slotOf(envSlotSize, envSlotAlign)
+      run self.f.fill(envSlot, 0, envSlotSize)
+      run SsaLowerer.populateCaptureEnv(
+        &mut self.*,
+        envSlot,
+        caps,
+        lam.envTagId,
+        lam.envTy,
+        body,
+        session,
+        idents,
+      )
+      if inlineEnv {
+        let word = run self.f.load(Kind.integer(self.ptrBits), envSlot, 0, ptrAlign)
+        run self.f.cast(Cast.IntToPtr, word, Kind.address(self.ptrBits))
+      } else {
+        if self.hasActiveDrops && lam.envTy.isValid() && session.types.hasDrop(lam.envTy) {
+          run List<DropEntry>.append(
+            &mut self.dropEntries,
+            DropEntry {
+              addr: envSlot,
+              ty: lam.envTy,
+              localId: NO_DECL,
+              flagAddr: none(),
+              partialMask: 0,
+              stmtLocalId: NO_DECL,
+            },
+          )
         }
-        let fieldOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, &session.types, lam.envTagId, lam.envTy, c.envFieldIdx)
-        let envFieldAddr = if fieldOff == 0 { envSlot } else { run self.f.offset(envSlot, fieldOff) }
-        if c.byValue {
-          if outerAddr != none() {
-            if isAggregateType(&session.types, c.outerTy) {
-              let cLay = run SsaLowerer.layoutOf(&self.*, &session.types, c.outerTy)
-              if cLay.size > 0 {
-                run self.f.copyBytes(envFieldAddr, outerAddr, cLay.size)
-              }
-            } else {
-              let lv = plainLValue(outerAddr, c.outerTy, isVolatileType(&session.types, c.outerTy))
-              let val = run SsaLowerer.loadLValue(&mut self.*, lv, &session.types)
-              let cLay = run SsaLowerer.layoutOf(&self.*, &session.types, c.outerTy)
-              let sAl = if cLay.align > 8 { 8 } else { u64.toUsize(cLay.align) }
-              if val != none() {
-                run self.f.store(val, envFieldAddr, 0, sAl)
-              }
-            }
-          }
-        } else {
-          let ptrVal = if outerAddr != none() { outerAddr } else { run self.f.null() }
-          run self.f.store(ptrVal, envFieldAddr, 0, ptrAlign)
-        }
-        ci = ci + usize.ONE
+        envSlot
       }
-      envSlot
     }
 
     run self.f.store(envPtrVal, resSlot, 0, ptrAlign)
@@ -7885,7 +9326,7 @@ impl SsaLowerer {
     let runPtr = run emitLoad(&mut self.f, ptrKind, effAddr, self.ptrBytes, ptrAlign, false)
     let fnPtrTy = Effects.effectRunFnPtrType(&session.types, effTy)
     let fnPtrNode = session.types.node(session.types.unbrandValue(fnPtrTy))
-    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer || fnPtrNode.kind == TypeKind.Ref {
       session.types.unbrandValue(fnPtrNode.inner)
     } else {
       session.types.unbrandValue(fnPtrTy)
@@ -7940,7 +9381,7 @@ impl SsaLowerer {
     let callPtr = run emitLoad(&mut self.f, ptrKind, clAddr, self.ptrBytes, ptrAlign, false)
     let fnPtrTy = Closures.closureCallFnPtrType(&session.types, clTy)
     let fnPtrNode = session.types.node(session.types.unbrandValue(fnPtrTy))
-    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer || fnPtrNode.kind == TypeKind.Ref {
       session.types.unbrandValue(fnPtrNode.inner)
     } else {
       session.types.unbrandValue(fnPtrTy)
@@ -7973,7 +9414,7 @@ impl SsaLowerer {
     )
   }
 
-  /// Lowers `fail err` (`ExprKind.EffectFail`): records the trace root and returns `Err(err)`.
+  /// Lowers `fail err` (`ExprKind.EffectFail`): records the trace root, unwinds drops LIFO, and returns `Err(err)`.
   effect fn lowerEffectFail(
     self: &mut Self,
     ex: TypedExpr,
@@ -8001,6 +9442,10 @@ impl SsaLowerer {
     let dstErr = if fd.retPayloadOffset == 0 { retSlot } else { run self.f.offset(retSlot, fd.retPayloadOffset) }
     run SsaLowerer.storeValueAt(&mut self.*, dstErr, errRaw, errEx.ty, fd.errTy, &session.types)
     run SsaLowerer.pushErrorTraceFrame(&mut self.*, ex.span.line, fd.traceKind, session, idents)
+    if self.hasActiveDrops {
+      run SsaLowerer.emitActiveTempDropsNoPop(&mut self.*, &session.types)
+      run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, usize.ZERO, &session.types)
+    }
     run SsaLowerer.emitReturn(&mut self.*, retSlot, fd.wireRetTy, &session.types)
     return none()
   }
@@ -8129,7 +9574,7 @@ impl SsaLowerer {
       return callRes
     }
 
-    // Fallible operand inside a fallible effect context: unwrap `Ok`, return `Err` early (mirrors `try`).
+    // Fallible operand inside a fallible effect context: unwrap `Ok`, unwind drops LIFO & return `Err` early.
     let rawTagVal = run SsaLowerer.loadLValue(&mut self.*, plainLValue(callRes, er.srcTagTy, false), &session.types)
     let srcTagKind = self.f.kindOf(rawTagVal)
     let okConst = run self.f.constant(srcTagKind, i64.wrappingToU64(er.okTagValue))
@@ -8151,6 +9596,10 @@ impl SsaLowerer {
       let dstErrAddr = if er.retPayloadOffset == 0 { retSlot } else { run self.f.offset(retSlot, er.retPayloadOffset) }
       run self.f.copyBytes(dstErrAddr, srcErrAddr, errLay.size)
     }
+    if self.hasActiveDrops {
+      run SsaLowerer.emitActiveTempDropsNoPop(&mut self.*, &session.types)
+      run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, usize.ZERO, &session.types)
+    }
     run SsaLowerer.emitReturn(&mut self.*, retSlot, er.enclosingWireTy, &session.types)
 
     self.f.startBlock(okBlk)
@@ -8170,7 +9619,7 @@ impl SsaLowerer {
   }
 
   /// Fills the closure/thunk env struct at `envSlot` from `caps` (reference captures store the address of the
-  /// outer binding, by-value captures copy it).
+  /// outer binding, by-value captures copy it and clear moved outer locals' drop flags).
   effect fn populateCaptureEnv(
     self: &mut Self,
     envSlot: u64,
@@ -8211,6 +9660,13 @@ impl SsaLowerer {
               run self.f.store(val, envFieldAddr, 0, sAl)
             }
           }
+          if self.hasActiveDrops && !c.outerIsCapture && c.outerDeclId != NO_DECL && !session.types.isCopy(c.outerTy) {
+            if u32.bitAnd(c.outerDeclId, 0x80000000) != 0 || SsaLowerer.inClosureScope(&self.*) {
+              run SsaLowerer.setStmtLocalDropFlag(&mut self.*, c.outerDeclId, false)
+            } else {
+              run SsaLowerer.clearLocalDropFlag(&mut self.*, u32.toUsize(c.outerDeclId))
+            }
+          }
         }
       } else {
         let ptrVal = if outerAddr != none() { outerAddr } else { run self.f.null() }
@@ -8245,9 +9701,7 @@ impl SsaLowerer {
       run self.f.null()
     } else {
       let envLay = run SsaLowerer.layoutOf(&self.*, &session.types, th.envTy)
-      // An env of at most one pointer word is passed by value in the `env` word itself, so such an effect may
-      // outlive this frame (e.g. an effect returned from an `Effect.flatMap` closure); larger envs live here.
-      let inlineEnv = envLay.size <= self.ptrBytes
+      let inlineEnv = run isInlineEffectEnv(th, &session.types, &self.target, self.ptrBytes)
       let envSlotSize = if inlineEnv { self.ptrBytes } else { envLay.size }
       let envSlot = run self.f.slotOf(envSlotSize, maxU64(envLay.align, if inlineEnv { self.ptrBytes } else { 1 }))
       run self.f.fill(envSlot, 0, envSlotSize)
@@ -8293,6 +9747,19 @@ impl SsaLowerer {
         let word = run self.f.load(Kind.integer(self.ptrBits), envSlot, 0, ptrAlign)
         run self.f.cast(Cast.IntToPtr, word, Kind.address(self.ptrBits))
       } else {
+        if self.hasActiveDrops && th.envTy.isValid() && session.types.hasDrop(th.envTy) {
+          run List<DropEntry>.append(
+            &mut self.dropEntries,
+            DropEntry {
+              addr: envSlot,
+              ty: th.envTy,
+              localId: NO_DECL,
+              flagAddr: none(),
+              partialMask: 0,
+              stmtLocalId: NO_DECL,
+            },
+          )
+        }
         envSlot
       }
     }
@@ -8340,11 +9807,888 @@ impl SsaLowerer {
       run SsaLowerer.storeValueAt(&mut self.*, argDst, argRaw, argEx.ty, cb.argTy, &session.types)
     }
 
+    if self.hasActiveDrops && cb.envTy.isValid() && session.types.hasDrop(cb.envTy) {
+      run List<DropEntry>.append(
+        &mut self.dropEntries,
+        DropEntry {
+          addr: envSlot,
+          ty: cb.envTy,
+          localId: NO_DECL,
+          flagAddr: none(),
+          partialMask: 0,
+          stmtLocalId: NO_DECL,
+        },
+      )
+    }
     run self.f.store(envSlot, resSlot, 0, ptrAlign)
     let combSym = run Effects.mangleCombinatorThunkSymbol(Bytes.asSlice(&self.parentLinkSym), cb.thunkIdx)
     let combAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&combSym), 0, false)
     run self.f.store(combAddr, resSlot, self.ptrBytes, ptrAlign)
     return resSlot
+  }
+
+  /// Evaluates an allocator expression into the value expected by [`emitAllocatorAllocCall`] /
+  /// [`emitAllocatorFreeCall`] (`&mut dyn Allocator` fat-pointer address or concrete pointer value).
+  effect fn evalAllocatorExpr(
+    self: &mut Self,
+    allocExprId: u32,
+    isDyn: bool,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let allocEx = body.typed.getExpr(allocExprId)
+    if isDyn {
+      if allocEx.isLvalue {
+        return (run SsaLowerer.lowerLValue(&mut self.*, allocExprId, body, unitDecls, session, embedPool, idents)).addr
+      }
+      return run SsaLowerer.lowerExpr(&mut self.*, allocExprId, body, unitDecls, session, embedPool, idents)
+    }
+    let uq = session.types.unbrandValue(allocEx.ty)
+    let k = session.types.node(uq).kind
+    if k == TypeKind.Ref || k == TypeKind.Pointer {
+      return run SsaLowerer.lowerExpr(&mut self.*, allocExprId, body, unitDecls, session, embedPool, idents)
+    }
+    if allocEx.isLvalue {
+      return (run SsaLowerer.lowerLValue(&mut self.*, allocExprId, body, unitDecls, session, embedPool, idents)).addr
+    }
+    return run SsaLowerer.lowerExpr(&mut self.*, allocExprId, body, unitDecls, session, embedPool, idents)
+  }
+
+  /// Calls `alloc.alloc(Layout { size, align })` returning the `Result<*void, AllocError>` stack slot.
+  effect fn emitAllocatorAllocCall(
+    self: &mut Self,
+    disp: &AllocatorDispatch,
+    allocVal: u64,
+    sizeBytes: u64,
+    alignBytes: u64,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, disp.layoutTy)
+    let layoutSlot = run self.f.slotOf(lay.size, lay.align)
+    run self.f.fill(layoutSlot, 0, lay.size)
+    let szC = run self.f.integer(self.ptrBits, sizeBytes)
+    let alC = run self.f.integer(self.ptrBits, if alignBytes == 0 { 1 } else { alignBytes })
+    run self.f.store(szC, layoutSlot, 0, ptrAlign)
+    run self.f.store(alC, layoutSlot, self.ptrBytes, ptrAlign)
+
+    let fnNode = session.types.node(disp.allocFnTy)
+    let recvTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) > usize.ZERO {
+      List<TypeId>.get(&fnNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    let argVals = [layoutSlot]
+    let argTys = [disp.layoutTy]
+    if disp.isDyn {
+      let dataPtr = run emitLoad(&mut self.f, ptrKind, allocVal, 0, ptrAlign, false)
+      let vtablePtr = run emitLoad(&mut self.f, ptrKind, allocVal, self.ptrBytes, ptrAlign, false)
+      let fnPtr = run self.f.load(ptrKind, vtablePtr, u32.toU64(disp.allocMethodIdx) * self.ptrBytes, ptrAlign)
+      return run SsaLowerer.lowerCallValues(
+        &mut self.*,
+        disp.allocFnTy,
+        disp.allocRetTy,
+        false,
+        b"",
+        fnPtr,
+        true,
+        dataPtr,
+        recvTy,
+        &argVals,
+        &argTys,
+        body,
+        unitDecls,
+        session,
+        embedPool,
+        idents,
+      )
+    }
+    return run SsaLowerer.lowerCallValues(
+      &mut self.*,
+      disp.allocFnTy,
+      disp.allocRetTy,
+      true,
+      Bytes.asSlice(&disp.allocDirectSym),
+      none(),
+      true,
+      allocVal,
+      recvTy,
+      &argVals,
+      &argTys,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+  }
+
+  /// Calls `alloc.free(ptrToFree, Layout { size, align })`.
+  effect fn emitAllocatorFreeCall(
+    self: &mut Self,
+    disp: &AllocatorDispatch,
+    allocVal: u64,
+    ptrToFree: u64,
+    sizeBytes: u64,
+    alignBytes: u64,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if !disp.valid || disp.freeMethodIdx == u32.MAX || !disp.freeFnTy.isValid() {
+      return ()
+    }
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let lay = run SsaLowerer.layoutOf(&self.*, &session.types, disp.layoutTy)
+    let layoutSlot = run self.f.slotOf(lay.size, lay.align)
+    run self.f.fill(layoutSlot, 0, lay.size)
+    let szC = run self.f.integer(self.ptrBits, sizeBytes)
+    let alC = run self.f.integer(self.ptrBits, if alignBytes == 0 { 1 } else { alignBytes })
+    run self.f.store(szC, layoutSlot, 0, ptrAlign)
+    run self.f.store(alC, layoutSlot, self.ptrBytes, ptrAlign)
+
+    let fnNode = session.types.node(disp.freeFnTy)
+    let recvTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) > usize.ZERO {
+      List<TypeId>.get(&fnNode.params, usize.ZERO)
+    } else {
+      session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    }
+    let ptrArgTy = if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) >= 2 {
+      List<TypeId>.get(&fnNode.params, usize.ONE)
+    } else {
+      recvTy
+    }
+    let argVals = [ptrToFree, layoutSlot]
+    let argTys = [ptrArgTy, disp.layoutTy]
+    let voidTy = session.types.voidType()
+    if disp.isDyn {
+      let dataPtr = run emitLoad(&mut self.f, ptrKind, allocVal, 0, ptrAlign, false)
+      let vtablePtr = run emitLoad(&mut self.f, ptrKind, allocVal, self.ptrBytes, ptrAlign, false)
+      let fnPtr = run self.f.load(ptrKind, vtablePtr, u32.toU64(disp.freeMethodIdx) * self.ptrBytes, ptrAlign)
+      drop run SsaLowerer.lowerCallValues(
+        &mut self.*,
+        disp.freeFnTy,
+        voidTy,
+        false,
+        b"",
+        fnPtr,
+        true,
+        dataPtr,
+        recvTy,
+        &argVals,
+        &argTys,
+        body,
+        unitDecls,
+        session,
+        embedPool,
+        idents,
+      )
+      return ()
+    }
+    if Bytes.length(&disp.freeDirectSym) > usize.ZERO {
+      drop run SsaLowerer.lowerCallValues(
+        &mut self.*,
+        disp.freeFnTy,
+        voidTy,
+        true,
+        Bytes.asSlice(&disp.freeDirectSym),
+        none(),
+        true,
+        allocVal,
+        recvTy,
+        &argVals,
+        &argTys,
+        body,
+        unitDecls,
+        session,
+        embedPool,
+        idents,
+      )
+    }
+    return ()
+  }
+
+  /// Writes the 5 canonical fields `{ env, entry, dropEnv, envSize, envAlign }` into a `HeapClosure`
+  /// or `HeapEffect` stack slot using its exact `RecordLayout`.
+  effect fn storeHeapWrapperStruct(
+    self: &mut Self,
+    dstSlot: u64,
+    heapTy: TypeId,
+    envPtr: u64,
+    entryPtr: u64,
+    dropEnvPtr: u64,
+    envSize: u64,
+    envAlign: u64,
+    types: &TypeArena,
+  ) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let szC = run self.f.integer(self.ptrBits, envSize)
+    let alC = run self.f.integer(self.ptrBits, if envAlign == 0 { 1 } else { envAlign })
+    let uq = types.unbrandValue(heapTy)
+    let n = types.node(uq)
+    if n.kind == TypeKind.Tag {
+      if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(types, n.tag, &self.target) {
+        let flays = List<FieldLayout>.asSlice(&rlay.fields)
+        if flays.length >= 1 { run self.f.store(envPtr, dstSlot, flays[0].byteOffset, ptrAlign) }
+        if flays.length >= 2 { run self.f.store(entryPtr, dstSlot, flays[usize.ONE].byteOffset, ptrAlign) }
+        if flays.length >= 3 { run self.f.store(dropEnvPtr, dstSlot, flays[2].byteOffset, ptrAlign) }
+        if flays.length >= 4 { run self.f.store(szC, dstSlot, flays[3].byteOffset, ptrAlign) }
+        if flays.length >= 5 { run self.f.store(alC, dstSlot, flays[4].byteOffset, ptrAlign) }
+        return ()
+      }
+    }
+    run self.f.store(envPtr, dstSlot, 0, ptrAlign)
+    run self.f.store(entryPtr, dstSlot, self.ptrBytes, ptrAlign)
+    run self.f.store(dropEnvPtr, dstSlot, self.ptrBytes * 2, ptrAlign)
+    run self.f.store(szC, dstSlot, self.ptrBytes * 3, ptrAlign)
+    run self.f.store(alC, dstSlot, self.ptrBytes * 4, ptrAlign)
+    return ()
+  }
+
+  /// Lowers `Closure.alloc(alloc, closure)` (`ExprKind.ClosureAlloc`, `#6` §2.3) returning
+  /// `Result<HeapClosure<FnSig>, AllocError>`.
+  effect fn lowerClosureAlloc(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let allocIdx = ex.lhs
+    let rec = body.typed.getHeapClosureAlloc(allocIdx)
+    let types = &session.types
+    let outerResTy = ex.ty
+    let heapTy = rec.heapTy
+    let outerWire = run resultWireInfo(types, outerResTy, &self.target)
+    let outerIsResult = outerWire.valid && !types.unbrandValue(outerResTy).equals(types.unbrandValue(heapTy))
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let ptrKind = Kind.address(self.ptrBits)
+    let dropSym = run mangleHeapClosureDropSymbol(Bytes.asSlice(&self.parentLinkSym), allocIdx)
+    let dropAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&dropSym), 0, false)
+
+    let innerClosureId = unwrapMoveAndBrandExpr(body, rec.closureExpr)
+    let clEx = body.typed.getExpr(innerClosureId)
+
+    // Non-lambda closure expression (e.g. `FnToClosure` or existing closure value): wrap with no-op dropEnv.
+    if clEx.kind != ExprKind.ClosurePack {
+      let clSlot = run SsaLowerer.lowerExpr(&mut self.*, rec.closureExpr, body, unitDecls, session, embedPool, idents)
+      let envVal = run emitLoad(&mut self.f, ptrKind, clSlot, 0, ptrAlign, false)
+      let callPtr = run emitLoad(&mut self.f, ptrKind, clSlot, self.ptrBytes, ptrAlign, false)
+      let hLay = run SsaLowerer.layoutOf(&self.*, types, heapTy)
+      let hSlot = run self.f.slotOf(hLay.size, hLay.align)
+      run self.f.fill(hSlot, 0, hLay.size)
+      run SsaLowerer.storeHeapWrapperStruct(&mut self.*, hSlot, heapTy, envVal, callPtr, dropAddr, 0, 1, types)
+      if outerIsResult {
+        return run SsaLowerer.buildOkResult(&mut self.*, hSlot, heapTy, outerResTy, types)
+      }
+      return hSlot
+    }
+
+    let dp = body.typed.getClosurePack(clEx.lhs)
+    let lam = body.typed.getLambda(dp.lambdaIdx)
+    let callSym = run Closures.mangleLambdaSymbol(Bytes.asSlice(&self.parentLinkSym), dp.lambdaIdx, false)
+    let callAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&callSym), 0, false)
+    let caps = List<LambdaCapture>.asSlice(&lam.captures)
+
+    // Zero captures or <=8-byte `!hasDrop` inline move closure: zero heap allocation needed!
+    let inlineEnv = run isInlineClosureEnv(lam, types, &self.target, self.ptrBytes)
+    if caps.length == usize.ZERO || inlineEnv {
+      let envVal = if caps.length == usize.ZERO {
+        run self.f.null()
+      } else {
+        let tmpSlot = run self.f.slotOf(self.ptrBytes, self.ptrBytes)
+        run self.f.fill(tmpSlot, 0, self.ptrBytes)
+        run SsaLowerer.populateCaptureEnv(&mut self.*, tmpSlot, caps, lam.envTagId, lam.envTy, body, session, idents)
+        let word = run self.f.load(Kind.integer(self.ptrBits), tmpSlot, 0, ptrAlign)
+        run self.f.cast(Cast.IntToPtr, word, ptrKind)
+      }
+      let hLay = run SsaLowerer.layoutOf(&self.*, types, heapTy)
+      let hSlot = run self.f.slotOf(hLay.size, hLay.align)
+      run self.f.fill(hSlot, 0, hLay.size)
+      run SsaLowerer.storeHeapWrapperStruct(&mut self.*, hSlot, heapTy, envVal, callAddr, dropAddr, 0, 1, types)
+      if outerIsResult {
+        return run SsaLowerer.buildOkResult(&mut self.*, hSlot, heapTy, outerResTy, types)
+      }
+      return hSlot
+    }
+
+    // Heap-allocate `lam.envTy` through `rec.allocExpr` and populate captures in place.
+    let allocEx = body.typed.getExpr(rec.allocExpr)
+    let disp = run resolveAllocatorMethods(
+      allocEx.ty,
+      session,
+      unitDecls,
+      List<LinkFact>.asSlice(&self.linkFacts),
+      idents,
+      &self.target,
+    )
+    let outLay = run SsaLowerer.layoutOf(&self.*, types, outerResTy)
+    let outSlot = run self.f.slotOf(outLay.size, outLay.align)
+    run self.f.fill(outSlot, 0, outLay.size)
+    if !disp.valid {
+      return outSlot
+    }
+
+    let allocVal = run SsaLowerer.evalAllocatorExpr(&mut self.*, rec.allocExpr, disp.isDyn, body, unitDecls, session, embedPool, idents)
+    let envLay = run SsaLowerer.layoutOf(&self.*, types, lam.envTy)
+    let allocResSlot = run SsaLowerer.emitAllocatorAllocCall(
+      &mut self.*,
+      &disp,
+      allocVal,
+      envLay.size,
+      envLay.align,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+    let allocWire = run resultWireInfo(types, disp.allocRetTy, &self.target)
+    let rawTag = run SsaLowerer.loadLValue(&mut self.*, plainLValue(allocResSlot, allocWire.tagTy, false), types)
+    let okConst = run self.f.constant(self.f.kindOf(rawTag), i64.wrappingToU64(allocWire.okTagValue))
+    let isOk = run self.f.compare(Predicate.Eq, rawTag, okConst)
+    let okBlk = run self.f.newBlock()
+    let errBlk = run self.f.newBlock()
+    let doneBlk = run self.f.newBlock()
+    run self.f.branchExpecting(isOk, okBlk, errBlk, expectTrue)
+
+    self.f.startBlock(errBlk)
+    if outerIsResult {
+      let errLay = run SsaLowerer.layoutOf(&self.*, types, allocWire.errTy)
+      let srcErrAddr = if allocWire.payloadOff == 0 { allocResSlot } else { run self.f.offset(allocResSlot, allocWire.payloadOff) }
+      let errSlot = run SsaLowerer.buildErrResultFrom(&mut self.*, outerResTy, srcErrAddr, errLay.size, types)
+      if outLay.size > 0 {
+        run self.f.copyBytes(outSlot, errSlot, outLay.size)
+      }
+    }
+    run self.f.jump(doneBlk)
+
+    self.f.startBlock(okBlk)
+    let okPtrAddr = if allocWire.payloadOff == 0 { allocResSlot } else { run self.f.offset(allocResSlot, allocWire.payloadOff) }
+    let heapPtr = run self.f.load(ptrKind, okPtrAddr, 0, ptrAlign)
+    if envLay.size > 0 {
+      run self.f.fill(heapPtr, 0, envLay.size)
+    }
+    run SsaLowerer.populateCaptureEnv(&mut self.*, heapPtr, caps, lam.envTagId, lam.envTy, body, session, idents)
+    let hLay = run SsaLowerer.layoutOf(&self.*, types, heapTy)
+    let hSlot = run self.f.slotOf(hLay.size, hLay.align)
+    run self.f.fill(hSlot, 0, hLay.size)
+    run SsaLowerer.storeHeapWrapperStruct(&mut self.*, hSlot, heapTy, heapPtr, callAddr, dropAddr, envLay.size, envLay.align, types)
+    if outerIsResult {
+      let okRes = run SsaLowerer.buildOkResult(&mut self.*, hSlot, heapTy, outerResTy, types)
+      if outLay.size > 0 {
+        run self.f.copyBytes(outSlot, okRes, outLay.size)
+      }
+    } else if outLay.size > 0 {
+      run self.f.copyBytes(outSlot, hSlot, outLay.size)
+    }
+    run self.f.jump(doneBlk)
+
+    self.f.startBlock(doneBlk)
+    return outSlot
+  }
+
+  /// Counts how many heap allocations `lowerHeapEffectNode` may perform for `exprId` so `lowerEffectAlloc`
+  /// can allocate one pre-branch rollback tracking array dominating `oomErrBlk`.
+  effect fn countHeapEffectAllocSlots(
+    self: &Self,
+    exprId: u32,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    if exprId == NO_EXPR { return 0 }
+    let innerId = unwrapMoveAndBrandExpr(body, exprId)
+    if innerId == NO_EXPR { return 0 }
+    let nodeEx = body.typed.getExpr(innerId)
+    if nodeEx.kind == ExprKind.EffectThunk {
+      let th = body.typed.getEffectThunk(nodeEx.lhs)
+      if !th.envTy.isValid() { return 0 }
+      if run isInlineEffectEnv(th, types, &self.target, self.ptrBytes) { return 0 }
+      return 1
+    }
+    if nodeEx.kind == ExprKind.EffectComb {
+      let cb = body.typed.getEffectComb(nodeEx.lhs)
+      let mut total = run SsaLowerer.countHeapEffectAllocSlots(&self.*, cb.srcExprId, body, types)
+      if cb.argExprId != NO_EXPR {
+        let argInnerId = unwrapMoveAndBrandExpr(body, cb.argExprId)
+        if argInnerId != NO_EXPR {
+          let argEx = body.typed.getExpr(argInnerId)
+          if argEx.kind == ExprKind.ClosurePack {
+            let dp = body.typed.getClosurePack(argEx.lhs)
+            if !dp.asFnPtr {
+              let lam = body.typed.getLambda(dp.lambdaIdx)
+              let caps = List<LambdaCapture>.asSlice(&lam.captures)
+              if caps.length > usize.ZERO && !(run isInlineClosureEnv(lam, types, &self.target, self.ptrBytes)) {
+                total = total + 1
+              }
+            }
+          }
+        }
+      }
+      return total + 1
+    }
+    return 0
+  }
+
+  /// Recursively allocates an `EffectThunk` / `EffectComb` tree (and any embedded non-inline `ClosurePack`
+  /// combinator arguments) on `allocVal`, tracking allocated buffers in pre-branch `trackBase` for OOM rollback.
+  effect fn lowerHeapEffectNode(
+    self: &mut Self,
+    exprId: u32,
+    disp: &AllocatorDispatch,
+    allocVal: u64,
+    isArena: bool,
+    oomErrBlk: &mut usize,
+    errPayloadSlot: u64,
+    errPayloadSize: u64,
+    trackBase: u64,
+    nextTrackIdx: &mut u64,
+    cleanupNodes: &mut List<HeapAllocCleanupItem>,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> EffectPair
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let types = &session.types
+    let ptrKind = Kind.address(self.ptrBits)
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let innerId = unwrapMoveAndBrandExpr(body, exprId)
+    let nodeEx = body.typed.getExpr(innerId)
+
+    if nodeEx.kind == ExprKind.EffectThunk {
+      let th = body.typed.getEffectThunk(nodeEx.lhs)
+      let thunkSym = run Effects.mangleEffectThunkSymbol(Bytes.asSlice(&self.parentLinkSym), th.idx)
+      let runPtr = run self.f.definedSymbolAddress(Bytes.asSlice(&thunkSym), 0, false)
+      if !th.envTy.isValid() {
+        return EffectPair { envPtr: run self.f.null(), runPtr: runPtr, envSize: 0, envAlign: 1 }
+      }
+      let envLay = run SsaLowerer.layoutOf(&self.*, types, th.envTy)
+      let inlineEnv = run isInlineEffectEnv(th, types, &self.target, self.ptrBytes)
+      if inlineEnv {
+        let tmpSlot = run self.f.slotOf(self.ptrBytes, self.ptrBytes)
+        run self.f.fill(tmpSlot, 0, self.ptrBytes)
+        match th.kind {
+          EffectThunkKind.FnCall => {
+            let callArgSlice = List<u32>.asSlice(&body.typed.callArgs)
+            let di = u32.toUsize(th.calleeDeclId)
+            let calleeNode = if di < unitDecls.length {
+              types.node(types.unbrandValue(unitDecls[di].ty))
+            } else {
+              types.node(types.voidType())
+            }
+            let mut ai = usize.ZERO
+            while ai < u32.toUsize(th.argCount) {
+              let aId = callArgSlice[u32.toUsize(th.argsStart) + ai]
+              let aEx = body.typed.getExpr(aId)
+              let raw = run SsaLowerer.lowerExpr(&mut self.*, aId, body, unitDecls, session, embedPool, idents)
+              let fieldTy = if calleeNode.kind == TypeKind.Function && ai < List<TypeId>.length(&calleeNode.params) {
+                List<TypeId>.get(&calleeNode.params, ai)
+              } else {
+                aEx.ty
+              }
+              let off = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, types, th.envTagId, th.envTy, usize.toU32(ai))
+              let dst = if off == 0 { tmpSlot } else { run self.f.offset(tmpSlot, off) }
+              run SsaLowerer.storeValueAt(&mut self.*, dst, raw, aEx.ty, fieldTy, types)
+              ai = ai + usize.ONE
+            }
+          }
+          EffectThunkKind.Block => {
+            run SsaLowerer.populateCaptureEnv(&mut self.*, tmpSlot, List<LambdaCapture>.asSlice(&th.captures), th.envTagId, th.envTy, body, session, idents)
+          }
+        }
+        let word = run self.f.load(Kind.integer(self.ptrBits), tmpSlot, 0, ptrAlign)
+        let inlinePtr = run self.f.cast(Cast.IntToPtr, word, ptrKind)
+        return EffectPair { envPtr: inlinePtr, runPtr: runPtr, envSize: 0, envAlign: 1 }
+      }
+
+      // Heap/arena allocate `th.envTy`.
+      if oomErrBlk.* == usize.MAX {
+        oomErrBlk.* = run self.f.newBlock()
+      }
+      let allocResSlot = run SsaLowerer.emitAllocatorAllocCall(
+        &mut self.*, disp, allocVal, envLay.size, envLay.align, body, unitDecls, session, embedPool, idents,
+      )
+      let allocWire = run resultWireInfo(types, disp.allocRetTy, &self.target)
+      let rawTag = run SsaLowerer.loadLValue(&mut self.*, plainLValue(allocResSlot, allocWire.tagTy, false), types)
+      let okConst = run self.f.constant(self.f.kindOf(rawTag), i64.wrappingToU64(allocWire.okTagValue))
+      let isOk = run self.f.compare(Predicate.Eq, rawTag, okConst)
+      let okBlk = run self.f.newBlock()
+      let errCopyBlk = run self.f.newBlock()
+      run self.f.branchExpecting(isOk, okBlk, errCopyBlk, expectTrue)
+
+      self.f.startBlock(errCopyBlk)
+      if errPayloadSize > 0 {
+        let srcErr = if allocWire.payloadOff == 0 { allocResSlot } else { run self.f.offset(allocResSlot, allocWire.payloadOff) }
+        run self.f.copyBytes(errPayloadSlot, srcErr, errPayloadSize)
+      }
+      run self.f.jump(oomErrBlk.*)
+
+      self.f.startBlock(okBlk)
+      let okPtrAddr = if allocWire.payloadOff == 0 { allocResSlot } else { run self.f.offset(allocResSlot, allocWire.payloadOff) }
+      let heapPtr = run self.f.load(ptrKind, okPtrAddr, 0, ptrAlign)
+      if envLay.size > 0 {
+        run self.f.fill(heapPtr, 0, envLay.size)
+      }
+      match th.kind {
+        EffectThunkKind.FnCall => {
+          let callArgSlice = List<u32>.asSlice(&body.typed.callArgs)
+          let di = u32.toUsize(th.calleeDeclId)
+          let calleeNode = if di < unitDecls.length {
+            types.node(types.unbrandValue(unitDecls[di].ty))
+          } else {
+            types.node(types.voidType())
+          }
+          let mut ai = usize.ZERO
+          while ai < u32.toUsize(th.argCount) {
+            let aId = callArgSlice[u32.toUsize(th.argsStart) + ai]
+            let aEx = body.typed.getExpr(aId)
+            let raw = run SsaLowerer.lowerExpr(&mut self.*, aId, body, unitDecls, session, embedPool, idents)
+            let fieldTy = if calleeNode.kind == TypeKind.Function && ai < List<TypeId>.length(&calleeNode.params) {
+              List<TypeId>.get(&calleeNode.params, ai)
+            } else {
+              aEx.ty
+            }
+            let off = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, types, th.envTagId, th.envTy, usize.toU32(ai))
+            let dst = if off == 0 { heapPtr } else { run self.f.offset(heapPtr, off) }
+            run SsaLowerer.storeValueAt(&mut self.*, dst, raw, aEx.ty, fieldTy, types)
+            ai = ai + usize.ONE
+          }
+        }
+        EffectThunkKind.Block => {
+          run SsaLowerer.populateCaptureEnv(&mut self.*, heapPtr, List<LambdaCapture>.asSlice(&th.captures), th.envTagId, th.envTy, body, session, idents)
+        }
+      }
+      if !isArena && trackBase != none() {
+        let slotOff = nextTrackIdx.* * self.ptrBytes
+        nextTrackIdx.* = nextTrackIdx.* + 1
+        run self.f.store(heapPtr, trackBase, slotOff, ptrAlign)
+        run List<HeapAllocCleanupItem>.append(&mut cleanupNodes.*, HeapAllocCleanupItem { slotByteOff: slotOff, ty: th.envTy, size: envLay.size, align: envLay.align })
+      }
+      return EffectPair { envPtr: heapPtr, runPtr: runPtr, envSize: envLay.size, envAlign: envLay.align }
+    }
+
+    if nodeEx.kind == ExprKind.EffectComb {
+      let cb = body.typed.getEffectComb(nodeEx.lhs)
+      let combSym = run Effects.mangleCombinatorThunkSymbol(Bytes.asSlice(&self.parentLinkSym), cb.thunkIdx)
+      let runPtr = run self.f.definedSymbolAddress(Bytes.asSlice(&combSym), 0, false)
+
+      // 1. Recursively allocate the inner source effect.
+      let srcPair = run SsaLowerer.lowerHeapEffectNode(
+        &mut self.*,
+        cb.srcExprId,
+        disp,
+        allocVal,
+        isArena,
+        &mut oomErrBlk.*,
+        errPayloadSlot,
+        errPayloadSize,
+        trackBase,
+        &mut nextTrackIdx.*,
+        &mut cleanupNodes.*,
+        body,
+        unitDecls,
+        session,
+        embedPool,
+        idents,
+      )
+
+      // 2. Evaluate the combinator argument (heap/arena-allocating any non-inline ClosurePack arg!).
+      let mut argVal = none()
+      let mut argSrcTy = cb.argTy
+      if cb.argExprId != NO_EXPR {
+        let argInnerId = unwrapMoveAndBrandExpr(body, cb.argExprId)
+        let argEx = body.typed.getExpr(argInnerId)
+        argSrcTy = argEx.ty
+        let mut didHeapClosureArg = false
+        if argEx.kind == ExprKind.ClosurePack {
+          let dp = body.typed.getClosurePack(argEx.lhs)
+          if !dp.asFnPtr {
+            let lam = body.typed.getLambda(dp.lambdaIdx)
+            let caps = List<LambdaCapture>.asSlice(&lam.captures)
+            let isInl = run isInlineClosureEnv(lam, types, &self.target, self.ptrBytes)
+            if caps.length > usize.ZERO && !isInl {
+              didHeapClosureArg = true
+              let cEnvLay = run SsaLowerer.layoutOf(&self.*, types, lam.envTy)
+              if oomErrBlk.* == usize.MAX {
+                oomErrBlk.* = run self.f.newBlock()
+              }
+              let cAllocRes = run SsaLowerer.emitAllocatorAllocCall(
+                &mut self.*, disp, allocVal, cEnvLay.size, cEnvLay.align, body, unitDecls, session, embedPool, idents,
+              )
+              let allocWire = run resultWireInfo(types, disp.allocRetTy, &self.target)
+              let rawTag = run SsaLowerer.loadLValue(&mut self.*, plainLValue(cAllocRes, allocWire.tagTy, false), types)
+              let okConst = run self.f.constant(self.f.kindOf(rawTag), i64.wrappingToU64(allocWire.okTagValue))
+              let isOk = run self.f.compare(Predicate.Eq, rawTag, okConst)
+              let okBlk = run self.f.newBlock()
+              let errCopyBlk = run self.f.newBlock()
+              run self.f.branchExpecting(isOk, okBlk, errCopyBlk, expectTrue)
+
+              self.f.startBlock(errCopyBlk)
+              if errPayloadSize > 0 {
+                let srcErr = if allocWire.payloadOff == 0 { cAllocRes } else { run self.f.offset(cAllocRes, allocWire.payloadOff) }
+                run self.f.copyBytes(errPayloadSlot, srcErr, errPayloadSize)
+              }
+              run self.f.jump(oomErrBlk.*)
+
+              self.f.startBlock(okBlk)
+              let okPtrAddr = if allocWire.payloadOff == 0 { cAllocRes } else { run self.f.offset(cAllocRes, allocWire.payloadOff) }
+              let cHeapPtr = run self.f.load(ptrKind, okPtrAddr, 0, ptrAlign)
+              if cEnvLay.size > 0 {
+                run self.f.fill(cHeapPtr, 0, cEnvLay.size)
+              }
+              run SsaLowerer.populateCaptureEnv(&mut self.*, cHeapPtr, caps, lam.envTagId, lam.envTy, body, session, idents)
+              if !isArena && trackBase != none() {
+                let slotOff = nextTrackIdx.* * self.ptrBytes
+                nextTrackIdx.* = nextTrackIdx.* + 1
+                run self.f.store(cHeapPtr, trackBase, slotOff, ptrAlign)
+                run List<HeapAllocCleanupItem>.append(&mut cleanupNodes.*, HeapAllocCleanupItem { slotByteOff: slotOff, ty: lam.envTy, size: cEnvLay.size, align: cEnvLay.align })
+              }
+              let clLay = run SsaLowerer.layoutOf(&self.*, types, dp.dstTy)
+              let clSlot = run self.f.slotOf(clLay.size, clLay.align)
+              run self.f.store(cHeapPtr, clSlot, 0, ptrAlign)
+              let cSym = run Closures.mangleLambdaSymbol(Bytes.asSlice(&self.parentLinkSym), dp.lambdaIdx, false)
+              let cAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&cSym), 0, false)
+              run self.f.store(cAddr, clSlot, self.ptrBytes, ptrAlign)
+              argVal = clSlot
+            }
+          }
+        }
+        if !didHeapClosureArg {
+          argVal = run SsaLowerer.lowerExpr(&mut self.*, cb.argExprId, body, unitDecls, session, embedPool, idents)
+        }
+      }
+
+      // 3. Allocate `cb.envTy` (`{ src, arg }`) on the heap/arena.
+      let envLay = run SsaLowerer.layoutOf(&self.*, types, cb.envTy)
+      if oomErrBlk.* == usize.MAX {
+        oomErrBlk.* = run self.f.newBlock()
+      }
+      let allocResSlot = run SsaLowerer.emitAllocatorAllocCall(
+        &mut self.*, disp, allocVal, envLay.size, envLay.align, body, unitDecls, session, embedPool, idents,
+      )
+      let allocWire = run resultWireInfo(types, disp.allocRetTy, &self.target)
+      let rawTag = run SsaLowerer.loadLValue(&mut self.*, plainLValue(allocResSlot, allocWire.tagTy, false), types)
+      let okConst = run self.f.constant(self.f.kindOf(rawTag), i64.wrappingToU64(allocWire.okTagValue))
+      let isOk = run self.f.compare(Predicate.Eq, rawTag, okConst)
+      let okBlk = run self.f.newBlock()
+      let errCopyBlk = run self.f.newBlock()
+      run self.f.branchExpecting(isOk, okBlk, errCopyBlk, expectTrue)
+
+      self.f.startBlock(errCopyBlk)
+      if errPayloadSize > 0 {
+        let srcErr = if allocWire.payloadOff == 0 { allocResSlot } else { run self.f.offset(allocResSlot, allocWire.payloadOff) }
+        run self.f.copyBytes(errPayloadSlot, srcErr, errPayloadSize)
+      }
+      run self.f.jump(oomErrBlk.*)
+
+      self.f.startBlock(okBlk)
+      let okPtrAddr = if allocWire.payloadOff == 0 { allocResSlot } else { run self.f.offset(allocResSlot, allocWire.payloadOff) }
+      let combHeapPtr = run self.f.load(ptrKind, okPtrAddr, 0, ptrAlign)
+      if envLay.size > 0 {
+        run self.f.fill(combHeapPtr, 0, envLay.size)
+      }
+      let srcOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, types, cb.envTagId, cb.envTy, 0)
+      let srcDst = if srcOff == 0 { combHeapPtr } else { run self.f.offset(combHeapPtr, srcOff) }
+      run self.f.store(srcPair.envPtr, srcDst, 0, ptrAlign)
+      run self.f.store(srcPair.runPtr, srcDst, self.ptrBytes, ptrAlign)
+      if cb.argExprId != NO_EXPR && argVal != none() {
+        let argOff = run SsaLowerer.recordTagOrTyFieldOffset(&self.*, types, cb.envTagId, cb.envTy, 1)
+        let argDst = if argOff == 0 { combHeapPtr } else { run self.f.offset(combHeapPtr, argOff) }
+        run SsaLowerer.storeValueAt(&mut self.*, argDst, argVal, argSrcTy, cb.argTy, types)
+      }
+      if !isArena && trackBase != none() {
+        let slotOff = nextTrackIdx.* * self.ptrBytes
+        nextTrackIdx.* = nextTrackIdx.* + 1
+        run self.f.store(combHeapPtr, trackBase, slotOff, ptrAlign)
+        run List<HeapAllocCleanupItem>.append(&mut cleanupNodes.*, HeapAllocCleanupItem { slotByteOff: slotOff, ty: TypeId.invalid(), size: envLay.size, align: envLay.align })
+      }
+      return EffectPair { envPtr: combHeapPtr, runPtr: runPtr, envSize: envLay.size, envAlign: envLay.align }
+    }
+
+    // Fallback: already-constructed `Effect` fat pointer value.
+    let effSlot = run SsaLowerer.lowerExpr(&mut self.*, exprId, body, unitDecls, session, embedPool, idents)
+    let envPtr = run emitLoad(&mut self.f, ptrKind, effSlot, 0, ptrAlign, false)
+    let runPtr = run emitLoad(&mut self.f, ptrKind, effSlot, self.ptrBytes, ptrAlign, false)
+    return EffectPair { envPtr: envPtr, runPtr: runPtr, envSize: 0, envAlign: 1 }
+  }
+
+  /// Lowers `Effect.alloc(alloc, eff)` (`isArena == false` -> `Result<HeapEffect<...>, AllocError>`)
+  /// and `Effect.allocIn(arena, eff)` (`isArena == true` -> `Result<Effect<'b, ...>, AllocError>`, `#6` §2.3).
+  effect fn lowerEffectAlloc(
+    self: &mut Self,
+    ex: TypedExpr,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> u64
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
+    let allocIdx = ex.lhs
+    let rec = body.typed.getHeapEffectAlloc(allocIdx)
+    let types = &session.types
+    let outerResTy = ex.ty
+    let heapTy = rec.heapTy
+    let ptrAlign = u64.toUsize(self.ptrBytes)
+    let ptrKind = Kind.address(self.ptrBits)
+
+    let allocEx = body.typed.getExpr(rec.allocExpr)
+    let disp = run resolveAllocatorMethods(
+      allocEx.ty,
+      session,
+      unitDecls,
+      List<LinkFact>.asSlice(&self.linkFacts),
+      idents,
+      &self.target,
+    )
+    let outLay = run SsaLowerer.layoutOf(&self.*, types, outerResTy)
+    let outSlot = run self.f.slotOf(outLay.size, outLay.align)
+    run self.f.fill(outSlot, 0, outLay.size)
+
+    let outerWire = run resultWireInfo(types, outerResTy, &self.target)
+    let outerIsResult = outerWire.valid && !types.unbrandValue(outerResTy).equals(types.unbrandValue(heapTy))
+    let errLay = if outerIsResult && outerWire.errTy.isValid() {
+      run SsaLowerer.layoutOf(&self.*, types, outerWire.errTy)
+    } else {
+      SizeAlign { size: 1, align: 1 }
+    }
+    let errPayloadSlot = run self.f.slotOf(errLay.size, errLay.align)
+    run self.f.fill(errPayloadSlot, 0, errLay.size)
+
+    let allocVal = if disp.valid {
+      run SsaLowerer.evalAllocatorExpr(&mut self.*, rec.allocExpr, disp.isDyn, body, unitDecls, session, embedPool, idents)
+    } else {
+      none()
+    }
+
+    // Pre-allocate and zero-fill ONE contiguous rollback pointer array BEFORE any OOM branch
+    // so `trackBase` strictly dominates `oomErrBlk` even on multi-node `EffectComb` chains!
+    let trackBase = if !rec.isArena {
+      let trackCount = run SsaLowerer.countHeapEffectAllocSlots(&self.*, rec.effectExpr, body, types)
+      if trackCount > 0 {
+        let totalTrackBytes = trackCount * self.ptrBytes
+        let tb = run self.f.slotOf(totalTrackBytes, self.ptrBytes)
+        run self.f.fill(tb, 0, totalTrackBytes)
+        tb
+      } else {
+        none()
+      }
+    } else {
+      none()
+    }
+
+    let mut oomErrBlk = usize.MAX
+    let mut nextTrackIdx: u64 = 0
+    let mut cleanupNodes = List<HeapAllocCleanupItem>.make()
+    let rootPair = run SsaLowerer.lowerHeapEffectNode(
+      &mut self.*,
+      rec.effectExpr,
+      &disp,
+      allocVal,
+      rec.isArena,
+      &mut oomErrBlk,
+      errPayloadSlot,
+      errLay.size,
+      trackBase,
+      &mut nextTrackIdx,
+      &mut cleanupNodes,
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents,
+    )
+
+    let hLay = run SsaLowerer.layoutOf(&self.*, types, heapTy)
+    let hSlot = run self.f.slotOf(hLay.size, hLay.align)
+    run self.f.fill(hSlot, 0, hLay.size)
+    if rec.isArena {
+      // Plain 16-byte `Effect<'b, ...>` `{ env, run }`.
+      run self.f.store(rootPair.envPtr, hSlot, 0, ptrAlign)
+      run self.f.store(rootPair.runPtr, hSlot, self.ptrBytes, ptrAlign)
+    } else {
+      let dropSym = run mangleHeapEffectDropSymbol(Bytes.asSlice(&self.parentLinkSym), allocIdx)
+      let dropAddr = run self.f.definedSymbolAddress(Bytes.asSlice(&dropSym), 0, false)
+      run SsaLowerer.storeHeapWrapperStruct(&mut self.*, hSlot, heapTy, rootPair.envPtr, rootPair.runPtr, dropAddr, rootPair.envSize, rootPair.envAlign, types)
+    }
+    if outerIsResult {
+      let okRes = run SsaLowerer.buildOkResult(&mut self.*, hSlot, heapTy, outerResTy, types)
+      if outLay.size > 0 {
+        run self.f.copyBytes(outSlot, okRes, outLay.size)
+      }
+    } else if outLay.size > 0 {
+      run self.f.copyBytes(outSlot, hSlot, outLay.size)
+    }
+
+    if oomErrBlk != usize.MAX {
+      let doneBlk = run self.f.newBlock()
+      run self.f.jump(doneBlk)
+
+      self.f.startBlock(oomErrBlk)
+      if !rec.isArena && trackBase != none() {
+        let mut ci = List<HeapAllocCleanupItem>.length(&cleanupNodes)
+        while ci > usize.ZERO {
+          ci = ci - usize.ONE
+          let item = List<HeapAllocCleanupItem>.get(&cleanupNodes, ci)
+          let pVal = run self.f.load(ptrKind, trackBase, item.slotByteOff, ptrAlign)
+          let nullP = run self.f.null()
+          let nonNull = run self.f.compare(Predicate.Ne, pVal, nullP)
+          let freeBlk = run self.f.newBlock()
+          let skipBlk = run self.f.newBlock()
+          run self.f.branchIf(nonNull, freeBlk, skipBlk)
+          self.f.startBlock(freeBlk)
+          if item.ty.isValid() && types.hasDrop(item.ty) {
+            run SsaLowerer.emitCallDropGlue(&mut self.*, pVal, item.ty, types)
+          }
+          run SsaLowerer.emitAllocatorFreeCall(
+            &mut self.*, &disp, allocVal, pVal, item.size, item.align, body, unitDecls, session, embedPool, idents,
+          )
+          run self.f.jump(skipBlk)
+          self.f.startBlock(skipBlk)
+        }
+      }
+      if outerIsResult {
+        let errRes = run SsaLowerer.buildErrResultFrom(&mut self.*, outerResTy, errPayloadSlot, errLay.size, types)
+        if outLay.size > 0 {
+          run self.f.copyBytes(outSlot, errRes, outLay.size)
+        }
+      }
+      run self.f.jump(doneBlk)
+
+      self.f.startBlock(doneBlk)
+    }
+    return outSlot
   }
 
   /// Lowers a service access (`ExprKind.ServiceGet`): the service fat pointer itself, or a `dyn` method call
@@ -8374,7 +10718,7 @@ impl SsaLowerer {
     let fnPtrOffset = u32.toU64(sg.methodIdx) * self.ptrBytes
     let fnPtr = run self.f.load(ptrKind, vtablePtr, fnPtrOffset, ptrAlign)
     let fnPtrNode = session.types.node(session.types.unbrandValue(sg.fnPtrTy))
-    let fnTy = if fnPtrNode.kind == TypeKind.Pointer {
+    let fnTy = if fnPtrNode.kind == TypeKind.Pointer || fnPtrNode.kind == TypeKind.Ref {
       session.types.unbrandValue(fnPtrNode.inner)
     } else {
       session.types.unbrandValue(sg.fnPtrTy)
@@ -8470,7 +10814,7 @@ impl SsaLowerer {
     self.f.startBlock(ovBlk)
     let fnPtr = run self.f.load(ptrKind, vtablePtr, u32.toU64(ac.methodIdx) * self.ptrBytes, ptrAlign)
     let fnPtrNode = session.types.node(session.types.unbrandValue(ac.fnPtrTy))
-    let ovFnTy = if fnPtrNode.kind == TypeKind.Pointer {
+    let ovFnTy = if fnPtrNode.kind == TypeKind.Pointer || fnPtrNode.kind == TypeKind.Ref {
       session.types.unbrandValue(fnPtrNode.inner)
     } else {
       session.types.unbrandValue(ac.fnPtrTy)
@@ -8833,7 +11177,7 @@ impl SsaLowerer {
     return resParam
   }
 
-  /// Lowers hygienic variant tag + payload zero-init (`Type.initVariant`, `S12c`).
+  /// Lowers hygienic variant tag + payload zero-init (`Type.initVariant`, `S12c`, `#9` #3).
   effect fn lowerInitVariant(
     self: &mut Self,
     ex: TypedExpr,
@@ -8860,9 +11204,29 @@ impl SsaLowerer {
     let tagLay = run SsaLowerer.layoutOf(&self.*, &session.types, tagTy)
     let tv = run self.f.constant(tagKind, i64.wrappingToU64(iv.tagValue))
     run self.f.store(tv, outPtr, 0, u64.toUsize(tagLay.align))
-    if iv.hasPayload && iv.payloadSize > 0 {
-      let payAddr = if iv.payloadUnionOffset == 0 { outPtr } else { run self.f.offset(outPtr, iv.payloadUnionOffset) }
-      run self.f.fill(payAddr, 0, iv.payloadSize)
+    // Zero-fill payload bytes after writing `__tag` so neither unit nor payload variants leave
+    // uninitialized bytes in the enum payload (`#9` #3).
+    let mut fillOff = iv.payloadUnionOffset
+    let mut fillSize = iv.payloadSize
+    if eNode.kind == TypeKind.Tag {
+      let rec = session.types.tagRecord(eNode.tag)
+      if rec.isTaggedEnum && List<FieldSpec>.length(&rec.fields) >= 2 {
+        if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(&session.types, eNode.tag, &self.target) {
+          let flays = List<FieldLayout>.asSlice(&rlay.fields)
+          if flays.length >= 2 {
+            let unionOff = flays[usize.ONE].byteOffset
+            let unionTail = if rlay.size > unionOff { rlay.size - unionOff } else { 0 }
+            if fillSize == 0 || unionTail > fillSize {
+              fillOff = unionOff
+              fillSize = unionTail
+            }
+          }
+        }
+      }
+    }
+    if fillSize > 0 {
+      let payAddr = if fillOff == 0 { outPtr } else { run self.f.offset(outPtr, fillOff) }
+      run self.f.fill(payAddr, 0, fillSize)
     }
     return none()
   }
@@ -8974,7 +11338,7 @@ impl SsaLowerer {
     ? &mut Allocator {
     if stmtId == NO_STMT { return () }
     let st = List<TypedStmt>.get(&body.stmts, u32.toUsize(stmtId))
-    if st.kind != StmtKind.Compound {
+    if st.kind != StmtKind.Compound && st.kind != StmtKind.UnsafeBlock {
       self.locateAt(st.span.chunkInstance, st.span.line, st.span.col)
     }
 
@@ -8982,9 +11346,24 @@ impl SsaLowerer {
       StmtKind.Null | StmtKind.StaticAssert | StmtKind.Fallthrough | StmtKind.Error => {
         return ()
       }
+      StmtKind.UnsafeBlock => {
+        run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        return ()
+      }
       StmtKind.Expr => {
         if self.f.isOpen() && st.exprId != NO_EXPR {
-          drop run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
+          let val = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
+          if self.hasActiveDrops {
+            if self.f.isOpen() && val != none() {
+              let ex = body.typed.getExpr(st.exprId)
+              let isAssign = ex.kind == ExprKind.BinaryOp && ex.binaryOp == BinaryOpKind.Assign
+              if !ex.isLvalue && !isAssign && session.types.hasDrop(ex.ty) && !isPlannedTempDropExpr(body, st.exprId) {
+                run SsaLowerer.emitCallDropGlue(&mut self.*, val, ex.ty, &session.types)
+              }
+            }
+            run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+          }
         }
         return ()
       }
@@ -9024,8 +11403,44 @@ impl SsaLowerer {
           return ()
         }
         let slotAddr = List<u64>.get(&self.localAddrs, lid)
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         if ld.initId != NO_INIT {
           run SsaLowerer.emitRuntimeInit(&mut self.*, slotAddr, ld.ty, ld.initId, body, unitDecls, session, embedPool, idents)
+        }
+        if self.hasActiveDrops {
+          if self.f.isOpen() {
+            if ld.initId != NO_INIT {
+              run SsaLowerer.setLocalDropFlagLive(&mut self.*, lid, ld.ty, &session.types)
+            } else {
+              run SsaLowerer.clearLocalDropFlag(&mut self.*, lid)
+            }
+          }
+          let needsDropSlice = List<bool>.asSlice(&body.dropPlan.localNeedsDrop)
+          let needsDrop = lid < needsDropSlice.length && needsDropSlice[lid]
+          if needsDrop && slotAddr != none() {
+            let flagAddr = if lid < List<u64>.length(&self.localDropFlags) {
+              List<u64>.get(&self.localDropFlags, lid)
+            } else {
+              none()
+            }
+            let pMask = if lid < List<u64>.length(&self.localPartialMasks) {
+              List<u64>.get(&self.localPartialMasks, lid)
+            } else {
+              0
+            }
+            run List<DropEntry>.append(
+              &mut self.dropEntries,
+              DropEntry {
+                addr: slotAddr,
+                ty: ld.ty,
+                localId: st.localDeclIdx,
+                flagAddr: flagAddr,
+                partialMask: pMask,
+                stmtLocalId: NO_DECL,
+              },
+            )
+          }
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
         }
         return ()
       }
@@ -9035,6 +11450,9 @@ impl SsaLowerer {
         } else {
           none()
         }
+        if self.hasActiveDrops {
+          run SsaLowerer.pushDropScope(&mut self.*)
+        }
         let children = List<u32>.asSlice(&body.stmtChildren)
         let start = u32.toUsize(st.childrenStart)
         let len = u32.toUsize(st.childrenLen)
@@ -9042,6 +11460,9 @@ impl SsaLowerer {
         while i < len && start + i < children.length {
           run SsaLowerer.lowerStmt(&mut self.*, children[start + i], body, unitDecls, session, embedPool, idents)
           i = i + usize.ONE
+        }
+        if self.hasActiveDrops {
+          run SsaLowerer.popDropScope(&mut self.*, &session.types)
         }
         if st.hasVla && self.f.isOpen() && savedSp != none() {
           run emitStackRestore(&mut self.f, savedSp)
@@ -9130,27 +11551,30 @@ impl SsaLowerer {
       }
       StmtKind.Break => {
         if self.f.isOpen() && List<usize>.length(&self.breakTargets) > usize.ZERO {
-          let dst = List<usize>.get(&self.breakTargets, List<usize>.length(&self.breakTargets) - usize.ONE)
+          let idx = List<usize>.length(&self.breakTargets) - usize.ONE
+          let dst = List<usize>.get(&self.breakTargets, idx)
+          if self.hasActiveDrops && idx < List<usize>.length(&self.breakDropDepths) {
+            let depth = List<usize>.get(&self.breakDropDepths, idx)
+            run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, depth, &session.types)
+          }
           run self.f.jump(dst)
         }
         return ()
       }
       StmtKind.Continue => {
         if self.f.isOpen() && List<usize>.length(&self.continueTargets) > usize.ZERO {
-          let dst = List<usize>.get(&self.continueTargets, List<usize>.length(&self.continueTargets) - usize.ONE)
+          let idx = List<usize>.length(&self.continueTargets) - usize.ONE
+          let dst = List<usize>.get(&self.continueTargets, idx)
+          if self.hasActiveDrops && idx < List<usize>.length(&self.continueDropDepths) {
+            let depth = List<usize>.get(&self.continueDropDepths, idx)
+            run SsaLowerer.emitUnwindDropsToDepth(&mut self.*, depth, &session.types)
+          }
           run self.f.jump(dst)
         }
         return ()
       }
       StmtKind.Return => {
-        if !self.f.isOpen() { return () }
-        if st.exprId != NO_EXPR {
-          let rv = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
-          let rEx = body.typed.getExpr(st.exprId)
-          run SsaLowerer.emitEffectReturn(&mut self.*, rv, rEx.ty, &session.types)
-        } else {
-          run SsaLowerer.emitEffectReturn(&mut self.*, none(), TypeId.invalid(), &session.types)
-        }
+        run SsaLowerer.emitReturnWithDrops(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
         return ()
       }
       StmtKind.If => {
@@ -9166,8 +11590,12 @@ impl SsaLowerer {
           }
           return ()
         }
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
         let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+        if self.hasActiveDrops {
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+        }
         let thenBlk = run self.f.newBlock()
         let mergeBlk = run self.f.newBlock()
         let elseBlk = if st.auxStmt != NO_STMT { run self.f.newBlock() } else { mergeBlk }
@@ -9188,6 +11616,7 @@ impl SsaLowerer {
       StmtKind.Switch => {
         let afterBlk = run self.f.newBlock()
         if self.f.isOpen() {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           let ctrlV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
           let ctrlEx = body.typed.getExpr(st.exprId)
           let ctrlKind = self.f.kindOf(ctrlV)
@@ -9196,6 +11625,9 @@ impl SsaLowerer {
             run SsaLowerer.convertValue(&mut self.*, ctrlV, ctrlEx.ty, session.types.intType(), &session.types)
           } else {
             ctrlV
+          }
+          if self.hasActiveDrops {
+            run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
           }
           let swRec = List<SwitchRecord>.get(&body.switches, u32.toUsize(st.switchIdx))
           let otherwiseBlk = if swRec.hasDefault && swRec.defaultLabelId != NO_LABEL {
@@ -9243,8 +11675,11 @@ impl SsaLowerer {
           }
           run self.f.switch(swVal, List<u64>.asSlice(&pairs), otherwiseBlk)
         }
+        let swDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
+        run List<usize>.append(&mut self.breakDropDepths, swDepth)
         run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(afterBlk) }
         self.f.startBlock(afterBlk)
@@ -9256,14 +11691,23 @@ impl SsaLowerer {
         let afterBlk = run self.f.newBlock()
         if self.f.isOpen() { run self.f.jump(condBlk) }
         self.f.startBlock(condBlk)
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
         let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+        if self.hasActiveDrops {
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+        }
         run self.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
 
         self.f.startBlock(bodyBlk)
+        let loopDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
         run List<usize>.append(&mut self.continueTargets, condBlk)
+        run List<usize>.append(&mut self.breakDropDepths, loopDepth)
+        run List<usize>.append(&mut self.continueDropDepths, loopDepth)
         run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueDropDepths)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.continueTargets)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(condBlk) }
@@ -9277,26 +11721,40 @@ impl SsaLowerer {
         if self.f.isOpen() { run self.f.jump(bodyBlk) }
 
         self.f.startBlock(bodyBlk)
+        let loopDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
         run List<usize>.append(&mut self.continueTargets, condBlk)
+        run List<usize>.append(&mut self.breakDropDepths, loopDepth)
+        run List<usize>.append(&mut self.continueDropDepths, loopDepth)
         run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueDropDepths)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.continueTargets)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(condBlk) }
 
         self.f.startBlock(condBlk)
+        let tempStart = List<DropEntry>.length(&self.tempDrops)
         let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
         let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+        if self.hasActiveDrops {
+          run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types)
+        }
         run self.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
 
         self.f.startBlock(afterBlk)
         return ()
       }
       StmtKind.For => {
+        if self.hasActiveDrops {
+          run SsaLowerer.pushDropScope(&mut self.*)
+        }
         if st.auxStmt != NO_STMT {
           run SsaLowerer.lowerStmt(&mut self.*, st.auxStmt, body, unitDecls, session, embedPool, idents)
         } else if st.expr2Id != NO_EXPR && self.f.isOpen() {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           drop run SsaLowerer.lowerExpr(&mut self.*, st.expr2Id, body, unitDecls, session, embedPool, idents)
+          if self.hasActiveDrops { run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types) }
         }
         let condBlk = run self.f.newBlock()
         let bodyBlk = run self.f.newBlock()
@@ -9306,28 +11764,40 @@ impl SsaLowerer {
 
         self.f.startBlock(condBlk)
         if st.exprId != NO_EXPR {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           let condV = run SsaLowerer.lowerExpr(&mut self.*, st.exprId, body, unitDecls, session, embedPool, idents)
           let condFlag = run SsaLowerer.toBoolFlag(&mut self.*, condV, body.typed.getExpr(st.exprId).ty, &session.types)
+          if self.hasActiveDrops { run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types) }
           run self.f.branchExpecting(condFlag, bodyBlk, afterBlk, conditionExpectation(st.exprId, body, session))
         } else {
           run self.f.jump(bodyBlk)
         }
 
         self.f.startBlock(bodyBlk)
+        let loopDepth = List<usize>.length(&self.dropScopeStarts)
         run List<usize>.append(&mut self.breakTargets, afterBlk)
         run List<usize>.append(&mut self.continueTargets, stepBlk)
+        run List<usize>.append(&mut self.breakDropDepths, loopDepth)
+        run List<usize>.append(&mut self.continueDropDepths, loopDepth)
         run SsaLowerer.lowerStmt(&mut self.*, st.bodyStmt, body, unitDecls, session, embedPool, idents)
+        drop List<usize>.pop(&mut self.continueDropDepths)
+        drop List<usize>.pop(&mut self.breakDropDepths)
         drop List<usize>.pop(&mut self.continueTargets)
         drop List<usize>.pop(&mut self.breakTargets)
         if self.f.isOpen() { run self.f.jump(stepBlk) }
 
         self.f.startBlock(stepBlk)
         if st.expr3Id != NO_EXPR {
+          let tempStart = List<DropEntry>.length(&self.tempDrops)
           drop run SsaLowerer.lowerExpr(&mut self.*, st.expr3Id, body, unitDecls, session, embedPool, idents)
+          if self.hasActiveDrops { run SsaLowerer.emitTempDropsSince(&mut self.*, tempStart, &session.types) }
         }
         run self.f.jump(condBlk)
 
         self.f.startBlock(afterBlk)
+        if self.hasActiveDrops {
+          run SsaLowerer.popDropScope(&mut self.*, &session.types)
+        }
         return ()
       }
     }
@@ -9731,6 +12201,62 @@ pub effect fn lowerFunctionBodyWith(
   }
   drop allSsa
 
+  let hasActiveDrops = body.dropPlan.hasAnyDrops || bodyHasExtraDrops(body, &session.types)
+  let hasOverwriteDrops = body.dropPlan.hasAnyDrops
+    && List<OverwriteDropEntry>.length(&body.dropPlan.overwriteDrops) > usize.ZERO
+  let hasTempDrops = body.dropPlan.hasAnyDrops
+    && List<TempDropEntry>.length(&body.dropPlan.tempDropExprs) > usize.ZERO
+
+  let mut localDropFlags = List<u64>.make()
+  let mut localPartialMasks = List<u64>.make()
+  let mut dropEntries = List<DropEntry>.make()
+  let mut dropScopeStarts = List<usize>.make()
+  if hasActiveDrops {
+    run List<usize>.append(&mut dropScopeStarts, usize.ZERO)
+    let needsDropSlice = List<bool>.asSlice(&body.dropPlan.localNeedsDrop)
+    let needsFlagSlice = List<bool>.asSlice(&body.dropPlan.localNeedsFlag)
+    let pMaskSlice = List<u64>.asSlice(&body.dropPlan.partialFieldMasks)
+    let mut di = usize.ZERO
+    while di < ldSlice.length {
+      let ld = ldSlice[di]
+      let needsDrop = di < needsDropSlice.length && needsDropSlice[di]
+      let needsFlag = (di < needsFlagSlice.length && needsFlagSlice[di]) || needsDrop
+      let pMask = if di < pMaskSlice.length { pMaskSlice[di] } else { 0 }
+      let mut flagSlot = none()
+      if !ld.isStaticLocal && !ld.isExtern && !ld.isVla && (needsFlag || pMask != 0) {
+        if pMask != 0 {
+          flagSlot = run f.slotOf(8, 8)
+          let initMask: u64 = if ld.isParam { allDropFieldsMask(&session.types, ld.ty) } else { 0 }
+          let initV = run f.integer(64, initMask)
+          run f.store(initV, flagSlot, 0, 8)
+        } else {
+          flagSlot = run f.slotOf(1, 1)
+          let initV = run f.integer(8, if ld.isParam { 1 } else { 0 })
+          run f.store(initV, flagSlot, 0, usize.ONE)
+        }
+      }
+      run List<u64>.append(&mut localDropFlags, flagSlot)
+      run List<u64>.append(&mut localPartialMasks, pMask)
+      if ld.isParam && needsDrop {
+        let pAddr = List<u64>.get(&localAddrs, di)
+        if pAddr != none() {
+          run List<DropEntry>.append(
+            &mut dropEntries,
+            DropEntry {
+              addr: pAddr,
+              ty: ld.ty,
+              localId: usize.toU32(di),
+              flagAddr: flagSlot,
+              partialMask: pMask,
+              stmtLocalId: NO_DECL,
+            },
+          )
+        }
+      }
+      di = di + usize.ONE
+    }
+  }
+
   let mut lowerer = SsaLowerer {
     f: move f,
     localAddrs: move localAddrs,
@@ -9764,6 +12290,16 @@ pub effect fn lowerFunctionBodyWith(
     parentLinkSym: run Bytes.copy(linkSymbol),
     activeEffectThunkIdx: u32.MAX,
     effectWireTy: effectWireTy,
+    hasActiveDrops: hasActiveDrops,
+    hasOverwriteDrops: hasOverwriteDrops,
+    hasTempDrops: hasTempDrops,
+    localDropFlags: move localDropFlags,
+    localPartialMasks: move localPartialMasks,
+    dropEntries: move dropEntries,
+    dropScopeStarts: move dropScopeStarts,
+    breakDropDepths: List<usize>.make(),
+    continueDropDepths: List<usize>.make(),
+    tempDrops: List<DropEntry>.make(),
   }
   if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
     lowerer.f.setStrictFloat(true)
@@ -9793,7 +12329,11 @@ pub effect fn lowerFunctionBodyWith(
 
   // 4. Close fallthrough at the end of the function body (`ENV-2`: implicit `return 0;` in `main`
   //    from C99+, void `ret(none())`, or zero-return fallback for non-void functions).
+  //    Unwind scope 0 (by-value `Drop` parameters, e.g. `pub fn drop<T>(val: T) {}`) before returning!
   if lowerer.f.isOpen() {
+    if lowerer.hasActiveDrops {
+      run SsaLowerer.emitUnwindDropsToDepth(&mut lowerer, usize.ZERO, &session.types)
+    }
     if lowerer.isMain && P.isAtLeastC99(mode) && session.types.isInteger(body.returnTy) {
       let z = run lowerer.f.constant(cTypeToSsaKind(&session.types, body.returnTy, target), 0)
       run SsaLowerer.emitReturn(&mut lowerer, z, body.returnTy, &session.types)
@@ -10213,6 +12753,51 @@ effect fn lowerLambdaBody(
   }
   drop allSsa
 
+  // An 8-byte inline `move` closure env arrives bit-packed in `envParamVal`: spill it so `captureVarAddr` works (`#6` §2.3).
+  if !isDirect && envParamVal != none() && run isInlineClosureEnv(lam, &session.types, target, ptrBytes) {
+    let spill = run f.slotOf(ptrBytes, ptrBytes)
+    let word = run f.cast(Cast.PtrToInt, envParamVal, Kind.integer(ptrBits))
+    run f.store(word, spill, 0, u64.toUsize(ptrBytes))
+    envParamVal = spill
+  }
+
+  let mut lamHasDrops = bodyHasExtraDrops(body, &session.types)
+  if !lamHasDrops {
+    let mut k = usize.ZERO
+    while k < lpSlice.length {
+      if session.types.hasDrop(lpSlice[k].ty) {
+        lamHasDrops = true
+        break
+      }
+      k = k + usize.ONE
+    }
+  }
+  let mut dropEntries = List<DropEntry>.make()
+  let mut dropScopeStarts = List<usize>.make()
+  if lamHasDrops {
+    run List<usize>.append(&mut dropScopeStarts, usize.ZERO)
+    let mut k = usize.ZERO
+    while k < lpSlice.length {
+      if session.types.hasDrop(lpSlice[k].ty) {
+        let pFlag = run f.slotOf(1, 1)
+        let one8 = run f.integer(8, 1)
+        run f.store(one8, pFlag, 0, usize.ONE)
+        run List<DropEntry>.append(
+          &mut dropEntries,
+          DropEntry {
+            addr: List<u64>.get(&stmtExprLocalAddrs, k),
+            ty: lpSlice[k].ty,
+            localId: NO_DECL,
+            flagAddr: pFlag,
+            partialMask: 0,
+            stmtLocalId: lpSlice[k].declId,
+          },
+        )
+      }
+      k = k + usize.ONE
+    }
+  }
+
   let mut lowerer = SsaLowerer {
     f: move f,
     localAddrs: move localAddrs,
@@ -10246,6 +12831,16 @@ effect fn lowerLambdaBody(
     parentLinkSym: run Bytes.copy(parentLinkSym),
     activeEffectThunkIdx: u32.MAX,
     effectWireTy: TypeId.invalid(),
+    hasActiveDrops: lamHasDrops,
+    hasOverwriteDrops: false,
+    hasTempDrops: false,
+    localDropFlags: List<u64>.make(),
+    localPartialMasks: List<u64>.make(),
+    dropEntries: move dropEntries,
+    dropScopeStarts: move dropScopeStarts,
+    breakDropDepths: List<usize>.make(),
+    continueDropDepths: List<usize>.make(),
+    tempDrops: List<DropEntry>.make(),
   }
   if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
     lowerer.f.setStrictFloat(true)
@@ -10265,20 +12860,46 @@ effect fn lowerLambdaBody(
     )
     if lowerer.f.isOpen() {
       if retIsVoid {
+        if lowerer.hasActiveDrops {
+          run SsaLowerer.emitUnwindDropsToDepth(&mut lowerer, usize.ZERO, &session.types)
+        }
         run lowerer.f.ret(none())
       } else {
         let tailTy = stmtExprTailType(lam.bodyStmtNode, body, lam.retTy)
-        run SsaLowerer.emitReturn(&mut lowerer, tailVal, tailTy, &session.types)
+        let mut staged = tailVal
+        if lowerer.hasActiveDrops {
+          if tailVal != none() && isAggregateType(&session.types, tailTy) {
+            let lay = run SsaLowerer.layoutOf(&lowerer, &session.types, tailTy)
+            let cp = run lowerer.f.slotOf(lay.size, lay.align)
+            if lay.size > 0 { run lowerer.f.copyBytes(cp, tailVal, lay.size) }
+            staged = cp
+          }
+          run SsaLowerer.emitUnwindDropsToDepth(&mut lowerer, usize.ZERO, &session.types)
+        }
+        run SsaLowerer.emitReturn(&mut lowerer, staged, tailTy, &session.types)
       }
     }
   } else {
     let exprVal = run SsaLowerer.lowerExpr(&mut lowerer, lam.bodyExprId, body, unitDecls, session, embedPool, idents)
     if lowerer.f.isOpen() {
       if retIsVoid {
+        if lowerer.hasActiveDrops {
+          run SsaLowerer.emitUnwindDropsToDepth(&mut lowerer, usize.ZERO, &session.types)
+        }
         run lowerer.f.ret(none())
       } else {
         let exprTy = if lam.bodyExprId != NO_EXPR { body.typed.getExpr(lam.bodyExprId).ty } else { lam.retTy }
-        run SsaLowerer.emitReturn(&mut lowerer, exprVal, exprTy, &session.types)
+        let mut staged = exprVal
+        if lowerer.hasActiveDrops {
+          if exprVal != none() && isAggregateType(&session.types, exprTy) {
+            let lay = run SsaLowerer.layoutOf(&lowerer, &session.types, exprTy)
+            let cp = run lowerer.f.slotOf(lay.size, lay.align)
+            if lay.size > 0 { run lowerer.f.copyBytes(cp, exprVal, lay.size) }
+            staged = cp
+          }
+          run SsaLowerer.emitUnwindDropsToDepth(&mut lowerer, usize.ZERO, &session.types)
+        }
+        run SsaLowerer.emitReturn(&mut lowerer, staged, exprTy, &session.types)
       }
     }
   }
@@ -10785,6 +13406,12 @@ effect fn beginSyntheticFn(
   }
   drop allSsa
 
+  let synHasDrops = activeThunkIdx != u32.MAX && bodyHasExtraDrops(body, &session.types)
+  let mut dropScopeStarts = List<usize>.make()
+  if synHasDrops {
+    run List<usize>.append(&mut dropScopeStarts, usize.ZERO)
+  }
+
   let mut lowerer = SsaLowerer {
     f: move f,
     localAddrs: move localAddrs,
@@ -10818,6 +13445,16 @@ effect fn beginSyntheticFn(
     parentLinkSym: run Bytes.copy(parentLinkSym),
     activeEffectThunkIdx: activeThunkIdx,
     effectWireTy: effectWireTy,
+    hasActiveDrops: synHasDrops,
+    hasOverwriteDrops: false,
+    hasTempDrops: false,
+    localDropFlags: List<u64>.make(),
+    localPartialMasks: List<u64>.make(),
+    dropEntries: List<DropEntry>.make(),
+    dropScopeStarts: move dropScopeStarts,
+    breakDropDepths: List<usize>.make(),
+    continueDropDepths: List<usize>.make(),
+    tempDrops: List<DropEntry>.make(),
   }
   if session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On {
     lowerer.f.setStrictFloat(true)
@@ -10877,18 +13514,15 @@ effect fn lowerEffectThunkBody(
   )
   let svcTys = List<TypeId>.asSlice(&th.services)
 
-  // A by-value env (at most one pointer word, see `lowerEffectThunk`) arrives in the `env` word: spill it.
+  // A by-value env (at most one pointer word and `!hasDrop`, see `lowerEffectThunk`) arrives in the `env` word: spill it.
   let mut envBase = sf.envVal
-  if th.envTy.isValid() {
-    let envLay = run SsaLowerer.layoutOf(&sf.lowerer, &session.types, th.envTy)
-    if envLay.size <= sf.lowerer.ptrBytes {
-      let ptrBytes = sf.lowerer.ptrBytes
-      let spill = run sf.lowerer.f.slotOf(ptrBytes, ptrBytes)
-      let word = run sf.lowerer.f.cast(Cast.PtrToInt, sf.envVal, Kind.integer(sf.lowerer.ptrBits))
-      run sf.lowerer.f.store(word, spill, 0, u64.toUsize(ptrBytes))
-      envBase = spill
-      sf.lowerer.envParamVal = spill
-    }
+  if run isInlineEffectEnv(th, &session.types, target, sf.lowerer.ptrBytes) {
+    let ptrBytes = sf.lowerer.ptrBytes
+    let spill = run sf.lowerer.f.slotOf(ptrBytes, ptrBytes)
+    let word = run sf.lowerer.f.cast(Cast.PtrToInt, sf.envVal, Kind.integer(sf.lowerer.ptrBits))
+    run sf.lowerer.f.store(word, spill, 0, u64.toUsize(ptrBytes))
+    envBase = spill
+    sf.lowerer.envParamVal = spill
   }
 
   if th.kind == EffectThunkKind.FnCall {
@@ -11254,9 +13888,750 @@ effect fn lowerEffectCombBody(
   return run finishSyntheticFn(move sf)
 }
 
-/// Lowers every synthetic function of `body`'s effects (`S10`) and appends them to `out`:
-/// `__vel_eff_thunk__<parent>__<idx>` for each lazy effect thunk and `__vel_eff_comb__<parent>__<idx>` for
-/// each `Effect.*` combinator. Call right next to [`lowerLambdaFunctions`] with the same arguments.
+/// Resolves the `impl Drop` method link symbol for `ty` (`TagRecord.dropMethodLinkSymbol`, falling back
+/// to `dropMethodDeclId` and `session.interfaces.impls`).
+effect fn resolveOwnDropMethodSymbol(
+  ty: TypeId,
+  types: &TypeArena,
+  unitDecls: &[TypedDecl],
+  facts: &[LinkFact],
+  session: &DeclSession,
+  idents: &IdentTable,
+  target: &CTarget,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let uq = types.unbrandValue(ty)
+  let n = types.node(uq)
+  if n.kind != TypeKind.Tag {
+    return Bytes.make()
+  }
+  let rec = types.tagRecord(n.tag)
+  if !rec.hasOwnDropImpl {
+    return Bytes.make()
+  }
+  if Bytes.length(&rec.dropMethodLinkSymbol) > usize.ZERO {
+    return run Bytes.copy(Bytes.asSlice(&rec.dropMethodLinkSymbol))
+  }
+  if rec.dropMethodDeclId != NO_DECL {
+    let di = u32.toUsize(rec.dropMethodDeclId)
+    let dName = if di < unitDecls.length { unitDecls[di].name } else { Ident.NONE }
+    return run resolveDeclLinkSymbol(rec.dropMethodDeclId, dName, unitDecls, facts, session, idents, target)
+  }
+  let impls = List<ImplRecord>.asSlice(&session.interfaces.impls)
+  let mut ii = usize.ZERO
+  while ii < impls.length {
+    let imp = &impls[ii]
+    if sameBytesSsa(Bytes.asSlice(&imp.ifaceName), b"Drop")
+      && types.unbrandValue(imp.targetTy).equals(uq) {
+      let syms = List<Bytes>.asSlice(&imp.methodLinkSymbols)
+      if syms.length > usize.ZERO && Bytes.length(&syms[0]) > usize.ZERO {
+        return run Bytes.copy(Bytes.asSlice(&syms[0]))
+      }
+      let dids = List<u32>.asSlice(&imp.methodDeclIds)
+      if dids.length > usize.ZERO && dids[0] != NO_DECL {
+        let di = u32.toUsize(dids[0])
+        let dName = if di < unitDecls.length { unitDecls[di].name } else { Ident.NONE }
+        return run resolveDeclLinkSymbol(dids[0], dName, unitDecls, facts, session, idents, target)
+      }
+    }
+    ii = ii + usize.ONE
+  }
+  return Bytes.make()
+}
+
+/// Emits a 1-pointer-arg C-ABI call `sym(ptr)` directly on `f`.
+effect fn emitVoidPtrCall(f: &mut SsaFunction, sym: &[u8], ptrVal: u64) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let pAbis: [ParameterAbi; 1] = [
+    ParameterAbi {
+      extension: AbiExtension.None,
+      byvalSize: 0,
+      byvalAlignment: usize.ZERO,
+      sret: false,
+      groupRemaining: 0,
+      stackAlignment: usize.ZERO,
+    },
+  ]
+  let abi = run f.addCallAbi(CallingConvention.C, AbiExtension.None, &pAbis)
+  let args = [ptrVal]
+  drop run f.callWithAbi4(sym, &args, Kind.unit(), Kind.unit(), Kind.unit(), Kind.unit(), abi)
+  return ()
+}
+
+/// Lowers one deduplicated per-type drop glue `__vel_drop__<canonicalMangled>(ptr: *void) -> void` (`#6` §3.3):
+/// runs own `impl Drop` FIRST, then drops struct fields in declaration order `0..N-1`, switches on
+/// tagged-enum active variant payload, or loops `[N]T` elements `0..N-1`.
+effect fn lowerDropGlueFn(
+  glueSym: &[u8],
+  ty: TypeId,
+  types: &TypeArena,
+  target: &CTarget,
+  unitDecls: &[TypedDecl],
+  facts: &[LinkFact],
+  session: &DeclSession,
+  idents: &IdentTable,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let ptrBits = u32.toUsize(target.pointerLayout().size) * 8
+  let mut f = run SsaFunction.make(glueSym, ptrBits)
+  f.inboundsIndex = true
+  f.setCallingConvention(CallingConvention.C, false, AbiExtension.None)
+  markFunctionAttributes(&mut f, false, false)
+  f.setResult(Kind.unit())
+
+  let ptrVal = run f.argument(Kind.address(ptrBits))
+  f.setArgumentAbi(
+    ptrVal,
+    ParameterAbi {
+      extension: AbiExtension.None,
+      byvalSize: 0,
+      byvalAlignment: usize.ZERO,
+      sret: false,
+      groupRemaining: 0,
+      stackAlignment: usize.ZERO,
+    },
+  )
+
+  let entryBlk = run f.newBlock()
+  f.startBlock(entryBlk)
+
+  let uq = types.unbrandValue(ty)
+  let n = types.node(uq)
+  if n.kind == TypeKind.Tag {
+    let rec = types.tagRecord(n.tag)
+    // 1. Own `impl Drop` FIRST (`#6` §3.3).
+    if rec.hasOwnDropImpl {
+      let ownSym = run resolveOwnDropMethodSymbol(uq, types, unitDecls, facts, session, idents, target)
+      if Bytes.length(&ownSym) > usize.ZERO {
+        run emitVoidPtrCall(&mut f, Bytes.asSlice(&ownSym), ptrVal)
+      }
+    }
+    // 2. Tagged enum active variant payload OR struct fields in declaration order `0..N-1`.
+    if rec.isTaggedEnum {
+      let vs = List<EnumVariantSpec>.asSlice(&rec.variants)
+      let mut anyVariantDrops = false
+      let mut vi = usize.ZERO
+      while vi < vs.length {
+        if vs[vi].payloadTy.isValid() && types.hasDrop(vs[vi].payloadTy) {
+          anyVariantDrops = true
+          break
+        }
+        vi = vi + usize.ONE
+      }
+      if anyVariantDrops {
+        let mut payloadOff: u64 = 0
+        if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(types, n.tag, target) {
+          let flays = List<FieldLayout>.asSlice(&rlay.fields)
+          if flays.length >= 2 {
+            payloadOff = flays[usize.ONE].byteOffset
+          }
+        }
+        let tagTy = if rec.enumUnderlying.isValid() { rec.enumUnderlying } else { types.intType() }
+        let tagKind = cTypeToSsaKind(types, tagTy, target)
+        let tagLay = run targetSizeAlign(types, tagTy, target)
+        let rawTag = run f.load(tagKind, ptrVal, 0, u64.toUsize(tagLay.align))
+        let swTag = if tagKind.isInteger() && tagKind.bits < 32 {
+          if isSignedCType(types, tagTy, target) {
+            run f.cast(Cast.SExt, rawTag, Kind.integer(32))
+          } else {
+            run f.cast(Cast.ZExt, rawTag, Kind.integer(32))
+          }
+        } else {
+          rawTag
+        }
+        let swBits = f.kindOf(swTag).bits
+        let doneBlk = run f.newBlock()
+        let mut armBlks = List<usize>.make()
+        let mut armPayTys = List<TypeId>.make()
+        let mut pairs = List<u64>.make()
+        vi = usize.ZERO
+        while vi < vs.length {
+          if vs[vi].payloadTy.isValid() && types.hasDrop(vs[vi].payloadTy) {
+            let armBlk = run f.newBlock()
+            let rawBits = vs[vi].tagValue.lo
+            let maskedBits = if swBits < 64 {
+              u64.bitAnd(rawBits, u64.shiftLeft(1, usize.toU64(swBits)) - 1)
+            } else {
+              rawBits
+            }
+            run List<u64>.append(&mut pairs, maskedBits)
+            run List<u64>.append(&mut pairs, usize.toU64(armBlk))
+            run List<usize>.append(&mut armBlks, armBlk)
+            run List<TypeId>.append(&mut armPayTys, vs[vi].payloadTy)
+          }
+          vi = vi + usize.ONE
+        }
+        run f.switch(swTag, List<u64>.asSlice(&pairs), doneBlk)
+        let abSlice = List<usize>.asSlice(&armBlks)
+        let ptSlice = List<TypeId>.asSlice(&armPayTys)
+        let mut ai = usize.ZERO
+        while ai < abSlice.length {
+          f.startBlock(abSlice[ai])
+          let payAddr = if payloadOff == 0 { ptrVal } else { run f.offset(ptrVal, payloadOff) }
+          let childSym = run mangleDropGlueSymbol(ptSlice[ai], types)
+          run emitVoidPtrCall(&mut f, Bytes.asSlice(&childSym), payAddr)
+          run f.jump(doneBlk)
+          ai = ai + usize.ONE
+        }
+        f.startBlock(doneBlk)
+      }
+    } else if rec.kind == TagKind.Struct {
+      if let Option<RecordLayout>.Some { value: rlay } = run Layout.layoutRecord(types, n.tag, target) {
+        let fields = List<FieldSpec>.asSlice(&rec.fields)
+        let flays = List<FieldLayout>.asSlice(&rlay.fields)
+        let mut fi = usize.ZERO
+        while fi < fields.length && fi < flays.length {
+          if !flays[fi].isBitField && types.hasDrop(fields[fi].ty) {
+            let fAddr = if flays[fi].byteOffset == 0 {
+              ptrVal
+            } else {
+              run f.offset(ptrVal, flays[fi].byteOffset)
+            }
+            let childSym = run mangleDropGlueSymbol(fields[fi].ty, types)
+            run emitVoidPtrCall(&mut f, Bytes.asSlice(&childSym), fAddr)
+          }
+          fi = fi + usize.ONE
+        }
+      }
+    }
+  } else if n.kind == TypeKind.Array && n.arrayKind == ArrayKind.Constant && n.arrayLen > 0 && types.hasDrop(n.inner) {
+    // Drop `[N]T` elements in order `0..N-1` (`#6` §3.3).
+    let elemLay = run targetSizeAlign(types, n.inner, target)
+    let hdrBlk = run f.newBlock()
+    let bodyBlk = run f.newBlock()
+    let doneBlk = run f.newBlock()
+    let idxKind = Kind.integer(ptrBits)
+    let idxParam = run f.addParameter(hdrBlk, idxKind)
+    let zeroW = run f.integer(ptrBits, 0)
+    run f.jumpWith(hdrBlk, &[zeroW])
+
+    f.startBlock(hdrBlk)
+    let lenC = run f.integer(ptrBits, n.arrayLen)
+    let inBounds = run f.compare(Predicate.Ult, idxParam, lenC)
+    run f.branchIf(inBounds, bodyBlk, doneBlk)
+
+    f.startBlock(bodyBlk)
+    let byteOff = if elemLay.size <= 1 {
+      idxParam
+    } else {
+      let strideC = run f.word(elemLay.size)
+      run f.binary(Binary.Mul, idxParam, strideC)
+    }
+    let elemPtr = run f.indexed(ptrVal, byteOff)
+    let childSym = run mangleDropGlueSymbol(n.inner, types)
+    run emitVoidPtrCall(&mut f, Bytes.asSlice(&childSym), elemPtr)
+    let oneW = run f.integer(ptrBits, 1)
+    let nextIdx = run f.binary(Binary.Add, idxParam, oneW)
+    run f.jumpWith(hdrBlk, &[nextIdx])
+
+    f.startBlock(doneBlk)
+  }
+
+  run f.ret(none())
+  run f.finish()
+  return LoweredBodySsa {
+    function: move f,
+    localObjects: List<CDataObject>.make(),
+    localSlots: List<usize>.make(),
+  }
+}
+
+/// Transitively emits deduplicated per-type drop glue functions for `ty` and all its `hasDrop`
+/// child fields / enum payloads / array elements.
+effect fn emitDropGlueRecursive(
+  ty: TypeId,
+  types: &TypeArena,
+  target: &CTarget,
+  unitDecls: &[TypedDecl],
+  facts: &[LinkFact],
+  session: &DeclSession,
+  idents: &IdentTable,
+  seenSyms: &mut List<Bytes>,
+  out: &mut List<LoweredBodySsa>,
+  depth: u32,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if depth > 32 || !ty.isValid() || !types.hasDrop(ty) {
+    return ()
+  }
+  let sym = run mangleDropGlueSymbol(ty, types)
+  let symSlice = Bytes.asSlice(&sym)
+  if containsBytes(List<Bytes>.asSlice(&seenSyms.*), symSlice) {
+    return ()
+  }
+  run List<Bytes>.append(&mut seenSyms.*, run Bytes.copy(symSlice))
+  let lowered = run lowerDropGlueFn(symSlice, ty, types, target, unitDecls, facts, session, idents)
+  run List<LoweredBodySsa>.append(&mut out.*, move lowered)
+
+  let uq = types.unbrandValue(ty)
+  let n = types.node(uq)
+  if n.kind == TypeKind.Tag {
+    let rec = types.tagRecord(n.tag)
+    if rec.isTaggedEnum {
+      let vs = List<EnumVariantSpec>.asSlice(&rec.variants)
+      let mut vi = usize.ZERO
+      while vi < vs.length {
+        if vs[vi].payloadTy.isValid() && types.hasDrop(vs[vi].payloadTy) {
+          run emitDropGlueRecursive(vs[vi].payloadTy, types, target, unitDecls, facts, session, idents, &mut seenSyms.*, &mut out.*, depth + 1)
+        }
+        vi = vi + usize.ONE
+      }
+    } else if rec.kind == TagKind.Struct {
+      let fs = List<FieldSpec>.asSlice(&rec.fields)
+      let mut fi = usize.ZERO
+      while fi < fs.length {
+        if !fs[fi].isBitField && types.hasDrop(fs[fi].ty) {
+          run emitDropGlueRecursive(fs[fi].ty, types, target, unitDecls, facts, session, idents, &mut seenSyms.*, &mut out.*, depth + 1)
+        }
+        fi = fi + usize.ONE
+      }
+    }
+  } else if n.kind == TypeKind.Array && types.hasDrop(n.inner) {
+    run emitDropGlueRecursive(n.inner, types, target, unitDecls, facts, session, idents, &mut seenSyms.*, &mut out.*, depth + 1)
+  }
+  return ()
+}
+
+/// Discovers and emits all deduplicated `__vel_drop__*` drop glue functions referenced by `body`.
+pub effect fn lowerDropGlueFunctions(
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  target: &CTarget,
+  session: &DeclSession,
+  idents: &IdentTable,
+  seenSyms: &mut List<Bytes>,
+  out: &mut List<LoweredBodySsa>,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let types = &session.types
+  let facts = run linkFactsOf(unitDecls)
+  let factSlice = List<LinkFact>.asSlice(&facts)
+
+  if body.dropPlan.hasAnyDrops {
+    let locals = List<LocalDecl>.asSlice(&body.localDecls)
+    let mut i = usize.ZERO
+    while i < locals.length {
+      if types.hasDrop(locals[i].ty) {
+        run emitDropGlueRecursive(locals[i].ty, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+      }
+      i = i + usize.ONE
+    }
+    let ows = List<OverwriteDropEntry>.asSlice(&body.dropPlan.overwriteDrops)
+    i = usize.ZERO
+    while i < ows.length {
+      if ows[i].exprId != NO_EXPR {
+        let ex = body.typed.getExpr(ows[i].exprId)
+        if ex.lhs != NO_EXPR {
+          let lhsTy = body.typed.getExpr(ex.lhs).ty
+          if types.hasDrop(lhsTy) {
+            run emitDropGlueRecursive(lhsTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+          }
+        }
+      }
+      i = i + usize.ONE
+    }
+    let temps = List<TempDropEntry>.asSlice(&body.dropPlan.tempDropExprs)
+    i = usize.ZERO
+    while i < temps.length {
+      if temps[i].exprId != NO_EXPR {
+        let tTy = body.typed.getExpr(temps[i].exprId).ty
+        if types.hasDrop(tTy) {
+          run emitDropGlueRecursive(tTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+        }
+      }
+      i = i + usize.ONE
+    }
+  }
+
+  let exprs = List<TypedExpr>.asSlice(&body.typed.exprs)
+  let mut ei = usize.ZERO
+  while ei < exprs.length {
+    let ex = exprs[ei]
+    if ex.kind == ExprKind.DropInPlace && ex.lhs != NO_EXPR {
+      let mut targetTy = TypeId.invalid()
+      if ex.extra != 0 && ex.extra != u32.MAX {
+        let cand = TypeId { index: ex.extra }
+        if cand.isValid() && types.hasDrop(cand) {
+          targetTy = cand
+        }
+      }
+      if !targetTy.isValid() {
+        let ptrTy = types.unbrandValue(body.typed.getExpr(ex.lhs).ty)
+        let pn = types.node(ptrTy)
+        if pn.kind == TypeKind.Pointer || pn.kind == TypeKind.Ref {
+          targetTy = pn.inner
+        }
+      }
+      if targetTy.isValid() && types.hasDrop(targetTy) {
+        run emitDropGlueRecursive(targetTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+      }
+    } else if types.hasDrop(ex.ty) && body.dropPlan.hasAnyDrops {
+      run emitDropGlueRecursive(ex.ty, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    ei = ei + usize.ONE
+  }
+
+  let seNodes = List<StmtExprNode>.asSlice(&body.typed.stmtExprNodes)
+  let mut si = usize.ZERO
+  while si < seNodes.length {
+    if seNodes[si].kind == StmtExprNodeKind.LocalDecl && types.hasDrop(seNodes[si].localTy) {
+      run emitDropGlueRecursive(seNodes[si].localTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    si = si + usize.ONE
+  }
+
+  let mbs = List<MatchBinding>.asSlice(&body.typed.matchBindings)
+  let mut mi = usize.ZERO
+  while mi < mbs.length {
+    if types.hasDrop(mbs[mi].ty) {
+      run emitDropGlueRecursive(mbs[mi].ty, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    mi = mi + usize.ONE
+  }
+
+  let lams = List<LambdaRecord>.asSlice(&body.typed.lambdas)
+  let mut li = usize.ZERO
+  while li < lams.length {
+    if lams[li].envTy.isValid() && types.hasDrop(lams[li].envTy) {
+      run emitDropGlueRecursive(lams[li].envTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    let lps = List<LambdaParam>.asSlice(&lams[li].params)
+    let mut pi = usize.ZERO
+    while pi < lps.length {
+      if types.hasDrop(lps[pi].ty) {
+        run emitDropGlueRecursive(lps[pi].ty, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+      }
+      pi = pi + usize.ONE
+    }
+    li = li + usize.ONE
+  }
+
+  let thunks = List<EffectThunkRecord>.asSlice(&body.typed.effectThunks)
+  let mut ti = usize.ZERO
+  while ti < thunks.length {
+    if thunks[ti].envTy.isValid() && types.hasDrop(thunks[ti].envTy) {
+      run emitDropGlueRecursive(thunks[ti].envTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    ti = ti + usize.ONE
+  }
+
+  let combs = List<EffectCombData>.asSlice(&body.typed.effectCombs)
+  let mut ci = usize.ZERO
+  while ci < combs.length {
+    if combs[ci].envTy.isValid() && types.hasDrop(combs[ci].envTy) {
+      run emitDropGlueRecursive(combs[ci].envTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    if combs[ci].argTy.isValid() && types.hasDrop(combs[ci].argTy) {
+      run emitDropGlueRecursive(combs[ci].argTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    ci = ci + usize.ONE
+  }
+
+  let hClos = List<HeapClosureAllocRecord>.asSlice(&body.typed.heapClosureAllocs)
+  let mut hi = usize.ZERO
+  while hi < hClos.length {
+    if hClos[hi].envTy.isValid() && types.hasDrop(hClos[hi].envTy) {
+      run emitDropGlueRecursive(hClos[hi].envTy, types, target, unitDecls, factSlice, session, idents, &mut seenSyms.*, &mut out.*, 0)
+    }
+    hi = hi + usize.ONE
+  }
+  return ()
+}
+
+/// Extracts parameter 1's type (`&mut dyn Allocator` / `*dyn Allocator`) from `HeapClosure`/`HeapEffect`'s
+/// `dropEnv` field function type, falling back to `fallbackAllocTy`.
+fn resolveHeapDropAllocParamTy(heapTy: TypeId, fallbackAllocTy: TypeId, types: &TypeArena) -> TypeId {
+  let uq = types.unbrandValue(heapTy)
+  let n = types.node(uq)
+  if n.kind == TypeKind.Tag {
+    let fs = List<FieldSpec>.asSlice(&types.tagRecord(n.tag).fields)
+    if fs.length >= 3 {
+      let fpNode = types.node(types.unbrandValue(fs[2].ty))
+      let fnTy = if fpNode.kind == TypeKind.Pointer || fpNode.kind == TypeKind.Ref {
+        types.unbrandValue(fpNode.inner)
+      } else {
+        types.unbrandValue(fs[2].ty)
+      }
+      let fnNode = types.node(fnTy)
+      if fnNode.kind == TypeKind.Function && List<TypeId>.length(&fnNode.params) >= 2 {
+        return List<TypeId>.get(&fnNode.params, usize.ONE)
+      }
+    }
+  }
+  return fallbackAllocTy
+}
+
+/// Lowers synthetic `dropEnv(env: *void, alloc: &mut dyn Allocator) -> void` for a `Closure.alloc` site.
+effect fn lowerHeapClosureDropBody(
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  rec: HeapClosureAllocRecord,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let types = &session.types
+  let allocExTy = if rec.allocExpr != NO_EXPR { body.typed.getExpr(rec.allocExpr).ty } else { TypeId.invalid() }
+  let allocParamTy = resolveHeapDropAllocParamTy(rec.heapTy, allocExTy, types)
+  let paramTys = [allocParamTy]
+  let mut sf = run beginSyntheticFn(
+    fnSymbol,
+    parentLinkSym,
+    types.voidType(),
+    &paramTys,
+    true,
+    TypeId.invalid(),
+    u32.MAX,
+    rec.span,
+    body,
+    unitDecls,
+    mode,
+    target,
+    session,
+    idents,
+    lines,
+    hasX86Fma,
+  )
+
+  let innerClId = unwrapMoveAndBrandExpr(body, rec.closureExpr)
+  if innerClId != NO_EXPR {
+    let clEx = body.typed.getExpr(innerClId)
+    if clEx.kind == ExprKind.ClosurePack {
+      let dp = body.typed.getClosurePack(clEx.lhs)
+      let lam = body.typed.getLambda(dp.lambdaIdx)
+      let caps = List<LambdaCapture>.asSlice(&lam.captures)
+      let inlineEnv = run isInlineClosureEnv(lam, types, target, sf.lowerer.ptrBytes)
+      if !dp.asFnPtr && caps.length > usize.ZERO && !inlineEnv && lam.envTy.isValid() {
+        let paramIsPtr = types.isPointerOrRef(allocParamTy)
+        let dispTy = if paramIsPtr && allocExTy.isValid() { allocExTy } else { allocParamTy }
+        let disp = run resolveAllocatorMethods(
+          dispTy,
+          session,
+          unitDecls,
+          List<LinkFact>.asSlice(&sf.lowerer.linkFacts),
+          idents,
+          target,
+        )
+        let nullP = run sf.lowerer.f.null()
+        let nonNull = run sf.lowerer.f.compare(Predicate.Ne, sf.envVal, nullP)
+        let doBlk = run sf.lowerer.f.newBlock()
+        let doneBlk = run sf.lowerer.f.newBlock()
+        run sf.lowerer.f.branchExpecting(nonNull, doBlk, doneBlk, expectTrue)
+        sf.lowerer.f.startBlock(doBlk)
+        if types.hasDrop(lam.envTy) {
+          run SsaLowerer.emitCallDropGlue(&mut sf.lowerer, sf.envVal, lam.envTy, types)
+        }
+        let envLay = run targetSizeAlign(types, lam.envTy, target)
+        let rawSlot = List<u64>.get(&sf.paramSlots, usize.ZERO)
+        let allocArg = if paramIsPtr {
+          run sf.lowerer.f.load(Kind.address(sf.lowerer.ptrBits), rawSlot, 0, u64.toUsize(sf.lowerer.ptrBytes))
+        } else {
+          rawSlot
+        }
+        run SsaLowerer.emitAllocatorFreeCall(
+          &mut sf.lowerer, &disp, allocArg, sf.envVal, envLay.size, envLay.align, body, unitDecls, session, embedPool, idents,
+        )
+        run sf.lowerer.f.jump(doneBlk)
+        sf.lowerer.f.startBlock(doneBlk)
+      }
+    }
+  }
+  run sf.lowerer.f.ret(none())
+  return run finishSyntheticFn(move sf)
+}
+
+/// Recursively emits drop + `alloc.free` cleanup for a heap-allocated `Effect` tree inside `dropEnv`.
+effect fn emitHeapEffectNodeCleanup(
+  lowerer: &mut SsaLowerer,
+  exprId: u32,
+  curEnvPtr: u64,
+  disp: &AllocatorDispatch,
+  allocSlot: u64,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let types = &session.types
+  let ptrKind = Kind.address(lowerer.ptrBits)
+  let ptrAlign = u64.toUsize(lowerer.ptrBytes)
+  let innerId = unwrapMoveAndBrandExpr(body, exprId)
+  if innerId == NO_EXPR {
+    return ()
+  }
+  let nodeEx = body.typed.getExpr(innerId)
+
+  if nodeEx.kind == ExprKind.EffectThunk {
+    let th = body.typed.getEffectThunk(nodeEx.lhs)
+    if !th.envTy.isValid() {
+      return ()
+    }
+    let inlineEnv = run isInlineEffectEnv(th, types, &lowerer.target, lowerer.ptrBytes)
+    if inlineEnv {
+      return ()
+    }
+    let nullP = run lowerer.f.null()
+    let nonNull = run lowerer.f.compare(Predicate.Ne, curEnvPtr, nullP)
+    let doBlk = run lowerer.f.newBlock()
+    let doneBlk = run lowerer.f.newBlock()
+    run lowerer.f.branchExpecting(nonNull, doBlk, doneBlk, expectTrue)
+    lowerer.f.startBlock(doBlk)
+    if types.hasDrop(th.envTy) {
+      run SsaLowerer.emitCallDropGlue(&mut lowerer.*, curEnvPtr, th.envTy, types)
+    }
+    let envLay = run SsaLowerer.layoutOf(&lowerer.*, types, th.envTy)
+    run SsaLowerer.emitAllocatorFreeCall(
+      &mut lowerer.*, disp, allocSlot, curEnvPtr, envLay.size, envLay.align, body, unitDecls, session, embedPool, idents,
+    )
+    run lowerer.f.jump(doneBlk)
+    lowerer.f.startBlock(doneBlk)
+    return ()
+  }
+
+  if nodeEx.kind == ExprKind.EffectComb {
+    let cb = body.typed.getEffectComb(nodeEx.lhs)
+    let nullP = run lowerer.f.null()
+    let nonNull = run lowerer.f.compare(Predicate.Ne, curEnvPtr, nullP)
+    let doBlk = run lowerer.f.newBlock()
+    let doneBlk = run lowerer.f.newBlock()
+    run lowerer.f.branchExpecting(nonNull, doBlk, doneBlk, expectTrue)
+    lowerer.f.startBlock(doBlk)
+
+    // 1. Recursively drop & free source effect env.
+    let srcOff = run SsaLowerer.recordTagOrTyFieldOffset(&lowerer.*, types, cb.envTagId, cb.envTy, 0)
+    let srcAddr = if srcOff == 0 { curEnvPtr } else { run lowerer.f.offset(curEnvPtr, srcOff) }
+    let srcEnvPtr = run lowerer.f.load(ptrKind, srcAddr, 0, ptrAlign)
+    run emitHeapEffectNodeCleanup(&mut lowerer.*, cb.srcExprId, srcEnvPtr, disp, allocSlot, body, unitDecls, session, embedPool, idents)
+
+    // 2. Drop & free combinator argument (including any heap-allocated ClosurePack env!).
+    if cb.argExprId != NO_EXPR {
+      let argOff = run SsaLowerer.recordTagOrTyFieldOffset(&lowerer.*, types, cb.envTagId, cb.envTy, 1)
+      let argAddr = if argOff == 0 { curEnvPtr } else { run lowerer.f.offset(curEnvPtr, argOff) }
+      let argInnerId = unwrapMoveAndBrandExpr(body, cb.argExprId)
+      let argEx = body.typed.getExpr(argInnerId)
+      let mut handledHeapCl = false
+      if argEx.kind == ExprKind.ClosurePack {
+        let dp = body.typed.getClosurePack(argEx.lhs)
+        if !dp.asFnPtr {
+          let lam = body.typed.getLambda(dp.lambdaIdx)
+          let caps = List<LambdaCapture>.asSlice(&lam.captures)
+          let isInl = run isInlineClosureEnv(lam, types, &lowerer.target, lowerer.ptrBytes)
+          if caps.length > usize.ZERO && !isInl && lam.envTy.isValid() {
+            handledHeapCl = true
+            let clEnvPtr = run lowerer.f.load(ptrKind, argAddr, 0, ptrAlign)
+            let cNull = run lowerer.f.null()
+            let cNonNull = run lowerer.f.compare(Predicate.Ne, clEnvPtr, cNull)
+            let cDo = run lowerer.f.newBlock()
+            let cDone = run lowerer.f.newBlock()
+            run lowerer.f.branchExpecting(cNonNull, cDo, cDone, expectTrue)
+            lowerer.f.startBlock(cDo)
+            if types.hasDrop(lam.envTy) {
+              run SsaLowerer.emitCallDropGlue(&mut lowerer.*, clEnvPtr, lam.envTy, types)
+            }
+            let cLay = run SsaLowerer.layoutOf(&lowerer.*, types, lam.envTy)
+            run SsaLowerer.emitAllocatorFreeCall(
+              &mut lowerer.*, disp, allocSlot, clEnvPtr, cLay.size, cLay.align, body, unitDecls, session, embedPool, idents,
+            )
+            run lowerer.f.jump(cDone)
+            lowerer.f.startBlock(cDone)
+          }
+        }
+      }
+      if !handledHeapCl && cb.argTy.isValid() && types.hasDrop(cb.argTy) {
+        run SsaLowerer.emitCallDropGlue(&mut lowerer.*, argAddr, cb.argTy, types)
+      }
+    }
+
+    // 3. Free the combinator's own `{ src, arg }` env buffer.
+    let cbLay = run SsaLowerer.layoutOf(&lowerer.*, types, cb.envTy)
+    run SsaLowerer.emitAllocatorFreeCall(
+      &mut lowerer.*, disp, allocSlot, curEnvPtr, cbLay.size, cbLay.align, body, unitDecls, session, embedPool, idents,
+    )
+    run lowerer.f.jump(doneBlk)
+    lowerer.f.startBlock(doneBlk)
+  }
+  return ()
+}
+
+/// Lowers synthetic `dropEnv(env: *void, alloc: &mut dyn Allocator) -> void` for an `Effect.alloc` site.
+effect fn lowerHeapEffectDropBody(
+  fnSymbol: &[u8],
+  parentLinkSym: &[u8],
+  rec: HeapEffectAllocRecord,
+  body: &TypedBody,
+  unitDecls: &[TypedDecl],
+  mode: LanguageMode,
+  target: &CTarget,
+  session: &DeclSession,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+  lines: bool,
+  hasX86Fma: bool,
+) -> LoweredBodySsa
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let types = &session.types
+  let allocExTy = if rec.allocExpr != NO_EXPR { body.typed.getExpr(rec.allocExpr).ty } else { TypeId.invalid() }
+  let allocParamTy = resolveHeapDropAllocParamTy(rec.heapTy, allocExTy, types)
+  let paramTys = [allocParamTy]
+  let mut sf = run beginSyntheticFn(
+    fnSymbol,
+    parentLinkSym,
+    types.voidType(),
+    &paramTys,
+    true,
+    TypeId.invalid(),
+    u32.MAX,
+    rec.span,
+    body,
+    unitDecls,
+    mode,
+    target,
+    session,
+    idents,
+    lines,
+    hasX86Fma,
+  )
+  let paramIsPtr = types.isPointerOrRef(allocParamTy)
+  let dispTy = if paramIsPtr && allocExTy.isValid() { allocExTy } else { allocParamTy }
+  let disp = run resolveAllocatorMethods(
+    dispTy,
+    session,
+    unitDecls,
+    List<LinkFact>.asSlice(&sf.lowerer.linkFacts),
+    idents,
+    target,
+  )
+  let rawSlot = List<u64>.get(&sf.paramSlots, usize.ZERO)
+  let allocArg = if paramIsPtr {
+    run sf.lowerer.f.load(Kind.address(sf.lowerer.ptrBits), rawSlot, 0, u64.toUsize(sf.lowerer.ptrBytes))
+  } else {
+    rawSlot
+  }
+  run emitHeapEffectNodeCleanup(&mut sf.lowerer, rec.effectExpr, sf.envVal, &disp, allocArg, body, unitDecls, session, embedPool, idents)
+  run sf.lowerer.f.ret(none())
+  return run finishSyntheticFn(move sf)
+}
+
+/// Lowers every synthetic function of `body`'s effects (`S10`, `VEL-B`) and appends them to `out`:
+/// `__vel_eff_thunk__<parent>__<idx>`, `__vel_eff_comb__<parent>__<idx>`, and
+/// `__vel_heff_drop__<parent>__<idx>`. Call right next to [`lowerLambdaFunctions`] with the same arguments.
 pub effect fn lowerEffectFunctions(
   parentLinkSymbol: &[u8],
   body: &TypedBody,
@@ -11329,11 +14704,38 @@ pub effect fn lowerEffectFunctions(
     run List<LoweredBodySsa>.append(&mut out.*, move lowered)
     ci = ci + usize.ONE
   }
+
+  // Emit `dropEnv` thunks for `Effect.alloc` (`!rec.isArena`, `#6` §2.3).
+  let heapEffs = List<HeapEffectAllocRecord>.asSlice(&body.typed.heapEffectAllocs)
+  let mut hi = usize.ZERO
+  while hi < heapEffs.length {
+    if !heapEffs[hi].isArena {
+      let dropSym = run mangleHeapEffectDropSymbol(parentLinkSymbol, usize.toU32(hi))
+      let lowered = run lowerHeapEffectDropBody(
+        Bytes.asSlice(&dropSym),
+        parentLinkSymbol,
+        heapEffs[hi],
+        body,
+        unitDecls,
+        mode,
+        target,
+        session,
+        embedPool,
+        idents,
+        lines,
+        hasX86Fma,
+      )
+      run List<LoweredBodySsa>.append(&mut out.*, move lowered)
+    }
+    hi = hi + usize.ONE
+  }
   return ()
 }
 
-/// Lowers all synthetic lambda bodies (`__vel_lambda__*`, `__vel_lambda_dir__*`) and deduplicated
-/// function-to-closure thunks (`__vel_fn_thunk__*`, `__vel_fp_thunk__*`) belonging to `body` (`S9`).
+/// Lowers all synthetic lambda bodies (`__vel_lambda__*`, `__vel_lambda_dir__*`), deduplicated
+/// function-to-closure thunks (`__vel_fn_thunk__*`, `__vel_fp_thunk__*`), `Closure.alloc` `dropEnv`
+/// thunks (`__vel_hclos_drop__*`), and deduplicated per-type drop glues (`__vel_drop__*`) belonging
+/// to `body` (`S9`, `VEL-B`).
 pub effect fn lowerLambdaFunctions(
   parentLinkSymbol: &[u8],
   body: &TypedBody,
@@ -11435,6 +14837,32 @@ pub effect fn lowerLambdaFunctions(
       ti = ti + usize.ONE
     }
   }
+
+  // Emit `dropEnv` thunks for `Closure.alloc` (`#6` §2.3).
+  let heapClos = List<HeapClosureAllocRecord>.asSlice(&body.typed.heapClosureAllocs)
+  let mut hi = usize.ZERO
+  while hi < heapClos.length {
+    let dropSym = run mangleHeapClosureDropSymbol(parentLinkSymbol, usize.toU32(hi))
+    let lowered = run lowerHeapClosureDropBody(
+      Bytes.asSlice(&dropSym),
+      parentLinkSymbol,
+      heapClos[hi],
+      body,
+      unitDecls,
+      mode,
+      target,
+      session,
+      embedPool,
+      idents,
+      lines,
+      hasX86Fma,
+    )
+    run List<LoweredBodySsa>.append(&mut out, move lowered)
+    hi = hi + usize.ONE
+  }
+
+  // Emit deduplicated per-type drop glue functions (`__vel_drop__*`) referenced by `body` (`#6` §3.3).
+  run lowerDropGlueFunctions(body, unitDecls, target, session, idents, &mut seenThunkSyms.*, &mut out)
 
   return move out
 }

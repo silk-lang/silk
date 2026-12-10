@@ -1,6 +1,6 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S11a`) built with `velc`.
+Runnable examples showcasing the `vel` language (`S1`–`S13`, including `S12` CTFE/reflection/stdlib libraries and `S13`/`B1`–`B5` borrow checking, `Drop` RAII, and strict `unsafe` isolation) built with `velc`.
 
 ## Prerequisites
 
@@ -17,53 +17,99 @@ silk-compiler build --release
 ### 1. [`hello/main.vel`](hello/main.vel)
 Single-file starter program:
 - `fn` declarations, `:=` type inference, `const`, modern scalars (`i32`, `i64`, `usize`)
-- `for` loops and C interop (`extern fn printf`)
+- `for` loops and C interop (`extern fn printf` called inside `unsafe { ... }`)
 
 ```sh
-./build/aarch64-apple-darwin/release/velc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
+./build/<target>/release/velc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
 ```
 
 ### 2. [`shapes/`](shapes/main.vel) (`geo.vel`, `shapes.vel`, `main.vel`)
 Multi-module project without header files (`import` + `pub`), demonstrating:
-- `pub struct`, private helpers, `*const Vec2` pointers, `->` field access (`geo.vel`)
+- `pub struct`, private helpers, checked `&Vec2` references, `.` auto-deref field access (`geo.vel`)
 - Tagged `enum` (unit, tuple, and struct-payload variants), `: u8` enum, exhaustive `match` with qualified/shorthand variants and `..` partial struct patterns (`shapes.vel`)
 - Fixed-size arrays `[N]T` and zero-`#include` module compilation (`main.vel`)
 
 ```sh
-./build/aarch64-apple-darwin/release/velc --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
+./build/<target>/release/velc --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
 ```
 
 ### 3. [`pipeline/`](pipeline/main.vel) (`errors.vel`, `stats.vel`, `transforms.vel`, `main.vel`)
-Multi-module pipeline showcasing generics, prelude error handling, pipes, interfaces, and `S9` closures & combinators:
+Multi-module pipeline showcasing generics, prelude error handling, pipes, interfaces, and `S9`/`S13` closures & combinators:
 - Generic structs and generic functions with `MonoCache` (`Pair<A, B>`, `makePair<A, B>`)
 - Built-in prelude `Option<T>` / `Result<T, E>` and combinators (`Result.flatMap`, `Result.map`, `Option.unwrapOrElse`)
 - Pipe operator `|>` chaining (`raw |> checkedPositive |> Result.flatMap(|x| checkedScale(x, 3)) |> Result.map(|x| addBias(x, 5))`)
-- Closures (`|x| ...`, `|| ...`) with automatic reference capture (`trackAccepted`, `|| defaultFallback`)
-- Interfaces (`interface Metric`), `impl Metric for Type`, static generic bounds (`<T: Metric>`), and dynamic dispatch (`*dyn Metric`, `*const dyn Metric`, `[2]*dyn Metric`)
+- Mutable closures (`mut fn(i32) -> i32`) and read-only closures (`|| ...`) with borrow-checked capture (`trackAccepted`, `|| defaultFallback`)
+- Interfaces (`interface Metric`), `impl Metric for Type`, static generic bounds (`<T: Metric>`), and checked dynamic dispatch (`&mut dyn Metric`, `&dyn Metric`, `[2]&mut dyn Metric`)
 
 ```sh
-./build/aarch64-apple-darwin/release/velc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
+./build/<target>/release/velc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
 ```
 
 ### 4. [`effects/`](effects/main.vel) (`log.vel`, `alloc.vel`, `config.vel`, `main.vel`)
 Multi-module example of `S10` synchronous effects and services (zero-overhead lowering, no allocation):
 - Lazy `effect fn` with a single `! E` error and `? Svc` service requirements; `run` executes, `fail` raises (`config.vel`)
-- Explicit services (`interface Allocator`, `Effect.provide(&impl)`) and branded services (`Brand<.scratch, Allocator>`, `brand(.scratch, &impl)`): two instances of one interface in the same effect (`alloc.vel`)
-- Ambient services (`ambient interface Logger` + stateless `impl Logger { ... }`): callable from plain `fn` with no provider, overridden and restored by `Effect.provide(&memLog)` (`log.vel`, `main.vel`)
+- Explicit services (`interface Allocator`, `Effect.provide(&mut impl)`) and branded services (`Brand<.scratch, Allocator>`, `brand(.scratch, &mut impl)`): two instances of one interface in the same effect (`alloc.vel`)
+- Ambient services (`ambient interface Logger` + stateless `impl Logger { ... }`): callable from plain `fn` with no provider, overridden and restored by `Effect.provide(&mut memLog)` (`log.vel`, `main.vel`)
 - `|> Effect.map`, `Effect.mapErr`, `Effect.result` and the cold-path error trace (`Effect.traceLen()`, `Effect.traceKind(i)`)
 
 ```sh
-./build/aarch64-apple-darwin/release/velc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
+./build/<target>/release/velc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
 ```
 
 ### 5. [`allocator/`](allocator/main.vel) (`std.mem.{layout, allocator, system, general, arena}`)
 Standard library allocator benchmark and verifier built with auto-discovered `stdlib/` (`--stdlib <dir>` optional when invoked from the repo root or next to `stdlib/`):
-- Polymorphic `*dyn Allocator` workload comparing `GeneralAllocator`, `SystemAllocator`, and Zig-style `ArenaAllocator` (cold chunk growth + warm `resetRetainingCapacity` reuse, backed by `GeneralAllocator`) across small churn, a mixed-size rolling pool, over-aligned allocations (`4 KiB`–`64 KiB`), medium page runs + `resizeInPlace`, `1 MiB` huge `mmap` allocations, and ZST / generic typed helpers (`create`, `createInit`, `allocArrayZeroed`, `reallocArray`, `freeArray`)
+- Polymorphic `&mut dyn Allocator` workload comparing `owned GeneralAllocator`, `SystemAllocator`, and Zig-style `owned ArenaAllocator<'a>` (cold chunk growth + warm `resetRetainingCapacity` reuse, backed by `&mut ga`) across small churn, a mixed-size rolling pool, over-aligned allocations (`4 KiB`–`64 KiB`), medium page runs + `resizeInPlace`, `1 MiB` huge `mmap` allocations, and ZST / generic typed helpers (`create`, `createInit`, `allocArrayZeroed`, `reallocArray`, `freeArray`)
 - Compile-time clock selection via `static if (Target.os == TargetOs.Darwin)` and optional poisoning / leak-balance assertions gated on `static if (Build.cfg("allocChecks"))`
 
 ```sh
 ./build/<target>/release/velc -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
 ./build/<target>/release/velc -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
+```
+
+### 6. [`cli_app/main.vel`](cli_app/main.vel) (`std.cli`)
+Single-file example of declarative compile-time CLI definition and runtime argument parsing:
+- Progressive `FieldOf<AppArgs>` inference via `cli.builder<AppArgs>(...) |> cli.opt(.host, ...) |> cli.pos(.target, ...) |> cli.build()` evaluated at compile time into `.rodata`
+- Compile-time generated `cli.helpText(CLI)` and runtime `cli.parse<AppArgs>(CLI, argv[..])` error handling (`UnknownFlag`, `MissingRequired`)
+
+```sh
+./build/<target>/release/velc -O2 -o /tmp/vel-cli examples/cli_app/main.vel && /tmp/vel-cli
+```
+
+### 7. [`json_schema/`](json_schema/main.vel) (`model.vel`, `main.vel`) (`std.schema`, `std.schema.json`)
+Multi-module compile-time schema + zero-allocation reflection JSON serializer/deserializer:
+- `schema.builder<ServiceConfig>() |> schema.field(...) |> schema.build()` with wire aliases, integer bounds, and string length constraints (`model.vel`)
+- `json.encodeWithSchemaInto`, `json.decodeWithSchema`, compile-time `static for (f in Type.fields<ServiceConfig>())` field reflection, and validation rejection on out-of-range JSON (`main.vel`)
+
+```sh
+./build/<target>/release/velc --root examples/json_schema --cache-dir /tmp/vel-json-cache -O2 -o /tmp/vel-json examples/json_schema/main.vel && /tmp/vel-json
+```
+
+### 8. [`state_machine/`](state_machine/main.vel) (`protocol.vel`, `main.vel`) (`std.machine`)
+Multi-module compile-time validated O(1) finite state machine:
+- `machine.builder<ConnState, ConnEvent>("tcp") |> machine.initial(.Closed) |> machine.on(...) |> machine.build()` verified for duplicate transitions at compile time (`protocol.vel`)
+- Runtime `machine.step`, `machine.canStep`, `.rodata` `machine.stateName` / `machine.eventName`, and `MachineError.InvalidTransition` handling (`main.vel`)
+
+```sh
+./build/<target>/release/velc --root examples/state_machine --cache-dir /tmp/vel-fsm-cache -O2 -o /tmp/vel-fsm examples/state_machine/main.vel && /tmp/vel-fsm
+```
+
+### 9. [`borrow_lifetimes/`](borrow_lifetimes/main.vel) (`context.vel`, `main.vel`) (`S13`/`B1`–`B5`, `std.mem.*`)
+Multi-module showcase of `vel`'s fast NLL borrow checker:
+- Multi-lifetime struct `RequestCtx<'cfg, 'req>` allowing `&'cfg` extraction (`extractHost`) past an inner request buffer scope (`context.vel`, `main.vel`)
+- Partial-field method borrow (`self: &mut SplitLedger.{tail, sum}`) concurrent with `&ledger.head`, NLL release after last use, two-phase receiver borrows (`bag.push(bag.len() + 10)`), Polonius early-return (`getOrInsert`), and borrow-safe `ArenaAllocator.allocSlice` + `resetRetainingCapacity` + automatic `Drop` cleanup
+
+```sh
+./build/<target>/release/velc --root examples/borrow_lifetimes --cache-dir /tmp/vel-borrow-cache -O2 -o /tmp/vel-borrow examples/borrow_lifetimes/main.vel && /tmp/vel-borrow
+```
+
+### 10. [`drop_and_closures/`](drop_and_closures/main.vel) (`guards.vel`, `main.vel`) (`B3`–`B4`, `std.mem.*`)
+Multi-module showcase of deterministic `Drop` elaboration and allocator-backed escaping closures & effects:
+- `impl Drop for ScopeGuard` verifying exact LIFO destruction order across nested blocks, early `return`, `try`, `fail`, and conditional-move dynamic drop flags (`guards.vel`, `main.vel`)
+- Heap-allocated escaping multi-word closures (`Closure.alloc` / `HeapClosure`), escaping effect combinators (`Effect.alloc` / `HeapEffect`), and arena-backed escaping effects (`Effect.allocIn(&mut arena, ...) -> Effect<'b, i32>`), verified leak-free with `--cfg allocChecks`
+
+```sh
+./build/<target>/release/velc --root examples/drop_and_closures --cache-dir /tmp/vel-drop-cache -O2 -o /tmp/vel-drop examples/drop_and_closures/main.vel && /tmp/vel-drop
+./build/<target>/release/velc --root examples/drop_and_closures -O2 --cfg allocChecks -o /tmp/vel-drop-chk examples/drop_and_closures/main.vel && /tmp/vel-drop-chk
 ```
 
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
