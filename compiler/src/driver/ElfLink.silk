@@ -35,14 +35,16 @@ import semantic.InternIndex {InternIndex}
 import silk.collections.bytes {Bytes}
 import silk.collections.list {List}
 import silk.collections.slice {Slice}
+import silk.core.effect {Effect}
 import silk.core.option {Option}
 import silk.core.ownership {Copy}
+import silk.core.result {Result}
 import silk.mem.allocator {Allocator, OutOfMemoryError}
 import silk.num.i64
 import silk.num.u64
 import silk.num.u8
 import silk.num.usize
-import silk.system.filesystem {FileError, FileSystem, Path}
+import silk.system.filesystem {DirectoryEntry, FileError, FileSystem, Path}
 
 /// Configuration and native inputs passed to [`link`] and [`linkWithOptions`].
 pub struct LinkOptions {
@@ -663,6 +665,12 @@ effect fn resolveLibraryFile(
     run List<Path>.append(&mut dirs, run Path.fromBytes(Path.rawBytes(&searchPaths[i])))
     i = i + usize.ONE
   }
+  // GCC's own library directory holds the development links of its runtime libraries
+  // (`libstdc++.so`, `libgcc.a`); Debian and Ubuntu install them only there, as Clang finds them.
+  match move run newestGccLibraryDir(&GCC_ROOTS) {
+    Option<Path>.Some {value: gcc} => { run List<Path>.append(&mut dirs, move gcc) }
+    Option<Path>.None => {}
+  }
   let defaults = [
     b"/usr/lib/x86_64-linux-gnu",
     b"/lib/x86_64-linux-gnu",
@@ -689,6 +697,55 @@ effect fn resolveLibraryFile(
     i = i + usize.ONE
   }
   return Option<Path>.none()
+}
+
+// Where distributions install x86-64 GCC, one directory per version below each.
+const GCC_ROOTS: [&'static [u8]; 3] = [
+  b"/usr/lib/gcc/x86_64-linux-gnu",
+  b"/usr/lib/gcc/x86_64-redhat-linux",
+  b"/usr/lib64/gcc/x86_64-suse-linux",
+]
+
+/// The GCC installation directory with the highest major version below `roots`
+/// (`/usr/lib/gcc/x86_64-linux-gnu/13`), as Clang picks one; none when GCC is not installed.
+pub effect fn newestGccLibraryDir(roots: &[&[u8]]) -> Option<Path> ! FileError | OutOfMemoryError ? &mut FileSystem | &mut Allocator {
+  let mut best = Option<Path>.none()
+  let mut bestMajor: u64 = 0
+  let mut r = usize.ZERO
+  while r < roots.length {
+    let root = match move run Effect.result(Path.fromBytes(roots[r])) {
+      Result<Path, FileError | OutOfMemoryError>.Success {value} => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure {error} => match move error {
+        FileError _ => { r = r + usize.ONE continue }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    if let Result<List<DirectoryEntry>, FileError | OutOfMemoryError>.Success {value: entries} = move run Effect.result(FileSystem.listDirectory(&root)) {
+      let listed = List<DirectoryEntry>.asSlice(&entries)
+      let mut at = usize.ZERO
+      while at < listed.length {
+        let major = leadingNumber(basenameOf(Path.rawBytes(&listed[at].path)))
+        if major > bestMajor {
+          bestMajor = major
+          best = Option<Path>.some(run Path.fromBytes(Path.rawBytes(&listed[at].path)))
+        }
+        at = at + usize.ONE
+      }
+    }
+    r = r + usize.ONE
+  }
+  return move best
+}
+
+// The decimal number `text` starts with, or zero.
+fn leadingNumber(text: &[u8]) -> u64 {
+  let mut value: u64 = 0
+  let mut i = usize.ZERO
+  while i < text.length && text[i] >= 48 && text[i] <= 57 && value < 100000 {
+    value = value * 10 + u8.toU64(text[i] - 48)
+    i = i + usize.ONE
+  }
+  return value
 }
 
 fn isVirtualGlibcLibrary(name: &[u8]) -> bool {
@@ -1024,6 +1081,9 @@ pub effect fn linkUnitsWithOptions(
           || sameBytes(name, b"_ITM_registerTMCloneTable")
           || sameBytes(name, b"_ITM_deregisterTMCloneTable")
           || sameBytes(name, b"__cxa_finalize")
+          // A static link relaxes every general and local dynamic TLS access to local exec, so
+          // nothing calls the dynamic loader's TLS lookup.
+          || sameBytes(name, b"__tls_get_addr")
         if !optional {
           return run ElfInput.linkError2(b"undefined symbol: ", name)
         }
@@ -1092,7 +1152,9 @@ pub effect fn linkUnitsWithOptions(
                     relaDynCount = relaDynCount + usize.ONE
                   }
                 }
-              } else if rt == ElfInput.rGotTpOff() {
+              } else if rt == ElfInput.rGotTpOff() || (rt == ElfInput.rTlsGd() && !shared && st == SymState.Dynamic) {
+                // A TLSGD access to a variable a shared library defines relaxes to initial exec, which
+                // loads the thread pointer offset from a `.got` slot the loader fills.
                 if entriesMut[sIdx].gotTpOffSlot == usize.MAX {
                   entriesMut[sIdx].gotTpOffSlot = List<usize>.length(&gotTpOffSyms)
                   run List<usize>.append(&mut gotTpOffSyms, sIdx)
@@ -2222,17 +2284,44 @@ pub effect fn linkUnitsWithOptions(
             writeVal = i64.wrappingToU64(tpOff)
           } else if rt == ElfInput.rTlsGd() && !shared {
             // Standard x86-64 GD -> LE relaxation over the 16-byte TLSGD sequence starting at `dstOff - 4`.
-            if secP[sc].kind == SectionKind.Text && dstOff >= 4 {
+            if secP[sc].kind == SectionKind.Text && dstOff >= 4 && entriesMut[sIdx].state == SymState.Dynamic {
+              // GD -> IE: `mov %fs:0, %rax; add x@gottpoff(%rip), %rax`.
+              let baseAt = u64.toUsize(dstOff) - 4
+              let relax: [u8; 12] = [0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x03, 0x05]
+              copyInto(&mut textBuf, baseAt, &relax)
+              let slotIdx = gotTpStart + entriesMut[sIdx].gotTpOffSlot
+              let gotAddr = gotVaddr + usize.toU64(slotIdx) * 8
+              let delta = u64.wrappingToI64(gotAddr) - u64.wrappingToI64(pVaddr + 12)
+              putU32Le(&mut textBuf, baseAt + 12, i64.wrappingToU64(delta))
+              if ri + usize.ONE < rels.length && rels[ri + usize.ONE].offset == r.offset + 8 {
+                ri = ri + usize.ONE
+              }
+            } else if secP[sc].kind == SectionKind.Text && dstOff >= 4 {
               let tpOff = u64.wrappingToI64(sVaddr) - u64.wrappingToI64(tlsBlockSize)
               let baseAt = u64.toUsize(dstOff) - 4
               let relax: [u8; 12] = [0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80]
               copyInto(&mut textBuf, baseAt, &relax)
               putU32Le(&mut textBuf, baseAt + 12, i64.wrappingToU64(tpOff))
-              // Skip the paired `call __tls_get_addr@PLT` relocation right after if present.
+              // Skip the paired `call __tls_get_addr@PLT`, whose operand the relaxation replaced.
+              if ri + usize.ONE < rels.length && rels[ri + usize.ONE].offset == r.offset + 8 {
+                ri = ri + usize.ONE
+              }
+            }
+          } else if rt == ElfInput.rTlsLd() && !shared {
+            // Standard x86-64 LD -> LE relaxation: `leaq x@tlsld(%rip), %rdi; call __tls_get_addr`
+            // (12 bytes from `dstOff - 3`) becomes `mov %fs:0, %rax`, the thread pointer, which the
+            // accesses add their `@dtpoff` (here the thread pointer offset) to.
+            if secP[sc].kind == SectionKind.Text && dstOff >= 3 {
+              let relax: [u8; 12] = [0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]
+              copyInto(&mut textBuf, u64.toUsize(dstOff) - 3, &relax)
               if ri + usize.ONE < rels.length && rels[ri + usize.ONE].offset == r.offset + 5 {
                 ri = ri + usize.ONE
               }
             }
+          } else if rt == ElfInput.rDtpoff32() && !shared {
+            writeWidth = 4
+            let tpOff = u64.wrappingToI64(sVaddr) - u64.wrappingToI64(tlsBlockSize) + r.addend
+            writeVal = i64.wrappingToU64(tpOff)
           } else if rt == ElfInput.r32() || rt == ElfInput.r32S() {
             writeWidth = 4
             writeVal = i64.wrappingToU64(u64.wrappingToI64(sVaddr) + r.addend)
@@ -2979,6 +3068,21 @@ pub effect fn linkWithOptions(
       }
     }
     i = i + usize.ONE
+  }
+
+  // 5b. GCC's static runtime `libgcc.a` last, as the GCC and Clang drivers pass `-lgcc`: native
+  // archives built by GCC call its helpers (`__popcountdi2`), which no shared library exports.
+  // Its members are taken only for symbols nothing else defines.
+  if libs.length > usize.ZERO || archPaths.length > usize.ZERO {
+    match move run newestGccLibraryDir(&GCC_ROOTS) {
+      Option<Path>.Some {value: gcc} => {
+        let libgcc = run Path.joinBytes(&gcc, b"libgcc.a")
+        if run FileSystem.exists(&libgcc) {
+          run loadSharedOrArchivePath(Path.rawBytes(&libgcc), false, &mut units, &mut archives, &mut sharedLibs, usize.ZERO)
+        }
+      }
+      Option<Path>.None => {}
+    }
   }
 
   // 6. Append the 5 built-in virtual glibc 2.28 + `libgcc_s.so.1` DSOs (`--as-needed`).
