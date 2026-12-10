@@ -199,7 +199,8 @@ pub effect fn inspect(root: &[u8], path: &[u8], outputKind: &mut i32, length: &m
 ```
 
 Writes the kind (0 for a file, 1 for a directory) and the length of the entry at `path`. A
-symbolic link resolves inside the root.
+symbolic link resolves inside the root. A socket, named pipe or device is a file of length 0,
+as on Windows.
 
 <a id="NativeFileSystem.impl.command"></a>
 
