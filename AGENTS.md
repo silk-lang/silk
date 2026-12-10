@@ -2,8 +2,8 @@
 
 ## Repository Overview
 
-- `compiler/src/c/` is the baseline C compiler (`velc cc ...`); keep it pure C (no `vel`-specific features), and backport any general compiler, caching, or infrastructure improvements valid for C so A/B comparisons remain honest.
-- `compiler/src/lang/` is the evolving `vel` language compiler (`velc ...`), reusing `c.*` preprocessing and leaf utilities during transition.
+- `compiler/src/c/` is the baseline C compiler (`vel cc ...`); keep it pure C (no `vel`-specific features), and backport any general compiler, caching, or infrastructure improvements valid for C so A/B comparisons remain honest.
+- `compiler/src/lang/` is the evolving `vel` language compiler (`vel ...`), reusing `c.*` preprocessing and leaf utilities during transition.
 - `compiler/src/backend/` and `compiler/src/driver/` provide the shared SSA IR, optimization passes, direct backends/linkers (AArch64/Mach-O, x86_64/ELF, WebAssembly), and LLVM bitcode backend.
 - See `docs/invariants.md` for `vel`'s module system, visibility, and incrementality invariants.
 

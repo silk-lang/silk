@@ -1,0 +1,1687 @@
+// Immediate-mode build & task runner with two-tier step caching and BuildRequest JSON emission (`std.build`).
+import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.hash { Hash128, Hasher128 }
+import std.fs
+import std.io
+import std.env
+import std.cli
+import std.schema.json
+
+pub enum OptLevel {
+  O0,
+  O1,
+  O2,
+  O3,
+  Os,
+  Oz,
+};
+
+pub enum Backend {
+  Auto,
+  Direct,
+  Llvm,
+};
+
+pub enum ArtifactKind {
+  Exe,
+  Obj,
+  Check,
+};
+
+pub enum Mode {
+  Compile,
+  Run,
+  Plan,
+  Test,
+  Task,
+  ListTasks,
+  Help,
+};
+
+pub struct TargetSpec {
+  pub name: str,
+  pub kind: ArtifactKind,
+  pub entry: str,
+  pub root: str,
+  pub out: str,
+  pub opt: OptLevel,
+  pub backend: Backend,
+  pub targetTriple: str,
+  pub cacheDir: str,
+  pub cfgs: []const str,
+  pub extraArgs: []const str,
+  pub linkFlags: []const str,
+};
+
+pub struct StepSpec {
+  pub name: str,
+  pub about: str,
+  pub inputs: []const str,
+  pub outputs: []const str,
+  pub deps: []const str,
+  pub salt: str,
+};
+
+pub struct StepReport {
+  pub hitTier: u8,
+};
+
+pub struct TaskCtx {
+  pub alloc: AllocRef,
+  pub projectRoot: str,
+  pub cacheDir: str,
+  pub velExe: str,
+  pub args: []const str,
+};
+
+owned struct StoredTarget {
+  _name: ByteBuf,
+  _kind: ArtifactKind,
+  _entry: ByteBuf,
+  _root: ByteBuf,
+  _out: ByteBuf,
+  _opt: OptLevel,
+  _backend: Backend,
+  _targetTriple: ByteBuf,
+  _cacheDir: ByteBuf,
+  _cfgs: Vec<ByteBuf>,
+  _extraArgs: Vec<ByteBuf>,
+  _linkFlags: Vec<ByteBuf>,
+  _isTest: bool,
+};
+
+owned struct StoredStep {
+  _name: ByteBuf,
+  _about: ByteBuf,
+  _key: Hash128,
+  _outDigest: Hash128,
+  _hitTier: u8,
+  _ran: bool,
+};
+
+owned struct StoredTask {
+  _name: ByteBuf,
+  _about: ByteBuf,
+};
+
+struct FileStatMeta {
+  _exists: bool,
+  _size: u64,
+  _mtimeSec: i64,
+  _mtimeNsec: i64,
+};
+
+struct StampLineEntry {
+  _size: u64,
+  _mtimeSec: i64,
+  _mtimeNsec: i64,
+  _path: str,
+};
+
+pub owned struct Build {
+  _alloc: AllocRef,
+  _mode: Mode,
+  _projectRoot: ByteBuf,
+  _cacheDir: ByteBuf,
+  _velExe: ByteBuf,
+  _outJsonPath: ByteBuf,
+  _selectedTarget: ByteBuf,
+  _selectedTask: ByteBuf,
+  _taskArgs: Vec<str>,
+  _defaultTarget: ByteBuf,
+  _defaultTestTarget: ByteBuf,
+  _targets: Vec<StoredTarget>,
+  _steps: Vec<StoredStep>,
+  _tasks: Vec<StoredTask>,
+  _hasOptOverride: bool,
+  _optOverride: OptLevel,
+  _hasBackendOverride: bool,
+  _backendOverride: Backend,
+  _trace: bool,
+  _taskMatched: bool,
+  _hadError: bool,
+  _exitCode: i32,
+};
+
+fn buildStrEq(a: str, b: str) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn buildStrStartsWith(s: str, prefix: str) -> bool {
+  if (s.len < prefix.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < prefix.len) {
+    if (s[i] != prefix[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn buildStrLessThan(a: str, b: str) -> bool {
+  minLen := (a.len < b.len) ? a.len : b.len;
+  i: usize = 0;
+  while (i < minLen) {
+    if (a[i] != b[i]) {
+      return a[i] < b[i];
+    }
+    i = i + 1;
+  }
+  return a.len < b.len;
+}
+
+fn sliceFrom(s: str, start: usize) -> str {
+  if (start >= s.len) {
+    empty: str = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  p := unsafe { s.ptr + start };
+  res: str = { .ptr = p, .len = s.len - start };
+  return res;
+}
+
+fn sliceRange(s: str, start: usize, end: usize) -> str {
+  if (start >= end || start >= s.len) {
+    empty: str = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  e := (end <= s.len) ? end : s.len;
+  p := unsafe { s.ptr + start };
+  res: str = { .ptr = p, .len = e - start };
+  return res;
+}
+
+fn resolveProjectPath(a: AllocRef, root: str, p: str) -> Result<ByteBuf, AllocError> {
+  if (p.len == 0) {
+    return ByteBuf.fromStr(a, root);
+  }
+  if (p[0] == '/') {
+    return ByteBuf.fromStr(a, p);
+  }
+  dot: str = ".";
+  if (buildStrEq(p, dot)) {
+    return ByteBuf.fromStr(a, root);
+  }
+  return match fs.joinPath(a, root, p) {
+    .Ok(b) => .Ok(b),
+    .Err(_) => .Err(.OutOfMemory),
+  };
+}
+
+fn parentDirStr(p: str) -> str {
+  if (p.len == 0) {
+    empty: str = { .ptr = nullptr, .len = 0 };
+    return empty;
+  }
+  i := p.len;
+  while (i > 0) {
+    idx := i - 1;
+    if (p[idx] == '/') {
+      if (idx == 0) {
+        return sliceRange(p, 0, 1);
+      }
+      return sliceRange(p, 0, idx);
+    }
+    i = idx;
+  }
+  empty: str = { .ptr = nullptr, .len = 0 };
+  return empty;
+}
+
+fn cloneStrList(a: AllocRef, items: []const str) -> Result<Vec<ByteBuf>, AllocError> {
+  out := Vec<ByteBuf>.new(a);
+  i: usize = 0;
+  while (i < items.len) {
+    b := try ByteBuf.fromStr(a, items[i]);
+    try out.push(b);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn hashToHexBuf(a: AllocRef, h: Hash128) -> Result<ByteBuf, AllocError> {
+  hex: [32]u8 = {};
+  _ := h.toHex(&mut hex);
+  return ByteBuf.fromSlice(a, hex[..]);
+}
+
+fn sortByteBufVec(v: &mut Vec<ByteBuf>) {
+  sl := v.asMutSlice();
+  if (sl.len <= 1) {
+    return;
+  }
+  sz := sizeof(ByteBuf);
+  tmp: [64]u8 = {};
+  if (sz > 64) {
+    return;
+  }
+  i: usize = 1;
+  while (i < sl.len) {
+    j := i;
+    while (j > 0) {
+      aStr := sl[j - 1].asStr();
+      bStr := sl[j].asStr();
+      if (!buildStrLessThan(bStr, aStr)) {
+        break;
+      }
+      unsafe {
+        pPrev := (*void)(sl.ptr + (j - 1));
+        pCur := (*void)(sl.ptr + j);
+        _ := __builtin_memcpy((*void)&mut tmp[0], (*const void)pPrev, sz);
+        _ := __builtin_memcpy(pPrev, (*const void)pCur, sz);
+        _ := __builtin_memcpy(pCur, (*const void)&tmp[0], sz);
+      }
+      j = j - 1;
+    }
+    i = i + 1;
+  }
+}
+
+fn appendSanitizedStepName(buf: &mut ByteBuf, name: str) -> Result<bool, AllocError> {
+  i: usize = 0;
+  while (i < name.len) {
+    ch := name[i];
+    if (ch == '/' || ch == '\\' || ch == ' ') {
+      try buf.push('_');
+    } else {
+      try buf.push(ch);
+    }
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn modeToStr(m: Mode) -> str<'static> {
+  match m {
+    .Compile => { return "build"; },
+    .Run => { return "run"; },
+    .Plan => { return "plan"; },
+    .Test => { return "test"; },
+    .Task => { return "task"; },
+    .ListTasks => { return "list-tasks"; },
+    .Help => { return "help"; },
+  };
+  return "build";
+}
+
+fn kindToStr(k: ArtifactKind) -> str<'static> {
+  match k {
+    .Exe => { return "exe"; },
+    .Obj => { return "obj"; },
+    .Check => { return "check"; },
+  };
+  return "exe";
+}
+
+fn optToStr(o: OptLevel) -> str<'static> {
+  match o {
+    .O0 => { return "O0"; },
+    .O1 => { return "O1"; },
+    .O2 => { return "O2"; },
+    .O3 => { return "O3"; },
+    .Os => { return "Os"; },
+    .Oz => { return "Oz"; },
+  };
+  return "O0";
+}
+
+fn backendToStr(b: Backend) -> str<'static> {
+  match b {
+    .Auto => { return "auto"; },
+    .Direct => { return "direct"; },
+    .Llvm => { return "llvm"; },
+  };
+  return "auto";
+}
+
+fn parseOptLevelFlag(arg: str) -> Option<OptLevel> {
+  if (buildStrEq(arg, "-O0") || buildStrEq(arg, "--debug")) { return .Some(.O0); }
+  if (buildStrEq(arg, "-O1")) { return .Some(.O1); }
+  if (buildStrEq(arg, "-O2") || buildStrEq(arg, "-O") || buildStrEq(arg, "--release")) { return .Some(.O2); }
+  if (buildStrEq(arg, "-O3")) { return .Some(.O3); }
+  if (buildStrEq(arg, "-Os")) { return .Some(.Os); }
+  if (buildStrEq(arg, "-Oz")) { return .Some(.Oz); }
+  return .None;
+}
+
+fn parseBackendValue(val: str) -> Option<Backend> {
+  if (buildStrEq(val, "auto")) { return .Some(.Auto); }
+  if (buildStrEq(val, "direct")) { return .Some(.Direct); }
+  if (buildStrEq(val, "llvm")) { return .Some(.Llvm); }
+  return .None;
+}
+
+fn parseU64Dec(s: str) -> Option<u64> {
+  if (s.len == 0) {
+    return .None;
+  }
+  acc: u64 = 0;
+  i: usize = 0;
+  while (i < s.len) {
+    ch := s[i];
+    if (ch < '0' || ch > '9') {
+      return .None;
+    }
+    acc = acc * 10 + (u64)(ch - '0');
+    i = i + 1;
+  }
+  return .Some(acc);
+}
+
+fn parseI64Dec(s: str) -> Option<i64> {
+  if (s.len == 0) {
+    return .None;
+  }
+  neg := false;
+  start: usize = 0;
+  if (s[0] == '-') {
+    neg = true;
+    start = 1;
+  }
+  if (start >= s.len) {
+    return .None;
+  }
+  u := match parseU64Dec(sliceFrom(s, start)) {
+    .Some(v) => v,
+    .None => { return .None; },
+  };
+  return .Some(neg ? -(i64)u : (i64)u);
+}
+
+fn parseStampMetaLine(line: str, prefix: str) -> Option<StampLineEntry> {
+  if (!buildStrStartsWith(line, prefix)) {
+    return .None;
+  }
+  pos := prefix.len;
+  // Parse <size> <sec> <nsec> <path>
+  s0 := pos;
+  while (pos < line.len && line[pos] != ' ') {
+    pos = pos + 1;
+  }
+  sz := match parseU64Dec(sliceRange(line, s0, pos)) {
+    .Some(v) => v,
+    .None => { return .None; },
+  };
+  if (pos >= line.len || line[pos] != ' ') { return .None; }
+  pos = pos + 1;
+
+  s1 := pos;
+  while (pos < line.len && line[pos] != ' ') {
+    pos = pos + 1;
+  }
+  sec := match parseI64Dec(sliceRange(line, s1, pos)) {
+    .Some(v) => v,
+    .None => { return .None; },
+  };
+  if (pos >= line.len || line[pos] != ' ') { return .None; }
+  pos = pos + 1;
+
+  s2 := pos;
+  while (pos < line.len && line[pos] != ' ') {
+    pos = pos + 1;
+  }
+  nsec := match parseI64Dec(sliceRange(line, s2, pos)) {
+    .Some(v) => v,
+    .None => { return .None; },
+  };
+  if (pos >= line.len || line[pos] != ' ') { return .None; }
+  pos = pos + 1;
+
+  entry: StampLineEntry = {
+    ._size = sz,
+    ._mtimeSec = sec,
+    ._mtimeNsec = nsec,
+    ._path = sliceFrom(line, pos),
+  };
+  return .Some(entry);
+}
+
+fn writeJsonByteBufArr<'a>(
+  w: &mut json.JsonBufWriter<'a>,
+  k: str,
+  items: &Vec<ByteBuf>,
+  first: &mut bool,
+) -> Result<bool, json.JsonError> {
+  if (!*first) {
+    try w.comma();
+  }
+  *first = false;
+  try w.key(k);
+  try w.beginArr();
+  sl := items.asSlice();
+  i: usize = 0;
+  while (i < sl.len) {
+    if (i > 0) {
+      try w.comma();
+    }
+    try w.strVal(sl[i].asStr());
+    i = i + 1;
+  }
+  return w.endArr();
+}
+
+fn emitStepTrace(name: str, msg: str) {
+  io.eprint("[vel step] ");
+  io.eprint(name);
+  io.eprint(": ");
+  io.eprintln(msg);
+}
+
+fn statPaths(a: AllocRef, paths: &Vec<ByteBuf>) -> Result<Vec<FileStatMeta>, AllocError> {
+  out := Vec<FileStatMeta>.new(a);
+  sl := paths.asSlice();
+  i: usize = 0;
+  while (i < sl.len) {
+    meta := match fs.stat(a, sl[i].asStr()) {
+      .Ok(m) => {
+        fm: FileStatMeta = {
+          ._exists = true,
+          ._size = m.size,
+          ._mtimeSec = m.mtimeSec,
+          ._mtimeNsec = m.mtimeNsec,
+        };
+        fm
+      },
+      .Err(_) => {
+        fm: FileStatMeta = { ._exists = false, ._size = 0, ._mtimeSec = 0, ._mtimeNsec = 0 };
+        fm
+      },
+    };
+    try out.push(meta);
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn hashFileListContents(a: AllocRef, paths: &Vec<ByteBuf>, seed: Hash128) -> Hash128 {
+  h := Hasher128.new();
+  h.writeU64(seed.lo);
+  h.writeU64(seed.hi);
+  sl := paths.asSlice();
+  h.writeU64((u64)sl.len);
+  i: usize = 0;
+  while (i < sl.len) {
+    p := sl[i].asStr();
+    h.writeLenPrefixed(p);
+    match fs.readFile(a, p) {
+      .Ok(buf) => {
+        h.writeByte(1);
+        h.writeLenPrefixed(buf.asBytes());
+      },
+      .Err(_) => {
+        h.writeByte(0);
+      },
+    };
+    i = i + 1;
+  }
+  return h.finish();
+}
+
+fn writeStampFile(
+  a: AllocRef,
+  stampPath: str,
+  argsHex: str,
+  keyHex: str,
+  outHex: str,
+  inPaths: &Vec<ByteBuf>,
+  inMetas: &Vec<FileStatMeta>,
+  outPaths: &Vec<ByteBuf>,
+  outMetas: &Vec<FileStatMeta>,
+) -> bool {
+  stepsDir := parentDirStr(stampPath);
+  if (stepsDir.len > 0) {
+    match fs.mkdirAll(a, stepsDir) {
+      .Ok(_) => {},
+      .Err(_) => { return false; },
+    };
+  }
+  doc := ByteBuf.new(a);
+  ok := true;
+  if (match doc.pushStr("vel-step-stamp-v1\nargs=") { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+  if (ok && match doc.pushStr(argsHex) { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+  if (ok && match doc.pushStr("\nkey=") { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+  if (ok && match doc.pushStr(keyHex) { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+  if (ok && match doc.pushStr("\nout=") { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+  if (ok && match doc.pushStr(outHex) { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+  if (ok && match doc.push('\n') { .Ok(_) => false, .Err(_) => true }) { ok = false; }
+
+  inSl := inPaths.asSlice();
+  inMetaSl := inMetas.asSlice();
+  i: usize = 0;
+  while (ok && i < inSl.len && i < inMetaSl.len) {
+    if (match doc.pushStr("in ") { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushU64(inMetaSl[i]._size) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push(' ') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushI64(inMetaSl[i]._mtimeSec) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push(' ') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushI64(inMetaSl[i]._mtimeNsec) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push(' ') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushStr(inSl[i].asStr()) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push('\n') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    i = i + 1;
+  }
+
+  outSl := outPaths.asSlice();
+  outMetaSl := outMetas.asSlice();
+  j: usize = 0;
+  while (ok && j < outSl.len && j < outMetaSl.len) {
+    if (match doc.pushStr("outf ") { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushU64(outMetaSl[j]._size) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push(' ') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushI64(outMetaSl[j]._mtimeSec) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push(' ') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushI64(outMetaSl[j]._mtimeNsec) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push(' ') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.pushStr(outSl[j].asStr()) { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    if (match doc.push('\n') { .Ok(_) => false, .Err(_) => true }) {
+      ok = false;
+      break;
+    }
+    j = j + 1;
+  }
+
+  if (!ok) {
+    return false;
+  }
+  return match fs.writeFileAtomic(a, stampPath, doc.asBytes()) {
+    .Ok(_) => true,
+    .Err(_) => false,
+  };
+}
+
+fn findStepByName<'a, 'b>(steps: &'a Vec<StoredStep>, name: str<'b>) -> Option<&'a StoredStep> {
+  sl := steps.asSlice();
+  i: usize = 0;
+  while (i < sl.len) {
+    if (buildStrEq(sl[i]._name.asStr(), name)) {
+      return .Some(&sl[i]);
+    }
+    i = i + 1;
+  }
+  return .None;
+}
+
+impl Build {
+  pub fn alloc(self: &Self) -> AllocRef {
+    return self._alloc;
+  }
+
+  pub fn mode(self: &Self) -> Mode {
+    return self._mode;
+  }
+
+  pub fn projectRoot(self: &Self) -> str {
+    return self._projectRoot.asStr();
+  }
+
+  pub fn cacheDir(self: &Self) -> str {
+    return self._cacheDir.asStr();
+  }
+
+  pub fn isTrace(self: &Self) -> bool {
+    return self._trace;
+  }
+
+  pub fn addTarget(self: &mut Self, spec: TargetSpec) -> Result<bool, AllocError> {
+    a := self._alloc;
+    nameBuf := try ByteBuf.fromStr(a, spec.name);
+    entryBuf := try ByteBuf.fromStr(a, spec.entry);
+    rootBuf := try ByteBuf.fromStr(a, spec.root);
+    outBuf := ByteBuf.new(a);
+    if (spec.out.len > 0) {
+      outBuf = try ByteBuf.fromStr(a, spec.out);
+    } else {
+      rel := ByteBuf.new(a);
+      try rel.pushStr("out/");
+      try rel.pushStr((spec.name.len > 0) ? spec.name : "app");
+      outBuf = match fs.joinPath(a, self._cacheDir.asStr(), rel.asStr()) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(.OutOfMemory); },
+      };
+    }
+    tCacheBuf := ByteBuf.new(a);
+    if (spec.cacheDir.len > 0) {
+      tCacheBuf = try ByteBuf.fromStr(a, spec.cacheDir);
+    } else {
+      tCacheBuf = match fs.joinPath(a, self._cacheDir.asStr(), "compiler") {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(.OutOfMemory); },
+      };
+    }
+    tripleBuf := try ByteBuf.fromStr(a, spec.targetTriple);
+    cfgsBuf := try cloneStrList(a, spec.cfgs);
+    extraBuf := try cloneStrList(a, spec.extraArgs);
+    linkBuf := try cloneStrList(a, spec.linkFlags);
+
+    effOpt := self._hasOptOverride ? self._optOverride : spec.opt;
+    effBackend := self._hasBackendOverride ? self._backendOverride : spec.backend;
+
+    if (self._defaultTarget.len() == 0) {
+      try self._defaultTarget.pushStr(nameBuf.asStr());
+    }
+
+    st: StoredTarget = {
+      ._name = nameBuf,
+      ._kind = spec.kind,
+      ._entry = entryBuf,
+      ._root = rootBuf,
+      ._out = outBuf,
+      ._opt = effOpt,
+      ._backend = effBackend,
+      ._targetTriple = tripleBuf,
+      ._cacheDir = tCacheBuf,
+      ._cfgs = cfgsBuf,
+      ._extraArgs = extraBuf,
+      ._linkFlags = linkBuf,
+      ._isTest = false,
+    };
+    try self._targets.push(st);
+    return .Ok(true);
+  }
+
+  pub fn addExe(self: &mut Self, spec: TargetSpec) -> Result<bool, AllocError> {
+    s := spec;
+    s.kind = .Exe;
+    return self.addTarget(s);
+  }
+
+  pub fn addTest(self: &mut Self, spec: TargetSpec) -> Result<bool, AllocError> {
+    s := spec;
+    s.kind = .Exe;
+    try self.addTarget(s);
+    last := self._targets.len();
+    if (last > 0) {
+      match self._targets.getMut(last - 1) {
+        .Some(t) => {
+          t._isTest = true;
+        },
+        .None => {},
+      };
+    }
+    if (self._defaultTestTarget.len() == 0) {
+      try self._defaultTestTarget.pushStr(spec.name);
+    }
+    return .Ok(true);
+  }
+
+  fn runStepImpl(
+    self: &mut Self,
+    spec: StepSpec,
+    runFn: fn(&mut TaskCtx) -> i32,
+    executeWhenAllowed: bool,
+  ) -> Result<StepReport, AllocError> {
+    a := self._alloc;
+    if (!executeWhenAllowed) {
+      sName := try ByteBuf.fromStr(a, spec.name);
+      sAbout := try ByteBuf.fromStr(a, spec.about);
+      rec: StoredStep = {
+        ._name = sName,
+        ._about = sAbout,
+        ._key = Hash128.zero(),
+        ._outDigest = Hash128.zero(),
+        ._hitTier = 0,
+        ._ran = false,
+      };
+      try self._steps.push(rec);
+      rep: StepReport = { .hitTier = 0 };
+      return .Ok(rep);
+    }
+
+    // Expand input files (directories expand recursively and sorted).
+    inPaths := Vec<ByteBuf>.new(a);
+    ii: usize = 0;
+    while (ii < spec.inputs.len) {
+      rp := try resolveProjectPath(a, self._projectRoot.asStr(), spec.inputs[ii]);
+      isDir := match fs.stat(a, rp.asStr()) {
+        .Ok(m) => m.isDir,
+        .Err(_) => false,
+      };
+      if (isDir) {
+        match fs.walkFiles(a, rp.asStr(), "") {
+          .Ok(files) => {
+            fsl := files.asSlice();
+            fi: usize = 0;
+            while (fi < fsl.len) {
+              cloned := try fsl[fi].clone(a);
+              try inPaths.push(cloned);
+              fi = fi + 1;
+            }
+          },
+          .Err(_) => {
+            try inPaths.push(rp);
+          },
+        };
+      } else {
+        try inPaths.push(rp);
+      }
+      ii = ii + 1;
+    }
+    sortByteBufVec(&mut inPaths);
+
+    // Resolve output paths.
+    outPaths := Vec<ByteBuf>.new(a);
+    oi: usize = 0;
+    while (oi < spec.outputs.len) {
+      op := try resolveProjectPath(a, self._projectRoot.asStr(), spec.outputs[oi]);
+      try outPaths.push(op);
+      oi = oi + 1;
+    }
+
+    // Stat inputs & outputs.
+    inMetas := try statPaths(a, &inPaths);
+    outMetas := try statPaths(a, &outPaths);
+
+    // Compute argsHash = hash(name, salt, deps.outDigest, input paths, output paths).
+    ah := Hasher128.new();
+    ah.writeLenPrefixed(spec.name);
+    ah.writeLenPrefixed(spec.salt);
+    ah.writeU64((u64)spec.deps.len);
+    di: usize = 0;
+    while (di < spec.deps.len) {
+      ah.writeLenPrefixed(spec.deps[di]);
+      match findStepByName(&self._steps, spec.deps[di]) {
+        .Some(depStep) => {
+          ah.writeByte(1);
+          ah.writeU64(depStep._outDigest.lo);
+          ah.writeU64(depStep._outDigest.hi);
+        },
+        .None => {
+          ah.writeByte(0);
+        },
+      };
+      di = di + 1;
+    }
+    ah.writeU64((u64)inPaths.len());
+    inSl := inPaths.asSlice();
+    pi: usize = 0;
+    while (pi < inSl.len) {
+      ah.writeLenPrefixed(inSl[pi].asStr());
+      pi = pi + 1;
+    }
+    ah.writeU64((u64)outPaths.len());
+    outSl := outPaths.asSlice();
+    po: usize = 0;
+    while (po < outSl.len) {
+      ah.writeLenPrefixed(outSl[po].asStr());
+      po = po + 1;
+    }
+    argsHash := ah.finish();
+    argsHex := try hashToHexBuf(a, argsHash);
+
+    // Build stamp file path `<cacheDir>/steps/<name>.stamp`.
+    stampRel := ByteBuf.new(a);
+    try stampRel.pushStr("steps/");
+    _ := try appendSanitizedStepName(&mut stampRel, spec.name);
+    try stampRel.pushStr(".stamp");
+    stampPath := match fs.joinPath(a, self._cacheDir.asStr(), stampRel.asStr()) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(.OutOfMemory); },
+    };
+
+    // Read & parse existing stamp file if present.
+    stampBuf := ByteBuf.new(a);
+    hasStamp := false;
+    match fs.readFile(a, stampPath.asStr()) {
+      .Ok(b) => {
+        stampBuf = b;
+        hasStamp = true;
+      },
+      .Err(_) => {},
+    };
+
+    stampArgsHex: str = "";
+    stampKeyHex: str = "";
+    stampOutHex: str = "";
+    stampIns := Vec<StampLineEntry>.new(a);
+    stampOuts := Vec<StampLineEntry>.new(a);
+    stampValid := false;
+
+    if (hasStamp) {
+      raw := stampBuf.asStr();
+      pos: usize = 0;
+      sawHeader := false;
+      parseOk := true;
+      while (pos <= raw.len) {
+        lineStart := pos;
+        while (pos < raw.len && raw[pos] != '\n') {
+          pos = pos + 1;
+        }
+        line := sliceRange(raw, lineStart, pos);
+        if (pos < raw.len && raw[pos] == '\n') {
+          pos = pos + 1;
+        } else if (line.len == 0 && pos >= raw.len) {
+          break;
+        }
+        if (line.len == 0) {
+          if (pos >= raw.len) {
+            break;
+          }
+          continue;
+        }
+        if (!sawHeader) {
+          if (!buildStrEq(line, "vel-step-stamp-v1")) {
+            parseOk = false;
+            break;
+          }
+          sawHeader = true;
+        } else if (buildStrStartsWith(line, "args=")) {
+          stampArgsHex = sliceFrom(line, 5);
+        } else if (buildStrStartsWith(line, "key=")) {
+          stampKeyHex = sliceFrom(line, 4);
+        } else if (buildStrStartsWith(line, "out=")) {
+          stampOutHex = sliceFrom(line, 4);
+        } else if (buildStrStartsWith(line, "in ")) {
+          match parseStampMetaLine(line, "in ") {
+            .Some(e) => { try stampIns.push(e); },
+            .None => {
+              parseOk = false;
+              break;
+            },
+          };
+        } else if (buildStrStartsWith(line, "outf ")) {
+          match parseStampMetaLine(line, "outf ") {
+            .Some(e) => { try stampOuts.push(e); },
+            .None => {
+              parseOk = false;
+              break;
+            },
+          };
+        } else {
+          parseOk = false;
+          break;
+        }
+        if (pos >= raw.len) {
+          break;
+        }
+      }
+      stampValid = parseOk && sawHeader && stampArgsHex.len == 32 && stampKeyHex.len == 32 && stampOutHex.len == 32;
+    }
+
+    inMetaSl := inMetas.asSlice();
+    outMetaSl := outMetas.asSlice();
+    allInsExist := true;
+    ai: usize = 0;
+    while (ai < inMetaSl.len) {
+      if (!inMetaSl[ai]._exists) {
+        allInsExist = false;
+        break;
+      }
+      ai = ai + 1;
+    }
+    allOutsExist := true;
+    ao: usize = 0;
+    while (ao < outMetaSl.len) {
+      if (!outMetaSl[ao]._exists) {
+        allOutsExist = false;
+        break;
+      }
+      ao = ao + 1;
+    }
+
+    // Tier 1: pure stat fast path (zero file content reads).
+    if (stampValid && allInsExist && allOutsExist && buildStrEq(stampArgsHex, argsHex.asStr())) {
+      sInSl := stampIns.asSlice();
+      sOutSl := stampOuts.asSlice();
+      if (sInSl.len == inSl.len && sOutSl.len == outSl.len) {
+        t1Match := true;
+        ti: usize = 0;
+        while (ti < inSl.len) {
+          if (
+            !buildStrEq(sInSl[ti]._path, inSl[ti].asStr()) ||
+            sInSl[ti]._size != inMetaSl[ti]._size ||
+            sInSl[ti]._mtimeSec != inMetaSl[ti]._mtimeSec ||
+            sInSl[ti]._mtimeNsec != inMetaSl[ti]._mtimeNsec
+          ) {
+            t1Match = false;
+            break;
+          }
+          ti = ti + 1;
+        }
+        tj: usize = 0;
+        while (t1Match && tj < outSl.len) {
+          if (
+            !buildStrEq(sOutSl[tj]._path, outSl[tj].asStr()) ||
+            sOutSl[tj]._size != outMetaSl[tj]._size ||
+            sOutSl[tj]._mtimeSec != outMetaSl[tj]._mtimeSec ||
+            sOutSl[tj]._mtimeNsec != outMetaSl[tj]._mtimeNsec
+          ) {
+            t1Match = false;
+            break;
+          }
+          tj = tj + 1;
+        }
+        if (t1Match) {
+          if (self._trace) {
+            emitStepTrace(spec.name, "hit (stat)");
+          }
+          parsedKey := Hash128.zero();
+          parsedOut := Hash128.zero();
+          // Decode 32-char hex strings without reading input/output file contents.
+          {
+            hiK: u64 = 0;
+            loK: u64 = 0;
+            hiO: u64 = 0;
+            loO: u64 = 0;
+            okH := (stampKeyHex.len == 32 && stampOutHex.len == 32);
+            hi: usize = 0;
+            while (okH && hi < 16) {
+              cK := stampKeyHex[hi];
+              dK: u64 = (cK >= '0' && cK <= '9') ? (u64)(cK - '0') : ((cK >= 'a' && cK <= 'f') ? (u64)(cK - 'a' + 10) : 255);
+              cO := stampOutHex[hi];
+              dO: u64 = (cO >= '0' && cO <= '9') ? (u64)(cO - '0') : ((cO >= 'a' && cO <= 'f') ? (u64)(cO - 'a' + 10) : 255);
+              hiK = (hiK << 4) | (dK & 15);
+              hiO = (hiO << 4) | (dO & 15);
+              hi = hi + 1;
+            }
+            lo: usize = 16;
+            while (okH && lo < 32) {
+              cK := stampKeyHex[lo];
+              dK: u64 = (cK >= '0' && cK <= '9') ? (u64)(cK - '0') : ((cK >= 'a' && cK <= 'f') ? (u64)(cK - 'a' + 10) : 255);
+              cO := stampOutHex[lo];
+              dO: u64 = (cO >= '0' && cO <= '9') ? (u64)(cO - '0') : ((cO >= 'a' && cO <= 'f') ? (u64)(cO - 'a' + 10) : 255);
+              loK = (loK << 4) | (dK & 15);
+              loO = (loO << 4) | (dO & 15);
+              lo = lo + 1;
+            }
+            parsedKey = { .lo = loK, .hi = hiK };
+            parsedOut = { .lo = loO, .hi = hiO };
+          }
+          sName := try ByteBuf.fromStr(a, spec.name);
+          sAbout := try ByteBuf.fromStr(a, spec.about);
+          rec: StoredStep = {
+            ._name = sName,
+            ._about = sAbout,
+            ._key = parsedKey,
+            ._outDigest = parsedOut,
+            ._hitTier = 1,
+            ._ran = false,
+          };
+          try self._steps.push(rec);
+          rep: StepReport = { .hitTier = 1 };
+          return .Ok(rep);
+        }
+      }
+    }
+
+    // Tier 2: content hash early cutoff.
+    stepKey := hashFileListContents(a, &inPaths, argsHash);
+    keyHex := try hashToHexBuf(a, stepKey);
+
+    if (stampValid && allInsExist && allOutsExist && buildStrEq(stampKeyHex, keyHex.asStr())) {
+      sOutSl := stampOuts.asSlice();
+      outsPathMatch := (sOutSl.len == outSl.len);
+      oi2: usize = 0;
+      while (outsPathMatch && oi2 < outSl.len) {
+        if (!buildStrEq(sOutSl[oi2]._path, outSl[oi2].asStr())) {
+          outsPathMatch = false;
+          break;
+        }
+        oi2 = oi2 + 1;
+      }
+      if (outsPathMatch) {
+        curOutDigest := hashFileListContents(a, &outPaths, stepKey);
+        curOutHex := try hashToHexBuf(a, curOutDigest);
+        if (buildStrEq(stampOutHex, curOutHex.asStr())) {
+          _ := writeStampFile(
+            a,
+            stampPath.asStr(),
+            argsHex.asStr(),
+            keyHex.asStr(),
+            curOutHex.asStr(),
+            &inPaths,
+            &inMetas,
+            &outPaths,
+            &outMetas
+          );
+          if (self._trace) {
+            emitStepTrace(spec.name, "hit (hash)");
+          }
+          sName := try ByteBuf.fromStr(a, spec.name);
+          sAbout := try ByteBuf.fromStr(a, spec.about);
+          rec: StoredStep = {
+            ._name = sName,
+            ._about = sAbout,
+            ._key = stepKey,
+            ._outDigest = curOutDigest,
+            ._hitTier = 2,
+            ._ran = false,
+          };
+          try self._steps.push(rec);
+          rep: StepReport = { .hitTier = 2 };
+          return .Ok(rep);
+        }
+      }
+    }
+
+    // Cache miss: execute step callback.
+    rc: i32 = 0;
+    {
+      ctx: TaskCtx = {
+        .alloc = a,
+        .projectRoot = self._projectRoot.asStr(),
+        .cacheDir = self._cacheDir.asStr(),
+        .velExe = self._velExe.asStr(),
+        .args = self._taskArgs.asSlice(),
+      };
+      rc = runFn(&mut ctx);
+    }
+
+    if (self._trace) {
+      emitStepTrace(spec.name, "run");
+    }
+
+    if (rc != 0) {
+      self._hadError = true;
+      self._exitCode = rc;
+      sName := try ByteBuf.fromStr(a, spec.name);
+      sAbout := try ByteBuf.fromStr(a, spec.about);
+      rec: StoredStep = {
+        ._name = sName,
+        ._about = sAbout,
+        ._key = stepKey,
+        ._outDigest = Hash128.zero(),
+        ._hitTier = 0,
+        ._ran = true,
+      };
+      try self._steps.push(rec);
+      rep: StepReport = { .hitTier = 0 };
+      return .Ok(rep);
+    }
+
+    // Re-stat outputs and hash generated outputs.
+    postOutMetas := try statPaths(a, &outPaths);
+    outDigest := hashFileListContents(a, &outPaths, stepKey);
+    outHex := try hashToHexBuf(a, outDigest);
+    _ := writeStampFile(
+      a,
+      stampPath.asStr(),
+      argsHex.asStr(),
+      keyHex.asStr(),
+      outHex.asStr(),
+      &inPaths,
+      &inMetas,
+      &outPaths,
+      &postOutMetas
+    );
+
+    sName := try ByteBuf.fromStr(a, spec.name);
+    sAbout := try ByteBuf.fromStr(a, spec.about);
+    rec: StoredStep = {
+      ._name = sName,
+      ._about = sAbout,
+      ._key = stepKey,
+      ._outDigest = outDigest,
+      ._hitTier = 0,
+      ._ran = true,
+    };
+    try self._steps.push(rec);
+    rep: StepReport = { .hitTier = 0 };
+    return .Ok(rep);
+  }
+
+  pub fn step(self: &mut Self, spec: StepSpec, runFn: fn(&mut TaskCtx) -> i32) -> Result<StepReport, AllocError> {
+    shouldExec := match self._mode {
+      .Compile => true,
+      .Run => true,
+      .Test => true,
+      .Plan => false,
+      .Task => false,
+      .ListTasks => false,
+      .Help => false,
+    };
+    return self.runStepImpl(spec, runFn, shouldExec);
+  }
+
+  pub fn runStep(self: &mut Self, spec: StepSpec, runFn: fn(&mut TaskCtx) -> i32) -> Result<StepReport, AllocError> {
+    return self.runStepImpl(spec, runFn, true);
+  }
+
+  pub fn velExe(self: &Self) -> str {
+    return self._velExe.asStr();
+  }
+
+  pub fn taskArgs(self: &Self) -> []const str {
+    return self._taskArgs.asSlice();
+  }
+
+  pub fn beginTask(self: &mut Self, name: str, about: str) -> Result<bool, AllocError> {
+    a := self._alloc;
+    tName := try ByteBuf.fromStr(a, name);
+    tAbout := try ByteBuf.fromStr(a, about);
+    rec: StoredTask = { ._name = tName, ._about = tAbout };
+    try self._tasks.push(rec);
+
+    isSelected := match self._mode {
+      .Task => buildStrEq(self._selectedTask.asStr(), name),
+      _ => false,
+    };
+    if (isSelected) {
+      self._taskMatched = true;
+    }
+    return .Ok(isSelected);
+  }
+
+  pub fn finishTask(self: &mut Self, rc: i32) {
+    if (rc != 0) {
+      self._hadError = true;
+      self._exitCode = rc;
+    }
+  }
+
+  pub fn task(self: &mut Self, name: str, about: str, runFn: fn(&mut TaskCtx) -> i32) -> Result<bool, AllocError> {
+    isSelected := try self.beginTask(name, about);
+    if (isSelected) {
+      rc: i32 = 0;
+      {
+        ctx: TaskCtx = {
+          .alloc = self.alloc(),
+          .projectRoot = self.projectRoot(),
+          .cacheDir = self.cacheDir(),
+          .velExe = self.velExe(),
+          .args = self.taskArgs(),
+        };
+        rc = runFn(&mut ctx);
+      }
+      self.finishTask(rc);
+    }
+    return .Ok(true);
+  }
+
+  pub fn taskCli<T>(
+    self: &mut Self,
+    name: str,
+    about: str,
+    spec: cli.CliSpec<T>,
+    runFn: fn(&mut TaskCtx, &T) -> i32,
+  ) -> Result<bool, AllocError> {
+    isSelected := try self.beginTask(name, about);
+    if (isSelected) {
+      parsedRes := cli.parse<T>(spec, self.taskArgs());
+      match parsedRes {
+        .Ok(parsed) => {
+          rc: i32 = 0;
+          {
+            ctx: TaskCtx = {
+              .alloc = self.alloc(),
+              .projectRoot = self.projectRoot(),
+              .cacheDir = self.cacheDir(),
+              .velExe = self.velExe(),
+              .args = self.taskArgs(),
+            };
+            rc = runFn(&mut ctx, &parsed);
+          }
+          self.finishTask(rc);
+        },
+        .Err(err) => {
+          match err {
+            .HelpRequested => {
+              io.print(cli.helpText<T>(spec));
+            },
+            .UnknownFlag(fl) => {
+              io.eprint("unknown option: ");
+              io.eprintln(fl);
+              io.eprint(cli.helpText<T>(spec));
+              self.finishTask(2);
+            },
+            .MissingValue(fl) => {
+              io.eprint("missing value for option: ");
+              io.eprintln(fl);
+              io.eprint(cli.helpText<T>(spec));
+              self.finishTask(2);
+            },
+            .InvalidValue { field: f, raw: r } => {
+              io.eprint("invalid value for ");
+              io.eprint(f);
+              io.eprint(": ");
+              io.eprintln(r);
+              io.eprint(cli.helpText<T>(spec));
+              self.finishTask(2);
+            },
+            .MissingRequired(req) => {
+              io.eprint("missing required argument: ");
+              io.eprintln(req);
+              io.eprint(cli.helpText<T>(spec));
+              self.finishTask(2);
+            },
+            .UnexpectedPositional(arg) => {
+              io.eprint("unexpected argument: ");
+              io.eprintln(arg);
+              io.eprint(cli.helpText<T>(spec));
+              self.finishTask(2);
+            },
+          };
+        },
+      };
+    }
+    return .Ok(true);
+  }
+
+  pub fn emitBuildRequestJson(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    a := self._alloc;
+    w := json.JsonBufWriter.new(out);
+    first := true;
+    ok := true;
+
+    isTestMode := match self._mode {
+      .Test => true,
+      _ => false,
+    };
+    defTarget := (self._selectedTarget.len() > 0)
+    ? self._selectedTarget.asStr()
+    : ((isTestMode && self._defaultTestTarget.len() > 0)
+      ? self._defaultTestTarget.asStr()
+      : self._defaultTarget.asStr());
+
+    if (match w.beginObj() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.kvU64("version", 1, &mut first) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.kvStr("mode", modeToStr(self._mode), &mut first) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.kvStr("projectRoot", self._projectRoot.asStr(), &mut first) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.kvStr("cacheDir", self._cacheDir.asStr(), &mut first) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.kvStr("defaultTarget", defTarget, &mut first) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+
+    if (!first) {
+      if (match w.comma() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    }
+    first = false;
+    if (match w.key("targets") { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.beginArr() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    tSl := self._targets.asSlice();
+    ti: usize = 0;
+    while (ti < tSl.len) {
+      if (ti > 0) {
+        if (match w.comma() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      }
+      t := &tSl[ti];
+      if (match w.beginObj() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      tf := true;
+      if (match w.kvStr("name", t._name.asStr(), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("kind", kindToStr(t._kind), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("entry", t._entry.asStr(), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("root", t._root.asStr(), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("out", t._out.asStr(), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("opt", optToStr(t._opt), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("backend", backendToStr(t._backend), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("targetTriple", t._targetTriple.asStr(), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("cacheDir", t._cacheDir.asStr(), &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match writeJsonByteBufArr(&mut w, "cfgs", &t._cfgs, &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match writeJsonByteBufArr(&mut w, "extraArgs", &t._extraArgs, &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match writeJsonByteBufArr(&mut w, "linkFlags", &t._linkFlags, &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvBool("isTest", t._isTest, &mut tf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.endObj() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      ti = ti + 1;
+    }
+    if (match w.endArr() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+
+    if (match w.comma() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.key("steps") { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    if (match w.beginArr() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    sSl := self._steps.asSlice();
+    si: usize = 0;
+    while (si < sSl.len) {
+      if (si > 0) {
+        if (match w.comma() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      }
+      st := &sSl[si];
+      keyH := try hashToHexBuf(a, st._key);
+      outH := try hashToHexBuf(a, st._outDigest);
+      if (match w.beginObj() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      sf := true;
+      if (match w.kvStr("name", st._name.asStr(), &mut sf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("about", st._about.asStr(), &mut sf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("key", keyH.asStr(), &mut sf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvStr("outDigest", outH.asStr(), &mut sf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvU64("hitTier", (u64)st._hitTier, &mut sf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.kvBool("ran", st._ran, &mut sf) { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      if (match w.endObj() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+      si = si + 1;
+    }
+    if (match w.endArr() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+
+    if (match w.endObj() { .Ok(_) => false, .Err(_) => true }) { return .Err(.OutOfMemory); }
+    _ := ok;
+    return .Ok(true);
+  }
+}
+
+pub fn runMain(argc: i32, argv: **u8, configure: fn(&mut Build) -> i32) -> i32 {
+  sys := makeSystemAllocator();
+  a := AllocRef.from(&mut sys);
+
+  argsVec := match env.argsFromMain(a, argc, argv) {
+    .Ok(v) => v,
+    .Err(_) => { return 2; },
+  };
+  argsSl := argsVec.asSlice();
+
+  projectRoot := match env.get(a, "VEL_PROJECT_ROOT") {
+    .Ok(opt) => match opt {
+      .Some(b) => b,
+      .None => match fs.cwd(a) {
+        .Ok(c) => c,
+        .Err(_) => match ByteBuf.fromStr(a, ".") { .Ok(x) => x, .Err(_) => { return 2; } },
+      },
+    },
+    .Err(_) => { return 2; },
+  };
+
+  cacheDir := match env.get(a, "VEL_CACHE_DIR") {
+    .Ok(opt) => match opt {
+      .Some(b) => b,
+      .None => match fs.joinPath(a, projectRoot.asStr(), ".vel-cache") {
+        .Ok(b) => b,
+        .Err(_) => { return 2; },
+      },
+    },
+    .Err(_) => { return 2; },
+  };
+
+  velExe := match env.get(a, "VEL_EXE") {
+    .Ok(opt) => match opt {
+      .Some(b) => b,
+      .None => match ByteBuf.fromStr(a, (argsSl.len > 0) ? argsSl[0] : "vel") {
+        .Ok(x) => x,
+        .Err(_) => { return 2; },
+      },
+    },
+    .Err(_) => { return 2; },
+  };
+
+  outJsonPath := match env.get(a, "VEL_BUILD_REQUEST_OUT") {
+    .Ok(opt) => match opt {
+      .Some(b) => b,
+      .None => ByteBuf.new(a),
+    },
+    .Err(_) => { return 2; },
+  };
+
+  trace := match env.get(a, "VEL_TRACE") {
+    .Ok(opt) => match opt {
+      .Some(b) => b.len() > 0 && !buildStrEq(b.asStr(), "0"),
+      .None => false,
+    },
+    .Err(_) => false,
+  };
+
+  mode: Mode = .Compile;
+  idx: usize = 1;
+  selectedTarget := ByteBuf.new(a);
+  selectedTask := ByteBuf.new(a);
+  taskArgs := Vec<str>.new(a);
+  hasOptOvr := false;
+  optOvr: OptLevel = .O0;
+  hasBackOvr := false;
+  backOvr: Backend = .Auto;
+
+  if (idx < argsSl.len) {
+    cmd := argsSl[idx];
+    if (buildStrEq(cmd, "build")) {
+      mode = .Compile;
+      idx = idx + 1;
+    } else if (buildStrEq(cmd, "run")) {
+      mode = .Run;
+      idx = idx + 1;
+    } else if (buildStrEq(cmd, "plan")) {
+      mode = .Plan;
+      idx = idx + 1;
+    } else if (buildStrEq(cmd, "test")) {
+      mode = .Test;
+      idx = idx + 1;
+    } else if (buildStrEq(cmd, "task")) {
+      idx = idx + 1;
+      if (idx >= argsSl.len || buildStrEq(argsSl[idx], "--list") || buildStrEq(argsSl[idx], "-l")) {
+        mode = .ListTasks;
+        if (idx < argsSl.len) {
+          idx = idx + 1;
+        }
+      } else if (buildStrEq(argsSl[idx], "-h") || buildStrEq(argsSl[idx], "--help")) {
+        mode = .ListTasks;
+        idx = idx + 1;
+      } else {
+        mode = .Task;
+        if (match selectedTask.pushStr(argsSl[idx]) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+        idx = idx + 1;
+        while (idx < argsSl.len) {
+          if (match taskArgs.push(argsSl[idx]) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+          idx = idx + 1;
+        }
+      }
+    } else if (buildStrEq(cmd, "--list") || buildStrEq(cmd, "-l")) {
+      mode = .ListTasks;
+      idx = idx + 1;
+    } else if (buildStrEq(cmd, "-h") || buildStrEq(cmd, "--help")) {
+      mode = .Help;
+      idx = idx + 1;
+    }
+  }
+
+  while (idx < argsSl.len) {
+    arg := argsSl[idx];
+    if (buildStrEq(arg, "--trace")) {
+      trace = true;
+    } else if (buildStrEq(arg, "-h") || buildStrEq(arg, "--help")) {
+      mode = .Help;
+    } else if (buildStrEq(arg, "--list") || buildStrEq(arg, "-l")) {
+      mode = .ListTasks;
+    } else if (buildStrStartsWith(arg, "--target=")) {
+      selectedTarget.clear();
+      if (match selectedTarget.pushStr(sliceFrom(arg, 9)) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+    } else if (buildStrEq(arg, "--target") && idx + 1 < argsSl.len) {
+      idx = idx + 1;
+      selectedTarget.clear();
+      if (match selectedTarget.pushStr(argsSl[idx]) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+    } else if (buildStrStartsWith(arg, "--cache-dir=")) {
+      cacheDir.clear();
+      if (match cacheDir.pushStr(sliceFrom(arg, 12)) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+    } else if (buildStrEq(arg, "--cache-dir") && idx + 1 < argsSl.len) {
+      idx = idx + 1;
+      cacheDir.clear();
+      if (match cacheDir.pushStr(argsSl[idx]) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+    } else if (buildStrEq(arg, "--stdlib") && idx + 1 < argsSl.len) {
+      idx = idx + 1;
+    } else if (buildStrStartsWith(arg, "--backend=")) {
+      match parseBackendValue(sliceFrom(arg, 10)) {
+        .Some(bk) => {
+          hasBackOvr = true;
+          backOvr = bk;
+        },
+        .None => {},
+      };
+    } else if (buildStrEq(arg, "--backend") && idx + 1 < argsSl.len) {
+      idx = idx + 1;
+      match parseBackendValue(argsSl[idx]) {
+        .Some(bk) => {
+          hasBackOvr = true;
+          backOvr = bk;
+        },
+        .None => {},
+      };
+    } else {
+      match parseOptLevelFlag(arg) {
+        .Some(ov) => {
+          hasOptOvr = true;
+          optOvr = ov;
+        },
+        .None => {},
+      };
+    }
+    idx = idx + 1;
+  }
+
+  b: Build = {
+    ._alloc = a,
+    ._mode = mode,
+    ._projectRoot = projectRoot,
+    ._cacheDir = cacheDir,
+    ._velExe = velExe,
+    ._outJsonPath = outJsonPath,
+    ._selectedTarget = selectedTarget,
+    ._selectedTask = selectedTask,
+    ._taskArgs = taskArgs,
+    ._defaultTarget = ByteBuf.new(a),
+    ._defaultTestTarget = ByteBuf.new(a),
+    ._targets = Vec<StoredTarget>.new(a),
+    ._steps = Vec<StoredStep>.new(a),
+    ._tasks = Vec<StoredTask>.new(a),
+    ._hasOptOverride = hasOptOvr,
+    ._optOverride = optOvr,
+    ._hasBackendOverride = hasBackOvr,
+    ._backendOverride = backOvr,
+    ._trace = trace,
+    ._taskMatched = false,
+    ._hadError = false,
+    ._exitCode = 0,
+  };
+
+  cfgRc := configure(&mut b);
+  if (cfgRc != 0) {
+    return cfgRc;
+  }
+
+  match b._mode {
+    .Help => {
+      entries := Vec<cli.CommandEntry>.new(a);
+      tsl := b._tasks.asSlice();
+      ti: usize = 0;
+      while (ti < tsl.len) {
+        ent: cli.CommandEntry = { .name = tsl[ti]._name.asStr(), .about = tsl[ti]._about.asStr() };
+        if (match entries.push(ent) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+        ti = ti + 1;
+      }
+      io.println("Usage: vel <build|run|plan|test|task> [options]");
+      if (entries.len() > 0) {
+        match cli.formatCommandsHelp(a, "tasks.vel", "Available project tasks", entries.asSlice()) {
+          .Ok(h) => { io.print(h.asStr()); },
+          .Err(_) => {},
+        };
+      }
+      return 0;
+    },
+    .ListTasks => {
+      entries := Vec<cli.CommandEntry>.new(a);
+      tsl := b._tasks.asSlice();
+      ti: usize = 0;
+      while (ti < tsl.len) {
+        ent: cli.CommandEntry = { .name = tsl[ti]._name.asStr(), .about = tsl[ti]._about.asStr() };
+        if (match entries.push(ent) { .Ok(_) => false, .Err(_) => true }) { return 2; }
+        ti = ti + 1;
+      }
+      match cli.formatCommandsHelp(a, "tasks", "Registered tasks", entries.asSlice()) {
+        .Ok(h) => { io.print(h.asStr()); },
+        .Err(_) => { return 2; },
+      };
+      return 0;
+    },
+    .Task => {
+      if (!b._taskMatched) {
+        io.eprint("vel task: unknown task '");
+        io.eprint(b._selectedTask.asStr());
+        io.eprintln("'");
+        return 2;
+      }
+      return b._exitCode;
+    },
+    _ => {
+      if (b._hadError) {
+        return (b._exitCode != 0) ? b._exitCode : 1;
+      }
+      reqBuf := ByteBuf.new(a);
+      if (match b.emitBuildRequestJson(&mut reqBuf) { .Ok(_) => false, .Err(_) => true }) {
+        return 2;
+      }
+      outPath := b._outJsonPath.asStr();
+      if (outPath.len > 0) {
+        pDir := parentDirStr(outPath);
+        if (pDir.len > 0) {
+          match fs.mkdirAll(a, pDir) {
+            .Ok(_) => {},
+            .Err(_) => { return 2; },
+          };
+        }
+        match fs.writeFileAtomic(a, outPath, reqBuf.asBytes()) {
+          .Ok(_) => {},
+          .Err(_) => {
+            io.eprintln("vel: failed to write build request JSON");
+            return 2;
+          },
+        };
+      }
+      isPlan := match b._mode {
+        .Plan => true,
+        _ => false,
+      };
+      if (isPlan || outPath.len == 0) {
+        io.println(reqBuf.asStr());
+      }
+      return 0;
+    },
+  };
+  return 0;
+}

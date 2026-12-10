@@ -8,21 +8,21 @@
 
 ## 1. Executive Summary & Current Git State
 
-Milestones **S1 through S12** (`S12a`–`S12d`) and the complete **Borrow Checker (`B1`–`B5` / `S13`)** of the `vel` language front end — checked references & lifetimes, partial-field borrows, auto-`Copy`/`owned`, NLL borrow checking, deterministic `Drop` elaboration, strict `unsafe` boundary, allocator-backed escaping closures & effects (`Closure.alloc`/`Effect.alloc`/`Effect.allocIn`), compile-time static evaluation & CTFE, reflection & `static for`, migrated `stdlib/` (`mem`, `cli`, `schema`, `schema.json`, `machine`) and `examples/`, `velc fmt` (`vel` & `C`) formatter, `ModuleInterface` v10 incremental caching pipeline, dual-backend lowering (`direct` AArch64/x86-64 + LLVM), and test/benchmark harness — are complete and verified.
+Milestones **S1 through S12** (`S12a`–`S12d`) and the complete **Borrow Checker (`B1`–`B5` / `S13`)** of the `vel` language front end — checked references & lifetimes, partial-field borrows, auto-`Copy`/`owned`, NLL borrow checking, deterministic `Drop` elaboration, strict `unsafe` boundary, allocator-backed escaping closures & effects (`Closure.alloc`/`Effect.alloc`/`Effect.allocIn`), compile-time static evaluation & CTFE, reflection & `static for`, migrated `stdlib/` (`mem`, `cli`, `schema`, `schema.json`, `machine`) and `examples/`, `vel fmt` (`vel` & `C`) formatter, `ModuleInterface` v10 incremental caching pipeline, dual-backend lowering (`direct` AArch64/x86-64 + LLVM), and test/benchmark harness — are complete and verified.
 
 ### Rebased `main` Commits & Working Tree
 - `70835dd` — `vel: closures, fn(...) fat pointers, and Option/Result combinators (S9)`
 - `127ec9f` — `vel: synchronous lazy effects, error trace, and explicit/Tag/ambient services (S10)`
 - `8efe795` — `vel: static eval (S11a), std.* stdlib discovery, and GeneralAllocator`
 - `7155cfe` — `vel: add Zig-style ArenaAllocator and allocator retention/preallocate utilities`
-- *(Working tree)* — `S12` complete static eval (`S12a`–`S12d`) + `velc fmt` / `velc format` + **`B1`–`B5` Borrow Checker (`S13`)**: single-pass `.vel` lexer (`TK_VEL_LIFETIME` `'a` lifetimes & C23 `1'000` digit separators), `TypeKind.Ref`/`TypeKind.LifetimeApp`/`BorrowSigSummary` (zero lifetime monomorphization), `BorrowCheck.silk` (bitset NLL, Polonius early-return, two-phase & auto-reborrow, cursor loops, multi-lifetime structs, `Self.{...}` partial borrows, `L_env` escape check), `LowerSsa.silk` `Drop` elaboration & `__vel_drop__<T>` glue + escaping `Closure.alloc`/`Effect.alloc`/`Effect.allocIn`, `ModuleInterface` v10 + `BodyIfaceRead` + transitive tag reads, strict `unsafe` default (`V0069`–`V0084`), and full `stdlib/` + `examples/` + `BenchVel` + `ModuleCases` migration.
+- *(Working tree)* — `S12` complete static eval (`S12a`–`S12d`) + `vel fmt` / `vel format` + **`B1`–`B5` Borrow Checker (`S13`)**: single-pass `.vel` lexer (`TK_VEL_LIFETIME` `'a` lifetimes & C23 `1'000` digit separators), `TypeKind.Ref`/`TypeKind.LifetimeApp`/`BorrowSigSummary` (zero lifetime monomorphization), `BorrowCheck.silk` (bitset NLL, Polonius early-return, two-phase & auto-reborrow, cursor loops, multi-lifetime structs, `Self.{...}` partial borrows, `L_env` escape check), `LowerSsa.silk` `Drop` elaboration & `__vel_drop__<T>` glue + escaping `Closure.alloc`/`Effect.alloc`/`Effect.allocIn`, `ModuleInterface` v10 + `BodyIfaceRead` + transitive tag reads, strict `unsafe` default (`V0069`–`V0084`), and full `stdlib/` + `examples/` + `BenchVel` + `ModuleCases` migration.
 
 *(Prior milestones on `main` include `S1`–`S5`, `S6` generics & `MonoCache`, `S7` prelude `Option`/`Result` & `try`, `S8` pipe `|>` & interfaces, `S9` closures, `S10` effects/services/brands, and `examples/`.)*
 
 ### Verification Baseline
 - **`silk check`** (`compiler/`): exit `0` (`0` errors, `0` warnings across all `169` modules).
 - **`silk test --root src/lang/ModuleCases.silk`**: `24 passed, 0 failed` under strict `unsafe` across `--backend=direct -O0`, `--backend=direct -O2`, and `--backend=llvm -O2` (including `velBorrowCheckCore`, `velDropElaboration`, and `velBorrowIncrementalSoundness`).
-- **`silk build --release` & `velc fmt --check`**: `release/velc` builds cleanly (`exit 0`), all 5 `examples/` build and exit `0` across `direct -O0`/`-O2` & `llvm -O2`, and `velc fmt --check` exits `0` on all 10 `stdlib/` and all 13 `examples/` `.vel` files.
+- **`silk build --release` & `vel fmt --check`**: `release/vel` builds cleanly (`exit 0`), all 5 `examples/` build and exit `0` across `direct -O0`/`-O2` & `llvm -O2`, and `vel fmt --check` exits `0` on all 10 `stdlib/` and all 13 `examples/` `.vel` files.
 - **`silk task bench-vel`** (`x86_64-unknown-linux-gnu`): `30/30 PASS` under strict `unsafe`, `0` unnecessary misses, `61` modules.
 - **`compiler/src/c/` and `compiler/src/backend/` isolation:** Verified via `git diff --stat -- compiler/src/c/ compiler/src/backend/` (empty diff).
 
@@ -46,7 +46,7 @@ Milestones **S1 through S12** (`S12a`–`S12d`) and the complete **Borrow Checke
 
 ### Key Architectural Details (S8–S13)
 - **Diagnostic Catalog (`compiler/src/lang/Diag.silk`):** `DiagCode` is `pub enum (u16) DiagCode` (avoiding Silk's default `u8` 256-variant cap). Catalog count is `304` (`V0001`–`V0084` for `vel`, adding `V0069`–`V0084` `VEL-B` borrow/lifetime/drop/unsafe diagnostics; `C0001`–`C0220` for C).
-- **C23 Default & Strict `unsafe` for `vel` (`compiler/src/lang/Driver.silk`, `compiler/src/lang/Options.silk`):** `runVelCompileCommand` compiles `.vel` units using `velMode = LanguageMode { standard: CStandard.C23, gnuExtensions: opts.mode.gnuExtensions }` with checked references and strict `unsafe` gating, while `velc cc` remains untouched at GNU C17.
+- **C23 Default & Strict `unsafe` for `vel` (`compiler/src/lang/Driver.silk`, `compiler/src/lang/Options.silk`):** `runVelCompileCommand` compiles `.vel` units using `velMode = LanguageMode { standard: CStandard.C23, gnuExtensions: opts.mode.gnuExtensions }` with checked references and strict `unsafe` gating, while `vel cc` remains untouched at GNU C17.
 - **Module Interface & Cache Formats:** `MOD_IFACE_VERSION = 10` in `compiler/src/lang/ModuleInterface.silk`, `MAGIC_L4 = "CCL5"`, `MAGIC_VEL_SCAN = "VMS3"`, `vel-frag-v2:` in `compiler/src/lang/PersistCache.silk`, and `vel-body-v2` in `compiler/src/lang/CompileUnit.silk` (C baseline `c-body-tokens-v1` untouched). Serializes/hashes `ExportedTypeKind.{Ref, LifetimeApp}`, `BorrowSigSummary`, `isUnsafe`, `isOwned`, `hasOwnDropImpl`, `dropMethodLinkSymbol`, `isCopy`/`hasDrop`/`isZeroable`, `lifetimeParamCount`, `fieldLifetimeParams`, `dynIsRef`, `isClosureMut`, `BodyIfaceRead` (invalidating `&dyn` interface signature changes), transitive struct/enum tag reads, and `ScopeTable.updateTagContentDigest` for late `impl Drop`.
 - **Standard Library Discovery (`Config.STD_ROOT`, `ModuleGraph.silk`, `Driver.silk`):** `import std.<path>` routes exclusively to the configured `--stdlib <dir>` or auto-probed `stdlib/` directory (`lib/vel/stdlib`, ancestor `stdlib`, or CWD `stdlib`), never falling back to a project-local `std/` folder (`V0061` when stdlib root cannot be located; `V0002` when a submodule is missing inside an existing stdlib root).
 - **Allocator Architecture (`stdlib/`):**
@@ -61,19 +61,19 @@ Milestones **S1 through S12** (`S12a`–`S12d`) and the complete **Borrow Checke
   - `Effect.provide(&mut impl)` handles explicit, branded (`brand(.scratch, &mut arena)`), and ambient (`&mut memLog`) uniformly, with NLL releasing `&mut impl` right after `run`.
 - **Cold-Path Error Trace:** Single error type `! E` with one `Effect.mapErr` combinator. Happy path (`Ok`) never touches TLS; `fail` resets and pushes frame `(file, line, kind=0)` and `Effect.mapErr` pushes `(file, line, kind=1)` to a fixed 16-frame (`264`-byte) TLS buffer `__vel_error_trace` defined in the `main` TU (`SC_EXTERN | SC_THREAD_LOCAL` in library TUs).
 - **Darwin ARM64 Direct Backend TLS Fix:** In `compiler/src/backend/AArch64Emit.silk` (`ConstantForm.ThreadLocal`), `blr x17` (`_tlv_get_addr`) preserves `x1..x15`/`x19..x28` but clobbers `x0`, `x16` (`scratchGpCycle()`), and `x17`. Preserving `x16` alongside `x0` across the TLV call fixed paired `stp x15, x16, [x17]` stores when restoring ambient TLS slots.
-- **Lossless `vel` + `C` Formatter (`compiler/src/lang/Format.silk`, `compiler/src/main.silk`):** Wired `velc fmt` and `velc format` (documented in `Driver.helpText()`) prior to toolchain probing. Tokenizes and formats `.vel`, `.c`, `.h`, and `.i` source files while preserving comments, string/char literals, numeric formats, C23 digit separators, `'a` lifetimes, `&&T`/`&'a [u8]`/`&mut Self.{a, b}`/`unsafe`/`owned`/`Effect<'b, ...>` syntax, and C preprocessor directives, guaranteeing strict idempotence (`fmt(fmt(x)) == fmt(x)`), and supporting `--check`, `--stdout`, `--stdin` / `-`, `--lang=<vel|c|auto>` / `-x <vel|c>`, `--indent <N>`, `--tabs`, `--width <N>`, and `-h` / `--help`.
+- **Lossless `vel` + `C` Formatter (`compiler/src/lang/Format.silk`, `compiler/src/main.silk`):** Wired `vel fmt` and `vel format` (documented in `Driver.helpText()`) prior to toolchain probing. Tokenizes and formats `.vel`, `.c`, `.h`, and `.i` source files while preserving comments, string/char literals, numeric formats, C23 digit separators, `'a` lifetimes, `&&T`/`&'a [u8]`/`&mut Self.{a, b}`/`unsafe`/`owned`/`Effect<'b, ...>` syntax, and C preprocessor directives, guaranteeing strict idempotence (`fmt(fmt(x)) == fmt(x)`), and supporting `--check`, `--stdout`, `--stdin` / `-`, `--lang=<vel|c|auto>` / `-x <vel|c>`, `--indent <N>`, `--tabs`, `--width <N>`, and `-h` / `--help`.
 
 ---
 
 ## 3. Repository & Key File Map
 
 - **Compiler (`vel` + shared C23 core):** `compiler/src/lang/`
-  - `Driver.silk`, `Format.silk`, `TokenStream.silk`, `ProjectSession.silk`, `ModuleGraph.silk`, `ModuleInterface.silk`, `BodyCache.silk`, `PersistCache.silk` — CLI orchestration, `velc fmt` formatter, single-pass `.vel` token stream, graph, v10 caching.
+  - `Driver.silk`, `Format.silk`, `TokenStream.silk`, `ProjectSession.silk`, `ModuleGraph.silk`, `ModuleInterface.silk`, `BodyCache.silk`, `PersistCache.silk` — CLI orchestration, `vel fmt` formatter, single-pass `.vel` token stream, graph, v10 caching.
   - `Parser.silk`, `Stmt.silk`, `Scope.silk`, `Type.silk`, `BorrowCheck.silk`, `ConstVal.silk`, `ConstEval.silk`, `StaticEval.silk`, `TypedTree.silk`, `Diag.silk` — frontend, borrow checker (`B1`–`B5`), CTFE evaluator, scoping, type arena, typed IR, `V0001`–`V0084` diagnostics.
   - `Generics.silk`, `Interfaces.silk`, `Closures.silk`, `Effects.silk`, `Slices.silk` — `S6`/`S8`/`S9`/`S10`/`S12`/`S13` semantic, reflection, slice, & canonical mangling subsystems.
   - `LowerSsa.silk`, `LowerData.silk`, `TargetLink.silk`, `CompileUnit.silk` — SSA/data lowering, `Drop` glue & escaping heap closure/effect lowering, direct/LLVM emission.
   - `ModuleCases.silk` — end-to-end multi-module compiler test suite (24 tests, `S1`–`S13` / `B1`–`B5`, `Brand`, realistic cache invalidation, `std.*`, `GeneralAllocator`, `ArenaAllocator`, `velAndCFormatter`, `velStaticEvalCore`, `velReflectionAndStaticFor`, `velStdStaticLibraries`, `velBorrowCheckCore`, `velDropElaboration`, `velBorrowIncrementalSoundness`).
-  - `BenchVel.silk` — 30-scenario / 61-module incremental build benchmark (`vel` vs `velc cc` vs `clang+ninja`).
+  - `BenchVel.silk` — 30-scenario / 61-module incremental build benchmark (`vel` vs `vel cc` vs `clang+ninja`).
 - **Standard Library (`stdlib/`):**
   - `stdlib/os/mem.vel` (`std.os.mem`), `stdlib/mem/layout.vel` (`std.mem.layout`), `stdlib/mem/allocator.vel` (`std.mem.allocator`), `stdlib/mem/system.vel` (`std.mem.system`), `stdlib/mem/general.vel` (`std.mem.general`), `stdlib/mem/arena.vel` (`std.mem.arena`), `stdlib/cli/mod.vel` (`std.cli`), `stdlib/schema/mod.vel` (`std.schema`), `stdlib/schema/json.vel` (`std.schema.json`), `stdlib/machine/mod.vel` (`std.machine`).
 - **Backend fix:** `compiler/src/backend/AArch64Emit.silk` (lines ~2129–2172; clean relative to HEAD).
@@ -90,8 +90,8 @@ Milestones **S1 through S12** (`S12a`–`S12d`) and the complete **Borrow Checke
 
 ## 4. Hard Constraints & Conventions
 
-1. **NEVER modify `compiler/src/c/`** — `velc cc` is the C baseline and regression reference.
-2. **Keep `vel` features gated (`self.velEnabled` / `velMode`):** plain C (`velc cc`) must keep treating `fn`, `match`, `try`, `interface`, `impl`, `dyn`, `move`, `ambient`, `effect`, `run`, `fail`, `unsafe`, `mut`, `owned` as normal identifiers.
+1. **NEVER modify `compiler/src/c/`** — `vel cc` is the C baseline and regression reference.
+2. **Keep `vel` features gated (`self.velEnabled` / `velMode`):** plain C (`vel cc`) must keep treating `fn`, `match`, `try`, `interface`, `impl`, `dyn`, `move`, `ambient`, `effect`, `run`, `fail`, `unsafe`, `mut`, `owned` as normal identifiers.
 3. **Preserve incremental invariants (`P1`–`P7`, `M1`–`M6`, `I1`–`I7`, `V1`–`V5`, `N1`, `D1`):** never introduce whole-program recompilation triggers (such as whole-program ambient tables).
 4. **`vel` code style:** `camelCase` for functions, locals, and struct fields (keep C ABI exceptions like `main` / `extern fn printf`).
 5. **Dual-backend parity:** every feature and test must pass under `--backend=direct -O0`, `--backend=direct -O2`, and `--backend=llvm -O2`.
@@ -109,29 +109,29 @@ silk check
 # 2. Run all 24 vel language/compiler end-to-end tests
 silk test --root src/lang/ModuleCases.silk
 
-# 3. Build release velc binary
+# 3. Build release vel binary
 silk build --release
 
 # 4. Run the 30-scenario / 61-module vel incremental benchmark
 silk task bench-vel
 ```
 
-Format `vel` and `C` files via `velc fmt` (`velc format`):
+Format `vel` and `C` files via `vel fmt` (`vel format`):
 ```sh
-./build/<target>/release/velc fmt --check path/to/src
-./build/<target>/release/velc fmt path/to/src
-printf 'fn add(a:i32,b:i32)->i32{return a+b;}\n' | ./build/<target>/release/velc fmt --stdin --lang=vel
-printf 'int add(int*a,int b){return *a+b;}\n' | ./build/<target>/release/velc fmt --stdin --lang=c
+./build/<target>/release/vel fmt --check path/to/src
+./build/<target>/release/vel fmt path/to/src
+printf 'fn add(a:i32,b:i32)->i32{return a+b;}\n' | ./build/<target>/release/vel fmt --stdin --lang=vel
+printf 'int add(int*a,int b){return *a+b;}\n' | ./build/<target>/release/vel fmt --stdin --lang=c
 ```
 
-Run the examples with `velc` from the repository root (`stdlib/` auto-discovered):
+Run the examples with `vel` from the repository root (`stdlib/` auto-discovered):
 ```sh
-./build/<target>/release/velc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
-./build/<target>/release/velc --root examples/shapes -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
-./build/<target>/release/velc --root examples/pipeline -O2 -o /tmp/vel-pipe examples/pipeline/main.vel && /tmp/vel-pipe
-./build/<target>/release/velc --root examples/effects -O2 -o /tmp/vel-eff examples/effects/main.vel && /tmp/vel-eff
-./build/<target>/release/velc -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
-./build/<target>/release/velc -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
+./build/<target>/release/vel -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
+./build/<target>/release/vel --root examples/shapes -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
+./build/<target>/release/vel --root examples/pipeline -O2 -o /tmp/vel-pipe examples/pipeline/main.vel && /tmp/vel-pipe
+./build/<target>/release/vel --root examples/effects -O2 -o /tmp/vel-eff examples/effects/main.vel && /tmp/vel-eff
+./build/<target>/release/vel -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
+./build/<target>/release/vel -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
 ```
 
 ---
@@ -149,7 +149,7 @@ Run the examples with `velc` from the repository root (`stdlib/` auto-discovered
 
 ## 7. Roadmap & Next Plans
 
-- **Completed:** `S1`–`S10`, `S11a` (`static if`, `Target`/`Build`/`Type` queries, `std.os.mem`, `std.mem.*`), `velc fmt`/`format`, `S12a`–`S12d` (slices, `const fn` CTFE, `FieldOf`/`TagOf`, `static for` reflection, `std.cli`, `std.schema`, `std.schema.json`, `std.machine`), and **`S13` / `B1`–`B5`** (checked references, lifetimes, partial borrows, auto-`Copy`/`owned`, NLL borrow checker, deterministic `Drop` elaboration, strict `unsafe` boundary, escaping `Closure.alloc`/`Effect.alloc`/`Effect.allocIn`, and full `stdlib/`/`examples/`/`BenchVel`/`ModuleCases` migration).
+- **Completed:** `S1`–`S10`, `S11a` (`static if`, `Target`/`Build`/`Type` queries, `std.os.mem`, `std.mem.*`), `vel fmt`/`format`, `S12a`–`S12d` (slices, `const fn` CTFE, `FieldOf`/`TagOf`, `static for` reflection, `std.cli`, `std.schema`, `std.schema.json`, `std.machine`), and **`S13` / `B1`–`B5`** (checked references, lifetimes, partial borrows, auto-`Copy`/`owned`, NLL borrow checker, deterministic `Drop` elaboration, strict `unsafe` boundary, escaping `Closure.alloc`/`Effect.alloc`/`Effect.allocIn`, and full `stdlib/`/`examples/`/`BenchVel`/`ModuleCases` migration).
 
 ### Next Up: `S11b` — Cooperative Suspension & Fibers
 - Keep `S10` non-suspending effects **100% zero-overhead** (no suspension state machine unless needed).

@@ -1,16 +1,16 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S13`, including `S12` CTFE/reflection/stdlib libraries and `S13`/`B1`–`B5` borrow checking, `Drop` RAII, and strict `unsafe` isolation) built with `velc`.
+Runnable examples showcasing the `vel` language (`S1`–`S13`, including `S12` CTFE/reflection/stdlib libraries and `S13`/`B1`–`B5` borrow checking, `Drop` RAII, and strict `unsafe` isolation) built with `vel`.
 
 ## Prerequisites
 
-Build `velc` from `compiler/`:
+Build `vel` from `compiler/`:
 
 ```sh
 silk-compiler build --release
 ```
 
-(Or use the built binary at `build/<target>/release/velc`.)
+(Or use the built binary at `build/<target>/release/vel`.)
 
 ## Examples
 
@@ -20,7 +20,7 @@ Single-file starter program:
 - `for` loops and C interop (`extern fn printf` called inside `unsafe { ... }`)
 
 ```sh
-./build/<target>/release/velc -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
+./build/<target>/release/vel -O2 -o /tmp/vel-hello examples/hello/main.vel && /tmp/vel-hello
 ```
 
 ### 2. [`shapes/`](shapes/main.vel) (`geo.vel`, `shapes.vel`, `main.vel`)
@@ -30,7 +30,7 @@ Multi-module project without header files (`import` + `pub`), demonstrating:
 - Fixed-size arrays `[N]T` and zero-`#include` module compilation (`main.vel`)
 
 ```sh
-./build/<target>/release/velc --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
+./build/<target>/release/vel --root examples/shapes --cache-dir /tmp/vel-shapes-cache -O2 -o /tmp/vel-shapes examples/shapes/main.vel && /tmp/vel-shapes
 ```
 
 ### 3. [`pipeline/`](pipeline/main.vel) (`errors.vel`, `stats.vel`, `transforms.vel`, `main.vel`)
@@ -42,7 +42,7 @@ Multi-module pipeline showcasing generics, prelude error handling, pipes, interf
 - Interfaces (`interface Metric`), `impl Metric for Type`, static generic bounds (`<T: Metric>`), and checked dynamic dispatch (`&mut dyn Metric`, `&dyn Metric`, `[2]&mut dyn Metric`)
 
 ```sh
-./build/<target>/release/velc --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
+./build/<target>/release/vel --root examples/pipeline --cache-dir /tmp/vel-pipeline-cache -O2 --trace -o /tmp/vel-pipeline examples/pipeline/main.vel && /tmp/vel-pipeline
 ```
 
 ### 4. [`effects/`](effects/main.vel) (`log.vel`, `alloc.vel`, `config.vel`, `main.vel`)
@@ -53,7 +53,7 @@ Multi-module example of `S10` synchronous effects and services (zero-overhead lo
 - `|> Effect.map`, `Effect.mapErr`, `Effect.result` and the cold-path error trace (`Effect.traceLen()`, `Effect.traceKind(i)`)
 
 ```sh
-./build/<target>/release/velc --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
+./build/<target>/release/vel --root examples/effects --cache-dir /tmp/vel-effects-cache -O2 -o /tmp/vel-effects examples/effects/main.vel && /tmp/vel-effects
 ```
 
 ### 5. [`allocator/`](allocator/main.vel) (`std.mem.{layout, allocator, system, general, arena}`)
@@ -62,8 +62,8 @@ Standard library allocator benchmark and verifier built with auto-discovered `st
 - Compile-time clock selection via `static if (Target.os == TargetOs.Darwin)` and optional poisoning / leak-balance assertions gated on `static if (Build.cfg("allocChecks"))`
 
 ```sh
-./build/<target>/release/velc -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
-./build/<target>/release/velc -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
+./build/<target>/release/vel -O2 -o /tmp/vel-alloc examples/allocator/main.vel && /tmp/vel-alloc
+./build/<target>/release/vel -O2 --cfg allocChecks -o /tmp/vel-alloc-chk examples/allocator/main.vel && /tmp/vel-alloc-chk
 ```
 
 ### 6. [`cli_app/main.vel`](cli_app/main.vel) (`std.cli`)
@@ -72,7 +72,7 @@ Single-file example of declarative compile-time CLI definition and runtime argum
 - Compile-time generated `cli.helpText(CLI)` and runtime `cli.parse<AppArgs>(CLI, argv[..])` error handling (`UnknownFlag`, `MissingRequired`)
 
 ```sh
-./build/<target>/release/velc -O2 -o /tmp/vel-cli examples/cli_app/main.vel && /tmp/vel-cli
+./build/<target>/release/vel -O2 -o /tmp/vel-cli examples/cli_app/main.vel && /tmp/vel-cli
 ```
 
 ### 7. [`json_schema/`](json_schema/main.vel) (`model.vel`, `main.vel`) (`std.schema`, `std.schema.json`)
@@ -81,7 +81,7 @@ Multi-module compile-time schema + zero-allocation reflection JSON serializer/de
 - `json.encodeWithSchemaInto`, `json.decodeWithSchema`, compile-time `static for (f in Type.fields<ServiceConfig>())` field reflection, and validation rejection on out-of-range JSON (`main.vel`)
 
 ```sh
-./build/<target>/release/velc --root examples/json_schema --cache-dir /tmp/vel-json-cache -O2 -o /tmp/vel-json examples/json_schema/main.vel && /tmp/vel-json
+./build/<target>/release/vel --root examples/json_schema --cache-dir /tmp/vel-json-cache -O2 -o /tmp/vel-json examples/json_schema/main.vel && /tmp/vel-json
 ```
 
 ### 8. [`state_machine/`](state_machine/main.vel) (`protocol.vel`, `main.vel`) (`std.machine`)
@@ -90,7 +90,7 @@ Multi-module compile-time validated O(1) finite state machine:
 - Runtime `machine.step`, `machine.canStep`, `.rodata` `machine.stateName` / `machine.eventName`, and `MachineError.InvalidTransition` handling (`main.vel`)
 
 ```sh
-./build/<target>/release/velc --root examples/state_machine --cache-dir /tmp/vel-fsm-cache -O2 -o /tmp/vel-fsm examples/state_machine/main.vel && /tmp/vel-fsm
+./build/<target>/release/vel --root examples/state_machine --cache-dir /tmp/vel-fsm-cache -O2 -o /tmp/vel-fsm examples/state_machine/main.vel && /tmp/vel-fsm
 ```
 
 ### 9. [`borrow_lifetimes/`](borrow_lifetimes/main.vel) (`context.vel`, `main.vel`) (`S13`/`B1`–`B5`, `std.mem.*`)
@@ -99,7 +99,7 @@ Multi-module showcase of `vel`'s fast NLL borrow checker:
 - Partial-field method borrow (`self: &mut SplitLedger.{tail, sum}`) concurrent with `&ledger.head`, NLL release after last use, two-phase receiver borrows (`bag.push(bag.len() + 10)`), Polonius early-return (`getOrInsert`), and borrow-safe `ArenaAllocator.allocSlice` + `resetRetainingCapacity` + automatic `Drop` cleanup
 
 ```sh
-./build/<target>/release/velc --root examples/borrow_lifetimes --cache-dir /tmp/vel-borrow-cache -O2 -o /tmp/vel-borrow examples/borrow_lifetimes/main.vel && /tmp/vel-borrow
+./build/<target>/release/vel --root examples/borrow_lifetimes --cache-dir /tmp/vel-borrow-cache -O2 -o /tmp/vel-borrow examples/borrow_lifetimes/main.vel && /tmp/vel-borrow
 ```
 
 ### 10. [`drop_and_closures/`](drop_and_closures/main.vel) (`guards.vel`, `main.vel`) (`B3`–`B4`, `std.mem.*`)
@@ -108,8 +108,22 @@ Multi-module showcase of deterministic `Drop` elaboration and allocator-backed e
 - Heap-allocated escaping multi-word closures (`Closure.alloc` / `HeapClosure`), escaping effect combinators (`Effect.alloc` / `HeapEffect`), and arena-backed escaping effects (`Effect.allocIn(&mut arena, ...) -> Effect<'b, i32>`), verified leak-free with `--cfg allocChecks`
 
 ```sh
-./build/<target>/release/velc --root examples/drop_and_closures --cache-dir /tmp/vel-drop-cache -O2 -o /tmp/vel-drop examples/drop_and_closures/main.vel && /tmp/vel-drop
-./build/<target>/release/velc --root examples/drop_and_closures -O2 --cfg allocChecks -o /tmp/vel-drop-chk examples/drop_and_closures/main.vel && /tmp/vel-drop-chk
+./build/<target>/release/vel --root examples/drop_and_closures --cache-dir /tmp/vel-drop-cache -O2 -o /tmp/vel-drop examples/drop_and_closures/main.vel && /tmp/vel-drop
+./build/<target>/release/vel --root examples/drop_and_closures -O2 --cfg allocChecks -o /tmp/vel-drop-chk examples/drop_and_closures/main.vel && /tmp/vel-drop-chk
+```
+
+### 11. [`tasks_app/`](tasks_app/tasks.vel) (`tasks.vel`, `src/main.vel`, `data/greeting.txt`) (`std.build`, `std.cli`)
+Root-level `tasks.vel` task runner, two-tier cached codegen step, and `BuildRequest` v1 build:
+- `std.build.Build.step` generating `src/generated_greeting.vel` from `data/greeting.txt` with Tier-1 `stat` caching and Tier-2 128-bit `std.hash` early cutoff (`.vel-cache/steps/gen_greeting.stamp`)
+- Custom `b.task` (`info`) and compile-time typed `b.taskCli` (`greet --name Vel --repeat 2`) plus `vel plan` / `vel build` / `vel run`
+
+```sh
+cd examples/tasks_app
+../../build/<target>/release/vel task --list
+../../build/<target>/release/vel plan
+../../build/<target>/release/vel build --trace
+../../build/<target>/release/vel run
+../../build/<target>/release/vel task greet --name Vel --repeat 2
 ```
 
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
