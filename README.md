@@ -14,17 +14,17 @@
 
 ## Install a dev build
 
-Download the compiler for Linux x86-64 or Apple Silicon macOS. The [release manifest](https://pub-d860982475ee49c4a2d890d2ac0920d8.r2.dev/releases.json) lists all builds and their SHA-256 checksums.
+Download the compiler for Linux x86-64 or Apple Silicon macOS. The [release manifest](https://vel.silklang.org/releases.json) lists all builds and their SHA-256 checksums.
 
 ```sh
 # Last manually pinned compiler
-curl -fsSL https://pub-d860982475ee49c4a2d890d2ac0920d8.r2.dev/install.sh | sh
+curl -fsSL https://vel.silklang.org/install.sh | sh
 
 # Newest successful build
-curl -fsSL https://pub-d860982475ee49c4a2d890d2ac0920d8.r2.dev/install.sh | sh -s -- --latest
+curl -fsSL https://vel.silklang.org/install.sh | sh -s -- --latest
 
 # A specific ID from releases.json
-curl -fsSL https://pub-d860982475ee49c4a2d890d2ac0920d8.r2.dev/install.sh | sh -s -- --release 72-275ca8f85268
+curl -fsSL https://vel.silklang.org/install.sh | sh -s -- --release 72-275ca8f85268
 ```
 
 Add `$HOME/.vel/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.vel/versions`, and switches the `vel` symlink. Set `VEL_HOME` to change the install directory.
