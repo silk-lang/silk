@@ -65,9 +65,51 @@ In a directory containing `tasks.vel` (see [examples/tasks_app/](examples/tasks_
 vel plan          # Emit resolved BuildRequest plan
 vel build         # Build the default target (pass --trace for cache details)
 vel run           # Build and run the default executable target
-vel test          # Build and run test targets
+vel test          # Build and run test targets (with surgical per-test caching)
 vel task --list   # List custom tasks defined in tasks.vel
 vel task <name>   # Run a named task (pass task args directly)
+```
+
+### Testing (`vel test`)
+
+Write co-located top-level `test "name" [! Err] { ... }` blocks directly inside any `.vel` module — they are skipped with zero overhead in non-test builds (editing a `test` block never invalidates `vel build` caches). Inline inferred `effect { ... }` blocks (and `move effect { ... }`) infer return, error, and service requirements from their body so you can wire mocks and ambient overrides directly via `run effect { ... } |> Effect.provide(...)` with no wrapper function (see [examples/testing/](examples/testing/main.vel)):
+
+```vel
+test "loadConfig parses mock IO" ! ConfigError {
+  a := testAlloc();
+  mock := MockIo.new(a);
+  _ := expectOk(mock.seedFd(10, "remote:8443\n"));
+  logs := MemoryLogger.new(a, LogLevel.Info);
+
+  cfg := run effect {
+    run loadConfig(10, a)
+  }
+  |> Effect.provide(&mut mock)
+  |> Effect.provide(&mut logs);
+
+  expectDeepEq(&cfg, &expected);
+}
+```
+
+Assertions (`expectEq`/`expectEqual`, `expectDeepEq`, `expectStrEq`, soft `check*`, `expectPanic`, `note`, `skip`, leak-checked `testAlloc()`, and cacheable `tempDir()`) report to the ambient `std.testing.TestRunner` service with structural field-path diffs on structs, enums, slices, and strings. By default `vel test` links `std.testing.runner`, which tracks executed function digests (`silk_seen`) and host inputs (`std.testing.observe`) for surgical per-test caching and crash/timeout resume:
+
+```sh
+# Test a file (and all reachable imported modules) directly
+vel test examples/testing/main.vel -v
+
+# Filtering, output formats, timeout, leak checking, and cache control
+vel test examples/testing/main.vel --filter loadConfig --format json
+vel test examples/testing/main.vel --file math.vel --format tap --timeout 30
+vel test examples/testing/main.vel --no-cache --leak-check
+vel test examples/testing/main.vel --no-leak-check
+
+# Pluggable userland test runner iterating Build.tests()
+vel test examples/testing/main.vel --test-runner examples/testing/custom_runner.vel
+
+# Or define named test targets (including custom testRunner) in tasks.vel:
+#   b.addTest({ .name = "unit", .entry = "main.vel", .root = "." })
+#   b.addTest({ .name = "custom", .entry = "main.vel", .root = ".", .testRunner = "custom_runner.vel" })
+vel test --target custom
 ```
 
 ### Formatting (`vel fmt`)

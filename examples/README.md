@@ -1,6 +1,6 @@
 # vel Examples
 
-Runnable examples showcasing the `vel` language (`S1`–`S13`, including `S12` CTFE/reflection/stdlib libraries and `S13`/`B1`–`B5` borrow checking, `Drop` RAII, and strict `unsafe` isolation) built with `vel`.
+Runnable examples showcasing the `vel` language (`S1`–`S14`, including `S12` CTFE/reflection/stdlib libraries, `S13`/`B1`–`B5` borrow checking, `Drop` RAII, strict `unsafe` isolation, and `S14` first-class `test` blocks, inferred inline `effect { ... }`, custom runners, and surgical per-test caching) built with `vel`.
 
 ## Prerequisites
 
@@ -148,6 +148,26 @@ Preprocessor-free bidirectional C ↔ Vel interop built directly in one command 
 ./build/<target>/release/vel --root examples/c_interop --backend=llvm -O2 -o /tmp/vel-cinterop-llvm examples/c_interop/main.vel examples/c_interop/mylib.c && /tmp/vel-cinterop-llvm
 ```
 
+### 14. [`testing/`](testing/main.vel) (`math.vel`, `main.vel`, `custom_runner.vel`, `tasks.vel`) (`S14`, `std.testing`, `std.build`)
+Multi-module showcase of Vel's first-class `test` blocks, inferred inline `effect { ... }` blocks, ambient `TestRunner`, custom userland runners, and surgical per-test caching:
+- **Tests & inline effect provisioning (`math.vel`):** plain `test "..."` assertions (`expectEq`, `expectEqual`, `expectDeepEq` on structs and tagged enums, `TestRunner.note`), zero-boilerplate inline `run effect { ... } |> Effect.provide(&mut mock) |> Effect.provide(&mut logs)` inside fallible `test "..." ! ConfigError` and `|> Effect.result()`, leak-checked `testAlloc()`, cacheable `tempDir()` + `fs.readFile` I/O, and `expectPanic` capture
+- **Co-located tests & entry `main()` (`main.vel`):** `vel run` runs the normal `main()`, while `vel test` mangles `main()` and discovers tests across all reachable modules
+- **Custom userland runner (`custom_runner.vel`):** concise Zig-style `TestRunner` implementation iterating `Build.tests()` and providing itself inline via `Effect.provide`
+- **Project targets (`tasks.vel`):** `std.build` registering `testing_demo` (`addExe`), default `"unit"` (`addTest`), and custom `"custom"` (`addTest` with `.testRunner = "custom_runner.vel"`)
+
+```sh
+# Direct file testing (second run hits per-test cache across all 6 tests)
+./build/<target>/release/vel test examples/testing/main.vel -v
+./build/<target>/release/vel test examples/testing/main.vel -v
+
+# Pluggable custom userland runner
+./build/<target>/release/vel test examples/testing/main.vel --test-runner examples/testing/custom_runner.vel
+
+# Via tasks.vel (vel run + default & custom test targets)
+cd examples/testing
+../../build/<target>/release/vel run
+../../build/<target>/release/vel test --target unit -v
+../../build/<target>/release/vel test --target custom
+```
+
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
-
-

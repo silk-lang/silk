@@ -35,6 +35,7 @@ import backend.SsaFunction {
   Binary,
   CallingConvention,
   Kind,
+  Operation,
   Predicate,
   SsaFunction,
   attributeAlwaysInline,
@@ -51,6 +52,7 @@ import backend.SsaInline {
 }
 import backend.SsaLegalize
 import backend.SsaLegalize { LegalizeOptions }
+import backend.SsaLlvm { SeenRecord }
 import backend.SsaPipeline
 import backend.SsaPipeline { Level, Skipped }
 import backend.SsaText as SsaText
@@ -71,11 +73,15 @@ import lang.BodyCache {
   BlockExternFact,
   BodyCacheKey,
   BodyCacheStore,
+  BodyCalleeRead,
+  BodyConstInitRead,
   BodyIdentRead,
+  BodyIfaceRead,
   BodyLookupResult,
   BodyReadEnv,
   BodyReadSet,
   BodyReconcileFacts,
+  BodyTagRead,
   CalleeSsaBinding,
   ConstInitBinding,
   FragmentTemplate,
@@ -121,7 +127,7 @@ import lang.FiberRt as FiberRt
 import lang.LowerSsa as LS
 import c.MacroTable as MT { ChunkPool, PpToken, TokenChunk }
 import lang.ModuleGraph { ImportItem, ModuleImportEdge }
-import lang.ModuleInterface as MI { ImportEdgeSpec, ImportItemSpec, ModuleInterface }
+import lang.ModuleInterface as MI { ExportKind, ExportedItem, ImportEdgeSpec, ImportItemSpec, ModuleInterface }
 import lang.Options { CcOptLevel }
 import lang.Parser as Parser { DeclSession, ParseUnitResult, ParserDiag, VelParseConfig }
 import lang.PragmaState { StdcPragmaState, Visibility }
@@ -136,7 +142,7 @@ import lang.Reconcile as Rec {
   ReconcileDiagKind,
   SymbolBinding,
 }
-import lang.Scope as Scope { BodyScope, DeclKind, Linkage, ScopeTable }
+import lang.Scope as Scope { BodyScope, DeclKind, Linkage, ScopeTable, TagKind as ScopeTagKind }
 import c.Standard { LanguageMode }
 import lang.Stmt as Stmt {
   BlockExternRecord,
@@ -155,7 +161,7 @@ import lang.Stmt as Stmt {
   TypedBody,
   TypedStmt,
 }
-import lang.PersistCache { CachedVelFragment, PersistCache }
+import lang.PersistCache { CachedTestDecl, CachedVelFragment, PersistCache }
 import lang.Slices as Slices
 import c.Token as Tok
 import lang.TokenStream { BodyRange }
@@ -191,6 +197,7 @@ import lang.TypedTree {
   TypedDecl,
   TypedExpr,
   TypedUnit,
+  VelTestDeclRecord,
 }
 import driver.ElfDebug { DebugLineMap as ElfDebugLineMap }
 import driver.ElfIncremental
@@ -1243,6 +1250,7 @@ effect fn errorTraceDataObject() -> CDataObject
     isZeroFill: true,
     isInternalLinkage: false,
     size: size,
+    seen: false,
   }
 }
 
@@ -1266,7 +1274,382 @@ effect fn ambientCtxDataObject() -> CDataObject
     isZeroFill: true,
     isInternalLinkage: false,
     size: size,
+    seen: false,
   }
+}
+
+// ---------------------------------------------------------------------------
+// Per-function `silk_seen` semantic digest & FFI soundness guard (`VEL-T`)
+// ---------------------------------------------------------------------------
+
+fn moduleMatchesPrefix(modPath: &[u8], prefix: &[u8]) -> bool {
+  if modPath.length == prefix.length {
+    return sameBytes(modPath, prefix)
+  }
+  if modPath.length > prefix.length && startsWithBytes(modPath, prefix) {
+    return modPath[prefix.length] == 46
+  }
+  return false
+}
+
+/// Returns `true` when `modPath` is a standard-library OS/runtime/testing module whose external
+/// calls are already instrumented via `std.testing.observe`.
+fn isTrustedStdlibObserveModule(modPath: &[u8]) -> bool {
+  return moduleMatchesPrefix(modPath, b"std.os")
+    || moduleMatchesPrefix(modPath, b"std.testing")
+    || moduleMatchesPrefix(modPath, b"std.fs")
+    || moduleMatchesPrefix(modPath, b"std.env")
+    || moduleMatchesPrefix(modPath, b"std.time")
+    || moduleMatchesPrefix(modPath, b"std.proc")
+    || moduleMatchesPrefix(modPath, b"std.io")
+    || moduleMatchesPrefix(modPath, b"std.mem")
+    || moduleMatchesPrefix(modPath, b"std.runtime")
+    || moduleMatchesPrefix(modPath, b"std.sync")
+    || moduleMatchesPrefix(modPath, b"std.thread")
+}
+
+/// Returns `true` when `sym` is a Vel-mangled symbol, compiler helper, or pure C runtime
+/// intrinsic that cannot introduce untracked external I/O or non-determinism.
+fn isPureCRuntimeSymbol(sym: &[u8]) -> bool {
+  if startsWithBytes(sym, b"vel_")
+    || startsWithBytes(sym, b"__vel_")
+    || startsWithBytes(sym, b"__silk_")
+    || startsWithBytes(sym, b"llvm.")
+    || startsWithBytes(sym, b"pthread_") {
+    return true
+  }
+  return sameBytes(sym, b"memcpy")
+    || sameBytes(sym, b"memmove")
+    || sameBytes(sym, b"memset")
+    || sameBytes(sym, b"memcmp")
+    || sameBytes(sym, b"strlen")
+    || sameBytes(sym, b"malloc")
+    || sameBytes(sym, b"calloc")
+    || sameBytes(sym, b"realloc")
+    || sameBytes(sym, b"free")
+    || sameBytes(sym, b"abort")
+    || sameBytes(sym, b"sched_yield")
+    || sameBytes(sym, b"mprotect")
+    || sameBytes(sym, b"mmap")
+    || sameBytes(sym, b"munmap")
+    || sameBytes(sym, b"madvise")
+    || sameBytes(sym, b"sysconf")
+    || sameBytes(sym, b"__errno_location")
+    || sameBytes(sym, b"__error")
+    || sameBytes(sym, b"__divdc3")
+    || sameBytes(sym, b"__divsc3")
+}
+
+/// Soundness guard for foreign FFI (`VEL-T`): returns `true` when `f` calls (or takes the address
+/// of) an untracked external C/FFI symbol or uses raw inline assembly outside trusted stdlib
+/// observe modules, forcing its `silk_seen` digest to all-zero (uncacheable sentinel).
+fn ssaHasUntrackedForeignFfi(
+  f: &SsaFunction,
+  modulePath: &[u8],
+  unitDefinedSyms: &[Bytes],
+  extraDefinedSyms: &[Bytes],
+  externFnSyms: &[Bytes],
+) -> bool {
+  if isTrustedStdlibObserveModule(modulePath) {
+    return false
+  }
+  let bc = f.blockCount()
+  let mut bi = usize.ZERO
+  while bi < bc {
+    let insList = List<usize>.asSlice(&f.block(bi).instructions)
+    let mut ii = usize.ZERO
+    while ii < insList.length {
+      match f.instruction(insList[ii]).operation {
+        Operation.InlineAsm { .. } => { return true }
+        Operation.Call { symbol, .. } => {
+          let sym = f.symbolName(symbol)
+          if !isPureCRuntimeSymbol(sym)
+            && !containsBytes(unitDefinedSyms, sym)
+            && !containsBytes(extraDefinedSyms, sym) {
+            return true
+          }
+        }
+        _ => {}
+      }
+      ii = ii + usize.ONE
+    }
+    bi = bi + usize.ONE
+  }
+  if externFnSyms.length > usize.ZERO {
+    let sc = f.symbolCount()
+    let mut si = usize.ZERO
+    while si < sc {
+      if containsBytes(externFnSyms, f.symbolName(si)) {
+        return true
+      }
+      si = si + usize.ONE
+    }
+  }
+  return false
+}
+
+fn hashSingleCDataObject(cObj: &CDataObject) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-data-obj-v1:")
+  let sym = Bytes.asSlice(&cObj.data.symbol)
+  ContentHash.appendWord(&mut s, usize.toU64(sym.length), 4)
+  ContentHash.append(&mut s, sym)
+  ContentHash.appendWord(&mut s, cObj.data.alignment, 8)
+  ContentHash.appendByte(&mut s, if cObj.data.readonly { 1 } else { 0 })
+  ContentHash.appendByte(&mut s, if cObj.data.local { 1 } else { 0 })
+  ContentHash.appendByte(&mut s, if cObj.data.exported { 1 } else { 0 })
+  ContentHash.appendByte(&mut s, if cObj.isZeroFill { 1 } else { 0 })
+  ContentHash.appendWord(&mut s, cObj.size, 8)
+  let img = Bytes.asSlice(&cObj.data.image)
+  ContentHash.appendWord(&mut s, usize.toU64(img.length), 8)
+  ContentHash.append(&mut s, img)
+  let ptrs = List<DataPointer>.asSlice(&cObj.data.pointers)
+  ContentHash.appendWord(&mut s, usize.toU64(ptrs.length), 4)
+  let mut pi = usize.ZERO
+  while pi < ptrs.length {
+    ContentHash.appendWord(&mut s, usize.toU64(ptrs[pi].offset), 8)
+    let psym = Bytes.asSlice(&ptrs[pi].symbol)
+    ContentHash.appendWord(&mut s, usize.toU64(psym.length), 4)
+    ContentHash.append(&mut s, psym)
+    ContentHash.appendWord(&mut s, ptrs[pi].addend, 8)
+    ContentHash.appendWord(&mut s, usize.toU64(ptrs[pi].size), 4)
+    ContentHash.appendWord(&mut s, u32.toU64(ptrs[pi].blockTag), 4)
+    pi = pi + usize.ONE
+  }
+  return ContentHash.finish(move s)
+}
+
+fn computeUnitDataDigest(fileObjHashes: &[ContentHash], auxObjects: &[CDataObject]) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-unit-data-v1:")
+  ContentHash.appendWord(&mut s, usize.toU64(fileObjHashes.length), 4)
+  let mut i = usize.ZERO
+  while i < fileObjHashes.length {
+    ContentHash.appendWord(&mut s, fileObjHashes[i].high, 8)
+    ContentHash.appendWord(&mut s, fileObjHashes[i].low, 8)
+    i = i + usize.ONE
+  }
+  ContentHash.appendWord(&mut s, usize.toU64(auxObjects.length), 4)
+  i = usize.ZERO
+  while i < auxObjects.length {
+    let ah = hashSingleCDataObject(&auxObjects[i])
+    ContentHash.appendWord(&mut s, ah.high, 8)
+    ContentHash.appendWord(&mut s, ah.low, 8)
+    i = i + usize.ONE
+  }
+  return ContentHash.finish(move s)
+}
+
+fn tagKindByte(k: ScopeTagKind) -> u8 {
+  return match k {
+    ScopeTagKind.Struct => 0
+    ScopeTagKind.Union => 1
+    ScopeTagKind.Enum => 2
+  }
+}
+
+fn computeFnBaseSeenDigest(
+  unitTag: &[u8],
+  linkSymbol: &[u8],
+  key: BodyCacheKey,
+  reads: &BodyReadSet,
+  idents: &IdentTable,
+) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-seen-fn-v1:")
+  ContentHash.appendWord(&mut s, usize.toU64(unitTag.length), 4)
+  ContentHash.append(&mut s, unitTag)
+  ContentHash.appendWord(&mut s, usize.toU64(linkSymbol.length), 4)
+  ContentHash.append(&mut s, linkSymbol)
+  ContentHash.appendWord(&mut s, key.declDigest.high, 8)
+  ContentHash.appendWord(&mut s, key.declDigest.low, 8)
+  ContentHash.appendWord(&mut s, key.tokensDigest.high, 8)
+  ContentHash.appendWord(&mut s, key.tokensDigest.low, 8)
+  ContentHash.appendWord(&mut s, key.modeHash.high, 8)
+  ContentHash.appendWord(&mut s, key.modeHash.low, 8)
+  ContentHash.appendWord(&mut s, key.pragmaDigest.high, 8)
+  ContentHash.appendWord(&mut s, key.pragmaDigest.low, 8)
+
+  let idReads = List<BodyIdentRead>.asSlice(&reads.identReads)
+  ContentHash.appendWord(&mut s, usize.toU64(idReads.length), 4)
+  let mut i = usize.ZERO
+  while i < idReads.length {
+    let sp = IdentTable.spelling(idents, idReads[i].name)
+    ContentHash.appendWord(&mut s, usize.toU64(sp.length), 4)
+    ContentHash.append(&mut s, sp)
+    ContentHash.appendByte(&mut s, if idReads[i].found { 1 } else { 0 })
+    ContentHash.appendByte(&mut s, if idReads[i].isTypedef { 1 } else { 0 })
+    ContentHash.appendWord(&mut s, idReads[i].declDigest.high, 8)
+    ContentHash.appendWord(&mut s, idReads[i].declDigest.low, 8)
+    i = i + usize.ONE
+  }
+
+  let tagReads = List<BodyTagRead>.asSlice(&reads.tagReads)
+  ContentHash.appendWord(&mut s, usize.toU64(tagReads.length), 4)
+  i = usize.ZERO
+  while i < tagReads.length {
+    let sp = IdentTable.spelling(idents, tagReads[i].name)
+    ContentHash.appendWord(&mut s, usize.toU64(sp.length), 4)
+    ContentHash.append(&mut s, sp)
+    ContentHash.appendByte(&mut s, if tagReads[i].found { 1 } else { 0 })
+    ContentHash.appendByte(&mut s, tagKindByte(tagReads[i].kind))
+    ContentHash.appendWord(&mut s, u32.toU64(tagReads[i].version), 4)
+    ContentHash.appendByte(&mut s, if tagReads[i].isComplete { 1 } else { 0 })
+    ContentHash.appendWord(&mut s, tagReads[i].contentDigest.high, 8)
+    ContentHash.appendWord(&mut s, tagReads[i].contentDigest.low, 8)
+    i = i + usize.ONE
+  }
+
+  let ciReads = List<BodyConstInitRead>.asSlice(&reads.constInitReads)
+  ContentHash.appendWord(&mut s, usize.toU64(ciReads.length), 4)
+  i = usize.ZERO
+  while i < ciReads.length {
+    let sp = IdentTable.spelling(idents, ciReads[i].name)
+    ContentHash.appendWord(&mut s, usize.toU64(sp.length), 4)
+    ContentHash.append(&mut s, sp)
+    ContentHash.appendByte(&mut s, if ciReads[i].found { 1 } else { 0 })
+    ContentHash.appendWord(&mut s, ciReads[i].initDigest.high, 8)
+    ContentHash.appendWord(&mut s, ciReads[i].initDigest.low, 8)
+    i = i + usize.ONE
+  }
+
+  let calReads = List<BodyCalleeRead>.asSlice(&reads.calleeReads)
+  ContentHash.appendWord(&mut s, usize.toU64(calReads.length), 4)
+  i = usize.ZERO
+  while i < calReads.length {
+    ContentHash.appendWord(&mut s, u32.toU64(calReads[i].calleeName), 4)
+    ContentHash.appendByte(&mut s, if calReads[i].hasDefinition { 1 } else { 0 })
+    ContentHash.appendWord(&mut s, calReads[i].ssaDigest.high, 8)
+    ContentHash.appendWord(&mut s, calReads[i].ssaDigest.low, 8)
+    i = i + usize.ONE
+  }
+
+  let ifaceReads = List<BodyIfaceRead>.asSlice(&reads.ifaceReads)
+  ContentHash.appendWord(&mut s, usize.toU64(ifaceReads.length), 4)
+  i = usize.ZERO
+  while i < ifaceReads.length {
+    let om = Bytes.asSlice(&ifaceReads[i].ownerModule)
+    let nm = Bytes.asSlice(&ifaceReads[i].ifaceName)
+    ContentHash.appendWord(&mut s, usize.toU64(om.length), 4)
+    ContentHash.append(&mut s, om)
+    ContentHash.appendWord(&mut s, usize.toU64(nm.length), 4)
+    ContentHash.append(&mut s, nm)
+    ContentHash.appendByte(&mut s, if ifaceReads[i].found { 1 } else { 0 })
+    ContentHash.appendWord(&mut s, ifaceReads[i].ifaceHash.high, 8)
+    ContentHash.appendWord(&mut s, ifaceReads[i].ifaceHash.low, 8)
+    i = i + usize.ONE
+  }
+
+  let mut h = ContentHash.finish(move s)
+  if h.high == 0 && h.low == 0 {
+    h.low = 1
+  }
+  return h
+}
+
+fn computeSynBaseSeenDigest(
+  parentRawBase: ContentHash,
+  synSym: &[u8],
+  localObjs: &[CDataObject],
+) -> ContentHash {
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-seen-syn-v1:")
+  ContentHash.appendWord(&mut s, parentRawBase.high, 8)
+  ContentHash.appendWord(&mut s, parentRawBase.low, 8)
+  ContentHash.appendWord(&mut s, usize.toU64(synSym.length), 4)
+  ContentHash.append(&mut s, synSym)
+  ContentHash.appendWord(&mut s, usize.toU64(localObjs.length), 4)
+  let mut i = usize.ZERO
+  while i < localObjs.length {
+    let lh = hashSingleCDataObject(&localObjs[i])
+    ContentHash.appendWord(&mut s, lh.high, 8)
+    ContentHash.appendWord(&mut s, lh.low, 8)
+    i = i + usize.ONE
+  }
+  let mut h = ContentHash.finish(move s)
+  if h.high == 0 && h.low == 0 {
+    h.low = 1
+  }
+  return h
+}
+
+fn mixSeenDigestWithUnitData(baseDigest: ContentHash, unitDataDigest: ContentHash) -> ContentHash {
+  if baseDigest.high == 0 && baseDigest.low == 0 {
+    return ContentHash { high: 0, low: 0 }
+  }
+  let mut s = ContentHash.stream()
+  ContentHash.append(&mut s, b"vel-seen-final-v1:")
+  ContentHash.appendWord(&mut s, baseDigest.high, 8)
+  ContentHash.appendWord(&mut s, baseDigest.low, 8)
+  ContentHash.appendWord(&mut s, unitDataDigest.high, 8)
+  ContentHash.appendWord(&mut s, unitDataDigest.low, 8)
+  let mut h = ContentHash.finish(move s)
+  if h.high == 0 && h.low == 0 {
+    h.low = 1
+  }
+  return h
+}
+
+fn readDigestFromSeenImage(img: &[u8]) -> ContentHash {
+  let mut hi: u64 = 0
+  let mut lo: u64 = 0
+  let mut i = usize.ZERO
+  while i < 8 {
+    hi = u64.bitOr(u64.shiftLeft(hi, 8), u8.toU64(img[i + usize.ONE]))
+    lo = u64.bitOr(u64.shiftLeft(lo, 8), u8.toU64(img[i + 9]))
+    i = i + usize.ONE
+  }
+  return ContentHash { high: hi, low: lo }
+}
+
+fn writeDigestIntoSeenImage(img: &mut [u8], digest: ContentHash) -> () {
+  let dBytes = LD.digestToBytes16(digest)
+  let mut i = usize.ZERO
+  while i < 16 {
+    img[i + usize.ONE] = dBytes[i]
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+fn applyUnitDataDigestToX86Frag(frag: &mut X86Fragment, unitDataDigest: ContentHash) -> () {
+  let objs = List<X86DataObject>.asMutSlice(&mut frag.objects)
+  let mut i = usize.ZERO
+  while i < objs.length {
+    if objs[i].seen && Bytes.length(&objs[i].image) == 17 {
+      let base = readDigestFromSeenImage(Bytes.asSlice(&objs[i].image))
+      if base.high != 0 || base.low != 0 {
+        let finalDig = mixSeenDigestWithUnitData(base, unitDataDigest)
+        writeDigestIntoSeenImage(Bytes.asMutSlice(&mut objs[i].image), finalDig)
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+fn applyUnitDataDigestToA64Frag(frag: &mut A64Fragment, unitDataDigest: ContentHash) -> () {
+  let objs = List<A64Object>.asMutSlice(&mut frag.objects)
+  let mut i = usize.ZERO
+  while i < objs.length {
+    if objs[i].seen && Bytes.length(&objs[i].image) == 17 {
+      let base = readDigestFromSeenImage(Bytes.asSlice(&objs[i].image))
+      if base.high != 0 || base.low != 0 {
+        let finalDig = mixSeenDigestWithUnitData(base, unitDataDigest)
+        writeDigestIntoSeenImage(Bytes.asMutSlice(&mut objs[i].image), finalDig)
+      }
+    }
+    i = i + usize.ONE
+  }
+  return ()
+}
+
+effect fn makeSeenSymName(linkSymbol: &[u8]) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_seen__")
+  run Bytes.append(&mut out, linkSymbol)
+  return move out
 }
 
 /// Physical wire return type (`Result<T|u8, E>` or 3-way `__vel_exit_wire__`) of the fallible or
@@ -2344,6 +2727,8 @@ pub struct UnitCodegenConfig {
   pub emitDebug: bool,
   /// Resolved x86-64 ISA feature bitmask (`X86Frame.feat*`, `0` = strict baseline SSE2 default).
   pub x86Features: u64,
+  /// Emits 17-byte `silk_seen` function coverage probes for `--test` automatic test caching (`VEL-T`).
+  pub emitSeenTable: bool,
 }
 
 impl Copy for UnitCodegenConfig {}
@@ -2361,6 +2746,7 @@ impl UnitCodegenConfig {
       icf: optimizing,
       emitDebug: false,
       x86Features: 0,
+      emitSeenTable: false,
     }
   }
 
@@ -2375,6 +2761,7 @@ impl UnitCodegenConfig {
       icf: false,
       emitDebug: false,
       x86Features: 0,
+      emitSeenTable: false,
     }
   }
 }
@@ -2398,6 +2785,8 @@ pub struct OptOutputs {
   pub addressSignificant: List<Bytes>,
   /// Pre-encoded `SLKF` bitcode fragment loaded from `VMFG` persistent cache (empty when freshly lowered).
   pub cachedBitcode: Bytes,
+  /// Per-function `silk_seen` coverage probes for `SsaLlvm.emitUnitFragmentWithSeen` (`VEL-T`).
+  pub seenRecords: List<SeenRecord>,
 }
 
 impl OptOutputs {
@@ -2411,8 +2800,19 @@ impl OptOutputs {
       icfFolded: 0,
       addressSignificant: List<Bytes>.make(),
       cachedBitcode: Bytes.make(),
+      seenRecords: List<SeenRecord>.make(),
     }
   }
+}
+
+/// One compiled `test "name"` declaration collected from a `vel` module for link-time test-table
+/// synthesis (`VEL-T`).
+pub struct CompiledTestRecord {
+  pub id: Bytes,
+  pub module: Bytes,
+  pub name: Bytes,
+  pub file: Bytes,
+  pub thunkSymbol: Bytes,
 }
 
 /// Complete output of compiling one `vel` module: its compiled unit, its position-independent
@@ -2436,6 +2836,7 @@ pub struct CompiledUnit {
   pub opt: OptOutputs,
   pub dwarfUnit: Option<DwarfUnit>,
   pub borrowStats: BorrowStats,
+  pub testDecls: List<CompiledTestRecord>,
 }
 
 effect fn addUniqueLocal(locals: &mut List<Bytes>, sym: &[u8]) -> ()
@@ -2565,6 +2966,19 @@ pub effect fn compiledUnitFromVelCache(
     run List<Bytes>.append(&mut localSymbols, run Bytes.copy(Bytes.asSlice(&locs[i])))
     i = i + usize.ONE
   }
+  let mut testDecls = List<CompiledTestRecord>.make()
+  let tds = List<CachedTestDecl>.asSlice(&cached.testDecls)
+  i = usize.ZERO
+  while i < tds.length {
+    run List<CompiledTestRecord>.append(&mut testDecls, CompiledTestRecord {
+      id: run Bytes.copy(Bytes.asSlice(&tds[i].id)),
+      module: run Bytes.copy(Bytes.asSlice(&tds[i].module)),
+      name: run Bytes.copy(Bytes.asSlice(&tds[i].name)),
+      file: run Bytes.copy(Bytes.asSlice(&tds[i].file)),
+      thunkSymbol: run Bytes.copy(Bytes.asSlice(&tds[i].thunkSymbol)),
+    })
+    i = i + usize.ONE
+  }
   let mut opt = OptOutputs.empty()
   if Bytes.length(&cached.encodedLlvm) > usize.ZERO {
     opt.cachedBitcode = run Bytes.copy(Bytes.asSlice(&cached.encodedLlvm))
@@ -2586,6 +3000,7 @@ pub effect fn compiledUnitFromVelCache(
     opt: move opt,
     dwarfUnit: move dwarfUnit,
     borrowStats: BorrowStats.empty(),
+    testDecls: move testDecls,
   }
 }
 
@@ -2612,6 +3027,40 @@ pub effect fn compileVelUnit(
   policy: &WarningPolicy,
   dumpSsa: bool,
   traceBorrow: bool,
+) -> CompiledVelUnit
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let noExtra: [Bytes; 0] = []
+  return run compileVelUnitWithSyms(
+    unit, velCfg, imports, depInterfaces, depModuleIds, mode, target, hosted, cfg, modeHash,
+    &mut declSess.*, &mut bodyCache.*, &mut persist.*, chunkPool, embedPool, &mut idents.*,
+    policy, dumpSsa, traceBorrow, &noExtra,
+  )
+}
+
+/// Like [`compileVelUnit`], also accepting `extraDefinedSyms` (external C functions defined in
+/// co-compiled `cSources`) so the `--test` FFI soundness guard recognizes tracked C callees.
+pub effect fn compileVelUnitWithSyms(
+  unit: &PreprocessedUnit,
+  velCfg: &VelParseConfig,
+  imports: &[ModuleImportEdge],
+  depInterfaces: &[ModuleInterface],
+  depModuleIds: &[u32],
+  mode: LanguageMode,
+  target: &CTarget,
+  hosted: bool,
+  cfg: &UnitCodegenConfig,
+  modeHash: ContentHash,
+  declSess: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  persist: &mut PersistCache,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &mut IdentTable,
+  policy: &WarningPolicy,
+  dumpSsa: bool,
+  traceBorrow: bool,
+  extraDefinedSyms: &[Bytes],
 ) -> CompiledVelUnit
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -2649,11 +3098,35 @@ pub effect fn compileVelUnit(
   } else {
     run ModuleInterface.empty(Bytes.asSlice(&velCfg.modulePath))
   }
+  let mut knownDefined = List<Bytes>.make()
+  if cfg.emitSeenTable {
+    let mut ei = usize.ZERO
+    while ei < extraDefinedSyms.length {
+      run List<Bytes>.append(&mut knownDefined, run Bytes.copy(Bytes.asSlice(&extraDefinedSyms[ei])))
+      ei = ei + usize.ONE
+    }
+    let mut di = usize.ZERO
+    while di < depInterfaces.length {
+      let items = List<ExportedItem>.asSlice(&depInterfaces[di].exports)
+      let mut ii = usize.ZERO
+      while ii < items.length {
+        if items[ii].kind == ExportKind.Function && items[ii].isExportC {
+          let ls = Bytes.asSlice(&items[ii].canonicalLinkSymbol)
+          if ls.length > usize.ZERO && !containsBytes(List<Bytes>.asSlice(&knownDefined), ls) {
+            run List<Bytes>.append(&mut knownDefined, run Bytes.copy(ls))
+          }
+        }
+        ii = ii + usize.ONE
+      }
+      di = di + usize.ONE
+    }
+  }
   let mut bmStream = ContentHash.stream()
-  ContentHash.append(&mut bmStream, b"vel-body-mode-v1:")
+  ContentHash.append(&mut bmStream, b"vel-body-mode-v2:")
   ContentHash.appendWord(&mut bmStream, modeHash.high, 8)
   ContentHash.appendWord(&mut bmStream, modeHash.low, 8)
   ContentHash.appendByte(&mut bmStream, if velCfg.isEntry { 1 } else { 0 })
+  ContentHash.appendByte(&mut bmStream, if velCfg.velIsTestBuild { 1 } else { 0 })
   ContentHash.append(&mut bmStream, Bytes.asSlice(&velCfg.modulePath))
   let velBodyModeHash = ContentHash.finish(move bmStream)
   let mut ssaDump = Bytes.make()
@@ -2678,6 +3151,8 @@ pub effect fn compileVelUnit(
     &mut ssaDump,
     true,
     traceBorrow,
+    Bytes.asSlice(&velCfg.modulePath),
+    List<Bytes>.asSlice(&knownDefined),
   )
   return CompiledVelUnit {
     unit: move compiled,
@@ -2717,6 +3192,7 @@ pub effect fn compileUnitWithPersist(
     &idents.*,
   )
   let mut noSsaDump = Bytes.make()
+  let noExtra: [Bytes; 0] = []
   return run compileParsedUnit(
     unit,
     move parsed,
@@ -2737,6 +3213,8 @@ pub effect fn compileUnitWithPersist(
     &mut noSsaDump,
     false,
     false,
+    b"",
+    &noExtra,
   )
 }
 
@@ -3506,6 +3984,8 @@ effect fn compileParsedUnit(
   ssaDump: &mut Bytes,
   isVel: bool,
   traceBorrow: bool,
+  modulePath: &[u8],
+  extraDefinedSyms: &[Bytes],
 ) -> CompiledUnit
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -3623,6 +4103,7 @@ effect fn compileParsedUnit(
       opt: OptOutputs.empty(),
       dwarfUnit: Option<DwarfUnit>.none(),
       borrowStats: BorrowStats.empty(),
+      testDecls: List<CompiledTestRecord>.make(),
     }
   }
 
@@ -3632,14 +4113,25 @@ effect fn compileParsedUnit(
   // First pass: check cache for every function body; only parse bodies on cache miss!
   // Uses a dynamic worklist over `parsed.typed.bodies` because monomorphized generic functions
   // (`S6`) can enqueue new concrete `FunctionBodyRecord`s during parsing.
-  let bodyModeHash = if cfg.x86Features == 0 {
+  let bodyModeHash = if cfg.x86Features == 0 && !cfg.emitSeenTable {
     modeHash
   } else {
     let mut fs = ContentHash.stream()
-    ContentHash.append(&mut fs, b"x86-feat-v1")
+    ContentHash.append(&mut fs, b"x86-feat-seen-v2")
     ContentHash.appendWord(&mut fs, modeHash.high, 8)
     ContentHash.appendWord(&mut fs, modeHash.low, 8)
     ContentHash.appendWord(&mut fs, cfg.x86Features, 8)
+    ContentHash.appendByte(&mut fs, if cfg.emitSeenTable { 1 } else { 0 })
+    if cfg.emitSeenTable && extraDefinedSyms.length > usize.ZERO {
+      ContentHash.appendWord(&mut fs, usize.toU64(extraDefinedSyms.length), 4)
+      let mut esi = usize.ZERO
+      while esi < extraDefinedSyms.length {
+        let es = Bytes.asSlice(&extraDefinedSyms[esi])
+        ContentHash.appendWord(&mut fs, usize.toU64(es.length), 4)
+        ContentHash.append(&mut fs, es)
+        esi = esi + usize.ONE
+      }
+    }
     ContentHash.finish(move fs)
   }
   let mut bodies = List<TypedBody>.make()
@@ -3905,6 +4397,7 @@ effect fn compileParsedUnit(
       opt: OptOutputs.empty(),
       dwarfUnit: Option<DwarfUnit>.none(),
       borrowStats: move borrowStats,
+      testDecls: List<CompiledTestRecord>.make(),
     }
   }
 
@@ -3913,6 +4406,7 @@ effect fn compileParsedUnit(
   let mut opt = OptOutputs.empty()
   let mut auxObjects = List<CDataObject>.make()
   let mut fileRoObjects = List<DataObject>.make()
+  let mut fileObjHashes = List<ContentHash>.make()
   let objSpecs = List<EmitObjectSpec>.asSlice(&plan.objects)
   let mut oi = usize.ZERO
   while oi < objSpecs.length {
@@ -3930,6 +4424,9 @@ effect fn compileParsedUnit(
       target,
       &mut auxObjects,
     )
+    if cfg.emitSeenTable {
+      run List<ContentHash>.append(&mut fileObjHashes, hashSingleCDataObject(&cObj))
+    }
     if os.isInternal {
       run addUniqueLocal(&mut localSymbols, Bytes.asSlice(&os.linkSymbol))
       if !isLlvm && cfg.optLevel != Level.None && cObj.data.readonly && !cObj.data.local && !cObj.isZeroFill
@@ -3946,6 +4443,12 @@ effect fn compileParsedUnit(
       run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&cObj))
     }
     oi = oi + usize.ONE
+  }
+
+  let unitDataDigest = if cfg.emitSeenTable {
+    computeUnitDataDigest(List<ContentHash>.asSlice(&fileObjHashes), List<CDataObject>.asSlice(&auxObjects))
+  } else {
+    ContentHash { high: 0, low: 0 }
   }
 
   // `S10`: the vel unit that defines `main` also defines the thread-local error trace written by `fail`
@@ -4054,6 +4557,47 @@ effect fn compileParsedUnit(
     }
   }
 
+  let mut unitDefinedSyms = List<Bytes>.make()
+  let mut externFnSyms = List<Bytes>.make()
+  if cfg.emitSeenTable {
+    let mut udi = usize.ZERO
+    while udi < fnSpecs.length {
+      let ls = Bytes.asSlice(&fnSpecs[udi].linkSymbol)
+      if ls.length > usize.ZERO && !containsBytes(List<Bytes>.asSlice(&unitDefinedSyms), ls) {
+        run List<Bytes>.append(&mut unitDefinedSyms, run Bytes.copy(ls))
+      }
+      let es = Bytes.asSlice(&fnSpecs[udi].exportedSymbol)
+      if es.length > usize.ZERO && !containsBytes(List<Bytes>.asSlice(&unitDefinedSyms), es) {
+        run List<Bytes>.append(&mut unitDefinedSyms, run Bytes.copy(es))
+      }
+      udi = udi + usize.ONE
+    }
+    let linkNamesSl = List<Bytes>.asSlice(&declSess.linkNames)
+    let asmLabelsSl = List<Bytes>.asSlice(&declSess.asmLabels)
+    let mut dci = usize.ZERO
+    while dci < decls.length {
+      let d = decls[dci]
+      if d.kind == DeclKind.Function && !d.isDefined && d.name != Ident.NONE {
+        let symSlice: &[u8] = if d.linkNameIdx != NO_LINK_NAME && u32.toUsize(d.linkNameIdx) < linkNamesSl.length {
+          Bytes.asSlice(&linkNamesSl[u32.toUsize(d.linkNameIdx)])
+        } else if d.asmLabelIdx != NO_ASM_LABEL && u32.toUsize(d.asmLabelIdx) < asmLabelsSl.length {
+          Bytes.asSlice(&asmLabelsSl[u32.toUsize(d.asmLabelIdx)])
+        } else {
+          IdentTable.spelling(&idents.*, d.name)
+        }
+        if symSlice.length > usize.ZERO
+          && !isPureCRuntimeSymbol(symSlice)
+          && !containsBytes(List<Bytes>.asSlice(&unitDefinedSyms), symSlice)
+          && !containsBytes(extraDefinedSyms, symSlice)
+          && !containsBytes(List<Bytes>.asSlice(&externFnSyms), symSlice) {
+          run List<Bytes>.append(&mut externFnSyms, run Bytes.copy(symSlice))
+        }
+      }
+      dci = dci + usize.ONE
+    }
+  }
+  let unitTagSlice = if modulePath.length > usize.ZERO { modulePath } else { fileName }
+
   let hitSlice = List<u32>.asSlice(&cacheHitIdx)
   let keySlice = List<BodyCacheKey>.asSlice(&bodyKeys)
   let skipped = Skipped.none()
@@ -4086,6 +4630,12 @@ effect fn compileParsedUnit(
       &mut errorDetail,
       dumpSsa,
       &mut ssaDump.*,
+      modulePath,
+      unitTagSlice,
+      unitDataDigest,
+      List<Bytes>.asSlice(&unitDefinedSyms),
+      extraDefinedSyms,
+      List<Bytes>.asSlice(&externFnSyms),
     )
   }
 
@@ -4122,7 +4672,10 @@ effect fn compileParsedUnit(
           ldi = ldi + usize.ONE
         }
         if isAarch64 {
-          let cachedFrag = run decodeA64(Bytes.asSlice(&tmpl.codeBytes))
+          let mut cachedFrag = run decodeA64(Bytes.asSlice(&tmpl.codeBytes))
+          if cfg.emitSeenTable {
+            applyUnitDataDigestToA64Frag(&mut cachedFrag, unitDataDigest)
+          }
           run appendA64FragmentWithClosures(&mut a64Frag, move cachedFrag, &mut localSymbols, &mut seenTuThunks)
         } else if isX86Linux {
           let mut cachedFrag = run decodeX86(Bytes.asSlice(&tmpl.codeBytes))
@@ -4139,6 +4692,9 @@ effect fn compileParsedUnit(
               run List<List<i32>>.append(&mut localPlaces, List<i32>.make())
             }
             List<List<i32>>.set(&mut localPlaces, bIdx, move places)
+          }
+          if cfg.emitSeenTable {
+            applyUnitDataDigestToX86Frag(&mut cachedFrag, unitDataDigest)
           }
           run appendX86FragmentWithClosures(&mut x86Frag, move cachedFrag, &mut localSymbols, &mut seenTuThunks)
         }
@@ -4200,6 +4756,34 @@ effect fn compileParsedUnit(
           run Bytes.append(&mut ssaDump.*, b"\n")
         }
 
+        let reads = run collectBodyReads(&bodySlice[bIdx], &bodyRecs[bIdx], List<u32>.asSlice(&unit.chunks), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunkPool, &idents.*)
+        let seenSymBuf = if cfg.emitSeenTable {
+          run makeSeenSymName(Bytes.asSlice(&fs.linkSymbol))
+        } else {
+          Bytes.make()
+        }
+        let seenSymSlice = Bytes.asSlice(&seenSymBuf)
+        let rawBaseDigest = if cfg.emitSeenTable {
+          computeFnBaseSeenDigest(unitTagSlice, Bytes.asSlice(&fs.linkSymbol), keySlice[bIdx], &reads, &idents.*)
+        } else {
+          ContentHash { high: 0, low: 0 }
+        }
+        let fnBaseDigest = if cfg.emitSeenTable {
+          if ssaHasUntrackedForeignFfi(
+            &lowered.function,
+            modulePath,
+            List<Bytes>.asSlice(&unitDefinedSyms),
+            extraDefinedSyms,
+            List<Bytes>.asSlice(&externFnSyms),
+          ) {
+            ContentHash { high: 0, low: 0 }
+          } else {
+            rawBaseDigest
+          }
+        } else {
+          ContentHash { high: 0, low: 0 }
+        }
+
         let mut singleA64 = A64Fragment.make()
         let mut singleX86 = X86Fragment.make()
         let mut localDataTemplates = List<LocalDataTemplate>.make()
@@ -4207,10 +4791,11 @@ effect fn compileParsedUnit(
 
         if isAarch64 {
           let emitRes = run Effect.result(
-            AArch64Emit.emit(
+            AArch64Emit.emitWithSeen(
               &lowered.function,
               Bytes.asSlice(&fs.linkSymbol),
               Bytes.asSlice(&fs.exportedSymbol),
+              seenSymSlice,
             ),
           )
           match move emitRes {
@@ -4234,7 +4819,7 @@ effect fn compileParsedUnit(
               &lowered.function,
               Bytes.asSlice(&fs.linkSymbol),
               Bytes.asSlice(&fs.exportedSymbol),
-              b"",
+              seenSymSlice,
               optLevel,
               cfg.emitDebug,
               &mut slotOffsets,
@@ -4276,16 +4861,42 @@ effect fn compileParsedUnit(
           run Bytes.append(&mut errorDetail, b"vel: direct M4 codegen currently supports aarch64-apple-darwin and x86_64-unknown-linux-gnu\n")
         }
 
+        if !emitFailed && cfg.emitSeenTable && seenSymSlice.length > usize.ZERO {
+          let seenObj = run LD.makeSeenObject(seenSymSlice, fnBaseDigest)
+          run addUniqueLocal(&mut localSymbols, seenSymSlice)
+          let seenSlotId = usize.toU32(List<LocalDataTemplate>.length(&localDataTemplates))
+          run List<LocalDataTemplate>.append(
+            &mut localDataTemplates,
+            LocalDataTemplate {
+              slotId: seenSlotId,
+              kind: LocalDataKind.StaticLocal,
+              stem: run Bytes.copy(seenSymSlice),
+              bytes: Bytes.make(),
+              align: 1,
+              isReadOnly: false,
+              isZeroFill: false,
+              isThreadLocal: false,
+              pointers: List<LocalDataPointerTemplate>.make(),
+            },
+          )
+          if isAarch64 {
+            run List<A64Object>.append(&mut singleA64.objects, run LD.toAArch64Object(&seenObj))
+          } else if isX86Linux {
+            run List<X86DataObject>.append(&mut singleX86.objects, run LD.toX86Object(&seenObj))
+          }
+        }
+
         if !emitFailed {
           let locObjs = List<CDataObject>.asSlice(&lowered.localObjects)
           let mut li = usize.ZERO
           while li < locObjs.length {
             let symBytes = Bytes.asSlice(&locObjs[li].data.symbol)
             run addUniqueLocal(&mut localSymbols, symBytes)
+            let locSlotId = usize.toU32(List<LocalDataTemplate>.length(&localDataTemplates))
             run List<LocalDataTemplate>.append(
               &mut localDataTemplates,
               LocalDataTemplate {
-                slotId: usize.toU32(li),
+                slotId: locSlotId,
                 kind: LocalDataKind.StaticLocal,
                 stem: run Bytes.copy(symBytes),
                 bytes: Bytes.make(),
@@ -4379,10 +4990,34 @@ effect fn compileParsedUnit(
             let synSymCopy = run Bytes.copy(syn.function.name())
             let synSymSlice = Bytes.asSlice(&synSymCopy)
             run addUniqueLocal(&mut localSymbols, synSymSlice)
-            let synFailed = run emitDirectSsaIntoFragments(
+            let synSeenBuf = if cfg.emitSeenTable {
+              run makeSeenSymName(synSymSlice)
+            } else {
+              Bytes.make()
+            }
+            let synSeenSlice = Bytes.asSlice(&synSeenBuf)
+            let synBaseDig = if cfg.emitSeenTable {
+              if ssaHasUntrackedForeignFfi(
+                &syn.function,
+                modulePath,
+                List<Bytes>.asSlice(&unitDefinedSyms),
+                extraDefinedSyms,
+                List<Bytes>.asSlice(&externFnSyms),
+              ) {
+                ContentHash { high: 0, low: 0 }
+              } else {
+                computeSynBaseSeenDigest(rawBaseDigest, synSymSlice, List<CDataObject>.asSlice(&syn.localObjects))
+              }
+            } else {
+              ContentHash { high: 0, low: 0 }
+            }
+            let synFailed = run emitDirectSsaIntoFragmentsWithSeen(
               &syn.function,
               synSymSlice,
               b"",
+              synSeenSlice,
+              synBaseDig,
+              cfg.emitSeenTable,
               List<CDataObject>.asSlice(&syn.localObjects),
               isAarch64,
               isX86Linux,
@@ -4412,7 +5047,6 @@ effect fn compileParsedUnit(
           }
 
           // Record external reads & reconciliation facts in BodyCacheStore!
-          let reads = run collectBodyReads(&bodySlice[bIdx], &bodyRecs[bIdx], List<u32>.asSlice(&unit.chunks), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunkPool, &idents.*)
           let mut intRefNames = List<Bytes>.make()
           let irSlice = List<InternalRefRecord>.asSlice(&bodySlice[bIdx].internalRefs)
           let mut iri = usize.ZERO
@@ -4441,6 +5075,8 @@ effect fn compileParsedUnit(
             localPlaces: move storedPlaces,
             reconcileFacts: move facts,
             templateDigest: ContentHash { high: 0, low: 0 },
+            seenDigest: fnBaseDigest,
+            hasSeenDigest: cfg.emitSeenTable,
           }
           let recIdx = run bodyCache.recordCompiled(keySlice[bIdx], move reads, move tmpl)
           if !bodyCache.disableCache && PersistCache.isEnabled(&persist.*) {
@@ -4456,8 +5092,14 @@ effect fn compileParsedUnit(
           }
 
           if isAarch64 {
+            if cfg.emitSeenTable {
+              applyUnitDataDigestToA64Frag(&mut singleA64, unitDataDigest)
+            }
             run appendA64FragmentWithClosures(&mut a64Frag, move singleA64, &mut localSymbols, &mut seenTuThunks)
           } else if isX86Linux {
+            if cfg.emitSeenTable {
+              applyUnitDataDigestToX86Frag(&mut singleX86, unitDataDigest)
+            }
             run appendX86FragmentWithClosures(&mut x86Frag, move singleX86, &mut localSymbols, &mut seenTuThunks)
           }
         }
@@ -4481,21 +5123,25 @@ effect fn compileParsedUnit(
     ai = ai + usize.ONE
   }
 
-  let mut dwarfUnit = Option<DwarfUnit>.none()
-  if cfg.emitDebug && !emitFailed && !isLlvm {
-    // The unit's own file: where its last chunk outside system headers comes from, since the
-    // file being compiled is the one still open at the end. `fileName` is the unit's first
-    // dependency, which may be a header.
-    let mut mainFile = fileName
-    let instances = List<Loc.ChunkInstance>.asSlice(&unit.positionMap.instances)
-    let mut ii = instances.length
-    while ii > usize.ZERO {
-      ii = ii - usize.ONE
-      if !instances[ii].inSystemHeader {
-        mainFile = unit.positionMap.instancePath(usize.toU32(ii))
+  // The unit's own source path: preprocessor-free Vel modules store their real path in
+  // `unit.positionMap.instances` (while `fileName` falls back to `"<unit>"` when `dependencies`
+  // is empty).
+  let mut mainFile = fileName
+  let instances = List<Loc.ChunkInstance>.asSlice(&unit.positionMap.instances)
+  let mut instI = instances.length
+  while instI > usize.ZERO {
+    instI = instI - usize.ONE
+    if !instances[instI].inSystemHeader {
+      let candPath = unit.positionMap.instancePath(usize.toU32(instI))
+      if candPath.length > usize.ZERO {
+        mainFile = candPath
         break
       }
     }
+  }
+
+  let mut dwarfUnit = Option<DwarfUnit>.none()
+  if cfg.emitDebug && !emitFailed && !isLlvm {
     // Each body's link symbol, where its code is.
     let mut bodySymbols = List<Bytes>.make()
     while List<Bytes>.length(&bodySymbols) < bodySlice.length {
@@ -4538,6 +5184,26 @@ effect fn compileParsedUnit(
     dwarfUnit = Option<DwarfUnit>.some(move du)
   }
 
+  let mut compiledTestDecls = List<CompiledTestRecord>.make()
+  let rawTestDecls = List<VelTestDeclRecord>.asSlice(&parsed.typed.testDecls)
+  let mut tdi = usize.ZERO
+  while tdi < rawTestDecls.length {
+    let mut fullId = Bytes.make()
+    if modulePath.length > usize.ZERO {
+      run Bytes.append(&mut fullId, modulePath)
+      run Bytes.append(&mut fullId, b"::")
+    }
+    run Bytes.append(&mut fullId, Bytes.asSlice(&rawTestDecls[tdi].name))
+    run List<CompiledTestRecord>.append(&mut compiledTestDecls, CompiledTestRecord {
+      id: move fullId,
+      module: run Bytes.copy(modulePath),
+      name: run Bytes.copy(Bytes.asSlice(&rawTestDecls[tdi].name)),
+      file: run Bytes.copy(mainFile),
+      thunkSymbol: run Bytes.copy(Bytes.asSlice(&rawTestDecls[tdi].thunkSymbol)),
+    })
+    tdi = tdi + usize.ONE
+  }
+
   return CompiledUnit {
     hasErrors: emitFailed,
     errorDetail: move errorDetail,
@@ -4550,6 +5216,7 @@ effect fn compileParsedUnit(
     opt: move opt,
     dwarfUnit: move dwarfUnit,
     borrowStats: move borrowStats,
+    testDecls: move compiledTestDecls,
   }
 }
 
@@ -4780,11 +5447,12 @@ fn containsU32(list: &[u32], v: u32) -> bool {
 /// `-O0`/`-O2` and different caller constant arguments never satisfy each other.
 fn optBodyKey(key: BodyCacheKey, cfg: &UnitCodegenConfig, constArgHash: u64) -> BodyCacheKey {
   let mut s = ContentHash.stream()
-  ContentHash.append(&mut s, b"c-opt-body-v2")
+  ContentHash.append(&mut s, b"c-opt-body-v3")
   ContentHash.appendWord(&mut s, key.modeHash.high, 8)
   ContentHash.appendWord(&mut s, key.modeHash.low, 8)
   ContentHash.appendByte(&mut s, if cfg.optLevel == Level.Size { 2 } else if cfg.optLevel == Level.Speed { 1 } else { 0 })
   ContentHash.appendByte(&mut s, if cfg.inline { 1 } else { 0 })
+  ContentHash.appendByte(&mut s, if cfg.emitSeenTable { 1 } else { 0 })
   ContentHash.appendWord(&mut s, i64.wrappingToU64(cfg.inlineBudget.threshold), 8)
   ContentHash.appendWord(&mut s, usize.toU64(cfg.inlineBudget.smallCalleeInstructions), 8)
   ContentHash.appendWord(&mut s, cfg.x86Features, 8)
@@ -4819,12 +5487,16 @@ struct WholeUnitFn {
   localObjects: List<CDataObject>,
 }
 
-/// Direct-emits one finished `SsaFunction` (plus its function-local data objects) into existing
-/// per-body `singleA64` / `singleX86` fragments, returning `true` on failure.
-effect fn emitDirectSsaIntoFragments(
+/// Direct-emits one finished `SsaFunction` (plus its function-local data objects and optional
+/// `silk_seen` coverage record) into existing per-body `singleA64` / `singleX86` fragments,
+/// returning `true` on failure.
+effect fn emitDirectSsaIntoFragmentsWithSeen(
   function: &SsaFunction,
   linkSymbol: &[u8],
   exportedSymbol: &[u8],
+  seenSymbol: &[u8],
+  seenBaseDigest: ContentHash,
+  emitSeen: bool,
   localObjects: &[CDataObject],
   isAarch64: bool,
   isX86Linux: bool,
@@ -4837,8 +5509,9 @@ effect fn emitDirectSsaIntoFragments(
 ) -> bool
   ! OutOfMemoryError
   ? &mut Allocator {
+  let activeSeen = if emitSeen { seenSymbol } else { b"" }
   if isAarch64 {
-    match move run Effect.result(AArch64Emit.emit(function, linkSymbol, exportedSymbol)) {
+    match move run Effect.result(AArch64Emit.emitWithSeen(function, linkSymbol, exportedSymbol, activeSeen)) {
       Result<A64Function, A64Unsupported | OutOfMemoryError>.Success { value: emitted } => {
         run List<A64Function>.append(&mut singleA64.functions, move emitted)
       }
@@ -4853,7 +5526,7 @@ effect fn emitDirectSsaIntoFragments(
       }
     }
   } else if isX86Linux {
-    match move run Effect.result(X86Emit.emit(function, linkSymbol, exportedSymbol, optLevel)) {
+    match move run Effect.result(X86Emit.emitWithSeen(function, linkSymbol, exportedSymbol, activeSeen, optLevel)) {
       Result<X86Function, X86Unsupported | OutOfMemoryError>.Success { value: emitted } => {
         run List<X86Function>.append(&mut singleX86.functions, move emitted)
       }
@@ -4870,6 +5543,36 @@ effect fn emitDirectSsaIntoFragments(
   } else {
     run Bytes.append(&mut errorDetail.*, b"vel: the direct backend supports aarch64-apple-darwin and x86_64-unknown-linux-gnu (use --backend=llvm)\n")
     return true
+  }
+  if emitSeen && activeSeen.length > usize.ZERO {
+    let seenObj = run LD.makeSeenObject(activeSeen, seenBaseDigest)
+    run addUniqueLocal(&mut localSymbols.*, activeSeen)
+    if !hasLocalDataStem(List<LocalDataTemplate>.asSlice(&localData.*), activeSeen) {
+      let slotIdx = List<LocalDataTemplate>.length(&localData.*)
+      run List<LocalDataTemplate>.append(
+        &mut localData.*,
+        LocalDataTemplate {
+          slotId: usize.toU32(slotIdx),
+          kind: LocalDataKind.StaticLocal,
+          stem: run Bytes.copy(activeSeen),
+          bytes: Bytes.make(),
+          align: 1,
+          isReadOnly: false,
+          isZeroFill: false,
+          isThreadLocal: false,
+          pointers: List<LocalDataPointerTemplate>.make(),
+        },
+      )
+      if isAarch64 {
+        if !hasA64ObjectSym(List<A64Object>.asSlice(&singleA64.objects), activeSeen) {
+          run List<A64Object>.append(&mut singleA64.objects, run LD.toAArch64Object(&seenObj))
+        }
+      } else {
+        if !hasX86ObjectSym(List<X86DataObject>.asSlice(&singleX86.objects), activeSeen) {
+          run List<X86DataObject>.append(&mut singleX86.objects, run LD.toX86Object(&seenObj))
+        }
+      }
+    }
   }
   let mut li = usize.ZERO
   while li < localObjects.length {
@@ -4960,6 +5663,12 @@ effect fn emitUnitWhole(
   errorDetail: &mut Bytes,
   dumpSsa: bool,
   ssaDump: &mut Bytes,
+  modulePath: &[u8],
+  unitTagSlice: &[u8],
+  unitDataDigest: ContentHash,
+  unitDefinedSyms: &[Bytes],
+  extraDefinedSyms: &[Bytes],
+  externFnSyms: &[Bytes],
 ) -> bool
   ! OutOfMemoryError
   ? &mut Allocator {
@@ -5271,6 +5980,30 @@ effect fn emitUnitWhole(
     let fs = &fnSpecs[info.specIndex]
     let bIdx = fs.bodyIndex
 
+    // Reads: everything the front end consulted plus every callee the inliner considered.
+    let mut reads = if !isLlvm || cfg.emitSeenTable {
+      let mut r = run collectBodyReads(&bodies[bIdx], &bodyRecs[bIdx], List<u32>.asSlice(&unit.chunks), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunkPool, idents)
+      if cfg.inline && ci < List<InlinerDecisions>.length(&opt.inlineDecisions) {
+        let calleeReads = List<CalleeDecision>.asSlice(&List<InlinerDecisions>.asSlice(&opt.inlineDecisions)[ci].reads)
+        let mut ri = usize.ZERO
+        while ri < calleeReads.length {
+          let cd = &calleeReads[ri]
+          let baseName = calleeReadName(
+            Bytes.asSlice(&cd.symbol),
+            List<Bytes>.asSlice(&candSyms),
+            List<u32>.asSlice(&candNames),
+            idents,
+          )
+          let readName = if cd.sameScc { u32.bitOr(baseName, PRE_DIGEST_FLAG) } else { baseName }
+          run r.recordCallee(readName, cd.defined, ContentHash { high: 0, low: cd.digest })
+          ri = ri + usize.ONE
+        }
+      }
+      move r
+    } else {
+      BodyReadSet.empty()
+    }
+
     if isLlvm {
       if cfg.inline {
         run SsaPipeline.prepare(&mut cand.function, Level.None, &skipped, false, false)
@@ -5303,6 +6036,27 @@ effect fn emitUnitWhole(
           fk = fk + usize.ONE
         }
         cand.function.renumberPlaceFiles(List<u64>.asSlice(&kept))
+      }
+      let llvmRawBase = if cfg.emitSeenTable {
+        computeFnBaseSeenDigest(unitTagSlice, Bytes.asSlice(&fs.linkSymbol), bodyKeys[bIdx], &reads, idents)
+      } else {
+        ContentHash { high: 0, low: 0 }
+      }
+      if cfg.emitSeenTable {
+        let llvmFinalDig = if ssaHasUntrackedForeignFfi(&cand.function, modulePath, unitDefinedSyms, extraDefinedSyms, externFnSyms) {
+          ContentHash { high: 0, low: 0 }
+        } else {
+          mixSeenDigestWithUnitData(llvmRawBase, unitDataDigest)
+        }
+        let seenSym = run makeSeenSymName(Bytes.asSlice(&fs.linkSymbol))
+        run List<SeenRecord>.append(
+          &mut opt.seenRecords,
+          SeenRecord {
+            fnName: run Bytes.copy(cand.function.name()),
+            seenSym: move seenSym,
+            digest: LD.digestToBytes16(llvmFinalDig),
+          },
+        )
       }
       if dumpSsa {
         run SsaText.append(&cand.function, &mut ssaDump.*)
@@ -5367,6 +6121,24 @@ effect fn emitUnitWhole(
         if lines {
           synMut[syi].function.renumberPlaceFiles(List<u64>.asSlice(&kept))
         }
+        if cfg.emitSeenTable {
+          let synName = synMut[syi].function.name()
+          let synFinalDig = if ssaHasUntrackedForeignFfi(&synMut[syi].function, modulePath, unitDefinedSyms, extraDefinedSyms, externFnSyms) {
+            ContentHash { high: 0, low: 0 }
+          } else {
+            let sb = computeSynBaseSeenDigest(llvmRawBase, synName, synLocObjs)
+            mixSeenDigestWithUnitData(sb, unitDataDigest)
+          }
+          let synSeenSym = run makeSeenSymName(synName)
+          run List<SeenRecord>.append(
+            &mut opt.seenRecords,
+            SeenRecord {
+              fnName: run Bytes.copy(synName),
+              seenSym: move synSeenSym,
+              digest: LD.digestToBytes16(synFinalDig),
+            },
+          )
+        }
         if dumpSsa {
           run SsaText.append(&synMut[syi].function, &mut ssaDump.*)
           run Bytes.append(&mut ssaDump.*, b"\n")
@@ -5390,25 +6162,6 @@ effect fn emitUnitWhole(
       continue
     }
 
-    // Reads: everything the front end consulted plus every callee the inliner considered.
-    let mut reads = run collectBodyReads(&bodies[bIdx], &bodyRecs[bIdx], List<u32>.asSlice(&unit.chunks), decls, &parsed.scope, &declSess.types, &declSess.interfaces, chunkPool, idents)
-    if cfg.inline && ci < List<InlinerDecisions>.length(&opt.inlineDecisions) {
-      let calleeReads = List<CalleeDecision>.asSlice(&List<InlinerDecisions>.asSlice(&opt.inlineDecisions)[ci].reads)
-      let mut ri = usize.ZERO
-      while ri < calleeReads.length {
-        let cd = &calleeReads[ri]
-        let baseName = calleeReadName(
-          Bytes.asSlice(&cd.symbol),
-          List<Bytes>.asSlice(&candSyms),
-          List<u32>.asSlice(&candNames),
-          idents,
-        )
-        let readName = if cd.sameScc { u32.bitOr(baseName, PRE_DIGEST_FLAG) } else { baseName }
-        run reads.recordCallee(readName, cd.defined, ContentHash { high: 0, low: cd.digest })
-        ri = ri + usize.ONE
-      }
-    }
-
     let constArgHash = if cfg.inline && ci < List<InlinerDecisions>.length(&opt.inlineDecisions) {
       List<InlinerDecisions>.asSlice(&opt.inlineDecisions)[ci].constArgHash
     } else {
@@ -5425,16 +6178,24 @@ effect fn emitUnitWhole(
           ldi = ldi + usize.ONE
         }
         if isAarch64 {
+          let mut dec = run decodeA64(Bytes.asSlice(&tmpl.codeBytes))
+          if cfg.emitSeenTable {
+            applyUnitDataDigestToA64Frag(&mut dec, unitDataDigest)
+          }
           run appendA64FragmentWithClosures(
             &mut a64Frag.*,
-            run decodeA64(Bytes.asSlice(&tmpl.codeBytes)),
+            move dec,
             &mut localSymbols.*,
             &mut seenTuThunks,
           )
         } else if isX86Linux {
+          let mut dec = run decodeX86(Bytes.asSlice(&tmpl.codeBytes))
+          if cfg.emitSeenTable {
+            applyUnitDataDigestToX86Frag(&mut dec, unitDataDigest)
+          }
           run appendX86FragmentWithClosures(
             &mut x86Frag.*,
-            run decodeX86(Bytes.asSlice(&tmpl.codeBytes)),
+            move dec,
             &mut localSymbols.*,
             &mut seenTuThunks,
           )
@@ -5470,13 +6231,35 @@ effect fn emitUnitWhole(
           run SsaText.append(&cand.function, &mut ssaDump.*)
           run Bytes.append(&mut ssaDump.*, b"\n")
         }
+        let seenSymBuf = if cfg.emitSeenTable {
+          run makeSeenSymName(Bytes.asSlice(&fs.linkSymbol))
+        } else {
+          Bytes.make()
+        }
+        let rawBaseDigest = if cfg.emitSeenTable {
+          computeFnBaseSeenDigest(unitTagSlice, Bytes.asSlice(&fs.linkSymbol), key, &reads, idents)
+        } else {
+          ContentHash { high: 0, low: 0 }
+        }
+        let fnBaseDigest = if cfg.emitSeenTable {
+          if ssaHasUntrackedForeignFfi(&cand.function, modulePath, unitDefinedSyms, extraDefinedSyms, externFnSyms) {
+            ContentHash { high: 0, low: 0 }
+          } else {
+            rawBaseDigest
+          }
+        } else {
+          ContentHash { high: 0, low: 0 }
+        }
         let mut localDataTemplates = List<LocalDataTemplate>.make()
         let mut singleA64 = A64Fragment.make()
         let mut singleX86 = X86Fragment.make()
-        let mut bodyEmitFailed = run emitDirectSsaIntoFragments(
+        let mut bodyEmitFailed = run emitDirectSsaIntoFragmentsWithSeen(
           &cand.function,
           Bytes.asSlice(&fs.linkSymbol),
           Bytes.asSlice(&fs.exportedSymbol),
+          Bytes.asSlice(&seenSymBuf),
+          fnBaseDigest,
+          cfg.emitSeenTable,
           List<CDataObject>.asSlice(&info.localObjects),
           isAarch64,
           isX86Linux,
@@ -5560,10 +6343,27 @@ effect fn emitUnitWhole(
             let synSymCopy = run Bytes.copy(syn.function.name())
             let synSymSlice = Bytes.asSlice(&synSymCopy)
             run addUniqueLocal(&mut localSymbols.*, synSymSlice)
-            bodyEmitFailed = run emitDirectSsaIntoFragments(
+            let synSeenBuf = if cfg.emitSeenTable {
+              run makeSeenSymName(synSymSlice)
+            } else {
+              Bytes.make()
+            }
+            let synBaseDig = if cfg.emitSeenTable {
+              if ssaHasUntrackedForeignFfi(&syn.function, modulePath, unitDefinedSyms, extraDefinedSyms, externFnSyms) {
+                ContentHash { high: 0, low: 0 }
+              } else {
+                computeSynBaseSeenDigest(rawBaseDigest, synSymSlice, List<CDataObject>.asSlice(&syn.localObjects))
+              }
+            } else {
+              ContentHash { high: 0, low: 0 }
+            }
+            bodyEmitFailed = run emitDirectSsaIntoFragmentsWithSeen(
               &syn.function,
               synSymSlice,
               b"",
+              Bytes.asSlice(&synSeenBuf),
+              synBaseDig,
+              cfg.emitSeenTable,
               List<CDataObject>.asSlice(&syn.localObjects),
               isAarch64,
               isX86Linux,
@@ -5588,16 +6388,24 @@ effect fn emitUnitWhole(
             run singleX86.encode()
           }
           if isAarch64 {
+            let mut dec = run decodeA64(Bytes.asSlice(&encodedBody))
+            if cfg.emitSeenTable {
+              applyUnitDataDigestToA64Frag(&mut dec, unitDataDigest)
+            }
             run appendA64FragmentWithClosures(
               &mut a64Frag.*,
-              run decodeA64(Bytes.asSlice(&encodedBody)),
+              move dec,
               &mut localSymbols.*,
               &mut seenTuThunks,
             )
           } else {
+            let mut dec = run decodeX86(Bytes.asSlice(&encodedBody))
+            if cfg.emitSeenTable {
+              applyUnitDataDigestToX86Frag(&mut dec, unitDataDigest)
+            }
             run appendX86FragmentWithClosures(
               &mut x86Frag.*,
-              run decodeX86(Bytes.asSlice(&encodedBody)),
+              move dec,
               &mut localSymbols.*,
               &mut seenTuThunks,
             )
@@ -5630,6 +6438,8 @@ effect fn emitUnitWhole(
             localPlaces: List<i32>.make(),
             reconcileFacts: move facts,
             templateDigest: ContentHash { high: 0, low: 0 },
+            seenDigest: fnBaseDigest,
+            hasSeenDigest: cfg.emitSeenTable,
           }
           drop run bodyCache.recordCompiled(key, move reads, move tmpl)
         }
