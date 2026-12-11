@@ -1,0 +1,635 @@
+// Low-level OS threads, guarded stacks, fiber context switching, futex, clocks, poll/epoll,
+// and fiber TLS ambient/error-trace context save/restore (`std.os.thread`).
+import std.os.mem as os_mem
+import std.os.fs as os_fs
+import std.mem.layout { AllocError }
+
+pub typedef u64 OsThread;
+
+pub const PROT_NONE: i32 = 0;
+pub const PROT_READ: i32 = 1;
+pub const PROT_WRITE: i32 = 2;
+
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
+static if (Target.os == TargetOs.Linux) {
+  pub const EAGAIN: i32 = 11;
+  pub const EWOULDBLOCK: i32 = 11;
+  pub const EINTR: i32 = 4;
+  pub const ETIMEDOUT: i32 = 110;
+  pub const O_NONBLOCK: i32 = 0x800;
+  pub const O_CLOEXEC: i32 = 0x80000;
+  pub const SC_NPROCESSORS_ONLN: i32 = 84;
+  pub const CLOCK_MONOTONIC: i32 = 1;
+
+  pub const EPOLL_CLOEXEC: i32 = 0x80000;
+  pub const EPOLL_CTL_ADD: i32 = 1;
+  pub const EPOLL_CTL_DEL: i32 = 2;
+  pub const EPOLL_CTL_MOD: i32 = 3;
+  pub const EPOLLIN: u32 = 0x00000001;
+  pub const EPOLLOUT: u32 = 0x00000004;
+  pub const EPOLLERR: u32 = 0x00000008;
+  pub const EPOLLHUP: u32 = 0x00000010;
+  pub const EPOLLRDHUP: u32 = 0x00002000;
+  pub const EPOLLONESHOT: u32 = 0x40000000;
+  pub const EPOLLET: u32 = 0x80000000;
+
+  pub const EFD_NONBLOCK: i32 = 0x800;
+  pub const EFD_CLOEXEC: i32 = 0x80000;
+
+  pub const FUTEX_WAIT_PRIVATE: usize = 128;
+  pub const FUTEX_WAKE_PRIVATE: usize = 129;
+
+  static if (Target.arch == TargetArch.Aarch64) {
+    pub const SYS_FUTEX: i64 = 98;
+    pub const EPOLL_EVENT_SIZE: usize = 16;
+    const EPOLL_DATA_OFFSET: usize = 8;
+  } else {
+    pub const SYS_FUTEX: i64 = 202;
+    // Linux x86_64 `struct epoll_event` is packed (12 bytes: `events: u32` @+0, `data: u64` @+4).
+    pub const EPOLL_EVENT_SIZE: usize = 12;
+    const EPOLL_DATA_OFFSET: usize = 4;
+  }
+} else static if (Target.os == TargetOs.Darwin) {
+  pub const EAGAIN: i32 = 35;
+  pub const EWOULDBLOCK: i32 = 35;
+  pub const EINTR: i32 = 4;
+  pub const ETIMEDOUT: i32 = 60;
+  pub const O_NONBLOCK: i32 = 0x0004;
+  pub const O_CLOEXEC: i32 = 0x1000000;
+  pub const SC_NPROCESSORS_ONLN: i32 = 58;
+  pub const CLOCK_MONOTONIC: i32 = 6;
+  const CLOCK_REALTIME: i32 = 0;
+
+  pub const EPOLL_EVENT_SIZE: usize = 16;
+  const EPOLL_DATA_OFFSET: usize = 8;
+} else {
+  compileError("std.os.thread: unsupported target OS");
+}
+
+pub struct Timespec {
+  pub tvSec: i64,
+  pub tvNsec: i64,
+};
+
+pub struct PollFd {
+  pub fd: i32,
+  pub events: i16,
+  pub revents: i16,
+};
+
+// Raw packed/aligned epoll event buffer matching the target kernel ABI without struct padding.
+pub struct EpollEventBuf {
+  pub raw: [EPOLL_EVENT_SIZE]u8,
+};
+
+pub fn epollEventSet(ev: &mut EpollEventBuf, events: u32, data: u64) {
+  unsafe {
+    _ := __builtin_memset((*void)&mut ev.raw[0], 0, EPOLL_EVENT_SIZE);
+    _ := __builtin_memcpy((*void)&mut ev.raw[0], (*const void)&events, sizeof(u32));
+    _ := __builtin_memcpy((*void)&mut ev.raw[EPOLL_DATA_OFFSET], (*const void)&data, sizeof(u64));
+  }
+}
+
+pub fn epollEventMake(events: u32, data: u64) -> EpollEventBuf {
+  ev: EpollEventBuf = { .raw = {} };
+  epollEventSet(&mut ev, events, data);
+  return ev;
+}
+
+pub fn epollEventEvents(ev: &EpollEventBuf) -> u32 {
+  v: u32 = 0;
+  unsafe {
+    _ := __builtin_memcpy((*void)&mut v, (*const void)&ev.raw[0], sizeof(u32));
+  }
+  return v;
+}
+
+pub fn epollEventData(ev: &EpollEventBuf) -> u64 {
+  v: u64 = 0;
+  unsafe {
+    _ := __builtin_memcpy((*void)&mut v, (*const void)&ev.raw[EPOLL_DATA_OFFSET], sizeof(u64));
+  }
+  return v;
+}
+
+pub struct GuardedStack {
+  pub base: *u8,
+  pub usableBase: *u8,
+  pub stackTop: *u8,
+  pub totalBytes: usize,
+  pub usableBytes: usize,
+};
+
+static if (Target.arch == TargetArch.Aarch64) {
+  // AAPCS64 callee-saved register context (176 bytes; never touches Darwin `x18`).
+  pub struct FiberContext {
+    pub x19: u64,
+    pub x20: u64,
+    pub x21: u64,
+    pub x22: u64,
+    pub x23: u64,
+    pub x24: u64,
+    pub x25: u64,
+    pub x26: u64,
+    pub x27: u64,
+    pub x28: u64,
+    pub fp: u64,
+    pub lr: u64,
+    pub sp: u64,
+    pub fpcr: u64,
+    pub d8: u64,
+    pub d9: u64,
+    pub d10: u64,
+    pub d11: u64,
+    pub d12: u64,
+    pub d13: u64,
+    pub d14: u64,
+    pub d15: u64,
+  };
+} else {
+  // System V AMD64 callee-saved register context (64 bytes, 1 cache line).
+  pub struct FiberContext {
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub mxcsr: u32,
+    pub fcw: u16,
+    pub _pad: u16,
+  };
+}
+
+// Intrusive stack frame linked onto `__vel_ambient_ctx` by suspendible `Effect.provide` (40 bytes).
+pub struct AmbientFrame {
+  pub prev: *void,
+  pub next: *void,
+  pub swapFn: *fn(*void),
+  pub otherData: *void,
+  pub otherVtable: *void,
+};
+
+// Exported per-OS-thread TLS list header for active suspendible ambient overrides (16 bytes).
+pub struct AmbientCtx {
+  pub head: *void,
+  pub tail: *void,
+};
+
+// Per-fiber snapshot of active ambient overrides and error trace across context switches.
+pub struct SavedTlsState {
+  pub ambHead: *void,
+  pub ambTail: *void,
+  pub hasErrTrace: bool,
+  pub errTrace: [264]u8,
+};
+
+pub fn savedTlsStateInit() -> SavedTlsState {
+  st: SavedTlsState = {
+    .ambHead = nullptr,
+    .ambTail = nullptr,
+    .hasErrTrace = false,
+    .errTrace = {},
+  };
+  return st;
+}
+
+// Compiler-defined TLS globals (always emitted in the entry `main` unit) and fiber stubs.
+extern _Thread_local __vel_ambient_ctx: AmbientCtx;
+extern _Thread_local __vel_error_trace: [264]u8;
+
+pub extern fn __vel_fiber_switch(from: *FiberContext, to: *FiberContext);
+extern fn __vel_fiber_trampoline();
+
+// POSIX thread, memory protection, poll, sleep, and descriptor externs.
+pub extern fn pthread_create(thread: *OsThread, attr: *const void, startRoutine: *fn(*void) -> *void, arg: *void) -> i32;
+pub extern fn pthread_join(thread: OsThread, retval: **void) -> i32;
+pub extern fn pthread_detach(thread: OsThread) -> i32;
+pub extern fn pthread_self() -> OsThread;
+pub extern fn sched_yield() -> i32;
+pub extern fn sysconf(name: i32) -> i64;
+pub extern fn nanosleep(req: *const Timespec, rem: *Timespec) -> i32;
+pub extern fn mprotect(addr: *void, len: usize, prot: i32) -> i32;
+pub extern fn abort();
+pub extern fn poll(fds: *PollFd, nfds: u64, timeoutMs: i32) -> i32;
+pub extern fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+pub extern fn pipe(fds: *i32) -> i32;
+
+static if (Target.os == TargetOs.Linux) {
+  pub extern fn epoll_create1(flags: i32) -> i32;
+  pub extern fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *EpollEventBuf) -> i32;
+  pub extern fn epoll_wait(epfd: i32, events: *EpollEventBuf, maxevents: i32, timeoutMs: i32) -> i32;
+  pub extern fn eventfd(initval: u32, flags: i32) -> i32;
+  pub extern fn pipe2(fds: *i32, flags: i32) -> i32;
+  pub extern fn syscall(n: i64, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i64;
+} else static if (Target.os == TargetOs.Darwin) {
+  extern fn pthread_mutex_lock(m: *void) -> i32;
+  extern fn pthread_mutex_unlock(m: *void) -> i32;
+  extern fn pthread_cond_wait(c: *void, m: *void) -> i32;
+  extern fn pthread_cond_timedwait(c: *void, m: *void, abstime: *const Timespec) -> i32;
+  extern fn pthread_cond_broadcast(c: *void) -> i32;
+
+  struct DarwinPthreadMutex {
+    sig: i64,
+    opaque: [56]u8,
+  };
+
+  struct DarwinPthreadCond {
+    sig: i64,
+    opaque: [40]u8,
+  };
+
+  struct DarwinFutexBucket {
+    mtx: DarwinPthreadMutex,
+    cond: DarwinPthreadCond,
+  };
+
+  static darwinFutexBuckets: [16]DarwinFutexBucket = {
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+    {
+      .mtx = { .sig = (i64)0x32AAABA7, .opaque = {} }, .cond = { .sig = (i64)0x3CB0B1BB, .opaque = {} }
+    },
+  };
+
+  pub unsafe fn pipe2(fds: *i32, flags: i32) -> i32 {
+    if (pipe(fds) != 0) {
+      return -1;
+    }
+    i: usize = 0;
+    while (i < 2) {
+      fd := *(fds + i);
+      if ((flags & O_CLOEXEC) != 0) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+          _ := os_fs.close(*(fds));
+          _ := os_fs.close(*(fds + 1));
+          return -1;
+        }
+      }
+      if ((flags & O_NONBLOCK) != 0) {
+        fl := fcntl(fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+          _ := os_fs.close(*(fds));
+          _ := os_fs.close(*(fds + 1));
+          return -1;
+        }
+      }
+      i += 1;
+    }
+    return 0;
+  }
+}
+
+fn roundUpPage(n: usize) -> usize {
+  ps := os_mem.PAGE_SIZE;
+  if (n == 0) return ps;
+  rem := n % ps;
+  if (rem == 0) return n;
+  aligned := n + (ps - rem);
+  if (aligned < n) return 0;
+  return aligned;
+}
+
+pub unsafe fn allocGuardedStack(usableBytes: usize) -> Result<GuardedStack, AllocError> {
+  reqUsable := (usableBytes == 0) ? (usize)65536 : usableBytes;
+  usable := roundUpPage(reqUsable);
+  if (usable == 0) {
+    return Result<GuardedStack, AllocError>.Err(AllocError.Overflow);
+  }
+  guard := os_mem.PAGE_SIZE;
+  total := guard + usable;
+  if (total < usable) {
+    return Result<GuardedStack, AllocError>.Err(AllocError.Overflow);
+  }
+  raw := os_mem.mapAnonymous(total);
+  if (raw == nullptr) {
+    return Result<GuardedStack, AllocError>.Err(AllocError.OutOfMemory);
+  }
+  if (mprotect(raw, guard, PROT_NONE) != 0) {
+    _ := os_mem.unmap(raw, total);
+    return Result<GuardedStack, AllocError>.Err(AllocError.OutOfMemory);
+  }
+  baseAddr := (usize)raw;
+  s: GuardedStack = {
+    .base = (*u8)baseAddr,
+    .usableBase = (*u8)(baseAddr + guard),
+    .stackTop = (*u8)(baseAddr + total),
+    .totalBytes = total,
+    .usableBytes = usable,
+  };
+  return Result<GuardedStack, AllocError>.Ok(s);
+}
+
+pub unsafe fn freeGuardedStack(s: GuardedStack) {
+  if (s.base != nullptr && s.totalBytes > 0) {
+    _ := os_mem.unmap((*void)s.base, s.totalBytes);
+  }
+}
+
+pub unsafe fn contextInit(ctx: &mut FiberContext, stack: GuardedStack, entry: *fn(*void), arg: *void) {
+  _ := __builtin_memset((*void)ctx, 0, sizeof(FiberContext));
+  top := (usize)stack.stackTop & ~(usize)15;
+  trampAddr := (usize)__vel_fiber_trampoline;
+  static if (Target.arch == TargetArch.Aarch64) {
+    ctx.sp = (u64)top;
+    ctx.fp = 0;
+    ctx.lr = (u64)trampAddr;
+    ctx.x19 = (u64)(usize)entry;
+    ctx.x20 = (u64)(usize)arg;
+    ctx.fpcr = 0;
+  } else {
+    slot := top - 8;
+    *((*u64)slot) = (u64)trampAddr;
+    ctx.rsp = (u64)slot;
+    ctx.rbp = 0;
+    ctx.r12 = (u64)(usize)entry;
+    ctx.r13 = (u64)(usize)arg;
+    ctx.mxcsr = (u32)0x1F80;
+    ctx.fcw = (u16)0x037F;
+    ctx._pad = 0;
+  }
+}
+
+// Saves and clears active suspendible ambient overrides and error trace on the current OS thread.
+// Marked `noinline` to prevent LLVM from hoisting/CSEing TLS addresses across `__vel_fiber_switch`.
+[[gnu::noinline]]pub unsafe fn tlsAmbientSaveAndClear(out: *SavedTlsState) {
+  if (out == nullptr) return;
+  tail := __vel_ambient_ctx.tail;
+  if (tail != nullptr) {
+    head := __vel_ambient_ctx.head;
+    cur := tail;
+    while (cur != nullptr) {
+      fr := (*AmbientFrame)cur;
+      prv := fr->prev;
+      swap := fr->swapFn;
+      if (swap != nullptr) {
+        swap(cur);
+      }
+      cur = prv;
+    }
+    out->ambHead = head;
+    out->ambTail = tail;
+    __vel_ambient_ctx.head = nullptr;
+    __vel_ambient_ctx.tail = nullptr;
+  } else {
+    out->ambHead = nullptr;
+    out->ambTail = nullptr;
+  }
+
+  errLen: u32 = 0;
+  _ := __builtin_memcpy((*void)&mut errLen, (*const void)&__vel_error_trace[0], sizeof(u32));
+  if (errLen != 0) {
+    out->hasErrTrace = true;
+    _ := __builtin_memcpy((*void)&mut out->errTrace[0], (*const void)&__vel_error_trace[0], 264);
+    zeroLen: u32 = 0;
+    _ := __builtin_memcpy((*void)&mut __vel_error_trace[0], (*const void)&zeroLen, sizeof(u32));
+  } else {
+    out->hasErrTrace = false;
+  }
+}
+
+// Restores previously saved suspendible ambient overrides and error trace onto the current OS thread.
+// Marked `noinline` to prevent LLVM from hoisting/CSEing TLS addresses across `__vel_fiber_switch`.
+[[gnu::noinline]]pub unsafe fn tlsAmbientRestore(saved: *SavedTlsState) {
+  if (saved == nullptr) return;
+  head := saved->ambHead;
+  if (head != nullptr) {
+    cur := head;
+    while (cur != nullptr) {
+      fr := (*AmbientFrame)cur;
+      nxt := fr->next;
+      swap := fr->swapFn;
+      if (swap != nullptr) {
+        swap(cur);
+      }
+      cur = nxt;
+    }
+    __vel_ambient_ctx.head = head;
+    __vel_ambient_ctx.tail = saved->ambTail;
+  } else {
+    __vel_ambient_ctx.head = nullptr;
+    __vel_ambient_ctx.tail = nullptr;
+  }
+
+  if (saved->hasErrTrace) {
+    _ := __builtin_memcpy((*void)&mut __vel_error_trace[0], (*const void)&saved->errTrace[0], 264);
+  } else {
+    zeroLen: u32 = 0;
+    _ := __builtin_memcpy((*void)&mut __vel_error_trace[0], (*const void)&zeroLen, sizeof(u32));
+  }
+}
+
+// Migration-safe fiber switch: saves/clears caller's TLS ambient + error trace state before
+// switching stacks, and restores caller's saved TLS state once resumed (even on another OS thread).
+pub unsafe fn fiberSwitch(
+  fromCtx: *FiberContext,
+  fromTls: *SavedTlsState,
+  toCtx: *FiberContext,
+  toTls: *SavedTlsState,
+) {
+  _ := toTls;
+  if (fromTls != nullptr) {
+    tlsAmbientSaveAndClear(fromTls);
+  }
+  __vel_fiber_switch(fromCtx, toCtx);
+  if (fromTls != nullptr) {
+    tlsAmbientRestore(fromTls);
+  }
+}
+
+// Waits while `*addr == expected` (infinite if `timeoutNs < 0`, else relative nanoseconds).
+// Returns `0` on wake, `-EAGAIN` if value changed, `-ETIMEDOUT` on timeout, or `-EINTR`.
+pub unsafe fn futexWait(addr: *const u32, expected: u32, timeoutNs: i64) -> i32 {
+  static if (Target.os == TargetOs.Linux) {
+    ts: Timespec = { .tvSec = 0, .tvNsec = 0 };
+    tsPtr: usize = 0;
+    if (timeoutNs >= 0) {
+      ts.tvSec = timeoutNs / 1000000000;
+      ts.tvNsec = timeoutNs % 1000000000;
+      tsPtr = (usize)((*Timespec)&mut ts);
+    }
+    rc := syscall(SYS_FUTEX, (usize)addr, FUTEX_WAIT_PRIVATE, (usize)expected, tsPtr, 0);
+    if (rc == 0) {
+      return 0;
+    }
+    return -os_fs.errno();
+  } else {
+    idx := (((usize)addr >> 2) * (usize)2654435761) & (usize)15;
+    b := (*DarwinFutexBucket)&mut darwinFutexBuckets[idx];
+    _ := pthread_mutex_lock((*void)&mut b->mtx);
+    cur := __atomic_load_n((*u32)addr, 0);
+    if (cur != expected) {
+      _ := pthread_mutex_unlock((*void)&mut b->mtx);
+      return -EAGAIN;
+    }
+    res: i32 = 0;
+    if (timeoutNs < 0) {
+      rc := pthread_cond_wait((*void)&mut b->cond, (*void)&mut b->mtx);
+      if (rc != 0) res = -rc;
+    } else {
+      ts: Timespec = { .tvSec = 0, .tvNsec = 0 };
+      _ := os_fs.clock_gettime(CLOCK_REALTIME, (*void)&mut ts);
+      totalNs := ts.tvNsec + (timeoutNs % 1000000000);
+      ts.tvSec = ts.tvSec + (timeoutNs / 1000000000) + (totalNs / 1000000000);
+      ts.tvNsec = totalNs % 1000000000;
+      rc := pthread_cond_timedwait((*void)&mut b->cond, (*void)&mut b->mtx, (*const Timespec)&ts);
+      if (rc == ETIMEDOUT) {
+        res = -ETIMEDOUT;
+      } else if (rc != 0) {
+        res = -rc;
+      }
+    }
+    _ := pthread_mutex_unlock((*void)&mut b->mtx);
+    return res;
+  }
+}
+
+pub unsafe fn futexWakeOne(addr: *const u32) -> i32 {
+  static if (Target.os == TargetOs.Linux) {
+    return (i32)syscall(SYS_FUTEX, (usize)addr, FUTEX_WAKE_PRIVATE, 1, 0, 0);
+  } else {
+    idx := (((usize)addr >> 2) * (usize)2654435761) & (usize)15;
+    b := (*DarwinFutexBucket)&mut darwinFutexBuckets[idx];
+    _ := pthread_mutex_lock((*void)&mut b->mtx);
+    _ := pthread_cond_broadcast((*void)&mut b->cond);
+    _ := pthread_mutex_unlock((*void)&mut b->mtx);
+    return 1;
+  }
+}
+
+pub unsafe fn futexWakeAll(addr: *const u32) -> i32 {
+  static if (Target.os == TargetOs.Linux) {
+    return (i32)syscall(SYS_FUTEX, (usize)addr, FUTEX_WAKE_PRIVATE, (usize)0x7FFFFFFF, 0, 0);
+  } else {
+    idx := (((usize)addr >> 2) * (usize)2654435761) & (usize)15;
+    b := (*DarwinFutexBucket)&mut darwinFutexBuckets[idx];
+    _ := pthread_mutex_lock((*void)&mut b->mtx);
+    _ := pthread_cond_broadcast((*void)&mut b->cond);
+    _ := pthread_mutex_unlock((*void)&mut b->mtx);
+    return 1;
+  }
+}
+
+pub fn availableCpus() -> usize {
+  n := unsafe { sysconf(SC_NPROCESSORS_ONLN) };
+  if (n <= 0) {
+    return 1;
+  }
+  return (usize)n;
+}
+
+pub fn sleepNs(ns: u64) {
+  if (ns == 0) return;
+  req: Timespec = {
+    .tvSec = (i64)(ns / (u64)1000000000ULL),
+    .tvNsec = (i64)(ns % (u64)1000000000ULL),
+  };
+  rem: Timespec = { .tvSec = 0, .tvNsec = 0 };
+  unsafe {
+    while (nanosleep((*const Timespec)&req, (*Timespec)&mut rem) != 0) {
+      if (os_fs.errno() != EINTR) {
+        break;
+      }
+      req = rem;
+    }
+  }
+}
+
+pub fn sleepMs(ms: u64) {
+  if (ms == 0) return;
+  req: Timespec = {
+    .tvSec = (i64)(ms / (u64)1000ULL),
+    .tvNsec = (i64)((ms % (u64)1000ULL) * (u64)1000000ULL),
+  };
+  rem: Timespec = { .tvSec = 0, .tvNsec = 0 };
+  unsafe {
+    while (nanosleep((*const Timespec)&req, (*Timespec)&mut rem) != 0) {
+      if (os_fs.errno() != EINTR) {
+        break;
+      }
+      req = rem;
+    }
+  }
+}
+
+pub fn yieldThread() {
+  _ := unsafe { sched_yield() };
+}
+
+pub fn monotonicNowNs() -> u64 {
+  return os_fs.monotonicNowNs();
+}
+
+pub fn monotonicNowMs() -> u64 {
+  return os_fs.monotonicNowNs() / (u64)1000000ULL;
+}
+
+pub unsafe fn setNonBlocking(fd: i32) -> bool {
+  flags := fcntl(fd, F_GETFL, 0);
+  if (flags < 0) {
+    return false;
+  }
+  return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+pub unsafe fn lastErrno() -> i32 {
+  return os_fs.errno();
+}
+
+pub fn currentThreadId() -> OsThread {
+  return unsafe { pthread_self() };
+}

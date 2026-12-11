@@ -114,9 +114,10 @@ import lang.Generics {
   TemplateAliasMember,
   TemplateEnvBinding,
 }
-import lang.Interfaces { InterfaceRecord, InterfaceRegistry }
+import lang.Interfaces { ImplRecord, InterfaceRecord, InterfaceRegistry }
 import lang.LowerData as LD { CDataObject }
 import lang.Effects as Effects
+import lang.FiberRt as FiberRt
 import lang.LowerSsa as LS
 import c.MacroTable as MT { ChunkPool, PpToken, TokenChunk }
 import lang.ModuleGraph { ImportItem, ModuleImportEdge }
@@ -162,6 +163,7 @@ import lang.Type { EnumVariantSpec, FieldSpec, TagKind, TypeArena, TypeId, TypeK
 import lang.TypedTree {
   EffectCombData,
   EffectFnSpec,
+  EffectRunData,
   EffectThunkKind,
   EffectThunkRecord,
   ExprKind,
@@ -169,6 +171,7 @@ import lang.TypedTree {
   FunctionBodyRecord,
   FunctionEffectMeta,
   HeapClosureAllocRecord,
+  HeapEffectAllocRecord,
   LOCAL_MODULE,
   LambdaCapture,
   LambdaParam,
@@ -1210,6 +1213,7 @@ effect fn copyEffectMeta(m: &FunctionEffectMeta) -> FunctionEffectMeta
   ? &mut Allocator {
   return FunctionEffectMeta {
     isEffectFn: m.isEffectFn,
+    isSuspendible: m.isSuspendible,
     retTy: m.retTy,
     errTy: m.errTy,
     wireRetTy: m.wireRetTy,
@@ -1241,13 +1245,37 @@ effect fn errorTraceDataObject() -> CDataObject
   }
 }
 
-/// Physical `Result<T|u8, E>` return type of the fallible `effect fn` whose body is `declId`, else
-/// `TypeId.invalid()` (`S10`): `return`/fallthrough values of such a body are wrapped into `Ok(..)`.
+/// The defined, zero-filled, exported thread-local `__vel_ambient_ctx` object (`{ head: *void, tail: *void }`,
+/// `Effects.AMBIENT_CTX_SIZE` = 16 bytes) used by suspendible `Effect.provide` and fiber switching.
+effect fn ambientCtxDataObject() -> CDataObject
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let size = u32.toU64(Effects.AMBIENT_CTX_SIZE)
+  return CDataObject {
+    data: DataObject {
+      symbol: run Bytes.copy(Effects.AMBIENT_CTX_SYMBOL),
+      alignment: 8,
+      image: run Bytes.zeroed(u64.toUsize(size)),
+      pointers: List<DataPointer>.make(),
+      framed: false,
+      local: true,
+      readonly: false,
+      exported: true,
+    },
+    isZeroFill: true,
+    isInternalLinkage: false,
+    size: size,
+  }
+}
+
+/// Physical wire return type (`Result<T|u8, E>` or 3-way `__vel_exit_wire__`) of the fallible or
+/// suspendible `effect fn` whose body is `declId`, else `TypeId.invalid()` (`S10`): `return`/fallthrough
+/// values of such a body are wrapped into `Ok(..)` (`tag == 0`).
 fn bodyEffectWireTy(typed: &TypedUnit, declId: u32) -> TypeId {
   match typed.findEffectFn(declId) {
     Option<u32>.Some { value: ei } => {
       let spec = typed.getEffectFn(ei)
-      if spec.meta.isEffectFn && spec.meta.errTy.isValid() {
+      if spec.meta.isEffectFn && (spec.meta.errTy.isValid() || spec.meta.isSuspendible) {
         return spec.meta.wireRetTy
       }
       return TypeId.invalid()
@@ -1470,6 +1498,11 @@ effect fn collectBodyReads(
       let fd = tb.typed.getEffectFail(ex.lhs)
       let tys: [TypeId; 3] = [fd.errTy, fd.wireRetTy, fd.retTagTy]
       run recordEffectTypeReads(&mut reads, &mut visitedTags, &tys, types, scope, ifaces, idents)
+    } else if ex.kind == ExprKind.EffectInterrupt {
+      if ex.extra != u32.MAX {
+        let wt = TypeId { index: ex.extra }
+        run recordTagReadsFromType(&mut reads, &mut visitedTags, wt, types, scope, ifaces, idents, 0)
+      }
     } else if ex.kind == ExprKind.EffectComb {
       let cb = tb.typed.getEffectComb(ex.lhs)
       let tys: [TypeId; 6] = [cb.srcEffectTy, cb.dstEffectTy, cb.argTy, cb.svcTy, cb.envTy, cb.resultTy]
@@ -3927,12 +3960,16 @@ effect fn compileParsedUnit(
     }
     if definesMain {
       let traceObj = run errorTraceDataObject()
+      let ambCtxObj = run ambientCtxDataObject()
       if isLlvm {
         run List<DataObject>.append(&mut opt.llvmObjects, run copyDataObject(&traceObj.data))
+        run List<DataObject>.append(&mut opt.llvmObjects, run copyDataObject(&ambCtxObj.data))
       } else if isAarch64 {
         run List<A64Object>.append(&mut a64Frag.objects, run LD.toAArch64Object(&traceObj))
+        run List<A64Object>.append(&mut a64Frag.objects, run LD.toAArch64Object(&ambCtxObj))
       } else if isX86Linux {
         run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&traceObj))
+        run List<X86DataObject>.append(&mut x86Frag.objects, run LD.toX86Object(&ambCtxObj))
       }
     }
   }
@@ -5075,6 +5112,82 @@ effect fn emitUnitWhole(
       }
       ii2 = ii2 + usize.ONE
     }
+    // Synthetic bodies (`__vel_lambda__*`, `__vel_eff_thunk__*`, `__vel_eff_comb__*`, `__vel_drop__*`,
+    // `dropEnv` thunks) are lowered after `SsaInline.inlineModule`. Any internal candidate that can be
+    // called from a synthetic body has call sites invisible to `SsaInline`'s IPCP pass, so mark it
+    // `addressTaken = true` to prevent unsound constant-argument specialization.
+    let mut synCalledDeclIds = List<u32>.make()
+    let mut sbi = usize.ZERO
+    while sbi < bodies.length {
+      let tb = &bodies[sbi]
+      let hasSyn = List<LambdaRecord>.length(&tb.typed.lambdas) > usize.ZERO
+        || List<EffectThunkRecord>.length(&tb.typed.effectThunks) > usize.ZERO
+        || List<EffectCombData>.length(&tb.typed.effectCombs) > usize.ZERO
+        || List<FnThunkRecord>.length(&tb.typed.fnThunks) > usize.ZERO
+        || List<HeapEffectAllocRecord>.length(&tb.typed.heapEffectAllocs) > usize.ZERO
+        || List<HeapClosureAllocRecord>.length(&tb.typed.heapClosureAllocs) > usize.ZERO
+      if hasSyn {
+        let exs = List<TypedExpr>.asSlice(&tb.typed.exprs)
+        let mut ei = usize.ZERO
+        while ei < exs.length {
+          if exs[ei].kind == ExprKind.DeclRef
+            && exs[ei].declKind == DeclKind.Function
+            && exs[ei].declId != NO_DECL {
+            run List<u32>.append(&mut synCalledDeclIds, exs[ei].declId)
+          }
+          ei = ei + usize.ONE
+        }
+        let ers = List<EffectRunData>.asSlice(&tb.typed.effectRuns)
+        let mut eri = usize.ZERO
+        while eri < ers.length {
+          if ers[eri].isDirectCall && ers[eri].calleeDeclId != NO_DECL {
+            run List<u32>.append(&mut synCalledDeclIds, ers[eri].calleeDeclId)
+          }
+          eri = eri + usize.ONE
+        }
+        let ths = List<EffectThunkRecord>.asSlice(&tb.typed.effectThunks)
+        let mut thi = usize.ZERO
+        while thi < ths.length {
+          if ths[thi].calleeDeclId != NO_DECL {
+            run List<u32>.append(&mut synCalledDeclIds, ths[thi].calleeDeclId)
+          }
+          thi = thi + usize.ONE
+        }
+        let fts = List<FnThunkRecord>.asSlice(&tb.typed.fnThunks)
+        let mut fti = usize.ZERO
+        while fti < fts.length {
+          if fts[fti].fnDeclId != NO_DECL {
+            run List<u32>.append(&mut synCalledDeclIds, fts[fti].fnDeclId)
+          }
+          fti = fti + usize.ONE
+        }
+      }
+      sbi = sbi + usize.ONE
+    }
+    let implsSl = List<ImplRecord>.asSlice(&declSess.interfaces.impls)
+    let mut imi = usize.ZERO
+    while imi < implsSl.length {
+      let mdids = List<u32>.asSlice(&implsSl[imi].methodDeclIds)
+      let mut mdi = usize.ZERO
+      while mdi < mdids.length {
+        if mdids[mdi] != NO_DECL {
+          run List<u32>.append(&mut synCalledDeclIds, mdids[mdi])
+        }
+        mdi = mdi + usize.ONE
+      }
+      imi = imi + usize.ONE
+    }
+    let synDeclSl = List<u32>.asSlice(&synCalledDeclIds)
+    if synDeclSl.length > usize.ZERO {
+      let mut ci2 = usize.ZERO
+      while ci2 < infoSlice.length {
+        let fDeclId = bodies[fnSpecs[infoSlice[ci2].specIndex].bodyIndex].declId
+        if containsU32(synDeclSl, fDeclId) {
+          candsMut[ci2].addressTaken = true
+        }
+        ci2 = ci2 + usize.ONE
+      }
+    }
     drop candsMut
   }
   let mut calleeBindings = List<CalleeSsaBinding>.make()
@@ -5675,6 +5788,7 @@ pub effect fn linkA64Executable(
   if a64FragNeedsInt128Helpers(&merged) {
     run AArch64Helpers.appendAll(&mut merged.functions)
   }
+  run FiberRt.maybeAppendA64FiberRt(&mut merged)
   let encoded = run merged.encode()
   let res = run Effect.result(MachOLink.link(Bytes.asSlice(&encoded)))
   return match move res {
@@ -5715,6 +5829,7 @@ pub effect fn linkA64HostedExecutable(
     run AArch64Helpers.appendAll(&mut merged.functions)
   }
   run appendA64ComplexDivHelpersIfNeeded(&mut merged)
+  run FiberRt.maybeAppendA64FiberRt(&mut merged)
   let encoded = run merged.encode()
   if sdkRoot.length == usize.ZERO && nativeInputs.length == usize.ZERO {
     let res = run Effect.result(MachOLink.link(Bytes.asSlice(&encoded)))
@@ -5844,6 +5959,7 @@ pub effect fn linkA64HostedExecutableIncremental(
     run AArch64Helpers.appendAll(&mut merged.functions)
   }
   run appendA64ComplexDivHelpersIfNeeded(&mut merged)
+  run FiberRt.maybeAppendA64FiberRt(&mut merged)
   let encoded = run merged.encode()
   let mut options = LinkOptions.executable()
   options.deploymentVersion = DARWIN_DEPLOY_VER
@@ -5939,6 +6055,7 @@ pub effect fn linkX86ElfExecutable(
     run appendX86Fragment(&mut merged, move dec)
     i = i + usize.ONE
   }
+  run FiberRt.maybeAppendX86FiberRt(&mut merged)
   let encoded = run merged.encode()
   let mut options = ElfLinkOptions.executable()
   run populateElfLinkOptions(&mut options, nativeInputs, includeStart)
@@ -5999,6 +6116,7 @@ pub effect fn linkX86ElfExecutableIncremental(
     run appendX86Fragment(&mut merged, move dec)
     i = i + usize.ONE
   }
+  run FiberRt.maybeAppendX86FiberRt(&mut merged)
   let encoded = run merged.encode()
   let mut options = ElfLinkOptions.executable()
   options.incremental = true

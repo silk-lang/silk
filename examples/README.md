@@ -126,4 +126,16 @@ cd examples/tasks_app
 ../../build/<target>/release/vel task greet --name Vel --repeat 2
 ```
 
+### 12. [`fibers_and_io/`](fibers_and_io/main.vel) (`workloads.vel`, `part_local.vel`, `part_parallel.vel`, `part_io_panic.vel`, `main.vel`) (`std.runtime`, `std.io`, `std.sync`, `std.panic`, `std.testing`)
+Multi-module showcase of Vel's unified Effect-style fibers, explicit `Io` services, and ambient `Panic`:
+- **Part 1 (`LocalScheduler`, `part_local.vel`):** deterministic beat-by-beat stepping (`step()`, `advanceMs()`, `advanceAndRun()`), virtual `TestClock`, `Deferred` / `Latch` / `Queue` / `Semaphore`, `Fiber.poll()`, `Fiber.interrupt()`, `Exit<T, E>` (`Success | Fail | Interrupted`), `Effect.catchAll` bypassing interruption, uninterruptible `Effect.onExit` / `Effect.ensuring` cleanup, and never-polled fiber interruption
+- **Part 2 (`WorkStealingScheduler`, `part_parallel.vel`):** running the same `? Runtime` workload (`workloads.vel`) across 4 OS worker threads, `forkLocal` OS-thread-pinned `!Send` work, `FiberScope` structured LIFO cancellation, and `Arc<Mutex<T>>`
+- **Part 3 (Explicit `Io` + Ambient `Panic`, `part_io_panic.vel`):** running the same `? Io` effect with zero-syscall `MockIo` (chunk limits + scripted error injection) and real non-blocking POSIX pipe `EventedIo` (both deterministic `pollOnce` on `LocalScheduler` + interruptible `readFdAsync` and background reactor thread on `WorkStealingScheduler`), plus `std.testing.expectPanic` / `expectPanicWithArena` overriding the ambient `Panic` service cleanly, verified leak-free with `--cfg allocChecks`
+
+```sh
+./build/<target>/release/vel --root examples/fibers_and_io --cache-dir /tmp/vel-fio-cache -O2 -o /tmp/vel-fio examples/fibers_and_io/main.vel && /tmp/vel-fio
+./build/<target>/release/vel --root examples/fibers_and_io --backend=llvm -O2 --cfg allocChecks -o /tmp/vel-fio-chk examples/fibers_and_io/main.vel && /tmp/vel-fio-chk
+```
+
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
+

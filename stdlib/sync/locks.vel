@@ -1,0 +1,641 @@
+// OS-level synchronization primitives: Mutex, RwLock, Condvar, Parker, and SyncAllocator (`std.sync.locks`).
+import std.os.thread as os_thread
+import std.sync.atomic { Ordering, fence, AtomicU32 }
+import std.mem.layout { AllocError, Layout }
+import std.mem.allocator { Allocator, AllocRef, SyncAllocRef }
+import std.mem.general { GeneralAllocator, makeGeneralAllocator, collectRemoteFrees, releaseUnused }
+
+const MUTEX_UNLOCKED: u32 = 0;
+const MUTEX_LOCKED: u32 = 1;
+const MUTEX_CONTENDED: u32 = 2;
+
+const RW_UNLOCKED: u32 = 0;
+const RW_WRITER: u32 = 0x80000000;
+const RW_MAX_READERS: u32 = 0x7FFFFFFF;
+
+const PARKER_EMPTY: u32 = 0;
+const PARKER_NOTIFIED: u32 = 1;
+const PARKER_PARKED: u32 = 2;
+
+// --- Non-generic futex lock cores (avoids duplicating lock loops across generic monomorphizations) ---
+pub owned struct RawMutex {
+  _state: AtomicU32,
+};
+
+unsafe impl Send for RawMutex {}
+unsafe impl Sync for RawMutex {}
+
+impl RawMutex {
+  pub fn new() -> Self {
+    m: RawMutex = { ._state = AtomicU32.new(MUTEX_UNLOCKED) };
+    return m;
+  }
+
+  pub fn lock(self: &Self) {
+    match self._state.compareExchange(MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed) {
+      .Ok(_) => { return; }
+      .Err(_) => {}
+    }
+
+    spins: u32 = 0;
+    while (spins < 40) {
+      st := self._state.load(Ordering.Relaxed);
+      if (st == MUTEX_UNLOCKED) {
+        match self._state.compareExchangeWeak(MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed) {
+          .Ok(_) => { return; }
+          .Err(_) => {}
+        }
+      } else if (st == MUTEX_CONTENDED) {
+        break;
+      }
+      spins = spins + 1;
+    }
+
+    while (self._state.swap(MUTEX_CONTENDED, Ordering.Acquire) != MUTEX_UNLOCKED) {
+      unsafe {
+        _ := os_thread.futexWait((*const u32)self._state.asPtr(), MUTEX_CONTENDED, -1);
+      }
+    }
+  }
+
+  pub fn tryLock(self: &Self) -> bool {
+    return match self._state.compareExchange(MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed) {
+      .Ok(_) => true,
+      .Err(_) => false,
+    };
+  }
+
+  pub unsafe fn unlock(self: &Self) {
+    if (self._state.swap(MUTEX_UNLOCKED, Ordering.Release) == MUTEX_CONTENDED) {
+      _ := os_thread.futexWakeOne((*const u32)self._state.asPtr());
+    }
+  }
+
+  pub fn isLocked(self: &Self) -> bool {
+    return self._state.load(Ordering.Relaxed) != MUTEX_UNLOCKED;
+  }
+}
+
+pub owned struct RawRwLock {
+  _state: AtomicU32,
+  _waitingWriters: AtomicU32,
+  _writerWake: AtomicU32,
+  _readerWake: AtomicU32,
+};
+
+unsafe impl Send for RawRwLock {}
+unsafe impl Sync for RawRwLock {}
+
+impl RawRwLock {
+  pub fn new() -> Self {
+    rw: RawRwLock = {
+      ._state = AtomicU32.new(RW_UNLOCKED),
+      ._waitingWriters = AtomicU32.new(0),
+      ._writerWake = AtomicU32.new(0),
+      ._readerWake = AtomicU32.new(0),
+    };
+    return rw;
+  }
+
+  pub fn readLock(self: &Self) {
+    if (self._waitingWriters.load(Ordering.Relaxed) == 0) {
+      s := self._state.load(Ordering.Relaxed);
+      if (s < RW_MAX_READERS) {
+        match self._state.compareExchange(s, s + 1, Ordering.Acquire, Ordering.Relaxed) {
+          .Ok(_) => { return; }
+          .Err(_) => {}
+        }
+      }
+    }
+
+    while (true) {
+      seq := self._readerWake.load(Ordering.SeqCst);
+      ww := self._waitingWriters.load(Ordering.SeqCst);
+      s := self._state.load(Ordering.SeqCst);
+      if (ww == 0 && s < RW_MAX_READERS) {
+        match self._state.compareExchangeWeak(s, s + 1, Ordering.Acquire, Ordering.Relaxed) {
+          .Ok(_) => { return; }
+          .Err(_) => { continue; }
+        }
+      }
+      unsafe {
+        _ := os_thread.futexWait((*const u32)self._readerWake.asPtr(), seq, -1);
+      }
+    }
+  }
+
+  pub fn tryReadLock(self: &Self) -> bool {
+    if (self._waitingWriters.load(Ordering.Acquire) != 0) {
+      return false;
+    }
+    while (true) {
+      s := self._state.load(Ordering.Relaxed);
+      if (s >= RW_MAX_READERS) {
+        return false;
+      }
+      match self._state.compareExchangeWeak(s, s + 1, Ordering.Acquire, Ordering.Relaxed) {
+        .Ok(_) => { return true; }
+        .Err(_) => {}
+      }
+    }
+    return false;
+  }
+
+  pub unsafe fn readUnlock(self: &Self) {
+    prev := self._state.fetchSub(1, Ordering.Release);
+    if (prev == 1) {
+      fence(Ordering.SeqCst);
+      if (self._waitingWriters.load(Ordering.SeqCst) > 0) {
+        _ := self._writerWake.fetchAdd(1, Ordering.SeqCst);
+        _ := os_thread.futexWakeOne((*const u32)self._writerWake.asPtr());
+      }
+    }
+  }
+
+  pub fn writeLock(self: &Self) {
+    match self._state.compareExchange(RW_UNLOCKED, RW_WRITER, Ordering.Acquire, Ordering.Relaxed) {
+      .Ok(_) => { return; }
+      .Err(_) => {}
+    }
+
+    _ := self._waitingWriters.fetchAdd(1, Ordering.SeqCst);
+    while (true) {
+      seq := self._writerWake.load(Ordering.SeqCst);
+      match self._state.compareExchange(RW_UNLOCKED, RW_WRITER, Ordering.SeqCst, Ordering.SeqCst) {
+        .Ok(_) => {
+          _ := self._waitingWriters.fetchSub(1, Ordering.SeqCst);
+          return;
+        }
+        .Err(_) => {}
+      }
+      unsafe {
+        _ := os_thread.futexWait((*const u32)self._writerWake.asPtr(), seq, -1);
+      }
+    }
+  }
+
+  pub fn tryWriteLock(self: &Self) -> bool {
+    return match self._state.compareExchange(RW_UNLOCKED, RW_WRITER, Ordering.Acquire, Ordering.Relaxed) {
+      .Ok(_) => true,
+      .Err(_) => false,
+    };
+  }
+
+  pub unsafe fn writeUnlock(self: &Self) {
+    self._state.store(RW_UNLOCKED, Ordering.Release);
+    fence(Ordering.SeqCst);
+    if (self._waitingWriters.load(Ordering.SeqCst) > 0) {
+      _ := self._writerWake.fetchAdd(1, Ordering.SeqCst);
+      _ := os_thread.futexWakeOne((*const u32)self._writerWake.asPtr());
+    } else {
+      _ := self._readerWake.fetchAdd(1, Ordering.SeqCst);
+      _ := os_thread.futexWakeAll((*const u32)self._readerWake.asPtr());
+    }
+  }
+}
+
+// --- Mutex<T> and MutexGuard<'a, T> ---
+pub owned struct Mutex<T> {
+  _raw: RawMutex,
+  _data: T,
+};
+
+unsafe impl<T: Send> Send for Mutex<T> {}
+unsafe impl<T: Send> Sync for Mutex<T> {}
+
+pub owned struct MutexGuard<'a, T> {
+  _lock: &'a Mutex<T>,
+};
+
+impl<'a, T> ! Send for MutexGuard<'a, T> {}
+unsafe impl<'a, T: Sync> Sync for MutexGuard<'a, T> {}
+
+impl<'a, T> Drop for MutexGuard<'a, T> {
+  fn drop(self: &mut Self) {
+    unsafe {
+      self._lock._raw.unlock();
+    }
+  }
+}
+
+impl<T> Mutex<T> {
+  pub fn new(val: T) -> Self {
+    m: Mutex<T> = {
+      ._raw = RawMutex.new(),
+      ._data = val,
+    };
+    return m;
+  }
+
+  pub fn lock<'a>(self: &'a Self) -> MutexGuard<'a, T> {
+    self._raw.lock();
+    g: MutexGuard<'a, T> = { ._lock = self };
+    return g;
+  }
+
+  pub fn tryLock<'a>(self: &'a Self) -> Option<MutexGuard<'a, T>> {
+    if (self._raw.tryLock()) {
+      g: MutexGuard<'a, T> = { ._lock = self };
+      return .Some(g);
+    }
+    return .None;
+  }
+
+  pub fn isLocked(self: &Self) -> bool {
+    return self._raw.isLocked();
+  }
+
+  pub fn getMut(self: &mut Self) -> &mut T {
+    return &mut self._data;
+  }
+
+  pub fn intoInner(self: Self) -> T {
+    return self._data;
+  }
+}
+
+impl<'a, T> MutexGuard<'a, T> {
+  pub fn get(self: &Self) -> &T {
+    return unsafe { &*((*const T)&self._lock._data) };
+  }
+
+  pub fn getMut(self: &mut Self) -> &mut T {
+    return unsafe { &mut *((*T)&self._lock._data) };
+  }
+
+  pub fn set(self: &mut Self, val: T) {
+    *self.getMut() = val;
+  }
+
+  pub fn rawMutex(self: &Self) -> &RawMutex {
+    return &self._lock._raw;
+  }
+}
+
+// --- RwLock<T>, RwLockReadGuard<'a, T>, and RwLockWriteGuard<'a, T> ---
+pub owned struct RwLock<T> {
+  _raw: RawRwLock,
+  _data: T,
+};
+
+unsafe impl<T: Send> Send for RwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for RwLock<T> {}
+
+pub owned struct RwLockReadGuard<'a, T> {
+  _lock: &'a RwLock<T>,
+};
+
+impl<'a, T> ! Send for RwLockReadGuard<'a, T> {}
+unsafe impl<'a, T: Sync> Sync for RwLockReadGuard<'a, T> {}
+
+impl<'a, T> Drop for RwLockReadGuard<'a, T> {
+  fn drop(self: &mut Self) {
+    unsafe {
+      self._lock._raw.readUnlock();
+    }
+  }
+}
+
+pub owned struct RwLockWriteGuard<'a, T> {
+  _lock: &'a RwLock<T>,
+};
+
+impl<'a, T> ! Send for RwLockWriteGuard<'a, T> {}
+unsafe impl<'a, T: Sync> Sync for RwLockWriteGuard<'a, T> {}
+
+impl<'a, T> Drop for RwLockWriteGuard<'a, T> {
+  fn drop(self: &mut Self) {
+    unsafe {
+      self._lock._raw.writeUnlock();
+    }
+  }
+}
+
+impl<T> RwLock<T> {
+  pub fn new(val: T) -> Self {
+    rw: RwLock<T> = {
+      ._raw = RawRwLock.new(),
+      ._data = val,
+    };
+    return rw;
+  }
+
+  pub fn read<'a>(self: &'a Self) -> RwLockReadGuard<'a, T> {
+    self._raw.readLock();
+    g: RwLockReadGuard<'a, T> = { ._lock = self };
+    return g;
+  }
+
+  pub fn tryRead<'a>(self: &'a Self) -> Option<RwLockReadGuard<'a, T>> {
+    if (self._raw.tryReadLock()) {
+      g: RwLockReadGuard<'a, T> = { ._lock = self };
+      return .Some(g);
+    }
+    return .None;
+  }
+
+  pub fn write<'a>(self: &'a Self) -> RwLockWriteGuard<'a, T> {
+    self._raw.writeLock();
+    g: RwLockWriteGuard<'a, T> = { ._lock = self };
+    return g;
+  }
+
+  pub fn tryWrite<'a>(self: &'a Self) -> Option<RwLockWriteGuard<'a, T>> {
+    if (self._raw.tryWriteLock()) {
+      g: RwLockWriteGuard<'a, T> = { ._lock = self };
+      return .Some(g);
+    }
+    return .None;
+  }
+
+  pub fn getMut(self: &mut Self) -> &mut T {
+    return &mut self._data;
+  }
+
+  pub fn intoInner(self: Self) -> T {
+    return self._data;
+  }
+}
+
+impl<'a, T> RwLockReadGuard<'a, T> {
+  pub fn get(self: &Self) -> &T {
+    return unsafe { &*((*const T)&self._lock._data) };
+  }
+}
+
+impl<'a, T> RwLockWriteGuard<'a, T> {
+  pub fn get(self: &Self) -> &T {
+    return unsafe { &*((*const T)&self._lock._data) };
+  }
+
+  pub fn getMut(self: &mut Self) -> &mut T {
+    return unsafe { &mut *((*T)&self._lock._data) };
+  }
+
+  pub fn set(self: &mut Self, val: T) {
+    *self.getMut() = val;
+  }
+}
+
+// --- Condvar ---
+pub owned struct Condvar {
+  _seq: AtomicU32,
+};
+
+unsafe impl Send for Condvar {}
+unsafe impl Sync for Condvar {}
+
+impl Condvar {
+  pub fn new() -> Self {
+    c: Condvar = { ._seq = AtomicU32.new(0) };
+    return c;
+  }
+
+  pub unsafe fn waitRaw(self: &Self, raw: &RawMutex) {
+    seq := self._seq.load(Ordering.Acquire);
+    raw.unlock();
+    _ := os_thread.futexWait((*const u32)self._seq.asPtr(), seq, -1);
+    raw.lock();
+  }
+
+  pub unsafe fn waitTimeoutNsRaw(self: &Self, raw: &RawMutex, timeoutNs: u64) -> bool {
+    seq := self._seq.load(Ordering.Acquire);
+    raw.unlock();
+    waitNs: i64 = (timeoutNs > (u64)9223372036854775807ULL) ? (i64)9223372036854775807LL : (i64)timeoutNs;
+    rc := os_thread.futexWait((*const u32)self._seq.asPtr(), seq, waitNs);
+    raw.lock();
+    return rc != -os_thread.ETIMEDOUT;
+  }
+
+  /// Atomically unlocks `guard`, waits for a notification, and re-locks `guard` before returning.
+  /// May wake spuriously; callers should wait inside a `while (!predicate)` loop.
+  pub fn wait<'a, T>(self: &Self, guard: &mut MutexGuard<'a, T>) {
+    unsafe {
+      self.waitRaw(guard.rawMutex());
+    }
+  }
+
+  /// Atomically unlocks `guard`, waits up to `timeoutNs` nanoseconds, and re-locks `guard`.
+  /// Returns `false` if the wait timed out (`ETIMEDOUT`), `true` otherwise.
+  pub fn waitTimeoutNs<'a, T>(self: &Self, guard: &mut MutexGuard<'a, T>, timeoutNs: u64) -> bool {
+    return unsafe { self.waitTimeoutNsRaw(guard.rawMutex(), timeoutNs) };
+  }
+
+  /// Atomically unlocks `guard`, waits up to `timeoutMs` milliseconds, and re-locks `guard`.
+  /// Returns `false` if the wait timed out (`ETIMEDOUT`), `true` otherwise.
+  pub fn waitTimeoutMs<'a, T>(self: &Self, guard: &mut MutexGuard<'a, T>, timeoutMs: u64) -> bool {
+    maxMs: u64 = (u64)9223372036854ULL;
+    ns: u64 = (timeoutMs >= maxMs) ? (u64)9223372036854775807ULL : (timeoutMs * (u64)1000000ULL);
+    return unsafe { self.waitTimeoutNsRaw(guard.rawMutex(), ns) };
+  }
+
+  pub fn notifyOne(self: &Self) {
+    _ := self._seq.fetchAdd(1, Ordering.Release);
+    unsafe {
+      _ := os_thread.futexWakeOne((*const u32)self._seq.asPtr());
+    }
+  }
+
+  pub fn notifyAll(self: &Self) {
+    _ := self._seq.fetchAdd(1, Ordering.Release);
+    unsafe {
+      _ := os_thread.futexWakeAll((*const u32)self._seq.asPtr());
+    }
+  }
+}
+
+// --- Parker ---
+/// Single-consumer binary-semaphore thread parker (per-worker sleep/wake primitive).
+pub owned struct Parker {
+  _state: AtomicU32,
+};
+
+unsafe impl Send for Parker {}
+unsafe impl Sync for Parker {}
+
+impl Parker {
+  pub fn new() -> Self {
+    p: Parker = { ._state = AtomicU32.new(PARKER_EMPTY) };
+    return p;
+  }
+
+  /// Blocks the calling OS thread until an `unpark()` token is available.
+  pub fn park(self: &Self) {
+    match self._state.compareExchange(PARKER_NOTIFIED, PARKER_EMPTY, Ordering.Acquire, Ordering.Relaxed) {
+      .Ok(_) => { return; }
+      .Err(_) => {}
+    }
+
+    match self._state.compareExchange(PARKER_EMPTY, PARKER_PARKED, Ordering.Relaxed, Ordering.Acquire) {
+      .Ok(_) => {}
+      .Err(prev) => {
+        if (prev == PARKER_NOTIFIED) {
+          _ := self._state.swap(PARKER_EMPTY, Ordering.Acquire);
+          return;
+        }
+      }
+    }
+
+    while (true) {
+      unsafe {
+        _ := os_thread.futexWait((*const u32)self._state.asPtr(), PARKER_PARKED, -1);
+      }
+      match self._state.compareExchange(PARKER_NOTIFIED, PARKER_EMPTY, Ordering.Acquire, Ordering.Relaxed) {
+        .Ok(_) => { return; }
+        .Err(_) => {}
+      }
+    }
+  }
+
+  /// Parks until `unpark()` is called or `timeoutNs` nanoseconds elapse.
+  /// Returns `true` if an unpark token was consumed, `false` on timeout.
+  pub fn parkTimeoutNs(self: &Self, timeoutNs: u64) -> bool {
+    match self._state.compareExchange(PARKER_NOTIFIED, PARKER_EMPTY, Ordering.Acquire, Ordering.Relaxed) {
+      .Ok(_) => { return true; }
+      .Err(_) => {}
+    }
+    if (timeoutNs == 0) {
+      return false;
+    }
+
+    match self._state.compareExchange(PARKER_EMPTY, PARKER_PARKED, Ordering.Relaxed, Ordering.Acquire) {
+      .Ok(_) => {}
+      .Err(prev) => {
+        if (prev == PARKER_NOTIFIED) {
+          _ := self._state.swap(PARKER_EMPTY, Ordering.Acquire);
+          return true;
+        }
+      }
+    }
+
+    startNs := os_thread.monotonicNowNs();
+    deadlineNs := startNs + timeoutNs;
+    overflowed := deadlineNs < startNs;
+
+    while (true) {
+      nowNs := os_thread.monotonicNowNs();
+      if (!overflowed && nowNs >= deadlineNs) {
+        return self._state.swap(PARKER_EMPTY, Ordering.Acquire) == PARKER_NOTIFIED;
+      }
+      remNs := overflowed ? timeoutNs : (deadlineNs - nowNs);
+      waitNs: i64 = (remNs > (u64)9223372036854775807ULL) ? (i64)9223372036854775807LL : (i64)remNs;
+      rc := unsafe { os_thread.futexWait((*const u32)self._state.asPtr(), PARKER_PARKED, waitNs) };
+      match self._state.compareExchange(PARKER_NOTIFIED, PARKER_EMPTY, Ordering.Acquire, Ordering.Relaxed) {
+        .Ok(_) => { return true; }
+        .Err(_) => {}
+      }
+      if (rc == -os_thread.ETIMEDOUT) {
+        return self._state.swap(PARKER_EMPTY, Ordering.Acquire) == PARKER_NOTIFIED;
+      }
+    }
+    return false;
+  }
+
+  /// Parks until `unpark()` is called or `timeoutMs` milliseconds elapse.
+  /// Returns `true` if an unpark token was consumed, `false` on timeout.
+  pub fn parkTimeoutMs(self: &Self, timeoutMs: u64) -> bool {
+    maxMs: u64 = (u64)9223372036854ULL;
+    ns: u64 = (timeoutMs >= maxMs) ? (u64)9223372036854775807ULL : (timeoutMs * (u64)1000000ULL);
+    return self.parkTimeoutNs(ns);
+  }
+
+  /// Makes a token available and wakes the parked thread if it is currently sleeping.
+  pub fn unpark(self: &Self) {
+    if (self._state.swap(PARKER_NOTIFIED, Ordering.Release) == PARKER_PARKED) {
+      unsafe {
+        _ := os_thread.futexWakeOne((*const u32)self._state.asPtr());
+      }
+    }
+  }
+}
+
+// --- SyncAllocator ---
+/// Thread-safe general-purpose allocator wrapping `Mutex<GeneralAllocator>`.
+pub owned struct SyncAllocator {
+  _inner: Mutex<GeneralAllocator>,
+};
+
+unsafe impl Send for SyncAllocator {}
+unsafe impl Sync for SyncAllocator {}
+
+impl SyncAllocator {
+  pub fn new() -> Self {
+    sa: SyncAllocator = {
+      ._inner = Mutex<GeneralAllocator>.new(makeGeneralAllocator()),
+    };
+    return sa;
+  }
+
+  pub fn syncAllocRef(self: &Self) -> SyncAllocRef {
+    return unsafe {
+      raw := (*SyncAllocator)self;
+      SyncAllocRef.from(&mut *raw)
+    };
+  }
+
+  pub fn asAllocRef(self: &Self) -> AllocRef {
+    return self.syncAllocRef().asAllocRef();
+  }
+
+  pub fn collectRemoteFrees(self: &Self) {
+    g := self._inner.lock();
+    collectRemoteFrees(g.getMut());
+  }
+
+  pub fn releaseUnused(self: &Self) {
+    g := self._inner.lock();
+    releaseUnused(g.getMut());
+  }
+
+  static if (Build.cfg("allocChecks")) {
+    pub fn liveAllocCount(self: &Self) -> usize {
+      g := self._inner.lock();
+      collectRemoteFrees(g.getMut());
+      return g.get().liveAllocCount;
+    }
+
+    pub fn liveByteCount(self: &Self) -> usize {
+      g := self._inner.lock();
+      collectRemoteFrees(g.getMut());
+      return g.get().liveByteCount;
+    }
+
+    pub fn totalAllocCount(self: &Self) -> usize {
+      g := self._inner.lock();
+      return g.get().totalAllocCount;
+    }
+
+    pub fn totalFreeCount(self: &Self) -> usize {
+      g := self._inner.lock();
+      collectRemoteFrees(g.getMut());
+      return g.get().totalFreeCount;
+    }
+  }
+}
+
+impl Allocator for SyncAllocator {
+  fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    g := self._inner.lock();
+    return g.getMut().alloc(layout);
+  }
+
+  fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    g := self._inner.lock();
+    return g.getMut().allocZeroed(layout);
+  }
+
+  unsafe fn realloc(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> Result<*void, AllocError> {
+    g := self._inner.lock();
+    return g.getMut().realloc(ptr, oldLayout, newLayout);
+  }
+
+  unsafe fn resizeInPlace(self: &mut Self, ptr: *void, oldLayout: Layout, newLayout: Layout) -> bool {
+    g := self._inner.lock();
+    return g.getMut().resizeInPlace(ptr, oldLayout, newLayout);
+  }
+
+  unsafe fn free(self: &mut Self, ptr: *void, layout: Layout) {
+    g := self._inner.lock();
+    g.getMut().free(ptr, layout);
+  }
+}

@@ -14,11 +14,13 @@
 //!   themselves and pass it as `resultWireTy` to [`materializeEffectType`].
 
 import c.Ident { IdentTable }
+import c.Int128 { I128 }
 import lang.Config as Config
 import lang.Generics { appendSanitized, encodeCanonicalTypeArg }
 import lang.Interfaces { InterfaceRecord, InterfaceRegistry }
 import lang.Type {
   ArrayKind,
+  EnumVariantSpec,
   FieldSpec,
   FuncAttrs,
   LIFETIME_ELIDED,
@@ -30,6 +32,7 @@ import lang.Type {
   TypeArena,
   TypeId,
   TypeKind,
+  VariantPayloadKind,
 }
 import semantic.ContentHash { ContentHash }
 import silk.collections.bytes { Bytes }
@@ -51,6 +54,15 @@ pub const ERROR_TRACE_MAX_FRAMES: u32 = 16
 
 /// Total byte size of the canonical error-trace struct (`8` header + `16 * 16` frames).
 pub const ERROR_TRACE_SIZE: u32 = 264
+
+/// Link symbol of the thread-local intrusive ambient-frame list header (`{ head: *void, tail: *void }`, 16 bytes).
+pub const AMBIENT_CTX_SYMBOL: &'static [u8] = b"__vel_ambient_ctx"
+
+/// Total byte size of `__vel_ambient_ctx` (`{ head: *void, tail: *void }`).
+pub const AMBIENT_CTX_SIZE: u32 = 16
+
+/// Total byte size of one stack-allocated `AmbientFrame` (`{ prev, next, swapFn, otherData, otherVtable }`).
+pub const AMBIENT_FRAME_SIZE: u64 = 40
 
 /// Trace frame kind: error originated at a `fail` statement.
 pub const TRACE_KIND_FAIL: u32 = 0
@@ -272,6 +284,32 @@ pub fn isAmbientServiceType(svcTy: TypeId, types: &TypeArena, ifaces: &Interface
   return false
 }
 
+/// Returns `true` if `svcTy` (unwrapping `Brand` via `serviceDynTy`) names a `suspend interface`.
+pub fn isSuspendibleServiceType(svcTy: TypeId, types: &TypeArena, ifaces: &InterfaceRegistry) -> bool {
+  let dynTy = serviceDynTy(svcTy, types)
+  if !dynTy.isValid() {
+    return false
+  }
+  let owner = serviceInterfaceModule(dynTy, types)
+  let name = serviceInterfaceName(dynTy, types)
+  if let Option<u32>.Some { value } = ifaces.findInterfaceByCanonical(owner, name) {
+    return List<InterfaceRecord>.asSlice(&ifaces.interfaces)[u32.toUsize(value)].isSuspendible
+  }
+  return false
+}
+
+/// Returns `true` if any service in `svcTys` names a `suspend interface`.
+pub fn servicesAreSuspendible(svcTys: &[TypeId], types: &TypeArena, ifaces: &InterfaceRegistry) -> bool {
+  let mut i = usize.ZERO
+  while i < svcTys.length {
+    if isSuspendibleServiceType(svcTys[i], types, ifaces) {
+      return true
+    }
+    i = i + usize.ONE
+  }
+  return false
+}
+
 // ---------------------------------------------------------------------------
 // Canonical service keys and ordering
 // ---------------------------------------------------------------------------
@@ -368,6 +406,167 @@ pub effect fn findServiceIndex(svcTys: &[TypeId], svcTy: TypeId, types: &TypeAre
 }
 
 // ---------------------------------------------------------------------------
+// 3-way suspendible exit wire type (`__vel_exit_wire__<hash16>`)
+// ---------------------------------------------------------------------------
+
+/// Materializes (or reuses) the canonical 3-way suspendible exit wire enum `__vel_exit_wire__<hash16>`:
+/// - Fallible (`errTy` valid): `{ __tag: u8, __payload: union { Ok: T|u8, Err: E } }` with tags `0=Ok`, `1=Err`, `2=Interrupted` (unit).
+/// - Infallible non-void: `{ __tag: u8, __payload: union { Ok: T } }` with tags `0=Ok`, `2=Interrupted` (unit).
+/// - Infallible void: `{ __tag: u8 }` (1 byte) with tags `0=Ok` (unit), `2=Interrupted` (unit).
+pub effect fn materializeSuspendWireType(
+  resTy: TypeId,
+  errTy: TypeId,
+  types: &mut TypeArena,
+) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !resTy.isValid() {
+    return TypeId.invalid()
+  }
+  let resIsVoid = types.isVoid(resTy)
+  let hasErr = errTy.isValid()
+  let mut enc = Bytes.make()
+  run Bytes.append(&mut enc, b"vel-exit-wire-v1:")
+  if hasErr {
+    let okPay = resultOkPayloadType(resTy, &types.*)
+    run Bytes.append(&mut enc, b"F|")
+    run encodeCanonicalTypeArg(&mut enc, types.unwrapLifetimeApp(types.unqualified(types.desugarTypedef(okPay))), &types.*, 0)
+    run Bytes.append(&mut enc, b"|")
+    run encodeCanonicalTypeArg(&mut enc, types.unwrapLifetimeApp(types.unqualified(types.desugarTypedef(errTy))), &types.*, 0)
+  } else if resIsVoid {
+    run Bytes.append(&mut enc, b"IV")
+  } else {
+    run Bytes.append(&mut enc, b"I|")
+    run encodeCanonicalTypeArg(&mut enc, types.unwrapLifetimeApp(types.unqualified(types.desugarTypedef(resTy))), &types.*, 0)
+  }
+  let h = ContentHash.of(Bytes.asSlice(&enc))
+  let mut wireName = run Bytes.copy(b"__vel_exit_wire__")
+  run appendHexU64(&mut wireName, h.high)
+  let wireTagId = run types.internCanonicalTag(
+    TagKind.Struct,
+    Config.PRELUDE_MODULE,
+    Bytes.asSlice(&wireName),
+    true,
+    Config.PRELUDE_MODULE_ID,
+  )
+  if types.tagRecord(wireTagId).isComplete && types.tagRecord(wireTagId).isExitWire {
+    return run types.tagType(wireTagId)
+  }
+
+  let u8Ty = types.scalar(ScalarKind.UnsignedChar)
+  if !types.tagRecord(wireTagId).isComplete {
+    let mut outerFields = List<FieldSpec>.make()
+    run List<FieldSpec>.append(&mut outerFields, plainField(run Bytes.copy(b"__tag"), u8Ty))
+    let mut variants = List<EnumVariantSpec>.make()
+
+    if hasErr {
+      let okPay = resultOkPayloadType(resTy, &types.*)
+      let mut uName = run Bytes.copy(b"__vel_exit_wire_u__")
+      run appendHexU64(&mut uName, h.high)
+      let unionTag = run types.internCanonicalTag(
+        TagKind.Union,
+        Config.PRELUDE_MODULE,
+        Bytes.asSlice(&uName),
+        true,
+        Config.PRELUDE_MODULE_ID,
+      )
+      if !types.tagRecord(unionTag).isComplete {
+        let mut uFields = run List<FieldSpec>.makeWithCapacity(2)
+        run List<FieldSpec>.append(&mut uFields, plainField(run Bytes.copy(b"Ok"), okPay))
+        run List<FieldSpec>.append(&mut uFields, plainField(run Bytes.copy(b"Err"), errTy))
+        drop types.completeRecord(unionTag, move uFields, 0, 0)
+      }
+      let unionTy = run types.tagType(unionTag)
+      run List<FieldSpec>.append(&mut outerFields, plainField(run Bytes.copy(b"__payload"), unionTy))
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Ok"),
+        tagValue: I128.fromI64(0),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Tuple,
+        unionFieldIndex: 0,
+        payloadTy: okPay,
+        arity: 1,
+      })
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Err"),
+        tagValue: I128.fromI64(1),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Tuple,
+        unionFieldIndex: 1,
+        payloadTy: errTy,
+        arity: 1,
+      })
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Interrupted"),
+        tagValue: I128.fromI64(2),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Unit,
+        unionFieldIndex: u32.MAX,
+        payloadTy: TypeId.invalid(),
+        arity: 0,
+      })
+    } else if resIsVoid {
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Ok"),
+        tagValue: I128.fromI64(0),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Unit,
+        unionFieldIndex: u32.MAX,
+        payloadTy: TypeId.invalid(),
+        arity: 0,
+      })
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Interrupted"),
+        tagValue: I128.fromI64(2),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Unit,
+        unionFieldIndex: u32.MAX,
+        payloadTy: TypeId.invalid(),
+        arity: 0,
+      })
+    } else {
+      let mut uName = run Bytes.copy(b"__vel_exit_wire_u__")
+      run appendHexU64(&mut uName, h.high)
+      let unionTag = run types.internCanonicalTag(
+        TagKind.Union,
+        Config.PRELUDE_MODULE,
+        Bytes.asSlice(&uName),
+        true,
+        Config.PRELUDE_MODULE_ID,
+      )
+      if !types.tagRecord(unionTag).isComplete {
+        let mut uFields = run List<FieldSpec>.makeWithCapacity(1)
+        run List<FieldSpec>.append(&mut uFields, plainField(run Bytes.copy(b"Ok"), resTy))
+        drop types.completeRecord(unionTag, move uFields, 0, 0)
+      }
+      let unionTy = run types.tagType(unionTag)
+      run List<FieldSpec>.append(&mut outerFields, plainField(run Bytes.copy(b"__payload"), unionTy))
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Ok"),
+        tagValue: I128.fromI64(0),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Tuple,
+        unionFieldIndex: 0,
+        payloadTy: resTy,
+        arity: 1,
+      })
+      run List<EnumVariantSpec>.append(&mut variants, EnumVariantSpec {
+        name: run Bytes.copy(b"Interrupted"),
+        tagValue: I128.fromI64(2),
+        isUnsigned: true,
+        payloadKind: VariantPayloadKind.Unit,
+        unionFieldIndex: u32.MAX,
+        payloadTy: TypeId.invalid(),
+        arity: 0,
+      })
+    }
+    drop types.completeTaggedEnum(wireTagId, move outerFields, move variants, u8Ty)
+  }
+  types.setTagExitWire(wireTagId, true)
+  return run types.tagType(wireTagId)
+}
+
+// ---------------------------------------------------------------------------
 // Lazy `Effect` values
 // ---------------------------------------------------------------------------
 
@@ -380,11 +579,14 @@ pub fn resultOkPayloadType(resTy: TypeId, types: &TypeArena) -> TypeId {
   return resTy
 }
 
-/// Computes the canonical struct tag name `__vel_effect__<hash16>` for an effect signature.
-pub effect fn canonicalEffectName(
+/// Computes the canonical struct tag name `__vel_effect__<hash16>` (or `__vel_effect_send__<hash16>`)
+/// for an effect signature, folding `isSuspendible` and `isSend`.
+pub effect fn canonicalEffectNameExt(
   resTy: TypeId,
   errTy: TypeId,
   svcTys: &[TypeId],
+  isSuspendible: bool,
+  isSend: bool,
   types: &TypeArena,
 ) -> Bytes
   ! OutOfMemoryError
@@ -406,23 +608,39 @@ pub effect fn canonicalEffectName(
     run encodeCanonicalTypeArg(&mut enc, types.unwrapLifetimeApp(types.unqualified(types.desugarTypedef(svcTys[i]))), types, 0)
     i = i + usize.ONE
   }
+  if isSuspendible {
+    run Bytes.append(&mut enc, b"|susp1")
+  }
+  if isSend {
+    run Bytes.append(&mut enc, b"|send1")
+  }
   let h = ContentHash.of(Bytes.asSlice(&enc))
-  let mut out = run Bytes.copy(b"__vel_effect__")
+  let mut out = run Bytes.copy(if isSend { b"__vel_effect_send__" } else { b"__vel_effect__" })
   run appendHexU64(&mut out, h.high)
   return move out
 }
 
+/// Computes the canonical struct tag name `__vel_effect__<hash16>` for an effect signature.
+pub effect fn canonicalEffectName(
+  resTy: TypeId,
+  errTy: TypeId,
+  svcTys: &[TypeId],
+  types: &TypeArena,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run canonicalEffectNameExt(resTy, errTy, svcTys, false, false, types)
+}
+
 /// Materializes (or reuses) the canonical lazy `Effect` struct
-/// `{ env: *void, run: *fn(*void, S0, S1, ...) -> resultWireTy }` (`S10`).
-///
-/// `errTy` is `TypeId.invalid()` for infallible effects. `svcTys` must already be in canonical order
-/// (see [`canonicalSortedServices`]). `resultWireTy` is the physical return type of the run function
-/// (`resTy` when infallible, else the instantiated prelude `Result<resOrU8, errTy>`), supplied by the caller.
-pub effect fn materializeEffectType(
+/// `{ env: *void, run: *fn(*void, S0, S1, ...) -> resultWireTy }` with explicit `isSuspendible` and `isSend`.
+pub effect fn materializeEffectTypeExt(
   resTy: TypeId,
   errTy: TypeId,
   resultWireTy: TypeId,
   svcTys: &[TypeId],
+  isSuspendible: bool,
+  isSend: bool,
   types: &mut TypeArena,
   idents: &mut IdentTable,
 ) -> TypeId
@@ -431,7 +649,7 @@ pub effect fn materializeEffectType(
   if !resTy.isValid() || !resultWireTy.isValid() {
     return TypeId.invalid()
   }
-  let canonName = run canonicalEffectName(resTy, errTy, svcTys, &types.*)
+  let canonName = run canonicalEffectNameExt(resTy, errTy, svcTys, isSuspendible, isSend, &types.*)
   let canonSlice = Bytes.asSlice(&canonName)
   drop run idents.intern(canonSlice)
 
@@ -469,8 +687,23 @@ pub effect fn materializeEffectType(
     run List<TypeId>.append(&mut svcCopy, svcTys[ci])
     ci = ci + usize.ONE
   }
-  types.setTagEffectInfo(tagId, resTy, errTy, move svcCopy)
+  types.setTagEffectInfoExt(tagId, resTy, errTy, move svcCopy, isSuspendible, isSend)
   return run types.tagType(tagId)
+}
+
+/// Materializes (or reuses) the canonical lazy `Effect` struct
+/// `{ env: *void, run: *fn(*void, S0, S1, ...) -> resultWireTy }` (`S10`).
+pub effect fn materializeEffectType(
+  resTy: TypeId,
+  errTy: TypeId,
+  resultWireTy: TypeId,
+  svcTys: &[TypeId],
+  types: &mut TypeArena,
+  idents: &mut IdentTable,
+) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  return run materializeEffectTypeExt(resTy, errTy, resultWireTy, svcTys, false, false, &mut types.*, &mut idents.*)
 }
 
 /// Materializes a lazy `Effect<'b, R [! E] [? S]>` type, wrapping the canonical `__vel_effect__`
@@ -510,6 +743,132 @@ pub fn isEffectValType(types: &TypeArena, ty: TypeId) -> bool {
     Option<TagId>.Some { .. } => true
     Option<TagId>.None => false
   }
+}
+
+/// Returns `true` if `ty` is a suspendible lazy `Effect` struct type (uses 3-way exit wire ABI).
+pub fn effectIsSuspendible(types: &TypeArena, ty: TypeId) -> bool {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => types.tagRecord(value).effectIsSuspendible
+    Option<TagId>.None => false
+  }
+}
+
+/// Returns `true` if `ty` is a `send Effect<...>` lazy effect struct type.
+pub fn effectIsSend(types: &TypeArena, ty: TypeId) -> bool {
+  return match effectTagIndex(types, ty) {
+    Option<TagId>.Some { value } => types.tagRecord(value).effectIsSend
+    Option<TagId>.None => false
+  }
+}
+
+/// Returns `true` if `ty` is a `send fn(...)` / `send mut fn(...)` closure fat-pointer struct type.
+pub fn isSendClosureFatPtrType(types: &TypeArena, ty: TypeId) -> bool {
+  if let Option<TagId>.Some { value } = tagIdOfType(types, ty) {
+    let rec = types.tagRecord(value)
+    return rec.isClosureFatPtr && rec.isClosureSend
+  }
+  return false
+}
+
+/// Computes the canonical tag name for a `send` closure fat-pointer struct (`__vel_closure_send__<h>` / `__vel_closure_mut_send__<h>`).
+pub effect fn canonicalSendClosureName(fnTy: TypeId, isMut: bool, types: &TypeArena) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut enc = Bytes.make()
+  run Bytes.append(&mut enc, b"vel-closure-v2:")
+  run Bytes.append(&mut enc, if isMut { b"m1|" } else { b"m0|" })
+  let uq = types.unbrandValue(fnTy)
+  if !uq.isValid() || types.node(uq).kind != TypeKind.Function {
+    run Bytes.append(&mut enc, b"invalid")
+  } else {
+    let n = types.node(uq)
+    run encodeCanonicalTypeArg(&mut enc, n.inner, types, 0)
+    run Bytes.append(&mut enc, if n.isVariadic { b"|v1|" } else { b"|v0|" })
+    run Bytes.append(&mut enc, if n.isUnsafe { b"u1|" } else { b"u0|" })
+    let ps = List<TypeId>.asSlice(&n.params)
+    run appendDecU64(&mut enc, usize.toU64(ps.length))
+    let mut i = usize.ZERO
+    while i < ps.length {
+      run Bytes.append(&mut enc, b"|")
+      run encodeCanonicalTypeArg(&mut enc, types.unqualified(ps[i]), types, 0)
+      i = i + usize.ONE
+    }
+    run Bytes.append(&mut enc, b"|bs:")
+    run appendHexU64(&mut enc, n.borrowSig.returnOriginMask)
+    run Bytes.append(&mut enc, b":")
+    run appendDecU64(&mut enc, u8.toU64(n.borrowSig.retSlotCount))
+    run Bytes.append(&mut enc, b":")
+    run appendHexU64(&mut enc, n.borrowSig.retSlot0Mask)
+    run Bytes.append(&mut enc, b":")
+    run appendHexU64(&mut enc, n.borrowSig.retSlot1Mask)
+    run Bytes.append(&mut enc, b":")
+    run appendHexU64(&mut enc, n.borrowSig.retSlot2Mask)
+    run Bytes.append(&mut enc, b":")
+    run appendHexU64(&mut enc, n.borrowSig.retSlot3Mask)
+    run Bytes.append(&mut enc, b":")
+    run appendDecU64(&mut enc, u8.toU64(n.borrowSig.storeEdgeCount))
+    run Bytes.append(&mut enc, b":")
+    run appendHexU64(&mut enc, n.borrowSig.storeEdgeSrc)
+    run Bytes.append(&mut enc, b":")
+    run appendHexU64(&mut enc, n.borrowSig.storeEdgeDst)
+    run Bytes.append(&mut enc, b"|send1")
+  }
+  let h = ContentHash.of(Bytes.asSlice(&enc))
+  let mut out = run Bytes.copy(if isMut { b"__vel_closure_mut_send__" } else { b"__vel_closure_send__" })
+  run appendHexU64(&mut out, h.high)
+  return move out
+}
+
+/// Materializes (or reuses) a canonical `send fn(...) -> R` / `send mut fn(...) -> R` closure fat-pointer struct.
+pub effect fn materializeSendClosureType(
+  fnTy: TypeId,
+  isMut: bool,
+  types: &mut TypeArena,
+) -> TypeId
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  if !fnTy.isValid() {
+    return TypeId.invalid()
+  }
+  let uqFnTy = types.unbrandValue(fnTy)
+  if !uqFnTy.isValid() || types.node(uqFnTy).kind != TypeKind.Function {
+    return TypeId.invalid()
+  }
+  let canonName = run canonicalSendClosureName(uqFnTy, isMut, &types.*)
+  let tagId = run types.internCanonicalTag(
+    TagKind.Struct,
+    Config.PRELUDE_MODULE,
+    Bytes.asSlice(&canonName),
+    true,
+    Config.PRELUDE_MODULE_ID,
+  )
+  if types.tagRecord(tagId).isComplete && types.tagRecord(tagId).isClosureFatPtr {
+    return run types.tagType(tagId)
+  }
+  let voidTy = types.voidType()
+  let voidPtrTy = run types.pointerTo(voidTy)
+  let retTy = types.node(uqFnTy).inner
+  let isVariadic = types.node(uqFnTy).isVariadic
+  let funcAttrs = types.node(uqFnTy).funcAttrs
+  let paramCount = types.node(uqFnTy).params.length()
+  let mut callParams = run List<TypeId>.makeWithCapacity(usize.ONE + paramCount)
+  run List<TypeId>.append(&mut callParams, voidPtrTy)
+  let mut pi = usize.ZERO
+  while pi < paramCount {
+    let pTy = types.node(uqFnTy).params.asSlice()[pi]
+    run List<TypeId>.append(&mut callParams, pTy)
+    pi = pi + usize.ONE
+  }
+  let callFnTy = run types.functionOf(retTy, move callParams, isVariadic, true, funcAttrs)
+  let callPtrTy = run types.pointerTo(callFnTy)
+  if !types.tagRecord(tagId).isComplete {
+    let mut fields = run List<FieldSpec>.makeWithCapacity(2)
+    run List<FieldSpec>.append(&mut fields, plainField(run Bytes.copy(b"env"), voidPtrTy))
+    run List<FieldSpec>.append(&mut fields, plainField(run Bytes.copy(b"call"), callPtrTy))
+    drop types.completeRecord(tagId, move fields, 0, 0)
+  }
+  types.setTagClosureInfoExt(tagId, uqFnTy, isMut, true)
+  return run types.tagType(tagId)
 }
 
 /// Returns the logical success type of an `Effect` type, or `TypeId.invalid()`.
@@ -598,6 +957,18 @@ pub fn isPreludeResultType(types: &TypeArena, ty: TypeId) -> bool {
   return false
 }
 
+/// Returns `true` if `ty` is an instantiation of the prelude `Exit<T, E>` tagged enum.
+pub fn isPreludeExitType(types: &TypeArena, ty: TypeId) -> bool {
+  if let Option<TagId>.Some { value } = tagIdOfType(types, ty) {
+    let rec = types.tagRecord(value)
+    return rec.isTaggedEnum
+      && sameBytes(Bytes.asSlice(&rec.genericOwnerModule), Config.PRELUDE_MODULE)
+      && sameBytes(Bytes.asSlice(&rec.genericTemplateName), b"Exit")
+      && rec.genericArgTypes.length() == 2
+  }
+  return false
+}
+
 // ---------------------------------------------------------------------------
 // Symbol mangling
 // ---------------------------------------------------------------------------
@@ -618,6 +989,39 @@ pub effect fn mangleCombinatorThunkSymbol(parentSym: &[u8], idx: u32) -> Bytes
   ! OutOfMemoryError
   ? &mut Allocator {
   let mut out = run Bytes.copy(b"__vel_eff_comb__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64(&mut out, u32.toU64(idx))
+  return move out
+}
+
+/// Computes the canonical symbol of a `noinline` ambient TLS slot swapper (`__vel_amb_swap__<parent>__<idx>`).
+pub effect fn mangleAmbientSwapSymbol(parentSym: &[u8], idx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_amb_swap__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64(&mut out, u32.toU64(idx))
+  return move out
+}
+
+/// Computes the canonical symbol of a `noinline` ambient-frame push helper (`__vel_amb_push__<parent>__<idx>`).
+pub effect fn mangleAmbientPushSymbol(parentSym: &[u8], idx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_amb_push__")
+  run appendSanitized(&mut out, parentSym)
+  run Bytes.append(&mut out, b"__")
+  run appendDecU64(&mut out, u32.toU64(idx))
+  return move out
+}
+
+/// Computes the canonical symbol of a `noinline` ambient-frame pop helper (`__vel_amb_pop__<parent>__<idx>`).
+pub effect fn mangleAmbientPopSymbol(parentSym: &[u8], idx: u32) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut out = run Bytes.copy(b"__vel_amb_pop__")
   run appendSanitized(&mut out, parentSym)
   run Bytes.append(&mut out, b"__")
   run appendDecU64(&mut out, u32.toU64(idx))
