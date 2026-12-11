@@ -20,8 +20,7 @@ case "$(uname -s)-$(uname -m)" in
   *) fail 'supported platforms are Linux x86_64 and macOS arm64' ;;
 esac
 
-# The hosted copy supplies VEL_RELEASES. Set it when running from a checkout.
-base=${VEL_RELEASES:?Set VEL_RELEASES to the public bucket URL}
+base=${VEL_RELEASES:-https://pub-d860982475ee49c4a2d890d2ac0920d8.r2.dev}
 home=${VEL_HOME:-"$HOME/.vel"}
 mkdir -p "$home/bin" "$home/versions"
 tmp=$(mktemp -d "$home/.install.XXXXXXXX")
@@ -39,6 +38,7 @@ case "$id" in
 esac
 hash=$(sed -n "s/.*\"$id\":{[^}]*\"$target\":\"\([0-9a-f]*\)\".*/\1/p" "$tmp/manifest")
 [ "${#hash}" = 64 ] || fail "Unknown release $id for $target"
+[ "$hash" = "${VEL_EXPECTED_SHA256:-$hash}" ] || fail "Unexpected archive hash for $id"
 
 dir="$home/versions/$id"
 if [ ! -x "$dir/bin/vel" ]; then
