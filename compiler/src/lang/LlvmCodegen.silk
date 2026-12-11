@@ -28,10 +28,14 @@ import lang.Options { CcLto, CcOptLevel }
 import driver.CodegenCache
 import semantic.CTarget { CTarget }
 import semantic.ContentHash { ContentHash }
-import semantic.Target { Id }
+import semantic.Target { Id, Target }
 import silk.collections.bytes { Bytes }
 import silk.collections.list { List }
 import silk.collections.slice { Slice }
+import silk.concurrency.fiber { Cancelled }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { SpawnError }
+import silk.concurrency.thread_pool { Pool, PoolFiber, ThreadPool }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
 import silk.core.ownership { Copy }
@@ -42,7 +46,9 @@ import silk.num.u32
 import silk.num.u64
 import silk.num.usize
 import silk.system.child_process { ChildProcess, Exited, ProcessError, ProcessOutcome, ProcessRequest, Signaled }
+import silk.system.child_process_native { OsChildProcess }
 import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
 import silk.text.string { String }
 import silk.platform.windows.path { WindowsPath }
 
@@ -323,6 +329,14 @@ pub struct ModuleOptions {
 }
 
 impl Copy for ModuleOptions {}
+impl Transferable for ModuleOptions {}
+
+/// One module compilation job for [`compileModulesParallel`].
+pub struct ModuleCompileJob {
+  pub fragments: Bytes,
+  pub debug: Bytes,
+  pub options: ModuleOptions,
+}
 
 fn ltoTag(lto: CcLto) -> &'static [u8] {
   return match lto {
@@ -330,6 +344,284 @@ fn ltoTag(lto: CcLto) -> &'static [u8] {
     CcLto.Thin => b"thin"
     CcLto.Full => b"full"
   }
+}
+
+fn computeFragmentDigest(fragments: &[u8], debug: &[u8]) -> ContentHash {
+  let mut stream = ContentHash.stream()
+  ContentHash.append(&mut stream, fragments)
+  ContentHash.append(&mut stream, b"\x00dbg\x00")
+  ContentHash.append(&mut stream, debug)
+  return ContentHash.finish(move stream)
+}
+
+effect fn buildModuleIdentity(
+  tools: &CcTools,
+  target: &CTarget,
+  options: ModuleOptions,
+) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let triple = clangTriple(target)
+  let mut identity = run Bytes.copy(Bytes.asSlice(&tools.clang))
+  run Bytes.append(&mut identity, b"\x00c-llvm-v2\x00")
+  run Bytes.append(&mut identity, triple)
+  run Bytes.append(&mut identity, b"\x00")
+  run Bytes.append(&mut identity, optFlag(options.optLevel))
+  run Bytes.append(&mut identity, b"\x00lto=")
+  run Bytes.append(&mut identity, ltoTag(options.lto))
+  run Bytes.append(&mut identity, if options.wasmSjlj { b"\x00sjlj" } else { b"\x00" })
+  return move identity
+}
+
+fn supportsDirectCc1(target: &CTarget, options: ModuleOptions) -> bool {
+  if options.wasmSjlj { return false }
+  let tid = target.id()
+  return tid == Id.X8664UnknownLinuxGnu
+    || tid == Id.Aarch64UnknownLinuxGnu
+    || tid == Id.Aarch64AppleDarwin
+    || tid == Id.X8664AppleDarwin
+}
+
+fn isLinuxTarget(target: &CTarget) -> bool {
+  let tid = target.id()
+  return tid == Id.X8664UnknownLinuxGnu || tid == Id.Aarch64UnknownLinuxGnu
+}
+
+fn cc1TargetCpu(target: &CTarget) -> &'static [u8] {
+  return match target.id() {
+    Id.X8664UnknownLinuxGnu => b"x86-64"
+    Id.Aarch64UnknownLinuxGnu => b"generic"
+    Id.X8664AppleDarwin => b"penryn"
+    Id.Aarch64AppleDarwin => b"apple-m1"
+    _ => b"generic"
+  }
+}
+
+effect fn buildCc1Request(
+  tools: &CcTools,
+  target: &CTarget,
+  options: ModuleOptions,
+  bcPath: &Path,
+  pending: &Path,
+) -> Result<ProcessRequest, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut req = match move run Effect.result(toolRequest(tools)) {
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<ProcessRequest, Bytes>.failResult(run Bytes.copy(b"invalid Clang path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-cc1")
+  run ChildProcess.addArgument(&mut req, "-triple")
+  run ChildProcess.addArgumentBytes(&mut req, clangTriple(target))
+  if options.lto == CcLto.Thin {
+    run ChildProcess.addArgument(&mut req, "-emit-llvm-bc")
+    run ChildProcess.addArgument(&mut req, "-flto=thin")
+    run ChildProcess.addArgument(&mut req, "-flto-unit")
+  } else {
+    run ChildProcess.addArgument(&mut req, "-emit-obj")
+  }
+  run ChildProcess.addArgument(&mut req, "-disable-free")
+  run ChildProcess.addArgument(&mut req, "-disable-llvm-verifier")
+  run ChildProcess.addArgument(&mut req, "-discard-value-names")
+  run ChildProcess.addArgument(&mut req, "-mrelocation-model")
+  run ChildProcess.addArgument(&mut req, "pic")
+  run ChildProcess.addArgument(&mut req, "-pic-level")
+  run ChildProcess.addArgument(&mut req, "2")
+  if isLinuxTarget(target) {
+    run ChildProcess.addArgument(&mut req, "-pic-is-pie")
+  }
+  run ChildProcess.addArgument(&mut req, "-funwind-tables=2")
+  run ChildProcess.addArgument(&mut req, "-target-cpu")
+  run ChildProcess.addArgumentBytes(&mut req, cc1TargetCpu(target))
+  run ChildProcess.addArgumentBytes(&mut req, optFlag(options.optLevel))
+  if options.optLevel == CcOptLevel.O0 {
+    run ChildProcess.addArgument(&mut req, "-mrelax-all")
+  }
+  if options.optLevel == CcOptLevel.O2 || options.optLevel == CcOptLevel.O3 {
+    run ChildProcess.addArgument(&mut req, "-vectorize-loops")
+    run ChildProcess.addArgument(&mut req, "-vectorize-slp")
+  }
+  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
+  run ChildProcess.addArgument(&mut req, "-o")
+  match move run Effect.result(addPathArgument(&mut req, pending)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<ProcessRequest, Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-x")
+  run ChildProcess.addArgument(&mut req, "ir")
+  match move run Effect.result(addPathArgument(&mut req, bcPath)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<ProcessRequest, Bytes>.failResult(run Bytes.copy(b"invalid LLVM bitcode path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  return Result<ProcessRequest, Bytes>.succeed(move req)
+}
+
+effect fn buildDriverRequest(
+  tools: &CcTools,
+  target: &CTarget,
+  options: ModuleOptions,
+  bcPath: &Path,
+  pending: &Path,
+) -> Result<ProcessRequest, Bytes>
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut req = match move run Effect.result(toolRequest(tools)) {
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<ProcessRequest, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<ProcessRequest, Bytes>.failResult(run Bytes.copy(b"invalid Clang path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-x")
+  run ChildProcess.addArgument(&mut req, "ir")
+  run ChildProcess.addArgument(&mut req, "-c")
+  run ChildProcess.addArgumentBytes(&mut req, optFlag(options.optLevel))
+  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
+  run ChildProcess.addArgument(&mut req, "-target")
+  run ChildProcess.addArgumentBytes(&mut req, clangTriple(target))
+  if options.lto == CcLto.Thin {
+    run ChildProcess.addArgument(&mut req, "-flto=thin")
+  }
+  if options.wasmSjlj {
+    run ChildProcess.addArgument(&mut req, "-mexception-handling")
+    run ChildProcess.addArgument(&mut req, "-mllvm")
+    run ChildProcess.addArgument(&mut req, "-wasm-enable-sjlj")
+  }
+  match move run Effect.result(addPathArgument(&mut req, bcPath)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<ProcessRequest, Bytes>.failResult(run Bytes.copy(b"invalid LLVM bitcode path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  run ChildProcess.addArgument(&mut req, "-o")
+  match move run Effect.result(addPathArgument(&mut req, pending)) {
+    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<ProcessRequest, Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  return Result<ProcessRequest, Bytes>.succeed(move req)
+}
+
+effect fn makeJobTag(jobIndex: usize) -> Bytes
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut tag = run Bytes.copy(b"j")
+  let mut n = usize.toU64(jobIndex)
+  let mut digits: [u8; 20] = [0; 20]
+  let mut count = usize.ZERO
+  while true {
+    digits[count] = u64.toU8(48 + (n % 10))
+    count = count + usize.ONE
+    n = n / 10
+    if n == 0 { break }
+  }
+  while count > usize.ZERO {
+    count = count - usize.ONE
+    let one: [u8; 1] = [digits[count]]
+    run Bytes.append(&mut tag, &one)
+  }
+  return move tag
+}
+
+effect fn compileMissedModule(
+  tools: &CcTools,
+  fragments: &[u8],
+  debug: &[u8],
+  target: &CTarget,
+  options: ModuleOptions,
+  object: &Path,
+  tag: &[u8],
+) -> Result<(), Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let bitcode = if debug.length > usize.ZERO {
+    run Bitcode.compileDebug(fragments, debug)
+  } else {
+    run Bitcode.compile(fragments)
+  }
+  let mut bcName = run Bytes.copy(Path.rawBytes(object))
+  if tag.length > usize.ZERO {
+    run Bytes.append(&mut bcName, b".")
+    run Bytes.append(&mut bcName, tag)
+  }
+  run Bytes.append(&mut bcName, b".bc")
+  let bcPath = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&bcName))) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => { return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid LLVM cache path")) }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if let Result<(), FileError>.Failure { .. } = move run Effect.result(FileSystem.writeFile(&bcPath, Bytes.asSlice(&bitcode))) {
+    return Result<(), Bytes>.failResult(run Bytes.copy(b"cannot write LLVM bitcode"))
+  }
+  let pending = match move run Effect.result(CodegenCache.pending(object, tag)) {
+    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => {
+        drop run Effect.result(FileSystem.removeFile(&bcPath))
+        return Result<(), Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path"))
+      }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  let mut ran = Result<(), Bytes>.failResult(Bytes.make())
+  let mut needDriver = true
+  if supportsDirectCc1(target, options) {
+    match move run buildCc1Request(tools, target, options, &bcPath, &pending) {
+      Result<ProcessRequest, Bytes>.Success { value: cc1Req } => {
+        match move run runTool(&cc1Req, b"clang -cc1") {
+          Result<(), Bytes>.Success { .. } => {
+            ran = Result<(), Bytes>.succeed(())
+            needDriver = false
+          }
+          Result<(), Bytes>.Failure { .. } => {
+            drop run Effect.result(FileSystem.removeFile(&pending))
+          }
+        }
+      }
+      Result<ProcessRequest, Bytes>.Failure { .. } => {}
+    }
+  }
+  if needDriver {
+    match move run buildDriverRequest(tools, target, options, &bcPath, &pending) {
+      Result<ProcessRequest, Bytes>.Success { value: drvReq } => {
+        ran = run runTool(&drvReq, b"clang -x ir -c")
+      }
+      Result<ProcessRequest, Bytes>.Failure { error } => {
+        ran = Result<(), Bytes>.failResult(move error)
+      }
+    }
+  }
+  drop run Effect.result(FileSystem.removeFile(&bcPath))
+  if let Result<(), Bytes>.Failure { error } = move ran {
+    drop run Effect.result(FileSystem.removeFile(&pending))
+    return Result<(), Bytes>.failResult(move error)
+  }
+  let published = match move run Effect.result(CodegenCache.publish(object, tag, false)) {
+    Result<bool, FileError | OutOfMemoryError>.Success { value } => value
+    Result<bool, FileError | OutOfMemoryError>.Failure { error } => match move error {
+      FileError _ => false
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+  if !published {
+    drop run Effect.result(FileSystem.removeFile(&pending))
+    return Result<(), Bytes>.failResult(run Bytes.copy(b"cannot publish the compiled LLVM object"))
+  }
+  return Result<(), Bytes>.succeed(())
 }
 
 /// The line-table debug information (`Bitcode.DebugInfo`) of the functions in `fragments` that
@@ -379,8 +671,8 @@ pub effect fn debugInfo(fragments: &[u8], files: &[Bytes], directory: &[u8], opt
 
 /// Merges `fragments` into one bitcode module (`Bitcode.compile`) and compiles it with Clang into
 /// an object in `cacheDir`, returning the object's path. An object already cached for the same
-/// Clang, target, flags and bitcode is returned without running Clang (`CodegenCache`). A
-/// non-empty `debug` (`debugInfo`) adds its line table to the module.
+/// Clang, target, flags and fragments/debug is returned without running `Bitcode.compile` or
+/// Clang (`CodegenCache`). A non-empty `debug` (`debugInfo`) adds its line table to the module.
 pub effect fn compileModule(
   tools: &CcTools,
   fragments: &[u8],
@@ -396,22 +688,9 @@ pub effect fn compileModule(
       run Bytes.copy(b"no Clang found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"),
     )
   }
-  let bitcode = if debug.length > usize.ZERO {
-    run Bitcode.compileDebug(fragments, debug)
-  } else {
-    run Bitcode.compile(fragments)
-  }
-  let triple = clangTriple(target)
-  let mut identity = run Bytes.copy(Bytes.asSlice(&tools.clang))
-  run Bytes.append(&mut identity, b"\x00c-llvm-v1\x00")
-  run Bytes.append(&mut identity, triple)
-  run Bytes.append(&mut identity, b"\x00")
-  run Bytes.append(&mut identity, optFlag(options.optLevel))
-  run Bytes.append(&mut identity, b"\x00lto=")
-  run Bytes.append(&mut identity, ltoTag(options.lto))
-  run Bytes.append(&mut identity, if options.wasmSjlj { b"\x00sjlj" } else { b"\x00" })
-  let digest = ContentHash.of(Bytes.asSlice(&bitcode))
-  let objRes = run Effect.result(CodegenCache.wholeObject(cacheDir, Bytes.asSlice(&identity), digest, false))
+  let fragDigest = computeFragmentDigest(fragments, debug)
+  let identity = run buildModuleIdentity(tools, target, options)
+  let objRes = run Effect.result(CodegenCache.wholeObject(cacheDir, Bytes.asSlice(&identity), fragDigest, false))
   let object = match move objRes {
     Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
     Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
@@ -424,78 +703,323 @@ pub effect fn compileModule(
       return Result<Path, Bytes>.succeed(move object)
     }
   }
-  let mut bcName = run Bytes.copy(Path.rawBytes(&object))
-  run Bytes.append(&mut bcName, b".bc")
-  let bcPath = match move run Effect.result(Path.fromBytes(Bytes.asSlice(&bcName))) {
-    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM cache path")) }
-      OutOfMemoryError oom => { fail move oom }
+  match move run compileMissedModule(tools, fragments, debug, target, options, &object, b"s") {
+    Result<(), Bytes>.Success { .. } => { return Result<Path, Bytes>.succeed(move object) }
+    Result<(), Bytes>.Failure { error } => { return Result<Path, Bytes>.failResult(move error) }
+  }
+}
+
+struct LlvmWorkerTask {
+  jobIndex: usize,
+  fragments: Bytes,
+  debug: Bytes,
+  options: ModuleOptions,
+  objectPath: Bytes,
+}
+
+impl Transferable for LlvmWorkerTask {}
+
+struct LlvmWorkerBatch {
+  clang: Bytes,
+  pathEnv: Bytes,
+  targetId: Id,
+  tasks: List<LlvmWorkerTask>,
+}
+
+impl Transferable for LlvmWorkerBatch {}
+
+struct LlvmWorkerResult {
+  jobIndex: usize,
+  ok: bool,
+  error: Bytes,
+}
+
+impl Transferable for LlvmWorkerResult {}
+
+struct LlvmResultBatch {
+  items: List<LlvmWorkerResult>,
+}
+
+impl Transferable for LlvmResultBatch {}
+
+struct LlvmPoolInput {
+  batches: List<LlvmWorkerBatch>,
+}
+
+impl Transferable for LlvmPoolInput {}
+
+effect fn runLlvmWorkerBatchFiber(batch: LlvmWorkerBatch) -> LlvmResultBatch ! OutOfMemoryError {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  let mut fs = run OsFileSystem.make("/") |> Effect.provideMut<Allocator>(&mut alloc)
+  let mut proc = OsChildProcess.make()
+  return run runLlvmWorkerBatchCore(&batch)
+    |> Effect.provideMut<FileSystem>(&mut fs)
+    |> Effect.provideMut<ChildProcess>(&mut proc)
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+effect fn runLlvmWorkerBatchCore(batch: &LlvmWorkerBatch) -> LlvmResultBatch
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  let tools = CcTools {
+    clang: run Bytes.copy(Bytes.asSlice(&batch.clang)),
+    pathEnv: run Bytes.copy(Bytes.asSlice(&batch.pathEnv)),
+  }
+  let target = CTarget.forTarget(Target.forId(batch.targetId))
+  let tasks = List<LlvmWorkerTask>.asSlice(&batch.tasks)
+  let mut items = run List<LlvmWorkerResult>.makeWithCapacity(tasks.length)
+  let mut ti = usize.ZERO
+  while ti < tasks.length {
+    let task = &tasks[ti]
+    match move run Effect.result(Path.fromBytes(Bytes.asSlice(&task.objectPath))) {
+      Result<Path, FileError | OutOfMemoryError>.Success { value: object } => {
+        let tag = run makeJobTag(task.jobIndex)
+        match move run compileMissedModule(
+          &tools,
+          Bytes.asSlice(&task.fragments),
+          Bytes.asSlice(&task.debug),
+          &target,
+          task.options,
+          &object,
+          Bytes.asSlice(&tag),
+        ) {
+          Result<(), Bytes>.Success { .. } => {
+            run List<LlvmWorkerResult>.append(&mut items, LlvmWorkerResult {
+              jobIndex: task.jobIndex,
+              ok: true,
+              error: Bytes.make(),
+            })
+          }
+          Result<(), Bytes>.Failure { error } => {
+            run List<LlvmWorkerResult>.append(&mut items, LlvmWorkerResult {
+              jobIndex: task.jobIndex,
+              ok: false,
+              error: move error,
+            })
+          }
+        }
+      }
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => {
+          run List<LlvmWorkerResult>.append(&mut items, LlvmWorkerResult {
+            jobIndex: task.jobIndex,
+            ok: false,
+            error: run Bytes.copy(b"invalid LLVM object cache path"),
+          })
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    ti = ti + usize.ONE
+  }
+  return LlvmResultBatch { items: move items }
+}
+
+effect fn forkAndJoinLlvm(pool: Pool, input: LlvmPoolInput) -> LlvmResultBatch ! OutOfMemoryError | Cancelled {
+  let mut alloc = Allocator.systemAllocatorProvider()
+  return run forkAndJoinLlvmAlloc(move pool, move input.batches) |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+effect fn forkAndJoinLlvmAlloc(
+  pool: Pool,
+  mut batches: List<LlvmWorkerBatch>,
+) -> LlvmResultBatch
+  ! OutOfMemoryError | Cancelled
+  ? &mut Allocator {
+  let mut fibers = List<PoolFiber<LlvmResultBatch, OutOfMemoryError>>.make()
+  while List<LlvmWorkerBatch>.length(&batches) > usize.ZERO {
+    let b = List<LlvmWorkerBatch>.remove(&mut batches, usize.ZERO)
+    let f = run pool.fork(runLlvmWorkerBatchFiber(move b))
+    run List<PoolFiber<LlvmResultBatch, OutOfMemoryError>>.append(&mut fibers, move f)
+  }
+  let mut results = List<LlvmWorkerResult>.make()
+  while List<PoolFiber<LlvmResultBatch, OutOfMemoryError>>.length(&fibers) > usize.ZERO {
+    let f = List<PoolFiber<LlvmResultBatch, OutOfMemoryError>>.remove(&mut fibers, usize.ZERO)
+    let mut rb = run f.join()
+    while List<LlvmWorkerResult>.length(&rb.items) > usize.ZERO {
+      let r = List<LlvmWorkerResult>.remove(&mut rb.items, usize.ZERO)
+      run List<LlvmWorkerResult>.append(&mut results, move r)
     }
   }
-  if let Result<(), FileError>.Failure { .. } = move run Effect.result(FileSystem.writeFile(&bcPath, Bytes.asSlice(&bitcode))) {
-    return Result<Path, Bytes>.failResult(run Bytes.copy(b"cannot write LLVM bitcode"))
+  return LlvmResultBatch { items: move results }
+}
+
+/// Compiles `jobs` into cached objects in `cacheDir` in original job order, using zero-`Bitcode.compile`
+/// cache hits on the parent thread and parallel `ThreadPool` compilation across up to `workerCount`
+/// workers when 2 or more modules miss the cache.
+pub effect fn compileModulesParallel(
+  tools: &CcTools,
+  jobs: &[ModuleCompileJob],
+  target: &CTarget,
+  cacheDir: &Path,
+  workerCount: usize,
+) -> Result<List<Path>, Bytes>
+  ! OutOfMemoryError
+  ? &mut FileSystem | &mut ChildProcess | &mut Allocator {
+  if jobs.length == usize.ZERO {
+    return Result<List<Path>, Bytes>.succeed(List<Path>.make())
   }
-  let pending = match move run Effect.result(CodegenCache.pending(&object, b"")) {
-    Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path")) }
-      OutOfMemoryError oom => { fail move oom }
+  if !tools.hasClang() {
+    return Result<List<Path>, Bytes>.failResult(
+      run Bytes.copy(b"no Clang found for the LLVM backend (pass --clang=<path> or set SILK_CLANG)"),
+    )
+  }
+
+  // Phase 1 (parent thread): resolve cached object paths via `fragDigest` without running
+  // `Bitcode.compile`, collecting unique missed job indices.
+  let mut objects = run List<Path>.makeWithCapacity(jobs.length)
+  let mut missIndices = List<usize>.make()
+  let mut ji = usize.ZERO
+  while ji < jobs.length {
+    let fragDigest = computeFragmentDigest(Bytes.asSlice(&jobs[ji].fragments), Bytes.asSlice(&jobs[ji].debug))
+    let identity = run buildModuleIdentity(tools, target, jobs[ji].options)
+    let objRes = run Effect.result(CodegenCache.wholeObject(cacheDir, Bytes.asSlice(&identity), fragDigest, false))
+    let object = match move objRes {
+      Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
+      Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+        FileError _ => { return Result<List<Path>, Bytes>.failResult(run Bytes.copy(b"cannot create the LLVM object cache directory")) }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+    let mut cached = false
+    if let Result<bool, FileError>.Success { value: exists } = move run Effect.result(FileSystem.exists(&object)) {
+      cached = exists
+    }
+    if !cached {
+      let objBytes = Path.rawBytes(&object)
+      let objSliceSoFar = List<Path>.asSlice(&objects)
+      let missSliceSoFar = List<usize>.asSlice(&missIndices)
+      let mut alreadyScheduled = false
+      let mut mi = usize.ZERO
+      while mi < missSliceSoFar.length {
+        if sameBytes(Path.rawBytes(&objSliceSoFar[missSliceSoFar[mi]]), objBytes) {
+          alreadyScheduled = true
+          break
+        }
+        mi = mi + usize.ONE
+      }
+      drop missSliceSoFar
+      drop objSliceSoFar
+      drop objBytes
+      if !alreadyScheduled {
+        run List<usize>.append(&mut missIndices, ji)
+      }
+    }
+    run List<Path>.append(&mut objects, move object)
+    ji = ji + usize.ONE
+  }
+
+  // Phase 2: 0 misses -> cached paths; 1 miss (or 1 worker) -> inline; >= 2 misses -> ThreadPool.
+  let missCount = List<usize>.length(&missIndices)
+  if missCount == usize.ZERO {
+    return Result<List<Path>, Bytes>.succeed(move objects)
+  }
+
+  let effWorkers = if workerCount == usize.ZERO {
+    usize.ONE
+  } else if workerCount > missCount {
+    missCount
+  } else {
+    workerCount
+  }
+
+  let mut runInline = missCount == usize.ONE || effWorkers <= usize.ONE
+  if !runInline {
+    match move run Effect.result(ThreadPool.make(effWorkers)) {
+      Result<ThreadPool, OutOfMemoryError | SpawnError>.Success { value: threads } => {
+        let mut batches = run List<LlvmWorkerBatch>.makeWithCapacity(effWorkers)
+        let mut bi = usize.ZERO
+        while bi < effWorkers {
+          run List<LlvmWorkerBatch>.append(&mut batches, LlvmWorkerBatch {
+            clang: run Bytes.copy(Bytes.asSlice(&tools.clang)),
+            pathEnv: run Bytes.copy(Bytes.asSlice(&tools.pathEnv)),
+            targetId: target.id(),
+            tasks: List<LlvmWorkerTask>.make(),
+          })
+          bi = bi + usize.ONE
+        }
+        let objSlice = List<Path>.asSlice(&objects)
+        let missSlice = List<usize>.asSlice(&missIndices)
+        let mut mi = usize.ZERO
+        while mi < missCount {
+          let idx = missSlice[mi]
+          let shard = mi % effWorkers
+          let bMut = List<LlvmWorkerBatch>.asMutSlice(&mut batches)
+          run List<LlvmWorkerTask>.append(&mut bMut[shard].tasks, LlvmWorkerTask {
+            jobIndex: idx,
+            fragments: run Bytes.copy(Bytes.asSlice(&jobs[idx].fragments)),
+            debug: run Bytes.copy(Bytes.asSlice(&jobs[idx].debug)),
+            options: jobs[idx].options,
+            objectPath: run Bytes.copy(Path.rawBytes(&objSlice[idx])),
+          })
+          mi = mi + usize.ONE
+        }
+        drop missSlice
+        drop objSlice
+        let pool = threads.pool()
+        let poolIn = LlvmPoolInput { batches: move batches }
+        let doneRes = run Effect.result(pool.block(forkAndJoinLlvm(pool.clone(), move poolIn)))
+        drop threads
+        match move doneRes {
+          Result<LlvmResultBatch, OutOfMemoryError | Cancelled>.Success { value } => {
+            let resSlice = List<LlvmWorkerResult>.asSlice(&value.items)
+            let mut firstFailIdx = usize.MAX
+            let mut firstFailPos = usize.MAX
+            let mut ri = usize.ZERO
+            while ri < resSlice.length {
+              if !resSlice[ri].ok && resSlice[ri].jobIndex < firstFailIdx {
+                firstFailIdx = resSlice[ri].jobIndex
+                firstFailPos = ri
+              }
+              ri = ri + usize.ONE
+            }
+            if firstFailPos != usize.MAX {
+              return Result<List<Path>, Bytes>.failResult(run Bytes.copy(Bytes.asSlice(&resSlice[firstFailPos].error)))
+            }
+            return Result<List<Path>, Bytes>.succeed(move objects)
+          }
+          Result<LlvmResultBatch, OutOfMemoryError | Cancelled>.Failure { error } => match move error {
+            OutOfMemoryError oom => { fail move oom }
+            Cancelled _ => {
+              return Result<List<Path>, Bytes>.failResult(run Bytes.copy(b"parallel LLVM compilation cancelled"))
+            }
+          }
+        }
+      }
+      Result<ThreadPool, OutOfMemoryError | SpawnError>.Failure { error } => match move error {
+        OutOfMemoryError oom => { fail move oom }
+        SpawnError _ => {
+          runInline = true
+        }
+      }
     }
   }
-  let mut req = match move run Effect.result(toolRequest(tools)) {
-    Result<ProcessRequest, FileError | OutOfMemoryError>.Success { value } => move value
-    Result<ProcessRequest, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid Clang path")) }
-      OutOfMemoryError oom => { fail move oom }
+
+  if runInline {
+    let objSlice = List<Path>.asSlice(&objects)
+    let missSlice = List<usize>.asSlice(&missIndices)
+    let mut mi = usize.ZERO
+    while mi < missCount {
+      let idx = missSlice[mi]
+      let tag = run makeJobTag(idx)
+      match move run compileMissedModule(
+        tools,
+        Bytes.asSlice(&jobs[idx].fragments),
+        Bytes.asSlice(&jobs[idx].debug),
+        target,
+        jobs[idx].options,
+        &objSlice[idx],
+        Bytes.asSlice(&tag),
+      ) {
+        Result<(), Bytes>.Success { .. } => {}
+        Result<(), Bytes>.Failure { error } => {
+          return Result<List<Path>, Bytes>.failResult(move error)
+        }
+      }
+      mi = mi + usize.ONE
     }
   }
-  run ChildProcess.addArgument(&mut req, "-x")
-  run ChildProcess.addArgument(&mut req, "ir")
-  run ChildProcess.addArgument(&mut req, "-c")
-  run ChildProcess.addArgumentBytes(&mut req, optFlag(options.optLevel))
-  run ChildProcess.addArgument(&mut req, "-Wno-override-module")
-  run ChildProcess.addArgument(&mut req, "-target")
-  run ChildProcess.addArgumentBytes(&mut req, triple)
-  if options.lto == CcLto.Thin {
-    run ChildProcess.addArgument(&mut req, "-flto=thin")
-  }
-  if options.wasmSjlj {
-    run ChildProcess.addArgument(&mut req, "-mexception-handling")
-    run ChildProcess.addArgument(&mut req, "-mllvm")
-    run ChildProcess.addArgument(&mut req, "-wasm-enable-sjlj")
-  }
-  match move run Effect.result(addPathArgument(&mut req, &bcPath)) {
-    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
-    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM bitcode path")) }
-      OutOfMemoryError oom => { fail move oom }
-    }
-  }
-  run ChildProcess.addArgument(&mut req, "-o")
-  match move run Effect.result(addPathArgument(&mut req, &pending)) {
-    Result<(), FileError | OutOfMemoryError>.Success { .. } => {}
-    Result<(), FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError _ => { return Result<Path, Bytes>.failResult(run Bytes.copy(b"invalid LLVM object path")) }
-      OutOfMemoryError oom => { fail move oom }
-    }
-  }
-  let ran = run runTool(&req, b"clang -x ir -c")
-  drop run Effect.result(FileSystem.removeFile(&bcPath))
-  if let Result<(), Bytes>.Failure { error } = move ran {
-    return Result<Path, Bytes>.failResult(move error)
-  }
-  let published = match move run Effect.result(CodegenCache.publish(&object, b"", false)) {
-    Result<bool, FileError | OutOfMemoryError>.Success { value } => value
-    Result<bool, FileError | OutOfMemoryError>.Failure { error } => match move error {
-      FileError _ => false
-      OutOfMemoryError oom => { fail move oom }
-    }
-  }
-  if !published {
-    return Result<Path, Bytes>.failResult(run Bytes.copy(b"cannot publish the compiled LLVM object"))
-  }
-  return Result<Path, Bytes>.succeed(move object)
+  return Result<List<Path>, Bytes>.succeed(move objects)
 }
 
 /// Links ThinLTO bitcode `objects` (plus native `extraArgs` such as `-L`/`-l`) into `output`

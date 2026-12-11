@@ -2061,12 +2061,15 @@ effect fn linkCrossTargetExecutable(
 }
 
 /// The per-unit `SLKF` fragments of `units` (consuming each unit's SSA). With `prefixed`, each
-/// unit's internal symbols are qualified (`__cc<index>_`) so the fragments merge into one module.
+/// unit's internal symbols are qualified with a stable position-independent prefix
+/// (`__u_<hex16>_`) so fragments merge cleanly into hash-bucketed CGUs or whole-program LTO.
+/// With `mergeDebug`, each unit's debug file base advances across units for whole-program `-g`.
 effect fn emitLlvmFragments(
   units: &mut [CompiledUnit],
   names: &[Bytes],
   target: &CTarget,
   prefixed: bool,
+  mergeDebug: bool,
   lines: bool,
   sjlj: &mut List<bool>,
 ) -> Result<List<Bytes>, Bytes>
@@ -2085,7 +2088,7 @@ effect fn emitLlvmFragments(
       continue
     }
     let unitLines = if lines { Option<u64>.some(fileBase) } else { Option<u64>.none() }
-    if prefixed {
+    if mergeDebug {
       fileBase = fileBase + usize.toU64(List<Bytes>.length(&units[ui].opt.llvmFiles))
     }
     let mut fns = run takeFunctions(&mut units[ui].opt.llvmFunctions)
@@ -2132,13 +2135,29 @@ effect fn emitLlvmFragments(
         )
       }
     }
+    let name: &[u8] = if ui < names.length { Bytes.asSlice(&names[ui]) } else { b"" }
     let mut prefix = Bytes.make()
     if prefixed {
-      run Bytes.append(&mut prefix, b"__cc")
-      run appendDecimalU32(&mut prefix, usize.toU32(ui))
+      let mut dupName = name.length == usize.ZERO
+      if !dupName {
+        let mut dj = usize.ZERO
+        while dj < names.length {
+          if dj != ui && sameBytes(Bytes.asSlice(&names[dj]), name) {
+            dupName = true
+            break
+          }
+          dj = dj + usize.ONE
+        }
+      }
+      let nh = ContentHash.of(name)
+      run Bytes.append(&mut prefix, b"__u_")
+      run appendHexU64(&mut prefix, nh.high)
       run Bytes.append(&mut prefix, b"_")
+      if dupName {
+        run appendDecimalU32(&mut prefix, usize.toU32(ui))
+        run Bytes.append(&mut prefix, b"_")
+      }
     }
-    let name: &[u8] = if ui < names.length { Bytes.asSlice(&names[ui]) } else { b"" }
     match move run LLVM.emitUnitFragment(move fns, move objs, target, Bytes.asSlice(&prefix), name, unitLines) {
       Result<Bytes, Bytes>.Success { value } => { run List<Bytes>.append(&mut out, move value) }
       Result<Bytes, Bytes>.Failure { error } => { return Result<List<Bytes>, Bytes>.failResult(move error) }
@@ -2148,9 +2167,16 @@ effect fn emitLlvmFragments(
   return Result<List<Bytes>, Bytes>.succeed(move out)
 }
 
-effect fn llvmCacheDir(workingDir: &[u8], outPath: &[u8]) -> Path
+effect fn llvmCacheDir(workingDir: &[u8], cacheDirOpt: &Option<Bytes>, outPath: &[u8]) -> Path
   ! FileError | OutOfMemoryError
   ? &mut Allocator {
+  if let Option<Bytes>.Some { value: cd } = &cacheDirOpt.* {
+    if Bytes.length(&cd) > usize.ZERO {
+      let resolved = run resolveAgainst(workingDir, Bytes.asSlice(&cd))
+      let dir = run joinPath(Bytes.asSlice(&resolved), b"llvm-obj")
+      return run Path.fromBytes(Bytes.asSlice(&dir))
+    }
+  }
   if outPath.length == usize.ZERO || sameBytes(outPath, b"/dev/null") || sameBytes(outPath, b"-") {
     let dir = run joinPath(workingDir, Config.UNIT_CACHE_DIR)
     return run Path.fromBytes(Bytes.asSlice(&dir))
@@ -2242,11 +2268,13 @@ effect fn runLlvmBackend(
   let lines = opts.debugLevel > 0
   let fullLto = isLink && opts.lto == CcLto.Full
   let thinLto = opts.lto == CcLto.Thin
+  let needPrefix = fullLto || (isLink && !thinLto && List<CompiledUnit>.length(&units.*) > usize.ONE)
   let mut sjlj = List<bool>.make()
   let fragments = match move run emitLlvmFragments(
     List<CompiledUnit>.asMutSlice(&mut units.*),
     List<Bytes>.asSlice(&unitNames),
     target,
+    needPrefix,
     fullLto,
     lines,
     &mut sjlj,
@@ -2297,6 +2325,7 @@ effect fn runLlvmBackend(
       List<CompiledUnit>.asMutSlice(&mut freshUnits),
       List<Bytes>.asSlice(&unitNames),
       target,
+      needPrefix,
       fullLto,
       lines,
       &mut freshSjlj,
@@ -2321,7 +2350,7 @@ effect fn runLlvmBackend(
     Option<Bytes>.Some { value: oPath } => run resolveAgainst(build.workingDir, Bytes.asSlice(&oPath))
     Option<Bytes>.None => if isLink { run joinPath(build.workingDir, b"a.out") } else { Bytes.make() }
   }
-  let cacheDir = match move run Effect.result(llvmCacheDir(build.workingDir, Bytes.asSlice(&outPath))) {
+  let cacheDir = match move run Effect.result(llvmCacheDir(build.workingDir, &opts.cacheDir, Bytes.asSlice(&outPath))) {
     Result<Path, FileError | OutOfMemoryError>.Success { value } => move value
     Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
       FileError _ => {
@@ -2332,15 +2361,22 @@ effect fn runLlvmBackend(
     }
   }
 
-  // Compile modules into objects: one per unit, or one whole-program module under `-flto`.
-  let mut objects = List<Path>.make()
+  let mut anySjlj = false
+  let mut sji = usize.ZERO
+  while sji < sjljSlice.length {
+    if sjljSlice[sji] { anySjlj = true }
+    sji = sji + usize.ONE
+  }
+  let workerCount: usize = if opts.jobs > 0 { u32.toUsize(opts.jobs) } else { 4 }
+
+  // Compile modules into objects: whole-program under `-flto`, stably hash-bucketed CGUs for
+  // multi-unit non-debug links, or one per unit otherwise, compiled in parallel via `ThreadPool`.
+  let mut jobs = List<LLVM.ModuleCompileJob>.make()
   if fullLto {
     let mut merged = Bytes.make()
-    let mut anySjlj = false
     let mut k = usize.ZERO
     while k < fragSlice.length {
       run Bytes.append(&mut merged, Bytes.asSlice(&fragSlice[k]))
-      if k < sjljSlice.length && sjljSlice[k] { anySjlj = true }
       k = k + usize.ONE
     }
     let mo = LLVM.ModuleOptions { optLevel: opts.optLevel, lto: CcLto.Full, wasmSjlj: anySjlj }
@@ -2365,13 +2401,54 @@ effect fn runLlvmBackend(
         Bytes.asSlice(&merged), List<Bytes>.asSlice(&files), build.workingDir, opts.optLevel != CcOptLevel.O0,
       )
     }
-    match move run LLVM.compileModule(build.tools, Bytes.asSlice(&merged), Bytes.asSlice(&debug), target, mo, &cacheDir) {
-      Result<Path, Bytes>.Success { value } => { run List<Path>.append(&mut objects, move value) }
-      Result<Path, Bytes>.Failure { error } => {
-        run Bytes.append(&mut errOut, b"vel: ")
-        run Bytes.append(&mut errOut, Bytes.asSlice(&error))
-        run Bytes.append(&mut errOut, b"\n")
-        return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+    run List<LLVM.ModuleCompileJob>.append(&mut jobs, LLVM.ModuleCompileJob {
+      fragments: move merged,
+      debug: move debug,
+      options: mo,
+    })
+  } else if isLink && !fullLto && !thinLto && !lines && fragSlice.length > usize.ONE && !anySjlj {
+    let mut totalBytes = usize.ZERO
+    let mut k = usize.ZERO
+    while k < fragSlice.length {
+      totalBytes = totalBytes + Bytes.length(&fragSlice[k])
+      k = k + usize.ONE
+    }
+    let targetBucketBytes: usize = if opts.optLevel == CcOptLevel.O0 || opts.optLevel == CcOptLevel.Og {
+      262144
+    } else {
+      65536
+    }
+    let mut bucketCount = if totalBytes == usize.ZERO {
+      usize.ONE
+    } else {
+      (totalBytes + targetBucketBytes - usize.ONE) / targetBucketBytes
+    }
+    if bucketCount < usize.ONE { bucketCount = usize.ONE }
+    if bucketCount > 16 { bucketCount = 16 }
+    let mut buckets = run List<Bytes>.makeWithCapacity(bucketCount)
+    let mut bi = usize.ZERO
+    while bi < bucketCount {
+      run List<Bytes>.append(&mut buckets, Bytes.make())
+      bi = bi + usize.ONE
+    }
+    let unitNamesSlice = List<Bytes>.asSlice(&unitNames)
+    k = usize.ZERO
+    while k < fragSlice.length {
+      let uName: &[u8] = if k < unitNamesSlice.length { Bytes.asSlice(&unitNamesSlice[k]) } else { b"" }
+      let bIdx = u64.toUsize(ContentHash.of(uName).low % usize.toU64(bucketCount))
+      let bMut = List<Bytes>.asMutSlice(&mut buckets)
+      run Bytes.append(&mut bMut[bIdx], Bytes.asSlice(&fragSlice[k]))
+      k = k + usize.ONE
+    }
+    let mo = LLVM.ModuleOptions { optLevel: opts.optLevel, lto: CcLto.None, wasmSjlj: false }
+    while List<Bytes>.length(&buckets) > usize.ZERO {
+      let bFrag = List<Bytes>.remove(&mut buckets, usize.ZERO)
+      if Bytes.length(&bFrag) > usize.ZERO {
+        run List<LLVM.ModuleCompileJob>.append(&mut jobs, LLVM.ModuleCompileJob {
+          fragments: move bFrag,
+          debug: Bytes.make(),
+          options: mo,
+        })
       }
     }
   } else {
@@ -2396,16 +2473,28 @@ effect fn runLlvmBackend(
           Bytes.asSlice(&fragSlice[k]), List<Bytes>.asSlice(&files), build.workingDir, opts.optLevel != CcOptLevel.O0,
         )
       }
-      match move run LLVM.compileModule(build.tools, Bytes.asSlice(&fragSlice[k]), Bytes.asSlice(&debug), target, mo, &cacheDir) {
-        Result<Path, Bytes>.Success { value } => { run List<Path>.append(&mut objects, move value) }
-        Result<Path, Bytes>.Failure { error } => {
-          run Bytes.append(&mut errOut, b"vel: ")
-          run Bytes.append(&mut errOut, Bytes.asSlice(&error))
-          run Bytes.append(&mut errOut, b"\n")
-          return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
-        }
-      }
+      run List<LLVM.ModuleCompileJob>.append(&mut jobs, LLVM.ModuleCompileJob {
+        fragments: run Bytes.copy(Bytes.asSlice(&fragSlice[k])),
+        debug: move debug,
+        options: mo,
+      })
       k = k + usize.ONE
+    }
+  }
+
+  let mut objects = match move run LLVM.compileModulesParallel(
+    build.tools,
+    List<LLVM.ModuleCompileJob>.asSlice(&jobs),
+    target,
+    &cacheDir,
+    workerCount,
+  ) {
+    Result<List<Path>, Bytes>.Success { value } => move value
+    Result<List<Path>, Bytes>.Failure { error } => {
+      run Bytes.append(&mut errOut, b"vel: ")
+      run Bytes.append(&mut errOut, Bytes.asSlice(&error))
+      run Bytes.append(&mut errOut, b"\n")
+      return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
     }
   }
   if !isLink {
@@ -2506,14 +2595,50 @@ effect fn runLlvmBackend(
   }
 
   if target.id() != TargetId.Aarch64AppleDarwin {
-    let mut anySjlj = false
-    let mut si = usize.ZERO
-    while si < sjljSlice.length {
-      if sjljSlice[si] { anySjlj = true }
-      si = si + usize.ONE
-    }
     let noStdLib = hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nostdlib")
       || hasLinkerArg(List<Bytes>.asSlice(&opts.linkerArgs), b"-nodefaultlibs")
+    if target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink {
+      let mut linkInputs = List<NativeLinkInput>.make()
+      let mut oi = usize.ZERO
+      while oi < objSlice.length {
+        match move run Effect.result(Path.fromBytes(Path.rawBytes(&objSlice[oi]))) {
+          Result<Path, FileError | OutOfMemoryError>.Success { value: objPath } => {
+            let mut member = run Bytes.copy(b"unit")
+            run appendDecimalU32(&mut member, usize.toU32(oi))
+            run Bytes.append(&mut member, b".o")
+            run List<NativeLinkInput>.append(&mut linkInputs, NativeLinkInput.Object { path: move objPath, memberName: move member })
+          }
+          Result<Path, FileError | OutOfMemoryError>.Failure { error } => match move error {
+            FileError _ => {}
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+        oi = oi + usize.ONE
+      }
+      let userInputs = build.nativeLinkInputs
+      let mut ui = usize.ZERO
+      while ui < userInputs.length {
+        run List<NativeLinkInput>.append(&mut linkInputs, run NLI.copy(&userInputs[ui]))
+        ui = ui + usize.ONE
+      }
+      let mut noSilkUnits = List<CompiledUnit>.make()
+      if let Result<Bytes, Bytes>.Success { value: exeBytes } = move run CU.linkX86ElfExecutable(
+        List<CompiledUnit>.asMutSlice(&mut noSilkUnits),
+        List<NativeLinkInput>.asSlice(&linkInputs),
+        build.hosted && !noStdLib,
+      ) {
+        if !sameBytes(Bytes.asSlice(&outPath), b"/dev/null") {
+          if let Result<(), FileError>.Failure { .. } = move run writeFileBytes(Bytes.asSlice(&outPath), Bytes.asSlice(&exeBytes)) {
+            run Bytes.append(&mut errOut, b"vel: failed to write executable `")
+            run Bytes.append(&mut errOut, Bytes.asSlice(&outPath))
+            run Bytes.append(&mut errOut, b"`\n")
+            return CcOutcome { status: 1, output: Bytes.make(), errors: move errOut }
+          }
+          drop run CU.makeBinaryExecutable(Bytes.asSlice(&outPath))
+        }
+        return CcOutcome { status: 0, output: Bytes.make(), errors: move errOut }
+      }
+    }
     match move run linkCrossTargetExecutable(
       target,
       Bytes.asSlice(&build.tools.clang),
@@ -3276,6 +3401,7 @@ effect fn runVelWorkerBatchCore(spec: &VelWorkerBatchSpec) -> VelLevelBatch
           List<CompiledUnit>.asMutSlice(&mut unitsArr),
           List<Bytes>.asSlice(&namesArr),
           &target,
+          true,
           false,
           spec.unitCfg.emitDebug,
           &mut sjlj,
@@ -3710,7 +3836,7 @@ effect fn runVelCompileCommand(
   }
   let velOptLevel = velOptLevelFromCc(opts.optLevel)
   let debugInfoFlag = opts.debugLevel > 0
-  let backendTag: u32 = if useLlvm { 1 } else { 0 }
+  let backendTag: u32 = if useLlvm { 2 } else { 0 }
   let debugFlag: u32 = if debugInfoFlag { 1 } else { 0 }
   let sortedCfgFlags = run canonicalizeCfgFlags(List<Bytes>.asSlice(&opts.cfgFlags))
   let mut modeSemStream = ContentHash.stream()
@@ -4444,6 +4570,7 @@ effect fn runVelCompileCommand(
                 List<CompiledUnit>.asMutSlice(&mut oneUnit),
                 List<Bytes>.asSlice(&oneName),
                 resolvedTarget,
+                true,
                 false,
                 unitCfg.emitDebug,
                 &mut sjlj,
