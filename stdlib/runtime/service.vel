@@ -1,8 +1,9 @@
 // Unified suspendible Runtime effect service, Fiber<T, E>, FiberScope, and structured concurrency combinators (`std.runtime.service`).
-import std.mem.layout { of }
-import std.mem.allocator { Allocator, AllocRef }
+import std.mem.layout { AllocError, of }
+import std.mem.allocator { Allocator, AllocRef, allocRawArray, allocRawArrayZeroed, freeRawArray }
 import std.collections.vec { Vec }
 import std.os.thread as os_thread
+import std.sync.atomic { Ordering, AtomicBool, AtomicUsize }
 import std.runtime.types {
   Unit,
   NoErr,
@@ -39,6 +40,7 @@ pub suspend interface Runtime {
   fn parkTimeoutRaw(self: &mut Self, timeoutMs: u64, interruptible: bool) -> u8;
   fn cancelPark(self: &mut Self);
   fn allocator(self: &Self) -> AllocRef;
+  fn workerCount(self: &Self) -> usize;
 }
 
 impl RuntimeRef {
@@ -72,6 +74,14 @@ impl RuntimeRef {
       d: *dyn Runtime = {};
       _ := __builtin_memcpy((*void)&mut d, (*const void)&self._raw[0], sizeof(*dyn Runtime));
       d.interrupterIdRaw()
+    };
+  }
+
+  pub fn workerCount(self: Self) -> usize {
+    return unsafe {
+      d: *dyn Runtime = {};
+      _ := __builtin_memcpy((*void)&mut d, (*const void)&self._raw[0], sizeof(*dyn Runtime));
+      d.workerCount()
     };
   }
 }
@@ -180,6 +190,13 @@ impl Runtime for RuntimeRef {
       d: *dyn Runtime = {};
       _ := __builtin_memcpy((*void)&mut d, (*const void)&self._raw[0], sizeof(*dyn Runtime));
       d.allocator()
+    };
+  }
+  fn workerCount(self: &Self) -> usize {
+    return unsafe {
+      d: *dyn Runtime = {};
+      _ := __builtin_memcpy((*void)&mut d, (*const void)&self._raw[0], sizeof(*dyn Runtime));
+      d.workerCount()
     };
   }
 }
@@ -1149,4 +1166,569 @@ pub effect fn uninterruptibleVoid(eff: Effect<void ? Runtime>) ? Runtime {
     .Fail(_) => { Effect.interrupt(); },
     .Interrupted(_) => { Effect.interrupt(); },
   };
+}
+
+pub effect fn workerCount() -> usize ? Runtime {
+  return Runtime.workerCount();
+}
+
+// ============================================================================
+// Bounded-fiber structured data-parallel combinators (`? Runtime`)
+// ============================================================================
+pub fn _parEffectiveWorkers(count: usize, maxConcurrency: usize, rtWorkers: usize) -> usize {
+  if (count <= 1) return count;
+  rw := (rtWorkers == 0) ? (usize)1 : rtWorkers;
+  w := (maxConcurrency == 0) ? rw : maxConcurrency;
+  if (w > rw) w = rw;
+  if (w > count) w = count;
+  if (w == 0) w = 1;
+  return w;
+}
+
+pub struct _ParCursor {
+  pub nextIdx: AtomicUsize,
+  pub stop: AtomicBool,
+  pub count: usize,
+};
+
+pub owned struct _ParCancelGuard {
+  pub stop: *AtomicBool,
+  pub armed: bool,
+};
+
+impl Drop for _ParCancelGuard {
+  fn drop(self: &mut Self) {
+    if (self.armed && self.stop != nullptr) {
+      unsafe { self.stop->store(true, Ordering.Release); }
+    }
+  }
+}
+
+pub fn _parCancelGuardNew(flag: &mut AtomicBool) -> _ParCancelGuard {
+  g: _ParCancelGuard = {
+    .stop = unsafe { (*AtomicBool)flag },
+    .armed = true,
+  };
+  return g;
+}
+
+pub struct _ParRunArg {
+  pub workerFn: *fn(*void),
+  pub ctx: *void,
+};
+
+unsafe impl Send for _ParRunArg {}
+
+pub effect fn _parRawWorker(arg: _ParRunArg) ? Runtime {
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+  f := arg.workerFn;
+  f(arg.ctx);
+}
+
+pub struct _ParRunner {
+  pub _unused: u8,
+};
+
+impl _ParRunner {
+  pub effect fn execute(
+    effWorkers: usize,
+    workerFn: *fn(*void),
+    ctx: *void,
+  ) ? Runtime {
+    rtAlloc := Runtime.allocator();
+    scope := run FiberScope.open();
+    cursor := unsafe { (*_ParCursor)ctx };
+    cancelGuard := _parCancelGuardNew(unsafe { &mut cursor->stop });
+    fibers := Vec<Fiber<Unit, NoErr>>.new(rtAlloc);
+    spawnCount := effWorkers - 1;
+    arg : _ParRunArg = { .workerFn = workerFn, .ctx = ctx };
+    match fibers.reserve(spawnCount) {
+      .Ok(_) => {
+        w: usize = 0;
+        while (w < spawnCount) {
+          sa := rtAlloc;
+          f := run scope.forkVoid(Effect.alloc(&mut sa, _parRawWorker(arg)));
+          if (f._state != nullptr) {
+            _ := fibers.push(f);
+          }
+          w += 1;
+        }
+      },
+      .Err(_) => {},
+    };
+
+    // Parent fiber also participates as a worker, guaranteeing forward progress even under spawn OOM.
+    workerFn(ctx);
+
+    while (true) {
+      match fibers.pop() {
+        .Some(f) => { _ := run f.await(); },
+        .None => { break; },
+      };
+    }
+    cancelGuard.armed = false;
+    run scope.close();
+  }
+}
+
+pub struct _ParTryState<E> {
+  pub cursor: _ParCursor,
+  pub errClaimed: AtomicBool,
+  pub firstErr: Option<E>,
+};
+
+pub fn _parTryRecordError<E>(st: *_ParTryState<E>, err: E) {
+  unsafe {
+    st->cursor.stop.store(true, Ordering.Release);
+    prev := st->errClaimed.swap(true, Ordering.AcqRel);
+    if (!prev) {
+      wrapped: Option<E> = Option<E>.Some(err);
+      _ := __builtin_memcpy((*void)&mut st->firstErr, (*const void)&wrapped, sizeof(Option<E>));
+      empty: Option<E> = Option<E>.None;
+      _ := __builtin_memcpy((*void)&mut wrapped, (*const void)&empty, sizeof(Option<E>));
+    } else {
+      dropErr := err;
+      _ := &dropErr;
+    }
+  }
+}
+
+pub owned struct _ParSlotBuffer<T> {
+  pub alloc: AllocRef,
+  pub slots: *T,
+  pub initFlags: *u8,
+  pub count: usize,
+  pub active: bool,
+};
+
+impl<T> Drop for _ParSlotBuffer<T> {
+  fn drop(self: &mut Self) {
+    if (self.active) {
+      i: usize = 0;
+      while (i < self.count) {
+        if (unsafe { *(self.initFlags + i) != 0 }) {
+          if (sizeof(T) > 0) {
+            unsafe { Mem.dropInPlace<T>(self.slots + i); }
+          }
+        }
+        i += 1;
+      }
+      unsafe {
+        freeRawArray<T>(self.alloc, self.slots, self.count);
+        freeRawArray<u8>(self.alloc, self.initFlags, self.count);
+      }
+      self.active = false;
+    }
+  }
+}
+
+pub struct _ParForEachCtx {
+  pub cursor: _ParCursor,
+  pub body: fn(usize),
+};
+
+pub fn _parForEachWorkerFn(raw: *void) {
+  ctx := unsafe { (*_ParForEachCtx)raw };
+  count := unsafe { ctx->cursor.count };
+  body := unsafe { ctx->body };
+  while (true) {
+    if (unsafe { ctx->cursor.stop.load(Ordering.Acquire) }) {
+      break;
+    }
+    idx := unsafe { ctx->cursor.nextIdx.fetchAdd(1, Ordering.Relaxed) };
+    if (idx >= count) {
+      break;
+    }
+    body(idx);
+  }
+}
+
+// Runs `body(0..count)` across up to `maxConcurrency` bounded fibers on the active `Runtime`.
+// Defaults to `Runtime.workerCount()` when `maxConcurrency == 0`, and executes inline with zero
+// fiber overhead when `effectiveWorkers <= 1` (e.g. under `LocalScheduler` or `count <= 1`).
+pub effect fn forEachPar(count: usize, maxConcurrency: usize, body: send fn(usize)) ? Runtime {
+  if (count == 0) return;
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+  effWorkers := _parEffectiveWorkers(count, maxConcurrency, Runtime.workerCount());
+  if (effWorkers <= 1) {
+    i : usize = 0;
+    while (i < count) {
+      body(i);
+      i += 1;
+    }
+    return;
+  }
+
+  ctx: _ParForEachCtx = {
+    .cursor = {
+      .nextIdx = AtomicUsize.new(0),
+      .stop = AtomicBool.new(false),
+      .count = count,
+    },
+    .body = body,
+  };
+  workerFn: *fn(*void) = _parForEachWorkerFn;
+  run _ParRunner.execute(effWorkers, workerFn, unsafe { (*void)&mut ctx });
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+}
+
+pub struct _ParForEachTryCtx<E> {
+  pub state: _ParTryState<E>,
+  pub body: fn(usize) -> Result<bool, E>,
+};
+
+pub fn _parForEachTryWorkerFn<E: Send>(raw: *void) {
+  ctx := unsafe { (*_ParForEachTryCtx<E>)raw };
+  count := unsafe { ctx->state.cursor.count };
+  body := unsafe { ctx->body };
+  while (true) {
+    if (unsafe { ctx->state.cursor.stop.load(Ordering.Acquire) }) {
+      break;
+    }
+    idx := unsafe { ctx->state.cursor.nextIdx.fetchAdd(1, Ordering.Relaxed) };
+    if (idx >= count) {
+      break;
+    }
+    match body(idx) {
+      .Ok(_) => {},
+      .Err(e) => {
+        _parTryRecordError<E>(unsafe { &mut ctx->state }, e);
+        break;
+      },
+    };
+  }
+}
+
+// Fallible bounded-fiber parallel loop: stops claiming new indices on the first `.Err(e)`,
+// waits cleanly for all in-flight workers inside a `FiberScope`, and fails with the first error `E`.
+pub effect fn forEachParTry<E: Send>(
+  count: usize,
+  maxConcurrency: usize,
+  body: send fn(usize) -> Result<bool, E>,
+) ! E ? Runtime {
+  if (count == 0) return;
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+  effWorkers := _parEffectiveWorkers(count, maxConcurrency, Runtime.workerCount());
+  if (effWorkers <= 1) {
+    i : usize = 0;
+    while (i < count) {
+      match body(i) {
+        .Ok(_) => {},
+        .Err(e) => { fail e; },
+      };
+      i += 1;
+    }
+    return;
+  }
+
+  ctx: _ParForEachTryCtx<E> = {
+    .state = {
+      .cursor = {
+        .nextIdx = AtomicUsize.new(0),
+        .stop = AtomicBool.new(false),
+        .count = count,
+      },
+      .errClaimed = AtomicBool.new(false),
+      .firstErr = Option<E>.None,
+    },
+    .body = body,
+  };
+  workerFn: *fn(*void) = _parForEachTryWorkerFn<E>;
+  run _ParRunner.execute(effWorkers, workerFn, unsafe { (*void)&mut ctx });
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+
+  if (ctx.state.errClaimed.load(Ordering.Acquire)) {
+    errOpt: Option<E> = Option<E>.None;
+    unsafe {
+      _ := __builtin_memcpy((*void)&mut errOpt, (*const void)&ctx.state.firstErr, sizeof(Option<E>));
+      noneOpt: Option<E> = Option<E>.None;
+      _ := __builtin_memcpy((*void)&mut ctx.state.firstErr, (*const void)&noneOpt, sizeof(Option<E>));
+    }
+    match errOpt {
+      .Some(e) => { fail e; },
+      .None => {},
+    };
+  }
+}
+
+pub struct _ParMapCtx<T> {
+  pub cursor: _ParCursor,
+  pub slots: *T,
+  pub initFlags: *u8,
+  pub body: fn(usize) -> T,
+};
+
+pub fn _parMapWorkerFn<T: Send>(raw: *void) {
+  ctx := unsafe { (*_ParMapCtx<T>)raw };
+  count := unsafe { ctx->cursor.count };
+  slots := unsafe { ctx->slots };
+  initFlags := unsafe { ctx->initFlags };
+  body := unsafe { ctx->body };
+  while (true) {
+    if (unsafe { ctx->cursor.stop.load(Ordering.Acquire) }) {
+      break;
+    }
+    idx := unsafe { ctx->cursor.nextIdx.fetchAdd(1, Ordering.Relaxed) };
+    if (idx >= count) {
+      break;
+    }
+    val := body(idx);
+    if (sizeof(T) > 0) {
+      unsafe { *(slots + idx) = val; }
+    } else {
+      dropVal := val;
+      _ := &dropVal;
+    }
+    unsafe { *(initFlags + idx) = (u8)1; }
+  }
+}
+
+// Parallel map preserving exact `0..count` ordering with lock-free per-slot writes and
+// cancellation-safe drop cleanup of initialized slots.
+pub effect fn mapPar<T: Send>(
+  alloc: AllocRef,
+  count: usize,
+  maxConcurrency: usize,
+  body: send fn(usize) -> T,
+) -> Result<Vec<T>, AllocError> ? Runtime {
+  if (count == 0) {
+    return Result<Vec<T>, AllocError>.Ok(Vec<T>.new(alloc));
+  }
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+  effWorkers := _parEffectiveWorkers(count, maxConcurrency, Runtime.workerCount());
+  out := match Vec<T>.withCapacity(alloc, count) {
+    .Ok(v) => v,
+    .Err(ae) => { return Result<Vec<T>, AllocError>.Err(ae); },
+  };
+  if (effWorkers <= 1) {
+    i : usize = 0;
+    while (i < count) {
+      _ := out.push(body(i));
+      i += 1;
+    }
+    return Result<Vec<T>, AllocError>.Ok(out);
+  }
+
+  rtAlloc := Runtime.allocator();
+  slots := match allocRawArray<T>(rtAlloc, count){
+    .Ok(p) => p,
+    .Err(ae) => { return Result<Vec<T>, AllocError>.Err(ae); },
+  };
+  initFlags := match allocRawArrayZeroed<u8>(rtAlloc, count){
+    .Ok(p) => p,
+    .Err(ae) => {
+      unsafe { freeRawArray<T>(rtAlloc, slots, count); }
+      return Result<Vec<T>, AllocError>.Err(ae);
+    },
+  };
+
+  slotBuf: _ParSlotBuffer<T> = {
+    .alloc = rtAlloc,
+    .slots = slots,
+    .initFlags = initFlags,
+    .count = count,
+    .active = true,
+  };
+  ctx: _ParMapCtx<T> = {
+    .cursor = {
+      .nextIdx = AtomicUsize.new(0),
+      .stop = AtomicBool.new(false),
+      .count = count,
+    },
+    .slots = slots,
+    .initFlags = initFlags,
+    .body = body,
+  };
+  workerFn: *fn(*void) = _parMapWorkerFn<T>;
+  run _ParRunner.execute(effWorkers, workerFn, unsafe { (*void)&mut ctx });
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+
+  i: usize = 0;
+  while (i < count) {
+    if (unsafe { *(slotBuf.initFlags + i) != 0 }) {
+      unsafe { *(slotBuf.initFlags + i) = (u8)0; }
+      itemOpt: Option<T> = Option<T>.None;
+      unsafe {
+        Type.initVariant(&mut itemOpt, .Some);
+        if (sizeof(T) > 0) {
+          _ := __builtin_memcpy(
+            (*void)&mut Type.payload(&mut itemOpt, .Some),
+            (*const void)(slotBuf.slots + i),
+            sizeof(T)
+          );
+        }
+      }
+      match itemOpt {
+        .Some(v) => { _ := out.push(v); },
+        .None => {},
+      };
+    }
+    i += 1;
+  }
+
+  return Result<Vec<T>, AllocError>.Ok(out);
+}
+
+pub struct _ParMapTryCtx<T, E> {
+  pub state: _ParTryState<E>,
+  pub slots: *T,
+  pub initFlags: *u8,
+  pub body: fn(usize) -> Result<T, E>,
+};
+
+pub fn _parMapTryWorkerFn<T: Send, E: Send>(raw: *void) {
+  ctx := unsafe { (*_ParMapTryCtx<T, E>)raw };
+  count := unsafe { ctx->state.cursor.count };
+  slots := unsafe { ctx->slots };
+  initFlags := unsafe { ctx->initFlags };
+  body := unsafe { ctx->body };
+  while (true) {
+    if (unsafe { ctx->state.cursor.stop.load(Ordering.Acquire) }) {
+      break;
+    }
+    idx := unsafe { ctx->state.cursor.nextIdx.fetchAdd(1, Ordering.Relaxed) };
+    if (idx >= count) {
+      break;
+    }
+    match body(idx) {
+      .Ok(val) => {
+        if (sizeof(T) > 0) {
+          unsafe { *(slots + idx) = val; }
+        } else {
+          dropVal := val;
+          _ := &dropVal;
+        }
+        unsafe { *(initFlags + idx) = (u8)1; }
+      },
+      .Err(e) => {
+        _parTryRecordError<E>(unsafe { &mut ctx->state }, e);
+        break;
+      },
+    };
+  }
+}
+
+// Fallible parallel map preserving exact `0..count` ordering with lock-free per-slot writes.
+// On first `.Err(e)`, stops claiming new indices, joins all in-flight workers, drops every
+// already-initialized slot (zero leaks), and fails with `e` on the `! E` effect error channel.
+pub effect fn mapParTry<T: Send, E: Send>(
+  alloc: AllocRef,
+  count: usize,
+  maxConcurrency: usize,
+  body: send fn(usize) -> Result<T, E>,
+) -> Result<Vec<T>, AllocError> ! E ? Runtime {
+  if (count == 0) {
+    return Result<Vec<T>, AllocError>.Ok(Vec<T>.new(alloc));
+  }
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+  effWorkers := _parEffectiveWorkers(count, maxConcurrency, Runtime.workerCount());
+  out := match Vec<T>.withCapacity(alloc, count) {
+    .Ok(v) => v,
+    .Err(ae) => { return Result<Vec<T>, AllocError>.Err(ae); },
+  };
+  if (effWorkers <= 1) {
+    i : usize = 0;
+    while (i < count) {
+      match body(i) {
+        .Ok(v) => { _ := out.push(v); },
+        .Err(e) => { fail e; },
+      };
+      i += 1;
+    }
+    return Result<Vec<T>, AllocError>.Ok(out);
+  }
+
+  rtAlloc := Runtime.allocator();
+  slots := match allocRawArray<T>(rtAlloc, count){
+    .Ok(p) => p,
+    .Err(ae) => { return Result<Vec<T>, AllocError>.Err(ae); },
+  };
+  initFlags := match allocRawArrayZeroed<u8>(rtAlloc, count){
+    .Ok(p) => p,
+    .Err(ae) => {
+      unsafe { freeRawArray<T>(rtAlloc, slots, count); }
+      return Result<Vec<T>, AllocError>.Err(ae);
+    },
+  };
+
+  slotBuf: _ParSlotBuffer<T> = {
+    .alloc = rtAlloc,
+    .slots = slots,
+    .initFlags = initFlags,
+    .count = count,
+    .active = true,
+  };
+  ctx: _ParMapTryCtx<T, E> = {
+    .state = {
+      .cursor = {
+        .nextIdx = AtomicUsize.new(0),
+        .stop = AtomicBool.new(false),
+        .count = count,
+      },
+      .errClaimed = AtomicBool.new(false),
+      .firstErr = Option<E>.None,
+    },
+    .slots = slots,
+    .initFlags = initFlags,
+    .body = body,
+  };
+  workerFn: *fn(*void) = _parMapTryWorkerFn<T, E>;
+  run _ParRunner.execute(effWorkers, workerFn, unsafe { (*void)&mut ctx });
+  if (Runtime.isInterrupted()) {
+    Effect.interrupt();
+  }
+
+  if (ctx.state.errClaimed.load(Ordering.Acquire)) {
+    errOpt: Option<E> = Option<E>.None;
+    unsafe {
+      _ := __builtin_memcpy((*void)&mut errOpt, (*const void)&ctx.state.firstErr, sizeof(Option<E>));
+      noneOpt: Option<E> = Option<E>.None;
+      _ := __builtin_memcpy((*void)&mut ctx.state.firstErr, (*const void)&noneOpt, sizeof(Option<E>));
+    }
+    match errOpt {
+      .Some(e) => { fail e; },
+      .None => {},
+    };
+  }
+
+  i: usize = 0;
+  while (i < count) {
+    if (unsafe { *(slotBuf.initFlags + i) != 0 }) {
+      unsafe { *(slotBuf.initFlags + i) = (u8)0; }
+      itemOpt: Option<T> = Option<T>.None;
+      unsafe {
+        Type.initVariant(&mut itemOpt, .Some);
+        if (sizeof(T) > 0) {
+          _ := __builtin_memcpy(
+            (*void)&mut Type.payload(&mut itemOpt, .Some),
+            (*const void)(slotBuf.slots + i),
+            sizeof(T)
+          );
+        }
+      }
+      match itemOpt {
+        .Some(v) => { _ := out.push(v); },
+        .None => {},
+      };
+    }
+    i += 1;
+  }
+
+  return Result<Vec<T>, AllocError>.Ok(out);
 }
