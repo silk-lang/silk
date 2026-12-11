@@ -1,14 +1,15 @@
 # vel
 
-`vel` is a systems programming language evolving from C toward modern ergonomics and safety without sacrificing compilation speed or incrementality. It pairs a preprocessor-free module system, zero-overhead lazy effects and services, fast NLL borrow checking, deterministic `Drop`, and a pure-C baseline (`vel cc`) with dual native backends (`direct` and `llvm`) and content-addressed incremental caching.
+`vel` is a systems programming language evolving from C toward modern ergonomics and safety without sacrificing compilation speed or incrementality. It pairs a preprocessor-free module system with cached direct C header imports (`import c`), zero-overhead lazy effects and services, fast NLL borrow checking, deterministic `Drop`, a pure-C baseline (`vel cc`), a dual Vel + C LSP 3.17 server (`vel lsp`), dual native backends (`direct` and `llvm`), and content-addressed incremental caching.
 
 ## Repository Layout
 
-- `compiler/src/lang/` — `vel` language compiler, formatter (`vel fmt`), task/build runner, and benchmark suite
+- `compiler/src/lang/` — `vel` language compiler, formatter (`vel fmt`), persistent analysis server (`--analyze-server`), task/build runner, and benchmark suite
 - `compiler/src/c/` — pure-C baseline compiler (`vel cc`) kept free of `vel`-specific features as an honest A/B reference
 - `compiler/src/backend/` & `compiler/src/driver/` — shared SSA IR, optimization passes, direct native backends/linkers (x86_64/ELF, AArch64/Mach-O, WebAssembly), and LLVM bitcode backend
-- `stdlib/` — `std.*` standard library (`mem`, `collections`, `cli`, `schema`, `machine`, `sync`, `thread`, `runtime`, `io`, `panic`, `testing`, `build`)
-- `examples/` — runnable examples (see [examples/README.md](examples/README.md))
+- `lsp/` — pure-Vel LSP 3.17 server (`vel-lsp`, launched via `vel lsp`) supporting both `.vel` and `.c`/`.h` workspaces
+- `stdlib/` — `std.*` standard library (`mem`, `collections`, `fmt`, `log`, `json`, `text`, `time`, `fs`, `env`, `hash`, `proc` with piped child I/O, `cli`, `schema`, `machine`, `sync`, `thread`, `runtime`, `io` including `io.{writer,reader}`, `panic`, `testing`, `build`)
+- `examples/` — runnable examples, including bidirectional C interop ([`examples/c_interop/`](examples/c_interop/main.vel)) (see [examples/README.md](examples/README.md))
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
 
 ## Building `vel`
@@ -20,6 +21,12 @@ cd compiler && silk build --release
 ```
 
 This builds the compiler binary at `build/<target>/release/vel` (for example, `build/x86_64-unknown-linux-gnu/release/vel`).
+
+To also build the companion Vel + C language server (`vel-lsp`) alongside `vel`:
+
+```sh
+cd compiler && silk task build-lsp --release
+```
 
 ## Using `vel`
 
@@ -37,6 +44,18 @@ This builds the compiler binary at `build/<target>/release/vel` (for example, `b
 ./build/<target>/release/vel --backend=direct -O0 -o /tmp/app main.vel
 ./build/<target>/release/vel --backend=llvm -O2 -o /tmp/app main.vel
 ```
+
+### Preprocessor-free C interop (`import c`, mixed `.vel` + `.c`, `export fn`)
+
+`.vel` source files have no C preprocessor (`#include`, `#define`, etc. are rejected with `V0088`). Instead, import C headers directly with cached interface synthesis, link `.c` sources in the same invocation, expose Vel functions to C with `export fn` / `pub export fn`, and emit a C header with `--emit-header` (see [examples/c_interop/](examples/c_interop/main.vel)):
+
+```sh
+# Compile mixed .vel + .c together and emit a C header for exported Vel symbols
+./build/<target>/release/vel --root examples/c_interop --emit-header /tmp/vel_exports.h -O2 -o /tmp/vel-cinterop examples/c_interop/main.vel examples/c_interop/mylib.c
+/tmp/vel-cinterop
+```
+
+In `tasks.vel` (`std.build`), mixed projects can pass `cSources` / `includeDirs` on `TargetSpec` (or `b.addCSources` / `b.addIncludeDirs`).
 
 ### Project commands (`vel build`, `vel run`, `vel plan`, `vel task`)
 
@@ -60,6 +79,47 @@ vel fmt path/to/file.vel
 vel fmt --check path/to/dir/
 vel fmt --stdin < input.vel
 ```
+
+### Language Server (`vel lsp`)
+
+`vel-lsp` is a dual Vel (`.vel`) + C (`.c`/`.h`) LSP 3.17 server written in Vel (`lsp/`) and backed by the persistent `vel --analyze-server` engine with zero-disk-write overlays and automatic `compile_commands.json` discovery. It supports live diagnostics, hover, go-to-definition (across Vel modules, `std.*`, and `import c` into C headers), references, completions, document/workspace symbols, semantic tokens, formatting, rename, and `$/cancelRequest`.
+
+```sh
+# Build both vel and vel-lsp into build/<target>/release/
+cd compiler && silk task build-lsp --release
+
+# Launch over stdio (invoked by your editor)
+./build/<target>/release/vel lsp
+
+# Optional CLI flags (supported by `vel lsp` and `vel-lsp` directly):
+#   --vel <path>       compiler binary path (or VEL_BIN env var)
+#   --stdlib <path>    stdlib directory path (or VEL_STDLIB env var)
+#   --log-level <lvl>  trace|debug|info|warn|error|off (default: warn)
+#   --log-file <path>  write structured NDJSON logs to file (default: stderr)
+```
+
+#### Editor Setup
+
+- **Neovim** (Lua `vim.lsp.start` / `nvim-lspconfig`):
+  ```lua
+  vim.api.nvim_create_autocmd("FileType", {
+    pattern = { "vel", "c" },
+    callback = function()
+      vim.lsp.start({
+        name = "vel-lsp",
+        cmd = { "/path/to/build/<target>/release/vel", "lsp" },
+        root_dir = vim.fs.root(0, { "tasks.vel", "compile_commands.json", ".git" }),
+      })
+    end,
+  })
+  ```
+- **Helix** (`languages.toml`):
+  ```toml
+  [language-server.vel-lsp]
+  command = "/path/to/build/<target>/release/vel"
+  args = ["lsp"]
+  ```
+- **VS Code / generic LSP clients**: configure the server command as `vel` with args `["lsp"]` (or invoke `vel-lsp` directly with `--vel /path/to/vel`) for `.vel`, `.c`, and `.h` files.
 
 ### Baseline C compiler (`vel cc`)
 

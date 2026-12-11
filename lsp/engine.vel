@@ -1,0 +1,721 @@
+// AnalysisEngine abstraction and piped `vel --analyze-server` client with crash recovery (`engine`).
+import std.mem.layout { AllocError }
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.io.reader { BufferedReader }
+import std.json { JsonDoc, JsonKind, JsonBufWriter, JsonError }
+import std.proc { Child }
+import std.os.proc as os_proc
+import std.log as log
+import protocol
+
+const POSIX_SIGPIPE: i32 = 13;
+
+static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
+  extern fn signal(sig: i32, handler: *void) -> *void;
+}
+
+pub enum EngineError {
+  SpawnFailed,
+  IoFailed,
+  ProtocolError,
+  AllocFailed,
+};
+
+pub owned struct EngineReply {
+  pub ok: bool,
+  pub rawJson: ByteBuf,
+};
+
+pub interface AnalysisEngine {
+  fn setWorkspace(self: &mut Self, root: str, stdlib: str, compileCommands: str) -> Result<EngineReply, EngineError>;
+  fn updateOverlay(self: &mut Self, path: str, text: str) -> Result<EngineReply, EngineError>;
+  fn clearOverlay(self: &mut Self, path: str) -> Result<EngineReply, EngineError>;
+  fn hover(self: &mut Self, path: str, offset: usize) -> Result<EngineReply, EngineError>;
+  fn definition(self: &mut Self, path: str, offset: usize) -> Result<EngineReply, EngineError>;
+  fn references(self: &mut Self, path: str, offset: usize, includeDecl: bool) -> Result<EngineReply, EngineError>;
+  fn completion(self: &mut Self, path: str, offset: usize) -> Result<EngineReply, EngineError>;
+  fn documentSymbols(self: &mut Self, path: str) -> Result<EngineReply, EngineError>;
+  fn workspaceSymbols(self: &mut Self, query: str) -> Result<EngineReply, EngineError>;
+  fn semanticTokens(self: &mut Self, path: str) -> Result<EngineReply, EngineError>;
+  fn format(self: &mut Self, path: str, text: str) -> Result<EngineReply, EngineError>;
+  fn rename(self: &mut Self, path: str, offset: usize, newName: str) -> Result<EngineReply, EngineError>;
+  fn shutdown(self: &mut Self) -> Result<bool, EngineError>;
+}
+
+fn ignoreSigpipe() {
+  static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
+    unsafe {
+      _ := signal(POSIX_SIGPIPE, (*void)(usize)1);
+    }
+  }
+}
+
+fn mapJsonErr(r: Result<bool, JsonError>) -> Result<bool, EngineError> {
+  return match r {
+    .Ok(v) => .Ok(v),
+    .Err(_) => .Err(EngineError.AllocFailed),
+  };
+}
+
+fn beginReq<'a>(w: &mut JsonBufWriter<'a>, id: i64, op: str) -> Result<bool, EngineError> {
+  try mapJsonErr(w.beginObj());
+  try mapJsonErr(w.key("id"));
+  try mapJsonErr(w.i64Val(id));
+  try mapJsonErr(w.comma());
+  try mapJsonErr(w.key("op"));
+  return mapJsonErr(w.strVal(op));
+}
+
+fn writeSetWorkspaceJson<'a>(
+  w: &mut JsonBufWriter<'a>,
+  id: i64,
+  root: str,
+  stdlib: str,
+  compileCommands: str,
+) -> Result<bool, EngineError> {
+  try beginReq(w, id, "setWorkspace");
+  try mapJsonErr(w.comma());
+  try mapJsonErr(w.key("root"));
+  try mapJsonErr(w.strVal(root));
+  try mapJsonErr(w.comma());
+  try mapJsonErr(w.key("stdlib"));
+  try mapJsonErr(w.strVal(stdlib));
+  try mapJsonErr(w.comma());
+  try mapJsonErr(w.key("compileCommands"));
+  try mapJsonErr(w.strVal(compileCommands));
+  return mapJsonErr(w.endObj());
+}
+
+fn writeUpdateOverlayJson<'a>(
+  w: &mut JsonBufWriter<'a>,
+  id: i64,
+  path: str,
+  text: str,
+) -> Result<bool, EngineError> {
+  try beginReq(w, id, "updateOverlay");
+  try mapJsonErr(w.comma());
+  try mapJsonErr(w.key("path"));
+  try mapJsonErr(w.strVal(path));
+  try mapJsonErr(w.comma());
+  try mapJsonErr(w.key("text"));
+  try mapJsonErr(w.strVal(text));
+  return mapJsonErr(w.endObj());
+}
+
+fn replaceBufStr(dst: &mut ByteBuf, s: str) -> Result<bool, AllocError> {
+  dst.clear();
+  return dst.pushStr(s);
+}
+
+owned struct CachedOverlay {
+  path: ByteBuf,
+  text: ByteBuf,
+};
+
+pub owned struct PipeAnalysisEngine {
+  _alloc: AllocRef,
+  _velExe: ByteBuf,
+  _wsRoot: ByteBuf,
+  _wsStdlib: ByteBuf,
+  _wsCompileCommands: ByteBuf,
+  _hasWorkspace: bool,
+  _overlays: Vec<CachedOverlay>,
+  _child: Option<Child>,
+  _reader: Option<BufferedReader>,
+  _nextId: i64,
+  _shutdownSent: bool,
+};
+
+impl Drop for PipeAnalysisEngine {
+  fn drop(self: &mut Self) {
+    if (self.isRunning() && !self._shutdownSent) {
+      _ := self.shutdown();
+    } else {
+      self.stop();
+    }
+  }
+}
+
+impl PipeAnalysisEngine {
+  pub fn new(a: AllocRef) -> Self {
+    e: PipeAnalysisEngine = {
+      ._alloc = a,
+      ._velExe = ByteBuf.new(a),
+      ._wsRoot = ByteBuf.new(a),
+      ._wsStdlib = ByteBuf.new(a),
+      ._wsCompileCommands = ByteBuf.new(a),
+      ._hasWorkspace = false,
+      ._overlays = Vec<CachedOverlay>.new(a),
+      ._child = Option<Child>.None,
+      ._reader = Option<BufferedReader>.None,
+      ._nextId = 1,
+      ._shutdownSent = false,
+    };
+    return e;
+  }
+
+  pub fn withVelExe(a: AllocRef, velExe: str) -> Result<Self, AllocError> {
+    e := PipeAnalysisEngine.new(a);
+    try e.setVelExe(velExe);
+    return .Ok(e);
+  }
+
+  pub fn setVelExe(self: &mut Self, velExe: str) -> Result<bool, AllocError> {
+    if (self.isRunning() && !self._velExe.eqStr(velExe)) {
+      self.stop();
+    }
+    return replaceBufStr(&mut self._velExe, velExe);
+  }
+
+  pub fn isRunning(self: &Self) -> bool {
+    return Type.isVariant(&self._child, .Some) && Type.isVariant(&self._reader, .Some);
+  }
+
+  fn resetReader(self: &mut Self) {
+    if (Type.isVariant(&self._reader, .Some)) {
+      unsafe {
+        Mem.dropInPlace<Option<BufferedReader>>(&mut self._reader);
+      }
+      self._reader = Option<BufferedReader>.None;
+    }
+  }
+
+  fn resetChild(self: &mut Self) {
+    if (Type.isVariant(&self._child, .Some)) {
+      unsafe {
+        Mem.dropInPlace<Option<Child>>(&mut self._child);
+      }
+      self._child = Option<Child>.None;
+    }
+  }
+
+  pub fn start(self: &mut Self) -> Result<bool, EngineError> {
+    if (self.isRunning()) {
+      return .Ok(true);
+    }
+    self.stop();
+    ignoreSigpipe();
+    exeStr := (self._velExe.len() > 0) ? self._velExe.asStr() : "vel";
+    args: [2]str = { exeStr, "--analyze-server" };
+    ch := match Child.spawnPiped(self._alloc, args[0..2], .None) {
+      .Ok(c) => c,
+      .Err(_) => { return .Err(EngineError.SpawnFailed); },
+    };
+    stdoutFd := ch.stdoutFd;
+    rdr := match BufferedReader.new(self._alloc, stdoutFd) {
+      .Ok(r) => r,
+      .Err(_) => {
+        ch.closeStdin();
+        _ := ch.kill(os_proc.SIGTERM);
+        return .Err(EngineError.AllocFailed);
+      },
+    };
+    self._child = .Some(ch);
+    self._reader = .Some(rdr);
+    self._shutdownSent = false;
+    return .Ok(true);
+  }
+
+  pub fn stop(self: &mut Self) {
+    self.resetReader();
+    if (Type.isVariant(&self._child, .Some)) {
+      ch := &mut Type.payload(&mut self._child, .Some);
+      ch.closeStdin();
+      stillAlive := match ch.tryWait() {
+        .Ok(opt) => Type.isVariant(&opt, .None),
+        .Err(_) => false,
+      };
+      if (stillAlive) {
+        _ := ch.kill(os_proc.SIGTERM);
+        _ := ch.wait();
+      }
+    }
+    self.resetChild();
+  }
+
+  fn nextReqId(self: &mut Self) -> i64 {
+    id := self._nextId;
+    self._nextId = id + 1;
+    return id;
+  }
+
+  fn childStdinFd(self: &Self) -> i32 {
+    if (Type.isVariant(&self._child, .Some)) {
+      ch := &Type.payload(&self._child, .Some);
+      return ch.stdinFd;
+    }
+    return -1;
+  }
+
+  fn exchangeOnce(self: &mut Self, payload: &[u8], expectedId: i64) -> Result<EngineReply, EngineError> {
+    if (!self.isRunning()) {
+      return .Err(EngineError.IoFailed);
+    }
+    stdinFd := self.childStdinFd();
+    if (stdinFd < 0) {
+      return .Err(EngineError.IoFailed);
+    }
+    match protocol.writeFrame(stdinFd, payload) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(EngineError.IoFailed); },
+    };
+
+    a := self._alloc;
+    rawJson := ByteBuf.new(a);
+    gotFrame := false;
+    if (Type.isVariant(&self._reader, .Some)) {
+      rdr := &mut Type.payload(&mut self._reader, .Some);
+      gotFrame = match protocol.readFrame(a, rdr, &mut rawJson) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(EngineError.IoFailed); },
+      };
+    } else {
+      return .Err(EngineError.IoFailed);
+    }
+    if (!gotFrame) {
+      return .Err(EngineError.IoFailed);
+    }
+
+    doc := match JsonDoc.parse(a, rawJson.asStr()) {
+      .Ok(d) => d,
+      .Err(_) => { return .Err(EngineError.ProtocolError); },
+    };
+    root := doc.root();
+    if (doc.kind(root) != JsonKind.Object) {
+      return .Err(EngineError.ProtocolError);
+    }
+    match doc.getI64(root, "id") {
+      .Some(respId) => {
+        if (respId != expectedId) {
+          return .Err(EngineError.ProtocolError);
+        }
+      },
+      .None => {},
+    };
+    okVal := match doc.getBool(root, "ok") {
+      .Some(b) => b,
+      .None => { return .Err(EngineError.ProtocolError); },
+    };
+
+    reply: EngineReply = {
+      .ok = okVal,
+      .rawJson = rawJson,
+    };
+    return .Ok(reply);
+  }
+
+  fn findOverlayIndex(self: &Self, path: str) -> Option<usize> {
+    sl := self._overlays.asSlice();
+    i: usize = 0;
+    while (i < sl.len) {
+      if (sl[i].path.eqStr(path)) {
+        return .Some(i);
+      }
+      i = i + 1;
+    }
+    return .None;
+  }
+
+  fn cacheOverlay(self: &mut Self, path: str, text: str) -> Result<bool, EngineError> {
+    match self.findOverlayIndex(path) {
+      .Some(idx) => {
+        match self._overlays.getMut(idx) {
+          .Some(entry) => {
+            return match replaceBufStr(&mut entry.text, text) {
+              .Ok(_) => .Ok(true),
+              .Err(_) => .Err(EngineError.AllocFailed),
+            };
+          },
+          .None => {},
+        };
+      },
+      .None => {},
+    };
+    a := self._alloc;
+    pBuf := match ByteBuf.fromStr(a, path) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(EngineError.AllocFailed); },
+    };
+    tBuf := match ByteBuf.fromStr(a, text) {
+      .Ok(b) => b,
+      .Err(_) => { return .Err(EngineError.AllocFailed); },
+    };
+    ov: CachedOverlay = {
+      .path = pBuf,
+      .text = tBuf,
+    };
+    return match self._overlays.push(ov) {
+      .Ok(_) => .Ok(true),
+      .Err(_) => .Err(EngineError.AllocFailed),
+    };
+  }
+
+  fn uncacheOverlay(self: &mut Self, path: str) {
+    match self.findOverlayIndex(path) {
+      .Some(idx) => {
+        match self._overlays.swapRemove(idx) {
+          .Some(removed) => { _ := &removed; },
+          .None => {},
+        };
+      },
+      .None => {},
+    };
+  }
+
+  fn replayWorkspace(self: &mut Self) -> Result<bool, EngineError> {
+    if (!self._hasWorkspace) {
+      return .Ok(true);
+    }
+    wsId := self.nextReqId();
+    wsReq := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut wsReq);
+      try writeSetWorkspaceJson(
+        &mut w,
+        wsId,
+        self._wsRoot.asStr(),
+        self._wsStdlib.asStr(),
+        self._wsCompileCommands.asStr()
+      );
+    }
+    wsReply := try self.exchangeOnce(wsReq.asBytes(), wsId);
+    _ := &wsReply;
+    return .Ok(true);
+  }
+
+  fn replayOverlays(self: &mut Self, skipPath: str) -> Result<bool, EngineError> {
+    n := self._overlays.len();
+    i: usize = 0;
+    while (i < n) {
+      shouldSkip := false;
+      {
+        sl := self._overlays.asSlice();
+        if (skipPath.len > 0 && sl[i].path.eqStr(skipPath)) {
+          shouldSkip = true;
+        }
+      }
+      if (!shouldSkip) {
+        ovId := self.nextReqId();
+        ovReq := ByteBuf.new(self._alloc);
+        {
+          sl := self._overlays.asSlice();
+          w := JsonBufWriter.new(&mut ovReq);
+          try writeUpdateOverlayJson(&mut w, ovId, sl[i].path.asStr(), sl[i].text.asStr());
+        }
+        ovReply := try self.exchangeOnce(ovReq.asBytes(), ovId);
+        _ := &ovReply;
+      }
+      i = i + 1;
+    }
+    return .Ok(true);
+  }
+
+  fn sendWithRecoverySkipping(
+    self: &mut Self,
+    payload: &[u8],
+    reqId: i64,
+    isSetWorkspace: bool,
+    skipOverlayPath: str,
+  ) -> Result<EngineReply, EngineError> {
+    try self.start();
+    firstRes := self.exchangeOnce(payload, reqId);
+    match firstRes {
+      .Ok(reply) => { return .Ok(reply); },
+      .Err(firstErr) => {
+        if (firstErr != EngineError.IoFailed && firstErr != EngineError.ProtocolError) {
+          return .Err(firstErr);
+        }
+      },
+    };
+
+    log.warn("analyze-server worker pipe failed; restarting worker");
+    self.stop();
+    try self.start();
+    if (!isSetWorkspace) {
+      if (self._hasWorkspace) {
+        match self.replayWorkspace() {
+          .Ok(_) => {},
+          .Err(re) => {
+            self.stop();
+            return .Err(re);
+          },
+        };
+      }
+      match self.replayOverlays(skipOverlayPath) {
+        .Ok(_) => {},
+        .Err(oe) => {
+          self.stop();
+          return .Err(oe);
+        },
+      };
+    }
+
+    retryRes := self.exchangeOnce(payload, reqId);
+    return match retryRes {
+      .Ok(reply) => .Ok(reply),
+      .Err(e) => {
+        self.stop();
+        return .Err(e);
+      },
+    };
+  }
+
+  fn sendWithRecovery(
+    self: &mut Self,
+    payload: &[u8],
+    reqId: i64,
+    isSetWorkspace: bool,
+  ) -> Result<EngineReply, EngineError> {
+    return self.sendWithRecoverySkipping(payload, reqId, isSetWorkspace, "");
+  }
+}
+
+impl AnalysisEngine for PipeAnalysisEngine {
+  fn setWorkspace(self: &mut Self, root: str, stdlib: str, compileCommands: str) -> Result<EngineReply, EngineError> {
+    match replaceBufStr(&mut self._wsRoot, root) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(EngineError.AllocFailed); },
+    };
+    match replaceBufStr(&mut self._wsStdlib, stdlib) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(EngineError.AllocFailed); },
+    };
+    match replaceBufStr(&mut self._wsCompileCommands, compileCommands) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(EngineError.AllocFailed); },
+    };
+    self._hasWorkspace = true;
+
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try writeSetWorkspaceJson(&mut w, reqId, root, stdlib, compileCommands);
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, true);
+  }
+
+  fn updateOverlay(self: &mut Self, path: str, text: str) -> Result<EngineReply, EngineError> {
+    try self.cacheOverlay(path, text);
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try writeUpdateOverlayJson(&mut w, reqId, path, text);
+    }
+    return self.sendWithRecoverySkipping(req.asBytes(), reqId, false, path);
+  }
+
+  fn clearOverlay(self: &mut Self, path: str) -> Result<EngineReply, EngineError> {
+    self.uncacheOverlay(path);
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "clearOverlay");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn hover(self: &mut Self, path: str, offset: usize) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "hover");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("offset"));
+      try mapJsonErr(w.u64Val((u64)offset));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn definition(self: &mut Self, path: str, offset: usize) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "definition");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("offset"));
+      try mapJsonErr(w.u64Val((u64)offset));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn references(self: &mut Self, path: str, offset: usize, includeDecl: bool) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "references");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("offset"));
+      try mapJsonErr(w.u64Val((u64)offset));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("includeDecl"));
+      try mapJsonErr(w.boolVal(includeDecl));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn completion(self: &mut Self, path: str, offset: usize) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "completion");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("offset"));
+      try mapJsonErr(w.u64Val((u64)offset));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn documentSymbols(self: &mut Self, path: str) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "documentSymbols");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn workspaceSymbols(self: &mut Self, query: str) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "workspaceSymbols");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("query"));
+      try mapJsonErr(w.strVal(query));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn semanticTokens(self: &mut Self, path: str) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "semanticTokens");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn format(self: &mut Self, path: str, text: str) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "format");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("text"));
+      try mapJsonErr(w.strVal(text));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn rename(self: &mut Self, path: str, offset: usize, newName: str) -> Result<EngineReply, EngineError> {
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    {
+      w := JsonBufWriter.new(&mut req);
+      try beginReq(&mut w, reqId, "rename");
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("path"));
+      try mapJsonErr(w.strVal(path));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("offset"));
+      try mapJsonErr(w.u64Val((u64)offset));
+      try mapJsonErr(w.comma());
+      try mapJsonErr(w.key("newName"));
+      try mapJsonErr(w.strVal(newName));
+      try mapJsonErr(w.endObj());
+    }
+    return self.sendWithRecovery(req.asBytes(), reqId, false);
+  }
+
+  fn shutdown(self: &mut Self) -> Result<bool, EngineError> {
+    self._shutdownSent = true;
+    if (!self.isRunning()) {
+      self.stop();
+      return .Ok(true);
+    }
+    reqId := self.nextReqId();
+    req := ByteBuf.new(self._alloc);
+    built := true;
+    {
+      w := JsonBufWriter.new(&mut req);
+      match beginReq(&mut w, reqId, "shutdown") {
+        .Ok(_) => {},
+        .Err(_) => { built = false; },
+      };
+      if (built) {
+        match mapJsonErr(w.endObj()) {
+          .Ok(_) => {},
+          .Err(_) => { built = false; },
+        };
+      }
+    }
+    cleanReply := false;
+    if (built) {
+      match self.exchangeOnce(req.asBytes(), reqId) {
+        .Ok(reply) => {
+          _ := &reply;
+          cleanReply = true;
+        },
+        .Err(_) => {},
+      };
+    }
+    if (cleanReply) {
+      self.resetReader();
+      if (Type.isVariant(&self._child, .Some)) {
+        ch := &mut Type.payload(&mut self._child, .Some);
+        ch.closeStdin();
+        _ := ch.wait();
+      }
+      self.resetChild();
+    } else {
+      self.stop();
+    }
+    return .Ok(true);
+  }
+}

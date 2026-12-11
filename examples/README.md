@@ -137,5 +137,17 @@ Multi-module showcase of Vel's unified Effect-style fibers, explicit `Io` servic
 ./build/<target>/release/vel --root examples/fibers_and_io --backend=llvm -O2 --cfg allocChecks -o /tmp/vel-fio-chk examples/fibers_and_io/main.vel && /tmp/vel-fio-chk
 ```
 
+### 13. [`c_interop/`](c_interop/main.vel) (`mylib.h`, `mylib.c`, `main.vel`) (`import c`, `export fn`, `--emit-header`, `std.io`, `std.log`)
+Preprocessor-free bidirectional C ↔ Vel interop built directly in one command (mixed `.vel` + `.c` compilation):
+- Cached namespaced C header import (`import c "mylib.h" as clib;`) bringing C structs (`clib.Vec2`), constant macros (`clib.MYLIB_BIAS`), and `unsafe`-gated C functions (`clib.vec2_dot`, `clib.call_vel_hook`) into Vel with zero `#include` directives
+- Vel-to-C callback export (`pub export fn vel_double(x: i32) -> i32`) called directly from `mylib.c` (`call_vel_hook`), plus `--emit-header` generation of a C header for exported Vel symbols
+- Structured logging via `std.log` (`StderrLogger` + `log.infoWith`) and zero-allocation formatted stdout via `std.io.StackBufWriter` + `std.fmt.writeTemplate`
+
+```sh
+./build/<target>/release/vel --root examples/c_interop --cache-dir /tmp/vel-cinterop-cache -O2 --emit-header /tmp/vel_exports.h -o /tmp/vel-cinterop examples/c_interop/main.vel examples/c_interop/mylib.c && /tmp/vel-cinterop
+./build/<target>/release/vel --root examples/c_interop --backend=llvm -O2 -o /tmp/vel-cinterop-llvm examples/c_interop/main.vel examples/c_interop/mylib.c && /tmp/vel-cinterop-llvm
+```
+
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
+
 
