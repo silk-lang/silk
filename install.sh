@@ -20,7 +20,7 @@ case "$(uname -s)-$(uname -m)" in
   *) fail 'supported platforms are Linux x86_64 and macOS arm64' ;;
 esac
 
-base=${VEL_RELEASES:-https://vel.silklang.org}
+base=${VEL_RELEASES:-https://releases.silklang.org}
 home=${VEL_HOME:-"$HOME/.vel"}
 mkdir -p "$home/bin" "$home/versions"
 tmp=$(mktemp -d "$home/.install.XXXXXXXX")
