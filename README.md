@@ -12,6 +12,31 @@
 - `examples/` — runnable examples, including bidirectional C interop ([`examples/c_interop/`](examples/c_interop/main.vel)) (see [examples/README.md](examples/README.md))
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
 
+## Install a dev build
+
+The [Release workflow](https://github.com/silk-lang/vel/actions/workflows/release.yml) prints the public R2 URL in the publish log. Use that URL in place of `https://pub-BUCKET_ID.r2.dev` below.
+
+```sh
+# Last manually pinned compiler
+curl -fsSL https://pub-BUCKET_ID.r2.dev/install.sh | sh
+
+# Newest successful build
+curl -fsSL https://pub-BUCKET_ID.r2.dev/install.sh | sh -s -- --latest
+
+# A specific ID from releases.json
+curl -fsSL https://pub-BUCKET_ID.r2.dev/install.sh | sh -s -- --release 72-275ca8f85268
+```
+
+Add `$HOME/.vel/bin` to `PATH`. The installer verifies the archive's SHA-256, keeps each compiler with its stdlib and C headers under `~/.vel/versions`, and switches the `vel` symlink. Set `VEL_HOME` to change the install directory. Supported hosts are Linux x86-64 and Apple Silicon macOS.
+
+### Publish and pin
+
+Each push to `main` builds both compilers in parallel with Silk's dev profile and debug info disabled. No tests run. The release ID combines `git rev-list --count HEAD` and the first 12 characters of the commit SHA. Only after both archives upload does `releases.json` list the new ID and its checksums. The highest commit count wins `latest`, even when jobs finish out of order.
+
+To change the default or roll back, open **Actions → Pin release → Run workflow** on `main` and enter an ID from `releases.json`. Until the first pin, use `--latest` or `--release`. Publishing never changes the pin.
+
+The publisher uses the Actions secret `CLOUDFLARE_API_TOKEN` and variable `CLOUDFLARE_ACCOUNT_ID`. Enable R2 on that account and grant the token **Workers R2 Storage Write**. On first publish, `vel task publish` creates the dedicated `vel-releases` bucket and enables its public development URL. For an existing bucket, enable the public URL in Cloudflare first. The bucket exposes the installer, manifest and archives to anyone.
+
 ## Building `vel`
 
 Requires the Silk toolchain (`silk`):
