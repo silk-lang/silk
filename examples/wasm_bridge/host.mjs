@@ -64,6 +64,30 @@ for (const [key, answer] of [[second, 0x123456789abcdef0n], [first, 42n]]) {
   assert.equal(guest.poll(...key), -1)
 }
 
+// Stream deliveries append a status word after the result header.
+const item = 0, end = 1, batchEnd = 3
+assert.equal(guest.countdown(3), 16)
+const stream = [reply().getUint32(4, true), reply().getUint32(8, true)]
+assert.equal(guest.advance(...stream), 0)
+assert.equal(guest.pull(...stream, 0), -1)
+for (const batch of [[3n, 2n], [1n]]) {
+  assert.equal(guest.pull(...stream, 2), 0)
+  for (const value of batch) {
+    assert.equal(guest.advance(...stream), 1)
+    assert.equal(guest.advance(...stream), 0)
+    assert.equal(guest.poll(...stream), 20)
+    assert.equal(reply().getUint32(16, true), item)
+    assert.equal(reply().getBigUint64(4, true), value)
+  }
+  assert.equal(guest.pull(...stream, 2), -1)
+  const terminal = batch.length < 2
+  assert.equal(guest.advance(...stream), terminal ? 1 : 0)
+  assert.equal(guest.poll(...stream), 20)
+  assert.equal(reply().getUint32(16, true), terminal ? end : batchEnd)
+}
+assert.equal(guest.advance(...stream), -1)
+assert.equal(guest.poll(...stream), -1)
+
 request().setBigUint64(0, 0x4bf92f3577b34da6n, true)
 request().setBigUint64(8, 0xa3ce929d0e0e4736n, true)
 request().setBigUint64(16, 0x00f067aa0ba902b7n, true)

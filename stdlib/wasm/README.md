@@ -55,7 +55,7 @@ Allocate a zero-initialized array of `Slot<T>` once for a table. Use `insert`, `
 For asynchronous calls, wrap a persistent slot array with `Runtime.new(slots[..])`. Each operation has room for one result header. The host drives scheduling and owns external work. No thread, fiber or clock is started.
 
 1. Start with `startDeferred()`, then send the key in `ResultHeader.handle(TAG_PENDING, key)`. Once the host finishes, deliver a final header with `finishDeferred(key, header)`.
-2. For a stream call `openStream()` and `pull(key, count)` with positive credit. Each successful `publish` consumes one credit. Poll between publications. A new pull is legal after consuming `BatchEnd`. `finishStream` can terminate a batch early once outstanding deliveries are consumed.
+2. For a stream call `openStream()` and `pull(key, count)` with positive credit. Check `demand(key)` before advancing the producer. Each successful `publish` consumes one credit. Poll between publications. When no more items are available right now, call `endBatch` to surrender unused credit. A new pull is legal after consuming `BatchEnd`. `finishStream` can terminate a batch early once outstanding deliveries are consumed.
 3. `poll(key)` returns `Ok(None)` while idle, or a delivery with a status and a header. A deferred completion, stream end or error consumes the key. `Busy` means a previous delivery or batch still needs attention.
 4. Use `cancel` to invalidate one key or `shutdown` to invalidate all keys. The host must also stop its own timers and tasks and reclaim any queued payload storage. Late completions return `Stale`.
 
