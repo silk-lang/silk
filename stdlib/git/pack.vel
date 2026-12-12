@@ -1,0 +1,722 @@
+// Git pack v2/v3 and index v2. Only shared storage belongs to the caller:
+// pack bytes, output, temporary object and delta program buffers.
+import std.git.objects as objects { Object, ObjectError, Kind }
+import std.git.local { Repository }
+pub import std.git.refs { ObjectId, ObjectFormat }
+import std.collections { Vec, ByteBuf }
+import std.collections.slice
+import std.mem.ops { Ordering }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.encoding.endian { readU32Be, readU64Be, appendU32Be, appendU64Be }
+import std.compress { crc32, inflateZlib, inflateZlibMember, deflateZlib }
+import std.crypto.sha1 { Sha1 }
+import std.crypto.sha2 { Sha256 }
+import std.fs
+import std.text
+import std.testing { testAlloc, expectEqual, expectOk, expectErr, expectSome, expectNone, expectStrEqual }
+
+pub enum PackError {
+  NotFound, IoError, OutOfMemory, InvalidId, BadPack, BadIndex, HashMismatch,
+  MissingBase, InvalidDelta, InflateFailed, BufferTooSmall, LimitExceeded,
+}
+
+pub struct Limits {
+  pub maxObjects: usize,
+  pub maxWorkBytes: usize,
+}
+
+impl Limits {
+  pub fn defaults() -> Self {
+    limits: Self = { 1048576, 1073741824 };
+    return limits;
+  }
+}
+
+pub const MAX_DEPTH: usize = 128;
+const NONE: usize = ~(usize)0;
+const INDEX_START: usize = 1032;
+
+fn charge(budget: &mut usize, amount: usize) -> Result<bool, PackError> {
+  if (amount > *budget) return .Err(.LimitExceeded);
+  *budget -= amount;
+  return .Ok(true);
+}
+
+fn hash(data: &[u8], format: ObjectFormat) -> Result<ObjectId, PackError> {
+  if (format == ObjectFormat.Sha1) {
+    digest := Sha1.hash(data);
+    return match ObjectId.fromBytes(digest.asBytes()) {
+      .Ok(v) => .Ok(v), .Err(_) => .Err(PackError.InvalidId),
+    };
+  }
+  digest := Sha256.hash(data);
+  return match ObjectId.fromBytes(digest.asBytes()) {
+    .Ok(v) => .Ok(v), .Err(_) => .Err(PackError.InvalidId),
+  };
+}
+
+fn verify(data: &[u8], format: ObjectFormat) -> Result<bool, PackError> {
+  if (data.len < format.width()) return .Err(.HashMismatch);
+  end := data.len - format.width();
+  digest := try hash(data[..end], format);
+  if (!text.eq(digest.asBytes(), data[end..])) return .Err(.HashMismatch);
+  return .Ok(true);
+}
+
+fn readId(data: &[u8]) -> Result<ObjectId, PackError> {
+  return match ObjectId.fromBytes(data) {
+    .Ok(id) => .Ok(id), .Err(_) => .Err(PackError.InvalidId),
+  };
+}
+
+// Pack size headers start with four size bits, delta sizes with seven.
+// Reject overflow before shifting even if the host has a narrower usize.
+fn size(s: &[u8], pos: &mut usize, packed: bool) -> Result<usize, PackError> {
+  value: usize = 0;
+  shift: usize = 0;
+  while (true) {
+    if (*pos == s.len || shift >= sizeof(usize) * 8) return .Err(.BadPack);
+    b := s[*pos];
+    *pos += 1;
+    width: usize = packed && shift == 0 ? 4 : 7;
+    bits := (usize)b & (((usize)1 << width)-1);
+    if (bits > (NONE >> shift)) return .Err(.BadPack);
+    value |= bits << shift;
+    if ((b & 128) == 0) return .Ok(value);
+    shift += width;
+  }
+}
+
+// OFS_DELTA uses MSB-first digits and a bias, unlike the entry size.
+fn distance(s: &[u8], pos: &mut usize) -> Result<usize, PackError> {
+  value: usize = 0;
+  while (true) {
+    if (*pos == s.len || value > (NONE >> 7)) return .Err(.BadPack);
+    b := s[*pos];
+    *pos += 1;
+    value = (value << 7) | (usize)(b & 127);
+    if ((b & 128) == 0) return .Ok(value);
+    if (value == NONE) return .Err(.BadPack);
+    value++;
+  }
+}
+
+fn resultSize(program: &[u8], source: usize, pos: &mut usize) -> Result<usize, PackError> {
+  original := match size(program, pos, false) {
+    .Ok(n) => n, .Err(_) => { return .Err(.InvalidDelta); },
+  };
+  if (original != source) return .Err(.InvalidDelta);
+  return match size(program, pos, false) {
+    .Ok(n) => .Ok(n), .Err(_) => .Err(PackError.InvalidDelta),
+  };
+}
+
+/// Apply an already inflated Git delta. The destination must not overlap
+/// either input. Return the length of the written prefix.
+pub fn applyDelta(source: &[u8], program: &[u8], dst: &mut [u8]) -> Result<usize, PackError> {
+  pos: usize = 0;
+  target := try resultSize(program, source.len, &mut pos);
+  if (target > dst.len) return .Err(.BufferTooSmall);
+  out: usize = 0;
+  while (pos < program.len) {
+    opcode := program[pos];
+    pos++;
+    if (opcode == 0) return .Err(.InvalidDelta);
+    if (opcode < 128) {
+      count := (usize)opcode;
+      if (count > program.len-pos || count > target-out) return .Err(.InvalidDelta);
+      for (i: usize = 0; i < count; i++) dst[out+i] = program[pos+i];
+      out += count;
+      pos += count;
+    } else {
+      offset: usize = 0;
+      count: usize = 0;
+      for (i: usize = 0; i < 7; i++) {
+        if ((opcode & (1U << i)) == 0) continue;
+        if (pos == program.len) return .Err(.InvalidDelta);
+        if (i < 4) offset |= (usize)program[pos] << (8*i);
+        else count |= (usize)program[pos] << (8*(i-4));
+        pos++;
+      }
+      if (count == 0) count = 65536;
+      if (offset > source.len || count > source.len-offset || count > target-out) return .Err(.InvalidDelta);
+      for (i: usize = 0; i < count; i++) dst[out+i] = source[offset+i];
+      out += count;
+    }
+  }
+  if (out != target) return .Err(.InvalidDelta);
+  return .Ok(out);
+}
+
+struct Row {
+  offset: usize,
+  id: ObjectId,
+  crc: u32,
+  parent: usize,
+  payload: usize,
+  size: usize,
+  kind: Kind,
+}
+
+struct Locator {
+  id: ObjectId,
+  index: usize,
+}
+
+fn compareOffset(x: &Row, y: &Row) -> Ordering {
+  return slice.compare<usize>(&x.offset, &y.offset);
+}
+
+fn compareId(x: &Locator, y: &Locator) -> Ordering {
+  a: str = x.id.asBytes();
+  b: str = y.id.asBytes();
+  return slice.compare<str>(&a, &b);
+}
+
+fn byId(rows: &[Locator], id: &ObjectId) -> Option<usize> {
+  key: Locator = { *id, 0 };
+  return match slice.binarySearchBy<Locator>(rows, &key, compareId) {
+    .Some(i) => .Some(rows[i].index), .None => .None,
+  };
+}
+
+/// A parsed pack borrows its PACK bytes. An external index may be released
+/// after opening. Tables scale with the number of objects in this pack.
+pub owned struct Pack<'a> {
+  _data: &'a [u8],
+  _format: ObjectFormat,
+  _rows: Vec<Row>,
+  _ids: Vec<Locator>,
+  _budget: usize,
+}
+
+fn prepare<'a>(a: AllocRef, bytes: &'a [u8], format: ObjectFormat, limits: Limits) -> Result<Pack<'a>, PackError> {
+  if (bytes.len < 12+format.width() || !text.eq(bytes[..4], "PACK")) return .Err(.BadPack);
+  version := readU32Be(bytes, 4);
+  if (version != 2 && version != 3) return .Err(.BadPack);
+  n := (usize)readU32Be(bytes, 8);
+  if (n > limits.maxObjects) return .Err(.LimitExceeded);
+  if (n > (bytes.len-12-format.width()) / 9) return .Err(.BadPack);
+  try verify(bytes, format);
+  rows := match Vec<Row>.withCapacity(a, n) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  ids := match Vec<Locator>.withCapacity(a, n) {
+    .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  p: Pack<'a> = { bytes, format, rows, ids, limits.maxWorkBytes };
+  return .Ok(p);
+}
+
+fn indexRows(idx: &[u8], p: &mut Pack) -> Result<bool, PackError> {
+  width := p._format.width();
+  n := (usize)readU32Be(p._data, 8);
+  if (idx.len < INDEX_START+2*width || readU32Be(idx, 0) != 0xff744f63U ||
+      readU32Be(idx, 4) != 2 || readU32Be(idx, INDEX_START-4) != n) return .Err(.BadIndex);
+  end := idx.len-2*width;
+  if (n > (end-INDEX_START)/(width+8)) return .Err(.BadIndex);
+  crcPos := INDEX_START+n*width;
+  offPos := crcPos+n*4;
+  large := offPos+n*4;
+  if ((end-large)%8 != 0 || (end-large)/8 > n) return .Err(.BadIndex);
+  try verify(idx, p._format);
+  if (!text.eq(idx[end..end+width], p._data[p._data.len-width..])) return .Err(.HashMismatch);
+  prev: str = "";
+  i: usize = 0;
+  bigCount: usize = 0;
+  for (bucket: usize = 0; bucket < 256; bucket++) {
+    until := (usize)readU32Be(idx, 8+4*bucket);
+    if (until < i || until > n) return .Err(.BadIndex);
+    while (i < until) {
+      at := INDEX_START+i*width;
+      raw: str = idx[at..at+width];
+      if (raw[0] != bucket || slice.compare<str>(&prev, &raw) != Ordering.Less) return .Err(.BadIndex);
+      prev = raw;
+      offset := (usize)readU32Be(idx, offPos+i*4);
+      if (offset >= 0x80000000U) {
+        j := offset & 0x7fffffffU;
+        if (j >= (end-large)/8) return .Err(.BadIndex);
+        wide := readU64Be(idx, large+j*8);
+        if (wide > (u64)NONE) return .Err(.BadIndex);
+        offset = (usize)wide;
+        bigCount++;
+      }
+      if (offset < 12 || offset >= p._data.len-width) return .Err(.BadIndex);
+      row: Row = {};
+      row.id = try readId(raw);
+      row.offset = offset;
+      row.crc = readU32Be(idx, crcPos+4*i);
+      match p._rows.push(row) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+      i++;
+    }
+  }
+  if (bigCount != (end-large)/8) return .Err(.BadIndex);
+  slice.sortBy<Row>(p._rows.asMutSlice(), compareOffset);
+  return .Ok(true);
+}
+
+fn sortIds(p: &mut Pack) -> Result<bool, PackError> {
+  p._ids.clear();
+  rows := p._rows.asSlice();
+  for (i: usize = 0; i < rows.len; i++) {
+    item: Locator = { rows[i].id, i };
+    match p._ids.push(item) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+  }
+  ids := p._ids.asMutSlice();
+  slice.sortBy<Locator>(ids, compareId);
+  for (i: usize = 1; i < ids.len; i++) {
+    if (compareId(&ids[i-1], &ids[i]) == Ordering.Equal) return .Err(.BadPack);
+  }
+  return .Ok(true);
+}
+
+fn entryEnd(p: &Pack, i: usize) -> usize {
+  if (i+1 < p._rows.len()) return p._rows.asSlice()[i+1].offset;
+  return p._data.len - p._format.width();
+}
+
+// A REF_DELTA can refer forward. Its base ID is resolved separately.
+fn header(s: &[u8], rows: &[Row], row: &mut Row, width: usize) -> Result<Option<ObjectId>, PackError> {
+  pos := row.offset;
+  if (pos >= s.len) return .Err(.BadPack);
+  code := (s[pos] >> 4) & 7;
+  row.size = try size(s, &mut pos, true);
+  row.parent = NONE;
+  ref: Option<ObjectId> = .None;
+  match code {
+    1 => { row.kind = .Commit; },
+    2 => { row.kind = .Tree; },
+    3 => { row.kind = .Blob; },
+    4 => { row.kind = .Tag; },
+    6 => {
+      d := try distance(s, &mut pos);
+      if (d == 0 || d > row.offset) return .Err(.InvalidDelta);
+      key: Row = {};
+      key.offset = row.offset-d;
+      row.parent = match slice.binarySearchBy<Row>(rows, &key, compareOffset) {
+        .Some(i) => i, .None => { return .Err(.MissingBase); },
+      };
+    },
+    7 => {
+      if (s.len-pos < width) return .Err(.BadPack);
+      ref = .Some(try readId(s[pos..pos+width]));
+      pos += width;
+    },
+    _ => { return .Err(.BadPack); },
+  };
+  if (s.len-pos < 8) return .Err(.BadPack);
+  row.payload = pos;
+  return .Ok(ref);
+}
+
+fn parseIndexed(p: &mut Pack) -> Result<bool, PackError> {
+  if (p._rows.len() == 0) {
+    if (p._data.len != 12+p._format.width()) return .Err(.BadPack);
+    return .Ok(true);
+  }
+  if (p._rows.asSlice()[0].offset != 12) return .Err(.BadIndex);
+  for (i: usize = 0; i < p._rows.len(); i++) {
+    row := p._rows.asSlice()[i];
+    end := entryEnd(p, i);
+    if (row.offset >= end) return .Err(.BadIndex);
+    if (crc32(p._data[row.offset..end]) != row.crc) return .Err(.HashMismatch);
+    ref := try header(p._data[..end], p._rows.asSlice()[..i], &mut row, p._format.width());
+    match ref {
+      .Some(id) => {
+        row.parent = match byId(p._ids.asSlice(), &id) {
+          .Some(j) => j, .None => { return .Err(.MissingBase); },
+        };
+      },
+      .None => {},
+    };
+    p._rows.asMutSlice()[i] = row;
+  }
+  return .Ok(true);
+}
+
+fn inflate(p: &Pack, index: usize, dst: &mut [u8], budget: &mut usize) -> Result<usize, PackError> {
+  row := &p._rows.asSlice()[index];
+  if (row.size > dst.len) return .Err(.BufferTooSmall);
+  try charge(budget, row.size);
+  bytes := p._data[row.payload..entryEnd(p, index)];
+  n := match inflateZlib(bytes, dst[..row.size]) {
+    .Some(n) => n, .None => { return .Err(.InflateFailed); },
+  };
+  if (n != row.size) return .Err(.BadPack);
+  return .Ok(n);
+}
+
+struct Info {
+  kind: Kind,
+  len: usize,
+  id: ObjectId,
+}
+
+fn materialize(p: &Pack, index: usize, output: &mut [u8], temp: &mut [u8], delta: &mut [u8],
+               budget: &mut usize, verifyId: bool) -> Result<Info, PackError> {
+  // Resolve the chain backwards, then alternate buffers so the final value
+  // always lands in output. No recursion or allocation per object.
+  chain: [129]usize = {};
+  depth: usize = 0;
+  rows := p._rows.asSlice();
+  chain[0] = index;
+  while (rows[chain[depth]].parent != NONE) {
+    if (depth == MAX_DEPTH) return .Err(.LimitExceeded);
+    chain[depth+1] = rows[chain[depth]].parent;
+    depth++;
+  }
+  kind := rows[chain[depth]].kind;
+  n: usize = 0;
+  first := true;
+  while (true) {
+    i := chain[depth];
+    if (first) {
+      if (depth % 2 == 0) n = try inflate(p, i, output, budget);
+      else n = try inflate(p, i, temp, budget);
+      first = false;
+    } else {
+      size := try inflate(p, i, delta, budget);
+      program := delta[..size];
+      pos: usize = 0;
+      try charge(budget, try resultSize(program, n, &mut pos));
+      if (depth % 2 == 0) n = try applyDelta(temp[..n], program, output);
+      else n = try applyDelta(output[..n], program, temp);
+    }
+    if (verifyId || depth == 0) {
+      bytes: &[u8] = output[..0];
+      if (depth % 2 == 0) bytes = output[..n];
+      else bytes = temp[..n];
+      obj := Object.fromPayload(kind, bytes, p._format);
+      actual := match obj.id() { .Ok(v) => v, .Err(_) => { return .Err(.InvalidId); }, };
+      if (verifyId && !text.eq(actual.asBytes(), rows[i].id.asBytes())) return .Err(.HashMismatch);
+      if (depth == 0) {
+        info: Info = { kind, n, actual };
+        return .Ok(info);
+      }
+    }
+    depth--;
+  }
+}
+
+// Unindexed streams have no name-to-offset table. Group the pending deltas
+// by base offset or ID. Each resolved base wakes up only its direct children,
+// even when an ID refers to a base later in the stream.
+struct Wait {
+  parent: usize,
+  id: ObjectId,
+  index: usize,
+}
+
+fn compareWait(a: &Wait, b: &Wait) -> Ordering {
+  if (a.parent != NONE || b.parent != NONE) return slice.compare<usize>(&a.parent, &b.parent);
+  x: str = a.id.asBytes();
+  y: str = b.id.asBytes();
+  return slice.compare<str>(&x, &y);
+}
+
+fn ready(p: &mut Pack, id: ObjectId, index: usize) -> Result<bool, PackError> {
+  item: Locator = { id, index };
+  p._rows.asMutSlice()[index].id = id;
+  return match p._ids.push(item) {
+    .Ok(_) => .Ok(true), .Err(_) => .Err(PackError.OutOfMemory),
+  };
+}
+
+fn scanEntries(p: &mut Pack, wait: &mut Vec<Wait>, dst: &mut [u8], delta: &mut [u8],
+               budget: &mut usize) -> Result<bool, PackError> {
+  n := (usize)readU32Be(p._data, 8);
+  bytes := p._data[..p._data.len-p._format.width()];
+  pos: usize = 12;
+  for (i: usize = 0; i < n; i++) {
+    row: Row = {};
+    row.offset = pos;
+    ref := try header(bytes, p._rows.asSlice(), &mut row, p._format.width());
+    pending: Wait = {};
+    pending.parent = row.parent;
+    pending.index = i;
+    isDelta := row.parent != NONE;
+    match ref {
+      .Some(id) => { pending.id = id; isDelta = true; },
+      .None => {},
+    };
+    try charge(budget, row.size);
+    used: usize = 0;
+    count: Option<usize> = .None;
+    if (isDelta) {
+      if (row.size > delta.len) return .Err(.BufferTooSmall);
+      count = inflateZlibMember(bytes[row.payload..], delta[..row.size], &mut used);
+    } else {
+      if (row.size > dst.len) return .Err(.BufferTooSmall);
+      count = inflateZlibMember(bytes[row.payload..], dst[..row.size], &mut used);
+    }
+    match count {
+      .Some(len) => { if (len != row.size) return .Err(.BadPack); },
+      .None => { return .Err(.InflateFailed); },
+    };
+    pos = row.payload + used;
+    row.crc = crc32(bytes[row.offset..pos]);
+    match p._rows.push(row) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    if (isDelta) {
+      match wait.push(pending) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    } else {
+      obj := Object.fromPayload(row.kind, dst[..row.size], p._format);
+      id := match obj.id() { .Ok(v) => v, .Err(_) => { return .Err(.InvalidId); }, };
+      try ready(p, id, i);
+    }
+  }
+  if (pos != bytes.len) return .Err(.BadPack);
+  return .Ok(true);
+}
+
+fn resolveDeltas(p: &mut Pack, wait: &[Wait], output: &mut [u8], temp: &mut [u8], delta: &mut [u8],
+                 budget: &mut usize) -> Result<bool, PackError> {
+  for (q: usize = 0; q < p._ids.len(); q++) {
+    base := p._ids.asSlice()[q];
+    for (pass: usize = 0; pass < 2; pass++) {
+      target: Wait = { pass == 0 ? base.index : NONE, base.id, 0 };
+      i := slice.lowerBoundBy<Wait>(wait, &target, compareWait);
+      while (i < wait.len && compareWait(&wait[i], &target) == Ordering.Equal) {
+        index := wait[i].index;
+        if (p._rows.asSlice()[index].id.asBytes().len != 0) return .Err(.BadPack);
+        p._rows.asMutSlice()[index].parent = base.index;
+        info := try materialize(p, index, output, temp, delta, budget, false);
+        try ready(p, info.id, index);
+        i++;
+      }
+    }
+  }
+  if (p._ids.len() != p._rows.len()) return .Err(.MissingBase);
+  return .Ok(true);
+}
+
+fn writeIndex(a: AllocRef, p: &Pack) -> Result<ByteBuf, AllocError> {
+  out := ByteBuf.new(a);
+  try appendU32Be(&mut out, 0xff744f63U);
+  try appendU32Be(&mut out, 2);
+  ids := p._ids.asSlice();
+  rows := p._rows.asSlice();
+  count: usize = 0;
+  for (bucket: usize = 0; bucket < 256; bucket++) {
+    while (count < ids.len && ids[count].id.asBytes()[0] == bucket) count++;
+    try appendU32Be(&mut out, (u32)count);
+  }
+  for (i: usize = 0; i < ids.len; i++) try out.pushBytes(ids[i].id.asBytes());
+  for (i: usize = 0; i < ids.len; i++) try appendU32Be(&mut out, rows[ids[i].index].crc);
+  wide: u32 = 0;
+  for (i: usize = 0; i < ids.len; i++) {
+    offset := rows[ids[i].index].offset;
+    if (offset < 0x80000000U) try appendU32Be(&mut out, (u32)offset);
+    else {
+      try appendU32Be(&mut out, 0x80000000U | wide);
+      wide++;
+    }
+  }
+  for (i: usize = 0; i < ids.len; i++) {
+    offset := rows[ids[i].index].offset;
+    if (offset >= 0x80000000U) try appendU64Be(&mut out, (u64)offset);
+  }
+  try out.pushBytes(p._data[p._data.len-p._format.width()..]);
+  if (p._format == ObjectFormat.Sha1) {
+    digest := Sha1.hash(out.asBytes());
+    try out.pushBytes(digest.asBytes());
+  } else {
+    digest := Sha256.hash(out.asBytes());
+    try out.pushBytes(digest.asBytes());
+  }
+  return .Ok(out);
+}
+
+impl<'a> Pack<'a> {
+  /// Validate tables, checksums, CRCs, offsets and entry headers. Object
+  /// payload validation is deferred to read() or verifyAll().
+  pub fn open(a: AllocRef, bytes: &'a [u8], idx: &[u8], format: ObjectFormat,
+              limits: Limits) -> Result<Self, PackError> {
+    p := try prepare(a, bytes, format, limits);
+    try indexRows(idx, &mut p);
+    try sortIds(&mut p);
+    try parseIndexed(&mut p);
+    return .Ok(p);
+  }
+
+  /// Validate and index a self-contained pack in memory. All entries must
+  /// resolve. No thin packs, filesystem writes or external lookups.
+  pub fn scan(a: AllocRef, bytes: &'a [u8], format: ObjectFormat, limits: Limits, output: &mut [u8],
+              temp: &mut [u8], delta: &mut [u8]) -> Result<Self, PackError> {
+    p := try prepare(a, bytes, format, limits);
+    wait := Vec<Wait>.new(a);
+    budget := p._budget;
+    try scanEntries(&mut p, &mut wait, output, delta, &mut budget);
+    if (wait.len() != 0) {
+      slice.sortBy<Wait>(wait.asMutSlice(), compareWait);
+      try resolveDeltas(&mut p, wait.asSlice(), output, temp, delta, &mut budget);
+    }
+    try sortIds(&mut p);
+    return .Ok(p);
+  }
+
+  /// Serialize a version 2 .idx file, including both checksums.
+  pub fn encodeIndex(self: &Self, a: AllocRef) -> Result<ByteBuf, PackError> {
+    return match writeIndex(a, self) {
+      .Ok(buf) => .Ok(buf), .Err(_) => .Err(PackError.OutOfMemory),
+    };
+  }
+
+  pub fn count(self: &Self) -> usize { return self._rows.len(); }
+
+  /// IDs are in lexicographic byte order, matching git show-index.
+  pub fn objectAt(self: &Self, index: usize) -> Option<ObjectId> {
+    if (index >= self.count()) return .None;
+    return .Some(self._ids.asSlice()[index].id);
+  }
+
+  pub fn offset(self: &Self, id: &ObjectId) -> Option<usize> {
+    return match byId(self._ids.asSlice(), id) {
+      .Some(i) => .Some(self._rows.asSlice()[i].offset), .None => .None,
+    };
+  }
+
+  /// Return a decoded view borrowing output. Supply disjoint buffers and
+  /// discard all their contents on failure.
+  pub fn read<'b>(self: &Self, id: &ObjectId, output: &'b mut [u8], temp: &mut [u8],
+                  delta: &mut [u8]) -> Result<Object<'b>, PackError> {
+    if (id.asBytes().len != self._format.width()) return .Err(.InvalidId);
+    i := match byId(self._ids.asSlice(), id) { .Some(j) => j, .None => { return .Err(.NotFound); }, };
+    budget := self._budget;
+    info := try materialize(self, i, output, temp, delta, &mut budget, true);
+    obj := Object.fromPayload(info.kind, output[..info.len], self._format);
+    return .Ok(obj);
+  }
+
+  pub fn verifyAll(self: &Self, output: &mut [u8], temp: &mut [u8], delta: &mut [u8]) -> Result<bool, PackError> {
+    budget := self._budget;
+    for (i: usize = 0; i < self.count(); i++) {
+      _ := try materialize(self, i, output, temp, delta, &mut budget, true);
+    }
+    return .Ok(true);
+  }
+}
+
+fn fileError(e: fs.FsError) -> PackError {
+  if (e == fs.FsError.AllocFailed) return .OutOfMemory;
+  if (e == fs.FsError.NotFound) return .NotFound;
+  return .IoError;
+}
+
+fn mapFile(a: AllocRef, path: str) -> Result<fs.MappedFile, PackError> {
+  st := match fs.lstat(a, path) {
+    .Ok(v) => v, .Err(e) => { return .Err(fileError(e)); },
+  };
+  if (!st.isFile) return .Err(.IoError);
+  return match fs.MappedFile.openReadOnly(a, path) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(fileError(e)),
+  };
+}
+
+fn join(a: AllocRef, dir: str, name: str) -> Result<ByteBuf, PackError> {
+  return match fs.joinPath(a, dir, name) {
+    .Ok(v) => .Ok(v), .Err(e) => .Err(fileError(e)),
+  };
+}
+
+// An inexpensive binary search before mapping a pack. Treat the fanout data
+// only as a hint until open() has verified the complete index and pack.
+fn mayContain(idx: &[u8], id: &ObjectId, limit: usize) -> Result<bool, PackError> {
+  needle: str = id.asBytes();
+  width := needle.len;
+  if (idx.len < INDEX_START+2*width || readU32Be(idx, 0) != 0xff744f63U || readU32Be(idx, 4) != 2) {
+    return .Err(.BadIndex);
+  }
+  n := (usize)readU32Be(idx, INDEX_START-4);
+  if (n > limit) return .Err(.LimitExceeded);
+  if (n > (idx.len-INDEX_START-2*width)/(width+8)) return .Err(.BadIndex);
+  low: usize = 0;
+  high := n;
+  while (low < high) {
+    middle := low+(high-low)/2;
+    pos := INDEX_START+middle*width;
+    value: str = idx[pos..pos+width];
+    cmp := slice.compare<str>(&value, &needle);
+    if (cmp == Ordering.Equal) return .Ok(true);
+    if (cmp == Ordering.Less) low = middle+1;
+    else high = middle;
+  }
+  return .Ok(false);
+}
+
+/// A single lookup in a trusted repository. Loose objects take precedence.
+/// For repeated reads, open a Pack once instead of rescanning its index.
+pub fn read<'a>(a: AllocRef, repo: &Repository, id: &ObjectId, limits: Limits,
+                output: &'a mut [u8], temp: &mut [u8], delta: &mut [u8]) -> Result<Object<'a>, PackError> {
+  width := id.asBytes().len;
+  if (width != 20 && width != 32) return .Err(.InvalidId);
+  match objects.readLoose(a, repo, id, output) {
+    .Ok(obj) => { return .Ok(obj); },
+    .Err(e) => {
+      if (e == ObjectError.HashMismatch) return .Err(.HashMismatch);
+      if (e == ObjectError.OutOfMemory) return .Err(.OutOfMemory);
+      if (e == ObjectError.IoError) return .Err(.IoError);
+      if (e == ObjectError.InflateFailed) return .Err(.InflateFailed);
+      if (e != ObjectError.NotFound) return .Err(.BadPack);
+    },
+  };
+  format := width == 20 ? ObjectFormat.Sha1 : ObjectFormat.Sha256;
+  dir := try join(a, repo.commonDir(), "objects/pack");
+  names := match fs.listDir(a, dir.asStr()) {
+    .Ok(v) => v, .Err(e) => { return .Err(fileError(e)); },
+  };
+  for (i: usize = 0; i < names.len(); i++) {
+    name := names.asSlice()[i].asStr();
+    if (name.len != 2*width+9 || !text.startsWith(name, "pack-") || !text.endsWith(name, ".idx")) continue;
+    idxPath := try join(a, dir.asStr(), name);
+    idx := try mapFile(a, idxPath.asStr());
+    if (!(try mayContain(idx.asSlice(), id, limits.maxObjects))) continue;
+    loc := try join(a, dir.asStr(), name[..name.len-3]);
+    match loc.pushStr("pack") { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    data := try mapFile(a, loc.asStr());
+    p := try Pack.open(a, data.asSlice(), idx.asSlice(), format, limits);
+    return p.read(id, output, temp, delta);
+  }
+  return .Err(.NotFound);
+}
+
+test "std.git.pack delta opcodes validate both sizes, sparse offsets and literal bounds" {
+  dst: [16]u8 = {};
+  n := expectOk(applyDelta("hello", "\x05\x06\x90\x05\x01!", dst[..]));
+  expectStrEqual(dst[..n], "hello!");
+  _ := expectErr(applyDelta("hello", "\x04\x00", dst[..]));
+  _ := expectErr(applyDelta("hello", "\x05\x01\x00", dst[..]));
+  _ := expectErr(applyDelta("hello", "\x05\x02\x91\x04\x02", dst[..]));
+  _ := expectErr(applyDelta("hello", "\x05\x01\x02!", dst[..]));
+  _ := expectErr(applyDelta("hello", "\x05\x01\x80", dst[..]));
+}
+
+test "std.git.pack indexes a forward REF_DELTA and chained OFS_DELTA exactly like git index-pack" {
+  // Storage order is "hello!", "hello!\n", "hello". Git 2.52.0
+  // independently generated the expected index trailer and object IDs.
+  data: str = "PACK\x00\x00\x00\x02\x00\x00\x00\x03\x76\xb6\xfc\x4c\x62\x0b\x67\xd9\x5f\x95\x3a\x5c\x1c\x12\x30\xaa\xab\x5d\xb5\xa1\xb0\x78\x01\x63\x65\x9b\xc0\xca\xa8\x08\x00\x02\xb4\x00\xc3\x66\x23\x78\x01\x63\x63\x9f\xc0\xc6\xc8\x05\x00\x02\xab\x00\xaf\x35\x78\x01\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15\xfa\xd6\x8c\xdb\xdb\xf1\xbf\x77\x42\x7d\xa3\x39\x00\x9c\x09\x00\x1f\xcf\x46\x5d";
+  a := testAlloc();
+  output: [7]u8 = {};
+  temp: [7]u8 = {};
+  delta: [6]u8 = {};
+  limits := Limits.defaults();
+  format := ObjectFormat.Sha1;
+  scanned := expectOk(Pack.scan(a, data, format, limits, output[..], temp[..], delta[..]));
+  idx := expectOk(scanned.encodeIndex(a));
+  trailer := expectOk(ObjectId.parse("e09ad0a186c0c1f7de0511eb121d0666fd27e5b6"));
+  expectStrEqual(idx.asStr()[idx.len()-20..], trailer.asBytes());
+  p := expectOk(Pack.open(a, data, idx.asBytes(), format, limits));
+  expectEqual(p.count(), (usize)3);
+  id := expectOk(ObjectId.parse("4effa19f4f75f846c3229b9dbdbad14eff362f32"));
+  expectEqual(expectSome(p.offset(&id)), (usize)47);
+  expectNone(p.objectAt(3));
+  item := expectOk(p.read(&id, output[..], temp[..], delta[..]));
+  expectStrEqual(item.data, "hello!\n");
+  expectEqual(expectErr(p.read(&id, output[..6], temp[..], delta[..])), PackError.BufferTooSmall);
+  limits.maxWorkBytes = 7;
+  expectEqual(expectErr(Pack.scan(a, data, format, limits, output[..], temp[..], delta[..])), PackError.LimitExceeded);
+  limits = Limits.defaults();
+  expectEqual(expectErr(Pack.open(a, data[..data.len-1], idx.asBytes(), format, limits)), PackError.HashMismatch);
+  idx.asMutBytes()[INDEX_START] ^= 1;
+  expectEqual(expectErr(Pack.open(a, data, idx.asBytes(), format, limits)), PackError.HashMismatch);
+}

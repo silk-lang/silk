@@ -1,6 +1,6 @@
 # Read Git repositories
 
-Use [`std.git.local`](local.vel) for read-only snapshots, [`std.git.objects`](objects.vel) for loose objects and [`std.git.remote`](remote.vel) for Git protocol v2. The common [object ID and reference parser](refs.vel) handles SHA-1 and SHA-256. No Git executable or native Git library is required.
+Use [`std.git.local`](local.vel) for read-only snapshots, [`std.git.objects`](objects.vel) for loose objects and payloads, [`std.git.pack`](pack.vel) for indexed and unindexed packs, and [`std.git.remote`](remote.vel) for Git protocol v2. The common [object ID and reference parser](refs.vel) handles SHA-1 and SHA-256. No Git executable or native Git library is required.
 
 ## Current revision
 
@@ -48,6 +48,26 @@ Provide space for the inflated header and payload. `InflateFailed` covers broken
 - For a commit, call `objects.commit(obj)`. Read `tree`, `parentCount()`, `parent(index)`, raw `headers` and `message`. Author identities, encodings and signatures remain uninterpreted.
 - For a tree, start a `usize` cursor at zero and call `objects.nextTree(obj, &mut cursor)` until `Ok(None)`. Each entry has a mode, raw name and object ID. The iterator does no checkout or path authorization.
 - Blob and annotated tag payloads are available through `obj.data`. Packfiles and alternate object stores are outside the loose reader. `NotFound` can therefore occur for a valid commit in a packed repository.
+
+## Read packed objects
+
+```vel
+import std.git.pack as pack { ObjectId, Limits, PackError }
+import std.git.local { Repository }
+import std.git.objects { Object }
+import std.mem.allocator { AllocRef }
+
+fn lookup<'a>(a: AllocRef, repo: &Repository, id: &ObjectId, output: &'a mut [u8],
+              temp: &mut [u8], delta: &mut [u8]) -> Result<Object<'a>, PackError> {
+  return pack.read(a, repo, id, Limits.defaults(), output, temp, delta);
+}
+```
+
+- This helper tries loose objects first, then searches matching `objects/pack/pack-*.idx` files in the shared Git directory. It validates a matching index and pack before returning the object. A missing ID in the index is a lookup miss. This lookup does not audit unrelated packs or search alternate object stores.
+- Use separate, nonoverlapping buffers. Size both `output` and `temp` to hold the largest reconstructed object in a chain. Leave room for the canonical header for loose objects. Size `delta` for the largest inflated delta program. Discard all three buffers on error. A returned object borrows only `output`. `Object.fromPayload(kind, data, format)` creates a view over raw object bytes. Call `obj.id()` to compute its canonical object ID.
+- For repeated reads keep `p := try Pack.open(a, packBytes, indexBytes, format, limits)` alive. The reader borrows the pack bytes and owns its lookup tables. Opening checks pack v2 or v3, index v2, checksums, fanout, sorted names, CRCs, 32-bit and 64-bit offsets and entry headers. Use `p.objectAt(i)` from zero to `p.count()` in index order. `p.offset(&id)` finds the offset. `p.read(&id, output, temp, delta)` validates zlib streams, resolves OFS_DELTA and REF_DELTA entries and checks the object ID at each step. `p.verifyAll(output, temp, delta)` checks all chains.
+- For an incoming self-contained PACK, call `Pack.scan(a, packBytes, format, limits, output, temp, delta)` to construct lookup tables without a preexisting index. This also handles forward references. `p.encodeIndex(a)` returns a complete v2 index. The module never installs a pack, updates a ref or extracts a tree. Thin packs need external bases and are unsupported.
+- Select `ObjectFormat.Sha1` or `ObjectFormat.Sha256`. The default limit is 1,048,576 entries. Delta depth is capped at 128. The default 1 GiB work budget charges each inflated byte and every reconstructed delta output, including repeated work on shared bases. It applies per call to `read`, `scan` or `verifyAll`. Set separate input-size limits for pack and index bytes. Hashing a supplied file reads the entire file. The tables consume memory proportional to the entry count. Trust the source of expected IDs independently of the pack checksums.
 
 ## List remote references
 
