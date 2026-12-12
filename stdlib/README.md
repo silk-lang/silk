@@ -32,7 +32,7 @@ fn main() -> i32 {
 | Use randomness and cryptography | [OS entropy](random/mod.vel), [seeded generator for simulations](random/seeded.vel), [hashes, HMAC and key derivation](crypto/), [OpenSSL 3 provider](crypto/openssl/) |
 | Connect to a service | [Addresses, DNS and sockets](net/), [URI references](uri/mod.vel), [percent and form encoding](uri/percent.vel), [URLs and international hosts](url/), [HTTP/1.1 and WebSockets](http/), [HTTP/2 and HPACK](http/HTTP2.md), [TLS and HTTPS](tls/) |
 | Measure and schedule | [Clocks, civil time and time zones](time/), [benchmark sampling and statistics](bench/), [Chrome and Perfetto traces](trace/), [OTLP](trace/OTLP.md), [logs](log/) |
-| Read, write and run processes | [buffered I/O and transfers](io/), [files and glob scans](fs/), [paths](path/), [environment](env/), [processes](proc/), [OS interfaces](os/) |
+| Read, write and run processes | [buffered I/O and transfers](io/), [files and glob scans](fs/), [paths](path/), [environment](env/), [processes](proc/), [signal watches](os/SIGNALS.md), [OS interfaces](os/) |
 | Call a Wasm guest | [Wire codecs, handles, streams and TypeScript](wasm/), [Node example](../examples/wasm_bridge/) |
 | Coordinate work | [Runtime](runtime/), [threads](thread/), [synchronization](sync/), [state machines](machine/) |
 | Build and test | [CLI](cli/), [build tasks](build/), [testing](testing/), [panic handling](panic/), [version ranges](semver/), [npm configuration](npm/), [Git repositories, objects and protocol v2](git/) |

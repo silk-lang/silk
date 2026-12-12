@@ -61,6 +61,14 @@ fn main() -> i32 {
 - `run<C>(budget, &mut context, perform)` invokes `perform` once per consumed event, including unhandled events. The callback takes `&mut C` and `Delivery<S, E>` and returns `Option<E>`. Replies join the tail of the queue while the machine remains active. The return value counts deliveries. Check `pending()` for unfinished work. Use explicit dispatch for multiple replies or fallible effects.
 - `snapshot(a)` returns an independent runnable copy including queued events, clock, timers and timer IDs. Keep any referenced payload data alive across both actors. Application context and external effects remain the caller's responsibility. Snapshots are in memory only.
 
+## Durable snapshots
+
+Use `import std.machine.store` and call `store.append(&conn, &mut out)` with a `ByteBuf`. Restore one complete record with `store.restore(a, WALK.chart, 4, out.asStr())`. Both return a `Result`. An error restores the output length or discards the incomplete actor. The [example](../../examples/state_machine/checkpoint.vel) writes the snapshot to stdout.
+
+The MessagePack array contains a versioned header, timers in descending deadline and ID order, then ready events in FIFO order. The caller supplies capacity. Checkpoints preserve the logical clock and the highest issued timer ID, including cancelled IDs. The decoder checks chart name, active leaf, terminal status, deadlines, ID uniqueness, event types and capacity. Use distinct chart names for incompatible revisions. The format carries no transition table, effect state or authentication.
+
+Use copyable [MessagePack-compatible](../schema/msgpack.vel) payloads. Avoid nested options that both encode as nil. Strings in restored events borrow the input. Keep the bytes alive and immutable for the lifetime of the actor and any delivered events.
+
 ## Exploration and interchange
 
 `explore.walk()` computes shortest paths at compile time by breadth-first search. `get(i)` enumerates reachable leaves in discovery order, with ties broken by event declaration order. For parents, `distance`, `outgoing` and `pathTo` use the first reachable descendant. Supply a mutable slice of `TagOf<E>` to `pathTo`. Its successful return value is the length of the used prefix. `handlerCount(event)` counts reachable leaves that handle that event. Exploration considers every event tag possible, independent of payloads, application guards and timers.
