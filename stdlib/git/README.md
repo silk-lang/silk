@@ -138,7 +138,7 @@ fn printHead(a: AllocRef, address: str, output: &mut [u8], temp: &mut [u8], delt
 }
 ```
 
-`Service.new` takes the repository base URL without user info, query or fragment. The helper sends protocol v2 headers, checks status and response media types and rejects redirects and encoded responses. No authentication, cookies or credentials are added. To authenticate separately use `remote.lsRefsRequest`, `fetch.request` and your transport's header policy.
+`Service.new` takes the repository base URL without user info, query or fragment. The helper sends protocol v2 headers, checks status and response media types and rejects redirects and encoded responses. By default no credentials are added. For an authenticated endpoint construct `Service.authorized(a, address, value)` with an HTTPS address and the complete Authorization field value. Each request includes that field and no redirects are followed. The service stores a private copy in ordinary allocator memory. Avoid logging it. For a custom authentication scheme use `remote.lsRefsRequest`, `fetch.request` and your transport's header policy.
 
 - `caps.canFetch()` checks the fetch capability. A positive depth also requires `caps.canShallow()`. Use depth zero for the entire requested history. `haves` lets the server omit objects available locally. The client asks for self-contained packs, even for incremental requests.
 - `fetch.receive(a, caps, body, maxPackBytes)` and `service.fetchPack` reassemble the binary pack, discard progress, reject fatal sideband messages and record at most 65,536 shallow boundary IDs. `response.shallow()` borrows these IDs. Keep the response alive for the duration of any open pack.
