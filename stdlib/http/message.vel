@@ -1,0 +1,372 @@
+// One exchange per connection. Explicitly bounded decoded body, head, chunk
+// overhead and informational responses. Read-ahead is discarded on return.
+import std.http.head as head { Head, Header, HttpError, MAX_HEAD }
+import std.io.reader { Reader }
+import std.io.writer as writer { Writer, ByteBufWriter }
+import std.io.error { IoError }
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.text
+import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectStrEq, expectTrue }
+
+pub owned struct Message {
+  _head: ByteBuf,
+  _body: ByteBuf,
+  _request: bool,
+}
+
+impl Message {
+  pub fn rawHead(self: &Self) -> str {
+    return self._head.asStr();
+  }
+
+  pub fn head(self: &Self) -> Result<Head, HttpError> {
+    if (self._request) return head.parseRequest(self._head.asStr());
+    return head.parseResponse(self._head.asStr());
+  }
+
+  pub fn body(self: &Self) -> &[u8] {
+    return self._body.asBytes();
+  }
+}
+
+struct Input {
+  buf: [4096]u8,
+  pos: usize,
+  end: usize,
+}
+
+fn ioError(e: IoError) -> HttpError {
+  if (e == IoError.TimedOut) return .Timeout;
+  return .IoFailed;
+}
+
+fn append(dst: &mut ByteBuf, data: &[u8]) -> Result<bool, HttpError> {
+  return match dst.pushBytes(data) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(HttpError.OutOfMemory),
+  };
+}
+
+fn chunkSize(s: str) -> Result<usize, HttpError> {
+  i: usize = 0;
+  n: usize = 0;
+  while (i < s.len && s[i] != ';') {
+    c := s[i];
+    d: usize = 0;
+    if (c >= '0' && c <= '9') d = (usize)(c - '0');
+    else if (c >= 'a' && c <= 'f') d = (usize)(c - 'a') + 10;
+    else if (c >= 'A' && c <= 'F') d = (usize)(c - 'A') + 10;
+    else return .Err(.InvalidFraming);
+    if (__builtin_mul_overflow(n, (usize)16, &mut n)) return .Err(.BodyTooLarge);
+    n += d;
+    i++;
+  }
+  if (i == 0 || !head.validValue(s[i..])) return .Err(.InvalidFraming);
+  return .Ok(n);
+}
+
+impl Input {
+  fn fill(self: &mut Self, r: &mut dyn Reader) -> Result<bool, HttpError> {
+    if (self.pos < self.end) return .Ok(true);
+    self.pos = 0;
+    n := match r.readBytes(self.buf[..]) {
+      .Ok(m) => m,
+      .Err(e) => { return .Err(ioError(e)); },
+    };
+    if (n > 4096) return .Err(.IoFailed);
+    self.end = n;
+    return .Ok(n != 0);
+  }
+
+  // Read through CRLF, including both bytes. Reject lone LF.
+  fn line(self: &mut Self, r: &mut dyn Reader, dst: &mut ByteBuf, max: usize) -> Result<usize, HttpError> {
+    start := dst.len();
+    while (true) {
+      if (!(try self.fill(r))) return .Err(.Incomplete);
+      a := self.pos;
+      while (self.pos < self.end && self.buf[self.pos] != 10) self.pos++;
+      found := self.pos < self.end;
+      if (found) self.pos++;
+      n := self.pos - a;
+      if (dst.len() > max || n > max - dst.len()) return .Err(.HeadTooLarge);
+      try append(dst, self.buf[a..self.pos]);
+      if (found) {
+        size := dst.len() - start;
+        if (size < 2 || dst.asBytes()[dst.len() - 2] != 13) return .Err(.InvalidFraming);
+        return .Ok(size);
+      }
+    }
+  }
+
+  fn throughEof(self: &mut Self, r: &mut dyn Reader, dst: &mut ByteBuf, max: usize) -> Result<bool, HttpError> {
+    while (try self.fill(r)) {
+      if (self.end - self.pos > max - dst.len()) return .Err(.BodyTooLarge);
+      try append(dst, self.buf[self.pos..self.end]);
+      self.pos = self.end;
+    }
+    return .Ok(true);
+  }
+
+  fn exact(self: &mut Self, r: &mut dyn Reader, dst: &mut ByteBuf, n: usize) -> Result<bool, HttpError> {
+    remain := n;
+    while (remain > 0) {
+      if (!(try self.fill(r))) return .Err(.Incomplete);
+      available := self.end - self.pos;
+      take := remain < available ? remain : available;
+      try append(dst, self.buf[self.pos..self.pos + take]);
+      self.pos += take;
+      remain -= take;
+    }
+    return .Ok(true);
+  }
+
+  fn chunks(self: &mut Self, a: AllocRef, r: &mut dyn Reader,
+    dst: &mut ByteBuf, max: usize) -> Result<bool, HttpError> {
+    scratch := ByteBuf.new(a);
+    // Bound the cumulative chunk metadata independently of the payload.
+    budget: usize = 1048576;
+    while (true) {
+      scratch.clear();
+      n := try self.line(r, &mut scratch, budget < 4096 ? budget : 4096);
+      budget -= n;
+      size := try chunkSize(scratch.asStr()[..n - 2]);
+      if (size == 0) break;
+      if (size > max - dst.len()) return .Err(.BodyTooLarge);
+      try self.exact(r, dst, size);
+      scratch.clear();
+      try self.exact(r, &mut scratch, 2);
+      if (!text.eq(scratch.asStr(), "\r\n")) return .Err(.InvalidFraming);
+    }
+    // Validate and discard trailers. Never merge them into the original fields.
+    budget = MAX_HEAD;
+    while (true) {
+      scratch.clear();
+      n := try self.line(r, &mut scratch, budget);
+      if (n == 2) return .Ok(true);
+      budget -= n;
+      h := try head.parseHeader(scratch.asStr()[..n - 2]);
+      if (text.eqIgnoreAsciiCase(h.name, "Content-Length") ||
+        text.eqIgnoreAsciiCase(h.name, "Transfer-Encoding") ||
+        text.eqIgnoreAsciiCase(h.name, "Host")) return .Err(.InvalidFraming);
+    }
+  }
+}
+
+fn readMessage(a: AllocRef, r: &mut dyn Reader, maxBody: usize, request: bool,
+  headOnly: bool) -> Result<Message, HttpError> {
+  input: Input = {};
+  msg: Message = { ByteBuf.new(a), ByteBuf.new(a), request };
+  interim: usize = 0;
+  while (true) {
+    msg._head.clear();
+    while (true) {
+      n := try input.line(r, &mut msg._head, MAX_HEAD);
+      if (n == 2) break;
+    }
+    h := try msg.head();
+    if (!request && h.status < 200) {
+      if (h.status == 101 || interim >= 8) return .Err(.Unsupported);
+      interim++;
+      continue;
+    }
+    if (!request && (headOnly || h.status == 204 || h.status == 304)) break;
+    if (request) {
+      match h.header("Expect") {
+        .Some(_) => { return .Err(.Unsupported); },
+        .None => {},
+      };
+    }
+    if (h.chunked) {
+      try input.chunks(a, r, &mut msg._body, maxBody);
+    } else {
+      match h.contentLength {
+        .Some(n) => {
+          if (n > maxBody) return .Err(.BodyTooLarge);
+          try input.exact(r, &mut msg._body, n);
+        },
+        .None => {
+          if (!request) try input.throughEof(r, &mut msg._body, maxBody);
+        },
+      };
+    }
+    break;
+  }
+  return .Ok(msg);
+}
+
+pub fn readRequest(a: AllocRef, r: &mut dyn Reader, maxBody: usize) -> Result<Message, HttpError> {
+  return readMessage(a, r, maxBody, true, false);
+}
+
+// Set headOnly for responses to HEAD requests.
+pub fn readResponse(a: AllocRef, r: &mut dyn Reader, maxBody: usize, headOnly: bool) -> Result<Message, HttpError> {
+  return readMessage(a, r, maxBody, false, headOnly);
+}
+
+fn write(w: &mut dyn Writer, data: &[u8]) -> Result<bool, HttpError> {
+  return match writer.writeAll(w, data) {
+    .Ok(_) => .Ok(true),
+    .Err(e) => .Err(ioError(e)),
+  };
+}
+
+fn writeNumber(w: &mut dyn Writer, value: usize) -> Result<bool, HttpError> {
+  decimal: [20]u8 = {};
+  n := value;
+  pos: usize = 20;
+  while (true) {
+    pos--;
+    decimal[pos] = '0' + (u8)(n % 10);
+    n = n / 10;
+    if (n == 0) break;
+  }
+  return write(w, decimal[pos..]);
+}
+
+fn finish(w: &mut dyn Writer, data: &[u8], sendBody: bool) -> Result<bool, HttpError> {
+  try write(w, "Connection: close\r\n\r\n");
+  if (sendBody && data.len != 0) try write(w, data);
+  return match w.flush() {
+    .Ok(_) => .Ok(true),
+    .Err(e) => .Err(ioError(e)),
+  };
+}
+
+// Validate the whole head before writing its first byte. These fields are
+// owned by the framing layer or require a protocol the caller cannot select.
+pub fn checkHeaders(fields: &[Header]) -> Result<bool, HttpError> {
+  budget: usize = 12000;
+  for (i: usize = 0; i < fields.len; i++) {
+    name := fields[i].name;
+    value := fields[i].value;
+    if (budget < 4 || name.len > budget - 4 || value.len > budget - 4 - name.len) {
+      return .Err(.HeadTooLarge);
+    }
+    budget -= 4 + name.len + value.len;
+    if (!head.validHeaderName(name) || !head.validValue(value)) return .Err(.InvalidHeader);
+    if (text.eqIgnoreAsciiCase(name, "Connection") || text.eqIgnoreAsciiCase(name, "Host") ||
+      text.eqIgnoreAsciiCase(name, "Content-Length") || text.eqIgnoreAsciiCase(name, "Transfer-Encoding") ||
+      text.eqIgnoreAsciiCase(name, "Trailer") || text.eqIgnoreAsciiCase(name, "Upgrade") ||
+      text.eqIgnoreAsciiCase(name, "Expect")) return .Err(.InvalidHeader);
+  }
+  return .Ok(true);
+}
+
+fn writeHeaders(w: &mut dyn Writer, fields: &[Header]) -> Result<bool, HttpError> {
+  for (i: usize = 0; i < fields.len; i++) {
+    try write(w, fields[i].name);
+    try write(w, ": ");
+    try write(w, fields[i].value);
+    try write(w, "\r\n");
+  }
+  return .Ok(true);
+}
+
+pub fn writeResponseWithHeaders(w: &mut dyn Writer, status: u16, reason: str, fields: &[Header],
+  body: &[u8], headOnly: bool) -> Result<bool, HttpError> {
+  if (status < 200 || status > 599 || !head.validValue(reason)) return .Err(.InvalidStartLine);
+  try checkHeaders(fields);
+  if (reason.len > 4096) return .Err(.HeadTooLarge);
+  noBody := status == 204 || status == 304;
+  if ((noBody || status == 205) && body.len > 0) return .Err(.InvalidFraming);
+  try write(w, "HTTP/1.1 ");
+  try writeNumber(w, (usize)status);
+  try write(w, " ");
+  try write(w, reason);
+  try write(w, "\r\n");
+  try writeHeaders(w, fields);
+  if (!noBody) {
+    try write(w, "Content-Length: ");
+    try writeNumber(w, body.len);
+    try write(w, "\r\n");
+  }
+  return finish(w, body, !headOnly);
+}
+
+pub fn writeRequestWithHeaders(w: &mut dyn Writer, method: str, host: str, target: str,
+  fields: &[Header], body: &[u8]) -> Result<bool, HttpError> {
+  if (!head.validHost(host)) return .Err(.InvalidHost);
+  if (!head.validTarget(target) || !head.validMethod(method)) return .Err(.InvalidStartLine);
+  try checkHeaders(fields);
+  if (method.len > 256 || host.len > 512 || target.len > 16384) {
+    return .Err(.HeadTooLarge);
+  }
+  try write(w, method);
+  try write(w, " ");
+  try write(w, target);
+  try write(w, " HTTP/1.1\r\nHost: ");
+  try write(w, host);
+  try write(w, "\r\n");
+  try writeHeaders(w, fields);
+  if (body.len != 0 || text.eq(method, "POST") || text.eq(method, "PUT") || text.eq(method, "PATCH")) {
+    try write(w, "Content-Length: ");
+    try writeNumber(w, body.len);
+    try write(w, "\r\n");
+  }
+  return finish(w, body, true);
+}
+
+// For HEAD supply the GET representation and set headOnly so Content-Length
+// describes the bytes that would have been sent.
+pub fn writeResponse(w: &mut dyn Writer, status: u16, reason: str, contentType: str,
+  body: &[u8], headOnly: bool) -> Result<bool, HttpError> {
+  fields: [1]Header = { { "Content-Type", contentType } };
+  n: usize = contentType.len == 0 ? 0 : 1;
+  return writeResponseWithHeaders(w, status, reason, fields[..n], body, headOnly);
+}
+pub fn writeRequest(w: &mut dyn Writer, method: str, host: str, target: str,
+  contentType: str, body: &[u8]) -> Result<bool, HttpError> {
+  fields: [1]Header = { { "Content-Type", contentType } };
+  n: usize = contentType.len == 0 ? 0 : 1;
+  return writeRequestWithHeaders(w, method, host, target, fields[..n], body);
+}
+struct Fragmented {
+  data: str,
+  step: usize,
+}
+
+impl Reader for Fragmented {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    n := self.data.len < self.step ? self.data.len : self.step;
+    if (n > buf.len) n = buf.len;
+    for (i: usize = 0; i < n; i++) buf[i] = self.data[i];
+    self.data = self.data[n..];
+    return .Ok(n);
+  }
+}
+
+test "HTTP chunk sizes, trailers, 1xx and split line boundaries" {
+  src: Fragmented = {
+    "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;tag=a\r\nWiki\r\n5\r\npedia\r\n0\r\nX-End: yes\r\n\r\n",
+    1,
+  };
+  msg := expectOk(readResponse(testAlloc(), &mut src, 9, false));
+  expectStrEq(msg.body(), "Wikipedia", "decoded body");
+  h := expectOk(msg.head());
+  expectEqual(h.status, (u16)200);
+  expectTrue(h.chunked);
+}
+
+test "HTTP bounded body decoding and premature EOF" {
+  oversized: Fragmented = { "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\n\r\n", 7 };
+  expectEqual(expectErr(readRequest(testAlloc(), &mut oversized, 3)), HttpError.BodyTooLarge);
+  truncated: Fragmented = { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx", 64 };
+  expectEqual(expectErr(readResponse(testAlloc(), &mut truncated, 5, false)), HttpError.Incomplete);
+  huge: Fragmented = { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n", 64 };
+  expectEqual(expectErr(readResponse(testAlloc(), &mut huge, 8, false)), HttpError.BodyTooLarge);
+  eof: Fragmented = { "HTTP/1.0 200 OK\r\n\r\nabc", 2 };
+  msg := expectOk(readResponse(testAlloc(), &mut eof, 3, false));
+  expectStrEq(msg.body(), "abc", "close-delimited");
+}
+
+test "HTTP validates outbound fields before committing bytes" {
+  buf := ByteBuf.new(testAlloc());
+  {
+    sink := ByteBufWriter.new(&mut buf);
+    bad: [1]Header = { { "content-LENGTH", "24" } };
+    expectEqual(expectErr(writeRequestWithHeaders(&mut sink, "POST", "localhost", "/", bad[..], "x")), HttpError.InvalidHeader);
+    expectEqual(expectErr(writeResponse(&mut sink, 200, "OK", "a\r\nX: b", "", false)), HttpError.InvalidHeader);
+  }
+  expectTrue(buf.isEmpty());
+}
