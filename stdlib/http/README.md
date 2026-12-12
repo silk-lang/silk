@@ -2,7 +2,7 @@
 
 Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.vel) module uses the [TLS client](../tls/mod.vel) and requires OpenSSL 3 with `-lssl -lcrypto`.
 
-For a single GET over a fresh connection with flow control and response trailers, see [HTTP/2 and HPACK](HTTP2.md).
+For multiplexed streams, uploads and HTTP/2 server responses, see [HTTP/2 and HPACK](HTTP2.md).
 
 ## Client
 
@@ -19,8 +19,36 @@ fn checkStatus(a: AllocRef, address: str) -> Result<u16, HttpError> {
 
 - `http.get(a, address)` accepts plaintext HTTP URLs. Use `https.get` for HTTPS. The clients reject embedded user information and escaped host names. They preserve query escapes and omit fragments. Supply ASCII domain names, numeric IPv4 or bracketed IPv6.
 - `http.request(a, method, address, contentType, body, options)` takes `http.Options.defaults()` or explicit limits. The defaults are 16 MiB decoded transfer body and 10 seconds per connection attempt or socket I/O call. System DNS lookup is blocking. Set an application deadline separately when needed.
-- The client returns the final response, including redirects and error statuses. It tries up to 16 resolved addresses in order and opens one connection per request. The client leaves retry, proxy selection, cookies and content decompression to the application. Use [international URL conversion](../url/) before making a request with a Unicode domain.
+- The client returns the final response, including redirects and error statuses. It tries up to 16 resolved addresses in order and opens one connection per request. The client leaves retry, proxy selection and cookies to the application. Use [content coding](#content-coding) to decode a compressed representation. Use [international URL conversion](../url/) before making a request with a Unicode domain.
 - A `Message` owns its head and body. `body()` returns borrowed bytes. `head()` returns a borrowed parsed view. Keep the message alive while using either. Use `header(name)` for the first case-insensitive match or `headers().next()` on an iterator for every field in wire order.
+
+## Content coding
+
+Import [`std.http.content`](content.vel) when you want to advertise, decode or serve compressed representations. The default HTTP modules deliver body bytes after transfer framing and do not include compression tables.
+
+```vel
+import std.http as http { Header, Message, HttpError }
+import std.http.pool
+import std.http.content
+import std.mem.allocator { AllocRef }
+
+fn compressed(a: AllocRef, address: str) -> Result<Message, HttpError> {
+  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults());
+  fields: [1]Header = { { "Accept-Encoding", content.ACCEPT_ENCODING } };
+  return client.request("GET", address, fields[..], "");
+}
+
+fn unpack(a: AllocRef, msg: &Message, output: &mut [u8], scratch: &mut [u8])
+    -> Result<usize, content.ContentError> {
+  return content.decodeMessage(a, msg, false, output, scratch);
+}
+```
+
+- `decodeMessage` accepts a complete HTTP/1.x message. Set `headOnly` to true for responses to HEAD. For HTTP/2, use `Plan.fromFields(&response.headers, response.status, headOnly)` and call `plan.decode(a, response.body(), output, scratch)`. Pass status zero for a request. The original message and its headers remain unchanged.
+- `Plan.fromHead` and `Plan.fromFields` combine repeated Content-Encoding fields in wire order, with at most four entries. `Plan.parse(value)` accepts one explicit list. Decoding runs in reverse. Supported codings are gzip including x-gzip, zlib-wrapped deflate, br, zstd and identity. Identity skips a decoder. Coded partial responses with status 206 return `PartialContent`. Responses without a body skip decoding.
+- Input, output and scratch must be disjoint. Use only the returned prefix of output. Zero or one decoder requires no scratch. For multiple layers, output and scratch alternate as destinations. Allow for intermediate sizes as well as the final size. The transport's body limit applies to the compressed payload. Set a separate limit by choosing the output and scratch sizes before decoding. Discard partial data after any error. The gzip and deflate decoders report both malformed and oversized streams as `DecodeFailed`. See [codec limits](../compress/).
+- To negotiate a response, call `Preferences.fromHead(&requestHead)` or `Preferences.fromFields(&fields)`, then `prefs.select(available)` with a slice of `Coding` in server preference order. A missing Accept-Encoding permits all options. An empty field permits only identity. Explicit quality factors override the wildcard. Duplicate supported names and malformed weights are errors. Include `Coding.Identity` for an uncompressed fallback. If no option is acceptable the result is `NotAcceptable`.
+- Use `content.encode(coding, input, output)` for a complete representation. Give the HTTP writer only the returned prefix. Emit `Content-Encoding` with `content.name(coding)` for a compressed body and include `Vary: Accept-Encoding` when negotiating.
 
 ## Reuse HTTP/1.1 connections
 
