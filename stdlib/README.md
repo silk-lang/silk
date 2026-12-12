@@ -48,7 +48,7 @@ fn main() -> i32 {
 
 ## Test this checkout
 
-From the repository root, point both the import root and the standard library at this tree. The first command works without OpenSSL. The second requires OpenSSL 3 and includes the HTTPS, TLS, authenticated encryption and signature verification tests. The third exercises the optional ICU dictionary tables.
+From the repository root, point both the import root and the standard library at this tree. The first command works without OpenSSL. The second requires OpenSSL 3 and includes the HTTPS, TLS, authenticated encryption, signature and key agreement tests. The third exercises the optional ICU dictionary tables.
 
 ```sh
 vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests --backend=direct -O0 stdlib/tests.vel

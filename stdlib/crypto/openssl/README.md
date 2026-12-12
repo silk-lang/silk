@@ -1,4 +1,4 @@
-# Authenticated encryption and signature verification
+# Authenticated encryption, signatures and key agreement
 
 Import `std.crypto.openssl` and link with `-lcrypto`. This optional module uses OpenSSL 3 through EVP on native Linux and macOS. Supply a library search path if OpenSSL 3 lives outside the default locations. The process's default OpenSSL library context and provider policy apply. An unavailable algorithm returns an error. Importing the other [crypto modules](../) does not require OpenSSL.
 
@@ -39,6 +39,21 @@ All operations are one-shot and use separate input and output buffers. On succes
 
 The maximum plaintext and AAD lengths are each 2,147,483,615 bytes. Apply a smaller application limit before processing packets from untrusted sources. Each operation allocates plaintext length plus 32 bytes of private scratch space in addition to the provider context.
 
+## Raw keys
+
+Use `std.random.fillBytes` for independent random secrets of the required length. Keep them private. The caller owns the secret and output buffers. Use separate buffers and check every result.
+
+| Algorithm | Secret bytes | Public bytes | Operation and output length |
+| --- | ---: | ---: | --- |
+| `EdDsa.Ed25519` | 32 | 32 | `sign(algorithm, seed, message, out)` writes 64 bytes |
+| `EdDsa.Ed448` | 57 | 57 | `sign(algorithm, seed, message, out)` writes 114 bytes |
+| `KeyAgreement.X25519` | 32 | 32 | `agree(algorithm, secret, peerPublic, out)` writes 32 bytes |
+| `KeyAgreement.X448` | 56 | 56 | `agree(algorithm, secret, peerPublic, out)` writes 56 bytes |
+
+For each algorithm, `algorithm.keyLength()` gives the secret length and `algorithm.publicKey(secret, out)` derives its public key. EdDSA takes a raw RFC 8032 seed and signs the original message with empty context. Keep signing and agreement keys separate.
+
+`agree` rejects an all-zero result and clears its temporary shared secret on drop. The result is raw key material. Authenticate the peer separately and follow your protocol's key schedule, including public keys and transcript binding. See [HKDF](../hkdf.vel) and use [TLS](../../tls/) for a complete transport protocol.
+
 ## Verify signatures
 
 Accept **only** `.Ok(true)`. Both `.Ok(false)` and `.Err(...)` must reject the message. Pass the original message bytes. OpenSSL applies the selected signature scheme's hash internally.
@@ -54,7 +69,7 @@ Use trusted, valid public keys provisioned independently of the signed message. 
 
 ## Test
 
-From the repository root with Vel and OpenSSL 3 available, run the isolated suite below. The tests use NIST AES-GCM, RFC 8439, RFC 8032, RFC 6979 and RSA-PSS fixtures, plus tamper and capacity checks.
+From the repository root with Vel and OpenSSL 3 available, run the isolated suite below. The tests use NIST AES-GCM, RFC 8439, RFC 7748, RFC 8032, RFC 6979 and RSA-PSS fixtures, plus tamper and capacity checks.
 
 ```sh
 vel test --stdlib "$PWD/stdlib" --root "$PWD/stdlib" --include-stdlib-tests -lcrypto stdlib/crypto/openssl/tests.vel
