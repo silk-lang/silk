@@ -1,0 +1,353 @@
+// Pollable process signals with thread-affine ownership. See SIGNALS.md.
+import std.os.fs
+import std.os.thread { Timespec }
+import std.testing.observe
+import std.testing { expectOk, expectErr, expectEqual, expectTrue, expectFalse }
+
+pub enum SignalOperation { Open, Add, Remove, Read, Close }
+
+pub struct SignalError {
+  pub operation: SignalOperation,
+  pub code: i32,
+}
+
+fn failure(op: SignalOperation, code: i32) -> SignalError {
+  e: SignalError = { op, code };
+  return e;
+}
+
+const INVALID: i32 = 22;
+const BAD_FD: i32 = 9;
+const BUSY: i32 = 16;
+const IO_ERROR: i32 = 5;
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGWINCH: i32 = 28;
+
+// Reserve one owner per signal across threads, including the interval when
+// native registration or restoration is still in progress.
+static _owners: u64 = 0;
+
+fn bit(number: i32) -> u64 { return 1ULL << (number - 1); }
+
+fn reserve(mask: u64, acquire: bool) -> bool {
+  unsafe {
+    p := (*u64)&_owners;
+    old := __atomic_load_n(p, 2);
+    while (true) {
+      if (acquire && (old & mask) != 0) return false;
+      next := acquire ? old | mask : old & ~mask;
+      if (__atomic_compare_exchange_n(p, (*u64)&mut old, next, false, 4, 2)) return true;
+    }
+  }
+  return false;
+}
+
+static if (Target.os == TargetOs.Linux) {
+  pub const SIGUSR1: i32 = 10;
+  pub const SIGUSR2: i32 = 12;
+  pub const SIGCHLD: i32 = 17;
+  const HIGHEST: i32 = 64;
+  const STOP: i32 = 19;
+  const BUS: i32 = 7;
+  const BLOCK: i32 = 0;
+  const UNBLOCK: i32 = 1;
+  const NONBLOCK: i32 = 2048;
+  struct Saved { blocked: u64 }
+  // Linux libc sigset_t is 1024 bits. Linux uses its low 64 bits.
+  struct SignalSet { words: [16]u64 }
+  struct Record { number: u32, rest: [124]u8 }
+  static assert(sizeof(Record) == 128);
+
+  extern fn signalfd(fd: i32, set: *const SignalSet, flags: i32) -> i32;
+  extern fn pthread_sigmask(how: i32, set: *const SignalSet, old: *SignalSet) -> i32;
+  extern fn sigtimedwait(set: *const SignalSet, info: *void, timeout: *const Timespec) -> i32;
+
+  fn openDescriptor(fd: &mut i32) -> i32 {
+    empty: SignalSet = {};
+    *fd = unsafe { signalfd(-1, &empty, fs.O_CLOEXEC | NONBLOCK) };
+    if (*fd < 0) return unsafe { fs.errno() };
+    return 0;
+  }
+
+  fn update(fd: i32, mask: u64) -> i32 {
+    set: SignalSet = {};
+    set.words[0] = mask;
+    if (unsafe { signalfd(fd, &set, 0) } < 0) return unsafe { fs.errno() };
+    return 0;
+  }
+
+  fn attach(fd: i32, number: i32, active: u64, saved: &mut Saved) -> i32 {
+    mask := bit(number);
+    one: SignalSet = {};
+    one.words[0] = mask;
+    old: SignalSet = {};
+    code := unsafe { pthread_sigmask(BLOCK, &one, &mut old) };
+    if (code != 0) return code;
+    saved.blocked = (saved.blocked & ~mask) | (old.words[0] & mask);
+    code = update(fd, active);
+    if (code != 0 && (saved.blocked & mask) == 0) {
+      _ := unsafe { pthread_sigmask(UNBLOCK, &one, nullptr) };
+    }
+    return code;
+  }
+
+  fn restore(number: i32, saved: &Saved) -> i32 {
+    mask := bit(number);
+    // Pending signals owned by an earlier block remain for the caller.
+    if ((saved.blocked & mask) != 0) return 0;
+    one: SignalSet = {};
+    one.words[0] = mask;
+    zero: Timespec = {};
+    // Consume unread arrivals before restoring the default disposition.
+    while (true) {
+      if (unsafe { sigtimedwait(&one, nullptr, &zero) } >= 0) continue;
+      code := unsafe { fs.errno() };
+      if (code == fs.EINTR) continue;
+      if (code != fs.EAGAIN) return code;
+      break;
+    }
+    return unsafe { pthread_sigmask(UNBLOCK, &one, nullptr) };
+  }
+
+  fn detach(fd: i32, number: i32, active: u64, saved: &Saved) -> i32 {
+    code := update(fd, active & ~bit(number));
+    if (code != 0) return code;
+    code = restore(number, saved);
+    if (code != 0) { _ := update(fd, active); }
+    return code;
+  }
+
+  fn receive(fd: i32, out: &mut [i32]) -> Result<usize, SignalError> {
+    records: [16]Record = {};
+    cap := (out.len < 16 ? out.len : 16) * sizeof(Record);
+    while (true) {
+      n := unsafe { fs.read(fd, (*void)&mut records[0], cap) };
+      if (n >= 0) {
+        if ((usize)n % sizeof(Record) != 0) return .Err(failure(.Read, IO_ERROR));
+        count := (usize)n / sizeof(Record);
+        for (i: usize = 0; i < count; i++) out[i] = (i32)records[i].number;
+        return .Ok(count);
+      }
+      code := unsafe { fs.errno() };
+      if (code == fs.EAGAIN) return .Ok(0);
+      if (code != fs.EINTR) return .Err(failure(.Read, code));
+    }
+    return .Ok(0);
+  }
+} else static if (Target.os == TargetOs.Darwin) {
+  pub const SIGUSR1: i32 = 30;
+  pub const SIGUSR2: i32 = 31;
+  pub const SIGCHLD: i32 = 20;
+  const HIGHEST: i32 = 31;
+  const STOP: i32 = 17;
+  const BUS: i32 = 10;
+  const ADD: u16 = 1;
+  const DELETE: u16 = 2;
+  const SIGNAL_FILTER: i16 = -6;
+  struct Action { handler: usize, mask: u32, flags: i32 }
+  struct Saved { actions: [32]Action }
+  struct Event { ident: usize, filter: i16, flags: u16, fflags: u32, data: i64, user: usize }
+  static assert(sizeof(Action) == 16);
+  static assert(sizeof(Event) == 32);
+
+  extern fn kqueue() -> i32;
+  extern fn kevent(fd: i32, changes: *const Event, nchanges: i32, events: *Event, count: i32, timeout: *const Timespec) -> i32;
+  extern fn sigaction(number: i32, action: *const Action, previous: *Action) -> i32;
+
+  fn openDescriptor(fd: &mut i32) -> i32 {
+    queue := unsafe { kqueue() };
+    if (queue < 0) return unsafe { fs.errno() };
+    if (unsafe { fs.fcntl(queue, 2, 1) } < 0) {
+      code := unsafe { fs.errno() };
+      _ := unsafe { fs.close(queue) };
+      return code;
+    }
+    *fd = queue;
+    return 0;
+  }
+
+  fn update(fd: i32, number: i32, flags: u16) -> i32 {
+    change: Event = { (usize)number, SIGNAL_FILTER, flags, 0, 0, 0 };
+    if (unsafe { kevent(fd, &change, 1, nullptr, 0, nullptr) } < 0) return unsafe { fs.errno() };
+    return 0;
+  }
+
+  // These defaults neither stop nor terminate the process. Preserve custom
+  // handlers for these signals too, especially child exit handling.
+  fn quiet(number: i32) -> bool {
+    return number == 16 || number == 19 || number == SIGCHLD || number == SIGWINCH || number == 29;
+  }
+
+  fn attach(fd: i32, number: i32, active: u64, saved: &mut Saved) -> i32 {
+    code := update(fd, number, ADD);
+    if (code != 0 || quiet(number)) return code;
+    ignore: Action = { 1, 0, 0 };
+    if (unsafe { sigaction(number, &ignore, &mut saved.actions[(usize)number]) } != 0) {
+      code = unsafe { fs.errno() };
+      _ := update(fd, number, DELETE);
+      return code;
+    }
+    return 0;
+  }
+
+  fn restore(number: i32, saved: &Saved) -> i32 {
+    if (quiet(number)) return 0;
+    if (unsafe { sigaction(number, &saved.actions[(usize)number], nullptr) } != 0) return unsafe { fs.errno() };
+    return 0;
+  }
+
+  fn detach(fd: i32, number: i32, active: u64, saved: &Saved) -> i32 {
+    code := update(fd, number, DELETE);
+    if (code != 0) return code;
+    code = restore(number, saved);
+    if (code != 0) { _ := update(fd, number, ADD); }
+    return code;
+  }
+
+  fn receive(fd: i32, out: &mut [i32]) -> Result<usize, SignalError> {
+    events: [16]Event = {};
+    cap := (i32)(out.len < 16 ? out.len : 16);
+    zero: Timespec = {};
+    while (true) {
+      n := unsafe { kevent(fd, nullptr, 0, &mut events[0], cap, &zero) };
+      if (n >= 0) {
+        for (i: usize = 0; i < (usize)n; i++) out[i] = (i32)events[i].ident;
+        return .Ok((usize)n);
+      }
+      code := unsafe { fs.errno() };
+      if (code != fs.EINTR) return .Err(failure(.Read, code));
+    }
+    return .Ok(0);
+  }
+} else {
+  compileError("std.os.signal_watch requires Linux or Darwin");
+}
+
+pub owned struct SignalWatch {
+  _fdPlusOne: u32,
+  _active: u64,
+  _saved: Saved,
+}
+
+impl ! Send for SignalWatch {}
+impl ! Sync for SignalWatch {}
+
+impl SignalWatch {
+  /// Create an empty, close-on-exec descriptor without altering any signals.
+  pub fn open() -> Result<Self, SignalError> {
+    observe.mark(observe.TAINT_HOST);
+    fd: i32 = -1;
+    code := openDescriptor(&mut fd);
+    if (code != 0) return .Err(failure(.Open, code));
+    w: Self = { (u32)fd + 1, 0, {} };
+    return .Ok(w);
+  }
+
+  /// Borrow the descriptor for a poller. Closing or reading it externally
+  /// interferes with registration and restoration.
+  pub fn descriptor(self: &Self) -> i32 { return (i32)(self._fdPlusOne - 1U); }
+
+  pub fn contains(self: &Self, number: i32) -> bool {
+    return number > 0 && number <= HIGHEST && (self._active & bit(number)) != 0;
+  }
+
+  /// True if newly registered. A different watch owning this signal gives EBUSY.
+  pub fn add(self: &mut Self, number: i32) -> Result<bool, SignalError> {
+    if (self._fdPlusOne == 0) return .Err(failure(.Add, BAD_FD));
+    // Exclude uncatchable signals, synchronous faults and libc thread signals.
+    if (number <= 0 || number > HIGHEST || number == 9 || number == STOP ||
+        number == 4 || number == 8 || number == 11 || number == BUS ||
+        number == 32 || number == 33) return .Err(failure(.Add, INVALID));
+    mask := bit(number);
+    if ((self._active & mask) != 0) return .Ok(false);
+    if (!reserve(mask, true)) return .Err(failure(.Add, BUSY));
+    code := attach(self.descriptor(), number, self._active | mask, &mut self._saved);
+    if (code != 0) {
+      _ := reserve(mask, false);
+      return .Err(failure(.Add, code));
+    }
+    self._active |= mask;
+    return .Ok(true);
+  }
+
+  /// Restore this registration. Return false if the signal was absent.
+  pub fn remove(self: &mut Self, number: i32) -> Result<bool, SignalError> {
+    if (self._fdPlusOne == 0) return .Err(failure(.Remove, BAD_FD));
+    if (number <= 0 || number > HIGHEST) return .Err(failure(.Remove, INVALID));
+    if (!self.contains(number)) return .Ok(false);
+    mask := bit(number);
+    code := detach(self.descriptor(), number, self._active, &self._saved);
+    if (code != 0) return .Err(failure(.Remove, code));
+    self._active &= ~mask;
+    _ := reserve(mask, false);
+    return .Ok(true);
+  }
+
+  /// Return zero if no signals are ready. Unread events stay on the descriptor.
+  pub fn read(self: &mut Self, out: &mut [i32]) -> Result<usize, SignalError> {
+    if (self._fdPlusOne == 0) return .Err(failure(.Read, BAD_FD));
+    if (out.len == 0) return .Ok(0);
+    observe.mark(observe.TAINT_HOST);
+    return receive(self.descriptor(), out);
+  }
+
+  /// Restore all registrations, then close. A failed remove can be retried.
+  pub fn close(self: &mut Self) -> Result<bool, SignalError> {
+    if (self._fdPlusOne == 0) return .Ok(false);
+    for (i: i32 = 1; i <= HIGHEST; i++) {
+      if (self.contains(i)) {
+        match self.remove(i) {
+          .Ok(_) => {},
+          .Err(e) => { return .Err(e); },
+        };
+      }
+    }
+    fd := self.descriptor();
+    self._fdPlusOne = 0;
+    if (unsafe { fs.close(fd) } < 0) return .Err(failure(.Close, unsafe { fs.errno() }));
+    return .Ok(true);
+  }
+}
+
+impl Drop for SignalWatch {
+  fn drop(self: &mut Self) {
+    if (self._fdPlusOne == 0) return;
+    // Closing the descriptor removes all its filters. Restore every signal
+    // even when one of the other restore calls fails.
+    _ := unsafe { fs.close(self.descriptor()) };
+    self._fdPlusOne = 0;
+    for (i: i32 = 1; i <= HIGHEST; i++) {
+      if (self.contains(i)) {
+        _ := restore(i, &self._saved);
+        _ := reserve(bit(i), false);
+      }
+    }
+  }
+}
+
+test "std.os.signal_watch empty descriptors and invalid registrations leave signals alone" {
+  w := expectOk(SignalWatch.open());
+  expectTrue(w.descriptor() >= 0);
+  expectFalse(w.contains(SIGUSR1));
+  expectFalse(w.contains(-1));
+  expectFalse(expectOk(w.remove(SIGINT)));
+  expectEqual(expectErr(w.add(9)).code, INVALID);
+  expectEqual(expectErr(w.add(STOP)).code, INVALID);
+  expectEqual(expectErr(w.add(11)).code, INVALID);
+  expectEqual(expectErr(w.add(0)).code, INVALID);
+  expectEqual(expectErr(w.add(HIGHEST+1)).code, INVALID);
+  expectEqual(expectErr(w.remove(-1)).code, INVALID);
+  data: [2]i32 = { 42, 77 };
+  expectEqual(expectOk(w.read(data[..])), (usize)0);
+  expectEqual(data[0], (i32)42);
+  expectTrue(expectOk(w.close()));
+  expectFalse(expectOk(w.close()));
+  expectEqual(w.descriptor(), (i32)-1);
+  expectEqual(expectErr(w.read(data[..])).code, BAD_FD);
+  expectEqual(expectErr(w.add(SIGINT)).code, BAD_FD);
+}
