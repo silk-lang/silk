@@ -1,0 +1,549 @@
+// HTTP/2 client and server streams. Adapted from Silk's http/http2.silk.
+// The transport and scheduling policy belong to the caller. No background I/O.
+import std.http.http2_frame as frame {
+  Http2Error, FrameHeader, writeFrame, readFrame, DATA, HEADERS, PRIORITY,
+  RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION,
+}
+import std.http.http2_headers as headers { Metadata, Section }
+import std.http.hpack { Field, FieldBlock, Decoder, Encoder, HpackError }
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.io.reader { Reader }
+import std.io.writer { Writer }
+import std.encoding.endian
+
+pub enum Role { Client, Server }
+
+pub struct Limits {
+  pub maxStreams: usize,
+  pub maxBody: usize,
+  pub windowBytes: u32,
+}
+
+impl Limits {
+  pub fn defaults() -> Self {
+    limits: Self = { 100, 16777216, 65535 };
+    return limits;
+  }
+}
+
+pub enum Kind {
+  None, Settings, Writable, Pong, GoAway, Reset, StreamError, Headers, Informational, Trailers, Data,
+}
+
+pub owned struct Event {
+  pub kind: Kind,
+  pub stream: u32,
+  pub endStream: bool,
+  pub code: u32,
+  pub fields: FieldBlock,
+  pub data: ByteBuf,
+}
+
+impl Event {
+  fn empty(a: AllocRef, kind: Kind, id: u32) -> Self {
+    event: Event = { kind, id, false, 0, FieldBlock.new(a), ByteBuf.new(a) };
+    return event;
+  }
+}
+
+struct Direction {
+  headers: bool,
+  noBody: bool,
+  ended: bool,
+  hasLength: bool,
+  length: u64,
+  bytes: u64,
+  informational: u8,
+}
+
+impl Direction {
+  fn section(self: &mut Self, m: Metadata, head: bool, end: bool, max: u64) -> Result<Kind, Http2Error> {
+    if (self.ended) return .Err(.StreamClosed);
+    if (self.headers) {
+      if (!end) return .Err(.Protocol);
+      if (self.hasLength && self.bytes != self.length) return .Err(.LengthMismatch);
+      self.ended = true;
+      return .Ok(.Trailers);
+    }
+    if (m.status != 0 && m.status < 200) {
+      if (end) return .Err(.Protocol);
+      if (self.informational == 8) return .Err(.Limit);
+      self.informational++;
+      return .Ok(.Informational);
+    }
+    self.headers = true;
+    self.noBody = m.status == 204 || m.status == 304 || m.status == 205 || (m.status != 0 && head);
+    self.hasLength = m.hasLength && !self.noBody;
+    self.length = m.length;
+    if (self.hasLength && m.length > max) return .Err(.BodyTooLarge);
+    if (end && self.hasLength && m.length != 0) return .Err(.LengthMismatch);
+    self.ended = end;
+    return .Ok(.Headers);
+  }
+
+  fn advance(self: &mut Self, count: usize, end: bool, max: u64) -> Result<bool, Http2Error> {
+    if (self.ended) return .Err(.StreamClosed);
+    if (!self.headers || (self.noBody && count != 0)) return .Err(.Protocol);
+    if ((u64)count > max - self.bytes) return .Err(.BodyTooLarge);
+    self.bytes += (u64)count;
+    if (self.hasLength && (self.bytes > self.length || (end && self.bytes != self.length))) return .Err(.LengthMismatch);
+    self.ended = end;
+    return .Ok(true);
+  }
+}
+
+struct Stream {
+  id: u32,
+  head: bool,
+  local: Direction,
+  remote: Direction,
+  window: i64,
+  received: u32,
+}
+
+fn stream(id: u32, window: i64) -> Stream {
+  state: Stream = {};
+  state.id = id;
+  state.window = window;
+  return state;
+}
+
+fn hpackError(e: HpackError) -> Http2Error {
+  if (e == HpackError.OutOfMemory) return .OutOfMemory;
+  if (e == HpackError.Limit) return .HeaderTooLarge;
+  return .Compression;
+}
+
+fn sendNumber(w: &mut dyn Writer, kind: u8, id: u32, value: u32) -> Result<bool, Http2Error> {
+  bytes: [4]u8 = {};
+  endian.writeU32Be(bytes[..], 0, value);
+  return writeFrame(w, kind, 0, id, bytes[..]);
+}
+
+pub owned struct Connection {
+  _a: AllocRef,
+  _role: Role,
+  _limits: Limits,
+  _streams: Vec<Stream>,
+  _decoder: Decoder,
+  _encoder: Encoder,
+  _block: ByteBuf,
+  _started: bool,
+  _preface: bool,
+  _settings: bool,
+  _ack: bool,
+  _draining: bool,
+  _shutdown: bool,
+  _lastId: u32,
+  _peerLast: u32,
+  _peerStreams: u32,
+  _peerHeaders: usize,
+  _initialWindow: i64,
+  _window: i64,
+  _received: u32,
+  _continued: u32,
+  _end: bool,
+  _fragments: u32,
+}
+
+impl Connection {
+  pub fn new(a: AllocRef, role: Role, limits: Limits) -> Result<Self, Http2Error> {
+    if (limits.maxStreams == 0 || limits.maxStreams > 1024 ||
+        limits.windowBytes == 0 || limits.windowBytes > 0x7fffffffU) return .Err(.Limit);
+    state: Connection = {
+      ._a = a, ._role = role, ._limits = limits, ._streams = Vec<Stream>.new(a),
+      ._decoder = Decoder.new(a, 4096, 128, 32768), ._encoder = Encoder.new(a, 4096), ._block = ByteBuf.new(a),
+      ._preface = role == Role.Client, ._peerLast = 0x7fffffffU, ._peerStreams = 0xffffffffU,
+      ._peerHeaders = 32768, ._initialWindow = 65535, ._window = 65535,
+    };
+    return .Ok(state);
+  }
+
+  pub fn active(self: &Self) -> usize { return self._streams.len(); }
+  pub fn draining(self: &Self) -> bool { return self._draining || self._shutdown; }
+  pub fn peerSettings(self: &Self) -> bool { return self._settings; }
+
+  pub fn start(self: &mut Self, w: &mut dyn Writer) -> Result<bool, Http2Error> {
+    if (self._started) return .Err(.Protocol);
+    self._started = true;
+    bytes: [24]u8 = {};
+    endian.writeU16Be(bytes[..], 0, 3);
+    endian.writeU32Be(bytes[..], 2, (u32)self._limits.maxStreams);
+    endian.writeU16Be(bytes[..], 6, 4);
+    endian.writeU32Be(bytes[..], 8, self._limits.windowBytes);
+    endian.writeU16Be(bytes[..], 12, 6);
+    endian.writeU32Be(bytes[..], 14, 32768);
+    if (self._role == Role.Client) {
+      try frame.writePreface(w);
+      endian.writeU16Be(bytes[..], 18, 2); // Disable server push.
+      return writeFrame(w, SETTINGS, 0, 0, bytes[..]);
+    }
+    return writeFrame(w, SETTINGS, 0, 0, bytes[..18]);
+  }
+
+  /// Required before consuming frames from a new client. receive() calls this.
+  pub fn readPreface(self: &mut Self, r: &mut dyn Reader) -> Result<bool, Http2Error> {
+    if (self._preface) return .Ok(true);
+    try frame.readPreface(r);
+    self._preface = true;
+    return .Ok(true);
+  }
+
+  fn index(self: &Self, id: u32) -> usize {
+    streams := self._streams.asSlice();
+    for (i: usize = 0; i < streams.len; i++) {
+      if (streams[i].id == id) return i;
+    }
+    return streams.len;
+  }
+
+  fn save(self: &mut Self, index: usize, state: Stream) {
+    if (state.local.ended && state.remote.ended) {
+      _ := self._streams.swapRemove(index);
+    } else {
+      self._streams.asMutSlice()[index] = state;
+    }
+  }
+
+  fn sendBlock(self: &mut Self, w: &mut dyn Writer, id: u32, fields: &[Field], end: bool) -> Result<bool, Http2Error> {
+    block := match self._encoder.encode(fields) {
+      .Ok(bytes) => bytes, .Err(e) => { return .Err(hpackError(e)); },
+    };
+    data := block.asBytes();
+    flags: u8 = end ? 1 : 0;
+    kind := HEADERS;
+    start: usize = 0;
+    while (data.len - start > 16384) {
+      try writeFrame(w, kind, flags, id, data[start..start+16384]);
+      start += 16384;
+      kind = CONTINUATION;
+      flags = 0;
+    }
+    return writeFrame(w, kind, flags | 4, id, data[start..]);
+  }
+
+  /// Start another client request. Supply the pseudo-headers before all regular fields.
+  pub fn open(self: &mut Self, w: &mut dyn Writer, fields: &[Field], end: bool) -> Result<u32, Http2Error> {
+    if (!self._started) return .Err(.NotStarted);
+    if (self._role != Role.Client) return .Err(.InvalidRequest);
+    if (self.draining() || self._lastId >= 0x7fffffffU) return .Err(.GoAway);
+    if (self.active() >= self._limits.maxStreams || self.active() >= (usize)self._peerStreams) return .Err(.Limit);
+    id := self._lastId == 0 ? (u32)1 : self._lastId + 2;
+    m := try headers.validate(fields, Section.Request, self._peerHeaders);
+    state := stream(id, self._initialWindow);
+    state.head = m.headRequest;
+    try state.local.section(m, state.head, end, ~(u64)0);
+    match self._streams.push(state) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    self._lastId = id;
+    try self.sendBlock(w, id, fields, end);
+    return .Ok(id);
+  }
+
+  /// Start an informational or final server response, or finish either direction with trailers.
+  pub fn sendHeaders(self: &mut Self, w: &mut dyn Writer, id: u32,
+                     fields: &[Field], end: bool) -> Result<bool, Http2Error> {
+    index := self.index(id);
+    if (index == self.active()) return .Err(.StreamClosed);
+    state := self._streams.asSlice()[index];
+    section := state.local.headers ? Section.Trailers : Section.Response;
+    m := try headers.validate(fields, section, self._peerHeaders);
+    try state.local.section(m, state.head, end, ~(u64)0);
+    try self.sendBlock(w, id, fields, end);
+    self.save(index, state);
+    return .Ok(true);
+  }
+
+  pub fn writable(self: &Self, id: u32) -> usize {
+    index := self.index(id);
+    if (index == self.active()) return 0;
+    state := self._streams.asSlice()[index];
+    if (state.local.ended || !state.local.headers || state.local.noBody) return 0;
+    n := state.window < self._window ? state.window : self._window;
+    if (n <= 0) return 0;
+    return n < 16384 ? (usize)n : (usize)16384;
+  }
+
+  /// Send at most one frame. Retry the unsent suffix after receiving more credit.
+  /// END_STREAM applies only when the entire supplied slice fits.
+  pub fn sendData(self: &mut Self, w: &mut dyn Writer, id: u32, data: &[u8], end: bool) -> Result<usize, Http2Error> {
+    index := self.index(id);
+    if (index == self.active()) return .Err(.StreamClosed);
+    state := self._streams.asSlice()[index];
+    if (state.local.ended) return .Err(.StreamClosed);
+    if (!state.local.headers || (state.local.noBody && data.len > 0)) return .Err(.Protocol);
+    capacity := self.writable(id);
+    n := data.len < capacity ? data.len : capacity;
+    finish := end && n == data.len;
+    if (n == 0 && !finish) return .Ok(0);
+    try state.local.advance(n, finish, ~(u64)0);
+    try writeFrame(w, DATA, finish ? 1 : 0, id, data[..n]);
+    state.window -= (i64)n;
+    self._window -= (i64)n;
+    self.save(index, state);
+    return .Ok(n);
+  }
+
+  pub fn ping(self: &Self, w: &mut dyn Writer, opaque: &[u8]) -> Result<bool, Http2Error> {
+    if (!self._started) return .Err(.NotStarted);
+    if (opaque.len != 8) return .Err(.FrameSize);
+    return writeFrame(w, PING, 0, 0, opaque);
+  }
+
+  pub fn reset(self: &mut Self, w: &mut dyn Writer, id: u32, code: u32) -> Result<bool, Http2Error> {
+    index := self.index(id);
+    if (index == self.active()) return .Err(.StreamClosed);
+    try sendNumber(w, RST_STREAM, id, code);
+    _ := self._streams.swapRemove(index);
+    return .Ok(true);
+  }
+
+  pub fn shutdown(self: &mut Self, w: &mut dyn Writer, code: u32) -> Result<bool, Http2Error> {
+    if (!self._started) return .Err(.NotStarted);
+    if (self._shutdown) return .Ok(true);
+    self._shutdown = true;
+    bytes: [8]u8 = {};
+    if (self._role == Role.Server) endian.writeU32Be(bytes[..], 0, self._lastId);
+    endian.writeU32Be(bytes[..], 4, code);
+    return writeFrame(w, GOAWAY, 0, 0, bytes[..]);
+  }
+}
+
+// Connection-level errors terminate this transport. Stream errors instead emit
+// RST_STREAM and an event. A rejected block must still update the HPACK table.
+impl Connection {
+  fn reject(self: &mut Self, w: &mut dyn Writer, id: u32, code: u32) -> Result<Event, Http2Error> {
+    try sendNumber(w, RST_STREAM, id, code);
+    index := self.index(id);
+    if (index != self.active()) { _ := self._streams.swapRemove(index); }
+    event := Event.empty(self._a, Kind.StreamError, id);
+    event.code = code;
+    return .Ok(event);
+  }
+
+  fn applySettings(self: &mut Self, w: &mut dyn Writer, h: FrameHeader, bytes: &[u8]) -> Result<bool, Http2Error> {
+    if (h.stream != 0) return .Err(.Protocol);
+    if ((h.flags & 1) != 0) {
+      if (bytes.len != 0) return .Err(.FrameSize);
+      if (self._ack || !self._settings) return .Err(.Protocol);
+      self._ack = true;
+      return .Ok(true);
+    }
+    if (bytes.len % 6 != 0) return .Err(.FrameSize);
+    for (i: usize = 0; i < bytes.len; i += 6) {
+      code := endian.readU16Be(bytes, i);
+      n := endian.readU32Be(bytes, i+2);
+      if (code == 1) {
+        self._encoder.setMaximum(n < 4096 ? (usize)n : (usize)4096);
+      } else if (code == 2) {
+        if (n > 1 || (self._role == Role.Client && n != 0)) return .Err(.Protocol);
+      } else if (code == 3) {
+        self._peerStreams = n;
+      } else if (code == 4) {
+        if (n > 0x7fffffffU) return .Err(.FlowControl);
+        delta := (i64)n - self._initialWindow;
+        self._initialWindow = (i64)n;
+        streams := self._streams.asMutSlice();
+        for (j: usize = 0; j < streams.len; j++) {
+          streams[j].window += delta;
+          if (streams[j].window > 2147483647) return .Err(.FlowControl);
+        }
+      } else if (code == 5) {
+        if (n < 16384 || n > 16777215) return .Err(.Protocol);
+        // Continue using the universal minimum of 16 KiB for outgoing frames.
+      } else if (code == 6) {
+        self._peerHeaders = n < 32768 ? (usize)n : (usize)32768;
+      }
+    }
+    self._settings = true;
+    return writeFrame(w, SETTINGS, 1, 0, "");
+  }
+
+  fn control(self: &mut Self, w: &mut dyn Writer, h: FrameHeader, bytes: &[u8]) -> Result<Event, Http2Error> {
+    id := h.stream;
+    if (h.kind == SETTINGS) {
+      try self.applySettings(w, h, bytes);
+      return .Ok(Event.empty(self._a, Kind.Settings, 0));
+    }
+    if (h.kind == PING) {
+      if (id != 0) return .Err(.Protocol);
+      if (bytes.len != 8) return .Err(.FrameSize);
+      if ((h.flags & 1) != 0) {
+        event := Event.empty(self._a, Kind.Pong, 0);
+        match event.data.pushBytes(bytes) {
+          .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+        };
+        return .Ok(event);
+      }
+      try writeFrame(w, PING, 1, 0, bytes);
+    } else if (h.kind == WINDOW_UPDATE) {
+      if (bytes.len != 4) return .Err(.FrameSize);
+      amount := (i64)(endian.readU32Be(bytes, 0) & 0x7fffffffU);
+      if (id == 0) {
+        if (amount == 0) return .Err(.Protocol);
+        self._window += amount;
+        if (self._window > 2147483647) return .Err(.FlowControl);
+      } else {
+        if (id > self._lastId || id % 2 == 0) return .Err(.Protocol);
+        index := self.index(id);
+        if (index == self.active()) return .Ok(Event.empty(self._a, Kind.None, id));
+        if (amount == 0) return self.reject(w, id, 1);
+        next := self._streams.asSlice()[index].window + amount;
+        if (next > 2147483647) return self.reject(w, id, 3);
+        self._streams.asMutSlice()[index].window = next;
+      }
+      return .Ok(Event.empty(self._a, Kind.Writable, id));
+    } else if (h.kind == RST_STREAM) {
+      if (bytes.len != 4) return .Err(.FrameSize);
+      if (id % 2 == 0 || id > self._lastId) return .Err(.Protocol);
+      index := self.index(id);
+      if (index != self.active()) {
+        _ := self._streams.swapRemove(index);
+        event := Event.empty(self._a, Kind.Reset, id);
+        event.code = endian.readU32Be(bytes, 0);
+        return .Ok(event);
+      }
+    } else if (h.kind == GOAWAY) {
+      if (id != 0) return .Err(.Protocol);
+      if (bytes.len < 8) return .Err(.FrameSize);
+      last := endian.readU32Be(bytes, 0) & 0x7fffffffU;
+      if (last > self._peerLast) return .Err(.Protocol);
+      self._peerLast = last;
+      self._draining = true;
+      if (self._role == Role.Client) {
+        i := self.active();
+        while (i > 0) {
+          i--;
+          if (self._streams.asSlice()[i].id > last) { _ := self._streams.swapRemove(i); }
+        }
+      }
+      event := Event.empty(self._a, Kind.GoAway, last);
+      event.code = endian.readU32Be(bytes, 4);
+      match event.data.pushBytes(bytes[8..]) {
+        .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+      };
+      return .Ok(event);
+    } else if (h.kind == PRIORITY) {
+      if (bytes.len != 5) return .Err(.FrameSize);
+      if (id == 0 || (endian.readU32Be(bytes, 0) & 0x7fffffffU) == id) return .Err(.Protocol);
+    } else if (h.kind == PUSH_PROMISE) {
+      return .Err(.Protocol);
+    }
+    return .Ok(Event.empty(self._a, Kind.None, id));
+  }
+
+  fn receiveHeaders(self: &mut Self, w: &mut dyn Writer, h: FrameHeader, payload: str) -> Result<Event, Http2Error> {
+    id := h.stream;
+    if (h.kind == HEADERS) {
+      self._end = (h.flags & 1) != 0;
+      self._fragments = 0;
+    }
+    self._fragments++;
+    if (self._fragments > 256 || payload.len > 32768 - self._block.len()) return .Err(.HeaderTooLarge);
+    match self._block.pushStr(payload) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    if ((h.flags & 4) == 0) {
+      self._continued = id;
+      return .Ok(Event.empty(self._a, Kind.None, id));
+    }
+    self._continued = 0;
+    fields := match self._decoder.decode(self._block.asStr()) {
+      .Ok(value) => value, .Err(e) => { return .Err(hpackError(e)); },
+    };
+    self._block.clear();
+
+    index := self.index(id);
+    if (index == self.active()) {
+      if (id <= self._lastId) return self.reject(w, id, 5);
+      if (self._role != Role.Server) return .Err(.Protocol);
+      if (self._shutdown) return .Ok(Event.empty(self._a, Kind.None, id));
+      self._lastId = id;
+      if (index >= self._limits.maxStreams || self._draining) return self.reject(w, id, 7);
+      match self._streams.push(stream(id, self._initialWindow)) {
+        .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+      };
+    }
+    state := self._streams.asSlice()[index];
+    if (state.remote.ended) return self.reject(w, id, 5);
+    section := self._role == Role.Client ? Section.Response : Section.Request;
+    if (state.remote.headers) section = Section.Trailers;
+    m := match headers.inspect(&fields, section) {
+      .Ok(value) => value, .Err(_) => { return self.reject(w, id, 1); },
+    };
+    if (section == Section.Request) state.head = m.headRequest;
+    kind := match state.remote.section(m, state.head, self._end, (u64)self._limits.maxBody) {
+      .Ok(value) => value,
+      .Err(e) => { return self.reject(w, id, e == Http2Error.BodyTooLarge ? 11 : 1); },
+    };
+    self.save(index, state);
+    event := Event.empty(self._a, kind, id);
+    event.endStream = self._end;
+    event.fields = fields;
+    return .Ok(event);
+  }
+
+  fn receiveData(self: &mut Self, w: &mut dyn Writer, h: FrameHeader, payload: str) -> Result<Event, Http2Error> {
+    id := h.stream;
+    if (id > self._lastId) return .Err(.Protocol);
+    // Account padding, reset streams and the final frame against the connection window.
+    self._received += (u32)h.length;
+    if (self._received > 65535) return .Err(.FlowControl);
+    if (self._received >= 32768) {
+      try sendNumber(w, WINDOW_UPDATE, 0, self._received);
+      self._received = 0;
+    }
+    index := self.index(id);
+    if (index == self.active()) return .Ok(Event.empty(self._a, Kind.None, id));
+    state := self._streams.asSlice()[index];
+    if (state.remote.ended) return self.reject(w, id, 5);
+    state.received += (u32)h.length;
+    end := (h.flags & 1) != 0;
+    // Before our SETTINGS is acknowledged the peer may still use the default window.
+    limit := self._limits.windowBytes;
+    if (!self._ack && limit < 65535) limit = 65535;
+    if (state.received > limit) return self.reject(w, id, 3);
+    match state.remote.advance(payload.len, end, (u64)self._limits.maxBody) {
+      .Ok(_) => {},
+      .Err(e) => { return self.reject(w, id, e == Http2Error.BodyTooLarge ? 11 : 1); },
+    };
+    if (!end && state.received >= (self._limits.windowBytes + 1) / 2) {
+      try sendNumber(w, WINDOW_UPDATE, id, state.received);
+      state.received = 0;
+    }
+    self.save(index, state);
+    event := Event.empty(self._a, Kind.Data, id);
+    event.endStream = end;
+    match event.data.pushStr(payload) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    return .Ok(event);
+  }
+
+  /// Process exactly one frame. Forward all control output to the same peer.
+  pub fn consume(self: &mut Self, w: &mut dyn Writer, h: FrameHeader, bytes: &[u8]) -> Result<Event, Http2Error> {
+    if (!self._started || !self._preface) return .Err(.NotStarted);
+    if (h.length != bytes.len || h.length > 16384) return .Err(.FrameSize);
+    if (!self._settings && h.kind != SETTINGS) return .Err(.Protocol);
+    if (h.stream > 0x7fffffffU) return .Err(.Protocol);
+    if (self._continued != 0) {
+      if (h.kind != CONTINUATION || h.stream != self._continued) return .Err(.Protocol);
+    } else if (h.kind == CONTINUATION) return .Err(.Protocol);
+    if (h.kind != HEADERS && h.kind != DATA && h.kind != CONTINUATION) return self.control(w, h, bytes);
+    if (h.stream % 2 == 0) return .Err(.Protocol);
+    payload := try frame.content(h, bytes);
+    if (h.kind == DATA) return self.receiveData(w, h, payload);
+    return self.receiveHeaders(w, h, payload);
+  }
+}
+
+/// Read one frame and write any required acknowledgments. For split adapters use
+/// Connection.readPreface, readFrame and Connection.consume directly.
+pub fn receive<T>(state: &mut Connection, stream: &mut T) -> Result<Event, Http2Error> {
+  try state.readPreface(stream);
+  data: [16384]u8 = {};
+  header := try readFrame(stream, data[..]);
+  return state.consume(stream, header, data[..header.length]);
+}
