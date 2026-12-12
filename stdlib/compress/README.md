@@ -19,7 +19,7 @@ fn main() -> i32 {
 All codecs accept disjoint input and output slices. The output also provides the history window. On success use the returned prefix length. The existing inflate functions return `.None` on failure. Other codecs return a typed `Result`. Discard partial output on error. Choose a maximum output size before calling. The caller owns all buffers.
 
 - `inflateRaw` accepts a single DEFLATE stream with stored, fixed or dynamic blocks.
-- `inflateZlib` checks the header, window and Adler-32. Preset dictionaries are unsupported.
+- `inflateZlib` checks the header, window and Adler-32. Preset dictionaries are unsupported. Use `inflateZlibMember(input, output, &mut consumed)` to read one zlib stream from a larger buffer. It accepts trailing bytes and sets `consumed` to the complete stream length only on success.
 - `inflateGzip` accepts consecutive members and checks optional header CRCs, member sizes and CRC-32. Each member starts with a fresh history.
 - `crc32` and `adler32` return checksums for one slice. To process multiple slices, pass the previous result to `crc32Update` or `adler32Update`. Start with 0 for CRC-32 and 1 for Adler-32.
 
