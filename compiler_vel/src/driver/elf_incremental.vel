@@ -44,7 +44,7 @@ import driver.elf_link {
   LinkOptions,
 }
 import driver.host_rename as host_rename
-import driver.host_rename { FilePatch, PatchOutcome }
+import driver.host_rename { FilePatch, FileRange, PatchOutcome }
 import driver.wasm_names { FunctionNames }
 import semantic.content_hash { ContentHash }
 import semantic.intern_index { InternIndex, NO_ENTRY }
@@ -353,7 +353,8 @@ owned struct PackedState {
   funcs: PackedTable,
   objs: PackedTable,
   globals: PackedTable,
-  updates: Vec<FilePatch>,
+  originalSize: usize,
+  updates: Vec<FileRange>,
 };
 
 fn packedState(a: AllocRef, enabled: bool) -> PackedState {
@@ -365,7 +366,8 @@ fn packedState(a: AllocRef, enabled: bool) -> PackedState {
     .funcs = packedTable(a),
     .objs = packedTable(a),
     .globals = packedTable(a),
-    .updates = Vec<FilePatch>.new(a),
+    .originalSize = 0,
+    .updates = Vec<FileRange>.new(a),
   };
 }
 
@@ -390,10 +392,48 @@ fn recordPackedGap(
   return .Ok(true);
 }
 
+// Until the first inserted record the gaps stay at exactly their original
+// offsets. Compare only the selected records between them. After insertion,
+// write the entire shifted suffix, including the free lists and hash tables.
+fn recordRebuildRanges(
+  raw: &[u8],
+  encoded: &[u8],
+  gaps: &[PackedGap],
+  total: usize,
+  updates: &mut Vec<FileRange>,
+) -> Result<bool, AllocError> {
+  if (total < raw.len || raw.len < 4 * 4096) { return .Ok(false); }
+  pos: usize = 0;
+  src: usize = 0;
+  for (i: usize = 0; i < gaps.len; i++) {
+    const gap := gaps[i];
+    if (gap.at < src || gap.at > encoded.len || gap.start < pos || gap.start > raw.len) {
+      return .Err(AllocError.InvalidLayout);
+    }
+    const size := gap.at - src;
+    if (size != gap.start - pos) { break; }
+    if (size > 0 && unsafe {
+      __builtin_memcmp((*const void)(raw.ptr + pos), (*const void)(encoded.ptr + src), size) != 0
+    }) {
+      try updates.push((FileRange){ .start = pos, .end = gap.start });
+    }
+    pos = gap.end;
+    src = gap.at;
+  }
+  // Prefer one sequential write when only a short prefix could be reused
+  // or when the number of small writes approaches the number of pages.
+  if (pos < total / 2 || updates.len() + 3 >= pos / 4096) {
+    updates.clear();
+    return .Ok(false);
+  }
+  try updates.push((FileRange){ .start = pos, .end = total });
+  return .Ok(true);
+}
+
 // An existing record keeps its names and fixed-width fields. New records are
 // appended to each table, so retained runs can only stay put or shift right.
 // Work backwards to keep every unread run intact, even if the tail shrinks.
-fn restorePackedGaps(raw: &mut ByteBuf, encoded: &[u8], gaps: &[PackedGap]) -> Result<bool, AllocError> {
+fn restorePackedGaps(raw: &mut ByteBuf, encoded: &[u8], gaps: &[PackedGap], updates: &mut Vec<FileRange>) -> Result<bool, AllocError> {
   total := encoded.len;
   const oldLen := raw.len();
   i: usize = 0;
@@ -405,6 +445,7 @@ fn restorePackedGaps(raw: &mut ByteBuf, encoded: &[u8], gaps: &[PackedGap]) -> R
     total += len;
     i += 1;
   }
+  _ := try recordRebuildRanges(raw.asBytes(), encoded, gaps, total, updates);
   if (total > oldLen) { try raw.pushRepeated(0, total - oldLen); }
   bytes := raw.asMutBytes();
   end := total;
@@ -444,7 +485,7 @@ fn restorePackedGaps(raw: &mut ByteBuf, encoded: &[u8], gaps: &[PackedGap]) -> R
 fn encodeStateImpl(
   a: AllocRef,
   st: &IncrementalState,
-  packed: &PackedState,
+  packed: &mut PackedState,
   raw: &mut ByteBuf,
 ) -> Result<ByteBuf, AllocError> {
   gaps := Vec<PackedGap>.new(a);
@@ -571,7 +612,7 @@ fn encodeStateImpl(
 
   try appendStateTail(&mut out, st);
   if (gaps.len() == 0) { return .Ok(out); }
-  try restorePackedGaps(raw, out.asBytes(), gaps.asSlice());
+  try restorePackedGaps(raw, out.asBytes(), gaps.asSlice(), &mut packed.updates);
   return .Ok(replace<ByteBuf>(raw, ByteBuf.new(a)));
 }
 
@@ -579,7 +620,7 @@ fn encodeStateImpl(
 pub fn encodeState(a: AllocRef, st: &IncrementalState) -> Result<ByteBuf, AllocError> {
   packed := packedState(a, false);
   raw := ByteBuf.new(a);
-  return encodeStateImpl(a, st, &packed, &mut raw);
+  return encodeStateImpl(a, st, &mut packed, &mut raw);
 }
 
 fn skipName(data: &[u8], pos: &mut usize) -> bool {
@@ -1472,6 +1513,7 @@ fn encodeUpdatedState(
   changed: &[usize],
 ) -> Result<ByteBuf, AllocError> {
   if (!packed.enabled) { return encodeState(a, state); }
+  packed.originalSize = raw.len();
   if (packed.rebuild) {
     return encodeStateImpl(a, state, packed, raw);
   }
@@ -1480,9 +1522,6 @@ fn encodeUpdatedState(
   // is cheaper as a single sequential write. Clear the magic before changing the first record
   // and restore it last so an interrupted update cannot leave a valid-looking partial state.
   const sparseWrite := changed.len + 3 < raw.len() / 4096;
-  if (sparseWrite) {
-    try packed.updates.push((FilePatch){ .offset = 0ULL, .bytes = try ByteBuf.fromStr(a, "?") });
-  }
   // The only fields that change for existing, unmoved functions are their digest and sizes.
   const spans := packed.funcs.selected.asSlice();
   const funcs := state.funcs.asSlice();
@@ -1495,10 +1534,7 @@ fn encodeUpdatedState(
     putU64Le(raw, off + 4 * 8, f.bodySize);
     putU64Le(raw, off + 9 * 8, f.rodataSize);
     if (sparseWrite) {
-      try packed.updates.push((FilePatch){
-        .offset = (u64)off,
-        .bytes = try ByteBuf.fromSlice(a, subslice(raw.asBytes(), off, 10 * 8)),
-      });
+      try packed.updates.push((FileRange){ .start = off, .end = off + 10 * 8 });
     }
     i = i + 1;
   }
@@ -1511,14 +1547,7 @@ fn encodeUpdatedState(
     i = i + 1;
   }
   if (sparseWrite) {
-    try packed.updates.push((FilePatch){
-      .offset = (u64)packed.chunkStart,
-      .bytes = try ByteBuf.fromSlice(a, subslice(raw.asBytes(), packed.chunkStart, high.len * 16)),
-    });
-    try packed.updates.push((FilePatch){
-      .offset = 0ULL,
-      .bytes = try ByteBuf.fromSlice(a, subslice(raw.asBytes(), 0, 1)),
-    });
+    try packed.updates.push((FileRange){ .start = packed.chunkStart, .end = packed.chunkStart + high.len * 16 });
   }
   return .Ok(replace<ByteBuf>(raw, ByteBuf.new(a)));
 }
@@ -2710,7 +2739,7 @@ fn writeUpdatedState(
     observe.note(observe.NOTE_WRITE, statePath);
     // Keep the entire updated state for the same sequential-write fallback even on a short
     // write or platforms without pwrite.
-    match host_rename.pwritePatches(a, statePath, packed.updates.asSlice()) {
+    match host_rename.pwriteGuardedRanges(a, statePath, packed.originalSize, encoded, packed.updates.asSlice(), '?') {
       .Ok(o) => {
         if (o == PatchOutcome.Applied) {
           return .Ok(true);
@@ -3340,4 +3369,21 @@ test "driver.elf_incremental end-to-end cold link, skip, warm in-place patch, re
   runAndExpectExitCode(a, binPath.asStr(), 99);
   inserted := expectOk(fs.readFile(a, statePath.asStr()));
   expectFullPlanState(a, grown.asBytes(), stream5.asBytes(), inserted.asBytes(), 2);
+
+  // Simulate interruption after the header patch but before the growing
+  // suffix. A short file must retain the invalid magic and force a full link.
+  const oldSize := inserted.len();
+  _ := expectOk(inserted.push(0));
+  prefix := Vec<FileRange>.new(a);
+  _ := expectOk(prefix.push((FileRange){ .start = 0, .end = 16 }));
+  const outcome := expectOk(host_rename.pwriteGuardedRanges(
+    a, statePath.asStr(), oldSize, inserted.asBytes(), prefix.asSlice(), '?'
+    ));
+  expectEqual(outcome, PatchOutcome.Busy);
+  interrupted := expectOk(fs.readFile(a, statePath.asStr()));
+  expectEqual(interrupted.asBytes()[0], (u8)'?');
+  expectNone(expectOk(decodeState(a, interrupted.asBytes())));
+  recovered := expectOk(linkOrPatchPlain(a, binPath.asStr(), stream5.asBytes(), &opts, &debugMap));
+  expectEqual(recovered.mode, LinkMode.Full);
+  runAndExpectExitCode(a, binPath.asStr(), 99);
 }
