@@ -95,6 +95,44 @@ For persistent HTTP/1.1 use one `std.http.message.RequestReader.new()` per conne
 
 ## WebSocket
 
+### Buffered client
+
+Use [std.http.websocket_client](websocket_client.vel) to connect a blocking client. `connect` accepts `ws://` addresses. With OpenSSL 3 and `-lssl -lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
+
+```vel
+import std.http.websocket_client as ws { Buffers, Opcode }
+import std.mem.allocator { AllocRef }
+
+fn chat(a: AllocRef) -> bool {
+  input: [4096]u8 = {};
+  output: [4096]u8 = {};
+  message: [65536]u8 = {};
+  buffers: Buffers = { input[..], output[..], message[..] };
+  protocols: [1]str = { "chat" };
+  client := match ws.connect(a, "ws://127.0.0.1:8080/chat", 5000, protocols[..], buffers) {
+    .Ok(session) => session,
+    .Err(_) => { return false; },
+  };
+  match client.selected() { .Some(_) => {}, .None => { return false; }, };
+  match client.send(Opcode.Text, "hello", 4096) {
+    .Ok(_) => {},
+    .Err(_) => { return false; },
+  };
+  while (true) {
+    event := match client.next() { .Ok(f) => f, .Err(_) => { return false; }, };
+    if (event.opcode == Opcode.Close) return true;
+    // Consume client.payload() here before calling next() again.
+  }
+  return false;
+}
+```
+
+Pass disjoint input, output and message storage for the life of the session. The last slice limits the size of a reassembled message. The HTTP upgrade response head is limited to 32 KiB. `selected()` gives the index of the selected protocol in the offered list or `None`. To skip negotiation, pass an empty slice.
+
+`send` splits text and binary messages according to its final argument. It sends control payloads in one frame. `next()` returns complete messages and individual controls, replying automatically to Ping and Close. To close locally, call `send(Opcode.Close, "", 125)` and keep reading until Close or an error. Drop the session on error. Dropping releases the transport without sending additional frames.
+
+### Stream helpers
+
 Use [std.http.websocket](websocket.vel) for RFC 6455 upgrades, single frames and fragmented messages. Name the local role in every call.
 
 1. The client calls `writeClientUpgrade`, retains the key, calls `readUpgrade` with `Role.Client` and checks `verifyServerUpgrade`.
@@ -103,4 +141,6 @@ Use [std.http.websocket](websocket.vel) for RFC 6455 upgrades, single frames and
 
 For fragmented messages use `Receiver.new(role, storage)`. Each `receiver.next(reader)` returns one complete text or binary message or a control event. Read `receiver.payload()` before the next call. A ping or pong can interrupt a fragmented message and uses separate storage. The receiver checks text after reassembly so UTF-8 scalars can cross frames. Close and all errors terminate the receiver. Supply a maximum message size via the storage slice and set a deadline for the full exchange.
 
-Use `writeMessage(writer, role, opcode, data, maxPayload)` to split text or binary data into frames. Each client fragment gets a fresh mask. Use `writeFrame` for controls. Application code manages ping replies and the close handshake. The helpers do not negotiate extensions or subprotocols.
+Use `writeMessage(writer, role, opcode, data, maxPayload)` to split text or binary data into frames. Each client fragment gets a fresh mask. Use `writeFrame` for controls. Application code manages ping replies and the close handshake. No extensions are supported.
+
+To negotiate a subprotocol, call `writeClientUpgradeWithProtocols` and `verifyServerProtocol` with the same list. On the server, `selectProtocol(request, supported)` returns the index of the first local preference the peer offered. Pass that name to `writeServerUpgradeWithProtocol`. If the result is `None`, decline the upgrade or proceed with no selection via `writeServerUpgrade`. Protocol names are case-sensitive HTTP tokens. Offer at most 32 unique names totaling at most 4096 bytes.
