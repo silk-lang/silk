@@ -79,6 +79,8 @@ Use [the smart HTTP client](smart_http.vel) below or provide another transport. 
 
 The [packet module](pkt_line.vel) provides lower-level framing. Use [std.git.fetch](fetch.vel) to encode requests and decode replies independently of HTTP.
 
+For older servers choose `service.listLegacy(&mut client, protocol)` explicitly. Use `Protocol.V0` or `Protocol.V1` with [`legacy.Refs.advertisement(response.body())`](legacy.vel). For a static repository use `Protocol.Dumb` with `legacy.Refs.dumb(response.body())`. Keep the response alive and call `next()` through `Ok(None)`. The iterator pairs annotated tags with their peeled IDs and reports advertised symbolic HEAD targets. Static listings usually omit HEAD. The client never downgrades after a v2 error.
+
 ## Fetch a pack over HTTPS
 
 The following read-only example fetches one commit at the remote HEAD. Link OpenSSL 3 with `-lssl -lcrypto` for HTTPS. A plain HTTP pool works for local test servers.
