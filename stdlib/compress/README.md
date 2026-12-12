@@ -31,6 +31,7 @@ Import only the codecs needed. These implementations require no external librari
 
 | Import | Operations and limits |
 |---|---|
+| `std.compress.brotli` | `decode(allocator, input, output)` consumes one RFC 7932 stream, including metadata, context maps, [dictionary and word transforms](LICENSE-brotli). The `AllocRef` supplies one temporary workspace of about 1.1 MiB, freed before return. `encode(input, output)` writes a 22-bit-window stream with stored or uniform-run blocks. |
 | `std.compress.lzma` | `decode(input, output)` for LZMA-alone and `decode2(input, output, dictionaryBytes)` for raw LZMA2. Uses a fixed probability table for lc + lp up to 4. Adapted from Silk and [Zig](LICENSE-zig). |
 | `std.compress.xz` | `decode(input, output)` supports multiple streams and blocks with one LZMA2 filter. Validates the index, header, footer and block integrity checks (none, CRC-32, CRC-64 or SHA-256). |
 | `std.compress.zstd` | `decode(input, output)` accepts concatenated and skippable frames, raw, RLE and compressed blocks, and checksums. No external dictionaries. Unused output bytes serve as literal scratch space. `encode(input, output)` writes checksummed frames using only raw and RLE blocks. |
@@ -51,6 +52,6 @@ fn package(output: &mut [u8]) -> Result<usize, ArchiveError> {
 
 Call `zip.Reader.open(input, limit)` or `tar.Reader.open(input, limit)` with a cumulative uncompressed byte budget. Repeatedly call `next()` through `.Ok(.None)` to check the end records. Members borrow the archive. Stop at the first error.
 
-- ZIP reads stored and DEFLATE files from a single disk, including ZIP64 sizes and offsets, comments and data descriptors. `member.content(output)` checks the decoded size and CRC. The writer emits ZIP32, choosing DEFLATE only when smaller.
+- ZIP reads stored and DEFLATE files from a single disk, including ZIP64 sizes and offsets, comments and data descriptors. `member.content(output)` checks the decoded size and CRC. The writer requires UTF-8 paths and emits ZIP32, choosing DEFLATE only when smaller.
 - TAR reads ordinary files and directories, including ustar prefixes, GNU long names and local pax path and size records. Use `member.path(output)` to join the prefix and name. `member.data` borrows the payload. The writer emits ustar with a name up to 100 bytes and optional prefix up to 155 bytes. Global pax headers, sparse files and stacked extensions are unsupported.
 - Neither archive module performs extraction. Both reject links, absolute paths and parent segments. A filesystem host still needs to check duplicate paths, platform-specific names and symlinks already present on disk.
