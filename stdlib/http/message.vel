@@ -4,6 +4,7 @@ import std.http.head as head { Head, Header, HttpError, MAX_HEAD }
 import std.io.reader { Reader }
 import std.io.writer as writer { Writer, ByteBufWriter }
 import std.io.error { IoError }
+import std.mem.ops
 import std.mem.allocator { AllocRef }
 import std.collections.bytes { ByteBuf }
 import std.text
@@ -172,8 +173,17 @@ fn persistent(h: &Head) -> bool {
   return true;
 }
 
-fn readMessage(input: &mut Input, a: AllocRef, r: &mut dyn Reader, maxBody: usize, request: bool,
-  headOnly: bool) -> Result<Message, HttpError> {
+// Retain only framing facts across the admission boundary. The owned head
+// can then move without retaining a view into itself or parsing it again.
+struct BodyPlan {
+  length: Option<usize>,
+  chunked: bool,
+  noBody: bool,
+  expect: bool,
+}
+
+fn readHead(input: &mut Input, a: AllocRef, r: &mut dyn Reader, request: bool,
+    plan: &mut BodyPlan) -> Result<Message, HttpError> {
   msg: Message = { ByteBuf.new(a), ByteBuf.new(a), request, true };
   interim: usize = 0;
   while (true) {
@@ -184,45 +194,65 @@ fn readMessage(input: &mut Input, a: AllocRef, r: &mut dyn Reader, maxBody: usiz
     }
     h := try msg.head();
     if (!persistent(&h)) msg._persistent = false;
-    if (!request && h.status < 200) {
-      if (h.status == 101 || interim >= 8) return .Err(.Unsupported);
-      interim++;
-      continue;
+    if (request || h.status >= 200) {
+      plan.length = h.contentLength;
+      plan.chunked = h.chunked;
+      plan.noBody = !request && (h.status == 204 || h.status == 304);
+      if (request) plan.expect = match h.header("Expect") { .Some(_) => true, .None => false, };
+      break;
     }
-    if (!request && (headOnly || h.status == 204 || h.status == 304)) break;
-    if (request) {
-      match h.header("Expect") {
-        .Some(_) => { return .Err(.Unsupported); },
-        .None => {},
-      };
-    }
-    if (h.chunked) {
-      try input.chunks(a, r, &mut msg._body, maxBody);
-    } else {
-      match h.contentLength {
-        .Some(n) => {
-          if (n > maxBody) return .Err(.BodyTooLarge);
-          try input.exact(r, &mut msg._body, n);
-        },
-        .None => {
-          if (!request) {
-            msg._persistent = false;
-            try input.throughEof(r, &mut msg._body, maxBody);
-          }
-        },
-      };
-    }
-    break;
+    if (h.status == 101 || interim >= 8) return .Err(.Unsupported);
+    interim++;
   }
-  // This client never pipelines requests. Unsolicited response bytes must
-  // never be treated as the response to another request.
-  if (!request && input.pos != input.end) msg._persistent = false;
   return .Ok(msg);
+}
+
+fn readBody(input: &mut Input, a: AllocRef, r: &mut dyn Reader, msg: &mut Message,
+    maxBody: usize, plan: BodyPlan) -> Result<bool, HttpError> {
+  if (plan.noBody) return .Ok(true);
+  if (plan.chunked) {
+    try input.chunks(a, r, &mut msg._body, maxBody);
+  } else {
+    match plan.length {
+      .Some(n) => {
+        if (n > maxBody) return .Err(.BodyTooLarge);
+        try input.exact(r, &mut msg._body, n);
+      },
+      .None => {
+        if (!msg._request) {
+          msg._persistent = false;
+          try input.throughEof(r, &mut msg._body, maxBody);
+        }
+      },
+    };
+  }
+  return .Ok(true);
 }
 
 pub struct RequestReader {
   _input: Input,
   _closed: bool,
+}
+
+/// The reader stays closed until finish consumes this request's entire body.
+/// This allows a server to examine the head before a 100 Continue decision.
+pub owned struct PendingRequest<'a> {
+  _reader: &'a mut RequestReader,
+  _a: AllocRef,
+  _msg: Message,
+  _plan: BodyPlan,
+}
+
+impl<'a> PendingRequest<'a> {
+  pub fn head(self: &Self) -> Result<Head, HttpError> { return self._msg.head(); }
+
+  pub fn finish(self: Self, r: &mut dyn Reader, maxBody: usize) -> Result<Message, HttpError> {
+    try readBody(&mut self._reader._input, self._a, r, &mut self._msg, maxBody, self._plan);
+    self._reader._closed = !self._msg.allowsReuse();
+    empty: Message = { ByteBuf.new(self._a), ByteBuf.new(self._a), true, false };
+    msg := ops.replace(&mut self._msg, empty);
+    return .Ok(msg);
+  }
 }
 
 impl RequestReader {
@@ -231,26 +261,44 @@ impl RequestReader {
     return state;
   }
 
+  /// None indicates clean EOF at a request boundary. Once begun, either
+  /// finish the request with the same stream or discard the connection.
+  pub fn begin<'a>(self: &'a mut Self, a: AllocRef, r: &mut dyn Reader) -> Result<Option<PendingRequest<'a>>, HttpError> {
+    if (self._closed) return .Err(.IoFailed);
+    self._closed = true;
+    if (!(try self._input.fill(r))) return .Ok(.None);
+    plan: BodyPlan = {};
+    msg := try readHead(&mut self._input, a, r, true, &mut plan);
+    pending: PendingRequest<'a> = { self, a, msg, plan };
+    return .Ok(.Some(pending));
+  }
+
   /// Keep this reader for the lifetime of one stream. Stop after errors or
   /// a request or response that disables persistence.
   pub fn next(self: &mut Self, a: AllocRef, r: &mut dyn Reader, maxBody: usize) -> Result<Message, HttpError> {
-    if (self._closed) return .Err(.IoFailed);
-    self._closed = true;
-    msg := try readMessage(&mut self._input, a, r, maxBody, true, false);
-    self._closed = !msg.allowsReuse();
-    return .Ok(msg);
+    pending := match try self.begin(a, r) {
+      .Some(p) => p,
+      .None => { return .Err(.Incomplete); },
+    };
+    if (pending._plan.expect) return .Err(.Unsupported);
+    return pending.finish(r, maxBody);
   }
 }
 
 pub fn readRequest(a: AllocRef, r: &mut dyn Reader, maxBody: usize) -> Result<Message, HttpError> {
-  input: Input = {};
-  return readMessage(&mut input, a, r, maxBody, true, false);
+  reader := RequestReader.new();
+  return reader.next(a, r, maxBody);
 }
 
 // Set headOnly for responses to HEAD requests.
 pub fn readResponse(a: AllocRef, r: &mut dyn Reader, maxBody: usize, headOnly: bool) -> Result<Message, HttpError> {
   input: Input = {};
-  return readMessage(&mut input, a, r, maxBody, false, headOnly);
+  plan: BodyPlan = {};
+  msg := try readHead(&mut input, a, r, false, &mut plan);
+  if (!headOnly) try readBody(&mut input, a, r, &mut msg, maxBody, plan);
+  // Unsolicited bytes must never become a response to a future request.
+  if (input.pos != input.end) msg._persistent = false;
+  return .Ok(msg);
 }
 
 fn write(w: &mut dyn Writer, data: &[u8]) -> Result<bool, HttpError> {
@@ -273,14 +321,24 @@ fn writeNumber(w: &mut dyn Writer, value: usize) -> Result<bool, HttpError> {
   return write(w, decimal[pos..]);
 }
 
+fn flush(w: &mut dyn Writer) -> Result<bool, HttpError> {
+  return match w.flush() {
+    .Ok(ok) => ok ? .Ok(true) : .Err(HttpError.IoFailed),
+    .Err(e) => .Err(ioError(e)),
+  };
+}
+
 fn finish(w: &mut dyn Writer, data: &[u8], sendBody: bool, keepAlive: bool) -> Result<bool, HttpError> {
   if (!keepAlive) try write(w, "Connection: close\r\n");
   try write(w, "\r\n");
   if (sendBody && data.len != 0) try write(w, data);
-  return match w.flush() {
-    .Ok(_) => .Ok(true),
-    .Err(e) => .Err(ioError(e)),
-  };
+  return flush(w);
+}
+
+/// Send and flush the interim response before waiting for a request body.
+pub fn writeContinue(w: &mut dyn Writer) -> Result<bool, HttpError> {
+  try write(w, "HTTP/1.1 100 Continue\r\n\r\n");
+  return flush(w);
 }
 
 // Validate the whole head before writing its first byte. These fields are
@@ -459,4 +517,20 @@ test "HTTP client discards EOF framing, upgrade hints, HTTP/1.0 and unsolicited 
     msg := expectOk(readResponse(testAlloc(), &mut s, 3, false));
     expectTrue(!msg.allowsReuse());
   }
+}
+
+test "HTTP request head admission leaves a declined body unread and closes the reader" {
+  a := testAlloc();
+  request: str = "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nbody";
+  source: Fragmented = { request, request.len - 4 };
+  reader := RequestReader.new();
+  {
+    pending := match expectOk(reader.begin(a, &mut source)) {
+      .Some(p) => p, .None => { expectTrue(false); return; },
+    };
+    h := expectOk(pending.head());
+    expectEqual(h.contentLength, Option<usize>.Some(4));
+  }
+  expectStrEq(source.data, "body", "declined body");
+  expectEqual(expectErr(reader.next(a, &mut source, 4)), HttpError.IoFailed);
 }

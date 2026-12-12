@@ -93,6 +93,40 @@ fn reply(a: AllocRef, stream: &mut TcpStream) -> Result<bool, HttpError> {
 
 For persistent HTTP/1.1 use one `std.http.message.RequestReader.new()` per connection. Read each request with `reader.next(a, stream, maxBody)` to preserve pipelined input. Reply in order with `message.sendResponse(stream, status, reason, fields, body, headOnly, keepAlive)`. Set `keepAlive` only if `request.allowsReuse()` and you intend to process another request. Close after any error or nonpersistent exchange. Limit requests per connection and set socket timeouts.
 
+## HTTP/1.1 server
+
+Use [std.http.server](server.vel) on an accepted stream that implements both `Reader` and `Writer`. Set deadlines on the transport. Each connection handles requests in order and keeps any bytes read ahead for the next request.
+
+```vel
+import std.http.server { Connection, Limits }
+import std.http { Header, HttpError }
+import std.net { TcpStream }
+import std.mem.allocator { AllocRef }
+
+fn serve(a: AllocRef, stream: &mut TcpStream) -> Result<usize, HttpError> {
+  connection := Connection.new(Limits.defaults());
+  headers: [1]Header = { { "Content-Type", "text/plain" } };
+  while (true) {
+    request := match try connection.next(a, stream) {
+      .Some(req) => req,
+      .None => { break; },
+    };
+    if (request.body().len > 0) {
+      try connection.reply(stream, 200, "OK", headers[..], request.body(), false);
+    } else {
+      try connection.reply(stream, 200, "OK", headers[..], "hello", false);
+    }
+  }
+  return .Ok(connection.requests());
+}
+```
+
+`Limits.defaults()` caps each request body at 1 MiB and allows 100 header fields and 100 requests per connection. The wire head limit is 32 KiB. `next` handles `Expect: 100-continue`, flushing the interim response only after checking the fields and any declared body length. Chunked bodies are bounded during decoding. A rejected request can receive 400, 413, 417 or 431. Drop the stream on any error.
+
+Call `reply` exactly once for each request. For HEAD, supply the representation you would send for GET. The server writes its length and omits the body. Set the final argument to true to end the connection after this reply. `next` returns `None` on clean EOF or when reuse ends.
+
+For custom admission logic, call `RequestReader.begin` and inspect `pending.head()`. Only after accepting a request with a continue expectation, call `message.writeContinue` and then `pending.finish(stream, maxBody)`. For other accepted requests call `finish` directly. Rejecting an upload without consuming it requires closing the connection.
+
 ## WebSocket
 
 ### Buffered client
