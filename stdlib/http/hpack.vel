@@ -1,0 +1,429 @@
+// HPACK compression contexts for RFC 7541, adapted from Silk's http/hpack.silk.
+// Keep one context per direction per connection. Discard it after any error.
+import std.http.hpack_tables as tables
+pub import std.http.hpack_tables { Field }
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { clz32 }
+import std.text
+import std.testing { testAlloc, expectOk, expectErr, expectSome, expectEqual, expectStrEq, expectTrue }
+
+pub enum HpackError { InvalidInteger, InvalidIndex, InvalidUpdate, InvalidHuffman, Truncated, Limit, OutOfMemory }
+
+fn checked(result: Result<bool, AllocError>) -> Result<bool, HpackError> {
+  return match result { .Ok(_) => .Ok(true), .Err(_) => .Err(HpackError.OutOfMemory), };
+}
+
+struct Span {
+  start: usize,
+  middle: usize,
+  end: usize,
+  sensitive: bool,
+}
+
+pub owned struct FieldBlock {
+  _spans: Vec<Span>,
+  _bytes: ByteBuf,
+}
+
+impl FieldBlock {
+  pub fn new(a: AllocRef) -> Self {
+    block: FieldBlock = { Vec<Span>.new(a), ByteBuf.new(a) };
+    return block;
+  }
+
+  pub fn len(self: &Self) -> usize { return self._spans.len(); }
+
+  fn at(self: &Self, index: usize) -> Field {
+    span := self._spans.asSlice()[index];
+    data := self._bytes.asStr();
+    f: Field = { data[span.start..span.middle], data[span.middle..span.end], span.sensitive };
+    return f;
+  }
+
+  pub fn get(self: &Self, index: usize) -> Option<Field> {
+    if (index >= self.len()) return .None;
+    return .Some(self.at(index));
+  }
+}
+
+owned struct Entry {
+  data: ByteBuf,
+  middle: usize,
+}
+
+owned struct Table {
+  alloc: AllocRef,
+  items: Vec<Entry>,
+  size: usize,
+  maximum: usize,
+}
+
+impl Table {
+  fn new(a: AllocRef, maximum: usize) -> Self {
+    t: Table = { a, Vec<Entry>.new(a), 0, maximum };
+    return t;
+  }
+
+  fn evict(self: &mut Self, incoming: usize) {
+    while (self.items.len() != 0 && (self.size > self.maximum || incoming > self.maximum - self.size)) {
+      self.size -= self.items.asSlice()[0].data.len() + 32;
+      _ := self.items.remove(0);
+    }
+  }
+
+  fn insert(self: &mut Self, field: Field) -> Result<bool, HpackError> {
+    limit := self.maximum;
+    if (limit < 32 || field.name.len > limit - 32 || field.value.len > limit - 32 - field.name.len) {
+      self.items.clear();
+      self.size = 0;
+      return .Ok(true);
+    }
+    n := field.name.len + field.value.len;
+    self.evict(n + 32);
+    data := match ByteBuf.withCapacity(self.alloc, n) {
+      .Ok(buf) => buf, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    try checked(data.pushStr(field.name));
+    try checked(data.pushStr(field.value));
+    entry: Entry = { data, field.name.len };
+    try checked(self.items.push(entry));
+    self.size += n + 32;
+    return .Ok(true);
+  }
+
+  // The caller checks the one-based index. Index 62 is the newest dynamic entry.
+  fn at(self: &Self, index: usize) -> Field {
+    if (index <= 61) return tables.field(index);
+    e := &self.items.asSlice()[self.items.len() - (index - 61)];
+    data := e.data.asStr();
+    field: Field = { data[..e.middle], data[e.middle..], false };
+    return field;
+  }
+}
+
+fn integer(input: str, pos: &mut usize, mask: u8) -> Result<usize, HpackError> {
+  if (*pos >= input.len) return .Err(.Truncated);
+  value := (usize)(input[*pos] & mask);
+  *pos += 1;
+  if (value < (usize)mask) return .Ok(value);
+  factor: usize = 1;
+  while (*pos < input.len) {
+    c := input[*pos];
+    *pos += 1;
+    part := (usize)(c & 127);
+    if (part > (~(usize)0 - value) / factor) return .Err(.InvalidInteger);
+    value += factor * part;
+    if (c < 128) return .Ok(value);
+    if (factor > ~(usize)0 / 128) return .Err(.InvalidInteger);
+    factor *= 128;
+  }
+  return .Err(.Truncated);
+}
+
+fn literal(input: str, pos: &mut usize, budget: usize, out: &mut ByteBuf) -> Result<bool, HpackError> {
+  if (*pos >= input.len) return .Err(.Truncated);
+  huffman := input[*pos] >= 128;
+  n := try integer(input, pos, 127);
+  if (n > input.len - *pos) return .Err(.Truncated);
+  bytes := input[*pos..*pos+n];
+  *pos += n;
+  if (!huffman) {
+    if (n > budget) return .Err(.Limit);
+    return checked(out.pushStr(bytes));
+  }
+  node: usize = 0;
+  emitted: usize = 0;
+  pending: usize = 0;
+  ones := true;
+  for (i: usize = 0; i < n; i++) {
+    for (mask: u8 = 128; mask != 0; mask = mask >> 1) {
+      edge := (bytes[i] & mask) != 0;
+      node = tables.step(node, edge ? 1 : 0);
+      pending++;
+      if (!edge) ones = false;
+      if (node == 512) return .Err(.InvalidHuffman);
+      if (node >= 256) {
+        if (emitted == budget) return .Err(.Limit);
+        try checked(out.push((u8)(node - 256)));
+        emitted++;
+        node = 0;
+        pending = 0;
+        ones = true;
+      }
+    }
+  }
+  if (pending > 7 || !ones) return .Err(.InvalidHuffman);
+  return .Ok(true);
+}
+
+pub owned struct Decoder {
+  _table: Table,
+  _allowed: usize,
+  _required: usize,
+  _maxFields: usize,
+  _maxBytes: usize,
+}
+
+impl Decoder {
+  /// The byte limit includes a 32-byte charge per decoded field.
+  pub fn new(a: AllocRef, tableBytes: usize, maxFields: usize, maxBytes: usize) -> Self {
+    d: Decoder = { Table.new(a, tableBytes), tableBytes, tableBytes, maxFields, maxBytes };
+    return d;
+  }
+
+  /// Apply an acknowledged SETTINGS_HEADER_TABLE_SIZE before the next block.
+  pub fn setMaximum(self: &mut Self, maximum: usize) {
+    self._allowed = maximum;
+    if (maximum < self._required) self._required = maximum;
+  }
+
+  pub fn decode(self: &mut Self, input: str) -> Result<FieldBlock, HpackError> {
+    updates: usize = 0;
+    out := FieldBlock.new(self._table.alloc);
+    pos: usize = 0;
+    budget := self._maxBytes;
+    while (pos < input.len) {
+      tag := input[pos];
+      if (tag >= 32 && tag < 64) {
+        if (out.len() != 0 || updates >= 2) return .Err(.InvalidUpdate);
+        size := try integer(input, &mut pos, 31);
+        if (updates == 1 && size < self._table.maximum) return .Err(.InvalidUpdate);
+        updates++;
+        if (size > self._allowed || (self._table.maximum > self._required && size > self._required)) {
+          return .Err(.InvalidUpdate);
+        }
+        self._table.maximum = size;
+        self._required = size;
+        self._table.evict(0);
+        continue;
+      }
+      if (self._table.maximum > self._required) return .Err(.InvalidUpdate);
+      if (budget < 32 || out.len() >= self._maxFields) return .Err(.Limit);
+      budget -= 32;
+      indexed := tag >= 128;
+      insert := tag >= 64 && !indexed;
+      prefix: u8 = indexed ? 127 : (insert ? 63 : 15);
+      index := try integer(input, &mut pos, prefix);
+      if (index > 61 + self._table.items.len() || (indexed && index == 0)) return .Err(.InvalidIndex);
+      start := out._bytes.len();
+      if (index == 0) {
+        try literal(input, &mut pos, budget, &mut out._bytes);
+      } else {
+        field := self._table.at(index);
+        if (field.name.len > budget) return .Err(.Limit);
+        try checked(out._bytes.pushStr(field.name));
+      }
+      middle := out._bytes.len();
+      budget -= middle - start;
+      if (indexed) {
+        field := self._table.at(index);
+        if (field.value.len > budget) return .Err(.Limit);
+        try checked(out._bytes.pushStr(field.value));
+      } else {
+        try literal(input, &mut pos, budget, &mut out._bytes);
+      }
+      end := out._bytes.len();
+      budget -= end - middle;
+      span: Span = { start, middle, end, tag >= 16 && tag < 32 };
+      try checked(out._spans.push(span));
+      if (insert) try self._table.insert(out.at(out.len() - 1));
+    }
+    if (self._table.maximum > self._required) return .Err(.InvalidUpdate);
+    return .Ok(out);
+  }
+}
+
+fn putNumber(out: &mut ByteBuf, value: usize, mask: u8, tag: u8) -> Result<bool, HpackError> {
+  if (value < (usize)mask) return checked(out.push(tag | (u8)value));
+  try checked(out.push(tag | mask));
+  remaining := value - (usize)mask;
+  while (remaining >= 128) {
+    try checked(out.push((u8)(remaining & 127) | 128));
+    remaining = remaining >> 7;
+  }
+  return checked(out.push((u8)remaining));
+}
+
+// Never choose a Huffman literal unless it saves at least one byte.
+fn compressedLength(data: str) -> usize {
+  bits: u64 = 0;
+  for (i: usize = 0; i < data.len; i++) {
+    bits += (u64)(31U - clz32(tables.code(data[i])));
+    if ((bits >> 3) >= (u64)data.len) return data.len;
+  }
+  return (usize)((bits + 7) >> 3);
+}
+
+fn putHuffman(out: &mut ByteBuf, data: str, size: usize) -> Result<bool, HpackError> {
+  try putNumber(out, size, 127, 128);
+  try checked(out.reserve(size));
+  // At most seven pending bits plus one code of at most thirty bits.
+  bits: u64 = 0;
+  count: u32 = 0;
+  for (i: usize = 0; i < data.len; i++) {
+    packed := tables.code(data[i]);
+    width := 31U - clz32(packed);
+    bits = (bits << width) | (u64)(packed ^ (1U << width));
+    count += width;
+    while (count >= 8) {
+      count -= 8;
+      try checked(out.push((u8)(bits >> count)));
+    }
+  }
+  // RFC 7541 section 5.2 requires a high-bit prefix of EOS as padding.
+  if (count != 0) {
+    padding := 8U - count;
+    try checked(out.push((u8)((bits << padding) | ((1ULL << padding) - 1))));
+  }
+  return .Ok(true);
+}
+
+fn putLiteral(out: &mut ByteBuf, data: str, huffman: bool) -> Result<bool, HpackError> {
+  if (huffman) {
+    size := compressedLength(data);
+    if (size < data.len) return putHuffman(out, data, size);
+  }
+  try putNumber(out, data.len, 127, 0);
+  return checked(out.pushStr(data));
+}
+
+pub owned struct Encoder {
+  _table: Table,
+  _pending: bool,
+  _huffman: bool,
+  _minimum: usize,
+}
+
+impl Encoder {
+  pub fn new(a: AllocRef, tableBytes: usize) -> Self {
+    e: Encoder = { Table.new(a, tableBytes), false, false, tableBytes };
+    return e;
+  }
+
+  pub fn setMaximum(self: &mut Self, maximum: usize) {
+    if (!self._pending || maximum < self._minimum) self._minimum = maximum;
+    self._pending = true;
+    self._table.maximum = maximum;
+    self._table.evict(0);
+  }
+
+  /// Try static Huffman coding for non-sensitive literals. Off by default.
+  pub fn setHuffman(self: &mut Self, enabled: bool) { self._huffman = enabled; }
+
+  /// Mark secrets sensitive to suppress both indexing and Huffman coding.
+  pub fn encode(self: &mut Self, fields: &[Field]) -> Result<ByteBuf, HpackError> {
+    out := ByteBuf.new(self._table.alloc);
+    if (self._pending) {
+      try putNumber(&mut out, self._minimum, 31, 32);
+      if (self._minimum != self._table.maximum) try putNumber(&mut out, self._table.maximum, 31, 32);
+      self._pending = false;
+    }
+    for (i: usize = 0; i < fields.len; i++) {
+      f := fields[i];
+      name: usize = 0;
+      exact: usize = 0;
+      for (j: usize = 1; j <= self._table.items.len() + 61; j++) {
+        candidate := self._table.at(j);
+        if (!text.eq(f.name, candidate.name)) continue;
+        if (name == 0) name = j;
+        if (f.sensitive) break;
+        if (text.eq(f.value, candidate.value)) { exact = j; break; }
+      }
+      if (exact != 0) {
+        try putNumber(&mut out, exact, 127, 128);
+      } else {
+        if (f.sensitive) try putNumber(&mut out, name, 15, 16);
+        else try putNumber(&mut out, name, 63, 64);
+        compress := self._huffman && !f.sensitive;
+        if (name == 0) try putLiteral(&mut out, f.name, compress);
+        try putLiteral(&mut out, f.value, compress);
+        if (!f.sensitive) try self._table.insert(f);
+      }
+    }
+    return .Ok(out);
+  }
+}
+
+test "std.http.hpack RFC 7541 C.3 and C.4 consecutive request blocks" {
+  a := testAlloc();
+  decoder := Decoder.new(a, 4096, 8, 256);
+  first := expectOk(decoder.decode("\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"));
+  expectEqual(first.len(), (usize)4);
+  second := expectOk(decoder.decode("\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf"));
+  third := expectOk(decoder.decode("\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf"));
+  expectStrEq(expectSome(third.get(3)).value, "www.example.com");
+  expectStrEq(expectSome(third.get(4)).name, "custom-key");
+  expectStrEq(expectSome(third.get(4)).value, "custom-value");
+  encoder := Encoder.new(a, 4096);
+  fields: [5]Field = {};
+  for (i: usize = 0; i < 5; i++) fields[i] = expectSome(second.get(i));
+  block1 := expectOk(encoder.encode(fields[..4]));
+  block2 := expectOk(encoder.encode(fields[..]));
+  expectStrEq(block1.asStr(), "\x82\x86\x84\x41\x0fwww.example.com");
+  expectStrEq(block2.asStr(), "\x82\x86\x84\xbe\x58\x08no-cache");
+  compressed := Encoder.new(a, 4096);
+  compressed.setHuffman(true);
+  c1 := expectOk(compressed.encode(fields[..4]));
+  c2 := expectOk(compressed.encode(fields[..]));
+  expectStrEq(c1.asStr(), "\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff");
+  expectStrEq(c2.asStr(), "\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf");
+  for (i: usize = 0; i < 5; i++) fields[i] = expectSome(third.get(i));
+  c3 := expectOk(compressed.encode(fields[..]));
+  expectStrEq(c3.asStr(), "\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf");
+}
+
+test "std.http.hpack minimum size update, eviction and never-indexed literals" {
+  a := testAlloc();
+  decoder := Decoder.new(a, 4096, 2, 256);
+  encoder := Encoder.new(a, 4096);
+  fields: [2]Field = { { ":method", "GET", true }, { "x", "y", false } };
+  first := expectOk(encoder.encode(fields[..]));
+  expectStrEq(first.asStr(), "\x12\x03GET\x40\x01x\x01y");
+  f := expectOk(decoder.decode(first.asStr()));
+  encoder.setMaximum(0);
+  decoder.setMaximum(0);
+  encoder.setMaximum(64);
+  decoder.setMaximum(64);
+  next := expectOk(encoder.encode(fields[1..]));
+  expectStrEq(next.asStr(), "\x20\x3f\x21\x40\x01x\x01y");
+  _ := expectOk(decoder.decode(next.asStr()));
+  expectTrue(expectSome(f.get(0)).sensitive);
+  decoder.setMaximum(32);
+  expectEqual(expectErr(decoder.decode("\xbe")), HpackError.InvalidUpdate);
+}
+
+fn bad(input: str, expected: HpackError) {
+  d := Decoder.new(testAlloc(), 4096, 2, 42);
+  expectEqual(expectErr(d.decode(input)), expected);
+}
+
+test "std.http.hpack rejects EOS, noncanonical padding, overflow and excessive expansion" {
+  bad("\x00\x84\xff\xff\xff\xff\x00", .InvalidHuffman);
+  bad("\x00\x81\xff\x00", .InvalidHuffman);
+  bad("\x00\x81\x18\x00", .InvalidHuffman);
+  bad("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", .InvalidInteger);
+  bad("\x82\x20", .InvalidUpdate);
+  bad("\x21\x20", .InvalidUpdate);
+  bad("\x20\x21\x22", .InvalidUpdate);
+  bad("\x80", .InvalidIndex);
+  bad("\xbe", .InvalidIndex);
+  bad("\x01\x04wow", .Truncated);
+  bad("\x82\x82", .Limit);
+}
+
+test "HPACK Huffman table covers all bytes, skips secrets and raw strings that would expand" {
+  a := testAlloc();
+  encoder := Encoder.new(a, 4096);
+  encoder.setHuffman(true);
+  decoder := Decoder.new(a, 4096, 3, 5000);
+  bytes: [4096]u8 = {};
+  for (i: usize = 0; i < 4096; i++) bytes[i] = i < 256 ? (u8)i : '0';
+  fields: [3]Field = { { ":path", "www.example.com", true }, { ":path", "\xff", false }, { ":path", bytes[..], false } };
+  wire := expectOk(encoder.encode(fields[..]));
+  expectTrue(wire.asStr().len < 4096);
+  expectStrEq(wire.asStr()[..20], "\x14\x0fwww.example.com\x44\x01\xff");
+  block := expectOk(decoder.decode(wire.asStr()));
+  expectStrEq(expectSome(block.get(2)).value, bytes[..]);
+}

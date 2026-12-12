@@ -50,7 +50,15 @@ fn main() -> i32 {
 - `Attribute` reuses `std.log.LogField`. Each event accepts up to 64 fields with unique, nonempty string keys. Counter events require numeric values. Text must be valid UTF-8. Floating-point values must be finite. When a context is attached, `traceparent` is reserved for its header value.
 - `record` encodes immediately, so input strings and field storage need only live through that call. `len()` counts retained events. `dropped()` counts single-event storage failures, including `Full`. Invalid arguments return an error before writing. `clear()` resets the data and counters while retaining capacity.
 - `TraceLogger.new(&mut recorder, level)` implements `std.log.Logger` and maps severity to instant-event categories such as `log.warn`. Inspect the adapter's `failed()` count after logging. The adapter skips events below the threshold.
-- `appendJson(&mut buffer)` appends one complete snapshot. `writeJson(&mut writer)` exports directly to a writer, leaving flushing to the caller. Neither call consumes the recorded events. This exporter targets the Chrome JSON format. It does not emit Perfetto protobufs or OTLP.
+- `appendJson(&mut buffer)` appends one complete snapshot. `writeJson(&mut writer)` exports directly to a writer, leaving flushing to the caller. Neither call consumes the recorded events. For OpenTelemetry traces, logs and metrics, use the [OTLP/HTTP exporter](OTLP.md).
+
+## Perfetto binary traces
+
+Use `std.trace.perfetto.Recorder.new(a, sequence, limit)` for native TrackEvent protobuf packets. The [runnable example](../../examples/trace/perfetto.vel) writes them to stdout. Redirect stdout to a file ending in `.pftrace` and open it with Perfetto.
+
+- Allocate a nonzero sequence ID for each writer. Call `track(uuid, name, kind)` once for each track, assigning nonzero UUIDs unique across the trace. Pass the returned track to `record`. Give each numeric counter its own `TrackKind.Counter` track and one numeric attribute per sample. The track name identifies the series. Unsigned values above signed 64-bit range use double precision.
+- Use `TrackKind.Events` for instants and complete intervals. Record intervals in timestamp order and use separate tracks for overlapping work. Keep all producers on the same monotonic clock. The output uses relative timing with no wall-clock synchronization.
+- `asBytes()` borrows the retained packets until the next mutation. Concatenate complete snapshots from independent writers to combine tracks. A failed write rolls back the descriptor or entire event, including both packets for an interval. The byte limit covers retained packets. Scratch buffers and capacity can exceed it.
 
 ## W3C propagation
 

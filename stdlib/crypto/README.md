@@ -1,6 +1,6 @@
 # Hashes, authentication and key derivation
 
-See [the optional OpenSSL 3 provider](openssl/) for authenticated encryption and signature verification.
+See [the optional OpenSSL 3 provider](openssl/) for authenticated encryption, signatures and key agreement.
 
 All states and digests use fixed-size inline storage. Slices from `asBytes()` borrow a digest. Keep it alive while using the slice. Copying a keyed state also copies sensitive material. The implementations have interoperability tests and have not undergone independent security review, timing analysis or verified secret erasure.
 

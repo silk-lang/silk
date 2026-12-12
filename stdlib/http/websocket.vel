@@ -1,5 +1,5 @@
-// RFC 6455 whole-message frames and upgrade helpers. Each read consumes exactly
-// one frame. Close the transport after any frame error, including short reads.
+// RFC 6455 single and fragmented messages and upgrade helpers. Reads stop at a complete frame
+// or message boundary. Close the transport after any frame error, including short reads.
 import std.io.reader as reader { Reader }
 import std.io.writer as writer { Writer, ByteBufWriter }
 import std.io.error { IoError }
@@ -84,14 +84,22 @@ fn checkPayload(op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
   return .Ok(true);
 }
 
-// role is always the role of this endpoint, never that of the peer.
-// On success the unmasked bytes occupy dst[..frame.len].
-pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, WebSocketError> {
+struct Header {
+  opcode: Opcode,
+  continuation: bool,
+  final: bool,
+  masked: bool,
+  len: u64,
+}
+
+fn readHeader(r: &mut dyn Reader, role: Role) -> Result<Header, WebSocketError> {
   h: [8]u8 = {};
   try read(r, h[..2]);
   if ((h[0] & 112) != 0) return .Err(.InvalidFrame);
-  if ((h[0] & 128) == 0) return .Err(.Unsupported);
+  final := (h[0] & 128) != 0;
+  continuation := (h[0] & 15) == 0;
   op: Opcode = match (h[0] & 15) {
+    0 => .Binary, // The first fragment supplies the actual message opcode.
     1 => .Text,
     2 => .Binary,
     8 => .Close,
@@ -102,7 +110,7 @@ pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, Web
   masked := (h[1] & 128) != 0;
   if (masked != (role == Role.Server)) return .Err(.InvalidFrame);
   len := (u64)(h[1] & 127);
-  if ((u8)op >= 8 && len > 125) return .Err(.InvalidFrame);
+  if ((u8)op >= 8 && (!final || len > 125)) return .Err(.InvalidFrame);
   if (len == 126) {
     try read(r, h[..2]);
     len = (u64)endian.readU16Be(h[..], 0);
@@ -112,23 +120,97 @@ pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, Web
     len = endian.readU64Be(h[..], 0);
     if (len < 65536 || (len >> 63) != 0) return .Err(.InvalidFrame);
   }
-  if (len > (u64)dst.len) return .Err(.BufferTooSmall);
-  n := (usize)len;
-  if (masked) try read(r, h[..4]);
+  header: Header = { op, continuation, final, masked, len };
+  return .Ok(header);
+}
+
+fn readPayload(r: &mut dyn Reader, h: Header, dst: []u8) -> Result<usize, WebSocketError> {
+  if (h.len > (u64)dst.len) return .Err(.BufferTooSmall);
+  n := (usize)h.len;
+  mask: [4]u8 = {};
+  if (h.masked) try read(r, mask[..]);
   try read(r, dst[..n]);
-  if (masked) {
-    for (i: usize = 0; i < n; i++) dst[i] = dst[i] ^ h[i % 4];
+  if (h.masked) {
+    for (i: usize = 0; i < n; i++) dst[i] = dst[i] ^ mask[i % 4];
   }
-  try checkPayload(op, dst[..n]);
-  frame: Frame = { op, n };
+  return .Ok(n);
+}
+
+// Single-frame API. Role is always the local endpoint, never the peer.
+pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, WebSocketError> {
+  h := try readHeader(r, role);
+  if (!h.final || h.continuation) return .Err(.Unsupported);
+  n := try readPayload(r, h, dst);
+  try checkPayload(h.opcode, dst[..n]);
+  frame: Frame = { h.opcode, n };
   return .Ok(frame);
 }
 
+// A control frame interrupts a message without disturbing its bytes. Access the
+// returned event via payload() before advancing. Any failure terminates reads.
+pub struct Receiver<'a> {
+  _role: Role,
+  _data: &'a mut [u8],
+  _control: [125]u8,
+  _pending: usize,
+  _kind: Opcode,
+  _fragmented: bool,
+  _closed: bool,
+  _isControl: bool,
+  _len: usize,
+}
+
+impl<'a> Receiver<'a> {
+  pub fn new(role: Role, storage: &'a mut [u8]) -> Self {
+    state: Receiver<'a> = { role, storage, {}, 0, Opcode.Binary, false, false, false, 0 };
+    return state;
+  }
+
+  pub fn payload(self: &Self) -> &[u8] {
+    if (self._isControl) return self._control[..self._len];
+    return self._data[..self._len];
+  }
+
+  pub fn next(self: &mut Self, r: &mut dyn Reader) -> Result<Frame, WebSocketError> {
+    if (self._closed) return .Err(.Closed);
+    self._len = 0;
+    self._closed = true;
+    while (true) {
+      h := try readHeader(r, self._role);
+      if ((u8)h.opcode >= 8) {
+        n := try readPayload(r, h, self._control[..]);
+        try checkPayload(h.opcode, self._control[..n]);
+        self._isControl = true;
+        self._len = n;
+        self._closed = h.opcode == Opcode.Close;
+        event: Frame = { h.opcode, n };
+        return .Ok(event);
+      }
+      if (h.continuation != self._fragmented) return .Err(.InvalidFrame);
+      if (!h.continuation) self._kind = h.opcode;
+      added := try readPayload(r, h, self._data[self._pending..]);
+      self._pending += added;
+      self._fragmented = !h.final;
+      if (h.final) {
+        // A valid UTF-8 sequence may span any number of fragment boundaries.
+        try checkPayload(self._kind, self._data[..self._pending]);
+        self._len = self._pending;
+        self._pending = 0;
+        self._isControl = false;
+        self._closed = false;
+        event: Frame = { self._kind, self._len };
+        return .Ok(event);
+      }
+    }
+    return .Err(.Closed);
+  }
+}
+
 // Clients mask every frame with a fresh OS-random key. No heap allocation.
-pub fn writeFrame(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
-  try checkPayload(op, data);
+fn writePart(w: &mut dyn Writer, role: Role, opcode: u8, final: bool, data: &[u8]) -> Result<bool, WebSocketError> {
   h: [14]u8 = {};
-  h[0] = 128 | (u8)op;
+  h[0] = opcode;
+  if (final) h[0] = h[0] | 128;
   n: usize = 2;
   if (data.len < 126) {
     h[1] = (u8)data.len;
@@ -161,6 +243,25 @@ pub fn writeFrame(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8]) -> Re
     try write(w, data);
   }
   return flush(w);
+}
+
+pub fn writeFrame(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
+  try checkPayload(op, data);
+  return writePart(w, role, (u8)op, true, data);
+}
+
+/// Emit one text or binary message as frames bounded by maxPayload.
+pub fn writeMessage(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8], maxPayload: usize) -> Result<bool, WebSocketError> {
+  if (maxPayload == 0 || (op != Opcode.Binary && op != Opcode.Text)) return .Err(.InvalidFrame);
+  try checkPayload(op, data);
+  pos: usize = 0;
+  code := (u8)op;
+  while (data.len - pos > maxPayload) {
+    try writePart(w, role, code, false, data[pos..pos + maxPayload]);
+    pos += maxPayload;
+    code = 0;
+  }
+  return writePart(w, role, code, true, data[pos..]);
 }
 
 const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -219,7 +320,7 @@ fn hasToken(value: str, token: str) -> bool {
   return false;
 }
 
-// Only the no-extension, no-subprotocol handshake is negotiated here.
+// A negotiated protocol is checked separately against the client's offer.
 fn upgradeField(h: &Head, server: bool) -> Result<str, WebSocketError> {
   if (!text.eq(h.version, "HTTP/1.1") || h.chunked) return .Err(.InvalidHandshake);
   match h.contentLength {
@@ -247,8 +348,7 @@ fn upgradeField(h: &Head, server: bool) -> Result<str, WebSocketError> {
     } else if (server && text.eqIgnoreAsciiCase(f.name, "Sec-WebSocket-Version")) {
       if (hasVersion || !text.eq(f.value, "13")) return .Err(.InvalidHandshake);
       hasVersion = true;
-    } else if (!server && (text.eqIgnoreAsciiCase(f.name, "Sec-WebSocket-Protocol") ||
-      text.eqIgnoreAsciiCase(f.name, "Sec-WebSocket-Extensions"))) {
+    } else if (!server && text.eqIgnoreAsciiCase(f.name, "Sec-WebSocket-Extensions")) {
       return .Err(.Unsupported);
     } else if ((server && text.eqIgnoreAsciiCase(f.name, "Sec-WebSocket-Key")) ||
       (!server && text.eqIgnoreAsciiCase(f.name, "Sec-WebSocket-Accept"))) {
@@ -285,7 +385,56 @@ pub fn readUpgrade(r: &mut dyn Reader, local: Role, scratch: []u8) -> Result<Hea
   return .Err(.BufferTooSmall);
 }
 
-pub fn writeClientUpgrade(w: &mut dyn Writer, host: str, target: str) -> Result<ClientKey, WebSocketError> {
+// RFC 6455 protocol names are case-sensitive, nonempty HTTP tokens.
+const MAX_PROTOCOLS: usize = 32;
+const PROTOCOL_HEADER: str = "Sec-WebSocket-Protocol";
+
+pub fn checkProtocols(names: &[str]) -> Result<bool, WebSocketError> {
+  if (names.len > MAX_PROTOCOLS) return .Err(.BufferTooSmall);
+  budget: usize = 4096;
+  for (i: usize = 0; i < names.len; i++) {
+    if (names[i].len > budget) return .Err(.BufferTooSmall);
+    if (!head.validHeaderName(names[i])) return .Err(.InvalidHandshake);
+    budget -= names[i].len;
+    for (j: usize = 0; j < i; j++) {
+      if (text.eq(names[i], names[j])) return .Err(.InvalidHandshake);
+    }
+  }
+  return .Ok(true);
+}
+
+/// Choose the first local preference that the client offered. The result
+/// indexes supported, independent of the order of the request's fields.
+pub fn selectProtocol(request: &Head, supported: &[str]) -> Result<Option<usize>, WebSocketError> {
+  try checkProtocols(supported);
+  names: [32]str = {};
+  count: usize = 0;
+  fields := request.headers();
+  while (true) {
+    field := match fields.next() { .Some(f) => f, .None => { break; }, };
+    if (!text.eqIgnoreAsciiCase(field.name, PROTOCOL_HEADER)) continue;
+    start: usize = 0;
+    while (true) {
+      if (count == MAX_PROTOCOLS) return .Err(.BufferTooSmall);
+      end := match text.findByte(field.value, ',', start) { .Some(p) => p, .None => field.value.len, };
+      names[count] = text.trimAscii(field.value[start..end]);
+      count++;
+      if (end == field.value.len) break;
+      start = end + 1;
+    }
+  }
+  try checkProtocols(names[..count]);
+  for (i: usize = 0; i < supported.len; i++) {
+    for (j: usize = 0; j < count; j++) {
+      if (text.eq(names[j], supported[i])) return .Ok(.Some(i));
+    }
+  }
+  return .Ok(.None);
+}
+
+pub fn writeClientUpgradeWithProtocols(w: &mut dyn Writer, host: str, target: str,
+    offered: &[str]) -> Result<ClientKey, WebSocketError> {
+  try checkProtocols(offered);
   if (!head.validHost(host) || !head.validTarget(target) || host.len > 512 || target.len > 16384) {
     return .Err(.InvalidHandshake);
   }
@@ -296,27 +445,75 @@ pub fn writeClientUpgrade(w: &mut dyn Writer, host: str, target: str) -> Result<
   try write(w, host);
   try write(w, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ");
   try write(w, key.asStr());
+  if (offered.len != 0) {
+    try write(w, "\r\nSec-WebSocket-Protocol: ");
+    for (i: usize = 0; i < offered.len; i++) {
+      if (i > 0) try write(w, ", ");
+      try write(w, offered[i]);
+    }
+  }
   try write(w, "\r\n\r\n");
   try flush(w);
   return .Ok(key);
 }
 
+pub fn writeClientUpgrade(w: &mut dyn Writer, host: str, target: str) -> Result<ClientKey, WebSocketError> {
+  none: [1]str = {};
+  return writeClientUpgradeWithProtocols(w, host, target, none[..0]);
+}
+
 // Check origin, authentication and route in the application before accepting.
-pub fn writeServerUpgrade(w: &mut dyn Writer, request: &Head) -> Result<bool, WebSocketError> {
+// An empty protocol means no selection. Reject unoffered names before any I/O.
+pub fn writeServerUpgradeWithProtocol(w: &mut dyn Writer, request: &Head, protocol: str) -> Result<bool, WebSocketError> {
   key := try upgradeField(request, true);
+  supported: [1]str = { protocol };
+  n: usize = protocol.len == 0 ? 0 : 1;
+  chosen := try selectProtocol(request, supported[..n]);
+  match chosen {
+    .Some(_) => {},
+    .None => { if (n != 0) return .Err(.Unsupported); },
+  };
   proof: [28]u8 = {};
   try acceptKey(key, proof[..]);
   try write(w, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
   try write(w, proof[..]);
+  if (protocol.len != 0) {
+    try write(w, "\r\nSec-WebSocket-Protocol: ");
+    try write(w, protocol);
+  }
   try write(w, "\r\n\r\n");
   return flush(w);
 }
 
-pub fn verifyServerUpgrade(reply: &Head, key: &ClientKey) -> Result<bool, WebSocketError> {
+pub fn writeServerUpgrade(w: &mut dyn Writer, request: &Head) -> Result<bool, WebSocketError> {
+  return writeServerUpgradeWithProtocol(w, request, "");
+}
+
+/// The selected index refers to offered. None means no protocol was selected.
+pub fn verifyServerProtocol(reply: &Head, key: &ClientKey, offered: &[str]) -> Result<Option<usize>, WebSocketError> {
+  try checkProtocols(offered);
   answer := try upgradeField(reply, false);
   proof: [28]u8 = {};
   try acceptKey(key.asStr(), proof[..]);
   if (!text.eq(proof[..], answer)) return .Err(.InvalidHandshake);
+  fields := reply.headers();
+  selected := offered.len;
+  while (true) {
+    field := match fields.next() { .Some(f) => f, .None => { break; }, };
+    if (!text.eqIgnoreAsciiCase(field.name, PROTOCOL_HEADER)) continue;
+    if (selected != offered.len || !head.validHeaderName(field.value)) return .Err(.InvalidHandshake);
+    for (i: usize = 0; i < offered.len; i++) {
+      if (text.eq(offered[i], field.value)) selected = i;
+    }
+    if (selected == offered.len) return .Err(.Unsupported);
+  }
+  if (selected == offered.len) return .Ok(.None);
+  return .Ok(.Some(selected));
+}
+
+pub fn verifyServerUpgrade(reply: &Head, key: &ClientKey) -> Result<bool, WebSocketError> {
+  none: [1]str = {};
+  try verifyServerProtocol(reply, key, none[..0]);
   return .Ok(true);
 }
 
@@ -391,4 +588,75 @@ test "WebSocket RFC6455 upgrade proof and preservation of the first frame" {
   first := expectOk(readFrame(&mut src, Role.Client, payload[..]));
   expectEqual(first.opcode, Opcode.Ping);
   expectEqual(first.len, (usize)1);
+}
+
+test "WebSocket control events interrupt a fragmented UTF-8 message without consuming its bytes" {
+  src: FrameInput = { "\x01\x01\xe2\x89\x01p\x00\x00\x80\x02\x82\xac\x88\x00" };
+  buf: [3]u8 = {};
+  rx := Receiver.new(Role.Client, buf[..]);
+  expectEqual(expectOk(rx.next(&mut src)).opcode, Opcode.Ping);
+  expectStrEq(rx.payload(), "p", "control");
+  expectEqual(expectOk(rx.next(&mut src)).opcode, Opcode.Text);
+  expectStrEq(rx.payload(), "€", "joined");
+  expectEqual(expectOk(rx.next(&mut src)).opcode, Opcode.Close);
+  expectEqual(expectErr(rx.next(&mut src)), WebSocketError.Closed);
+}
+
+test "WebSocket rejects invalid fragment sequences, invalid text and cumulative overflow" {
+  invalid: [5]str = { "\x80\x00", "\x01\x00\x82\x00", "\x09\x00", "\x01\x01\xe2\x80\x01\x41", "\x02\x01x\x80\x02yz" };
+  errors: [5]WebSocketError = { WebSocketError.InvalidFrame, WebSocketError.InvalidFrame, WebSocketError.InvalidFrame, WebSocketError.InvalidText, WebSocketError.BufferTooSmall };
+  for (i: usize = 0; i < 5; i++) {
+    src: FrameInput = { invalid[i] };
+    buf: [2]u8 = {};
+    rx := Receiver.new(Role.Client, buf[..]);
+    expectEqual(expectErr(rx.next(&mut src)), errors[i]);
+    expectEqual(expectErr(rx.next(&mut src)), WebSocketError.Closed);
+  }
+}
+
+test "WebSocket client masks each fragment and can follow with an empty message" {
+  wire := ByteBuf.new(testAlloc());
+  {
+    w := ByteBufWriter.new(&mut wire);
+    _ := expectOk(writeMessage(&mut w, Role.Client, Opcode.Text, "€!", 1));
+    _ := expectOk(writeMessage(&mut w, Role.Client, Opcode.Binary, "", 1));
+  }
+  expectEqual(wire.len(), (usize)34);
+  src: FrameInput = { wire.asStr() };
+  buf: [4]u8 = {};
+  rx := Receiver.new(Role.Server, buf[..]);
+  expectEqual(expectOk(rx.next(&mut src)).len, (usize)4);
+  expectStrEq(rx.payload(), "€!", "text");
+  expectEqual(expectOk(rx.next(&mut src)).len, (usize)0);
+  expectEqual(src.bytes.len, (usize)0);
+}
+
+test "WebSocket negotiates one offered protocol and rejects unoffered names before writing" {
+  offered: [2]str = { "chat", "files" };
+  local: [2]str = { "files", "chat" };
+  client := ByteBuf.new(testAlloc());
+  key: ClientKey = {};
+  {
+    out := ByteBufWriter.new(&mut client);
+    key = expectOk(writeClientUpgradeWithProtocols(&mut out, "localhost", "/", offered[..]));
+  }
+  request := expectOk(head.parseRequest(client.asStr()));
+  choice := expectOk(selectProtocol(&request, local[..]));
+  expectEqual(match choice { .Some(i) => i, .None => (usize)99, }, (usize)0);
+  server := ByteBuf.new(testAlloc());
+  {
+    out := ByteBufWriter.new(&mut server);
+    expectEqual(expectErr(writeServerUpgradeWithProtocol(&mut out, &request, "FILES")), WebSocketError.Unsupported);
+    expectOk(writeServerUpgradeWithProtocol(&mut out, &request, "files"));
+  }
+  reply := expectOk(head.parseResponse(server.asStr()));
+  expectEqual(expectErr(verifyServerUpgrade(&reply, &key)), WebSocketError.Unsupported);
+  result := expectOk(verifyServerProtocol(&reply, &key, offered[..]));
+  expectEqual(match result { .Some(i) => i, .None => (usize)99, }, (usize)1);
+  offered[1] = "chat";
+  expectEqual(expectErr(checkProtocols(offered[..])), WebSocketError.InvalidHandshake);
+  offered[1] = "token\r\nX: y";
+  expectEqual(expectErr(checkProtocols(offered[..])), WebSocketError.InvalidHandshake);
+  duplicate := expectOk(head.parseRequest("GET / HTTP/1.1\r\nHost: a\r\nSec-WebSocket-Protocol: a,b\r\nSec-WebSocket-Protocol: b\r\n\r\n"));
+  expectEqual(expectErr(selectProtocol(&duplicate, local[..])), WebSocketError.InvalidHandshake);
 }

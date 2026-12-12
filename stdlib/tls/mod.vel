@@ -1,10 +1,31 @@
-// Optional OpenSSL 3 client transport. Link with -lssl -lcrypto.
+// Optional OpenSSL 3 client and server transports. Link with -lssl -lcrypto.
 // A memory BIO pair keeps TCP timeouts and SIGPIPE handling in std.net.
 import std.net { TcpStream, NetError }
 import std.net.address { IpAddress, validDomain }
 import std.io { Reader, Writer, IoError }
-import std.testing { expectTrue, expectFalse }
+import std.testing.observe as observe
+import std.testing { expectTrue, expectFalse, expectEqual, expectOk, expectErr }
 
+extern fn SSL_CTX_load_verify_file(ctx: *void, path: *const u8) -> i32;
+extern fn SSL_CTX_set_num_tickets(ctx: *void, count: usize) -> i32;
+extern fn SSL_get0_peer_certificate(ssl: *void) -> *void;
+extern fn X509_digest(x509: *void, digest: *void, dst: *u8, len: *u32) -> i32;
+extern fn EVP_sha256() -> *void;
+extern fn TLS_server_method() -> *void;
+extern fn SSL_CTX_set_options(ctx: *void, opts: u64) -> u64;
+extern fn SSL_CTX_use_certificate_chain_file(ctx: *void, path: *const u8) -> i32;
+extern fn SSL_CTX_use_PrivateKey_file(ctx: *void, path: *const u8, format: i32) -> i32;
+extern fn SSL_CTX_check_private_key(ctx: *void) -> i32;
+extern fn SSL_CTX_set_default_passwd_cb(ctx: *void, callback: *fn(*u8, i32, i32, *void) -> i32);
+extern fn SSL_CTX_set_alpn_select_cb(ctx: *void,
+  callback: *fn(*void, **const u8, *u8, *const u8, u32, *void) -> i32, arg: *void);
+extern fn SSL_set_ex_data(ssl: *void, index: i32, value: *void) -> i32;
+extern fn SSL_get_ex_data(ssl: *void, index: i32) -> *void;
+extern fn SSL_set_alpn_protos(ssl: *void, protocols: *const u8, len: u32) -> i32;
+extern fn SSL_get0_alpn_selected(ssl: *void, data: **const u8, len: *u32);
+extern fn SSL_select_next_proto(selected: **const u8, len: *u8,
+  server: *const u8, serverLen: u32, client: *const u8, clientLen: u32) -> i32;
+extern fn SSL_accept(ssl: *void) -> i32;
 extern fn TLS_client_method() -> *void;
 extern fn SSL_CTX_new(method: *void) -> *void;
 extern fn SSL_CTX_free(ctx: *void);
@@ -35,6 +56,7 @@ extern fn BIO_write(bio: *void, src: *const void, size: i32) -> i32;
 
 pub enum TlsError {
   InvalidHost, Configuration, UntrustedPeer, HandshakeFailed, Timeout, IoFailed, Truncated, Closed, Protocol,
+  InvalidPath, InvalidProtocol, MissingProtocol,
 }
 
 const WANT_READ: i32 = 2;
@@ -46,6 +68,155 @@ const SET_SERVER_NAME: i32 = 55;
 const NO_PARTIAL_WILDCARDS: u32 = 4;
 const NEVER_CHECK_SUBJECT: u32 = 32;
 
+const NO_RENEGOTIATION: u64 = 0x40000000ULL;
+const REQUIRE_CLIENT_CERT: i32 = 2;
+const NO_TICKET: u64 = 0x4000ULL;
+const SET_SESSION_CACHE_MODE: i32 = 44;
+const PEM_FILE: i32 = 1;
+const NEGOTIATED: i32 = 1;
+const ALPN_OK: i32 = 0;
+const ALPN_FATAL: i32 = 2;
+const ALPN_IGNORE: i32 = 3;
+
+// RFC 7301 uses nonempty opaque byte strings with a one-byte length prefix.
+// A small fixed budget bounds stack space and the size of our ClientHello.
+struct ProtocolList {
+  bytes: [1024]u8,
+  len: u32,
+}
+
+impl ProtocolList {
+  fn set(self: &mut Self, protocols: &[str]) -> Result<bool, TlsError> {
+    used: usize = 0;
+    for (i: usize = 0; i < protocols.len; i++) {
+      p := protocols[i];
+      if (p.len == 0 || p.len > 255 || p.len + 1 > 1024 - used) return .Err(.InvalidProtocol);
+      self.bytes[used] = (u8)p.len;
+      used++;
+      for (j: usize = 0; j < p.len; j++) self.bytes[used + j] = p[j];
+      used += p.len;
+    }
+    self.len = (u32)used;
+    return .Ok(true);
+  }
+
+  fn choose(self: &Self, selected: **const u8, len: *u8, offered: *const u8, offeredLen: u32) -> i32 {
+    if (self.len == 0) return ALPN_IGNORE;
+    if (offeredLen == 0) return ALPN_FATAL;
+    rc := unsafe { SSL_select_next_proto(selected, len, &self.bytes[0], self.len, offered, offeredLen) };
+    // Never accept the first client protocol returned on NO_OVERLAP.
+    return rc == NEGOTIATED ? ALPN_OK : ALPN_FATAL;
+  }
+}
+
+// OpenSSL reserves SSL ex_data slot 0 for application data. A server SSL
+// borrows the encoded list only during its synchronous initial handshake.
+// This never mutates the shared SSL_CTX. Renegotiation is disabled.
+fn selectProtocol(ssl: *void, selected: **const u8, len: *u8, offered: *const u8,
+                  offeredLen: u32, arg: *void) -> i32 {
+  unsafe {
+    list := (*ProtocolList)SSL_get_ex_data(ssl, 0);
+    if (list == nullptr) return ALPN_IGNORE;
+    return list->choose(selected, len, offered, offeredLen);
+  }
+}
+
+// Loading an encrypted key must fail without prompting on stdin.
+fn noPassword(buf: *u8, len: i32, writing: i32, arg: *void) -> i32 { return -1; }
+
+fn copyPath(path: str, out: &mut [u8]) -> Result<bool, TlsError> {
+  if (path.len == 0 || path.len >= out.len) return .Err(.InvalidPath);
+  for (i: usize = 0; i < path.len; i++) {
+    if (path[i] == 0) return .Err(.InvalidPath);
+    out[i] = path[i];
+  }
+  out[path.len] = 0;
+  return .Ok(true);
+}
+
+/// Leaf first, then intermediates. The private key must be unencrypted.
+pub struct PemFiles {
+  pub chainPath: str,
+  pub keyPath: str,
+}
+
+pub struct ClientOptions {
+  pub identity: Option<PemFiles>,
+  pub caFile: Option<str>,
+}
+
+impl ClientOptions {
+  pub fn defaults() -> Self {
+    opts: ClientOptions = { .identity = Option<PemFiles>.None, .caFile = Option<str>.None };
+    return opts;
+  }
+}
+
+fn loadIdentity(ctx: *void, files: PemFiles) -> Result<bool, TlsError> {
+  chain: [4096]u8 = {};
+  key: [4096]u8 = {};
+  try copyPath(files.chainPath, chain[..]);
+  try copyPath(files.keyPath, key[..]);
+  // OpenSSL reads files directly. Avoid recording private key material or paths in test caches.
+  observe.mark(observe.TAINT_HOST);
+  unsafe {
+    if (SSL_CTX_use_certificate_chain_file(ctx, &chain[0]) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, &key[0], PEM_FILE) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
+      return .Err(.Configuration);
+    }
+  }
+  return .Ok(true);
+}
+
+fn setTrust(ctx: *void, server: bool, caFile: Option<str>) -> Result<bool, TlsError> {
+  match caFile {
+    .None => {
+      if (server) return .Ok(true);
+      observe.mark(observe.TAINT_HOST);
+      if (unsafe { SSL_CTX_set_default_verify_paths(ctx) } != 1) return .Err(.Configuration);
+    },
+    .Some(path) => {
+      file: [4096]u8 = {};
+      try copyPath(path, file[..]);
+      observe.mark(observe.TAINT_HOST);
+      if (unsafe { SSL_CTX_load_verify_file(ctx, &file[0]) } != 1) return .Err(.Configuration);
+    },
+  };
+  mode := server ? (VERIFY_PEER | REQUIRE_CLIENT_CERT) : VERIFY_PEER;
+  unsafe { SSL_CTX_set_verify(ctx, mode, nullptr); }
+  return .Ok(true);
+}
+
+fn configure(ctx: *void, server: bool, identity: Option<PemFiles>, caFile: Option<str>) -> Result<bool, TlsError> {
+  unsafe {
+    SSL_CTX_set_default_passwd_cb(ctx, noPassword);
+    _ := SSL_CTX_set_options(ctx, NO_RENEGOTIATION);
+    if (SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, TLS12, nullptr) != 1) return .Err(.Configuration);
+    if (server) {
+      // Perform fresh client certificate verification on every connection.
+      _ := SSL_CTX_set_options(ctx, NO_TICKET);
+      _ := SSL_CTX_ctrl(ctx, SET_SESSION_CACHE_MODE, 0, nullptr);
+      if (SSL_CTX_set_num_tickets(ctx, 0) != 1) return .Err(.Configuration);
+      SSL_CTX_set_alpn_select_cb(ctx, selectProtocol, nullptr);
+    }
+  }
+  match identity {
+    .Some(files) => { try loadIdentity(ctx, files); },
+    .None => { if (server) return .Err(.Configuration); },
+  };
+  return setTrust(ctx, server, caFile);
+}
+
+fn newContext(server: bool, identity: Option<PemFiles>, caFile: Option<str>) -> Result<*void, TlsError> {
+  unsafe { ERR_clear_error(); }
+  method := unsafe { server ? TLS_server_method() : TLS_client_method() };
+  ctx := unsafe { SSL_CTX_new(method) };
+  if (ctx == nullptr) return .Err(.Configuration);
+  match configure(ctx, server, identity, caFile) {
+    .Err(e) => { unsafe { SSL_CTX_free(ctx); } return .Err(e); },
+    .Ok(_) => { return .Ok(ctx); },
+  };
+}
 
 fn netError(e: NetError) -> TlsError {
   return e == NetError.Timeout ? TlsError.Timeout : TlsError.IoFailed;
@@ -64,6 +235,9 @@ pub owned struct Client {
   _output: *void,
   _closed: bool,
 }
+
+/// Client and server handshakes both yield the same connected stream.
+pub typedef Client Stream;
 
 impl Drop for Client {
   fn drop(self: &mut Self) {
@@ -99,13 +273,16 @@ impl Client {
     return .Ok(true);
   }
 
-  fn handshake(self: &mut Self) -> Result<bool, TlsError> {
+  fn handshake(self: &mut Self, server: bool) -> Result<bool, TlsError> {
     while (true) {
       unsafe { ERR_clear_error(); }
-      rc := unsafe { SSL_connect(self._ssl) };
+      rc := unsafe { server ? SSL_accept(self._ssl) : SSL_connect(self._ssl) };
       code := unsafe { SSL_get_error(self._ssl, rc) };
       if (rc != 1 && code != WANT_READ) {
-        if (unsafe { SSL_get_verify_result(self._ssl) } != 0) return .Err(.UntrustedPeer);
+        // Deliver any fatal TLS alert before releasing the socket.
+        untrusted := unsafe { SSL_get_verify_result(self._ssl) } != 0;
+        _ := self.drain();
+        if (untrusted) return .Err(.UntrustedPeer);
         return .Err(.HandshakeFailed);
       }
       try self.drain();
@@ -120,23 +297,28 @@ impl Client {
   /// Takes ownership of a connected TCP stream. Host must be an ASCII DNS
   /// name or a bare IP address. Peer chain and subjectAltName are required.
   pub fn connect(socket: TcpStream, host: str) -> Result<Self, TlsError> {
+    empty: &[str] = { .ptr = nullptr, .len = 0 };
+    return Self.connectWithAlpn(socket, host, empty);
+  }
+
+  /// A nonempty list requires that the peer select one of the offered names.
+  pub fn connectWithAlpn(socket: TcpStream, host: str, protocols: &[str]) -> Result<Self, TlsError> {
+    options := ClientOptions.defaults();
+    return Self.connectWithOptions(socket, host, protocols, &options);
+  }
+
+  /// Set a dedicated CA bundle or present an identity on request. Peer
+  /// certificate verification is mandatory even with a custom trust store.
+  pub fn connectWithOptions(socket: TcpStream, host: str, protocols: &[str], options: &ClientOptions) -> Result<Self, TlsError> {
+    list: ProtocolList = {};
+    try list.set(protocols);
     ip := match IpAddress.parse(host) { .Ok(_) => true, .Err(_) => false, };
     if (!ip && !validDomain(host)) return .Err(.InvalidHost);
     name: [254]u8 = {};
     for (i: usize = 0; i < host.len; i++) name[i] = host[i];
+    ctx := try newContext(false, options.identity, options.caFile);
     ssl: *void = nullptr;
-    input: *void = nullptr;
-    output: *void = nullptr;
     unsafe {
-      ERR_clear_error();
-      ctx := SSL_CTX_new(TLS_client_method());
-      if (ctx == nullptr) return .Err(.Configuration);
-      SSL_CTX_set_verify(ctx, VERIFY_PEER, nullptr);
-      if (SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, TLS12, nullptr) != 1 ||
-          SSL_CTX_set_default_verify_paths(ctx) != 1) {
-        SSL_CTX_free(ctx);
-        return .Err(.Configuration);
-      }
       ssl = SSL_new(ctx);
       SSL_CTX_free(ctx);
       if (ssl == nullptr) return .Err(.Configuration);
@@ -151,6 +333,19 @@ impl Client {
         SSL_free(ssl);
         return .Err(.Configuration);
       }
+      // Unlike most OpenSSL setters this one returns zero on success.
+      if (list.len != 0 && SSL_set_alpn_protos(ssl, &list.bytes[0], list.len) != 0) {
+        SSL_free(ssl);
+        return .Err(.Configuration);
+      }
+    }
+    return Self.start(socket, ssl, false, list.len != 0);
+  }
+
+  fn start(socket: TcpStream, ssl: *void, server: bool, requireProtocol: bool) -> Result<Self, TlsError> {
+    input: *void = nullptr;
+    output: *void = nullptr;
+    unsafe {
       input = BIO_new(BIO_s_mem());
       output = BIO_new(BIO_s_mem());
       if (input == nullptr || output == nullptr) {
@@ -162,8 +357,37 @@ impl Client {
       SSL_set_bio(ssl, input, output);
     }
     client: Client = { socket, ssl, input, output, false };
-    try client.handshake();
+    try client.handshake(server);
+    if (requireProtocol) {
+      if (server && unsafe { SSL_set_ex_data(ssl, 0, nullptr) } != 1) return .Err(.Configuration);
+      match client.negotiatedProtocol() {
+        .None => { _ := client.shutdown(); return .Err(.MissingProtocol); },
+        .Some(_) => {},
+      };
+    }
     return .Ok(client);
+  }
+
+  /// The selected opaque protocol identifier borrows the connected stream.
+  pub fn negotiatedProtocol(self: &Self) -> Option<str> {
+    ptr: *const u8 = nullptr;
+    len: u32 = 0;
+    unsafe { SSL_get0_alpn_selected(self._ssl, &mut ptr, &mut len); }
+    if (len == 0) return .None;
+    result: str = { .ptr = ptr, .len = (usize)len };
+    return .Some(result);
+  }
+
+  /// Hash the peer's DER-encoded leaf certificate. Ok(false) means the
+  /// server did not request a client certificate. Use output only on Ok(true).
+  pub fn peerSha256(self: &Self, out: &mut [32]u8) -> Result<bool, TlsError> {
+    len: u32 = 0;
+    unsafe {
+      cert := SSL_get0_peer_certificate(self._ssl);
+      if (cert == nullptr) return .Ok(false);
+      if (X509_digest(cert, EVP_sha256(), &mut out[0], &mut len) != 1 || len != 32) return .Err(.Configuration);
+    }
+    return .Ok(true);
   }
 
   fn transfer(self: &mut Self, reading: bool, dst: *void, src: *const void, n: usize) -> Result<usize, TlsError> {
@@ -224,10 +448,95 @@ impl Writer for Client {
   }
 }
 
+/// A reusable OpenSSL context. Each accepted stream independently retains
+/// its native context, so the server may be dropped once no longer needed.
+pub owned struct Server {
+  _ctx: *void,
+}
+
+impl Drop for Server {
+  fn drop(self: &mut Self) {
+    if (self._ctx != nullptr) {
+      unsafe { SSL_CTX_free(self._ctx); }
+      self._ctx = nullptr;
+    }
+  }
+}
+
+impl Server {
+  /// Authenticate the server only.
+  pub fn fromPemFiles(chainPath: str, keyPath: str) -> Result<Self, TlsError> {
+    identity: PemFiles = { chainPath, keyPath };
+    ctx := try newContext(true, .Some(identity), .None);
+    server: Server = { ctx };
+    return .Ok(server);
+  }
+
+  /// Require and verify a client certificate against this CA file only.
+  pub fn withClientAuth(chainPath: str, keyPath: str, caFile: str) -> Result<Self, TlsError> {
+    identity: PemFiles = { chainPath, keyPath };
+    ctx := try newContext(true, .Some(identity), .Some(caFile));
+    server: Server = { ctx };
+    return .Ok(server);
+  }
+
+  pub fn accept(self: &Self, socket: TcpStream) -> Result<Stream, TlsError> {
+    empty: &[str] = { .ptr = nullptr, .len = 0 };
+    return self.acceptWithAlpn(socket, empty);
+  }
+
+  /// A nonempty list requires a negotiated protocol in server preference order.
+  pub fn acceptWithAlpn(self: &Self, socket: TcpStream, protocols: &[str]) -> Result<Stream, TlsError> {
+    list: ProtocolList = {};
+    try list.set(protocols);
+    unsafe { ERR_clear_error(); }
+    ssl := unsafe { SSL_new(self._ctx) };
+    if (ssl == nullptr) return .Err(.Configuration);
+    if (list.len != 0 && unsafe { SSL_set_ex_data(ssl, 0, (*void)&mut list) } != 1) {
+      unsafe { SSL_free(ssl); }
+      return .Err(.Configuration);
+    }
+    return Client.start(socket, ssl, true, list.len != 0);
+  }
+}
+
 test "std.tls rejects ambiguous certificate names" {
   expectTrue(validDomain("a-b.example"));
   expectFalse(validDomain("bad\0.example"));
   expectFalse(validDomain("127.1"));
   expectFalse(validDomain("a..b"));
   expectFalse(validDomain("*.example"));
+}
+
+test "std.tls ALPN requires overlap and follows opaque server preference" {
+  list: ProtocolList = {};
+  server: [2]str = { "h2", "h\x00" };
+  client: str = "\x02h\x00\x02h2";
+  selected: *const u8 = nullptr;
+  n: u8 = 0;
+  expectEqual(list.choose(&mut selected, &mut n, client.ptr, 6), ALPN_IGNORE);
+  expectOk(list.set(server[..]));
+  expectEqual(list.choose(&mut selected, &mut n, client.ptr, 6), ALPN_OK);
+  expectEqual(n, (u8)2);
+  expectEqual(unsafe { selected[1] }, (u8)'2');
+  expectEqual(list.choose(&mut selected, &mut n, client.ptr, 3), ALPN_OK);
+  expectEqual(unsafe { selected[1] }, (u8)0);
+  expectOk(list.set(server[..1]));
+  expectEqual(list.choose(&mut selected, &mut n, client.ptr, 3), ALPN_FATAL);
+}
+
+test "std.tls rejects unrepresentable protocol lists and truncated PEM paths" {
+  list: ProtocolList = {};
+  data: [256]u8 = {};
+  full: str = data[..255];
+  items: [5]str = { full, full, full, full, "x" };
+  expectOk(list.set(items[..4]));
+  expectEqual(list.len, (u32)1024);
+  expectEqual(expectErr(list.set(items[..])), TlsError.InvalidProtocol);
+  items[0] = data[..];
+  expectEqual(expectErr(list.set(items[..1])), TlsError.InvalidProtocol);
+  items[0] = "";
+  expectEqual(expectErr(list.set(items[..1])), TlsError.InvalidProtocol);
+  expectEqual(expectErr(Server.fromPemFiles("cert.pem\0old", "key.pem")), TlsError.InvalidPath);
+  expectEqual(expectErr(Server.fromPemFiles("cert.pem", "")), TlsError.InvalidPath);
 }

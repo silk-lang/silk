@@ -1,0 +1,33 @@
+# Buffered streams
+
+Use [`std.io.buffered.Duplex`](buffered.vel) to keep read-ahead and pending writes across protocol operations on the same stream. The caller provides disjoint input and output slices. A zero-length buffer passes that direction through directly. The stream and buffers remain caller-owned.
+
+```vel
+import std.io.buffered { Duplex }
+import std.io.reader
+import std.io.writer
+import std.io.error { IoError }
+import std.net { TcpStream }
+
+fn exchange(stream: &mut TcpStream, result: &mut [u8]) -> Result<bool, IoError> {
+  input: [4096]u8 = {};
+  output: [512]u8 = {};
+  io := Duplex.new(input[..], output[..]);
+  {
+    w := io.writer(stream);
+    try writer.writeAll(&mut w, "ping\n");
+    try w.flush();
+  }
+  r := io.reader(stream);
+  return reader.readExact(&mut r, result);
+}
+```
+
+- Each adapter borrows the stream and both buffers temporarily. Switch directions by ending the scope. For direct access use `io.read(stream, dst)`, `io.write(stream, src)` and `io.flush(stream)`.
+- Flush before waiting for a reply. Drop performs no I/O. Retain the same `Duplex` while `available()` reports unread bytes or `pending()` reports buffered output.
+- EOF leaves the write side usable. On a transport error the original failure is returned once and the session becomes terminal. Later operations fail with `BrokenPipe`, preventing an accidental replay of a partially written buffer.
+- `buffered.transfer(reader, writer, scratch, limit)` copies up to a byte limit using caller storage and returns the transferred count. A short count indicates EOF. Supply nonempty scratch space for a positive limit. Flush the destination explicitly.
+
+## Single-byte reads
+
+On optimized direct builds for Linux x86-64, [a compiler issue](../../tools/stdlib/README.md) makes `BufferedReader.readByte()` unreliable at EOF. Import `Reader` from `std.io.reader` and call `reader.readBytes(buf[..])` with a one-byte array. A successful count of zero means EOF. Read `buf[0]` only when the count is one.

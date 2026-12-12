@@ -1,0 +1,191 @@
+// Stateless, one-round Git protocol v2 fetch. No thin packs or external bases.
+import std.git.pkt_line as pkt { PacketKind }
+import std.git.remote as remote { Capabilities }
+import std.git.pack { Pack, PackError, Limits }
+import std.git.refs { ObjectId, ObjectFormat }
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.text
+import std.testing { testAlloc, expectEqual, expectOk, expectErr, expectStrEqual }
+
+pub enum FetchError {
+  Unsupported, InvalidId, NoWants, Malformed, ServerError, LimitExceeded, OutOfMemory,
+}
+
+fn send(buf: &mut ByteBuf, s: str) -> Result<bool, FetchError> {
+  return match pkt.appendData(buf, s) {
+    .Ok(_) => .Ok(true), .Err(_) => .Err(FetchError.OutOfMemory),
+  };
+}
+
+fn sendIds(out: &mut ByteBuf, prefix: str, ids: &[ObjectId], format: ObjectFormat) -> Result<bool, FetchError> {
+  line: [70]u8 = {};
+  for (i: usize = 0; i < prefix.len; i++) line[i] = prefix[i];
+  for (i: usize = 0; i < ids.len; i++) {
+    if (ids[i].isZero() || ids[i].asBytes().len != format.width()) return .Err(.InvalidId);
+    n := match ids[i].formatInto(line[prefix.len..]) {
+      .Ok(n) => n, .Err(_) => { return .Err(.InvalidId); },
+    };
+    line[prefix.len+n] = '\n';
+    try send(out, line[..prefix.len+n+1]);
+  }
+  return .Ok(true);
+}
+
+/// A server may omit matching payloads even when referenced by an object
+/// in the pack. BlobLimit omits blobs at least that many bytes long.
+/// TreeDepth(0) omits every tree and blob reachable from requested commits.
+pub enum Filter { All, NoBlobs, BlobLimit(u64), TreeDepth(u32) }
+
+fn number(a: AllocRef, out: &mut ByteBuf, prefix: str, value: u64) -> Result<bool, FetchError> {
+  line := match ByteBuf.withCapacity(a, prefix.len+21) {
+    .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory); },
+  };
+  _ := line.pushStr(prefix);
+  _ := line.pushU64(value);
+  _ := line.push('\n');
+  return send(out, line.asStr());
+}
+
+/// A partial fetch does not imply a thin pack. Omitted objects may be
+/// referenced in trees or commits but are never required as delta bases.
+pub fn requestWithFilter(a: AllocRef, caps: Capabilities, wants: &[ObjectId], haves: &[ObjectId],
+                         depth: u32, filter: Filter) -> Result<ByteBuf, FetchError> {
+  if (!caps.canFetch() || (depth > 0 && !caps.canShallow())) return .Err(.Unsupported);
+  if (wants.len == 0) return .Err(.NoWants);
+  if (depth > 2147483647) return .Err(.LimitExceeded);
+  out := ByteBuf.new(a);
+  try send(&mut out, "command=fetch\n");
+  if (caps.format == ObjectFormat.Sha256) try send(&mut out, "object-format=sha256\n");
+  match out.pushStr("0001") { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+  try send(&mut out, "ofs-delta\n");
+  try send(&mut out, "no-progress\n");
+  if (depth > 0) try number(a, &mut out, "deepen ", (u64)depth);
+  match filter {
+    .All => {},
+    .NoBlobs => {
+      if (!caps.canFilter()) return .Err(.Unsupported);
+      try send(&mut out, "filter blob:none\n");
+    },
+    .BlobLimit(n) => {
+      if (!caps.canFilter()) return .Err(.Unsupported);
+      try number(a, &mut out, "filter blob:limit=", n);
+    },
+    .TreeDepth(n) => {
+      if (!caps.canFilter()) return .Err(.Unsupported);
+      try number(a, &mut out, "filter tree:", (u64)n);
+    },
+  };
+  try sendIds(&mut out, "want ", wants, caps.format);
+  try sendIds(&mut out, "have ", haves, caps.format);
+  try send(&mut out, "done\n");
+  match out.pushStr("0000") { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+  return .Ok(out);
+}
+
+/// depth == 0 requests all history reachable from wants, excluding haves.
+/// A positive depth needs server shallow support. No negotiation state is retained.
+pub fn request(a: AllocRef, caps: Capabilities, wants: &[ObjectId], haves: &[ObjectId],
+               depth: u32) -> Result<ByteBuf, FetchError> {
+  return requestWithFilter(a, caps, wants, haves, depth, Filter.All);
+}
+
+pub owned struct Response {
+  _bytes: ByteBuf,
+  _shallow: Vec<ObjectId>,
+  _format: ObjectFormat,
+}
+
+impl Response {
+  /// Raw reassembled pack. Call open() to validate its contents before use.
+  pub fn packBytes(self: &Self) -> &[u8] { return self._bytes.asBytes(); }
+  pub fn shallow(self: &Self) -> &[ObjectId] { return self._shallow.asSlice(); }
+
+  pub fn open<'a>(self: &'a Self, a: AllocRef, limits: Limits, output: &mut [u8],
+                  temp: &mut [u8], delta: &mut [u8]) -> Result<Pack<'a>, PackError> {
+    return Pack.scan(a, self.packBytes(), self._format, limits, output, temp, delta);
+  }
+}
+
+fn next(input: str, pos: &mut usize) -> Result<pkt.Packet, FetchError> {
+  p := match pkt.read(input, pos) {
+    .Ok(p) => p, .Err(_) => { return .Err(.Malformed); },
+  };
+  if (p.kind == PacketKind.Data && text.startsWith(p.data, "ERR ")) return .Err(.ServerError);
+  return .Ok(p);
+}
+
+/// Decode the final reply to request(). Supply a separate outer wire limit on
+/// the transport. At most 65536 shallow boundary IDs are accepted.
+pub fn receive(a: AllocRef, caps: Capabilities, input: str, maxPackBytes: usize) -> Result<Response, FetchError> {
+  if (!caps.canFetch()) return .Err(.Unsupported);
+  response: Response = { ByteBuf.new(a), Vec<ObjectId>.new(a), caps.format };
+  pos: usize = 0;
+  section := try next(input, &mut pos);
+  if (text.eq(section.line(), "shallow-info")) {
+    if (!caps.canShallow()) return .Err(.Unsupported);
+    while (true) {
+      item := try next(input, &mut pos);
+      if (item.kind == PacketKind.Delimiter) break;
+      row := item.line();
+      if (!text.startsWith(row, "shallow ") || row.len != 8+2*caps.format.width()) return .Err(.Malformed);
+      id := match ObjectId.parse(row[8..]) {
+        .Ok(id) => id, .Err(_) => { return .Err(.Malformed); },
+      };
+      if (id.isZero()) return .Err(.Malformed);
+      if (response._shallow.len() == 65536) return .Err(.LimitExceeded);
+      match response._shallow.push(id) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); }, };
+    }
+    section = try next(input, &mut pos);
+  }
+  if (!text.eq(section.line(), "packfile")) return .Err(.Malformed);
+  while (true) {
+    p := try next(input, &mut pos);
+    if (p.kind == PacketKind.Flush) break;
+    if (p.kind != PacketKind.Data || p.data.len == 0) return .Err(.Malformed);
+    if (p.data[0] == 3) return .Err(.ServerError);
+    if (p.data[0] == 2) continue;
+    if (p.data[0] != 1) return .Err(.Malformed);
+    // pkt-line data is binary. Never trim a pack byte that happens to be LF.
+    if (p.data.len-1 > maxPackBytes-response._bytes.len()) return .Err(.LimitExceeded);
+    match response._bytes.pushBytes(p.data[1..]) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+  }
+  if (pos != input.len && !text.eq(input[pos..], "0002")) return .Err(.Malformed);
+  if (!text.startsWith(response.packBytes(), "PACK")) return .Err(.Malformed);
+  return .Ok(response);
+}
+
+test "std.git.fetch frames one v2 round, recognizes shallow boundaries and preserves binary pkt-lines" {
+  a := testAlloc();
+  caps := expectOk(remote.capabilities("000eversion 2\n000cls-refs\n0012fetch=shallow\n0000"));
+  id := expectOk(ObjectId.parse("1111111111111111111111111111111111111111"));
+  ids: [1]ObjectId = { id };
+  empty: [1]ObjectId = {};
+  full := expectOk(remote.capabilities("000eversion 2\n000cls-refs\n000afetch\n0000"));
+  expectEqual(expectErr(request(a, full, ids[..], empty[..0], 1)), FetchError.Unsupported);
+  req := expectOk(request(a, caps, ids[..], empty[..0], 1));
+  expectStrEqual(req.asStr(), "0012command=fetch\n0001000eofs-delta\n0010no-progress\n000ddeepen 1\n0032want 1111111111111111111111111111111111111111\n0009done\n0000");
+  reply: str = "0011shallow-info\n0035shallow 1111111111111111111111111111111111111111\n0001000dpackfile\n0009\x01PACK0007\x02ok0007\x01\0\n00000002";
+  response := expectOk(receive(a, caps, reply, 6));
+  expectEqual(response.shallow().len, (usize)1);
+  expectStrEqual(response.packBytes(), "PACK\0\n");
+  expectEqual(expectErr(receive(a, caps, reply, 5)), FetchError.LimitExceeded);
+  expectEqual(expectErr(receive(a, caps, "000dpackfile\n0007\x03no0000", 10)), FetchError.ServerError);
+  expectEqual(expectErr(receive(a, caps, reply[..reply.len-1], 6)), FetchError.Malformed);
+}
+
+test "std.git.fetch only sends requested filters to advertising servers" {
+  a := testAlloc();
+  all := expectOk(remote.capabilities("000eversion 2\n000cls-refs\n0019fetch=filter shallow\n0000"));
+  filtered := expectOk(remote.capabilities("000eversion 2\n000cls-refs\n0011fetch=filter\n0000"));
+  plain := expectOk(remote.capabilities("000eversion 2\n000cls-refs\n000afetch\n0000"));
+  id := expectOk(ObjectId.parse("1111111111111111111111111111111111111111"));
+  ids: [1]ObjectId = { id };
+  empty: [1]ObjectId = {};
+  expectEqual(expectErr(requestWithFilter(a, plain, ids[..], empty[..0], 0, Filter.NoBlobs)), FetchError.Unsupported);
+  expectEqual(expectErr(requestWithFilter(a, filtered, ids[..], empty[..0], 1, Filter.TreeDepth(0))), FetchError.Unsupported);
+  command := expectOk(requestWithFilter(a, all, ids[..], empty[..0], 2, Filter.BlobLimit(128)));
+  expectStrEqual(command.asStr(), "0012command=fetch\n0001000eofs-delta\n0010no-progress\n000ddeepen 2\n001afilter blob:limit=128\n0032want 1111111111111111111111111111111111111111\n0009done\n0000");
+}
