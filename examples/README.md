@@ -171,3 +171,7 @@ cd examples/testing
 ```
 
 Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm rebuilds.
+
+### 15. [`bench/main.vel`](bench/main.vel) (`std.bench`, `std.text.edit_distance`)
+
+Measure a batch of Levenshtein distances, validate the checksum and emit JSON Lines. See the [benchmark guide](../stdlib/bench/README.md) for running the example and comparing samples.

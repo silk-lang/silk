@@ -1,0 +1,260 @@
+// Single-disk ZIP, adapted from silk.compress.zip. The central directory is
+// the source of truth for streaming archives with trailing data descriptors.
+pub import std.compress.archive { ArchiveError, File }
+import std.compress.archive { isSafePath, validate }
+import std.compress { crc32, inflateRaw, deflateRaw }
+import std.encoding.endian { readU16Le as word, readU32Le as dword, readU64Le as qword, writeU16Le, writeU32Le }
+import std.text { eq }
+import std.text.utf8 { isValid }
+
+const END: u32 = 0x06054b50;
+const END64: u32 = 0x06064b50;
+const LOCATOR64: u32 = 0x07064b50;
+const CENTRAL: u32 = 0x02014b50;
+const LOCAL: u32 = 0x04034b50;
+const FULL: u64 = 0xffffffffU;
+
+pub struct Member<'a> {
+  pub name: str<'a>,
+  pub directory: bool,
+  pub executable: bool,
+  pub deflated: bool,
+  pub length: usize,
+  pub checksum: u32,
+  compressed: &'a [u8],
+}
+
+impl<'a> Member<'a> {
+  /// Only the declared length is exposed to inflation. Check both the actual
+  /// count and the CRC before allowing the caller to use the result.
+  pub fn content(self: &Self, output: &mut [u8]) -> Result<usize, ArchiveError> {
+    if (self.length > output.len) return .Err(.OutputFull);
+    if (self.deflated) {
+      n := match inflateRaw(self.compressed, output[..self.length]) {
+        .Some(size) => size, .None => { return .Err(.InvalidData); },
+      };
+      if (n != self.length) return .Err(.InvalidData);
+    } else {
+      if (self.compressed.len != self.length) return .Err(.InvalidData);
+      for (i: usize = 0; i < self.length; i++) output[i] = self.compressed[i];
+    }
+    if (crc32(output[..self.length]) != self.checksum) return .Err(.BadChecksum);
+    return .Ok(self.length);
+  }
+}
+
+pub struct Reader<'a> {
+  input: &'a [u8],
+  at: usize,
+  end: usize,
+  start: usize,
+  remaining: u64,
+  budget: u64,
+}
+
+struct Sizes {
+  plain: u64,
+  packed: u64,
+  offset: u64,
+}
+
+fn take64(bytes: &[u8], at: &mut usize) -> Result<u64, ArchiveError> {
+  if (bytes.len - *at < 8) return .Err(.Truncated);
+  value := qword(bytes, *at);
+  *at += 8;
+  return .Ok(value);
+}
+
+// ZIP64 includes only the fields whose corresponding 32-bit value is full.
+fn sizes(plain: u32, packed: u32, offset: u32, extra: &[u8]) -> Result<Sizes, ArchiveError> {
+  result: Sizes = { (u64)plain, (u64)packed, (u64)offset };
+  if (result.plain != FULL && result.packed != FULL && result.offset != FULL) return .Ok(result);
+  i: usize = 0;
+  while (extra.len - i >= 4) {
+    id := word(extra, i);
+    n := (usize)word(extra, i + 2);
+    i += 4;
+    if (n > extra.len - i) return .Err(.Truncated);
+    if (id == 1) {
+      bytes := extra[i..i+n];
+      p: usize = 0;
+      if (result.plain == FULL) result.plain = try take64(bytes, &mut p);
+      if (result.packed == FULL) result.packed = try take64(bytes, &mut p);
+      if (result.offset == FULL) result.offset = try take64(bytes, &mut p);
+      return .Ok(result);
+    }
+    i += n;
+  }
+  return .Err(.InvalidData);
+}
+
+fn descriptorMatches(bytes: &[u8], wide: bool, crc: u32, size: Sizes) -> bool {
+  if (bytes.len < 12 || dword(bytes, 0) != crc) return false;
+  if (wide) return bytes.len >= 20 && qword(bytes, 4) == size.packed && qword(bytes, 12) == size.plain;
+  return (u64)dword(bytes, 4) == size.packed && (u64)dword(bytes, 8) == size.plain;
+}
+
+fn localData<'a>(input: &'a [u8], size: Sizes, name: str, flags: u16, method: u16, crc: u32) -> Result<&'a [u8], ArchiveError> {
+  if (size.offset > input.len) return .Err(.InvalidData);
+  local := input[(usize)size.offset..];
+  if (local.len < 30) return .Err(.Truncated);
+  if (dword(local, 0) != LOCAL || word(local, 6) != flags || word(local, 8) != method) return .Err(.InvalidData);
+  nameEnd := (usize)30 + word(local, 26);
+  start := nameEnd + word(local, 28);
+  if (start > local.len || size.packed > local.len - start) return .Err(.Truncated);
+  if (!eq(local[30..nameEnd], name)) return .Err(.InvalidData);
+  end := start + (usize)size.packed;
+  packed := dword(local, 18);
+  plain := dword(local, 22);
+  if ((flags & 8) == 0) {
+    recorded := try sizes(plain, packed, 0, local[nameEnd..start]);
+    if (recorded.packed != size.packed || recorded.plain != size.plain || dword(local, 14) != crc) return .Err(.InvalidData);
+  } else {
+    after := local[end..];
+    wide := (u64)plain == FULL || (u64)packed == FULL || size.plain >= FULL || size.packed >= FULL;
+    if (!descriptorMatches(after, wide, crc, size) &&
+        !(after.len >= 4 && dword(after, 0) == 0x08074b50 && descriptorMatches(after[4..], wide, crc, size))) return .Err(.InvalidData);
+  }
+  return .Ok(local[start..end]);
+}
+
+impl<'a> Reader<'a> {
+  /// Limit is the cumulative number of declared uncompressed bytes.
+  pub fn open(input: &'a [u8], limit: u64) -> Result<Self, ArchiveError> {
+    if (input.len < 22) return .Err(.Truncated);
+    e := input.len - 22;
+    while (dword(input, e) != END || (usize)word(input, e + 20) != input.len - e - 22) {
+      if (e == 0 || input.len - e - 22 >= 65535) return .Err(.InvalidData);
+      e--;
+    }
+    if (dword(input, e + 4) != 0 || word(input, e + 8) != word(input, e + 10)) return .Err(.Unsupported);
+    count := (u64)word(input, e + 10);
+    length := (u64)dword(input, e + 12);
+    start := (u64)dword(input, e + 16);
+    if (e >= 20 && dword(input, e - 20) == LOCATOR64) {
+      if (dword(input, e - 16) != 0 || dword(input, e - 4) != 1) return .Err(.Unsupported);
+      pos := qword(input, e - 12);
+      if (e < 76 || pos > e - 76) return .Err(.Truncated);
+      wide := input[(usize)pos..e-20];
+      if (dword(wide, 0) != END64 || qword(wide, 4) != wide.len - 12) return .Err(.InvalidData);
+      if (qword(wide, 16) != 0 || qword(wide, 24) != qword(wide, 32)) return .Err(.Unsupported);
+      count = qword(wide, 32);
+      length = qword(wide, 40);
+      start = qword(wide, 48);
+      e = (usize)pos;
+    }
+    if (start > e || length != e - start || count > length / 46) return .Err(.InvalidData);
+    r: Reader<'a> = { input, (usize)start, e, (usize)start, count, limit };
+    return .Ok(r);
+  }
+
+  /// Stop after an error. Read until None to check the directory end.
+  pub fn next(self: &mut Self) -> Result<Option<Member<'a>>, ArchiveError> {
+    if (self.remaining == 0) {
+      if (self.at != self.end) return .Err(.InvalidData);
+      return .Ok(.None);
+    }
+    h := self.input[self.at..self.end];
+    if (h.len < 46) return .Err(.Truncated);
+    if (dword(h, 0) != CENTRAL) return .Err(.InvalidData);
+    flags := word(h, 8);
+    method := word(h, 10);
+    if ((flags & 0xf7f1) != 0 || (method != 0 && method != 8) || word(h, 34) != 0) return .Err(.Unsupported);
+    nameEnd := (usize)46 + word(h, 28);
+    extraEnd := nameEnd + word(h, 30);
+    next := extraEnd + word(h, 32);
+    if (next > h.len) return .Err(.Truncated);
+    name := h[46..nameEnd];
+    directory := name.len != 0 && name[name.len - 1] == '/';
+    path := directory ? name[..name.len-1] : name;
+    if (!isSafePath(path)) return .Err(.UnsafePath);
+    if ((flags & 0x0800) != 0 && !isValid(path)) return .Err(.InvalidData);
+    mode := h[5] == 3 ? (u32)word(h, 40) : 0U;
+    kind := mode & 0xf000;
+    if (kind != 0 && kind != (directory ? 0x4000 : 0x8000)) return .Err(.Unsupported);
+    size := try sizes(dword(h, 24), dword(h, 20), dword(h, 42), h[nameEnd..extraEnd]);
+    if (size.plain > self.budget || (u64)(usize)size.plain != size.plain) return .Err(.LimitExceeded);
+    if ((directory && size.plain != 0) || (method == 0 && size.plain != size.packed)) return .Err(.InvalidData);
+    crc := dword(h, 16);
+    data := try localData(self.input[..self.start], size, name, flags, method, crc);
+    result: Member<'a> = { path, directory, !directory && (mode & 73) != 0, method == 8, (usize)size.plain, crc, data };
+    self.at += next;
+    self.remaining--;
+    self.budget -= size.plain;
+    return .Ok(.Some(result));
+  }
+}
+
+/// Produce deterministic ZIP32 with UTF-8 paths, Unix mode bits, and no
+/// metadata extensions. Store a file whenever DEFLATE would make it larger.
+pub fn write(files: &[File], output: &mut [u8]) -> Result<usize, ArchiveError> {
+  if (files.len >= 65535) return .Err(.TooLarge);
+  at: usize = 0;
+  for (i: usize = 0; i < files.len; i++) {
+    file := &files[i];
+    _ := try validate(file);
+    if (!isValid(file.name)) return .Err(.InvalidData);
+    if (file.name.len >= 65535 || file.data.len >= FULL || at >= FULL) return .Err(.TooLarge);
+    n := file.name.len + (file.directory ? (usize)1 : (usize)0);
+    if (output.len - at < 30 + n) return .Err(.OutputFull);
+    start := at + 30 + n;
+    method: u16 = 0;
+    size := file.data.len;
+    if (size > 2) {
+      limit := output.len - start;
+      if (limit >= size) limit = size - 1;
+      match deflateRaw(file.data, output[start..start+limit]) {
+        .Ok(v) => { size = v; method = 8; },
+        .Err(_) => {},
+      };
+    }
+    if (size > output.len - start) return .Err(.OutputFull);
+    if (method == 0) {
+      for (j: usize = 0; j < size; j++) output[start + j] = file.data[j];
+    }
+    writeU32Le(output, at, LOCAL);
+    writeU16Le(output, at + 4, 20);
+    writeU16Le(output, at + 6, 0x0800);
+    writeU16Le(output, at + 8, method);
+    writeU16Le(output, at + 10, 0);
+    writeU16Le(output, at + 12, 33);
+    writeU32Le(output, at + 14, crc32(file.data));
+    writeU32Le(output, at + 18, (u32)size);
+    writeU32Le(output, at + 22, (u32)file.data.len);
+    writeU16Le(output, at + 26, (u16)n);
+    writeU16Le(output, at + 28, 0);
+    for (j: usize = 0; j < file.name.len; j++) output[at + 30 + j] = file.name[j];
+    if (file.directory) output[start - 1] = '/';
+    at = start + size;
+  }
+
+  // Read offsets and lengths back from the local headers, so even a large
+  // directory needs no scratch allocation proportional to its entry count.
+  start := at;
+  local: usize = 0;
+  for (i: usize = 0; i < files.len; i++) {
+    n := (usize)word(output, local + 26);
+    if (output.len - at < 46 + n) return .Err(.OutputFull);
+    writeU32Le(output, at, CENTRAL);
+    writeU16Le(output, at + 4, 0x0314);
+    for (j: usize = 0; j < 26; j++) output[at + 6 + j] = output[local + 4 + j];
+    writeU32Le(output, at + 32, 0);
+    writeU16Le(output, at + 36, 0);
+    mode: u32 = files[i].directory ? 0x41ed0010U : (files[i].executable ? 0x81ed0000U : 0x81a40000U);
+    writeU32Le(output, at + 38, mode);
+    writeU32Le(output, at + 42, (u32)local);
+    for (j: usize = 0; j < n; j++) output[at + 46 + j] = output[local + 30 + j];
+    at += 46 + n;
+    local += 30 + n + (usize)dword(output, local + 18);
+  }
+  if (at >= FULL) return .Err(.TooLarge);
+  if (output.len - at < 22) return .Err(.OutputFull);
+  writeU32Le(output, at, END);
+  writeU32Le(output, at + 4, 0);
+  writeU16Le(output, at + 8, (u16)files.len);
+  writeU16Le(output, at + 10, (u16)files.len);
+  writeU32Le(output, at + 12, (u32)(at - start));
+  writeU32Le(output, at + 16, (u32)start);
+  writeU16Le(output, at + 20, 0);
+  return .Ok(at + 22);
+}

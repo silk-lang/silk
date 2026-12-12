@@ -1,0 +1,472 @@
+// Blocking TCP and UDP atop nonblocking POSIX descriptors. A positive timeout
+// bounds one operation, zero polls, and a negative timeout waits indefinitely.
+pub import std.net.address { IpAddress, Endpoint, NetError }
+pub import std.net.native { resolve }
+import std.net.native { SockAddr, AF_INET, AF_INET6 }
+import std.io.reader { Reader }
+import std.io.writer { Writer }
+import std.io.error { IoError }
+import std.os.fs as fs
+import std.os.thread as os { PollFd }
+import std.testing.observe as observe
+import std.testing { expectOk, expectErr, expectTrue, expectEqual, expectStrEq, expectNone, expectSome }
+
+struct IoVec {
+  base: *void,
+  len: usize,
+}
+
+const STREAM: i32 = 1;
+const DGRAM: i32 = 2;
+
+static if (Target.os == TargetOs.Linux) {
+  const SOL_SOCKET: i32 = 1;
+  const SO_ERROR: i32 = 4;
+  const MSG_NOSIGNAL: i32 = 16384;
+  const MSG_TRUNC: i32 = 32;
+  const EINPROGRESS: i32 = 115;
+  const ECONNRESET: i32 = 104;
+  const SOCK_FLAGS: i32 = 524288 | 2048; // SOCK_CLOEXEC | SOCK_NONBLOCK
+  extern fn accept4(fd: i32, addr: *void, len: *u32, flags: i32) -> i32;
+  struct Message {
+    name: *void,
+    nameLen: u32,
+    iov: *IoVec,
+    vecLen: usize,
+    control: *void,
+    controlLen: usize,
+    flags: i32,
+  }
+  static assert(sizeof(Message) == 56);
+} else static if (Target.os == TargetOs.Darwin) {
+  const SOL_SOCKET: i32 = 65535;
+  const SO_ERROR: i32 = 4103;
+  const SO_NOSIGPIPE: i32 = 4130;
+  const MSG_NOSIGNAL: i32 = 0;
+  const MSG_TRUNC: i32 = 16;
+  const EINPROGRESS: i32 = 36;
+  const ECONNRESET: i32 = 54;
+  const SOCK_FLAGS: i32 = 0;
+  extern fn accept(fd: i32, addr: *void, len: *u32) -> i32;
+  struct Message {
+    name: *void,
+    nameLen: u32,
+    iov: *IoVec,
+    vecLen: i32,
+    control: *void,
+    controlLen: u32,
+    flags: i32,
+  }
+  static assert(sizeof(Message) == 48);
+}
+
+extern fn socket(domain: i32, sockType: i32, protocol: i32) -> i32;
+extern fn bind(fd: i32, addr: *const void, addrlen: u32) -> i32;
+extern fn connect(fd: i32, addr: *const void, addrlen: u32) -> i32;
+extern fn listen(fd: i32, backlog: i32) -> i32;
+extern fn getsockname(fd: i32, addr: *void, len: *u32) -> i32;
+extern fn getpeername(fd: i32, addr: *void, len: *u32) -> i32;
+extern fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32;
+extern fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32;
+extern fn shutdown(fd: i32, how: i32) -> i32;
+extern fn send(fd: i32, buf: *const void, len: usize, flags: i32) -> i64;
+extern fn recv(fd: i32, buf: *void, len: usize, flags: i32) -> i64;
+extern fn sendto(fd: i32, buf: *const void, len: usize, flags: i32, addr: *const void, addrlen: u32) -> i64;
+extern fn recvmsg(fd: i32, msg: *Message, flags: i32) -> i64;
+
+fn closeFd(fd: &mut i32) {
+  if (*fd >= 0) {
+    _ := unsafe { fs.close(*fd) };
+    *fd = -1;
+  }
+}
+
+fn configure(fd: i32) -> bool {
+  static if (Target.os == TargetOs.Darwin) {
+    one: i32 = 1;
+    if (unsafe { os.fcntl(fd, 2, 1) } != 0 || !unsafe { os.setNonBlocking(fd) }) return false;
+    if (unsafe { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (*const void)&one, 4) } != 0) return false;
+  }
+  return true;
+}
+
+fn newSocket(ep: Endpoint, kind: i32) -> Result<i32, NetError> {
+  observe.mark(observe.TAINT_IO);
+  fd := unsafe { socket((ep.ip.v6 ? AF_INET6 : AF_INET), kind | SOCK_FLAGS, 0) };
+  if (fd < 0) return .Err(.SocketFailed);
+  if (!configure(fd)) {
+    closeFd(&mut fd);
+    return .Err(.SocketFailed);
+  }
+  return .Ok(fd);
+}
+
+fn bindSocket(ep: Endpoint, kind: i32) -> Result<i32, NetError> {
+  fd := try newSocket(ep, kind);
+  addr := SockAddr.from(ep);
+  if (unsafe { bind(fd, (*const void)&addr, addr.len()) } != 0) {
+    closeFd(&mut fd);
+    return .Err(.BindFailed);
+  }
+  return .Ok(fd);
+}
+
+fn addressOf(fd: i32, peer: bool) -> Result<Endpoint, NetError> {
+  if (fd < 0) return .Err(.Closed);
+  raw: SockAddr = {};
+  len := (u32) sizeof(SockAddr);
+  rc := peer
+    ? unsafe { getpeername(fd, (*void)&mut raw, &mut len) }
+  : unsafe { getsockname(fd, (*void)&mut raw, &mut len) };
+  if (rc != 0) return .Err(.IoFailed);
+  return raw.endpoint(len);
+}
+
+fn deadline(ms: i32) -> u64 {
+  if (ms < 0) return 0;
+  return os.monotonicNowMs() + (u64)ms + 1;
+}
+
+fn waitFor(fd: i32, events: i16, until: u64) -> Result<bool, NetError> {
+  pfd: PollFd = { .fd = fd, .events = events, .revents = 0 };
+  while (true) {
+    wait: i32 = -1;
+    if (until != 0) {
+      now := os.monotonicNowMs();
+      wait = until - 1 > now ? (i32)(until - 1 - now) : 0;
+    }
+    rc := unsafe { os.poll(&mut pfd, 1, wait) };
+    if (rc == 0) return .Err(.Timeout);
+    if (rc > 0) {
+      if ((pfd.revents & os.POLLNVAL) != 0) return .Err(.Closed);
+      return .Ok(true);
+    }
+    if (unsafe { fs.errno() } != os.EINTR) return .Err(.IoFailed);
+    if (wait == 0) return .Err(.Timeout);
+  }
+}
+
+fn retry(fd: i32, err: i32, events: i16, until: u64) -> Result<bool, NetError> {
+  if (err == os.EINTR) return .Ok(true);
+  if (err == os.EAGAIN || err == os.EWOULDBLOCK) {
+    if (until != 0 && os.monotonicNowMs() >= until - 1) return .Err(.Timeout);
+    return waitFor(fd, events, until);
+  }
+  if (err == os.ETIMEDOUT) return .Err(.Timeout);
+  if (err == ECONNRESET || err == 32) return .Err(.Closed);
+  return .Err(.IoFailed);
+}
+
+fn connectSocket(fd: i32, ep: Endpoint, timeoutMs: i32) -> Result<bool, NetError> {
+  addr := SockAddr.from(ep);
+  until := deadline(timeoutMs);
+  if (unsafe { connect(fd, (*const void)&addr, addr.len()) } == 0) return .Ok(true);
+  err := unsafe { fs.errno() };
+  if (err != EINPROGRESS && err != os.EINTR) return .Err(.ConnectFailed);
+  _ := try waitFor(fd, os.POLLOUT, until);
+  code: i32 = 0;
+  len: u32 = 4;
+  if (unsafe { getsockopt(fd, SOL_SOCKET, SO_ERROR, (*void)&mut code, &mut len) } != 0 || code != 0) {
+    return .Err(.ConnectFailed);
+  }
+  return .Ok(true);
+}
+
+pub owned struct TcpStream {
+  _fd: i32,
+  _readMs: i32,
+  _writeMs: i32,
+}
+
+unsafe impl Send for TcpStream {}
+
+impl Drop for TcpStream {
+  fn drop(self: &mut Self) { self.close(); }
+}
+
+impl TcpStream {
+  pub fn connect(ep: Endpoint) -> Result<Self, NetError> {
+    return TcpStream.connectTimeoutMs(ep, -1);
+  }
+
+  pub fn connectTimeoutMs(ep: Endpoint, timeoutMs: i32) -> Result<Self, NetError> {
+    fd := try newSocket(ep, STREAM);
+    match connectSocket(fd, ep, timeoutMs) {
+      .Ok(_) => {},
+      .Err(e) => {
+        closeFd(&mut fd);
+        return .Err(e);
+      },
+    };
+    stream: TcpStream = { fd, -1, -1 };
+    return .Ok(stream);
+  }
+
+  pub fn fd(self: &Self) -> i32 { return self._fd; }
+  pub fn close(self: &mut Self) { closeFd(&mut self._fd); }
+  pub fn localAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, false); }
+  pub fn peerAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, true); }
+  pub fn setReadTimeoutMs(self: &mut Self, ms: i32) { self._readMs = ms; }
+  pub fn setWriteTimeoutMs(self: &mut Self, ms: i32) { self._writeMs = ms; }
+
+  pub fn shutdownWrite(self: &mut Self) -> Result<bool, NetError> {
+    if (self._fd < 0) return .Err(.Closed);
+    if (unsafe { shutdown(self._fd, 1) } != 0) return .Err(.IoFailed);
+    return .Ok(true);
+  }
+
+  fn readUntil(self: &mut Self, buf: []u8, until: u64) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed);
+    if (buf.len == 0) return .Ok(0);
+    while (true) {
+      n := unsafe { recv(self._fd, (*void)buf.ptr, buf.len, 0) };
+      if (n >= 0) return .Ok((usize)n);
+      _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, until);
+    }
+  }
+
+  fn writeUntil(self: &mut Self, data: &[u8], until: u64) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed);
+    if (data.len == 0) return .Ok(0);
+    while (true) {
+      n := unsafe { send(self._fd, (*const void)data.ptr, data.len, MSG_NOSIGNAL) };
+      if (n >= 0) return .Ok((usize)n);
+      _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLOUT, until);
+    }
+  }
+
+  pub fn read(self: &mut Self, buf: []u8) -> Result<usize, NetError> {
+    until := deadline(self._readMs);
+    return self.readUntil(buf, until);
+  }
+
+  pub fn write(self: &mut Self, data: &[u8]) -> Result<usize, NetError> {
+    until := deadline(self._writeMs);
+    return self.writeUntil(data, until);
+  }
+
+  pub fn readExact(self: &mut Self, buf: []u8) -> Result<bool, NetError> {
+    until := deadline(self._readMs);
+    off: usize = 0;
+    while (off < buf.len) {
+      n := try self.readUntil(buf[off..], until);
+      if (n == 0) return .Err(.Closed);
+      off = off + n;
+    }
+    return .Ok(true);
+  }
+
+  pub fn writeAll(self: &mut Self, data: &[u8]) -> Result<bool, NetError> {
+    until := deadline(self._writeMs);
+    off: usize = 0;
+    while (off < data.len) {
+      n := try self.writeUntil(data[off..], until);
+      if (n == 0) return .Err(.Closed);
+      off = off + n;
+    }
+    return .Ok(true);
+  }
+}
+
+fn ioError(err: NetError) -> IoError {
+  if (err == NetError.Timeout) return .TimedOut;
+  if (err == NetError.Closed) return .BrokenPipe;
+  return .SystemError;
+}
+
+impl Reader for TcpStream {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    return match self.read(buf) {
+      .Ok(n) => .Ok(n),
+      .Err(e) => .Err(ioError(e)),
+    };
+  }
+}
+
+impl Writer for TcpStream {
+  fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    return match self.write(data) {
+      .Ok(n) => .Ok(n),
+      .Err(e) => .Err(ioError(e)),
+    };
+  }
+
+  fn flush(self: &mut Self) -> Result<bool, IoError> {
+    if (self._fd < 0) return .Err(.InvalidFd);
+    return .Ok(true);
+  }
+}
+
+pub owned struct TcpListener {
+  _fd: i32,
+}
+
+unsafe impl Send for TcpListener {}
+
+impl Drop for TcpListener {
+  fn drop(self: &mut Self) { self.close(); }
+}
+
+impl TcpListener {
+  pub fn bind(ep: Endpoint, backlog: i32) -> Result<Self, NetError> {
+    fd := try bindSocket(ep, STREAM);
+    if (unsafe { listen(fd, backlog > 0 ? backlog : 128) } != 0) {
+      closeFd(&mut fd);
+      return .Err(.ListenFailed);
+    }
+    listener: TcpListener = { fd };
+    return .Ok(listener);
+  }
+
+  pub fn fd(self: &Self) -> i32 { return self._fd; }
+  pub fn close(self: &mut Self) { closeFd(&mut self._fd); }
+  pub fn localAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, false); }
+
+  fn acceptUntil(self: &Self, until: u64) -> Result<TcpStream, NetError> {
+    observe.mark(observe.TAINT_IO);
+    if (self._fd < 0) return .Err(.Closed);
+    while (true) {
+      fd: i32 = -1;
+      static if (Target.os == TargetOs.Linux) {
+        fd = unsafe { accept4(self._fd, nullptr, nullptr, SOCK_FLAGS) };
+      } else {
+        fd = unsafe { accept(self._fd, nullptr, nullptr) };
+      }
+      if (fd >= 0) {
+        if (!configure(fd)) {
+          closeFd(&mut fd);
+          return .Err(.AcceptFailed);
+        }
+        stream: TcpStream = { fd, -1, -1 };
+        return .Ok(stream);
+      }
+      _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, until);
+    }
+  }
+
+  pub fn accept(self: &Self) -> Result<TcpStream, NetError> {
+    return self.acceptUntil(0);
+  }
+
+  pub fn acceptTimeoutMs(self: &Self, timeoutMs: i32) -> Result<Option<TcpStream>, NetError> {
+    return match self.acceptUntil(deadline(timeoutMs)) {
+      .Ok(stream) => .Ok(.Some(stream)),
+      .Err(e) => {
+        if (e == NetError.Timeout) return .Ok(.None);
+        return .Err(e);
+      },
+    };
+  }
+}
+
+pub struct Datagram {
+  pub from: Endpoint,
+  pub len: usize,
+}
+
+pub owned struct UdpSocket {
+  _fd: i32,
+  _readMs: i32,
+  _writeMs: i32,
+}
+
+unsafe impl Send for UdpSocket {}
+
+impl Drop for UdpSocket {
+  fn drop(self: &mut Self) { self.close(); }
+}
+
+impl UdpSocket {
+  pub fn bind(ep: Endpoint) -> Result<Self, NetError> {
+    fd := try bindSocket(ep, DGRAM);
+    udp: UdpSocket = { fd, -1, -1 };
+    return .Ok(udp);
+  }
+
+  pub fn fd(self: &Self) -> i32 { return self._fd; }
+  pub fn close(self: &mut Self) { closeFd(&mut self._fd); }
+  pub fn localAddress(self: &Self) -> Result<Endpoint, NetError> { return addressOf(self._fd, false); }
+  pub fn setReadTimeoutMs(self: &mut Self, ms: i32) { self._readMs = ms; }
+  pub fn setWriteTimeoutMs(self: &mut Self, ms: i32) { self._writeMs = ms; }
+
+  pub fn sendTo(self: &mut Self, ep: Endpoint, data: &[u8]) -> Result<usize, NetError> {
+    if (self._fd < 0) return .Err(.Closed);
+    addr := SockAddr.from(ep);
+    until := deadline(self._writeMs);
+    while (true) {
+      n := unsafe {
+        sendto(self._fd, (*const void)data.ptr, data.len, MSG_NOSIGNAL, (*const void)&addr, addr.len())
+      };
+      if (n >= 0) return .Ok((usize)n);
+      _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLOUT, until);
+    }
+  }
+
+  pub fn receiveFrom(self: &mut Self, buf: []u8) -> Result<Datagram, NetError> {
+    if (self._fd < 0) return .Err(.Closed);
+    addr: SockAddr = {};
+    iov: IoVec = { (*void)buf.ptr, buf.len };
+    until := deadline(self._readMs);
+    while (true) {
+      msg: Message = {};
+      msg.name = (*void)&mut addr;
+      msg.nameLen = (u32) sizeof(SockAddr);
+      msg.iov = &mut iov;
+      msg.vecLen = 1;
+      n := unsafe { recvmsg(self._fd, &mut msg, 0) };
+      if (n >= 0) {
+        if ((msg.flags & MSG_TRUNC) != 0) return .Err(.Truncated);
+        ep := try addr.endpoint(msg.nameLen);
+        packet: Datagram = { ep, (usize)n };
+        return .Ok(packet);
+      }
+      _ := try retry(self._fd, unsafe { fs.errno() }, os.POLLIN, until);
+    }
+  }
+}
+
+test "TCP loopback, timeout, half close and idempotent close" {
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 1));
+  ep := expectOk(listener.localAddress());
+  expectTrue(ep.port != 0);
+  expectNone(expectOk(listener.acceptTimeoutMs(0)));
+  client := expectOk(TcpStream.connectTimeoutMs(ep, 2000));
+  server := expectSome(expectOk(listener.acceptTimeoutMs(2000)));
+  peer := expectOk(server.peerAddress());
+  source := expectOk(client.localAddress());
+  expectEqual(peer.port, source.port);
+  buf: [16]u8 = {};
+  server.setReadTimeoutMs(10);
+  expectEqual(expectErr(server.read(buf[..])), NetError.Timeout);
+  server.setReadTimeoutMs(2000);
+  client.setWriteTimeoutMs(2000);
+  _ := expectOk(client.writeAll("hello"));
+  _ := expectOk(client.shutdownWrite());
+  _ := expectOk(server.readExact(buf[..5]));
+  s: str = { .ptr = &buf[0], .len = 5 };
+  expectStrEq(s, "hello", "TCP data");
+  expectEqual(expectOk(server.read(buf[..])), (usize)0);
+  client.close();
+  client.close();
+  expectEqual(expectErr(client.read(buf[..])), NetError.Closed);
+}
+
+test "UDP preserves message boundaries, empty datagrams and source ports" {
+  sender := expectOk(UdpSocket.bind(Endpoint.loopback(0)));
+  receiver := expectOk(UdpSocket.bind(Endpoint.loopback(0)));
+  receiver.setReadTimeoutMs(2000);
+  ep := expectOk(receiver.localAddress());
+  src := expectOk(sender.localAddress());
+  buf: [8]u8 = {};
+  _ := expectOk(sender.sendTo(ep, "too long!"));
+  _ := expectOk(sender.sendTo(ep, ""));
+  _ := expectOk(sender.sendTo(ep, "ping"));
+  expectEqual(expectErr(receiver.receiveFrom(buf[..])), NetError.Truncated);
+  first := expectOk(receiver.receiveFrom(buf[..]));
+  expectEqual(first.len, (usize)0);
+  second := expectOk(receiver.receiveFrom(buf[..]));
+  expectEqual(second.len, (usize)4);
+  expectEqual(second.from.port, src.port);
+  s: str = { .ptr = &buf[0], .len = second.len };
+  expectStrEq(s, "ping", "UDP data");
+}

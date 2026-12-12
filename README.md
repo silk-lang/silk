@@ -9,7 +9,7 @@
 - `compiler/src/c/` — pure-C baseline compiler (`vel cc`) kept free of `vel`-specific features as an honest A/B reference
 - `compiler/src/backend/` & `compiler/src/driver/` — shared SSA IR, optimization passes, direct native backends/linkers (x86_64/ELF, AArch64/Mach-O, WebAssembly), and LLVM bitcode backend
 - `lsp/` — pure-Vel LSP 3.17 server (`vel-lsp`, launched via `vel lsp`) supporting both `.vel` and `.c`/`.h` workspaces
-- `stdlib/` — `std.*` standard library (`mem` incl. `mem.ops`, `collections`, `fmt`, `log`, `json`, `text` incl. `text.{scan,unicode}`, `time`, `path`, `fs`, `env`, `hash`, `crypto.sha2`, `encoding.endian`, `num.{mod,wide_int,decimal}`, `proc` with piped child I/O, `os.{dl,toolchain}`, `net.unix`, `cli`, `schema` incl. `schema.{json,toml}`, `machine`, `sync`, `thread`, `runtime` incl. unified `runtime.{forEachPar,mapPar}`, `io` incl. `io.{writer,reader}`, `panic`, `testing`, `build`, plus `stdlib/tests.vel` for the full stdlib test suite)
+- [`stdlib/`](stdlib/README.md) — standard library guide, API conventions, platform limits and test commands
 - `examples/` — runnable examples, including bidirectional C interop ([`examples/c_interop/`](examples/c_interop/main.vel)) (see [examples/README.md](examples/README.md))
 - `docs/invariants.md` — normative language, visibility, and incrementality invariants
 
@@ -98,8 +98,8 @@ Assertions (`expectEq`/`expectEqual`, `expectDeepEq`, `expectStrEq`, soft `check
 # Test a file (and all reachable imported modules) directly
 vel test examples/testing/main.vel -v
 
-# Run the entire `std.*` standard library unit test suite
-vel test --include-stdlib-tests --root stdlib stdlib/tests.vel
+# Run the core standard library tests. See stdlib/README.md for the optional OpenSSL suite.
+vel test --stdlib "$PWD/stdlib" --include-stdlib-tests --root "$PWD/stdlib" stdlib/tests.vel
 
 # Filtering, output formats, timeout, leak checking, and cache control
 vel test examples/testing/main.vel --filter loadConfig --format json
