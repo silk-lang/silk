@@ -1,5 +1,5 @@
-// RFC 6455 whole-message frames and upgrade helpers. Each read consumes exactly
-// one frame. Close the transport after any frame error, including short reads.
+// RFC 6455 single and fragmented messages and upgrade helpers. Reads stop at a complete frame
+// or message boundary. Close the transport after any frame error, including short reads.
 import std.io.reader as reader { Reader }
 import std.io.writer as writer { Writer, ByteBufWriter }
 import std.io.error { IoError }
@@ -84,14 +84,22 @@ fn checkPayload(op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
   return .Ok(true);
 }
 
-// role is always the role of this endpoint, never that of the peer.
-// On success the unmasked bytes occupy dst[..frame.len].
-pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, WebSocketError> {
+struct Header {
+  opcode: Opcode,
+  continuation: bool,
+  final: bool,
+  masked: bool,
+  len: u64,
+}
+
+fn readHeader(r: &mut dyn Reader, role: Role) -> Result<Header, WebSocketError> {
   h: [8]u8 = {};
   try read(r, h[..2]);
   if ((h[0] & 112) != 0) return .Err(.InvalidFrame);
-  if ((h[0] & 128) == 0) return .Err(.Unsupported);
+  final := (h[0] & 128) != 0;
+  continuation := (h[0] & 15) == 0;
   op: Opcode = match (h[0] & 15) {
+    0 => .Binary, // The first fragment supplies the actual message opcode.
     1 => .Text,
     2 => .Binary,
     8 => .Close,
@@ -102,7 +110,7 @@ pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, Web
   masked := (h[1] & 128) != 0;
   if (masked != (role == Role.Server)) return .Err(.InvalidFrame);
   len := (u64)(h[1] & 127);
-  if ((u8)op >= 8 && len > 125) return .Err(.InvalidFrame);
+  if ((u8)op >= 8 && (!final || len > 125)) return .Err(.InvalidFrame);
   if (len == 126) {
     try read(r, h[..2]);
     len = (u64)endian.readU16Be(h[..], 0);
@@ -112,23 +120,97 @@ pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, Web
     len = endian.readU64Be(h[..], 0);
     if (len < 65536 || (len >> 63) != 0) return .Err(.InvalidFrame);
   }
-  if (len > (u64)dst.len) return .Err(.BufferTooSmall);
-  n := (usize)len;
-  if (masked) try read(r, h[..4]);
+  header: Header = { op, continuation, final, masked, len };
+  return .Ok(header);
+}
+
+fn readPayload(r: &mut dyn Reader, h: Header, dst: []u8) -> Result<usize, WebSocketError> {
+  if (h.len > (u64)dst.len) return .Err(.BufferTooSmall);
+  n := (usize)h.len;
+  mask: [4]u8 = {};
+  if (h.masked) try read(r, mask[..]);
   try read(r, dst[..n]);
-  if (masked) {
-    for (i: usize = 0; i < n; i++) dst[i] = dst[i] ^ h[i % 4];
+  if (h.masked) {
+    for (i: usize = 0; i < n; i++) dst[i] = dst[i] ^ mask[i % 4];
   }
-  try checkPayload(op, dst[..n]);
-  frame: Frame = { op, n };
+  return .Ok(n);
+}
+
+// Single-frame API. Role is always the local endpoint, never the peer.
+pub fn readFrame(r: &mut dyn Reader, role: Role, dst: []u8) -> Result<Frame, WebSocketError> {
+  h := try readHeader(r, role);
+  if (!h.final || h.continuation) return .Err(.Unsupported);
+  n := try readPayload(r, h, dst);
+  try checkPayload(h.opcode, dst[..n]);
+  frame: Frame = { h.opcode, n };
   return .Ok(frame);
 }
 
+// A control frame interrupts a message without disturbing its bytes. Access the
+// returned event via payload() before advancing. Any failure terminates reads.
+pub struct Receiver<'a> {
+  _role: Role,
+  _data: &'a mut [u8],
+  _control: [125]u8,
+  _pending: usize,
+  _kind: Opcode,
+  _fragmented: bool,
+  _closed: bool,
+  _isControl: bool,
+  _len: usize,
+}
+
+impl<'a> Receiver<'a> {
+  pub fn new(role: Role, storage: &'a mut [u8]) -> Self {
+    state: Receiver<'a> = { role, storage, {}, 0, Opcode.Binary, false, false, false, 0 };
+    return state;
+  }
+
+  pub fn payload(self: &Self) -> &[u8] {
+    if (self._isControl) return self._control[..self._len];
+    return self._data[..self._len];
+  }
+
+  pub fn next(self: &mut Self, r: &mut dyn Reader) -> Result<Frame, WebSocketError> {
+    if (self._closed) return .Err(.Closed);
+    self._len = 0;
+    self._closed = true;
+    while (true) {
+      h := try readHeader(r, self._role);
+      if ((u8)h.opcode >= 8) {
+        n := try readPayload(r, h, self._control[..]);
+        try checkPayload(h.opcode, self._control[..n]);
+        self._isControl = true;
+        self._len = n;
+        self._closed = h.opcode == Opcode.Close;
+        event: Frame = { h.opcode, n };
+        return .Ok(event);
+      }
+      if (h.continuation != self._fragmented) return .Err(.InvalidFrame);
+      if (!h.continuation) self._kind = h.opcode;
+      added := try readPayload(r, h, self._data[self._pending..]);
+      self._pending += added;
+      self._fragmented = !h.final;
+      if (h.final) {
+        // A valid UTF-8 sequence may span any number of fragment boundaries.
+        try checkPayload(self._kind, self._data[..self._pending]);
+        self._len = self._pending;
+        self._pending = 0;
+        self._isControl = false;
+        self._closed = false;
+        event: Frame = { self._kind, self._len };
+        return .Ok(event);
+      }
+    }
+    return .Err(.Closed);
+  }
+}
+
 // Clients mask every frame with a fresh OS-random key. No heap allocation.
-pub fn writeFrame(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
-  try checkPayload(op, data);
+fn writePart(w: &mut dyn Writer, role: Role, opcode: u8, final: bool, data: &[u8]) -> Result<bool, WebSocketError> {
   h: [14]u8 = {};
-  h[0] = 128 | (u8)op;
+  h[0] = opcode;
+  if (final) h[0] = h[0] | 128;
   n: usize = 2;
   if (data.len < 126) {
     h[1] = (u8)data.len;
@@ -161,6 +243,25 @@ pub fn writeFrame(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8]) -> Re
     try write(w, data);
   }
   return flush(w);
+}
+
+pub fn writeFrame(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8]) -> Result<bool, WebSocketError> {
+  try checkPayload(op, data);
+  return writePart(w, role, (u8)op, true, data);
+}
+
+/// Emit one text or binary message as frames bounded by maxPayload.
+pub fn writeMessage(w: &mut dyn Writer, role: Role, op: Opcode, data: &[u8], maxPayload: usize) -> Result<bool, WebSocketError> {
+  if (maxPayload == 0 || (op != Opcode.Binary && op != Opcode.Text)) return .Err(.InvalidFrame);
+  try checkPayload(op, data);
+  pos: usize = 0;
+  code := (u8)op;
+  while (data.len - pos > maxPayload) {
+    try writePart(w, role, code, false, data[pos..pos + maxPayload]);
+    pos += maxPayload;
+    code = 0;
+  }
+  return writePart(w, role, code, true, data[pos..]);
 }
 
 const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -391,4 +492,45 @@ test "WebSocket RFC6455 upgrade proof and preservation of the first frame" {
   first := expectOk(readFrame(&mut src, Role.Client, payload[..]));
   expectEqual(first.opcode, Opcode.Ping);
   expectEqual(first.len, (usize)1);
+}
+
+test "WebSocket control events interrupt a fragmented UTF-8 message without consuming its bytes" {
+  src: FrameInput = { "\x01\x01\xe2\x89\x01p\x00\x00\x80\x02\x82\xac\x88\x00" };
+  buf: [3]u8 = {};
+  rx := Receiver.new(Role.Client, buf[..]);
+  expectEqual(expectOk(rx.next(&mut src)).opcode, Opcode.Ping);
+  expectStrEq(rx.payload(), "p", "control");
+  expectEqual(expectOk(rx.next(&mut src)).opcode, Opcode.Text);
+  expectStrEq(rx.payload(), "€", "joined");
+  expectEqual(expectOk(rx.next(&mut src)).opcode, Opcode.Close);
+  expectEqual(expectErr(rx.next(&mut src)), WebSocketError.Closed);
+}
+
+test "WebSocket rejects invalid fragment sequences, invalid text and cumulative overflow" {
+  invalid: [5]str = { "\x80\x00", "\x01\x00\x82\x00", "\x09\x00", "\x01\x01\xe2\x80\x01\x41", "\x02\x01x\x80\x02yz" };
+  errors: [5]WebSocketError = { WebSocketError.InvalidFrame, WebSocketError.InvalidFrame, WebSocketError.InvalidFrame, WebSocketError.InvalidText, WebSocketError.BufferTooSmall };
+  for (i: usize = 0; i < 5; i++) {
+    src: FrameInput = { invalid[i] };
+    buf: [2]u8 = {};
+    rx := Receiver.new(Role.Client, buf[..]);
+    expectEqual(expectErr(rx.next(&mut src)), errors[i]);
+    expectEqual(expectErr(rx.next(&mut src)), WebSocketError.Closed);
+  }
+}
+
+test "WebSocket client masks each fragment and can follow with an empty message" {
+  wire := ByteBuf.new(testAlloc());
+  {
+    w := ByteBufWriter.new(&mut wire);
+    _ := expectOk(writeMessage(&mut w, Role.Client, Opcode.Text, "€!", 1));
+    _ := expectOk(writeMessage(&mut w, Role.Client, Opcode.Binary, "", 1));
+  }
+  expectEqual(wire.len(), (usize)34);
+  src: FrameInput = { wire.asStr() };
+  buf: [4]u8 = {};
+  rx := Receiver.new(Role.Server, buf[..]);
+  expectEqual(expectOk(rx.next(&mut src)).len, (usize)4);
+  expectStrEq(rx.payload(), "€!", "text");
+  expectEqual(expectOk(rx.next(&mut src)).len, (usize)0);
+  expectEqual(src.bytes.len, (usize)0);
 }
