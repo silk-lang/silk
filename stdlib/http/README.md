@@ -2,6 +2,8 @@
 
 Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.vel) module uses the [TLS client](../tls/mod.vel) and requires OpenSSL 3 with `-lssl -lcrypto`.
 
+For a single GET over a fresh connection with flow control and response trailers, see [HTTP/2 and HPACK](HTTP2.md).
+
 ## Client
 
 ```vel
@@ -17,8 +19,27 @@ fn checkStatus(a: AllocRef, address: str) -> Result<u16, HttpError> {
 
 - `http.get(a, address)` accepts plaintext HTTP URLs. Use `https.get` for HTTPS. The clients reject embedded user information and escaped host names. They preserve query escapes and omit fragments. Supply ASCII domain names, numeric IPv4 or bracketed IPv6.
 - `http.request(a, method, address, contentType, body, options)` takes `http.Options.defaults()` or explicit limits. The defaults are 16 MiB decoded transfer body and 10 seconds per connection attempt or socket I/O call. System DNS lookup is blocking. Set an application deadline separately when needed.
-- The client returns the final response, including redirects and error statuses. It tries up to 16 resolved addresses in order and opens one connection per request. There is no automatic retry after connection, redirect handling, proxy, cookie jar, content decompression, connection pooling or HTTP/2.
+- The client returns the final response, including redirects and error statuses. It tries up to 16 resolved addresses in order and opens one connection per request. The client leaves retry, proxy selection, cookies and content decompression to the application. Use [international URL conversion](../url/) before making a request with a Unicode domain.
 - A `Message` owns its head and body. `body()` returns borrowed bytes. `head()` returns a borrowed parsed view. Keep the message alive while using either. Use `header(name)` for the first case-insensitive match or `headers().next()` on an iterator for every field in wire order.
+
+## Reuse HTTP/1.1 connections
+
+```vel
+import std.http
+import std.http.pool
+import std.mem.allocator { AllocRef }
+
+fn fetch(a: AllocRef, address: str) -> Result<http.Message, http.HttpError> {
+  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults());
+  return client.getFollowing(address, 3);
+}
+```
+
+Use `https.pool(a, options, limits)` for verified HTTPS. Keep the client alive across calls. Each pool uses one scheme and one trust policy. Requests are synchronous. The default limits retain up to eight idle streams for 30 seconds each, keyed by case-insensitive host name and effective port. Set either limit to zero to disable caching. Expiry runs before acquisition or on `prune()`. Call `clear()` to close idle streams immediately.
+
+- `client.get(address)` and `client.request(method, address, fields, body)` return redirects to the caller. `getFollowing(address, maxRedirects)` follows 301, 302, 303, 307 and 308 for same-origin GETs only. A change of scheme, host or effective port returns `Unsupported`. The client rejects embedded credentials, duplicate Location fields and empty Location values. A missing Location ends the chain. The limit counts redirects after the initial request.
+- The pool discards streams on failure, explicit closure, unfamiliar connection options, HTTP/1.0, EOF framing or unexpected read-ahead. If an idle peer has gone away, the call can fail. The pool never retries a transmitted request. Decide whether a retry is safe for the operation.
+- Set bounds on body sizes, network timeouts and allowed destinations before accepting external URLs. A same-origin policy alone does not make an arbitrary initial address safe.
 
 ## Serve a connection
 
@@ -37,17 +58,21 @@ fn reply(a: AllocRef, stream: &mut TcpStream) -> Result<bool, HttpError> {
 }
 ```
 
-- Accept connections with `TcpListener`. Process one exchange, then close the connection on both success and error. The readers can discard read-ahead. For a HEAD response, supply the normal representation and set the final argument to true to send only headers.
+- Accept connections with `TcpListener`. Process one exchange, then close the connection on both success and error. The one-shot readers can discard read-ahead. For a HEAD response, supply the normal representation and set the final argument to true to send only headers.
 - `writeRequestWithHeaders` and `writeResponseWithHeaders` accept a borrowed slice of `Header` in place of the content type. These functions validate header names and values before writing. The writer reserves framing, host and connection headers. The cumulative application field budget is 12,000 bytes.
 - `parseRequest` and `parseResponse` parse a borrowed head from an input slice without consuming the body. `Head.bytes` is the payload offset. `Incomplete` means more data may be needed. The parser accepts HTTP/1.0 and HTTP/1.1 origin-form requests. Duplicate lengths, conflicting transfer framing, obsolete line folding and invalid host fields are rejected.
 - `readRequest` and `readResponse` bound the decoded body and each head (32 KiB). They handle Content-Length, chunked framing and close-delimited responses. The reader accepts up to eight interim responses. It skips chunk extensions and validates then discards trailers. The limits are 4 KiB per chunk-size line, 1 MiB for all chunk-size lines and 32 KiB of trailers. Expect requests, tunnel establishment and switching protocols require separate handling.
 
+For persistent HTTP/1.1 use one `std.http.message.RequestReader.new()` per connection. Read each request with `reader.next(a, stream, maxBody)` to preserve pipelined input. Reply in order with `message.sendResponse(stream, status, reason, fields, body, headOnly, keepAlive)`. Set `keepAlive` only if `request.allowsReuse()` and you intend to process another request. Close after any error or nonpersistent exchange. Limit requests per connection and set socket timeouts.
+
 ## WebSocket
 
-Use [std.http.websocket](websocket.vel) for RFC 6455 upgrades and unfragmented frames. Name the local role in every call.
+Use [std.http.websocket](websocket.vel) for RFC 6455 upgrades, single frames and fragmented messages. Name the local role in every call.
 
 1. The client calls `writeClientUpgrade`, retains the key, calls `readUpgrade` with `Role.Client` and checks `verifyServerUpgrade`.
 2. The server calls `readUpgrade` with `Role.Server`, checks origin, path and authorization, and calls `writeServerUpgrade`. The upgrade helper reads exactly the head. Prefer a buffered reader and continue reading from that same reader.
 3. `writeFrame` generates an OS-random mask for every client frame. `readFrame` writes into caller storage and returns the opcode and decoded length. Consume only that prefix. Handle ping, pong and close in application code. Close the transport after any frame error or failed upgrade.
 
-The helpers support text, binary, ping, pong and close frames. They reject fragmentation, extensions, negotiated subprotocols, invalid masking direction and invalid text. Application code manages the session and close handshake.
+For fragmented messages use `Receiver.new(role, storage)`. Each `receiver.next(reader)` returns one complete text or binary message or a control event. Read `receiver.payload()` before the next call. A ping or pong can interrupt a fragmented message and uses separate storage. The receiver checks text after reassembly so UTF-8 scalars can cross frames. Close and all errors terminate the receiver. Supply a maximum message size via the storage slice and set a deadline for the full exchange.
+
+Use `writeMessage(writer, role, opcode, data, maxPayload)` to split text or binary data into frames. Each client fragment gets a fresh mask. Use `writeFrame` for controls. Application code manages ping replies and the close handshake. The helpers do not negotiate extensions or subprotocols.

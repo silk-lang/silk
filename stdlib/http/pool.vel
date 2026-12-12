@@ -1,0 +1,223 @@
+// Synchronous HTTP/1.1. Keep at most one idle connection per host and port.
+// Use a separate pool per transport and trust policy. No replay on failure.
+import std.http as http { Message, Header, HttpError, Options }
+import std.http.redirect
+import std.http.message as message { RequestReader }
+import std.collections { Vec, ByteBuf }
+pub import std.net { TcpStream }
+import std.net { TcpListener, Endpoint }
+import std.time { Instant }
+import std.io { Reader, Writer, IoError }
+import std.text
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.thread
+import std.testing { testAlloc, expectOk, expectErr, expectEqual, expectStrEqual }
+
+pub owned struct Entry<T> {
+  host: ByteBuf,
+  port: u16,
+  since: Instant,
+  pub stream: T,
+}
+
+pub struct Limits {
+  pub maxIdle: usize,
+  pub idleMs: u64,
+}
+
+impl Limits {
+  pub fn defaults() -> Self {
+    limits: Self = { 8, 30000 };
+    return limits;
+  }
+}
+
+pub owned struct Pool<T> {
+  _a: AllocRef,
+  _options: Options,
+  _limits: Limits,
+  _secure: bool,
+  _connect: *fn(str, u16, i32) -> Result<T, HttpError>,
+  _entries: Vec<Entry<T>>,
+}
+
+impl<T> Pool<T> {
+  /// A secure connector must verify the peer certificate and host name.
+  pub fn new(a: AllocRef, options: Options, limits: Limits, secure: bool,
+    connect: *fn(str, u16, i32) -> Result<T, HttpError>) -> Self {
+    pool: Self = { a, options, limits, secure, connect, Vec<Entry<T>>.new(a) };
+    return pool;
+  }
+
+  pub fn idleCount(self: &Self) -> usize { return self._entries.len(); }
+  pub fn clear(self: &mut Self) { self._entries.clear(); }
+
+  pub fn prune(self: &mut Self) {
+    while (self._entries.len() > 0) {
+      idle := self._entries.asSlice()[0].since.elapsed();
+      if (idle.asMs() < self._limits.idleMs) break;
+      _ := self._entries.remove(0);
+    }
+  }
+
+  /// Remove an idle entry or dial a new one. The caller owns this entry.
+  pub fn acquire(self: &mut Self, host: str, port: u16) -> Result<Entry<T>, HttpError> {
+    self.prune();
+    for (i: usize = 0; i < self._entries.len(); i++) {
+      if (self._entries.asSlice()[i].port == port &&
+          text.eqIgnoreAsciiCase(self._entries.asSlice()[i].host.asStr(), host)) {
+        match self._entries.remove(i) {
+          .Some(entry) => { return .Ok(entry); },
+          .None => { return .Err(.IoFailed); },
+        };
+      }
+    }
+    name := match ByteBuf.fromStr(self._a, host) {
+      .Ok(buf) => buf, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    dial := self._connect;
+    stream := try dial(host, port, self._options.timeoutMs);
+    entry: Entry<T> = { name, port, Instant.now(), stream };
+    return .Ok(entry);
+  }
+
+  /// Cache only a fully framed response. A failed exchange drops its stream.
+  pub fn request(self: &mut Self, method: str, address: str, fields: &[Header], body: &[u8]) -> Result<Message, HttpError> {
+    u := try http.validateRequest(method, address, "", self._secure ? "https" : "http");
+    port: u16 = match u.port { .Some(n) => n, .None => self._secure ? 443 : 80, };
+    if (port == 0) return .Err(.InvalidUrl);
+    try message.checkHeaders(fields);
+    target := match http.originForm(self._a, &u) {
+      .Ok(buf) => buf, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    if (target.len() > 16384 || method.len > 256 || u.authority.len > 512) return .Err(.HeadTooLarge);
+    cache := self._limits.maxIdle > 0 && self._limits.idleMs > 0;
+    entry := try self.acquire(u.host, port);
+    try message.sendRequest(&mut entry.stream, method, u.authority, target.asStr(), fields, body, cache);
+    response := try http.readResponse(self._a, &mut entry.stream, self._options.maxBody, text.eq(method, "HEAD"));
+    if (!cache || !response.allowsReuse()) return .Ok(response);
+    if (self._entries.len() == self._limits.maxIdle) { _ := self._entries.remove(0); }
+    entry.since = Instant.now();
+    // Retention is best effort. Never turn a completed exchange into a retry.
+    _ := self._entries.push(entry);
+    return .Ok(response);
+  }
+
+  pub fn get(self: &mut Self, address: str) -> Result<Message, HttpError> {
+    fields: [1]Header = {};
+    return self.request("GET", address, fields[..0], "");
+  }
+
+  /// Follow up to maxRedirects same-origin GET redirects and leave ordinary
+  /// requests, custom headers and non-GET methods under caller control.
+  pub fn getFollowing(self: &mut Self, address: str, maxRedirects: usize) -> Result<Message, HttpError> {
+    current := match ByteBuf.fromStr(self._a, address) {
+      .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory); },
+    };
+    left := maxRedirects;
+    while (true) {
+      response := try self.get(current.asStr());
+      h := try response.head();
+      match try redirect.next(self._a, current.asStr(), &h) {
+        .None => { return .Ok(response); },
+        .Some(destination) => {
+          if (left == 0) return .Err(.TooManyRedirects);
+          left--;
+          current = destination;
+        },
+      };
+    }
+    return .Err(.TooManyRedirects);
+  }
+}
+
+fn connect(host: str, port: u16, timeout: i32) -> Result<TcpStream, HttpError> {
+  stream := try http.dial(host, port, timeout);
+  stream.setReadTimeoutMs(timeout);
+  stream.setWriteTimeoutMs(timeout);
+  return .Ok(stream);
+}
+
+pub fn plain(a: AllocRef, options: Options, limits: Limits) -> Pool<TcpStream> {
+  return Pool<TcpStream>.new(a, options, limits, false, connect);
+}
+
+fn twoRequests(listener: TcpListener) -> i32 {
+  sys := SystemAllocator.new();
+  stream := match listener.acceptTimeoutMs(5000) {
+    .Ok(maybe) => match maybe { .Some(s) => s, .None => { return 1; }, },
+    .Err(_) => { return 2; },
+  };
+  stream.setReadTimeoutMs(5000);
+  stream.setWriteTimeoutMs(5000);
+  reader := RequestReader.new();
+  for (i: usize = 0; i < 2; i++) {
+    req := match reader.next(sys.syncAllocRef().asAllocRef(), &mut stream, 8) {
+      .Ok(m) => m, .Err(_) => { return 3; },
+    };
+    if (!req.allowsReuse()) return 4;
+    fields: [1]Header = { { "Content-Type", "text/plain" } };
+    match message.sendResponse(&mut stream, 200, "OK", fields[..], i == 0 ? "first" : "last", false, i == 0) {
+      .Ok(_) => {}, .Err(_) => { return 5; },
+    };
+  }
+  return 0;
+}
+
+test "std.http.pool reuses a single loopback connection until the peer sends close" {
+  a := testAlloc();
+  sys := SystemAllocator.new();
+  listener := expectOk(TcpListener.bind(Endpoint.loopback(0), 1));
+  ep := expectOk(listener.localAddress());
+  address := expectOk(ByteBuf.fromStr(a, "http://127.0.0.1:"));
+  _ := expectOk(address.pushU64((u64)ep.port));
+  worker := expectOk(thread.spawnWith<TcpListener, i32>(sys.syncAllocRef(), listener, twoRequests));
+  client := plain(a, Options.defaults(), Limits.defaults());
+  first := expectOk(client.get(address.asStr()));
+  expectStrEqual(first.body(), "first");
+  expectEqual(client.idleCount(), (usize)1);
+  expectEqual(expectErr(client.get("https://localhost/")), HttpError.Unsupported);
+  last := expectOk(client.get(address.asStr()));
+  expectStrEqual(last.body(), "last");
+  expectEqual(client.idleCount(), (usize)0);
+  expectEqual(expectOk(worker.join()), 0);
+}
+
+// This peer sends one response and closes without announcing it.
+struct OneShot { sent: bool, redirecting: bool }
+impl Reader for OneShot {
+  fn readBytes(self: &mut Self, dst: []u8) -> Result<usize, IoError> {
+    if (self.sent) return .Ok(0);
+    self.sent = true;
+    msg: str = self.redirecting
+      ? "HTTP/1.1 302 Found\r\nLocation: /loop\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+      : "HTTP/1.1 204 OK\r\n\r\n";
+    if (dst.len < msg.len) return .Err(.SystemError);
+    for (i: usize = 0; i < msg.len; i++) dst[i] = msg[i];
+    return .Ok(msg.len);
+  }
+}
+impl Writer for OneShot {
+  fn writeBytes(self: &mut Self, src: &[u8]) -> Result<usize, IoError> {
+    return .Ok(src.len);
+  }
+  fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true); }
+}
+fn oneShot(host: str, port: u16, timeout: i32) -> Result<OneShot, HttpError> {
+  stream: OneShot = { false, text.eq(host, "loop") };
+  return .Ok(stream);
+}
+
+test "std.http.pool separates ports, evicts the oldest and never replays stale requests" {
+  limits: Limits = { 1, 60000 };
+  pool := Pool<OneShot>.new(testAlloc(), Options.defaults(), limits, false, oneShot);
+  expectEqual(expectErr(pool.getFollowing("http://loop/", 2)), HttpError.TooManyRedirects);
+  first := expectOk(pool.getFollowing("http://a/", 3));
+  second := expectOk(pool.get("http://a:8080/"));
+  third := expectOk(pool.get("http://a/"));
+  expectEqual(pool.idleCount(), (usize)1);
+  fields: [1]Header = {};
+  expectEqual(expectErr(pool.request("POST", "http://A:80/x", fields[..0], "update")), HttpError.Incomplete);
+  expectEqual(pool.idleCount(), (usize)0);
+}
