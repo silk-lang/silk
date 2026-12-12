@@ -1,0 +1,2889 @@
+//! Vel command-line driver. Discovers modules, checks and lowers the graph, and links the selected target.
+import backend.bitcode as bitcode_mod
+import backend.ssa_data { DataObject, LoweredFunction }
+import backend.ssa_pipeline { Level }
+import backend.x86_frame as x86_frame
+import c.disk_cache { Key128, RetentionPolicy }
+import c.driver as CDriver
+import c.llvm_codegen as CLLVM
+import c.loc as Loc
+import c.predefs as Predefs
+import c.predefs { PpFeatureFlags, PpMode }
+import c.preprocessor as PP
+import c.preprocessor { PpSession, PreprocessedUnit, SearchPaths }
+import c.standard { CStandard, LanguageMode }
+import c.target_link as TL
+import c.target_link { LinkOutcome, TargetTools }
+import driver.codegen_cache as codegen_cache
+import driver.native_link_input as NLI
+import driver.native_link_input { Linkage as NativeLinkage, NativeLinkInput }
+import lang.body_cache { BodyCacheStore }
+import lang.c_header as Header
+import lang.c_import as CImport
+import lang.compile_unit as CU
+import lang.compile_unit { CompiledUnit, CompiledTestRecord, UnitCodegenConfig }
+import lang.decl_cache as DC
+import lang.diag as Diag
+import lang.diag {
+  DiagCode,
+  PositionMap as DiagPositionMap,
+  PragmaAction,
+  PragmaDelta,
+  ResolvedDiagnostic,
+  Severity,
+  SourcePos,
+  StoredDiagnostic,
+  WarnGroup,
+  WarningPolicy,
+}
+import lang.driver_runtime as RT
+import lang.fiber_rt as FiberRt
+import lang.llvm_codegen as LLVM
+import lang.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
+import lang.module_graph as MG { ModuleGraph, ModuleImportEdge, ModuleNode, TestGraphResult }
+import lang.module_interface as MI { ModuleInterface }
+import lang.options {
+  CcAction,
+  CcBackend,
+  CcFpContract,
+  CcLto,
+  CcOptLevel,
+  CcOptions,
+  CcOptionsError,
+  IncludeDirKind,
+}
+import lang.parser { DeclSession }
+import lang.parser { VelParseConfig }
+import lang.persist_cache { PersistCache, CachedTestDecl, makeVelFragKey, makeVelIfaceKey, makeVelNoOpKey }
+import lang.project_session as ProjectSession
+import lang.token_stream as TS
+import semantic.content_hash { ContentHash }
+import semantic.ctarget { CTarget }
+import semantic.target { Id as TargetId, Target as SemTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.io as io
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.os.fs { FsError }
+import std.path as path_mod
+import std.time { Instant }
+pub import lang.options { CcOutcome }
+
+const USIZE_MAX: usize = ~(usize)0;
+
+/// Help text written by `vel --help`.
+pub fn helpText() -> str<'static> {
+  return "Usage: vel [options] <file>...\n       vel build|run|plan|test [options] [-- args...]\n       vel task [--list | <name> [args...]]\n       vel compile <request.json>\n       vel fmt [options] <path>... (format vel and C source files)\n       vel cc [options] <file>...  (baseline C compiler)\n\nCompile source files using Silk's SSA back end.\n\nOptions:\n  -c                        Compile to relocatable object file(s) without linking\n  -E                        Preprocess only\n  -P                        Inhibit linemarkers in -E output\n  -S                        Emit assembly\n  -fsyntax-only             Parse and check declarations without code generation\n  -o <file>                 Write output to <file>\n  --emit-header <file>      Emit C header declaring Vel `export` functions\n  --out-dir <dir>           Write per-unit outputs into <dir>\n  --root <dir>              Set module root directory (default: entry file's directory)\n  --stdlib <dir>            Set standard library directory for `std.*` imports\n  --cfg <flag>              Enable compile-time `Build.cfg(\"<flag>\")` condition\n  --trace                   Print chronological pipeline timings and cache hits\n  --dump=<stages>           Dump stages: graph, interface, cache, ssa, llvm, all\n  -I <dir>                  Add user include search directory\n  -isystem <dir>            Add system include search directory\n  -iquote <dir>             Add quote-only include search directory\n  -isysroot <dir>           Set system root (<dir>/usr/include)\n  -nostdinc                 Do not search standard system include directories\n  -include <file>           Force-include <file> before the translation unit\n  -D <name>[=<value>]       Define preprocessor macro\n  -U <name>                 Undefine preprocessor macro\n  --predefs <file>          Load predefined macros from <file>\n  --units <file>            Read newline-separated input units from <file>\n  -std=<standard>           Select C standard (c89, c90, c94, c99, c11, c17, c23, gnu*)\n  -O[0|1|2|3|s|z|g]         Select optimization level\n  --backend=direct|llvm     Force the direct backend or the LLVM backend\n  -flto[=thin|full], -fno-lto  Enable or disable LTO on the LLVM backend\n  --clang=<path>            Use a specific Clang executable for the LLVM backend\n  -g[0|1|2|3]               Emit debug information\n  -M, -MM, -MD, -MMD        Generate header dependency rules\n  -MF <file>, -MT/-MQ <t>   Set dependency output file and rule target\n  -f<flag>, -W<flag>, -w    Language, codegen, and warning controls\n  -x <language>             Override input language\n  --target <triple>         Select target triple (default: host)\n  --project <db.json>       Compile a session from compile_commands.json\n  --replay <script.toml>    Run an incremental edit replay script\n  --budgets <budgets.toml>  Check --replay step counters against budgets\n  --differential            Cross-check incremental cache against uncached build\n  -h, --help                Show this help\n";
+}
+
+/// Writes `vel` help text to standard output.
+pub fn writeHelp() {
+  io.writeStdout(helpText());
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) {
+    return false;
+  }
+  i: usize = 0;
+  while (i < a.len) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn endsWithBytes(s: &[u8], suffix: &[u8]) -> bool {
+  if (s.len < suffix.len) {
+    return false;
+  }
+  off := s.len - suffix.len;
+  i: usize = 0;
+  while (i < suffix.len) {
+    if (s[off + i] != suffix[i]) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn appendDecimalU32(out: &mut ByteBuf, v: u32) -> Result<bool, AllocError> {
+  return out.pushU64((u64)v);
+}
+
+fn dirName<'a>(path: &'a [u8]) -> &'a [u8] {
+  slash := USIZE_MAX;
+  i: usize = 0;
+  while (i < path.len) {
+    if (path[i] == '/') {
+      slash = i;
+    }
+    i = i + 1;
+  }
+  if (slash == USIZE_MAX) {
+    dot: &'static [u8] = ".";
+    return dot;
+  }
+  if (slash == 0) {
+    root: &'static [u8] = "/";
+    return root;
+  }
+  return path[0..slash];
+}
+
+fn baseName<'a>(path: &'a [u8]) -> &'a [u8] {
+  slash := USIZE_MAX;
+  i: usize = 0;
+  while (i < path.len) {
+    if (path[i] == '/') {
+      slash = i;
+    }
+    i = i + 1;
+  }
+  if (slash == USIZE_MAX) {
+    return path;
+  }
+  return path[(slash + 1)..path.len];
+}
+
+fn joinPath(a: AllocRef, base: &[u8], rel: &[u8]) -> Result<ByteBuf, AllocError> {
+  if (rel.len > 0 && rel[0] == '/') {
+    return ByteBuf.fromSlice(a, rel);
+  }
+  dot: &[u8] = ".";
+  if (base.len == 0 || sameBytes(base, dot)) {
+    return ByteBuf.fromSlice(a, rel);
+  }
+  out := try ByteBuf.fromSlice(a, base);
+  if (base[base.len - 1] != '/') {
+    try out.push('/');
+  }
+  try out.pushBytes(rel);
+  return .Ok(out);
+}
+
+fn resolveAgainst(a: AllocRef, workingDir: &[u8], raw: &[u8]) -> Result<ByteBuf, AllocError> {
+  dash: &[u8] = "-";
+  if (raw.len == 0 || raw[0] == '/' || sameBytes(raw, dash)) {
+    return ByteBuf.fromSlice(a, raw);
+  }
+  return joinPath(a, workingDir, raw);
+}
+
+fn resolveExeDir(a: AllocRef, workingDir: &[u8], exePath: &[u8]) -> Result<ByteBuf, AllocError> {
+  if (exePath.len == 0) {
+    return .Ok(ByteBuf.new(a));
+  }
+  absExe := try resolveAgainst(a, workingDir, exePath);
+  return ByteBuf.fromSlice(a, dirName(absExe.asBytes()));
+}
+
+fn readFileBytes(a: AllocRef, pathBytes: &[u8]) -> Result<Option<ByteBuf>, AllocError> {
+  pBuf := try ByteBuf.fromSlice(a, pathBytes);
+  return match fs.readFile(a, pBuf.asStr()) {
+    .Ok(v) => .Ok(.Some(v)),
+    .Err(fe) => {
+      if (fe == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return .Ok(.None);
+    },
+  };
+}
+
+fn writeFileBytes(a: AllocRef, pathBytes: &[u8], content: &[u8]) -> Result<bool, AllocError> {
+  pBuf := try ByteBuf.fromSlice(a, pathBytes);
+  return match fs.writeFile(a, pBuf.asStr(), content) {
+    .Ok(_) => .Ok(true),
+    .Err(fe) => {
+      if (fe == FsError.AllocFailed) {
+        return .Err(.OutOfMemory);
+      }
+      return .Ok(false);
+    },
+  };
+}
+
+fn featuresFromOptions(opts: &CcOptions) -> PpFeatureFlags {
+  fpc: u8 = match opts.fpContract {
+    CcFpContract.Off => 0,
+    CcFpContract.On => 1,
+    CcFpContract.Fast => 2,
+  };
+  flags: PpFeatureFlags = {
+    .decimalFloat = opts.decimalFloat,
+    .analyzable = opts.analyzable,
+    .noAtomics = opts.noAtomics,
+    .noThreads = opts.noThreads,
+    .noComplex = opts.noComplex,
+    .noVla = opts.noVla,
+    .fpContract = fpc,
+    .fenvAccess = opts.fenvAccess,
+  };
+  return flags;
+}
+
+fn appendMacroDirective(out: &mut ByteBuf, isDefine: bool, spec: &[u8]) -> Result<bool, AllocError> {
+  if (!isDefine) {
+    try out.pushStr("#undef ");
+    try out.pushBytes(spec);
+    try out.push('\n');
+    return .Ok(true);
+  }
+  try out.pushStr("#define ");
+  eqAt := USIZE_MAX;
+  i: usize = 0;
+  while (i < spec.len) {
+    if (spec[i] == '=') {
+      eqAt = i;
+      break;
+    }
+    i = i + 1;
+  }
+  if (eqAt == USIZE_MAX) {
+    try out.pushBytes(spec);
+    try out.pushStr(" 1\n");
+  } else {
+    try out.pushBytes(spec[0..eqAt]);
+    try out.push(' ');
+    try out.pushBytes(spec[(eqAt + 1)..spec.len]);
+    try out.push('\n');
+  }
+  return .Ok(true);
+}
+
+fn mapDiagCode(code: u16) -> DiagCode {
+  if (code == Loc.DIAG_INVALID_UTF8) { return DiagCode.InvalidUtf8; }
+  if (code == Loc.DIAG_MISSING_NEWLINE_EOF) { return DiagCode.MissingTrailingNewline; }
+  if (code == Loc.DIAG_TRAILING_SPLICE) { return DiagCode.MissingTrailingNewline; }
+  if (code == Loc.DIAG_BACKSLASH_SPACE_NEWLINE) { return DiagCode.BackslashNewlineInLineComment; }
+  if (code == Loc.DIAG_TRIGRAPH_CONVERTED) { return DiagCode.TrigraphConverted; }
+  if (code == Loc.DIAG_UNTERMINATED_COMMENT) { return DiagCode.UnterminatedComment; }
+  if (code == Loc.DIAG_UNTERMINATED_STRING) { return DiagCode.UnterminatedStringLiteral; }
+  if (code == Loc.DIAG_UNTERMINATED_CHAR) { return DiagCode.UnterminatedCharLiteral; }
+  if (code == Loc.DIAG_UNTERMINATED_HEADER) { return DiagCode.InvalidHeaderName; }
+  if (code == Loc.DIAG_ERROR_DIRECTIVE) { return DiagCode.UserError; }
+  if (code == Loc.DIAG_WARNING_DIRECTIVE) { return DiagCode.UserWarning; }
+  if (code == Loc.DIAG_MACRO_REDEFINED) { return DiagCode.MacroRedefined; }
+  if (code == Loc.DIAG_PROTECTED_MACRO) { return DiagCode.ReservedMacroName; }
+  if (code == Loc.DIAG_INVALID_PASTE) { return DiagCode.InvalidTokenPaste; }
+  if (code == Loc.DIAG_HASH_NOT_PARAM) { return DiagCode.StringizeNonParam; }
+  if (code == Loc.DIAG_HASH_HASH_AT_EDGE) { return DiagCode.PasteAtBoundary; }
+  if (code == Loc.DIAG_DUPLICATE_PARAM) { return DiagCode.DuplicateMacroParam; }
+  if (code == Loc.DIAG_MACRO_ARITY) { return DiagCode.MacroArgCount; }
+  if (code == Loc.DIAG_VA_OPT_INVALID) { return DiagCode.InvalidVaOpt; }
+  if (code == Loc.DIAG_VA_ARGS_OUTSIDE_VARIADIC) { return DiagCode.InvalidVaOpt; }
+  if (code == Loc.DIAG_IF_DIV_ZERO) { return DiagCode.PpExprDivByZero; }
+  if (code == Loc.DIAG_IF_EXPR_INVALID) { return DiagCode.InvalidPpExpr; }
+  if (code == Loc.DIAG_UNCLOSED_CONDITIONAL) { return DiagCode.UnterminatedConditional; }
+  if (code == Loc.DIAG_STRAY_CONDITIONAL) { return DiagCode.UnmatchedConditional; }
+  if (code == Loc.DIAG_INCLUDE_NOT_FOUND) { return DiagCode.IncludeNotFound; }
+  if (code == Loc.DIAG_EMBED_NOT_FOUND) { return DiagCode.EmbedNotFound; }
+  if (code == Loc.DIAG_EMBED_UNKNOWN_PARAM) { return DiagCode.InvalidEmbedParam; }
+  if (code == Loc.DIAG_EMBED_INVALID_LIMIT) { return DiagCode.InvalidEmbedParam; }
+  if (code == Loc.DIAG_LINE_INVALID) { return DiagCode.InvalidLineDirective; }
+  if (code == Loc.DIAG_PRAGMA_STDC_INVALID) { return DiagCode.InvalidStdcPragma; }
+  if (code == Loc.DIAG_UNKNOWN_PRAGMA) { return DiagCode.UnknownPragma; }
+  if (code == Loc.DIAG_EXTRA_TOKENS_DIRECTIVE) { return DiagCode.ExtraTokensAfterDirective; }
+  if (code == Loc.DIAG_MISSING_SPACE_MACRO) { return DiagCode.InvalidMacroDef; }
+  if (code == Loc.DIAG_C90_EXTENSION) { return DiagCode.PedanticWarning; }
+  if (code == Loc.DIAG_C23_EXTENSION) { return DiagCode.ElifdefExtension; }
+  if (code == Loc.DIAG_UNTERMINATED_MACRO_INVOCATION) { return DiagCode.UnterminatedMacroCall; }
+  if (code == Loc.DIAG_INVALID_UCN) { return DiagCode.InvalidUcn; }
+  if (code == Loc.DIAG_EMPTY_CHAR) { return DiagCode.EmptyCharLiteral; }
+  if (code == Loc.DIAG_INVALID_DIGIT_SEP) { return DiagCode.InvalidDigitSeparator; }
+  if (code == TS.DIAG_VEL_PREPROCESSOR_REMOVED) { return DiagCode.VelPreprocessorRemoved; }
+  return DiagCode.InvalidDirective;
+}
+
+fn mapWarnGroup(grp: u16) -> WarnGroup {
+  if (grp == Loc.GRP_NEWLINE_EOF) { return WarnGroup.NewlineEof; }
+  if (grp == Loc.GRP_TRIGRAPHS) { return WarnGroup.Trigraphs; }
+  if (grp == Loc.GRP_BACKSLASH_NEWLINE_ESCAPE) { return WarnGroup.Comment; }
+  if (grp == Loc.GRP_MACRO_REDEFINED) { return WarnGroup.MacroRedefined; }
+  if (grp == Loc.GRP_BUILTIN_MACRO_REDEFINED) { return WarnGroup.MacroRedefined; }
+  if (grp == Loc.GRP_WARNING_DIRECTIVE) { return WarnGroup.CppWarning; }
+  if (grp == Loc.GRP_UNKNOWN_PRAGMAS) { return WarnGroup.UnknownPragmas; }
+  if (grp == Loc.GRP_EXTRA_TOKENS) { return WarnGroup.ExtraTokens; }
+  if (grp == Loc.GRP_PEDANTIC) { return WarnGroup.Pedantic; }
+  if (grp == Loc.GRP_COMMENT) { return WarnGroup.Comment; }
+  if (grp == Loc.GRP_UNDEF) { return WarnGroup.Undef; }
+  if (grp == Loc.GRP_C23_EXTENSIONS) { return WarnGroup.C23Extensions; }
+  return WarnGroup.None;
+}
+
+fn mapSeverity(sev: u8) -> Severity {
+  if (sev == Loc.SEV_ERROR) { return Severity.Error; }
+  if (sev == Loc.SEV_WARNING) { return Severity.Warning; }
+  return Severity.Note;
+}
+
+/// Converts warning-option-free [`PreprocessedUnit`] diagnostics into [`Diag.StoredDiagnostic`]
+/// and replays them against the unit's [`WarningPolicy`] (§4.0).
+fn replayUnitDiagnostics(
+  a: AllocRef,
+  unit: &PreprocessedUnit,
+  policy: &WarningPolicy,
+) -> Result<Vec<ResolvedDiagnostic>, AllocError> {
+  rawDiags := unit.diagnostics.asSlice();
+  rawStrings := unit.diagStrings.asBytes();
+  stored := Vec<StoredDiagnostic>.new(a);
+  posMap := DiagPositionMap.make(a);
+  i: usize = 0;
+  while (i < rawDiags.len) {
+    d := rawDiags[i];
+    tokKey := (u32)i;
+    pathSlice := unit.positionMap.instancePath(d.chunkInstance);
+    fileId: u32 = 0;
+    if (d.chunkInstance != Loc.NO_INSTANCE) {
+      instIdx := (usize)d.chunkInstance;
+      if (instIdx < unit.positionMap.instances.len()) {
+        fileId = unit.positionMap.instances.asSlice()[instIdx].fileId;
+      }
+    }
+    pos: SourcePos = {
+      .fileId = fileId,
+      .file = try ByteBuf.fromSlice(a, pathSlice),
+      .line = d.line,
+      .col = d.col,
+      .endLine = d.line,
+      .endCol = d.col + 1,
+    };
+    try posMap.record(tokKey, pos);
+    grp := mapWarnGroup(d.warningGroup);
+    localPragmas := Vec<PragmaDelta>.new(a);
+    if (d.localPragmaOverride == Loc.PRAGMA_IGNORED) {
+      try localPragmas.push((PragmaDelta){ .action = PragmaAction.Ignored, .group = grp });
+    } else if (d.localPragmaOverride == Loc.PRAGMA_WARNING) {
+      try localPragmas.push((PragmaDelta){ .action = PragmaAction.Warning, .group = grp });
+    } else if (d.localPragmaOverride == Loc.PRAGMA_ERROR) {
+      try localPragmas.push((PragmaDelta){ .action = PragmaAction.Error, .group = grp });
+    }
+    msgStart := (usize)d.messageStart;
+    msgLen := (usize)d.messageLen;
+    detail := (msgStart + msgLen <= rawStrings.len)
+    ? try ByteBuf.fromSlice(a, rawStrings[msgStart..(msgStart + msgLen)])
+    : ByteBuf.new(a);
+    sd: StoredDiagnostic = {
+      .code = mapDiagCode(d.code),
+      .group = grp,
+      .defaultSeverity = mapSeverity(d.defaultSeverity),
+      .tokenIndex = tokKey,
+      .detail = detail,
+      .localPragmaOverrides = localPragmas,
+      .fromSystemHeaderMacro = d.inSystemHeader || d.fromSystemHeaderMacro,
+    };
+    try stored.push(sd);
+    i = i + 1;
+  }
+  emptyPragmas: &[PragmaDelta] = { .ptr = nullptr, .len = 0 };
+  return Diag.replayDiagnostics(a, stored.asSlice(), &posMap, policy, emptyPragmas, false);
+}
+fn appendHexPrefix(out: &mut ByteBuf, v: u64, digits: usize) -> Result<bool, AllocError> {
+  hex: &[u8] = "0123456789abcdef";
+  buf: [16]u8 = {};
+  i: u32 = 0;
+  while ((usize)i < digits) {
+    shift := (u64)((15 - i) * 4);
+    nib := (usize)((v >> shift)&15ULL);
+    buf[(usize)i] = hex[nib];
+    i = i + 1;
+  }
+  return out.pushBytes(buf[0..digits]);
+}
+
+fn appendHexU64(out: &mut ByteBuf, v: u64) -> Result<bool, AllocError> {
+  return appendHexPrefix(out, v, 16);
+}
+
+fn formatResolvedDiagnostics(
+  a: AllocRef,
+  out: &mut ByteBuf,
+  diags: &[ResolvedDiagnostic],
+) -> Result<bool, AllocError> {
+  hasError := false;
+  i: usize = 0;
+  while (i < diags.len) {
+    d := &diags[i];
+    sevStr: str = "note";
+    match d.severity {
+      Severity.Error => {
+        hasError = true;
+        sevStr = "error";
+      },
+      Severity.Warning => { sevStr = "warning"; },
+      Severity.Note => { sevStr = "note"; },
+    };
+    try out.pushBytes(d.file.asBytes());
+    try out.push(':');
+    if (d.endLine > 0 && d.endCol > 0) {
+      spanBytes := try d.spanText(a);
+      try out.pushBytes(spanBytes.asBytes());
+    } else {
+      _ := try appendDecimalU32(out, d.line);
+      try out.push(':');
+      _ := try appendDecimalU32(out, d.col);
+    }
+    try out.pushStr(": ");
+    try out.pushStr(sevStr);
+    try out.push('[');
+    try out.pushStr(d.code.spelling());
+    try out.pushStr("]: ");
+    try out.pushBytes(d.message.asBytes());
+    try out.push('\n');
+    i = i + 1;
+  }
+  return .Ok(hasError);
+}
+
+fn isDarwinUmbrellaLib(name: &[u8]) -> bool {
+  l0: &[u8] = "m";
+  l1: &[u8] = "pthread";
+  l2: &[u8] = "c";
+  l3: &[u8] = "dl";
+  l4: &[u8] = "System";
+  l5: &[u8] = "System.B";
+  return sameBytes(name, l0) || sameBytes(name, l1) || sameBytes(name, l2) || sameBytes(name, l3) || sameBytes(name, l4) || sameBytes(name, l5);
+}
+
+fn buildNativeLinkInputs(
+  a: AllocRef,
+  opts: &CcOptions,
+  nativeFiles: &[ByteBuf],
+  workingDir: &[u8],
+  isDarwin: bool,
+) -> Result<Vec<NativeLinkInput>, AllocError> {
+  out := Vec<NativeLinkInput>.new(a);
+  libDirs := opts.linkDirs.asSlice();
+  di: usize = 0;
+  while (di < libDirs.len) {
+    absDir := try resolveAgainst(a, workingDir, libDirs[di].asBytes());
+    try out.push(NativeLinkInput.SearchPath { .path = absDir });
+    di = di + 1;
+  }
+  dotA: &[u8] = ".a";
+  ni: usize = 0;
+  while (ni < nativeFiles.len) {
+    nf := nativeFiles[ni].asBytes();
+    p := try ByteBuf.fromSlice(a, nf);
+    if (endsWithBytes(nf, dotA)) {
+      try out.push(NativeLinkInput.StaticArchive { .path = p });
+    } else {
+      try out.push(NativeLinkInput.Object { .path = p, .memberName = ByteBuf.new(a) });
+    }
+    ni = ni + 1;
+  }
+  libs := opts.linkLibs.asSlice();
+  li: usize = 0;
+  while (li < libs.len) {
+    ln := libs[li].asBytes();
+    if (!(isDarwin && isDarwinUmbrellaLib(ln))) {
+      try out.push(NativeLinkInput.Library {
+        .name = try ByteBuf.fromSlice(a, ln),
+        .linkage = NativeLinkage.Dynamic,
+        .weak = false,
+        .needed = false,
+        .entry = try ByteBuf.fromSlice(a, ln),
+      });
+    }
+    li = li + 1;
+  }
+  lArgs := opts.linkerArgs.asSlice();
+  fwFlag: &[u8] = "-framework";
+  fi: usize = 0;
+  while (fi + 1 < lArgs.len) {
+    if (sameBytes(lArgs[fi].asBytes(), fwFlag)) {
+      fnm := lArgs[fi + 1].asBytes();
+      try out.push(NativeLinkInput.Framework {
+        .name = try ByteBuf.fromSlice(a, fnm),
+        .weak = false,
+        .needed = false,
+        .entry = try ByteBuf.fromSlice(a, fnm),
+      });
+      fi = fi + 2;
+      continue;
+    }
+    fi = fi + 1;
+  }
+  return .Ok(out);
+}
+
+// ---------------------------------------------------------------------------
+// M6 LLVM backend build: SsaLlvm fragments -> CodegenCache / Clang objects -> link (§6.3, §7 M6)
+// ---------------------------------------------------------------------------
+/// Everything `runLlvmBackend` reads from the compile command.
+struct LlvmBuild<'a> {
+  opts: &'a CcOptions,
+  target: &'a CTarget,
+  workingDir: &'a [u8],
+  exeDir: &'a [u8],
+  tools: &'a CcTools,
+  unitCfg: &'a UnitCodegenConfig,
+  inputs: &'a [ByteBuf],
+  dirtyUnits: &'a [bool],
+  nativeLinkInputs: &'a [NativeLinkInput],
+  sdkRoot: &'a [u8],
+  paths: &'a SearchPaths,
+  predefs: &'a [u8],
+  forced: &'a [ByteBuf],
+  policy: &'a WarningPolicy,
+  modeHash: ContentHash,
+  hosted: bool,
+  ppMode: PpMode,
+};
+
+fn takeFunctions(a: AllocRef, src: &mut Vec<LoweredFunction>) -> Result<Vec<LoweredFunction>, AllocError> {
+  rev := Vec<LoweredFunction>.new(a);
+  while (true) {
+    match src.pop() {
+      .Some(v) => { try rev.push(v); },
+      .None => { break; },
+    };
+  }
+  out := Vec<LoweredFunction>.new(a);
+  while (true) {
+    match rev.pop() {
+      .Some(v) => { try out.push(v); },
+      .None => { break; },
+    };
+  }
+  return .Ok(out);
+}
+
+fn takeObjects(a: AllocRef, src: &mut Vec<DataObject>) -> Result<Vec<DataObject>, AllocError> {
+  rev := Vec<DataObject>.new(a);
+  while (true) {
+    match src.pop() {
+      .Some(v) => { try rev.push(v); },
+      .None => { break; },
+    };
+  }
+  out := Vec<DataObject>.new(a);
+  while (true) {
+    match rev.pop() {
+      .Some(v) => { try out.push(v); },
+      .None => { break; },
+    };
+  }
+  return .Ok(out);
+}
+
+fn linksObjects(inputs: &[NativeLinkInput]) -> bool {
+  at: usize = 0;
+  while (at < inputs.len) {
+    inp := &inputs[at];
+    if (Type.isVariant(inp, .Object) || Type.isVariant(inp, .StaticArchive)) {
+      return true;
+    }
+    at = at + 1;
+  }
+  return false;
+}
+
+fn discoverCrossTargetTools(a: AllocRef, clangPath: &[u8]) -> Result<TargetTools, AllocError> {
+  tools := try TL.discoverTools(a);
+  if (clangPath.len > 0) {
+    tools.clang = .Some(try ByteBuf.fromSlice(a, clangPath));
+  }
+  return .Ok(tools);
+}
+
+fn addWasiDefaultIncludes(
+  a: AllocRef,
+  paths: &mut SearchPaths,
+  clangPath: &[u8],
+  workingDir: &[u8],
+) -> Result<bool, AllocError> {
+  tools := try discoverCrossTargetTools(a, clangPath);
+  rel: &[u8] = ".silk-wasi-sysroot";
+  workDirBytes := try joinPath(a, workingDir, rel);
+  optSys := try TL.discoverWasiSysroot(a, &tools, workDirBytes.asStr());
+  match optSys {
+    .Some(sysroot) => {
+      dirs := sysroot.includeDirs.asSlice();
+      i: usize = 0;
+      while (i < dirs.len) {
+        try paths.addSystemDir(dirs[i].asBytes());
+        i = i + 1;
+      }
+    },
+    .None => {},
+  };
+  return .Ok(true);
+}
+
+fn hasLinkerArg(args: &[ByteBuf], needle: &[u8]) -> bool {
+  i: usize = 0;
+  while (i < args.len) {
+    if (sameBytes(args[i].asBytes(), needle)) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn defaultObjectName<'a>(inputPath: &'a [u8]) -> &'a [u8] {
+  base := baseName(inputPath);
+  dot := USIZE_MAX;
+  i: usize = 0;
+  while (i < base.len) {
+    if (base[i] == '.') {
+      dot = i;
+    }
+    i = i + 1;
+  }
+  if (dot != USIZE_MAX && dot > 0) {
+    return base[0..dot];
+  }
+  return base;
+}
+
+fn linkCrossTargetExecutable(
+  a: AllocRef,
+  target: &CTarget,
+  clangPath: &[u8],
+  objSlice: &[ByteBuf],
+  userInputs: &[NativeLinkInput],
+  anySjlj: bool,
+  hasMain: bool,
+  hostedLink: bool,
+  cacheDir: str,
+  outPath: &[u8],
+) -> Result<Option<ByteBuf>, AllocError> {
+  tTools := try discoverCrossTargetTools(a, clangPath);
+
+  allObjs := Vec<ByteBuf>.new(a);
+  oi: usize = 0;
+  while (oi < objSlice.len) {
+    try allObjs.push(try ByteBuf.fromSlice(a, objSlice[oi].asBytes()));
+    oi = oi + 1;
+  }
+  ui: usize = 0;
+  while (ui < userInputs.len) {
+    inp := &userInputs[ui];
+    if (Type.isVariant(inp, .Object)) {
+      v := &Type.payload(inp, .Object);
+      try allObjs.push(try ByteBuf.fromSlice(a, v.path.asBytes()));
+    } else if (Type.isVariant(inp, .StaticArchive)) {
+      v := &Type.payload(inp, .StaticArchive);
+      try allObjs.push(try ByteBuf.fromSlice(a, v.path.asBytes()));
+    }
+    ui = ui + 1;
+  }
+
+  outBuf := try ByteBuf.fromSlice(a, outPath);
+  linkWorkDir := try path_mod.join(a, cacheDir, "target-link");
+  allSlice := allObjs.asSlice();
+  tid := target.id();
+
+  outcome: LinkOutcome = {
+    .ok = false,
+    .exitCode = 1,
+    .detail = ByteBuf.new(a),
+  };
+  if (tid == TargetId.X8664PcWindowsMsvc) {
+    mainEntry: &[u8] = "main";
+    outcome = try TL.linkWindowsPe(a, &tTools, allSlice, mainEntry, linkWorkDir.asStr(), outBuf.asStr());
+  } else if (tid == TargetId.Wasm32UnknownUnknown || tid == TargetId.Wasm64UnknownUnknown) {
+    isWasm64 := tid == TargetId.Wasm64UnknownUnknown;
+    mainSym: &[u8] = "main";
+    mainExports: [1]&[u8] = { mainSym };
+    noExports: &[&[u8]] = { .ptr = nullptr, .len = 0 };
+    if (hasMain) {
+      outcome = try TL.linkWasmFreestanding(a, &tTools, allSlice, mainExports[0..1], isWasm64, outBuf.asStr());
+    } else {
+      outcome = try TL.linkWasmFreestanding(a, &tTools, allSlice, noExports, isWasm64, outBuf.asStr());
+    }
+  } else if (tid == TargetId.Wasm32Wasip1 || tid == TargetId.Wasm32Wasip2) {
+    optSys := try TL.discoverWasiSysroot(a, &tTools, linkWorkDir.asStr());
+    match optSys {
+      .Some(sysroot) => {
+        outcome = try TL.linkWasmWasi(a, &tTools, &sysroot, allSlice, anySjlj, linkWorkDir.asStr(), outBuf.asStr());
+      },
+      .None => {
+        return .Ok(.Some(try ByteBuf.fromStr(a, "WASI sysroot (crt1-command.o / libc.a) not found")));
+      },
+    };
+  } else if (tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.Aarch64UnknownLinuxGnu) {
+    if (hostedLink && hasMain) {
+      outcome = try TL.linkLinuxHostedExecutable(
+        a,
+        &tTools,
+        allSlice,
+        userInputs,
+        tid,
+        linkWorkDir.asStr(),
+        outBuf.asStr()
+      );
+    } else {
+      mainEntry: &[u8] = "main";
+      emptyEntry: &[u8] = "";
+      entry: &[u8] = hasMain ? mainEntry : emptyEntry;
+      outcome = try TL.linkElfObjects(a, &tTools, allSlice, tid, entry, outBuf.asStr());
+    }
+  } else if (tid == TargetId.X8664AppleDarwin) {
+    outcome = try TL.linkDarwinExecutable(a, &tTools, allSlice, userInputs, tid, outBuf.asStr());
+  } else {
+    msg := try ByteBuf.fromStr(a, "linking executables for `");
+    try msg.pushStr(LLVM.clangTriple(target));
+    try msg.pushStr("` is not supported on this host; use -c to emit objects");
+    return .Ok(.Some(msg));
+  }
+
+  if (!outcome.ok) {
+    det := replace<ByteBuf>(&mut outcome.detail, ByteBuf.new(a));
+    return .Ok(.Some(det));
+  }
+  return .Ok(.None);
+}
+
+/// The per-unit `SLKF` fragments of `units` (consuming each unit's SSA).
+fn emitLlvmFragments(
+  a: AllocRef,
+  units: &mut [CompiledUnit],
+  names: &[ByteBuf],
+  target: &CTarget,
+  prefixed: bool,
+  mergeFiles: bool,
+  lines: bool,
+  sjlj: &mut Vec<bool>,
+) -> Result<Result<Vec<ByteBuf>, ByteBuf>, AllocError> {
+  out := Vec<ByteBuf>.new(a);
+  fileBase: u64 = 1;
+  s0: &[u8] = "setjmp";
+  s1: &[u8] = "_setjmp";
+  s2: &[u8] = "sigsetjmp";
+  s3: &[u8] = "longjmp";
+  s4: &[u8] = "_longjmp";
+  s5: &[u8] = "siglongjmp";
+  ehFeat: &[u8] = "+exception-handling";
+  mainSym: &[u8] = "main";
+  mainVoidSym: &[u8] = "__main_void";
+
+  ui: usize = 0;
+  while (ui < units.len) {
+    if (units[ui].opt.cachedBitcode.len() > 0) {
+      cached := units[ui].opt.cachedBitcode.asBytes();
+      try out.push(try ByteBuf.fromSlice(a, cached));
+      cachedSjlj := LLVM.isWasi(target) && (
+        bitcode_mod.namesFunction(cached, s0)
+        || bitcode_mod.namesFunction(cached, s1)
+        || bitcode_mod.namesFunction(cached, s2)
+        || bitcode_mod.namesFunction(cached, s3)
+        || bitcode_mod.namesFunction(cached, s4)
+        || bitcode_mod.namesFunction(cached, s5)
+      );
+      try sjlj.push(cachedSjlj);
+      ui = ui + 1;
+      continue;
+    }
+    unitLines: Option<u64> = lines ? .Some(fileBase) : .None;
+    if (mergeFiles) {
+      fileBase = fileBase + (u64)units[ui].opt.llvmFiles.len();
+    }
+    fns := try takeFunctions(a, &mut units[ui].opt.llvmFunctions);
+    objs := try takeObjects(a, &mut units[ui].opt.llvmObjects);
+    usesSjlj := LLVM.usesSetjmp(fns.asSlice());
+    if (LLVM.isWasm(target) && !LLVM.isWasi(target) && usesSjlj) {
+      return .Ok(.Err(try ByteBuf.fromStr(
+        a,
+        "setjmp/longjmp is not supported on freestanding wasm targets; target wasm32-wasip1 or wasm32-wasip2 for WASI SJLJ"
+        )));
+    }
+    enableWasiSjlj := LLVM.isWasi(target) && usesSjlj;
+    try sjlj.push(enableWasiSjlj);
+    if (LLVM.isWasi(target)) {
+      hasMain := false;
+      mainParamCount: usize = 0;
+      hasMainVoid := false;
+      fnsMut := fns.asMutSlice();
+      fi: usize = 0;
+      while (fi < fnsMut.len) {
+        if (enableWasiSjlj) {
+          _ := try fnsMut[fi].function.setFeatures(ehFeat);
+        }
+        exp := fnsMut[fi].exported.asBytes();
+        if (sameBytes(exp, mainSym)) {
+          hasMain = true;
+          mainParamCount = fnsMut[fi].function.arguments.len();
+        } else if (sameBytes(exp, mainVoidSym)) {
+          hasMainVoid = true;
+        }
+        fi = fi + 1;
+      }
+      if (hasMain && !hasMainVoid) {
+        addrBits := (usize)target.pointerLayout().size * 8;
+        shim := try TL.buildWasiMainVoidShim(a, addrBits, mainParamCount);
+        if (enableWasiSjlj) {
+          _ := try shim.setFeatures(ehFeat);
+        }
+        shimLf: LoweredFunction = {
+          .function = shim,
+          .exported = try ByteBuf.fromStr(a, "__main_void"),
+        };
+        try fns.push(shimLf);
+      }
+    }
+    emptyName: &[u8] = "";
+    name: &[u8] = (ui < names.len) ? names[ui].asBytes() : emptyName;
+    prefix := ByteBuf.new(a);
+    if (prefixed) {
+      dupName := name.len == 0;
+      if (!dupName) {
+        ni: usize = 0;
+        while (ni < names.len) {
+          if (ni != ui && sameBytes(names[ni].asBytes(), name)) {
+            dupName = true;
+            break;
+          }
+          ni = ni + 1;
+        }
+      }
+      h := ContentHash.of(name);
+      try prefix.pushStr("__u_");
+      _ := try appendHexU64(&mut prefix, h.high);
+      if (dupName) {
+        try prefix.push('_');
+        _ := try appendDecimalU32(&mut prefix, (u32)ui);
+      }
+      try prefix.push('_');
+    }
+    match LLVM.emitUnitFragmentWithSeen(a, fns, objs, units[ui].opt.seenRecords.asSlice(), target, prefix.asBytes(), name, unitLines) {
+      .Ok(value) => { try out.push(value); },
+      .Err(err) => {
+        if (Type.isVariant(&err, .Alloc)) {
+          return .Err(.OutOfMemory);
+        }
+        return .Ok(.Err(try ByteBuf.fromSlice(a, err.asBytes())));
+      },
+    };
+    ui = ui + 1;
+  }
+  return .Ok(.Ok(out));
+}
+
+fn llvmCacheDir(
+  a: AllocRef,
+  workingDir: &[u8],
+  cacheDirOpt: &Option<ByteBuf>,
+  outPath: &[u8],
+) -> Result<ByteBuf, AllocError> {
+  if (Type.isVariant(cacheDirOpt, .Some)) {
+    cd := &Type.payload(cacheDirOpt, .Some);
+    cdSlice := cd.asBytes();
+    if (cdSlice.len > 0) {
+      resolved := try resolveAgainst(a, workingDir, cdSlice);
+      sub: &[u8] = "llvm-obj";
+      return joinPath(a, resolved.asBytes(), sub);
+    }
+  }
+  devNull: &[u8] = "/dev/null";
+  dash: &[u8] = "-";
+  if (outPath.len == 0 || sameBytes(outPath, devNull) || sameBytes(outPath, dash)) {
+    sub: &[u8] = ".silk-cc-cache.units";
+    return joinPath(a, workingDir, sub);
+  }
+  outBuf := try ByteBuf.fromSlice(a, outPath);
+  return codegen_cache.directoryFor(a, outBuf.asStr());
+}
+
+fn buildLlvmNativeLinkInputs(
+  a: AllocRef,
+  objSlice: &[ByteBuf],
+  userInputs: &[NativeLinkInput],
+) -> Result<Vec<NativeLinkInput>, AllocError> {
+  linkInputs := Vec<NativeLinkInput>.new(a);
+  oi: usize = 0;
+  while (oi < objSlice.len) {
+    objPath := try ByteBuf.fromSlice(a, objSlice[oi].asBytes());
+    member := try ByteBuf.fromStr(a, "unit");
+    _ := try appendDecimalU32(&mut member, (u32)oi);
+    try member.pushStr(".o");
+    try linkInputs.push(NativeLinkInput.Object { .path = objPath, .memberName = member });
+    oi = oi + 1;
+  }
+  ui: usize = 0;
+  while (ui < userInputs.len) {
+    try linkInputs.push(try NLI.copy(a, &userInputs[ui]));
+    ui = ui + 1;
+  }
+  return .Ok(linkInputs);
+}
+
+fn runLlvmBackend<'a>(
+  a: AllocRef,
+  build: LlvmBuild<'a>,
+  units: &mut Vec<CompiledUnit>,
+  session: &mut PpSession,
+  declSession: &mut DeclSession,
+  bodyCache: &mut BodyCacheStore,
+  errIn: ByteBuf,
+) -> Result<CcOutcome, AllocError> {
+  errOut := errIn;
+  opts := build.opts;
+  target := build.target;
+  isLink := opts.action == CcAction.Link;
+  sourceCount := units.len();
+  unitNames := Vec<ByteBuf>.new(a);
+  ni: usize = 0;
+  while (ni < build.inputs.len) {
+    try unitNames.push(try ByteBuf.fromSlice(a, build.inputs[ni].asBytes()));
+    ni = ni + 1;
+  }
+
+  // Compiler-owned runtime units (`RT-2` / `RT-3` / `rt_decimal.c` / `rt_int.c`) linked on demand
+  // via a single-pass scan over cached `SLKF` bitcode fragments and uncached SSA functions.
+  needFiber := false;
+  if (isLink) {
+    r0: &[u8] = "rt_atomic.c";
+    r1: &[u8] = "rt_decimal.c";
+    r2: &[u8] = "rt_float.c";
+    r3: &[u8] = "rt_int.c";
+    rtNames: [4]&[u8] = { r0, r1, r2, r3 };
+    rtBits: [4]u8 = { 1, 2, 4, 8 };
+    demand := RT.scanUnitsRuntimeDemand(units.asSlice());
+    noForced: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+    rti: usize = 0;
+    while (rti < 4) {
+      bit := rtBits[rti];
+      needRt := (demand.neededMask & bit) != 0 && (demand.definedMask & bit) == 0;
+      if (needRt) {
+        optRt := try CU.findRuntimeSource(a, build.workingDir, rtNames[rti]);
+        if (Type.isVariant(&optRt, .None) && build.exeDir.len > 0) {
+          optRt = try CU.findRuntimeSource(a, build.exeDir, rtNames[rti]);
+        }
+        match optRt {
+          .Some(rtPath) => {
+            rtUnit := try PP.preprocessUnitWithIncludes(
+              session,
+              build.paths,
+              build.predefs,
+              noForced,
+              rtPath.asBytes()
+            );
+            rtDummyP := Vec<ResolvedDiagnostic>.new(a);
+            rtCu := try CU.compileUnitWith(
+              a,
+              &rtUnit,
+              opts.mode,
+              target,
+              build.hosted,
+              build.unitCfg,
+              build.modeHash,
+              declSession,
+              bodyCache,
+              &session.chunkPool,
+              &session.embedPool,
+              &mut session.idents,
+              build.policy,
+              &mut rtDummyP
+            );
+            if (!rtCu.hasErrors) {
+              try units.push(rtCu);
+              demand = RT.scanUnitsRuntimeDemand(units.asSlice());
+              try unitNames.push(rtPath);
+            }
+          },
+          .None => {},
+        };
+      }
+      rti = rti + 1;
+    }
+    needFiber = (demand.neededMask & 16) != 0 && (demand.definedMask & 16) == 0;
+  }
+
+  hasMain := RT.llvmUnitsDefineMain(units.asSlice()) || linksObjects(build.nativeLinkInputs);
+  lines := opts.debugLevel > 0;
+  fullLto := isLink && opts.lto == CcLto.Full;
+  thinLto := opts.lto == CcLto.Thin;
+  usePrefixed := fullLto || (isLink && !thinLto && units.len() > 1);
+  sjlj := Vec<bool>.new(a);
+  fragments := match try emitLlvmFragments(
+    a,
+    units.asMutSlice(),
+    unitNames.asSlice(),
+    target,
+    usePrefixed,
+    fullLto,
+    lines,
+    &mut sjlj
+  ) {
+    .Ok(v) => v,
+    .Err(err) => {
+      try errOut.pushStr("vel: ");
+      try errOut.pushBytes(err.asBytes());
+      try errOut.push('\n');
+      return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+    },
+  };
+  fragSlice := fragments.asSlice();
+  sjljSlice := sjlj.asSlice();
+  if (opts.dumpLlvm) {
+    fi: usize = 0;
+    while (fi < fragSlice.len) {
+      try errOut.pushStr("--- dump:llvm ---\n");
+      text := try LLVM.dumpBitcodeFragments(a, fragSlice[fi].asBytes());
+      try errOut.pushBytes(text.asBytes());
+      fi = fi + 1;
+    }
+  }
+  anySjlj := false;
+  sji: usize = 0;
+  while (sji < sjljSlice.len) {
+    if (sjljSlice[sji]) {
+      anySjlj = true;
+    }
+    sji = sji + 1;
+  }
+  outPath := ByteBuf.new(a);
+  if (Type.isVariant(&opts.output, .Some)) {
+    oPath := &Type.payload(&opts.output, .Some);
+    outPath = try resolveAgainst(a, build.workingDir, oPath.asBytes());
+  } else if (isLink) {
+    aOut: &[u8] = "a.out";
+    outPath = try joinPath(a, build.workingDir, aOut);
+  }
+  cacheDir := try llvmCacheDir(a, build.workingDir, &opts.cacheDir, outPath.asBytes());
+
+  // Adaptive CGU strategy matching Stage 0 `Driver.silk`.
+  probeOpts: ModuleOptions = {
+    .optLevel = opts.optLevel,
+    .lto = thinLto ? CcLto.Thin : CcLto.None,
+    .wasmSjlj = anySjlj,
+  };
+  nativeActive := try LLVM.nativeBackendActive(a, target, probeOpts);
+  workerCount: usize = (opts.jobs > 0) ? (usize)opts.jobs : 4;
+  jobs := Vec<ModuleCompileJob>.new(a);
+  if (fullLto) {
+    if (fragSlice.len > 0) {
+      merged := ByteBuf.new(a);
+      k: usize = 0;
+      while (k < fragSlice.len) {
+        try merged.pushBytes(fragSlice[k].asBytes());
+        k = k + 1;
+      }
+      mo: ModuleOptions = {
+        .optLevel = opts.optLevel,
+        .lto = CcLto.Full,
+        .wasmSjlj = anySjlj,
+      };
+      debug := ByteBuf.new(a);
+      if (lines) {
+        files := Vec<ByteBuf>.new(a);
+        unitNameSlice := unitNames.asSlice();
+        if (unitNameSlice.len > 0) {
+          try files.push(try ByteBuf.fromSlice(a, unitNameSlice[0].asBytes()));
+        }
+        unitSlice := units.asSlice();
+        uf: usize = 0;
+        while (uf < unitSlice.len) {
+          named := unitSlice[uf].opt.llvmFiles.asSlice();
+          nf: usize = 0;
+          while (nf < named.len) {
+            try files.push(try ByteBuf.fromSlice(a, named[nf].asBytes()));
+            nf = nf + 1;
+          }
+          uf = uf + 1;
+        }
+        debug = try LLVM.debugInfo(
+          a,
+          merged.asBytes(),
+          files.asSlice(),
+          build.workingDir,
+          opts.optLevel != CcOptLevel.O0
+        );
+      }
+      try jobs.push((ModuleCompileJob){
+        .fragments = merged,
+        .debug = debug,
+        .options = mo,
+      });
+    }
+  } else if (isLink && !fullLto && !thinLto && !lines && fragSlice.len > 1 && !anySjlj && !nativeActive) {
+    dirtyCount: usize = 0;
+    totalBytes: usize = 0;
+    k: usize = 0;
+    while (k < fragSlice.len) {
+      totalBytes = totalBytes + fragSlice[k].len();
+      if (k < build.dirtyUnits.len && build.dirtyUnits[k]) {
+        dirtyCount = dirtyCount + 1;
+      }
+      k = k + 1;
+    }
+    targetBucketBytes: usize = (opts.optLevel == CcOptLevel.O0 || opts.optLevel == CcOptLevel.Og) ? 262144 : 65536;
+    bucketCount: usize = (totalBytes == 0) ? 1 : ((totalBytes + targetBucketBytes - 1) / targetBucketBytes);
+    if (bucketCount < 1) { bucketCount = 1; }
+    if (bucketCount > 16) { bucketCount = 16; }
+    buckets := try Vec<ByteBuf>.withCapacity(a, bucketCount);
+    bi: usize = 0;
+    while (bi < bucketCount) {
+      try buckets.push(ByteBuf.new(a));
+      bi = bi + 1;
+    }
+    unitNameSlice := unitNames.asSlice();
+    bucketMod := (u64)bucketCount;
+    useFrozenSplit := dirtyCount > 0 && dirtyCount * 4 < fragSlice.len;
+    dirtyMerged := ByteBuf.new(a);
+    emptyName: &[u8] = "";
+    k = 0;
+    while (k < fragSlice.len) {
+      isDirty := useFrozenSplit && k < build.dirtyUnits.len && build.dirtyUnits[k];
+      if (isDirty) {
+        try dirtyMerged.pushBytes(fragSlice[k].asBytes());
+      } else {
+        uName: &[u8] = (k < unitNameSlice.len) ? unitNameSlice[k].asBytes() : emptyName;
+        bIdx := (usize)(ContentHash.of(uName).low % bucketMod);
+        bMut := buckets.asMutSlice();
+        try bMut[bIdx].pushBytes(fragSlice[k].asBytes());
+      }
+      k = k + 1;
+    }
+    mo: ModuleOptions = {
+      .optLevel = opts.optLevel,
+      .lto = CcLto.None,
+      .wasmSjlj = false,
+    };
+    if (dirtyMerged.len() > 0) {
+      try jobs.push((ModuleCompileJob){
+        .fragments = dirtyMerged,
+        .debug = ByteBuf.new(a),
+        .options = mo,
+      });
+    }
+    revBuckets := Vec<ByteBuf>.new(a);
+    while (true) {
+      match buckets.pop() {
+        .Some(v) => { try revBuckets.push(v); },
+        .None => { break; },
+      };
+    }
+    while (true) {
+      match revBuckets.pop() {
+        .Some(bFrag) => {
+          if (bFrag.len() > 0) {
+            try jobs.push((ModuleCompileJob){
+              .fragments = bFrag,
+              .debug = ByteBuf.new(a),
+              .options = mo,
+            });
+          }
+        },
+        .None => { break; },
+      };
+    }
+  } else {
+    unitSlice := units.asSlice();
+    unitNameSlice := unitNames.asSlice();
+    k: usize = 0;
+    while (k < fragSlice.len) {
+      mo: ModuleOptions = {
+        .optLevel = opts.optLevel,
+        .lto = thinLto ? CcLto.Thin : CcLto.None,
+        .wasmSjlj = k < sjljSlice.len && sjljSlice[k],
+      };
+      debug := ByteBuf.new(a);
+      if (lines && k < unitSlice.len && k < unitNameSlice.len) {
+        files := Vec<ByteBuf>.new(a);
+        try files.push(try ByteBuf.fromSlice(a, unitNameSlice[k].asBytes()));
+        named := unitSlice[k].opt.llvmFiles.asSlice();
+        nf: usize = 0;
+        while (nf < named.len) {
+          try files.push(try ByteBuf.fromSlice(a, named[nf].asBytes()));
+          nf = nf + 1;
+        }
+        debug = try LLVM.debugInfo(
+          a,
+          fragSlice[k].asBytes(),
+          files.asSlice(),
+          build.workingDir,
+          opts.optLevel != CcOptLevel.O0
+        );
+      }
+      try jobs.push((ModuleCompileJob){
+        .fragments = try ByteBuf.fromSlice(a, fragSlice[k].asBytes()),
+        .debug = debug,
+        .options = mo,
+      });
+      k = k + 1;
+    }
+  }
+
+  objects := match LLVM.compileModulesParallel(
+    a,
+    build.tools,
+    jobs.asSlice(),
+    target,
+    cacheDir.asStr(),
+    workerCount
+  ) {
+    .Ok(v) => v,
+    .Err(err) => {
+      if (Type.isVariant(&err, .Alloc)) {
+        return .Err(.OutOfMemory);
+      }
+      try errOut.pushStr("vel: ");
+      try errOut.pushBytes(err.asBytes());
+      try errOut.push('\n');
+      return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+    },
+  };
+  if (needFiber) {
+    match FiberRt.ensureLlvmFiberRtObject(a, build.tools, target, cacheDir.asStr()) {
+      .Ok(maybePath) => {
+        if let .Some(path) = maybePath { try objects.push(path); }
+      },
+      .Err(err) => {
+        if (Type.isVariant(&err, .Alloc)) { return .Err(.OutOfMemory); }
+        try errOut.pushStr("vel: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+      },
+    }
+  }
+  objSlice := objects.asSlice();
+  devNull: &[u8] = "/dev/null";
+
+  if (!isLink) {
+    // The entry module is last in topological order.
+    ci := sourceCount - 1;
+    while (ci < sourceCount && ci < objSlice.len) {
+      dest := ByteBuf.new(a);
+      if (Type.isVariant(&opts.outDir, .Some)) {
+        dirBytes := &Type.payload(&opts.outDir, .Some);
+        absOutDir := try resolveAgainst(a, build.workingDir, dirBytes.asBytes());
+        fName := try ByteBuf.fromSlice(a, defaultObjectName(build.inputs[ci].asBytes()));
+        try fName.pushStr(".o");
+        dest = try joinPath(a, absOutDir.asBytes(), fName.asBytes());
+      } else if (outPath.len() > 0) {
+        dest = try ByteBuf.fromSlice(a, outPath.asBytes());
+      } else {
+        fName := try ByteBuf.fromSlice(a, defaultObjectName(build.inputs[ci].asBytes()));
+        try fName.pushStr(".o");
+        dest = try joinPath(a, build.workingDir, fName.asBytes());
+      }
+      if (!sameBytes(dest.asBytes(), devNull)) {
+        objBytes := match try readFileBytes(a, objSlice[ci].asBytes()) {
+          .Some(v) => v,
+          .None => {
+            try errOut.pushStr("vel: cannot read compiled LLVM object\n");
+            return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+          },
+        };
+        if (!(try writeFileBytes(a, dest.asBytes(), objBytes.asBytes()))) {
+          try errOut.pushStr("vel: failed to write object `");
+          try errOut.pushBytes(dest.asBytes());
+          try errOut.pushStr("`\n");
+          return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+        }
+      }
+      ci = ci + 1;
+    }
+    return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
+  }
+
+  if (thinLto) {
+    extra := Vec<ByteBuf>.new(a);
+    dirs := opts.linkDirs.asSlice();
+    di: usize = 0;
+    while (di < dirs.len) {
+      arg := try ByteBuf.fromStr(a, "-L");
+      try arg.pushBytes(dirs[di].asBytes());
+      try extra.push(arg);
+      di = di + 1;
+    }
+    libs := opts.linkLibs.asSlice();
+    li: usize = 0;
+    while (li < libs.len) {
+      arg := try ByteBuf.fromStr(a, "-l");
+      try arg.pushBytes(libs[li].asBytes());
+      try extra.push(arg);
+      li = li + 1;
+    }
+    return match LLVM.thinLink(
+      a,
+      build.tools,
+      objSlice,
+      extra.asSlice(),
+      target,
+      opts.optLevel,
+      build.sdkRoot,
+      outPath.asBytes()
+    ) {
+      .Ok(_) => .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut }),
+      .Err(err) => {
+        if (Type.isVariant(&err, .Alloc)) {
+          return .Err(.OutOfMemory);
+        }
+        try errOut.pushStr("vel: link failed: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+      },
+    };
+  }
+
+  nostdlibFlag: &[u8] = "-nostdlib";
+  nodefaultFlag: &[u8] = "-nodefaultlibs";
+  noStdLib := hasLinkerArg(opts.linkerArgs.asSlice(), nostdlibFlag)
+  || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag);
+
+  // In-process native ELF64 link on Linux x86-64; falls back seamlessly to `ld.lld` on failure.
+  if (target.id() == TargetId.X8664UnknownLinuxGnu && !thinLto && hasMain && isLink) {
+    linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs);
+    noSilkUnits := Vec<CompiledUnit>.new(a);
+    match CU.linkX86ElfExecutable(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib) {
+      .Ok(exeBytes) => {
+        if (!sameBytes(outPath.asBytes(), devNull)) {
+          if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+            try errOut.pushStr("vel: failed to write executable `");
+            try errOut.pushBytes(outPath.asBytes());
+            try errOut.pushStr("`\n");
+            return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+          }
+          _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
+        }
+        return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
+      },
+      .Err(err) => {
+        if (Type.isVariant(&err, .Alloc)) {
+          return .Err(.OutOfMemory);
+        }
+      },
+    };
+  }
+
+  if (target.id() != TargetId.Aarch64AppleDarwin) {
+    match try linkCrossTargetExecutable(
+      a,
+      target,
+      build.tools.clang.asBytes(),
+      objSlice,
+      build.nativeLinkInputs,
+      anySjlj,
+      hasMain,
+      build.hosted && !noStdLib,
+      cacheDir.asStr(),
+      outPath.asBytes()
+    ) {
+      .None => {
+        return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
+      },
+      .Some(err) => {
+        try errOut.pushStr("vel: link failed: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+      },
+    };
+  }
+
+  // Direct Mach-O link: the LLVM objects first, then the user's native inputs and libraries.
+  linkInputs := try buildLlvmNativeLinkInputs(a, objSlice, build.nativeLinkInputs);
+  noSilkUnits := Vec<CompiledUnit>.new(a);
+  exeBytes := match CU.linkA64HostedExecutable(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.sdkRoot) {
+    .Ok(v) => v,
+    .Err(err) => {
+      if (Type.isVariant(&err, .Alloc)) {
+        return .Err(.OutOfMemory);
+      }
+      try errOut.pushStr("vel: link failed: ");
+      try errOut.pushBytes(err.asBytes());
+      try errOut.push('\n');
+      return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+    },
+  };
+  if (!sameBytes(outPath.asBytes(), devNull)) {
+    if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+      try errOut.pushStr("vel: failed to write executable `");
+      try errOut.pushBytes(outPath.asBytes());
+      try errOut.pushStr("`\n");
+      return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
+    }
+    _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
+  }
+  return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
+}
+
+fn isX8664Target(tid: TargetId) -> bool {
+  return tid == TargetId.X8664UnknownLinuxGnu || tid == TargetId.X8664PcWindowsMsvc || tid == TargetId.X8664AppleDarwin;
+}
+
+fn wantsNativeX86Cpu(flags: &[ByteBuf]) -> bool {
+  f0: &[u8] = "-march=native";
+  f1: &[u8] = "-mcpu=native";
+  i: usize = 0;
+  while (i < flags.len) {
+    f := flags[i].asBytes();
+    if (sameBytes(f, f0) || sameBytes(f, f1)) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn resolveX86Features(a: AllocRef, opts: &CcOptions, resolvedTarget: &CTarget) -> Result<u64, AllocError> {
+  tid := resolvedTarget.id();
+  if (!isX8664Target(tid)) {
+    return .Ok(0);
+  }
+  flags := opts.featureFlags.asSlice();
+  if (flags.len == 0) {
+    return .Ok(0);
+  }
+  hostNativeMask: u64 = 0;
+  if (tid == TargetId.X8664UnknownLinuxGnu && wantsNativeX86Cpu(flags)) {
+    cpuinfoPath: &[u8] = "/proc/cpuinfo";
+    match try readFileBytes(a, cpuinfoPath) {
+      .Some(cpuinfo) => {
+        hostNativeMask = x86_frame.parseCpuinfoFlags(cpuinfo.asBytes());
+      },
+      .None => {},
+    };
+  }
+  return .Ok(x86_frame.resolveCliFeatureMask(flags, hostNativeMask));
+}
+
+fn computeUnitFlagsHash(
+  paths: &SearchPaths,
+  forcedSlice: &[ByteBuf],
+  opts: &CcOptions,
+  x86Features: u64,
+) -> ContentHash {
+  stream := ContentHash.stream();
+  tag: &[u8] = "cc-unit-flags-v1";
+  stream.append(tag);
+  stream.appendWord(paths.digest.high, 8);
+  stream.appendWord(paths.digest.low, 8);
+  stream.appendWord((u64)forcedSlice.len, 4);
+  i: usize = 0;
+  while (i < forcedSlice.len) {
+    f := forcedSlice[i].asBytes();
+    stream.appendWord((u64)f.len, 4);
+    stream.append(f);
+    i = i + 1;
+  }
+  feats := featuresFromOptions(opts);
+  featBits: u8 = 0;
+  if (feats.decimalFloat) { featBits = featBits | 1; }
+  if (feats.analyzable) { featBits = featBits | 2; }
+  if (feats.noAtomics) { featBits = featBits | 4; }
+  if (feats.noThreads) { featBits = featBits | 8; }
+  if (feats.noComplex) { featBits = featBits | 16; }
+  if (feats.noVla) { featBits = featBits | 32; }
+  if (feats.fenvAccess) { featBits = featBits | 64; }
+  stream.appendByte(featBits);
+  stream.appendByte(feats.fpContract);
+  stream.appendByte(opts.debugLevel);
+  warnBits: u8 = 0;
+  if (opts.suppressWarnings) { warnBits = warnBits | 1; }
+  if (opts.warningsAsErrors) { warnBits = warnBits | 2; }
+  stream.appendByte(warnBits);
+  wFlags := opts.warningFlags.asSlice();
+  stream.appendWord((u64)wFlags.len, 4);
+  i = 0;
+  while (i < wFlags.len) {
+    wf := wFlags[i].asBytes();
+    stream.appendWord((u64)wf.len, 4);
+    stream.append(wf);
+    i = i + 1;
+  }
+  fFlags := opts.featureFlags.asSlice();
+  stream.appendWord((u64)fFlags.len, 4);
+  i = 0;
+  while (i < fFlags.len) {
+    ff := fFlags[i].asBytes();
+    stream.appendWord((u64)ff.len, 4);
+    stream.append(ff);
+    i = i + 1;
+  }
+  stream.appendWord(x86Features, 8);
+  return stream.finish();
+}
+
+fn openPersistForDriver(
+  a: AllocRef,
+  usePersist: bool,
+  cacheDir: &[u8],
+  exePath: &[u8],
+) -> Result<PersistCache, AllocError> {
+  if (!usePersist) {
+    return .Ok(PersistCache.disabled(a));
+  }
+  if (cacheDir.len > 0) {
+    cdBuf := try ByteBuf.fromSlice(a, cacheDir);
+    return PersistCache.openAt(a, cdBuf.asStr(), RetentionPolicy.defaultPolicy());
+  }
+  return PersistCache.openDefaultWithExe(a, exePath);
+}
+fn setupCompilePaths(
+  a: AllocRef,
+  opts: &CcOptions,
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  exeDir: &[u8],
+  tools: &CcTools,
+  hosted: bool,
+) -> Result<SearchPaths, AllocError> {
+  paths := SearchPaths.make(a);
+  incSlice := opts.includeDirs.asSlice();
+  i: usize = 0;
+  while (i < incSlice.len) {
+    dir := &incSlice[i];
+    absDir := try resolveAgainst(a, workingDir, dir.path.asBytes());
+    match dir.kind {
+      IncludeDirKind.Quote => { try paths.addQuoteDir(absDir.asBytes()); },
+      IncludeDirKind.User => { try paths.addDir(absDir.asBytes()); },
+      IncludeDirKind.System => { try paths.addSystemDir(absDir.asBytes()); },
+    };
+    i = i + 1;
+  }
+  if (!opts.noStdInc) {
+    _ := try CU.addBuiltinHeaderDirs(a, &mut paths, workingDir);
+    rawIns := opts.inputs.asSlice();
+    if (rawIns.len > 0) {
+      firstAbs := try resolveAgainst(a, workingDir, rawIns[0].asBytes());
+      _ := try CU.addBuiltinHeaderDirs(a, &mut paths, dirName(firstAbs.asBytes()));
+    }
+    if (exeDir.len > 0) {
+      _ := try CU.addBuiltinHeaderDirs(a, &mut paths, exeDir);
+    }
+    if (Type.isVariant(&opts.sysroot, .Some)) {
+      sysroot := &Type.payload(&opts.sysroot, .Some);
+      absSys := try resolveAgainst(a, workingDir, sysroot.asBytes());
+      _ := try CU.addSysrootIncludeDirs(a, &mut paths, absSys.asBytes(), resolvedTarget, true);
+    } else {
+      _ := try CU.addDefaultSdkIncludeDirs(a, &mut paths, resolvedTarget, hosted);
+      if (hosted && (resolvedTarget.id() == TargetId.Wasm32Wasip1 || resolvedTarget.id() == TargetId.Wasm32Wasip2)) {
+        _ := try addWasiDefaultIncludes(a, &mut paths, tools.clang.asBytes(), workingDir);
+      }
+    }
+  }
+  return .Ok(paths);
+}
+
+fn buildCompilePredefs(
+  a: AllocRef,
+  opts: &CcOptions,
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  ppMode: &PpMode,
+) -> Result<Result<ByteBuf, ByteBuf>, AllocError> {
+  predefs := ByteBuf.new(a);
+  if (Type.isVariant(&opts.predefsFile, .Some)) {
+    predefPath := &Type.payload(&opts.predefsFile, .Some);
+    absPredef := try resolveAgainst(a, workingDir, predefPath.asBytes());
+    match try readFileBytes(a, absPredef.asBytes()) {
+      .Some(v) => { predefs = v; },
+      .None => {
+        err := try ByteBuf.fromStr(a, "vel: cannot read predefs file `");
+        try err.pushBytes(absPredef.asBytes());
+        try err.pushStr("`\n");
+        return .Ok(.Err(err));
+      },
+    };
+  } else {
+    predefs = try Predefs.generateStandardPredefs(a, ppMode);
+  }
+  if (opts.usePthread) {
+    reent: &[u8] = "_REENTRANT=1";
+    _ := try appendMacroDirective(&mut predefs, true, reent);
+  }
+  if (LLVM.isWasi(resolvedTarget)) {
+    wasmEh: &[u8] = "__wasm_exception_handling__=1";
+    _ := try appendMacroDirective(&mut predefs, true, wasmEh);
+  }
+  macroSlice := opts.macroArgs.asSlice();
+  mi: usize = 0;
+  while (mi < macroSlice.len) {
+    _ := try appendMacroDirective(&mut predefs, macroSlice[mi].isDefine, macroSlice[mi].spec.asBytes());
+    mi = mi + 1;
+  }
+  return .Ok(.Ok(predefs));
+}
+
+fn emitDirectCompileOutputs(
+  a: AllocRef,
+  opts: &CcOptions,
+  resolvedTarget: &CTarget,
+  workingDir: &[u8],
+  hosted: bool,
+  optLevel: Level,
+  inputsSlice: &[ByteBuf],
+  nativeLinkInputs: &[NativeLinkInput],
+  sdkRootBytes: &[u8],
+  compiledUnits: &mut Vec<CompiledUnit>,
+  errOut: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  devNull: &[u8] = "/dev/null";
+  if (opts.action == CcAction.CompileObject) {
+    cuMut := compiledUnits.asMutSlice();
+    ci := cuMut.len - 1;
+    {
+      objBytes := match CU.packRelocatableObject(a, &mut cuMut[ci], resolvedTarget) {
+        .Ok(v) => v,
+        .Err(err) => {
+          if (Type.isVariant(&err, .Alloc)) {
+            return .Err(.OutOfMemory);
+          }
+          try errOut.pushStr("vel: object emission failed: ");
+          try errOut.pushBytes(err.asBytes());
+          try errOut.push('\n');
+          return .Ok(false);
+        },
+      };
+
+      outPath := ByteBuf.new(a);
+      if (Type.isVariant(&opts.outDir, .Some)) {
+        dirBytes := &Type.payload(&opts.outDir, .Some);
+        absOutDir := try resolveAgainst(a, workingDir, dirBytes.asBytes());
+        fName := try ByteBuf.fromSlice(a, defaultObjectName(inputsSlice[ci].asBytes()));
+        try fName.pushStr(".o");
+        outPath = try joinPath(a, absOutDir.asBytes(), fName.asBytes());
+      } else if (Type.isVariant(&opts.output, .Some)) {
+        oPath := &Type.payload(&opts.output, .Some);
+        outPath = try resolveAgainst(a, workingDir, oPath.asBytes());
+      } else {
+        fName := try ByteBuf.fromSlice(a, defaultObjectName(inputsSlice[ci].asBytes()));
+        try fName.pushStr(".o");
+        outPath = try joinPath(a, workingDir, fName.asBytes());
+      }
+      if (!sameBytes(outPath.asBytes(), devNull)) {
+        if (!(try writeFileBytes(a, outPath.asBytes(), objBytes.asBytes()))) {
+          try errOut.pushStr("vel: failed to write object `");
+          try errOut.pushBytes(outPath.asBytes());
+          try errOut.pushStr("`\n");
+          return .Ok(false);
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
+  outPath := ByteBuf.new(a);
+  if (Type.isVariant(&opts.output, .Some)) {
+    oPath := &Type.payload(&opts.output, .Some);
+    outPath = try resolveAgainst(a, workingDir, oPath.asBytes());
+  } else {
+    aOut: &[u8] = "a.out";
+    outPath = try joinPath(a, workingDir, aOut);
+  }
+
+  withDebug := opts.debugLevel > 0 || CU.hasDebugUnits(compiledUnits.asSlice());
+  cuMut := compiledUnits.asMutSlice();
+  nostdlibFlag: &[u8] = "-nostdlib";
+  nodefaultFlag: &[u8] = "-nodefaultlibs";
+  noStdLib := hasLinkerArg(opts.linkerArgs.asSlice(), nostdlibFlag)
+  || hasLinkerArg(opts.linkerArgs.asSlice(), nodefaultFlag);
+
+  if (!opts.differential && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.Aarch64AppleDarwin) {
+    match CU.linkA64HostedExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, sdkRootBytes) {
+      .Ok(_) => {},
+      .Err(err) => {
+        if (err.isAlloc()) { return .Err(.OutOfMemory); }
+        try errOut.pushStr("vel: link failed: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok(false);
+      },
+    };
+  } else if (!opts.differential && !withDebug && optLevel.isNone() && !sameBytes(outPath.asBytes(), devNull) && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
+    match CU.linkX86ElfExecutableIncremental(a, outPath.asStr(), cuMut, nativeLinkInputs, hosted && !noStdLib) {
+      .Ok(_) => {},
+      .Err(err) => {
+        if (err.isAlloc()) { return .Err(.OutOfMemory); }
+        try errOut.pushStr("vel: link failed: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok(false);
+      },
+    };
+  } else if (resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
+    exeBytes := match CU.linkX86ElfExecutable(a, cuMut, nativeLinkInputs, hosted && !noStdLib) {
+      .Ok(v) => v,
+      .Err(err) => {
+        if (err.isAlloc()) { return .Err(.OutOfMemory); }
+        try errOut.pushStr("vel: link failed: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok(false);
+      },
+    };
+
+    if (!sameBytes(outPath.asBytes(), devNull)) {
+      if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+        try errOut.pushStr("vel: failed to write executable `");
+        try errOut.pushBytes(outPath.asBytes());
+        try errOut.pushStr("`\n");
+        return .Ok(false);
+      }
+      _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
+    }
+  } else {
+    exeBytes := match CU.linkA64HostedExecutable(a, cuMut, nativeLinkInputs, sdkRootBytes) {
+      .Ok(v) => v,
+      .Err(err) => {
+        if (err.isAlloc()) { return .Err(.OutOfMemory); }
+        try errOut.pushStr("vel: link failed: ");
+        try errOut.pushBytes(err.asBytes());
+        try errOut.push('\n');
+        return .Ok(false);
+      },
+    };
+
+    if (!sameBytes(outPath.asBytes(), devNull)) {
+      if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+        try errOut.pushStr("vel: failed to write executable `");
+        try errOut.pushBytes(outPath.asBytes());
+        try errOut.pushStr("`\n");
+        return .Ok(false);
+      }
+      _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
+    }
+  }
+  return .Ok(true);
+}
+
+fn hasVelInput(inputs: &[ByteBuf]) -> bool {
+  i: usize = 0;
+  while (i < inputs.len) {
+    if (endsWithBytes(inputs[i].asBytes(), ".vel")) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn failBuild(a: AllocRef, errors: ByteBuf) -> CcOutcome {
+  return (CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errors };
+}
+
+fn resolveVelStdlibDir(a: AllocRef, opts: &CcOptions, workingDir: &[u8], exeDir: &[u8]) -> Result<ByteBuf, AllocError> {
+  if let .Some(s) = &opts.stdlibDir {
+    joined := try resolveAgainst(a, workingDir, s.asBytes());
+    return path_mod.normalize(a, joined.asStr());
+  }
+  dirs := Vec<ByteBuf>.new(a);
+  if (exeDir.len > 0) {
+    const parent := dirName(exeDir);
+    const root := dirName(parent);
+    try dirs.push(try joinPath(a, parent, "lib/vel/stdlib"));
+    try dirs.push(try joinPath(a, dirName(dirName(root)), "stdlib"));
+    try dirs.push(try joinPath(a, dirName(root), "stdlib"));
+    try dirs.push(try joinPath(a, root, "stdlib"));
+  }
+  try dirs.push(try joinPath(a, workingDir, "stdlib"));
+  try dirs.push(try joinPath(a, dirName(workingDir), "stdlib"));
+  i: usize = 0;
+  while (i < dirs.len()) {
+    d := &dirs.asSlice()[i];
+    if (fs.exists(a, d.asStr())) { return path_mod.normalize(a, d.asStr()); }
+    i = i + 1;
+  }
+  return .Ok(ByteBuf.new(a));
+}
+
+fn appendDiagnostic(errors: &mut ByteBuf, path: &[u8], line: u32, col: u32, code: DiagCode, message: &[u8]) -> Result<bool, AllocError> {
+  try errors.pushBytes(path);
+  try errors.push(':');
+  try errors.pushU64((u64)line);
+  try errors.push(':');
+  try errors.pushU64((u64)col);
+  try errors.pushStr(": error[");
+  try errors.pushStr(code.spelling());
+  try errors.pushStr("]: ");
+  try errors.pushBytes(message);
+  return errors.push('\n');
+}
+
+fn discoverGraph(
+  a: AllocRef,
+  opts: &CcOptions,
+  workingDir: &[u8],
+  entry: &[u8],
+  stdlib: &[u8],
+  persist: &mut PersistCache,
+) -> Result<TestGraphResult, AllocError> {
+  root := ByteBuf.new(a);
+  if let .Some(s) = &opts.rootDir {
+    root = try resolveAgainst(a, workingDir, s.asBytes());
+  }
+  rootOpt: Option<&[u8]> = .None;
+  stdOpt: Option<&[u8]> = .None;
+  if (root.len() > 0) { rootOpt = .Some(root.asBytes()); }
+  if (stdlib.len > 0) { stdOpt = .Some(stdlib); }
+  if (!opts.isTestBuild) {
+    result := try MG.discoverWithStdlibMode(a, entry, rootOpt, stdOpt, opts.debugLevel > 0, false, persist);
+    const count := result.graph.modules.len();
+    return .Ok((TestGraphResult){ .result = result, .projModCount = count });
+  }
+  runner := match &opts.testRunnerPath {
+    .Some(custom) => try resolveAgainst(a, workingDir, custom.asBytes()),
+    .None => try joinPath(a, stdlib, "testing/runner.vel"),
+  };
+  runnerRoot := stdOpt;
+  canon: Option<&[u8]> = .None;
+  if (Type.isVariant(&opts.testRunnerPath, .Some)) {
+    runnerRoot = .Some(dirName(runner.asBytes()));
+  } else {
+    canon = .Some("std.testing.runner");
+  }
+  return MG.discoverWithTestRunner(a, entry, runner.asBytes(), runnerRoot, canon, rootOpt, stdOpt, opts.debugLevel > 0, persist);
+}
+
+fn lessBytes(x: &[u8], y: &[u8]) -> bool {
+  i: usize = 0;
+  while (i < x.len && i < y.len) {
+    if (x[i] != y[i]) { return x[i] < y[i]; }
+    i = i + 1;
+  }
+  return x.len < y.len;
+}
+
+fn cloneFlags(a: AllocRef, flags: &[ByteBuf]) -> Result<Vec<ByteBuf>, AllocError> {
+  out := try Vec<ByteBuf>.withCapacity(a, flags.len);
+  i: usize = 0;
+  while (i < flags.len) {
+    try out.push(try ByteBuf.fromSlice(a, flags[i].asBytes()));
+    i = i + 1;
+  }
+  return .Ok(out);
+}
+
+fn velOptLevel(level: CcOptLevel) -> u32 {
+  return match level {
+    .O0 => 0,
+    .O1 | .Og => 1,
+    .O2 | .Os | .Oz => 2,
+    .O3 => 3,
+  };
+}
+
+struct Build<'a> {
+  alloc: AllocRef,
+  opts: &'a CcOptions,
+  target: &'a CTarget,
+  mode: LanguageMode,
+  hosted: bool,
+  llvm: bool,
+  cfg: &'a UnitCodegenConfig,
+  modeHash: ContentHash,
+  policy: &'a WarningPolicy,
+  paths: &'a SearchPaths,
+  predefs: &'a [u8],
+  workingDir: &'a [u8],
+  exeDir: &'a [u8],
+  exePath: &'a [u8],
+};
+
+owned struct Modules {
+  hasWarnings: bool,
+  fragmentKeys: Vec<Key128>,
+  ifaces: Vec<ModuleInterface>,
+  ids: Vec<u32>,
+  units: Vec<CompiledUnit>,
+  names: Vec<ByteBuf>,
+  dirty: Vec<bool>,
+  tests: Vec<CompiledTestRecord>,
+};
+
+fn newModules(a: AllocRef) -> Modules {
+  return (Modules){
+    .hasWarnings = false,
+    .fragmentKeys = Vec<Key128>.new(a),
+    .ifaces = Vec<ModuleInterface>.new(a),
+    .ids = Vec<u32>.new(a),
+    .units = Vec<CompiledUnit>.new(a),
+    .names = Vec<ByteBuf>.new(a),
+    .dirty = Vec<bool>.new(a),
+    .tests = Vec<CompiledTestRecord>.new(a),
+  };
+}
+
+owned struct HeaderImport {
+  spec: ByteBuf,
+  angled: bool,
+  dir: ByteBuf,
+};
+
+fn synthesizeHeaders(
+  b: Build,
+  graph: &mut ModuleGraph,
+  mods: &mut Modules,
+  persist: &mut PersistCache,
+  errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  a := b.alloc;
+  headers := Vec<HeaderImport>.new(a);
+  nodes := graph.modules.asMutSlice();
+  i: usize = 0;
+  while (i < nodes.len) {
+    if (nodes[i].imports.len() == 0) {
+      i = i + 1;
+      continue;
+    }
+    file := try ByteBuf.fromSlice(a, nodes[i].filePath.asBytes());
+    dir := dirName(file.asBytes());
+    edges := nodes[i].imports.asMutSlice();
+    j: usize = 0;
+    while (j < edges.len) {
+      edge := &mut edges[j];
+      if (edge.isCImport) {
+        k: usize = 0;
+        while (k < headers.len()) {
+          h := &headers.asSlice()[k];
+          if (h.angled == edge.cHeaderAngled && sameBytes(h.spec.asBytes(), edge.cHeaderSpec.asBytes())
+            && (h.angled || sameBytes(h.dir.asBytes(), dir))) { break; }
+          k = k + 1;
+        }
+        edge.targetModuleId = (u32)(nodes.len + k);
+        if (k == headers.len()) {
+          match try CImport.synthesizeCHeaderInterface(a, edge.cHeaderSpec.asBytes(), edge.cHeaderAngled,
+            dir, b.paths, b.predefs, b.target, b.modeHash, b.opts.noStdInc, b.workingDir, b.exeDir, persist) {
+            .Err(msg) => {
+              try appendDiagnostic(errors, file.asBytes(), edge.line, edge.col, DiagCode.CImportFailed, msg.asBytes());
+              return .Ok(false);
+            },
+            .Ok(header) => {
+              try headers.push((HeaderImport){
+                .spec = try ByteBuf.fromSlice(a, edge.cHeaderSpec.asBytes()),
+                .dir = try ByteBuf.fromSlice(a, dir),
+                .angled = edge.cHeaderAngled,
+              });
+              try mods.ids.push(edge.targetModuleId);
+              try mods.ifaces.push(replace(&mut header.iface, try ModuleInterface.empty(a, "")));
+            },
+          }
+        }
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn compileCInputs(
+  b: Build,
+  sources: &[ByteBuf],
+  runtime: bool,
+  units: &mut Vec<CompiledUnit>,
+  errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  if (sources.len == 0) { return .Ok(true); }
+  a := b.alloc;
+  features := featuresFromOptions(b.opts);
+  pp := try PpSession.makeWithMode(a, PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, features), false);
+  forced := Vec<ByteBuf>.new(a);
+  i: usize = 0;
+  while (!runtime && i < b.opts.forcedIncludes.len()) {
+    try forced.push(try resolveAgainst(a, b.workingDir, b.opts.forcedIncludes.asSlice()[i].asBytes()));
+    i = i + 1;
+  }
+  i = 0;
+  while (i < sources.len) {
+    unit := try PP.preprocessUnitWithIncludes(&mut pp, b.paths, b.predefs, forced.asSlice(), sources[i].asBytes());
+    diags := try replayUnitDiagnostics(a, &unit, b.policy);
+    if (try formatResolvedDiagnostics(a, errors, diags.asSlice())) { return .Ok(false); }
+    decl := try DeclSession.make(a, false);
+    decl.features = features;
+    body := try BodyCacheStore.make(a, false);
+    parserDiags := Vec<ResolvedDiagnostic>.new(a);
+    cu := try CU.compileUnitWith(a, &unit, b.mode, b.target, b.hosted, b.cfg, b.modeHash,
+      &mut decl, &mut body, &pp.chunkPool, &pp.embedPool, &mut pp.idents, b.policy, &mut parserDiags);
+    if (try formatResolvedDiagnostics(a, errors, cu.diagnostics.asSlice()) || cu.hasErrors) {
+      try errors.pushBytes(cu.errorDetail.asBytes());
+      return .Ok(false);
+    }
+    try units.push(cu);
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn appendTrace(
+  errors: &mut ByteBuf,
+  opts: &CcOptions,
+  path: &[u8],
+  iface: ContentHash,
+  hit: bool,
+  ms: u64,
+  bodiesHit: u64,
+  bodiesBuilt: u64,
+) -> Result<bool, AllocError> {
+  if (opts.trace) {
+    try errors.pushStr("[2/compile] ");
+    try errors.pushBytes(path);
+    if (hit) {
+      try errors.pushStr(" HIT (iface=");
+      try appendHexPrefix(errors, iface.high, 8);
+      try errors.pushStr(" frag=cached)\n");
+    } else {
+      try errors.pushStr(" BUILT (");
+      try errors.pushU64(ms);
+      try errors.pushStr("ms, iface=");
+      try appendHexPrefix(errors, iface.high, 8);
+      try errors.pushStr(", bodies_hit=");
+      try errors.pushU64(bodiesHit);
+      try errors.pushStr(" bodies_built=");
+      try errors.pushU64(bodiesBuilt);
+      try errors.pushStr(")\n");
+    }
+  }
+  if (opts.dumpCache) {
+    try errors.pushStr("cache: ");
+    try errors.pushBytes(path);
+    if (hit) { try errors.pushStr(" iface=HIT frag=HIT\n"); }
+    else { try errors.pushStr(" iface=MISS frag=MISS\n"); }
+  }
+  return .Ok(true);
+}
+
+fn appendTestRecords(a: AllocRef, out: &mut Vec<CompiledTestRecord>, tests: &[CompiledTestRecord]) -> Result<bool, AllocError> {
+  i: usize = 0;
+  while (i < tests.len) {
+    t := &tests[i];
+    try out.push((CompiledTestRecord){
+      .id = try ByteBuf.fromSlice(a, t.id.asBytes()),
+      .module = try ByteBuf.fromSlice(a, t.module.asBytes()),
+      .name = try ByteBuf.fromSlice(a, t.name.asBytes()),
+      .file = try ByteBuf.fromSlice(a, t.file.asBytes()),
+      .thunkSymbol = try ByteBuf.fromSlice(a, t.thunkSymbol.asBytes()),
+    });
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn cacheUnit(
+  b: Build,
+  unit: &mut CompiledUnit,
+  filePath: &[u8],
+  key: Key128,
+  persist: &mut PersistCache,
+  errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const a := b.alloc;
+  a64 := ByteBuf.new(a);
+  x86 := ByteBuf.new(a);
+  dwarf := ByteBuf.new(a);
+  if (b.llvm) {
+    names := Vec<ByteBuf>.new(a);
+    try names.push(try ByteBuf.fromSlice(a, filePath));
+    sjlj := Vec<bool>.new(a);
+    single := Vec<CompiledUnit>.new(a);
+    try single.push(replace(unit, CompiledUnit.empty(a)));
+    result := try emitLlvmFragments(a, single.asMutSlice(), names.asSlice(), b.target, true, false, b.cfg.emitDebug, &mut sjlj);
+    match single.pop() {
+      .Some(value) => { _ := replace(unit, value); },
+      .None => { return .Ok(false); },
+    }
+    match result {
+      .Ok(fragments) => {
+        if let .Some(bitcode) = fragments.pop() {
+          _ := replace(&mut unit.opt.cachedBitcode, bitcode);
+        }
+      },
+      .Err(msg) => {
+        try errors.pushBytes(msg.asBytes());
+        return .Ok(false);
+      },
+    }
+  } else {
+    if (b.target.id() == TargetId.Aarch64AppleDarwin) {
+      a64 = try unit.a64Fragment.encode();
+    } else {
+      x86 = try unit.x86Fragment.encode();
+    }
+    if let .Some(du) = &unit.dwarfUnit {
+      dwarf = try du.serialize();
+    }
+  }
+  tests := Vec<CachedTestDecl>.new(a);
+  i: usize = 0;
+  while (i < unit.testDecls.len()) {
+    t := &unit.testDecls.asSlice()[i];
+    try tests.push((CachedTestDecl){
+      .id = try ByteBuf.fromSlice(a, t.id.asBytes()),
+      .module = try ByteBuf.fromSlice(a, t.module.asBytes()),
+      .name = try ByteBuf.fromSlice(a, t.name.asBytes()),
+      .file = try ByteBuf.fromSlice(a, t.file.asBytes()),
+      .thunkSymbol = try ByteBuf.fromSlice(a, t.thunkSymbol.asBytes()),
+    });
+    i = i + 1;
+  }
+  return persist.storeVelFragment(key, a64.asBytes(), x86.asBytes(), unit.opt.cachedBitcode.asBytes(),
+    dwarf.asBytes(), unit.localSymbols.asSlice(), "", tests.asSlice());
+}
+
+fn appendImportHashes(
+  hashes: &mut Vec<ContentHash>,
+  edge: &ModuleImportEdge,
+  dep: &ModuleInterface,
+) -> Result<bool, AllocError> {
+  if (edge.isCImport) { return hashes.push(dep.interfaceHash); }
+  const names := edge.usedNamespaceMembers.asSlice();
+  const items := edge.items.asSlice();
+  // Named re-exports only depend on the selected items. The public flag
+  // requires the complete interface for a namespace alias.
+  const hasAlias := Type.isVariant(&edge.aliasName, .Some);
+  if ((hasAlias && (edge.aliasIsPublic || edge.useWholeNamespace)) ||
+    (items.len == 0 && (!hasAlias || names.len == 0))) {
+    try hashes.push(dep.interfaceHash);
+  } else if (hasAlias) {
+    i: usize = 0;
+    while (i < names.len) {
+      const member := names[i].asBytes();
+      if let .Some(ex) = dep.findExport(member) {
+        try hashes.push(ex.itemHash);
+      } else {
+        missing := ContentHash.stream();
+        missing.appendStr("ns-missing:");
+        missing.appendWord((u64)dep.modulePath.len(), 4);
+        missing.append(dep.modulePath.asBytes());
+        missing.appendStr(":");
+        missing.appendWord((u64)member.len, 4);
+        missing.append(member);
+        try hashes.push(missing.finish());
+      }
+      i = i + 1;
+    }
+  }
+  j: usize = 0;
+  while (j < items.len) {
+    if let .Some(ex) = dep.findExport(items[j].name.asBytes()) {
+      try hashes.push(ex.itemHash);
+    } else {
+      try hashes.push(dep.interfaceHash);
+    }
+    j = j + 1;
+  }
+  return .Ok(true);
+}
+
+fn compileModule(
+  b: Build,
+  node: &ModuleNode,
+  mods: &mut Modules,
+  persist: &mut PersistCache,
+  cSymbols: &[ByteBuf],
+  errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const a := b.alloc;
+  const opts := b.opts;
+  const path := node.canonicalPath.asBytes();
+  const file := node.filePath.asBytes();
+  const target := b.target.target();
+  const triple := target.name();
+  const edges := node.imports.asSlice();
+  hashes := Vec<ContentHash>.new(a);
+  i: usize = 0;
+  while (i < edges.len) {
+    j: usize = 0;
+    while (j < mods.ids.len()) {
+      if (mods.ids.asSlice()[j] == edges[i].targetModuleId) {
+        try appendImportHashes(&mut hashes, &edges[i], &mods.ifaces.asSlice()[j]);
+        break;
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  const ik := makeVelIfaceKey(path, triple, node.isEntry, b.modeHash, node.tokensHash, hashes.asSlice());
+  // Debug fragments and test discovery records embed the source path.
+  if (b.cfg.emitDebug || opts.isTestBuild) { try hashes.push(ContentHash.of(file)); }
+  const fk := makeVelFragKey(path, triple, node.isEntry, (u32)opts.optLevel, b.llvm ? 2 : 0,
+    (u32)opts.debugLevel, opts.isTestBuild, b.modeHash, node.tokensHash, hashes.asSlice());
+  try mods.fragmentKeys.push(fk);
+  const cacheable := persist.isEnabled() && !opts.dumpSsa && !opts.dumpLlvm && cSymbols.len == 0
+    && (!b.llvm || (opts.action == CcAction.Link && opts.lto == CcLto.None));
+  if (cacheable) {
+    if let .Some(iface) = try persist.tryLoadVelInterface(ik) {
+      if let .Some(fragment) = try persist.tryLoadVelFragment(fk) {
+        cu := try CU.compiledUnitFromVelCache(a, &fragment, b.target);
+        // A Vel module is a single source file. Its LLVM line markers use
+        // one-based file indices, with slot zero reserved for the unit name.
+        if (b.llvm && b.cfg.emitDebug) { try cu.opt.llvmFiles.push(try ByteBuf.fromSlice(a, file)); }
+        try mods.units.push(cu);
+        try mods.dirty.push(false);
+        const ifaceHash := iface.interfaceHash;
+        try mods.ifaces.push(iface);
+        if (fragment.stderrBytes.len() > 0) { mods.hasWarnings = true; }
+        try errors.pushBytes(fragment.stderrBytes.asBytes());
+        if (opts.trace || opts.dumpCache) { try appendTrace(errors, opts, path, ifaceHash, true, 0, 0, 0); }
+        return .Ok(true);
+      }
+    }
+  }
+
+  const start := Instant.now();
+  pp := try PpSession.makeWithMode(a, PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, featuresFromOptions(opts)), false);
+  blanked := match try MG.ensureBlankedSource(a, node) {
+    .Some(src) => src,
+    .None => {
+      try errors.pushStr("vel: cannot read module ");
+      try errors.pushBytes(file);
+      try errors.push('\n');
+      return .Ok(false);
+    },
+  };
+  unit := try TS.lexVelUnit(a, file, blanked.asBytes(), &mut pp.chunkPool, &mut pp.idents);
+  const oldLen := errors.len();
+  diags := try replayUnitDiagnostics(a, &unit, b.policy);
+  if (try formatResolvedDiagnostics(a, errors, diags.asSlice())) { return .Ok(false); }
+  velCfg := (VelParseConfig){
+    .enabled = true,
+    .strictUnsafe = opts.strictUnsafe,
+    .modulePath = try ByteBuf.fromSlice(a, path),
+    .moduleId = node.id,
+    .isEntry = node.isEntry,
+    .velOptLevel = velOptLevel(opts.optLevel),
+    .velDebugInfo = opts.debugLevel > 0,
+    .velIsTestBuild = opts.isTestBuild,
+    .velCfgFlags = try cloneFlags(a, opts.cfgFlags.asSlice()),
+  };
+  decl := try DeclSession.make(a, false);
+  decl.features = featuresFromOptions(opts);
+  body := try BodyCacheStore.make(a, false);
+  compiled := try CU.compileVelUnitWithSyms(a, &unit, &velCfg, edges, mods.ifaces.asSlice(), mods.ids.asSlice(),
+    b.mode, b.target, b.hosted, b.cfg, b.modeHash, &mut decl, &mut body, persist, &pp.chunkPool, &pp.embedPool,
+    &mut pp.idents, b.policy, opts.dumpSsa, opts.trace, cSymbols);
+  if (try formatResolvedDiagnostics(a, errors, compiled.unit.diagnostics.asSlice()) || compiled.unit.hasErrors) {
+    try errors.pushBytes(compiled.unit.errorDetail.asBytes());
+    return .Ok(false);
+  }
+  if (!b.llvm && !b.cfg.emitDebug) {
+    if (b.target.id() == TargetId.Aarch64AppleDarwin) {
+      try CU.qualifyA64LocalSymbolsByModule(a, &mut compiled.unit.a64Fragment, &mut compiled.unit.localSymbols, path);
+    } else {
+      try CU.qualifyX86LocalSymbolsByModule(a, &mut compiled.unit.x86Fragment, &mut compiled.unit.localSymbols, path);
+    }
+  }
+  if (errors.len() != oldLen) { mods.hasWarnings = true; }
+  if (cacheable && errors.len() == oldLen) {
+    if (!(try cacheUnit(b, &mut compiled.unit, file, fk, persist, errors))) { return .Ok(false); }
+    try persist.storeVelInterface(ik, &compiled.iface);
+  }
+  if (opts.dumpSsa) { try errors.pushBytes(compiled.ssaDump.asBytes()); }
+  if (opts.trace || opts.dumpCache) {
+    try appendTrace(errors, opts, path, compiled.iface.interfaceHash, false,
+      start.elapsed().asMs(), body.bodiesReplayed, body.bodiesRun);
+  }
+  try mods.ifaces.push(replace(&mut compiled.iface, try ModuleInterface.empty(a, "")));
+  try mods.units.push(replace(&mut compiled.unit, CompiledUnit.empty(a)));
+  try mods.dirty.push(true);
+  return .Ok(true);
+}
+
+fn collectTests(a: AllocRef, graph: &ModuleGraph, count: usize, entryStd: bool, all: bool, mods: &mut Modules) -> Result<bool, AllocError> {
+  const order := graph.topoOrder.asSlice();
+  const nodes := graph.modules.asSlice();
+  eligible := Vec<usize>.new(a);
+  i: usize = 0;
+  while (i < order.len) {
+    idx := (usize)order[i];
+    path := nodes[idx].canonicalPath.asBytes();
+    if (all || (entryStd && idx < count) || !MG.isStdModulePath(path)) {
+      j := eligible.len();
+      try eligible.push(i);
+      while (j > 0) {
+        prev := eligible.asSlice()[j - 1];
+        if (!lessBytes(path, nodes[(usize)order[prev]].canonicalPath.asBytes())) { break; }
+        eligible.asMutSlice()[j] = prev;
+        j = j - 1;
+      }
+      eligible.asMutSlice()[j] = i;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while (i < eligible.len()) {
+    idx := eligible.asSlice()[i];
+    try appendTestRecords(a, &mut mods.tests, mods.units.asSlice()[idx].testDecls.asSlice());
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn buildModules(
+  b: Build,
+  graph: &ModuleGraph,
+  cSymbols: &[ByteBuf],
+  mods: &mut Modules,
+  persist: &mut PersistCache,
+  errors: &mut ByteBuf,
+) -> Result<bool, AllocError> {
+  const a := b.alloc;
+  order := graph.topoOrder.asSlice();
+  i: usize = 0;
+  while (i < order.len) {
+    node := &graph.modules.asSlice()[(usize)order[i]];
+    if (!(try compileModule(b, node, mods, persist, cSymbols, errors))) { return .Ok(false); }
+    try mods.ids.push(node.id);
+    try mods.names.push(try ByteBuf.fromSlice(a, node.filePath.asBytes()));
+    if (b.opts.dumpInterface) {
+      try errors.pushStr("--- dump:interface ");
+      try errors.pushBytes(node.canonicalPath.asBytes());
+      try errors.pushStr(" ---\n");
+      text := try MI.formatInterface(a, &mods.ifaces.asSlice()[mods.ifaces.len() - 1]);
+      try errors.pushBytes(text.asBytes());
+    }
+    i = i + 1;
+  }
+  if let .Some(out) = &b.opts.emitHeader {
+    abs := try resolveAgainst(a, b.workingDir, out.asBytes());
+    if let .Err(msg) = try Header.emitCHeader(a, mods.ifaces.asSlice(), abs.asStr()) {
+      try errors.pushBytes(msg.asBytes());
+      return .Ok(false);
+    }
+  }
+  return .Ok(true);
+}
+
+// Compile the integer helpers last because the decimal and floating-point
+// runtimes can introduce additional 128-bit arithmetic.
+fn addDirectRuntime(b: Build, units: &mut Vec<CompiledUnit>, errors: &mut ByteBuf) -> Result<bool, AllocError> {
+  const a := b.alloc;
+  names: [4]&[u8] = { "rt_atomic.c", "rt_decimal.c", "rt_float.c", "rt_int.c" };
+  i: usize = 0;
+  while (i < 4) {
+    need := match i {
+      0 => CU.a64UnitsNeedAtomicRt(units.asSlice()),
+      1 => CU.a64UnitsNeedDecimalRt(units.asSlice()),
+      2 => CU.a64UnitsNeedFloatRt(units.asSlice()),
+      _ => CU.a64UnitsNeedIntRt(units.asSlice()),
+    };
+    if (need) {
+      source := try CU.findRuntimeSource(a, b.workingDir, names[i]);
+      if (Type.isVariant(&source, .None) && b.exeDir.len > 0) {
+        source = try CU.findRuntimeSource(a, b.exeDir, names[i]);
+      }
+      if let .Some(path) = source {
+        paths := Vec<ByteBuf>.new(a);
+        try paths.push(path);
+        if (!(try compileCInputs(b, paths.asSlice(), true, units, errors))) { return .Ok(false); }
+      }
+    }
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+fn linkModules(
+  b: Build,
+  tools: &CcTools,
+  objects: &[ByteBuf],
+  mods: &mut Modules,
+  diagnostics: ByteBuf,
+) -> Result<CcOutcome, AllocError> {
+  const a := b.alloc;
+  const opts := b.opts;
+  const isDarwin := b.target.id() == TargetId.Aarch64AppleDarwin || b.target.id() == TargetId.X8664AppleDarwin;
+  sdk := ByteBuf.new(a);
+  if (isDarwin && b.hosted) {
+    if let .Some(sr) = &opts.sysroot {
+      sdk = try resolveAgainst(a, b.workingDir, sr.asBytes());
+    } else if let .Some(root) = try CU.detectMacOsSdkRoot(a) {
+      sdk = root;
+    }
+  }
+  errors := diagnostics;
+  linkInputs := try buildNativeLinkInputs(a, opts, objects, b.workingDir, isDarwin);
+  if (opts.trace) { try errors.pushStr("[3/link]\n"); }
+  if (b.llvm) {
+    mode := PpMode.fromTargetWithFeatures(b.mode, b.target, b.hosted, featuresFromOptions(opts));
+    pp := try PpSession.makeWithMode(a, mode, false);
+    decl := try DeclSession.make(a, false);
+    decl.features = featuresFromOptions(opts);
+    body := try BodyCacheStore.make(a, false);
+    noForced: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+    build := (LlvmBuild){
+      .opts = opts,
+      .target = b.target,
+      .workingDir = b.workingDir,
+      .exeDir = b.exeDir,
+      .tools = tools,
+      .unitCfg = b.cfg,
+      .inputs = mods.names.asSlice(),
+      .dirtyUnits = mods.dirty.asSlice(),
+      .nativeLinkInputs = linkInputs.asSlice(),
+      .sdkRoot = sdk.asBytes(),
+      .paths = b.paths,
+      .predefs = b.predefs,
+      .forced = noForced,
+      .policy = b.policy,
+      .modeHash = b.modeHash,
+      .hosted = b.hosted,
+      .ppMode = mode,
+    };
+    return runLlvmBackend(a, build, &mut mods.units, &mut pp, &mut decl, &mut body, errors);
+  }
+  if (opts.action == CcAction.Link && b.target.id() == TargetId.Aarch64AppleDarwin
+    && !(try addDirectRuntime(b, &mut mods.units, &mut errors))) {
+    return .Ok(failBuild(a, errors));
+  }
+  ok := try emitDirectCompileOutputs(a, opts, b.target, b.workingDir, b.hosted, CU.ssaOptLevel(opts.optLevel),
+    mods.names.asSlice(), linkInputs.asSlice(), sdk.asBytes(), &mut mods.units, &mut errors);
+  return .Ok((CcOutcome){ .status = ok ? 0 : 1, .output = ByteBuf.new(a), .errors = errors });
+}
+
+// A fast path for builds whose complete input set is the module graph.
+// Native objects, C sources, and C imports also depend on external files.
+fn noOpOutput(b: Build, entry: &[u8], persist: &PersistCache) -> Result<ByteBuf, AllocError> {
+  const a := b.alloc;
+  const opts := b.opts;
+  if (!persist.isEnabled() || opts.inputs.len() != 1 || Type.isVariant(&opts.emitHeader, .Some)
+    || opts.linkerArgs.len() != 0 || opts.linkDirs.len() != 0 || opts.linkLibs.len() != 0
+    || opts.usePthread || Type.isVariant(&opts.testRunnerPath, .Some)
+    || (opts.action != CcAction.Link && opts.action != CcAction.CompileObject)) {
+    return .Ok(ByteBuf.new(a));
+  }
+  if (opts.action == CcAction.CompileObject) {
+    name := try ByteBuf.fromSlice(a, defaultObjectName(entry));
+    try name.pushStr(".o");
+    if let .Some(dir) = &opts.outDir {
+      abs := try resolveAgainst(a, b.workingDir, dir.asBytes());
+      return joinPath(a, abs.asBytes(), name.asBytes());
+    }
+    if (Type.isVariant(&opts.output, .None)) { return joinPath(a, b.workingDir, name.asBytes()); }
+  }
+  if let .Some(out) = &opts.output { return resolveAgainst(a, b.workingDir, out.asBytes()); }
+  return joinPath(a, b.workingDir, "a.out");
+}
+
+fn noOpKey(b: Build, entry: &[u8], stdlib: &[u8], output: &[u8], tools: &CcTools) -> Result<Key128, AllocError> {
+  const opts := b.opts;
+  root := match &opts.rootDir {
+    .Some(path) => try resolveAgainst(b.alloc, b.workingDir, path.asBytes()),
+    .None => try ByteBuf.fromSlice(b.alloc, dirName(entry)),
+  };
+  flags := ContentHash.stream();
+  flags.appendWord((u64)opts.lto, 4);
+  flags.appendByte(opts.includeStdlibTests ? 1 : 0);
+  flags.appendWord((u64)stdlib.len, 4);
+  flags.append(stdlib);
+  flags.append(tools.clang.asBytes());
+  target := b.target.target();
+  return .Ok(makeVelNoOpKey(opts.action == CcAction.Link ? 2 : 1, entry, root.asBytes(), target.name(),
+    (u32)opts.optLevel, b.llvm ? 2 : 0, (u32)opts.debugLevel, opts.isTestBuild,
+    b.modeHash, flags.finish(), output, ContentHash.of(b.exePath)));
+}
+
+// Every canonical module has two possible locations. A new competing file
+// must invalidate even an otherwise unchanged build so discovery can flag it.
+fn appendAlternatePath(a: AllocRef, graph: &ModuleGraph, node: &ModuleNode, absent: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  const canonical := node.canonicalPath.asBytes();
+  const std := MG.isStdModulePath(canonical);
+  const base := std ? graph.stdlibDir.asBytes() : graph.rootDir.asBytes();
+  const rel := std ? MG.stripStdModulePath(canonical) : canonical;
+  if (base.len == 0 || rel.len == 0) { return .Ok(true); }
+  path := ByteBuf.new(a);
+  i: usize = 0;
+  while (i < rel.len) {
+    try path.push(rel[i] == '.' ? '/' : rel[i]);
+    i = i + 1;
+  }
+  file := try joinPath(a, base, path.asBytes());
+  dir := try joinPath(a, file.asBytes(), "mod.vel");
+  try file.pushStr(".vel");
+  if (sameBytes(node.filePath.asBytes(), file.asBytes())) { try absent.push(dir); }
+  else if (sameBytes(node.filePath.asBytes(), dir.asBytes())) { try absent.push(file); }
+  return .Ok(true);
+}
+
+fn linkDigest(key: Key128, fragments: &[Key128]) -> ContentHash {
+  digest := ContentHash.stream();
+  digest.appendStr("vel-link-v1:");
+  digest.appendWord(key.high, 8);
+  digest.appendWord(key.low, 8);
+  digest.appendWord((u64)fragments.len, 4);
+  i: usize = 0;
+  while (i < fragments.len) {
+    digest.appendWord(fragments[i].high, 8);
+    digest.appendWord(fragments[i].low, 8);
+    i = i + 1;
+  }
+  return digest.finish();
+}
+
+fn anyDirty(dirty: &[bool]) -> bool {
+  i: usize = 0;
+  while (i < dirty.len) {
+    if (dirty[i]) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn recordNoOp(a: AllocRef, graph: &ModuleGraph, key: Key128, digest: ContentHash, output: &[u8], persist: &mut PersistCache) -> Result<bool, AllocError> {
+  present := Vec<ByteBuf>.new(a);
+  absent := Vec<ByteBuf>.new(a);
+  nodes := graph.modules.asSlice();
+  i: usize = 0;
+  while (i < nodes.len) {
+    node := &nodes[i];
+    try present.push(try ByteBuf.fromSlice(a, node.filePath.asBytes()));
+    try appendAlternatePath(a, graph, node, &mut absent);
+    i = i + 1;
+  }
+  return persist.recordVelNoOp(key, (u32)nodes.len, digest, output, present.asSlice(), absent.asSlice(), "");
+}
+
+fn compileGraph(
+  b: Build,
+  entry: &[u8],
+  sources: &[ByteBuf],
+  objects: &[ByteBuf],
+  tools: &CcTools,
+  persist: &mut PersistCache,
+) -> Result<CcOutcome, AllocError> {
+  const a := b.alloc;
+  const opts := b.opts;
+  errors := ByteBuf.new(a);
+  stdlib := try resolveVelStdlibDir(a, opts, b.workingDir, b.exeDir);
+  output := try noOpOutput(b, entry, persist);
+  const allowNoOp := output.len() != 0 && !sameBytes(output.asBytes(), "/dev/null");
+  key := (Key128){ .high = 0, .low = 0 };
+  if (allowNoOp) {
+    key = try noOpKey(b, entry, stdlib.asBytes(), output.asBytes(), tools);
+    if (!opts.dumpGraph && !opts.dumpInterface && !opts.dumpCache && !opts.dumpSsa && !opts.dumpLlvm) {
+      if let .Some(hit) = try persist.tryVelNoOpHit(key) {
+        try errors.pushBytes(hit.stderrBytes.asBytes());
+        if (opts.trace) {
+          try errors.pushStr("[0/noop] HIT (");
+          try appendDecimalU32(&mut errors, hit.moduleCount);
+          try errors.pushStr(" modules verified via statBatch) -> ");
+          try errors.pushBytes(output.asBytes());
+          try errors.push('\n');
+        }
+        return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errors });
+      }
+    }
+  }
+  const discoverStart := Instant.now();
+  if (opts.isTestBuild) {
+    runner := match &opts.testRunnerPath {
+      .Some(custom) => try resolveAgainst(a, b.workingDir, custom.asBytes()),
+      .None => try joinPath(a, stdlib.asBytes(), "testing/runner.vel"),
+    };
+    if (!fs.exists(a, runner.asStr())) {
+      try appendDiagnostic(&mut errors, runner.asBytes(), 1, 1, DiagCode.TestRunnerMissing, "test runner file not found");
+      return .Ok(failBuild(a, errors));
+    }
+  }
+  discovery := try discoverGraph(a, opts, b.workingDir, entry, stdlib.asBytes(), persist);
+  if (!discovery.result.ok) {
+    diags := discovery.result.diagnostics.asSlice();
+    i: usize = 0;
+    while (i < diags.len) {
+      d := &diags[i];
+      try appendDiagnostic(&mut errors, d.filePath.asBytes(), d.line, d.col, d.code, d.message.asBytes());
+      i = i + 1;
+    }
+    return .Ok(failBuild(a, errors));
+  }
+  if (opts.trace) {
+    try errors.pushStr("[1/discover] ");
+    try errors.pushU64((u64)discovery.result.graph.modules.len());
+    try errors.pushStr(" module(s), ");
+    try errors.pushU64((u64)discovery.result.graph.levels.len());
+    try errors.pushStr(" level(s) (");
+    try errors.pushU64(discoverStart.elapsed().asMs());
+    try errors.pushStr("ms, scan_hit=");
+    try errors.pushU64(persist.counters.scansHit);
+    try errors.pushStr(" scan_miss=");
+    try errors.pushU64(persist.counters.scansBuilt);
+    try errors.pushStr(")\n");
+  }
+  if (opts.dumpGraph) {
+    dump := try MG.formatGraph(a, &discovery.result.graph);
+    try errors.pushStr("--- dump:graph ---\n");
+    try errors.pushBytes(dump.asBytes());
+  }
+  mods := newModules(a);
+  if (!(try synthesizeHeaders(b, &mut discovery.result.graph, &mut mods, persist, &mut errors))) {
+    return .Ok(failBuild(a, errors));
+  }
+  const hasCHeaders := mods.ids.len() > 0;
+  cUnits := Vec<CompiledUnit>.new(a);
+  compileEarly := opts.isTestBuild && Type.isVariant(&opts.emitHeader, .None);
+  if (compileEarly && !(try compileCInputs(b, sources, false, &mut cUnits, &mut errors))) {
+    return .Ok(failBuild(a, errors));
+  }
+  syms := try RT.collectDefinedFnSymsFromUnits(a, cUnits.asSlice());
+  if (!(try buildModules(b, &discovery.result.graph, syms.asSlice(), &mut mods, persist, &mut errors))) {
+    return .Ok(failBuild(a, errors));
+  }
+  if (!compileEarly && !(try compileCInputs(b, sources, false, &mut cUnits, &mut errors))) {
+    return .Ok(failBuild(a, errors));
+  }
+  if (opts.action == CcAction.SyntaxOnly) {
+    return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errors });
+  }
+  const canRecord := allowNoOp && !mods.hasWarnings && !hasCHeaders;
+  const digest := linkDigest(key, mods.fragmentKeys.asSlice());
+  if (canRecord && !anyDirty(mods.dirty.asSlice()) && (try persist.tryVelLinkUnchanged(key, digest, output.asBytes()))) {
+    try recordNoOp(a, &discovery.result.graph, key, digest, output.asBytes(), persist);
+    if (opts.trace) {
+      try errors.pushStr("[3/link] SKIP (all fragments unchanged -> ");
+      try errors.pushBytes(output.asBytes());
+      try errors.pushStr(")\n");
+    }
+    return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errors });
+  }
+  if (opts.action == CcAction.Link) {
+    i: usize = 0;
+    while (i < cUnits.len()) {
+      try mods.units.push(replace(&mut cUnits.asMutSlice()[i], CompiledUnit.empty(a)));
+      try mods.names.push(try ByteBuf.fromSlice(a, sources[i].asBytes()));
+      try mods.dirty.push(true);
+      i = i + 1;
+    }
+    if (opts.isTestBuild) {
+      const stdPath := stdlib.asBytes();
+      const entryStd := stdPath.len > 0 && entry.len > stdPath.len && entry[stdPath.len] == '/' && sameBytes(entry[0..stdPath.len], stdPath);
+      try collectTests(a, &discovery.result.graph, discovery.projModCount, entryStd, opts.includeStdlibTests, &mut mods);
+      const fallback := !RT.unitsDefineFunctionSymbol(mods.units.asSlice(), "__vel_test_fail_unhandled");
+      meta := try RT.buildTestMetaUnit(a, mods.tests.asSlice(), b.target, b.llvm, fallback);
+      try mods.units.push(meta);
+      try mods.names.push(try ByteBuf.fromStr(a, "__vel_test_meta_unit"));
+      try mods.dirty.push(true);
+    }
+  }
+  outcome := try linkModules(b, tools, objects, &mut mods, errors);
+  if (outcome.status == 0 && canRecord) {
+    try recordNoOp(a, &discovery.result.graph, key, digest, output.asBytes(), persist);
+  }
+  return .Ok(outcome);
+}
+
+fn runVelCompileCommand(
+  a: AllocRef,
+  opts: &CcOptions,
+  target: &CTarget,
+  workingDir: &[u8],
+  exeDir: &[u8],
+  exePath: &[u8],
+  tools: &CcTools,
+) -> Result<CcOutcome, AllocError> {
+  const hosted := match opts.hosted { .Some(v) => v, .None => true };
+  const mode := (LanguageMode){ .standard = CStandard.C23, .gnuExtensions = opts.mode.gnuExtensions };
+  const level := CU.ssaOptLevel(opts.optLevel);
+  const direct := LLVM.isDirectTarget(target);
+  const useLlvm := match opts.backend {
+    CcBackend.Direct => false,
+    CcBackend.Llvm => true,
+    CcBackend.Auto => !level.isNone() || !direct,
+  };
+  if (!useLlvm && !direct) {
+    msg := try ByteBuf.fromStr(a, "vel: target requires --backend=llvm\n");
+    return .Ok((CcOutcome){ .status = 2, .output = ByteBuf.new(a), .errors = msg });
+  }
+  cfg := useLlvm ? UnitCodegenConfig.llvm(level) : UnitCodegenConfig.forLevel(level);
+  cfg.emitDebug = opts.debugLevel > 0;
+  cfg.emitSeenTable = opts.isTestBuild;
+  cfg.x86Features = try resolveX86Features(a, opts, target);
+  policy := try WarningPolicy.fromOptions(a, opts);
+  sources := Vec<ByteBuf>.new(a);
+  objects := Vec<ByteBuf>.new(a);
+  entry := ByteBuf.new(a);
+  inputs := opts.inputs.asSlice();
+  i: usize = 0;
+  while (i < inputs.len) {
+    raw := inputs[i].asBytes();
+    abs := try resolveAgainst(a, workingDir, raw);
+    if (opts.action == CcAction.Link && (endsWithBytes(raw, ".o") || endsWithBytes(raw, ".a"))) {
+      try objects.push(abs);
+    } else if (endsWithBytes(raw, ".c")) {
+      try sources.push(abs);
+    } else if (entry.len() == 0) {
+      entry = try path_mod.normalize(a, abs.asStr());
+    }
+    i = i + 1;
+  }
+  if (entry.len() == 0) {
+    return .Ok(failBuild(a, try ByteBuf.fromStr(a, "vel: no entry module provided\n")));
+  }
+  cacheDir := ByteBuf.new(a);
+  if let .Some(d) = &opts.cacheDir { cacheDir = try resolveAgainst(a, workingDir, d.asBytes()); }
+  persist := try openPersistForDriver(a, !opts.noDiskCache && !opts.differential, cacheDir.asBytes(), exePath);
+  paths := try setupCompilePaths(a, opts, target, workingDir, exeDir, tools, hosted);
+  modePP := PpMode.fromTargetWithFeatures(mode, target, hosted, featuresFromOptions(opts));
+  predefs := match try buildCompilePredefs(a, opts, target, workingDir, &modePP) {
+    .Ok(value) => value,
+    .Err(msg) => { return .Ok(failBuild(a, msg)); },
+  };
+  semanticFlags := ContentHash.stream();
+  const flags := computeUnitFlagsHash(&paths, opts.forcedIncludes.asSlice(), opts, cfg.x86Features);
+  semanticFlags.appendWord(flags.high, 8);
+  semanticFlags.appendWord(flags.low, 8);
+  semanticFlags.appendWord((u64)opts.optLevel, 4);
+  semanticFlags.appendByte(hosted ? 1 : 0);
+  semanticFlags.appendByte(opts.strictUnsafe ? 1 : 0);
+  semanticFlags.appendByte(opts.isTestBuild ? 1 : 0);
+  i = 0;
+  while (i < opts.cfgFlags.len()) {
+    const flag := opts.cfgFlags.asSlice()[i].asBytes();
+    semanticFlags.appendWord((u64)flag.len, 4);
+    semanticFlags.append(flag);
+    i = i + 1;
+  }
+  targetObj := target.target();
+  const hash := DC.computeDeclModeHash(mode, targetObj.name(), semanticFlags.finish());
+  build := (Build){
+    .alloc = a,
+    .opts = opts,
+    .target = target,
+    .mode = mode,
+    .hosted = hosted,
+    .llvm = useLlvm,
+    .cfg = &cfg,
+    .modeHash = hash,
+    .policy = &policy,
+    .paths = &paths,
+    .predefs = predefs.asBytes(),
+    .workingDir = workingDir,
+    .exeDir = exeDir,
+    .exePath = exePath,
+  };
+  outcome := try compileGraph(build, entry.asBytes(), sources.asSlice(), objects.asSlice(), tools, &mut persist);
+  try persist.flush();
+  return .Ok(outcome);
+}
+
+fn discoverClang(a: AllocRef) -> Result<ByteBuf, AllocError> {
+  c0: str = "/opt/homebrew/opt/llvm/bin/clang";
+  c1: str = "/usr/local/opt/llvm/bin/clang";
+  c2: str = "/usr/bin/clang";
+  cands: [3]str = { c0, c1, c2 };
+  i: usize = 0;
+  while (i < 3) {
+    if (fs.exists(a, cands[i])) {
+      return ByteBuf.fromStr(a, cands[i]);
+    }
+    i = i + 1;
+  }
+  return .Ok(ByteBuf.new(a));
+}
+
+/// Executes `vel` for `args` (arguments excluding the program name), `defaultTarget` (host target),
+/// `workingDir`, `exePath`, and `hostTools` (Clang + `PATH` for the LLVM backend).
+pub fn runArgsWithTools(
+  a: AllocRef,
+  args: &[ByteBuf],
+  defaultTarget: SemTarget,
+  workingDir: &[u8],
+  exePath: &[u8],
+  hostTools: CcTools,
+) -> Result<CcOutcome, AllocError> {
+  exeDirBytes := try resolveExeDir(a, workingDir, exePath);
+  exeDir := exeDirBytes.asBytes();
+  opts := match CcOptions.parse(a, args) {
+    .Ok(v) => v,
+    .Err(err) => {
+      return match err {
+        CcOptionsError.Invalid(invalid) => {
+          msg := try ByteBuf.fromStr(a, "vel: ");
+          try msg.pushBytes(invalid.reason.asBytes());
+          try msg.pushStr("\nRun `vel --help` for usage.\n");
+          return .Ok((CcOutcome){ .status = 2, .output = ByteBuf.new(a), .errors = msg });
+        },
+        CcOptionsError.Alloc(oom) => .Err(oom),
+      };
+    },
+  };
+
+  if (opts.help) {
+    return .Ok((CcOutcome){
+      .status = 0,
+      .output = try ByteBuf.fromStr(a, helpText()),
+      .errors = ByteBuf.new(a),
+    });
+  }
+
+  // `--clang=<path>` wins over the host-resolved Clang, which wins over the probed install paths.
+  tools := hostTools;
+  if (Type.isVariant(&opts.clangPath, .Some)) {
+    explicit := &Type.payload(&opts.clangPath, .Some);
+    tools.clang = try resolveAgainst(a, workingDir, explicit.asBytes());
+  }
+  if (!tools.hasClang()) {
+    tools.clang = try discoverClang(a);
+  }
+  if (tools.pathEnv.len() == 0) {
+    tools.pathEnv = try ByteBuf.fromStr(
+      a,
+      "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/opt/lld/bin"
+    );
+  }
+
+  resolvedTarget := CTarget.forTarget(defaultTarget);
+  if (Type.isVariant(&opts.targetTriple, .Some)) {
+    tripleVal := &Type.payload(&opts.targetTriple, .Some);
+    match CTarget.resolve(tripleVal.asStr()) {
+      .Some(ct) => { resolvedTarget = ct; },
+      .None => {
+        err := try ByteBuf.fromStr(a, "vel: unsupported target `");
+        try err.pushBytes(tripleVal.asBytes());
+        try err.pushStr("`\n");
+        return .Ok((CcOutcome){ .status = 2, .output = ByteBuf.new(a), .errors = err });
+      },
+    };
+  }
+
+  if (Type.isVariant(&opts.projectDatabase, .Some)) {
+    dbPath := &Type.payload(&opts.projectDatabase, .Some);
+    po := try ProjectSession.runProject(a, &opts, dbPath.asBytes(), &resolvedTarget, workingDir, exeDir);
+    poErrs := replace<ByteBuf>(&mut po.errors, ByteBuf.new(a));
+    return .Ok((CcOutcome){ .status = po.status, .output = ByteBuf.new(a), .errors = poErrs });
+  }
+
+  if (opts.inputs.len() == 0 && Type.isVariant(&opts.unitsFile, .None) && Type.isVariant(&opts.projectDatabase, .None)) {
+    return .Ok((CcOutcome){
+      .status = 2,
+      .output = ByteBuf.new(a),
+      .errors = try ByteBuf.fromStr(a, "vel: no input files\n"),
+    });
+  }
+
+  if (hasVelInput(opts.inputs.asSlice()) && (opts.action == CcAction.SyntaxOnly || opts.action == CcAction.CompileObject || opts.action == CcAction.Link)) {
+    return runVelCompileCommand(a, &opts, &resolvedTarget, workingDir, exeDir, exePath, &tools);
+  }
+  cTools := try CLLVM.CcTools.make(a, tools.clang.asBytes(), tools.pathEnv.asBytes());
+  result := try CDriver.runArgsWithTools(a, args, defaultTarget, workingDir, exePath, cTools);
+  return .Ok((CcOutcome){
+    .status = result.status,
+    .output = replace(&mut result.output, ByteBuf.new(a)),
+    .errors = replace(&mut result.errors, ByteBuf.new(a)),
+  });
+}
+
+/// As [`runArgs`], resolving compiler-owned headers and runtime sources beside `exePath`.
+pub fn runArgsWithExe(
+  a: AllocRef,
+  args: &[ByteBuf],
+  defaultTarget: SemTarget,
+  workingDir: &[u8],
+  exePath: &[u8],
+) -> Result<CcOutcome, AllocError> {
+  return runArgsWithTools(a, args, defaultTarget, workingDir, exePath, CcTools.none(a));
+}
+
+/// Executes `vel` for `args` (arguments excluding the program name), `defaultTarget` (host target),
+/// and absolute `workingDir`.
+pub fn runArgs(
+  a: AllocRef,
+  args: &[ByteBuf],
+  defaultTarget: SemTarget,
+  workingDir: &[u8],
+) -> Result<CcOutcome, AllocError> {
+  emptyExe: &[u8] = "";
+  return runArgsWithTools(a, args, defaultTarget, workingDir, emptyExe, CcTools.none(a));
+}

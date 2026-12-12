@@ -1,0 +1,496 @@
+//! Record type, symbol and interface dependencies for incremental function body reuse.
+import c.ident as Ident
+import c.ident { IdentTable }
+import c.macro_table { ChunkPool }
+import c.token as Tok
+import lang.body_cache { BodyReadSet, IfaceHashBinding }
+import lang.interfaces { InterfaceRegistry }
+import lang.scope { DeclKind, ScopeTable }
+import lang.stmt { TypedBody }
+import lang.type { TypeArena, TypeId, TypeKind }
+import lang.typed_tree {
+  EffectThunkKind, ExprKind, FunctionBodyRecord, NO_DECL, NO_MONO_TEMPLATE, TypedDecl, TypedUnit
+}
+import semantic.content_hash { ContentHash }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+fn recordInterfaceRead(
+  reads: &mut BodyReadSet,
+  ownerModule: &[u8],
+  ifaceName: &[u8],
+  ifaces: &InterfaceRegistry,
+) -> Result<bool, AllocError> {
+  if (ifaceName.len == (usize)0) {
+    return .Ok(true);
+  }
+  match ifaces.findInterfaceByCanonical(ownerModule, ifaceName) {
+    .Some(idx) => {
+      const irec := &ifaces.interfaces.asSlice()[(usize)idx];
+      try reads.recordIface(ownerModule, ifaceName, true, irec.ifaceHash);
+    },
+    .None => {
+      try reads.recordIface(ownerModule, ifaceName, false, (ContentHash){ .high = 0, .low = 0 });
+    },
+  };
+  return .Ok(true);
+}
+
+/// Builds a snapshot of canonical interface hashes from `InterfaceRegistry` for `BodyReadEnv`.
+pub fn buildIfaceHashBindings(a: AllocRef, ifaces: &InterfaceRegistry) -> Result<Vec<IfaceHashBinding>, AllocError> {
+  const list := ifaces.interfaces.asSlice();
+  out := try Vec<IfaceHashBinding>.withCapacity(a, list.len);
+  i := (usize)0;
+  while (i < list.len) {
+    try out.push((IfaceHashBinding){
+      .ownerModule = try ByteBuf.fromSlice(a, list[i].ownerModule.asBytes()),
+      .ifaceName = try ByteBuf.fromSlice(a, list[i].name.asBytes()),
+      .ifaceHash = list[i].ifaceHash,
+    });
+    i += 1;
+  }
+  return .Ok(out);
+}
+
+fn recordFileIdentReadUnique(
+  reads: &mut BodyReadSet,
+  name: u32,
+  scope: &ScopeTable,
+) -> Result<bool, AllocError> {
+  if (name == Ident.NONE) {
+    return .Ok(true);
+  }
+  const existing := reads.identReads.asSlice();
+  i := (usize)0;
+  while (i < existing.len) {
+    if (existing[i].name == name) {
+      return .Ok(true);
+    }
+    i += 1;
+  }
+  match ScopeTable.peekFileOrdinary(scope, name) {
+    .Some(dr) => {
+      try reads.recordIdent(name, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+    },
+    .None => {},
+  };
+  return .Ok(true);
+}
+
+/// Recursively records any file-scope tag or interface read reached through `ty`.
+/// `visitedTags` deduplicates `TagId.index` across cyclic pointer structs (`O(|V|+|E|)`).
+fn recordTagReadsFromType(
+  reads: &mut BodyReadSet,
+  visitedTags: &mut Vec<u32>,
+  ty: TypeId,
+  types: &TypeArena,
+  scope: &ScopeTable,
+  ifaces: &InterfaceRegistry,
+  idents: &IdentTable,
+  depth: u32,
+) -> Result<bool, AllocError> {
+  if (!ty.isValid() || depth > 16) {
+    return .Ok(true);
+  }
+  const node := types.node(ty);
+  match node.kind {
+    TypeKind.Pointer | TypeKind.Ref | TypeKind.LifetimeApp | TypeKind.Array | TypeKind.Atomic | TypeKind.Qualified | TypeKind.Brand => {
+      try recordTagReadsFromType(reads, visitedTags, node.inner, types, scope, ifaces, idents, depth + 1);
+    },
+    TypeKind.Typedef => {
+      if (node.typedefName.len() > (usize)0) {
+        if let .Some(tdIdent) = IdentTable.lookup(idents, node.typedefName.asBytes()) {
+          try recordFileIdentReadUnique(reads, tdIdent, scope);
+        }
+      }
+      try recordTagReadsFromType(reads, visitedTags, node.inner, types, scope, ifaces, idents, depth + 1);
+    },
+    TypeKind.Function => {
+      try recordTagReadsFromType(reads, visitedTags, node.inner, types, scope, ifaces, idents, depth + 1);
+      const ps := node.params.asSlice();
+      i := (usize)0;
+      while (i < ps.len) {
+        try recordTagReadsFromType(reads, visitedTags, ps[i], types, scope, ifaces, idents, depth + 1);
+        i += 1;
+      }
+    },
+    TypeKind.Tag => {
+      const tagIdx := node.tag.index;
+      const vis := visitedTags.asSlice();
+      vti := (usize)0;
+      while (vti < vis.len) {
+        if (vis[vti] == tagIdx) {
+          return .Ok(true);
+        }
+        vti += 1;
+      }
+
+      try visitedTags.push(tagIdx);
+      const rec := types.tagRecord(node.tag);
+      const tagBytes := rec.identity.tagName.asBytes();
+      if (tagBytes.len > (usize)0) {
+        if let .Some(tagSym) = IdentTable.lookup(idents, tagBytes) {
+          match ScopeTable.peekFileTag(scope, tagSym) {
+            .Some(tr) => {
+              try reads.recordTag(tagSym, true, tr.kind, tr.version, tr.isComplete, tr.contentDigest);
+            },
+            .None => {},
+          };
+        }
+      }
+      if (rec.isDynFatPtr) {
+        try recordInterfaceRead(reads, rec.dynIfaceOwnerModule.asBytes(), rec.dynIfaceName.asBytes(), ifaces);
+      }
+      if (rec.isSliceFatPtr) {
+        try recordTagReadsFromType(reads, visitedTags, rec.sliceElemTy, types, scope, ifaces, idents, depth + 1);
+      }
+      if (rec.isFieldOfEnum || rec.isTagOfEnum) {
+        try recordTagReadsFromType(reads, visitedTags, rec.metaTargetTy, types, scope, ifaces, idents, depth + 1);
+      }
+      // Transitive struct/enum field reads (`#6` §4.2): ensures `Wrapper { h: Handle }` invalidates
+      // when `Handle` changes `Drop`/`Copy`/`owned`/layout!
+      if (depth < 12 && !rec.isDynFatPtr && !rec.isSliceFatPtr && !rec.isClosureFatPtr && !rec.isEffectVal) {
+        if (rec.isTaggedEnum) {
+          const vars := rec.variants.asSlice();
+          vi := (usize)0;
+          while (vi < vars.len) {
+            if (vars[vi].payloadTy.isValid()) {
+              try recordTagReadsFromType(reads, visitedTags, vars[vi].payloadTy, types, scope, ifaces, idents, depth + 1);
+            }
+            vi += 1;
+          }
+        } else {
+          const fields := rec.fields.asSlice();
+          fi := (usize)0;
+          while (fi < fields.len) {
+            if (fields[fi].ty.isValid()) {
+              try recordTagReadsFromType(reads, visitedTags, fields[fi].ty, types, scope, ifaces, idents, depth + 1);
+            }
+            fi += 1;
+          }
+        }
+      }
+    },
+    _ => {},
+  };
+  return .Ok(true);
+}
+
+/// Physical return type for fallible or suspendible effect functions.
+pub fn bodyEffectWireTy(typed: &TypedUnit, declId: u32) -> TypeId {
+  match typed.findEffectFn(declId) {
+    .Some(ei) => {
+      const spec := typed.getEffectFn(ei);
+      if (spec.meta.isEffectFn && (spec.meta.errTy.isValid() || spec.meta.isSuspendible)) {
+        return spec.meta.wireRetTy;
+      }
+      return TypeId.invalid();
+    },
+    .None => { return TypeId.invalid(); },
+  };
+}
+
+/// Records the file-scope identifier read of the declaration `declId` (or spelled `symIdent`) that a
+/// synthesized effect call/slot reference depends on (`S10`).
+fn recordEffectDeclRead(
+  reads: &mut BodyReadSet,
+  declId: u32,
+  symIdent: u32,
+  unitDecls: &[TypedDecl],
+  scope: &ScopeTable,
+) -> Result<bool, AllocError> {
+  name := symIdent;
+  if (declId != NO_DECL && (usize)declId < unitDecls.len) {
+    name = unitDecls[(usize)declId].name;
+  }
+  if (name == Ident.NONE) {
+    return .Ok(true);
+  }
+  match ScopeTable.peekFileOrdinary(scope, name) {
+    .Some(dr) => {
+      try reads.recordIdent(name, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+    },
+    .None => {},
+  };
+  return .Ok(true);
+}
+
+/// Records every type an `S10` effect/service expression mentions as a tag read of `reads`.
+fn recordEffectTypeReads(
+  reads: &mut BodyReadSet,
+  visitedTags: &mut Vec<u32>,
+  tys: &[TypeId],
+  types: &TypeArena,
+  scope: &ScopeTable,
+  ifaces: &InterfaceRegistry,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  i := (usize)0;
+  while (i < tys.len) {
+    try recordTagReadsFromType(reads, visitedTags, tys[i], types, scope, ifaces, idents, 0);
+    i += 1;
+  }
+  return .Ok(true);
+}
+
+/// Slots in `collectBodyReads`'s table of expression types whose tag reads are already recorded.
+const WALKED_TYPES: usize = 256;
+
+/// Collects all file-scope identifier and tag reads performed while checking `tb`.
+pub fn collectBodyReads(
+  a: AllocRef,
+  tb: &TypedBody,
+  bodyRec: &FunctionBodyRecord,
+  unitChunks: &[u32],
+  unitDecls: &[TypedDecl],
+  scope: &ScopeTable,
+  types: &TypeArena,
+  ifaces: &InterfaceRegistry,
+  chunkPool: &ChunkPool,
+  idents: &IdentTable,
+) -> Result<BodyReadSet, AllocError> {
+  reads := BodyReadSet.empty(a);
+  visitedTags := Vec<u32>.new(a);
+  try recordTagReadsFromType(&mut reads, &mut visitedTags, tb.returnTy, types, scope, ifaces, idents, 0);
+  if (bodyRec.selfTy.isValid()) {
+    try recordTagReadsFromType(&mut reads, &mut visitedTags, bodyRec.selfTy, types, scope, ifaces, idents, 0);
+  }
+  const pTypes := bodyRec.paramTypes.asSlice();
+  pi := (usize)0;
+  while (pi < pTypes.len) {
+    try recordTagReadsFromType(&mut reads, &mut visitedTags, pTypes[pi], types, scope, ifaces, idents, 0);
+    pi += 1;
+  }
+
+  // Most expressions of a body share a few types, and a type's tag reads never change within
+  // one body: a small direct-mapped table of the types already walked skips the repeats.
+  walked: [256]u32 = { 0 };
+  wi := (usize)0;
+  while (wi < WALKED_TYPES) {
+    walked[wi] = ~(u32)0;
+    wi += 1;
+  }
+  const exprs := tb.typed.exprs.asSlice();
+  ei := (usize)0;
+  while (ei < exprs.len) {
+    const ex := exprs[ei];
+    const walkedAt := (usize)ex.ty.index % WALKED_TYPES;
+    if (walked[walkedAt] != ex.ty.index) {
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, ex.ty, types, scope, ifaces, idents, 0);
+      walked[walkedAt] = ex.ty.index;
+    }
+    if (ex.kind == ExprKind.DynPack) {
+      const dp := tb.typed.getDynPack(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, dp.dstTy, types, scope, ifaces, idents, 0);
+      if (!dp.isWidenConst && dp.vtableDeclId != NO_DECL && (usize)dp.vtableDeclId < unitDecls.len) {
+        const vd := unitDecls[(usize)dp.vtableDeclId];
+        if (vd.name != Ident.NONE) {
+          match ScopeTable.peekFileOrdinary(scope, vd.name) {
+            .Some(dr) => {
+              try reads.recordIdent(vd.name, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+            },
+            .None => {},
+          };
+        }
+      }
+    } else if (ex.kind == ExprKind.DynCall) {
+      const dc := tb.typed.getDynCall(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, dc.fnPtrTy, types, scope, ifaces, idents, 0);
+      const dynEx := tb.typed.getExpr(dc.dynExprId);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, dynEx.ty, types, scope, ifaces, idents, 0);
+    } else if (ex.kind == ExprKind.ClosurePack) {
+      const dp := tb.typed.getClosurePack(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, dp.dstTy, types, scope, ifaces, idents, 0);
+      const lam := tb.typed.getLambda(dp.lambdaIdx);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, lam.closureTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, lam.logicalFnTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, lam.callFnTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, lam.envTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, lam.retTy, types, scope, ifaces, idents, 0);
+      const lps := lam.params.asSlice();
+      lpi := (usize)0;
+      while (lpi < lps.len) {
+        try recordTagReadsFromType(&mut reads, &mut visitedTags, lps[lpi].ty, types, scope, ifaces, idents, 0);
+        lpi += 1;
+      }
+      const lcs := lam.captures.asSlice();
+      lci := (usize)0;
+      while (lci < lcs.len) {
+        try recordTagReadsFromType(&mut reads, &mut visitedTags, lcs[lci].outerTy, types, scope, ifaces, idents, 0);
+        lci += 1;
+      }
+    } else if (ex.kind == ExprKind.ClosureCall) {
+      const cc := tb.typed.getClosureCall(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, cc.logicalFnTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, cc.callFnTy, types, scope, ifaces, idents, 0);
+    } else if (ex.kind == ExprKind.FnToClosure) {
+      const fc := tb.typed.getFnToClosure(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, fc.dstTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, fc.logicalFnTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, fc.callFnTy, types, scope, ifaces, idents, 0);
+      if (fc.isDirectFn) {
+        if (fc.fnSymIdent != Ident.NONE) {
+          match ScopeTable.peekFileOrdinary(scope, fc.fnSymIdent) {
+            .Some(dr) => {
+              try reads.recordIdent(fc.fnSymIdent, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+            },
+            .None => {
+              try reads.recordIdent(fc.fnSymIdent, false, false, (ContentHash){ .high = 0, .low = 0 });
+            },
+          };
+        }
+        if (fc.fnDeclId != NO_DECL && (usize)fc.fnDeclId < unitDecls.len) {
+          const fd := unitDecls[(usize)fc.fnDeclId];
+          if (fd.name != Ident.NONE && fd.name != fc.fnSymIdent) {
+            match ScopeTable.peekFileOrdinary(scope, fd.name) {
+              .Some(dr) => {
+                try reads.recordIdent(fd.name, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+              },
+              .None => {},
+            };
+          }
+        }
+      }
+    } else if (ex.kind == ExprKind.EffectThunk) {
+      const th := tb.typed.getEffectThunk(ex.lhs);
+      const tys: [5]TypeId = { th.effectTy, th.resTy, th.errTy, th.wireRetTy, th.envTy };
+      const slice: &[TypeId] = { .ptr = &tys[0], .len = 5 };
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents);
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, th.services.asSlice(), types, scope, ifaces, idents);
+      const tcs := th.captures.asSlice();
+      tci := (usize)0;
+      while (tci < tcs.len) {
+        try recordTagReadsFromType(&mut reads, &mut visitedTags, tcs[tci].outerTy, types, scope, ifaces, idents, 0);
+        tci += 1;
+      }
+      if (th.kind == EffectThunkKind.FnCall) {
+        try recordEffectDeclRead(&mut reads, th.calleeDeclId, th.calleeSymIdent, unitDecls, scope);
+      }
+    } else if (ex.kind == ExprKind.EffectRun) {
+      const er := tb.typed.getEffectRun(ex.lhs);
+      const tys: [8]TypeId = {
+        er.operandTy, er.resTy, er.errTy, er.wireRetTy, er.enclosingWireTy, er.srcTagTy, er.retTagTy, er.okTy
+      };
+      const slice: &[TypeId] = { .ptr = &tys[0], .len = 8 };
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents);
+      if (er.isDirectCall) {
+        try recordEffectDeclRead(&mut reads, er.calleeDeclId, Ident.NONE, unitDecls, scope);
+      }
+    } else if (ex.kind == ExprKind.EffectFail) {
+      const fd := tb.typed.getEffectFail(ex.lhs);
+      const tys: [3]TypeId = { fd.errTy, fd.wireRetTy, fd.retTagTy };
+      const slice: &[TypeId] = { .ptr = &tys[0], .len = 3 };
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents);
+    } else if (ex.kind == ExprKind.EffectInterrupt) {
+      if (ex.extra != ~(u32)0) {
+        const wt := (TypeId){ .index = ex.extra };
+        try recordTagReadsFromType(&mut reads, &mut visitedTags, wt, types, scope, ifaces, idents, 0);
+      }
+    } else if (ex.kind == ExprKind.EffectComb) {
+      const cb := tb.typed.getEffectComb(ex.lhs);
+      const tys: [6]TypeId = { cb.srcEffectTy, cb.dstEffectTy, cb.argTy, cb.svcTy, cb.envTy, cb.resultTy };
+      const slice: &[TypeId] = { .ptr = &tys[0], .len = 6 };
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents);
+    } else if (ex.kind == ExprKind.ServiceGet) {
+      const sg := tb.typed.getServiceGet(ex.lhs);
+      const tys: [3]TypeId = { sg.svcTy, sg.dynTy, sg.fnPtrTy };
+      const slice: &[TypeId] = { .ptr = &tys[0], .len = 3 };
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents);
+    } else if (ex.kind == ExprKind.AmbientCall) {
+      const ac := tb.typed.getAmbientCall(ex.lhs);
+      const tys: [2]TypeId = { ac.dynTy, ac.fnPtrTy };
+      const slice: &[TypeId] = { .ptr = &tys[0], .len = 2 };
+      try recordEffectTypeReads(&mut reads, &mut visitedTags, slice, types, scope, ifaces, idents);
+      try recordEffectDeclRead(&mut reads, ac.slotDeclId, Ident.NONE, unitDecls, scope);
+      try recordEffectDeclRead(&mut reads, ac.defaultDeclId, Ident.NONE, unitDecls, scope);
+    } else if (ex.kind == ExprKind.TypeTableRead) {
+      const ttr := tb.typed.getTypeTableRead(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, ttr.targetTy, types, scope, ifaces, idents, 0);
+    } else if (ex.kind == ExprKind.InitVariant) {
+      const iv := tb.typed.getInitVariant(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, iv.enumTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, iv.payloadTy, types, scope, ifaces, idents, 0);
+    } else if (ex.kind == ExprKind.ClosureAlloc) {
+      const ca := tb.typed.getHeapClosureAlloc(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, ca.heapTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, ca.envTy, types, scope, ifaces, idents, 0);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, ca.callFnTy, types, scope, ifaces, idents, 0);
+    } else if (ex.kind == ExprKind.EffectAlloc) {
+      const ea := tb.typed.getHeapEffectAlloc(ex.lhs);
+      try recordTagReadsFromType(&mut reads, &mut visitedTags, ea.heapTy, types, scope, ifaces, idents, 0);
+    }
+    // File-scope objects/functions AND enumeration constants: an enumerator's value is folded into
+    // the body's code, so its declaration digest (which hashes the value) must be a read (§4.4).
+    const isFileRef := ex.kind == ExprKind.DeclRef && ex.declScopeDepth == 0;
+    const isEnumRef := ex.kind == ExprKind.EnumConstRef;
+    if ((isFileRef || isEnumRef) && ex.symIdent != ~(u32)0) {
+      match ScopeTable.peekFileOrdinary(scope, ex.symIdent) {
+        .Some(dr) => {
+          try reads.recordIdent(ex.symIdent, true, dr.kind == DeclKind.Typedef, dr.declDigest);
+        },
+        .None => {
+          try reads.recordIdent(ex.symIdent, false, false, (ContentHash){ .high = 0, .low = 0 });
+        },
+      };
+    }
+    ei += 1;
+  }
+  const extraIdents := tb.typed.extraIdentReads.asSlice();
+  xri := (usize)0;
+  while (xri < extraIdents.len) {
+    try recordFileIdentReadUnique(&mut reads, extraIdents[xri], scope);
+    xri += 1;
+  }
+  const extraTys := tb.typed.extraTypeReads.asSlice();
+  xti := (usize)0;
+  while (xti < extraTys.len) {
+    try recordTagReadsFromType(&mut reads, &mut visitedTags, extraTys[xti], types, scope, ifaces, idents, 0);
+    xti += 1;
+  }
+  const bcrLocals := tb.localDecls.asSlice();
+  bcrLdi := (usize)0;
+  while (bcrLdi < bcrLocals.len) {
+    try recordTagReadsFromType(&mut reads, &mut visitedTags, bcrLocals[bcrLdi].ty, types, scope, ifaces, idents, 0);
+    bcrLdi += 1;
+  }
+  if (bodyRec.monoTemplateIdx == NO_MONO_TEMPLATE) {
+    const bcrRange := bodyRec.bodyRange;
+    const bcrAllChunks := chunkPool.chunks.asSlice();
+    const bcrStartCi := (usize)bcrRange.startChunkInstance;
+    const bcrEndCi := (usize)bcrRange.endChunkInstance;
+    bcrCi := bcrStartCi;
+    while (bcrCi <= bcrEndCi && bcrCi < unitChunks.len) {
+      const bcrChunkId := (usize)unitChunks[bcrCi];
+      if (bcrChunkId < bcrAllChunks.len) {
+        const bcrToks := bcrAllChunks[bcrChunkId].tokens.asSlice();
+        bcrTi := bcrCi == bcrStartCi ? (usize)bcrRange.startTokenIndex : (usize)0;
+        bcrTEnd := bcrCi == bcrEndCi ? (usize)bcrRange.endTokenIndex + 1 : bcrToks.len;
+        if (bcrTEnd > bcrToks.len) {
+          bcrTEnd = bcrToks.len;
+        }
+        while (bcrTi < bcrTEnd) {
+          const bcrTok := bcrToks[bcrTi];
+          if (bcrTok.kind == Tok.TK_IDENT && bcrTok.ident != Ident.NONE) {
+            match ScopeTable.peekFileOrdinary(scope, bcrTok.ident) {
+              .Some(dr) => {
+                if (dr.kind == DeclKind.Typedef
+                  || dr.kind == DeclKind.ModuleAlias
+                  || dr.kind == DeclKind.GenericType
+                  || dr.kind == DeclKind.GenericFn
+                  || dr.kind == DeclKind.Interface) {
+                  try recordFileIdentReadUnique(&mut reads, bcrTok.ident, scope);
+                }
+              },
+              .None => {},
+            };
+          }
+          bcrTi += 1;
+        }
+      }
+      bcrCi += 1;
+    }
+  }
+  return .Ok(reads);
+}

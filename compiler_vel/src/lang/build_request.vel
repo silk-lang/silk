@@ -1,0 +1,786 @@
+//! BuildRequest v1 handling for `vel build|run|plan|test|task|compile`.
+//! The caller supplies the compiler entry point so task compilation and target compilation
+//! share the normal command-line driver, host target and toolchain.
+import lang.llvm_codegen { CcTools }
+import lang.options { CcOutcome }
+import semantic.content_hash { ContentHash }
+import semantic.target { Id as TargetId, Target as SemTarget }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.json { JsonBufWriter, JsonDoc, JsonId, JsonKind }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { replace }
+import std.path as path
+import std.os.fs as os_fs
+import std.os.thread { PollFd, POLLIN, poll }
+import std.proc { Command, Stdio }
+import std.text { endsWith, eq, startsWith }
+import std.testing { expectEqual, expectOk, expectStrEqual, expectTrue, tempDir, testAlloc }
+
+/// Host invocation context. Bind `compile` to `lang.driver.runArgsWithTools`.
+pub owned struct Driver {
+  pub defaultTarget: SemTarget,
+  pub workingDir: ByteBuf,
+  pub exePath: ByteBuf,
+  pub tools: CcTools,
+  pub compile: *fn(AllocRef, &[ByteBuf], SemTarget, &[u8], &[u8], CcTools) -> Result<CcOutcome, AllocError>,
+};
+
+fn invoke(a: AllocRef, driver: &Driver, args: &[ByteBuf]) -> Result<CcOutcome, AllocError> {
+  tools := try CcTools.make(a, driver.tools.clang.asBytes(), driver.tools.pathEnv.asBytes());
+  return driver.compile(a, args, driver.defaultTarget, driver.workingDir.asBytes(), driver.exePath.asBytes(), tools);
+}
+
+fn outcome(a: AllocRef) -> CcOutcome {
+  return (CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = ByteBuf.new(a) };
+}
+
+fn failWith(res: &mut CcOutcome, msg: str) -> Result<bool, AllocError> {
+  res.status = 2;
+  return res.errors.pushStr(msg);
+}
+
+fn setText(dst: &mut ByteBuf, val: str) -> Result<bool, AllocError> {
+  dst.clear();
+  return dst.pushStr(val);
+}
+
+fn resolve(a: AllocRef, base: str, rel: str) -> Result<ByteBuf, AllocError> {
+  if (eq(rel, ".")) { return ByteBuf.fromStr(a, base); }
+  return path.join(a, base, rel);
+}
+
+fn add(a: AllocRef, args: &mut Vec<ByteBuf>, val: str) -> Result<bool, AllocError> {
+  return args.push(try ByteBuf.fromStr(a, val));
+}
+
+fn addPair(a: AllocRef, args: &mut Vec<ByteBuf>, flag: str, val: str) -> Result<bool, AllocError> {
+  try add(a, args, flag);
+  return add(a, args, val);
+}
+
+fn extend(a: AllocRef, args: &mut Vec<ByteBuf>, items: &[ByteBuf]) -> Result<bool, AllocError> {
+  i: usize = 0;
+  while (i < items.len) {
+    try add(a, args, items[i].asStr());
+    i = i + 1;
+  }
+  return .Ok(true);
+}
+
+owned struct TargetRequest {
+  name: ByteBuf,
+  kind: ByteBuf,
+  entry: ByteBuf,
+  root: ByteBuf,
+  out: ByteBuf,
+  opt: ByteBuf,
+  backend: ByteBuf,
+  targetTriple: ByteBuf,
+  cacheDir: ByteBuf,
+  testRunner: ByteBuf,
+  cfgs: Vec<ByteBuf>,
+  extraArgs: Vec<ByteBuf>,
+  linkFlags: Vec<ByteBuf>,
+  cSources: Vec<ByteBuf>,
+  includeDirs: Vec<ByteBuf>,
+  isTest: bool,
+  includeStdlibTests: bool,
+};
+
+fn newTargetRequest(a: AllocRef) -> TargetRequest {
+  return (TargetRequest){
+    .name = ByteBuf.new(a),
+    .kind = ByteBuf.new(a),
+    .entry = ByteBuf.new(a),
+    .root = ByteBuf.new(a),
+    .out = ByteBuf.new(a),
+    .opt = ByteBuf.new(a),
+    .backend = ByteBuf.new(a),
+    .targetTriple = ByteBuf.new(a),
+    .cacheDir = ByteBuf.new(a),
+    .testRunner = ByteBuf.new(a),
+    .cfgs = Vec<ByteBuf>.new(a),
+    .extraArgs = Vec<ByteBuf>.new(a),
+    .linkFlags = Vec<ByteBuf>.new(a),
+    .cSources = Vec<ByteBuf>.new(a),
+    .includeDirs = Vec<ByteBuf>.new(a),
+    .isTest = false,
+    .includeStdlibTests = false,
+  };
+}
+
+owned struct Cli {
+  stdlib: ByteBuf,
+  selected: ByteBuf,
+  request: ByteBuf,
+  cache: ByteBuf,
+  filter: ByteBuf,
+  file: ByteBuf,
+  timeout: ByteBuf,
+  format: ByteBuf,
+  velArgs: Vec<ByteBuf>,
+  passArgs: Vec<ByteBuf>,
+  trace: bool,
+  noCache: bool,
+  verbose: bool,
+  leakCheck: bool,
+  noLeakCheck: bool,
+  direct: TargetRequest,
+};
+
+fn newCli(a: AllocRef) -> Cli {
+  return (Cli){
+    .stdlib = ByteBuf.new(a),
+    .selected = ByteBuf.new(a),
+    .request = ByteBuf.new(a),
+    .cache = ByteBuf.new(a),
+    .filter = ByteBuf.new(a),
+    .file = ByteBuf.new(a),
+    .timeout = ByteBuf.new(a),
+    .format = ByteBuf.new(a),
+    .velArgs = Vec<ByteBuf>.new(a),
+    .passArgs = Vec<ByteBuf>.new(a),
+    .trace = false,
+    .noCache = false,
+    .verbose = false,
+    .leakCheck = false,
+    .noLeakCheck = false,
+    .direct = newTargetRequest(a),
+  };
+}
+
+fn field<'a>(doc: &'a JsonDoc, obj: JsonId, key: str) -> str<'a> {
+  if let .Some(s) = doc.getStr(obj, key) { return s; }
+  return "";
+}
+
+fn validField(doc: &JsonDoc, obj: JsonId, key: str, kind: JsonKind) -> bool {
+  if let .Some(id) = doc.get(obj, key) { return doc.kind(id) == kind; }
+  return true;
+}
+
+fn readList(a: AllocRef, doc: &JsonDoc, id: JsonId, key: str, dst: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+  if let .Some(arr) = doc.get(id, key) {
+    if (doc.kind(arr) != JsonKind.Array) { return .Ok(false); }
+    i: usize = 0;
+    while (i < doc.arrayLen(arr)) {
+      if let .Some(item) = doc.arrayGet(arr, i) {
+        if let .Some(val) = doc.asStr(item) {
+          try add(a, dst, val);
+        } else { return .Ok(false); }
+      } else { return .Ok(false); }
+      i = i + 1;
+    }
+  }
+  return .Ok(true);
+}
+
+fn readTarget(a: AllocRef, doc: &JsonDoc, id: JsonId, req: &mut TargetRequest) -> Result<bool, AllocError> {
+  if (doc.kind(id) != JsonKind.Object) { return .Ok(false); }
+  if (!validField(doc, id, "name", JsonKind.Str)) { return .Ok(false); }
+  try req.name.pushStr(field(doc, id, "name"));
+  if (!validField(doc, id, "kind", JsonKind.Str)) { return .Ok(false); }
+  try req.kind.pushStr(field(doc, id, "kind"));
+  if (!validField(doc, id, "entry", JsonKind.Str)) { return .Ok(false); }
+  try req.entry.pushStr(field(doc, id, "entry"));
+  if (!validField(doc, id, "root", JsonKind.Str)) { return .Ok(false); }
+  try req.root.pushStr(field(doc, id, "root"));
+  if (!validField(doc, id, "out", JsonKind.Str)) { return .Ok(false); }
+  try req.out.pushStr(field(doc, id, "out"));
+  if (!validField(doc, id, "opt", JsonKind.Str)) { return .Ok(false); }
+  try req.opt.pushStr(field(doc, id, "opt"));
+  if (!validField(doc, id, "backend", JsonKind.Str)) { return .Ok(false); }
+  try req.backend.pushStr(field(doc, id, "backend"));
+  if (!validField(doc, id, "targetTriple", JsonKind.Str)) { return .Ok(false); }
+  try req.targetTriple.pushStr(field(doc, id, "targetTriple"));
+  if (!validField(doc, id, "cacheDir", JsonKind.Str)) { return .Ok(false); }
+  try req.cacheDir.pushStr(field(doc, id, "cacheDir"));
+  if (!validField(doc, id, "testRunner", JsonKind.Str)) { return .Ok(false); }
+  try req.testRunner.pushStr(field(doc, id, "testRunner"));
+  if (!(try readList(a, doc, id, "cfgs", &mut req.cfgs))) { return .Ok(false); }
+  if (!(try readList(a, doc, id, "extraArgs", &mut req.extraArgs))) { return .Ok(false); }
+  if (!(try readList(a, doc, id, "linkFlags", &mut req.linkFlags))) { return .Ok(false); }
+  if (!(try readList(a, doc, id, "cSources", &mut req.cSources))) { return .Ok(false); }
+  if (!(try readList(a, doc, id, "includeDirs", &mut req.includeDirs))) { return .Ok(false); }
+  if (!validField(doc, id, "isTest", JsonKind.Bool)) { return .Ok(false); }
+  if let .Some(val) = doc.getBool(id, "isTest") { req.isTest = val; }
+  if (!validField(doc, id, "includeStdlibTests", JsonKind.Bool)) { return .Ok(false); }
+  if let .Some(val) = doc.getBool(id, "includeStdlibTests") { req.includeStdlibTests = val; }
+  if (req.kind.len() == 0) { try req.kind.pushStr("exe"); }
+  if (req.opt.len() == 0) { try req.opt.pushStr("O0"); }
+  if (req.backend.len() == 0) { try req.backend.pushStr("auto"); }
+  return .Ok(true);
+}
+
+fn checkSteps(doc: &JsonDoc, root: JsonId) -> bool {
+  if let .Some(arr) = doc.get(root, "steps") {
+    if (doc.kind(arr) != JsonKind.Array) { return false; }
+    i: usize = 0;
+    while (i < doc.arrayLen(arr)) {
+      if let .Some(step) = doc.arrayGet(arr, i) {
+        if (doc.kind(step) != JsonKind.Object
+          || !validField(doc, step, "name", JsonKind.Str)
+          || !validField(doc, step, "about", JsonKind.Str)
+          || !validField(doc, step, "outDigest", JsonKind.Str)
+          || !validField(doc, step, "key", JsonKind.Str)
+          || !validField(doc, step, "hitTier", JsonKind.Int)
+          || !validField(doc, step, "ran", JsonKind.Bool)) { return false; }
+      } else { return false; }
+      i = i + 1;
+    }
+  }
+  return true;
+}
+
+fn optionValue<'a>(args: &'a [ByteBuf], i: &mut usize, key: str) -> Option<str<'a>> {
+  const s := args[*i].asStr();
+  if (eq(s, key) && *i + 1 < args.len) {
+    *i = *i + 1;
+    return .Some(args[*i].asStr());
+  }
+  if (s.len > key.len && startsWith(s, key) && s[key.len] == '=') {
+    return .Some(s[key.len + 1..]);
+  }
+  return .None;
+}
+
+fn readTestFlag(a: AllocRef, cli: &mut Cli, cwd: str, args: &[ByteBuf], i: &mut usize) -> Result<bool, AllocError> {
+  const s := args[*i].asStr();
+  if let .Some(v) = optionValue(args, i, "--filter") { return setText(&mut cli.filter, v); }
+  if let .Some(v) = optionValue(args, i, "--file") { return setText(&mut cli.file, v); }
+  if let .Some(v) = optionValue(args, i, "--timeout") { return setText(&mut cli.timeout, v); }
+  if let .Some(v) = optionValue(args, i, "--format") { return setText(&mut cli.format, v); }
+  if let .Some(v) = optionValue(args, i, "--test-runner") {
+    _ := replace(&mut cli.direct.testRunner, try resolve(a, cwd, v));
+    return .Ok(true);
+  }
+  if (eq(s, "--no-cache")) { cli.noCache = true; }
+  else if (eq(s, "--verbose") || eq(s, "-v")) { cli.verbose = true; }
+  else if (eq(s, "--leak-check") || eq(s, "--no-leak-check")) {
+    cli.leakCheck = eq(s, "--leak-check");
+    cli.noLeakCheck = !cli.leakCheck;
+  } else if (eq(s, "--include-stdlib-tests")) { cli.direct.includeStdlibTests = true; }
+  else if (eq(s, "-g") || eq(s, "--no-disk-cache") || startsWith(s, "--jobs=")) {
+    try add(a, &mut cli.direct.extraArgs, s);
+  } else if ((eq(s, "-j") || eq(s, "--jobs")) && *i + 1 < args.len) {
+    *i = *i + 1;
+    try addPair(a, &mut cli.direct.extraArgs, s, args[*i].asStr());
+  } else if (eq(s, "-I") && *i + 1 < args.len) {
+    *i = *i + 1;
+    try cli.direct.includeDirs.push(try resolve(a, cwd, args[*i].asStr()));
+  } else if (startsWith(s, "-I") && s.len > 2) {
+    try cli.direct.includeDirs.push(try resolve(a, cwd, s[2..]));
+  } else if ((eq(s, "-L") || eq(s, "-l")) && *i + 1 < args.len) {
+    *i = *i + 1;
+    try addPair(a, &mut cli.direct.linkFlags, s, args[*i].asStr());
+  } else if (startsWith(s, "-L") || startsWith(s, "-l")) {
+    try add(a, &mut cli.direct.linkFlags, s);
+  } else if (!startsWith(s, "-") && endsWith(s, ".vel") && cli.direct.entry.len() == 0) {
+    _ := replace(&mut cli.direct.entry, try resolve(a, cwd, s));
+  } else if (!startsWith(s, "-") && endsWith(s, ".c")) {
+    try cli.direct.cSources.push(try resolve(a, cwd, s));
+  } else { return .Ok(false); }
+  return .Ok(true);
+}
+
+fn parseArgs(a: AllocRef, subcmd: str, cwd: str, args: &[ByteBuf]) -> Result<Cli, AllocError> {
+  cli := newCli(a);
+  try cli.direct.kind.pushStr("exe");
+  try cli.direct.opt.pushStr("O0");
+  try cli.direct.backend.pushStr("auto");
+  cli.direct.isTest = eq(subcmd, "test");
+  i: usize = 0;
+  while (i < args.len) {
+    const s := args[i].asStr();
+    if (eq(s, "--")) {
+      try extend(a, &mut cli.passArgs, args[i + 1..]);
+      break;
+    }
+    if let .Some(v) = optionValue(args, &mut i, "--stdlib") {
+      _ := replace(&mut cli.stdlib, try resolve(a, cwd, v));
+      i = i + 1;
+      continue;
+    }
+    if (!eq(subcmd, "task")) {
+      if let .Some(v) = optionValue(args, &mut i, "--root") {
+        _ := replace(&mut cli.direct.root, try resolve(a, cwd, v));
+        i = i + 1;
+        continue;
+      }
+      if (cli.direct.isTest && (try readTestFlag(a, &mut cli, cwd, args, &mut i))) {
+        i = i + 1;
+        continue;
+      }
+      if (eq(s, "--trace")) { cli.trace = true; }
+      else if (eq(s, "--release") || eq(s, "-O")) { try setText(&mut cli.direct.opt, "O2"); }
+      else if (eq(s, "--debug")) { try setText(&mut cli.direct.opt, "O0"); }
+      else if (eq(s, "-O0") || eq(s, "-O1") || eq(s, "-O2") || eq(s, "-O3") || eq(s, "-Os") || eq(s, "-Oz")) {
+        try setText(&mut cli.direct.opt, s[1..]);
+      } else if (eq(subcmd, "compile") && !startsWith(s, "-") && cli.request.len() == 0) {
+        _ := replace(&mut cli.request, try resolve(a, cwd, s));
+      }
+      const start := i;
+      if let .Some(v) = optionValue(args, &mut i, "--target") { try setText(&mut cli.selected, v); }
+      else if let .Some(v) = optionValue(args, &mut i, "--cache-dir") {
+        _ := replace(&mut cli.cache, try resolve(a, cwd, v));
+      } else if let .Some(v) = optionValue(args, &mut i, "--backend") { try setText(&mut cli.direct.backend, v); }
+      else if let .Some(v) = optionValue(args, &mut i, "--cfg") { try add(a, &mut cli.direct.cfgs, v); }
+      if (start != i) { try add(a, &mut cli.velArgs, s); }
+    }
+    try add(a, &mut cli.velArgs, args[i].asStr());
+    i = i + 1;
+  }
+  if (cli.cache.len() == 0) { _ := replace(&mut cli.cache, try resolve(a, cwd, ".vel-cache")); }
+  return .Ok(cli);
+}
+
+fn compilerArgs(a: AllocRef, t: &TargetRequest, root: str, cli: &Cli) -> Result<Vec<ByteBuf>, AllocError> {
+  args := Vec<ByteBuf>.new(a);
+  const opt := t.opt.asStr();
+  if (eq(opt, "O1") || eq(opt, "O2") || eq(opt, "O3") || eq(opt, "Os") || eq(opt, "Oz")) {
+    flag := try ByteBuf.fromStr(a, "-");
+    try flag.pushStr(opt);
+    try args.push(flag);
+  } else { try add(a, &mut args, "-O0"); }
+  if (eq(t.backend.asStr(), "direct")) { try add(a, &mut args, "--backend=direct"); }
+  if (eq(t.backend.asStr(), "llvm")) { try add(a, &mut args, "--backend=llvm"); }
+  const check := eq(t.kind.asStr(), "check");
+  if (check) { try add(a, &mut args, "-fsyntax-only"); }
+  if (eq(t.kind.asStr(), "obj")) { try add(a, &mut args, "-c"); }
+  if (t.targetTriple.len() > 0) { try addPair(a, &mut args, "--target", t.targetTriple.asStr()); }
+  if (t.root.len() > 0) {
+    try add(a, &mut args, "--root");
+    try args.push(try resolve(a, root, t.root.asStr()));
+  }
+  if (cli.stdlib.len() > 0) { try addPair(a, &mut args, "--stdlib", cli.stdlib.asStr()); }
+  if (t.cacheDir.len() > 0) {
+    cache := try resolve(a, root, t.cacheDir.asStr());
+    _ := fs.mkdirAll(a, cache.asStr());
+    try add(a, &mut args, "--cache-dir");
+    try args.push(cache);
+  }
+  i: usize = 0;
+  while (i < t.cfgs.len()) {
+    try addPair(a, &mut args, "--cfg", t.cfgs.asSlice()[i].asStr());
+    i = i + 1;
+  }
+  if (!check && t.out.len() > 0) {
+    outPath := try resolve(a, root, t.out.asStr());
+    _ := fs.mkdirAll(a, path.parent(outPath.asStr()));
+    try add(a, &mut args, "-o");
+    try args.push(outPath);
+  }
+  if (cli.trace) { try add(a, &mut args, "--trace"); }
+  i = 0;
+  while (i < t.includeDirs.len()) {
+    try add(a, &mut args, "-I");
+    try args.push(try resolve(a, root, t.includeDirs.asSlice()[i].asStr()));
+    i = i + 1;
+  }
+  try extend(a, &mut args, t.extraArgs.asSlice());
+  try extend(a, &mut args, t.linkFlags.asSlice());
+  if (t.isTest) {
+    try add(a, &mut args, "--test");
+    if (t.testRunner.len() > 0) {
+      try add(a, &mut args, "--test-runner");
+      try args.push(try resolve(a, root, t.testRunner.asStr()));
+    }
+    if (t.includeStdlibTests) { try add(a, &mut args, "--include-stdlib-tests"); }
+  }
+  try args.push(try resolve(a, root, t.entry.asStr()));
+  i = 0;
+  while (i < t.cSources.len()) {
+    try args.push(try resolve(a, root, t.cSources.asSlice()[i].asStr()));
+    i = i + 1;
+  }
+  return .Ok(args);
+}
+
+fn targetHash(a: AllocRef, req: &TargetRequest, root: str) -> Result<ByteBuf, AllocError> {
+  s := ContentHash.stream();
+  s.appendStr("vel-test-target-v1:");
+  const entry := try resolve(a, root, req.entry.asStr());
+  const base := try resolve(a, root, req.root.asStr());
+  s.append(entry.asBytes());
+  s.appendByte(0);
+  s.append(base.asBytes());
+  s.appendByte(0);
+  s.append(req.opt.asBytes());
+  s.appendByte(0);
+  s.append(req.backend.asBytes());
+  s.appendByte(0);
+  s.append(req.targetTriple.asBytes());
+  s.appendByte(0);
+  s.append(req.testRunner.asBytes());
+  s.appendByte(req.includeStdlibTests ? 1 : 0);
+  i: usize = 0;
+  while (i < req.cfgs.len()) {
+    s.append(req.cfgs.asSlice()[i].asBytes());
+    s.appendByte(0);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < req.cSources.len()) {
+    s.append(req.cSources.asSlice()[i].asBytes());
+    s.appendByte(0);
+    i = i + 1;
+  }
+  const digits := ContentHash.digits(s.finish());
+  return ByteBuf.fromStr(a, digits.asStr()[0..16]);
+}
+
+// Drain both pipes together. Reading one to EOF first can stall a child writing to the other.
+/// Captures both output streams, appending to `res`, and records the child exit status.
+pub fn runChild(cmd: &mut Command, res: &mut CcOutcome) -> Result<bool, AllocError> {
+  cmd.stdoutMode(Stdio.Pipe);
+  cmd.stderrMode(Stdio.Pipe);
+  child := match cmd.spawn() {
+    .Ok(v) => v,
+    .Err(_) => { return failWith(res, "vel: failed to execute child process\n"); },
+  };
+  fds: [2]PollFd = {
+    { .fd = child.stdoutFd, .events = POLLIN, .revents = 0 },
+    { .fd = child.stderrFd, .events = POLLIN, .revents = 0 },
+  };
+  buf: [4096]u8 = {};
+  while (fds[0].fd >= 0 || fds[1].fd >= 0) {
+    if (unsafe { poll(&mut fds[0], 2, -1) } < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) { continue; }
+      return failWith(res, "vel: failed to poll child process\n");
+    }
+    i: usize = 0;
+    while (i < 2) {
+      if (fds[i].fd >= 0 && fds[i].revents != 0) {
+        const n := unsafe { os_fs.read(fds[i].fd, (*void)&mut buf[0], 4096) };
+        if (n == 0) { fds[i].fd = -1; }
+        else if (n > 0) {
+          if (i == 0) { try res.output.pushBytes(buf[0..(usize)n]); }
+          else { try res.errors.pushBytes(buf[0..(usize)n]); }
+        } else if (unsafe { os_fs.errno() } != os_fs.EINTR) {
+          return failWith(res, "vel: failed to read child output\n");
+        }
+      }
+      i = i + 1;
+    }
+  }
+  match child.waitStatus() {
+    .Ok(st) => { res.status = match st { .Exited(code) => code, .Signaled(_) => 1 }; },
+    .Err(_) => { return failWith(res, "vel: failed to wait for child process\n"); },
+  };
+  return .Ok(true);
+}
+
+fn forward(cmd: &mut Command, args: &[ByteBuf]) {
+  i: usize = 0;
+  while (i < args.len) {
+    cmd.arg(args[i].asStr());
+    i = i + 1;
+  }
+}
+
+fn testOptions(cmd: &mut Command, cli: &Cli, custom: bool) {
+  if (cli.filter.len() > 0) {
+    cmd.arg("--filter");
+    cmd.arg(cli.filter.asStr());
+  }
+  if (cli.file.len() > 0) {
+    cmd.arg("--file");
+    cmd.arg(cli.file.asStr());
+  }
+  if (cli.noCache) { cmd.arg("--no-cache"); }
+  if (!custom) {
+    cmd.arg("--timeout");
+    if (cli.timeout.len() > 0) { cmd.arg(cli.timeout.asStr()); } else { cmd.arg("60"); }
+    if (cli.verbose) { cmd.arg("--verbose"); }
+    if (cli.format.len() > 0) {
+      cmd.arg("--format");
+      cmd.arg(cli.format.asStr());
+    }
+    if (cli.leakCheck) { cmd.arg("--leak-check"); }
+    if (cli.noLeakCheck) { cmd.arg("--no-leak-check"); }
+  }
+  forward(cmd, cli.passArgs.asSlice());
+}
+
+fn runTests(a: AllocRef, cmd: &mut Command, cli: &Cli, cache: str, hash: str, res: &mut CcOutcome) -> Result<bool, AllocError> {
+  dir := try resolve(a, cache, "test-records");
+  _ := fs.mkdirAll(a, dir.asStr());
+  record := try resolve(a, dir.asStr(), hash);
+  try record.pushStr(".bin");
+  progress := try resolve(a, dir.asStr(), hash);
+  try progress.pushStr(".progress");
+  _ := fs.removeFile(a, progress.asStr());
+  cmd.arg("--record");
+  cmd.arg(record.asStr());
+  cmd.arg("--progress");
+  cmd.arg(progress.asStr());
+  testOptions(cmd, cli, false);
+  // A crash leaves the current ordinal in the progress file. The next invocation
+  // records the failed test and resumes at its successor.
+  previous := ByteBuf.new(a);
+  restarts: usize = 0;
+  while (restarts < 4096) {
+    try runChild(cmd, res);
+    if (res.status == 0) { break; }
+    current := match fs.readFile(a, progress.asStr()) {
+      .Ok(bytes) => bytes,
+      .Err(_) => { break; },
+    };
+    if (restarts > 0 && eq(current.asStr(), previous.asStr())) { break; }
+    previous = current;
+    restarts = restarts + 1;
+  }
+  _ := fs.removeFile(a, progress.asStr());
+  if (restarts > 0 && res.status == 0) { res.status = 1; }
+  return .Ok(true);
+}
+
+fn buildTarget(
+  a: AllocRef, driver: &Driver, cli: &Cli, subcmd: str, req: &TargetRequest,
+  root: str, cache: str, res: &mut CcOutcome,
+) -> Result<bool, AllocError> {
+  args := try compilerArgs(a, req, root, cli);
+  result := try invoke(a, driver, args.asSlice());
+  try res.output.pushBytes(result.output.asBytes());
+  try res.errors.pushBytes(result.errors.asBytes());
+  res.status = result.status;
+  const testing := eq(subcmd, "test");
+  if (res.status != 0 || (!testing && !eq(subcmd, "run"))) { return .Ok(true); }
+  if (!eq(req.kind.asStr(), "exe") || req.out.len() == 0) {
+    return failWith(res, "vel: selected target is not an executable\n");
+  }
+  exe := try resolve(a, root, req.out.asStr());
+  cmd := Command.new(a, exe.asStr());
+  cmd.cwd(root);
+  if (testing && req.testRunner.len() == 0) {
+    hash := try targetHash(a, req, root);
+    return runTests(a, &mut cmd, cli, cache, hash.asStr(), res);
+  }
+  if (testing) { testOptions(&mut cmd, cli, true); }
+  else { forward(&mut cmd, cli.passArgs.asSlice()); }
+  return runChild(&mut cmd, res);
+}
+
+fn buildDocument(
+  a: AllocRef, driver: &Driver, cli: &Cli, subcmd: str, raw: str, res: &mut CcOutcome,
+) -> Result<bool, AllocError> {
+  doc := match JsonDoc.parse(a, raw) {
+    .Ok(v) => v,
+    .Err(_) => { return failWith(res, "vel: invalid BuildRequest JSON\n"); },
+  };
+  const id := doc.root();
+  if (doc.kind(id) != JsonKind.Object || !checkSteps(&doc, id)
+    || !validField(&doc, id, "mode", JsonKind.Str)
+    || !validField(&doc, id, "projectRoot", JsonKind.Str)
+    || !validField(&doc, id, "cacheDir", JsonKind.Str)
+    || !validField(&doc, id, "defaultTarget", JsonKind.Str)
+    || !validField(&doc, id, "targets", JsonKind.Array)) {
+    return failWith(res, "vel: invalid BuildRequest JSON\n");
+  }
+  const version := match doc.getI64(id, "version") { .Some(n) => n, .None => (i64)0 };
+  if (version != 1) { return failWith(res, "vel: unsupported BuildRequest JSON version (expected 1)\n"); }
+  targets := Vec<TargetRequest>.new(a);
+  if let .Some(arr) = doc.get(id, "targets") {
+    i: usize = 0;
+    while (i < doc.arrayLen(arr)) {
+      if let .Some(item) = doc.arrayGet(arr, i) {
+        t := newTargetRequest(a);
+        if (!(try readTarget(a, &doc, item, &mut t))) {
+          return failWith(res, "vel: invalid target entry in BuildRequest JSON\n");
+        }
+        try targets.push(t);
+      }
+      i = i + 1;
+    }
+  }
+  if (targets.len() == 0) {
+    if (eq(subcmd, "test") || eq(subcmd, "run")) {
+      return failWith(res, "vel: tasks.vel registered no build target\n");
+    }
+    return .Ok(true);
+  }
+  root := try resolve(a, driver.workingDir.asStr(), field(&doc, id, "projectRoot"));
+  cache := try ByteBuf.fromStr(a, cli.cache.asStr());
+  const docCache := field(&doc, id, "cacheDir");
+  if (docCache.len > 0) { cache = try resolve(a, root.asStr(), docCache); }
+  wanted := try ByteBuf.fromStr(a, cli.selected.asStr());
+  if (wanted.len() == 0) { try wanted.pushStr(field(&doc, id, "defaultTarget")); }
+  if (wanted.len() == 0 && !eq(subcmd, "compile")) {
+    try wanted.pushBytes(targets.asSlice()[0].name.asBytes());
+  }
+  found := false;
+  i: usize = 0;
+  while (i < targets.len()) {
+    t := &mut targets.asMutSlice()[i];
+    if (wanted.len() == 0 || eq(t.name.asStr(), wanted.asStr())) {
+      found = true;
+      if (eq(subcmd, "test")) {
+        t.isTest = true;
+        if (cli.direct.testRunner.len() > 0) { try setText(&mut t.testRunner, cli.direct.testRunner.asStr()); }
+        if (cli.direct.includeStdlibTests) { t.includeStdlibTests = true; }
+      }
+      try buildTarget(a, driver, cli, subcmd, t, root.asStr(), cache.asStr(), res);
+      if (res.status != 0 || wanted.len() > 0) { break; }
+    }
+    i = i + 1;
+  }
+  if (!found) {
+    if (eq(subcmd, "compile")) { try res.errors.pushStr("vel compile: unknown target `"); }
+    else { try res.errors.pushStr("vel: unknown build target `"); }
+    try res.errors.pushStr(wanted.asStr());
+    return failWith(res, "`\n");
+  }
+  return .Ok(true);
+}
+
+fn buildFile(a: AllocRef, driver: &Driver, cli: &Cli, subcmd: str, file: str, res: &mut CcOutcome) -> Result<bool, AllocError> {
+  raw := match fs.readFile(a, file) {
+    .Ok(v) => v,
+    .Err(_) => {
+      try res.errors.pushStr("vel: failed to read `");
+      try res.errors.pushStr(file);
+      return failWith(res, "`\n");
+    },
+  };
+  return buildDocument(a, driver, cli, subcmd, raw.asStr(), res);
+}
+
+fn runTasks(a: AllocRef, driver: &Driver, cli: &Cli, subcmd: str, file: str, res: &mut CcOutcome) -> Result<bool, AllocError> {
+  const cwd := driver.workingDir.asStr();
+  cache := try resolve(a, cli.cache.asStr(), "tasks-cache");
+  requests := try resolve(a, cli.cache.asStr(), "requests");
+  bin := try resolve(a, cli.cache.asStr(), "tasks-bin");
+  request := try resolve(a, requests.asStr(), "request.json");
+  _ := fs.mkdirAll(a, cache.asStr());
+  _ := fs.mkdirAll(a, requests.asStr());
+  args := Vec<ByteBuf>.new(a);
+  try addPair(a, &mut args, "--backend=direct", "-O0");
+  try addPair(a, &mut args, "--root", cwd);
+  if (cli.stdlib.len() > 0) { try addPair(a, &mut args, "--stdlib", cli.stdlib.asStr()); }
+  try addPair(a, &mut args, "--cache-dir", cache.asStr());
+  try addPair(a, &mut args, "-o", bin.asStr());
+  try add(a, &mut args, file);
+  comp := try invoke(a, driver, args.asSlice());
+  if (comp.status != 0) {
+    _ := replace(res, comp);
+    return .Ok(false);
+  }
+  _ := fs.removeFile(a, request.asStr());
+  cmd := Command.new(a, bin.asStr());
+  cmd.cwd(cwd);
+  cmd.env("VEL_PROJECT_ROOT", cwd);
+  cmd.env("VEL_CACHE_DIR", cli.cache.asStr());
+  cmd.env("VEL_EXE", driver.exePath.asStr());
+  cmd.env("VEL_BUILD_REQUEST_OUT", request.asStr());
+  if (cli.trace) { cmd.env("VEL_TRACE", "1"); }
+  else { cmd.envRemove("VEL_TRACE"); }
+  cmd.arg(subcmd);
+  forward(&mut cmd, cli.velArgs.asSlice());
+  try runChild(&mut cmd, res);
+  if (res.status != 0 || eq(subcmd, "task") || eq(subcmd, "plan")) { return .Ok(true); }
+  return buildFile(a, driver, cli, subcmd, request.asStr(), res);
+}
+
+fn quoted(out: &mut ByteBuf, val: str) -> Result<bool, AllocError> {
+  w := JsonBufWriter.new(out);
+  return match w.strVal(val) {
+    .Ok(_) => .Ok(true),
+    .Err(_) => .Err(.OutOfMemory),
+  };
+}
+
+fn buildDefault(a: AllocRef, driver: &Driver, cli: &mut Cli, subcmd: str, res: &mut CcOutcome) -> Result<bool, AllocError> {
+  const cwd := driver.workingDir.asStr();
+  req := &mut cli.direct;
+  _ := replace(&mut req.cacheDir, try resolve(a, cli.cache.asStr(), "compiler"));
+  if (req.entry.len() > 0) {
+    if (req.root.len() == 0) { try req.root.pushStr(path.parent(req.entry.asStr())); }
+    hash := try targetHash(a, req, cwd);
+    _ := replace(&mut req.out, try resolve(a, cli.cache.asStr(), "test-bins/test_"));
+    try req.out.pushStr(hash.asStr());
+  } else {
+    if (eq(subcmd, "task")) { return failWith(res, "vel task: no tasks.vel found in current directory\n"); }
+    entry := try resolve(a, cwd, "src/main.vel");
+    if (!fs.exists(a, entry.asStr())) {
+      return failWith(res, "vel: no tasks.vel or src/main.vel found in current directory\n");
+    }
+    try req.entry.pushStr("src/main.vel");
+    if (req.root.len() == 0) { try req.root.pushStr("src"); }
+    _ := replace(&mut req.out, try resolve(a, cli.cache.asStr(), "out/app"));
+    if (req.isTest) { try req.out.pushStr("-test"); }
+    if (eq(subcmd, "plan")) {
+      try res.output.pushStr("{\"version\":1,\"mode\":\"plan\",\"defaultTarget\":\"app\",\"targets\":[{\"name\":\"app\",\"kind\":\"exe\",\"entry\":\"src/main.vel\",\"root\":");
+      try quoted(&mut res.output, req.root.asStr());
+      try res.output.pushStr(",\"opt\":");
+      try quoted(&mut res.output, req.opt.asStr());
+      try res.output.pushStr(",\"backend\":");
+      try quoted(&mut res.output, req.backend.asStr());
+      return res.output.pushStr("}],\"steps\":[]}\n");
+    }
+  }
+  return .Ok(true);
+}
+
+/// Dispatches a build command. `args` excludes the executable and the subcommand itself.
+pub fn runSubcommand(a: AllocRef, subcmd: &[u8], args: &[ByteBuf], driver: &Driver) -> Result<CcOutcome, AllocError> {
+  const cwd := driver.workingDir.asStr();
+  cli := try parseArgs(a, subcmd, cwd, args);
+  res := outcome(a);
+  if (eq(subcmd, "compile")) {
+    if (cli.request.len() == 0) {
+      try failWith(&mut res, "Usage: vel compile <request.json> [--target <name>] [--stdlib <dir>] [--trace]\n");
+    } else {
+      try buildFile(a, driver, &cli, subcmd, cli.request.asStr(), &mut res);
+    }
+    return .Ok(res);
+  }
+  tasks := try resolve(a, cwd, "tasks.vel");
+  if (cli.direct.entry.len() == 0 && fs.exists(a, tasks.asStr())) {
+    try runTasks(a, driver, &cli, subcmd, tasks.asStr(), &mut res);
+    return .Ok(res);
+  }
+  try buildDefault(a, driver, &mut cli, subcmd, &mut res);
+  if (res.status == 0 && !eq(subcmd, "plan")) {
+    try buildTarget(a, driver, &cli, subcmd, &cli.direct, cwd, cli.cache.asStr(), &mut res);
+  }
+  return .Ok(res);
+}
+
+fn recordArgs(a: AllocRef, args: &[ByteBuf], target: SemTarget, cwd: &[u8], exe: &[u8], tools: CcTools) -> Result<CcOutcome, AllocError> {
+  res := outcome(a);
+  i: usize = 0;
+  while (i < args.len) {
+    if (i > 0) { try res.output.push(' '); }
+    try res.output.pushBytes(args[i].asBytes());
+    i = i + 1;
+  }
+  return .Ok(res);
+}
+
+test "lang.build_request validates v1 targets before invoking the driver and resolves selected target inputs" {
+  a := testAlloc();
+  dir := expectOk(tempDir());
+  driver: Driver = {
+    .defaultTarget = SemTarget.forId(TargetId.X8664UnknownLinuxGnu),
+    .workingDir = expectOk(ByteBuf.fromStr(a, dir.path())),
+    .exePath = ByteBuf.new(a),
+    .tools = CcTools.none(a),
+    .compile = &recordArgs,
+  };
+  args := Vec<ByteBuf>.new(a);
+  _ := expectOk(add(a, &mut args, "request.json"));
+  _ := expectOk(addPair(a, &mut args, "--target", "probe"));
+  file := expectOk(dir.join("request.json"));
+  const doc: str = "{\"version\":1,\"projectRoot\":\"/work\",\"defaultTarget\":\"app\",\"targets\":[{\"name\":\"app\"},{\"name\":\"probe\",\"kind\":\"check\",\"entry\":\"src/p.vel\",\"root\":\"src\",\"opt\":\"O2\",\"backend\":\"llvm\",\"cfgs\":[\"dev\"],\"includeDirs\":[\"inc\"],\"cSources\":[\"lib.c\"]}]}";
+  _ := expectOk(fs.writeFile(a, file.asStr(), doc));
+  result := expectOk(runSubcommand(a, "compile", args.asSlice(), &driver));
+  expectEqual(result.status, 0);
+  expectStrEqual(result.output.asStr(), "-O2 --backend=llvm -fsyntax-only --root /work/src --cfg dev -I /work/inc /work/src/p.vel /work/lib.c");
+  _ := expectOk(fs.writeFile(a, file.asStr(), "{\"version\":1,\"targets\":[{\"name\":\"probe\"},{\"cfgs\":[4]}]}"));
+  bad := expectOk(runSubcommand(a, "compile", args.asSlice(), &driver));
+  expectEqual(bad.status, 2);
+  expectTrue(bad.output.isEmpty());
+}
