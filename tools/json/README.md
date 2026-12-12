@@ -23,15 +23,16 @@ tests="$work/suite/validation/tests"
 ```
 
 For targeted checks, pass individual files or globs. These optional suites
-cover arbitrary-size numbers, dynamic references, Unicode patterns, format
-assertion vocabularies and leap seconds. They add 141 instances in 40 groups
+cover arbitrary-size numbers, legacy dependencies, dynamic references,
+Unicode patterns, format assertion vocabularies and leap seconds. They add
+177 instances in 47 groups
 and two external resources.
 
 ```sh
 "$work/schema" "$tests/optional/bignum.json" "$tests/optional/float-overflow.json" \
   "$tests/optional/dynamicRef.json" "$tests/optional/ecmascript-regex.json" \
   "$tests/optional/non-bmp-regex.json" "$tests/optional/format-time.json" \
-  "$tests/optional/format-assertion.json"
+  "$tests/optional/format-assertion.json" "$tests/optional/dependencies-compatibility.json"
 ```
 
 The remaining optional suites include historical dialects, references into

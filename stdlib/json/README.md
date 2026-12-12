@@ -81,7 +81,8 @@ Supported draft 2020-12 keywords include the following.
   `if`, `then`, `else`
 - `properties`, `patternProperties`, `propertyNames`, `additionalProperties`,
   `required`, `dependentRequired`,
-  `dependentSchemas`, `minProperties`, `maxProperties`
+  `dependentSchemas`, `minProperties`, `maxProperties`, plus legacy
+  `definitions` and both forms of `dependencies`
 - `prefixItems`, `items`, `contains`, `minContains`, `maxContains`, `minItems`,
   `maxItems`, `uniqueItems`, `unevaluatedItems`, `unevaluatedProperties`
 - `pattern`, plus `minLength` and `maxLength` counting Unicode scalar values
