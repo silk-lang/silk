@@ -1,3 +1,9 @@
+# Historical Silk compiler handoff
+
+This document records the state before self-hosting. For current source
+locations, build commands and test gates, use the [compiler guide](../compiler/README.md).
+The Silk implementation is available in Git history at `e148fe6`.
+
 # `vel` Language & Compiler — Session Handoff Report
 
 **Date:** 2026-12-09  

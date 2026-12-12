@@ -15,7 +15,7 @@ case "${2:-both}" in
 esac
 
 cd "$(dirname "$0")/.."
-src=$PWD/compiler_vel/src
+src=$PWD/compiler/src
 mkdir -p build/bootstrap
 out=$(mktemp -d "$PWD/build/bootstrap/run.XXXXXXXX")
 echo "Bootstrap directory $out"
