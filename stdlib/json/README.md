@@ -6,7 +6,8 @@ object entries or array elements in linear time. Each entry has a borrowed
 entries. `std.schema.json` reads or writes typed records directly. Use
 `std.json.typed` for [typed access to an existing JSON or YAML tree](../yaml/README.md#typed-records).
 `JsonDoc.fromString(alloc, text)` copies already decoded string bytes into
-a single-node document.
+a single-node document. `JsonDoc.parseMany(alloc, inputs)` takes a slice of
+separate JSON texts and returns a document with one array element per input.
 
 ## Exact numbers
 
@@ -49,7 +50,8 @@ for a URI fragment. An empty pointer or `#` selects the root. Percent escapes
 in a fragment are decoded before splitting, then each token is unescaped
 once (`~1` for slash and `~0` for tilde). Array indices are unsigned decimal
 with no leading zero except `0`. Duplicate matches in the same object return
-`Ambiguous`. A returned node ID belongs to the original document.
+`Ambiguous`. A returned node ID belongs to the original document. Use
+`pointer.resolveFrom(alloc, &doc, id, path)` for a pointer rooted at `id`.
 
 ## std.json.schema
 
@@ -81,12 +83,12 @@ Supported draft 2020-12 keywords include the following.
   `required`, `dependentRequired`,
   `dependentSchemas`, `minProperties`, `maxProperties`
 - `prefixItems`, `items`, `contains`, `minContains`, `maxContains`, `minItems`,
-  `maxItems`, `uniqueItems`
+  `maxItems`, `uniqueItems`, `unevaluatedItems`, `unevaluatedProperties`
 - `pattern`, plus `minLength` and `maxLength` counting Unicode scalar values
 - `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, and
   `multipleOf` with any positive decimal divisor
-- `$schema` for the 2020-12 dialect, root `$id`, `$defs`, `$ref`, `$anchor`,
-  `$comment`, `title`,
+- `$schema` for the 2020-12 dialect, `$id`, `$defs`, `$ref`, `$anchor`,
+  `$dynamicRef`, `$dynamicAnchor`, `$comment`, `title`,
   `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`.
   Annotations do not change the instance.
 
@@ -94,11 +96,30 @@ Supported draft 2020-12 keywords include the following.
 
 `Schema.parse` resolves local references up front, including those in inactive
 branches. Targets must be schema locations. Use `#` or an empty reference for
-the root, `#/$defs/name` for a JSON Pointer, or `#name` for an anchor. A
-fragment can also follow the exact absolute URI declared in the root `$id`.
-Anchors must be unique. External resources, nested IDs, relative URI
-resolution and dynamic references are unsupported. The validator never
-performs I/O.
+the current resource root, `#/$defs/name` for a JSON Pointer, or `#name`
+for an anchor. An embedded `$id` starts a new resource. Anchors must be
+unique within each resource. `$dynamicRef` targeting a `$dynamicAnchor`
+by name picks the outermost matching resource in the active evaluation.
+
+Supply other documents explicitly with `Schema.parseWithResources`.
+Relative references use the enclosing resource URI as a base. Absolute
+identifiers and retrieval URIs are matched by spelling. The validator
+never performs I/O.
+
+```vel
+import std.json.schema { Schema, Resource }
+import std.mem.allocator { AllocRef }
+
+fn load(a: AllocRef) -> bool {
+  docs: [1]Resource = {
+    { "https://example.org/id", "{\"type\":\"integer\"}" },
+  };
+  source := "{\"$id\":\"https://example.org/root\",\"$ref\":\"id\"}";
+  return match Schema.parseWithResources(a, source, docs[..]) {
+    .Ok(_) => true, .Err(_) => false,
+  };
+}
+```
 
 ```json
 {
