@@ -1,0 +1,251 @@
+// Bounded, read-only Git loose objects. All returned views borrow caller storage.
+import std.git.local { Repository }
+import std.git.refs { ObjectId }
+import std.mem.allocator { AllocRef }
+import std.crypto.sha1 { Sha1 }
+import std.crypto.sha2 { Sha256 }
+import std.compress { inflateZlib, deflateZlib }
+import std.fs
+import std.text
+import std.testing { expectSome, expectNone, expectOk, expectErr, expectEqual, expectStrEqual }
+
+pub enum ObjectError {
+  NotFound, IoError, OutOfMemory, InvalidId, InflateFailed, Malformed, HashMismatch, WrongKind,
+}
+pub enum Kind { Blob, Tree, Commit, Tag }
+
+pub struct Object<'a> {
+  pub kind: Kind,
+  pub data: &'a [u8],
+  width: usize,
+}
+
+fn parseKind(s: str) -> Result<Kind, ObjectError> {
+  if (text.eq(s, "blob")) return .Ok(.Blob);
+  if (text.eq(s, "tree")) return .Ok(.Tree);
+  if (text.eq(s, "commit")) return .Ok(.Commit);
+  if (text.eq(s, "tag")) return .Ok(.Tag);
+  return .Err(.Malformed);
+}
+
+// Match the canonical decimal representation directly, without parsing a
+// potentially overflowing length supplied by the stream.
+fn matchesSize(field: str, size: usize) -> bool {
+  if (field.len == 0 || (field.len > 1 && field[0] == '0')) return false;
+  n := size;
+  for (i := field.len; i > 0; i--) {
+    if (field[i-1] != '0' + (u8)(n%10)) return false;
+    n /= 10;
+  }
+  return n == 0;
+}
+
+/// Inflate one zlib stream, validate its header and compare the SHA-1 or
+/// SHA-256 of the entire inflated representation with the expected ID.
+/// Include room for "type size\0" in scratch and discard scratch on error.
+pub fn decodeLoose<'a>(compressed: &[u8], expected: &ObjectId, scratch: &'a mut [u8]) -> Result<Object<'a>, ObjectError> {
+  width := expected.asBytes().len;
+  if (width != 20 && width != 32) return .Err(.InvalidId);
+  n := match inflateZlib(compressed, scratch) {
+    .Some(count) => count, .None => { return .Err(.InflateFailed); },
+  };
+  bytes: str = scratch[..n];
+  sep := match text.findByte(bytes, 0, 0) {
+    .Some(i) => i, .None => { return .Err(.Malformed); },
+  };
+  space := match text.findByte(bytes[..sep], ' ', 0) {
+    .Some(i) => i, .None => { return .Err(.Malformed); },
+  };
+  kind := try parseKind(bytes[..space]);
+  if (!matchesSize(bytes[space+1..sep], n-sep-1)) return .Err(.Malformed);
+  if (width == 20) {
+    digest := Sha1.hash(bytes);
+    if (!text.eq(digest.asBytes(), expected.asBytes())) return .Err(.HashMismatch);
+  } else {
+    digest := Sha256.hash(bytes);
+    if (!text.eq(digest.asBytes(), expected.asBytes())) return .Err(.HashMismatch);
+  }
+  item: Object<'a> = { .kind = kind, .data = bytes[sep+1..], .width = width };
+  return .Ok(item);
+}
+
+fn fromFs(e: fs.FsError) -> ObjectError {
+  if (e == fs.FsError.AllocFailed) return .OutOfMemory;
+  if (e == fs.FsError.NotFound) return .NotFound;
+  return .IoError;
+}
+
+/// Read from the shared objects directory, including for linked worktrees.
+/// NotFound only means no loose object exists at this path.
+pub fn readLoose<'a>(a: AllocRef, repo: &Repository, expected: &ObjectId,
+                     scratch: &'a mut [u8]) -> Result<Object<'a>, ObjectError> {
+  name: [64]u8 = {};
+  n := match expected.formatInto(name[..]) {
+    .Ok(count) => count, .Err(_) => { return .Err(.InvalidId); },
+  };
+  if (n != 40 && n != 64) return .Err(.InvalidId);
+  dir := match fs.joinPath(a, repo.commonDir(), "objects") {
+    .Ok(s) => s, .Err(e) => { return .Err(fromFs(e)); },
+  };
+  folder := match fs.joinPath(a, dir.asStr(), name[..2]) {
+    .Ok(s) => s, .Err(e) => { return .Err(fromFs(e)); },
+  };
+  file := match fs.joinPath(a, folder.asStr(), name[2..n]) {
+    .Ok(s) => s, .Err(e) => { return .Err(fromFs(e)); },
+  };
+  info := match fs.lstat(a, file.asStr()) {
+    .Ok(m) => m, .Err(e) => { return .Err(fromFs(e)); },
+  };
+  if (!info.isFile) return .Err(.Malformed);
+  mapped := match fs.MappedFile.openReadOnly(a, file.asStr()) {
+    .Ok(m) => m, .Err(e) => { return .Err(fromFs(e)); },
+  };
+  return decodeLoose(mapped.asSlice(), expected, scratch);
+}
+
+fn parseId(s: str, width: usize) -> Result<ObjectId, ObjectError> {
+  if (s.len != 2*width) return .Err(.Malformed);
+  id := match ObjectId.parse(s) {
+    .Ok(v) => v, .Err(_) => { return .Err(.Malformed); },
+  };
+  if (id.isZero()) return .Err(.Malformed);
+  return .Ok(id);
+}
+
+pub struct CommitView<'a> {
+  pub tree: ObjectId,
+  pub headers: str<'a>,
+  pub message: str<'a>,
+  parents: str<'a>,
+}
+
+impl CommitView {
+  pub fn parentCount(self: &Self) -> usize {
+    return self.parents.len / (8 + 2*self.tree.asBytes().len);
+  }
+
+  pub fn parent(self: &Self, index: usize) -> Option<ObjectId> {
+    if (index >= self.parentCount()) return .None;
+    digits := 2*self.tree.asBytes().len;
+    start := index*(digits+8)+7;
+    return match ObjectId.parse(self.parents[start..start+digits]) {
+      .Ok(id) => .Some(id), .Err(_) => .None,
+    };
+  }
+}
+
+/// Decode tree, parents and the message boundary, preserving all other
+/// headers (including continuations) without interpreting their contents.
+pub fn commit<'a>(obj: Object<'a>) -> Result<CommitView<'a>, ObjectError> {
+  if (obj.kind != Kind.Commit) return .Err(.WrongKind);
+  data := obj.data;
+  if (!text.startsWith(data, "tree ")) return .Err(.Malformed);
+  end := match text.findByte(data, '\n', 5) {
+    .Some(i) => i, .None => { return .Err(.Malformed); },
+  };
+  tree := try parseId(data[5..end], obj.width);
+  pos := end+1;
+  while (text.startsWith(data[pos..], "parent ")) {
+    eol := match text.findByte(data, '\n', pos+7) {
+      .Some(i) => i, .None => { return .Err(.Malformed); },
+    };
+    _ := try parseId(data[pos+7..eol], obj.width);
+    pos = eol+1;
+  }
+  parents := data[end+1..pos];
+  while (pos < data.len && data[pos] != '\n') {
+    if (text.startsWith(data[pos..], "parent ") || text.startsWith(data[pos..], "tree ")) return .Err(.Malformed);
+    pos = match text.findByte(data, '\n', pos) {
+      .Some(i) => i+1, .None => { return .Err(.Malformed); },
+    };
+  }
+  if (pos == data.len) return .Err(.Malformed);
+  c: CommitView<'a> = { .tree = tree, .parents = parents, .headers = data[..pos], .message = data[pos+1..] };
+  return .Ok(c);
+}
+
+pub enum Mode { File, Executable, Directory, Symlink, Gitlink }
+
+pub struct TreeEntry<'a> {
+  pub mode: Mode,
+  pub name: str<'a>,
+  pub object: ObjectId,
+}
+
+fn mode(s: str) -> Result<Mode, ObjectError> {
+  if (text.eq(s, "100644")) return .Ok(.File);
+  if (text.eq(s, "100755")) return .Ok(.Executable);
+  if (text.eq(s, "40000")) return .Ok(.Directory);
+  if (text.eq(s, "120000")) return .Ok(.Symlink);
+  if (text.eq(s, "160000")) return .Ok(.Gitlink);
+  return .Err(.Malformed);
+}
+
+/// Start cursor at zero. A malformed record leaves it unchanged.
+pub fn nextTree<'a>(obj: Object<'a>, cursor: &mut usize) -> Result<Option<TreeEntry<'a>>, ObjectError> {
+  if (obj.kind != Kind.Tree) return .Err(.WrongKind);
+  data := obj.data;
+  pos := *cursor;
+  if (pos == data.len) return .Ok(.None);
+  if (pos > data.len) return .Err(.Malformed);
+  space := match text.findByte(data, ' ', pos) {
+    .Some(i) => i, .None => { return .Err(.Malformed); },
+  };
+  m := try mode(data[pos..space]);
+  nul := match text.findByte(data, 0, space+1) {
+    .Some(i) => i, .None => { return .Err(.Malformed); },
+  };
+  name := data[space+1..nul];
+  if (name.len == 0 || text.eq(name, ".") || text.eq(name, "..")) return .Err(.Malformed);
+  match text.findByte(name, '/', 0) { .Some(_) => { return .Err(.Malformed); }, .None => {}, };
+  if (data.len-nul-1 < obj.width) return .Err(.Malformed);
+  end := nul+1+obj.width;
+  id := match ObjectId.fromBytes(data[nul+1..end]) {
+    .Ok(v) => v, .Err(_) => { return .Err(.Malformed); },
+  };
+  if (id.isZero()) return .Err(.Malformed);
+  item: TreeEntry<'a> = { .mode = m, .name = name, .object = id };
+  *cursor = end;
+  return .Ok(.Some(item));
+}
+
+test "std.git.objects verifies loose zlib, canonical framing and both Git object formats" {
+  sha1 := expectOk(ObjectId.parse("ce013625030ba8dba906f756967f9e9ca394464a"));
+  sha256 := expectOk(ObjectId.parse("2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4"));
+  compressed: [128]u8 = {};
+  scratch: [32]u8 = {};
+  n := expectOk(deflateZlib("blob 6\0hello\n", compressed[..]));
+  blob := expectOk(decodeLoose(compressed[..n], &sha1, scratch[..]));
+  expectEqual(blob.kind, Kind.Blob);
+  expectStrEqual(blob.data, "hello\n");
+  _ := expectOk(decodeLoose(compressed[..n], &sha256, scratch[..]));
+  expectEqual(expectErr(decodeLoose(compressed[..n], &sha1, scratch[..12])), ObjectError.InflateFailed);
+  n = expectOk(deflateZlib("blob 6\0hallo\n", compressed[..]));
+  expectEqual(expectErr(decodeLoose(compressed[..n], &sha1, scratch[..])), ObjectError.HashMismatch);
+  n = expectOk(deflateZlib("blob 06\0hello\n", compressed[..]));
+  expectEqual(expectErr(decodeLoose(compressed[..n], &sha1, scratch[..])), ObjectError.Malformed);
+}
+
+test "std.git.objects commit parents, multiline headers and binary tree records" {
+  payload: str = "tree aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nparent bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nparent cccccccccccccccccccccccccccccccccccccccc\ngpgsig example\n continued\n\nhello\n";
+  obj: Object = { Kind.Commit, payload, 20 };
+  c := expectOk(commit(obj));
+  expectEqual(c.parentCount(), (usize)2);
+  parent := expectSome(c.parent(1));
+  expectEqual(parent.asBytes()[0], (u8)0xcc);
+  expectNone(c.parent(2));
+  expectStrEqual(c.message, "hello\n");
+  tree: Object = { Kind.Tree, "100755 hi\0\0bcdefghijklmnopqrst40000 dir\0abcdefghijklmnopqrst", 20 };
+  pos: usize = 0;
+  first := expectSome(expectOk(nextTree(tree, &mut pos)));
+  expectEqual(first.mode, Mode.Executable);
+  expectStrEqual(first.name, "hi");
+  expectEqual(first.object.asBytes()[0], (u8)0);
+  second := expectSome(expectOk(nextTree(tree, &mut pos)));
+  expectEqual(second.mode, Mode.Directory);
+  expectNone(expectOk(nextTree(tree, &mut pos)));
+  tree.data = tree.data[..tree.data.len-1];
+  pos = 30;
+  expectEqual(expectErr(nextTree(tree, &mut pos)), ObjectError.Malformed);
+  expectEqual(pos, (usize)30);
+}
