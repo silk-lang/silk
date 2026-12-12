@@ -77,7 +77,22 @@ updates a matching expanded name, preserving its prefix, or appends a
 new attribute. It rejects namespace declaration edits. Existing node IDs
 remain valid after edits. Use only external inputs for mutations and
 reacquire borrowed views afterward. Repeated replacement retains old
-attribute bytes in the document's pool until drop.
+attribute bytes in the document's pool until drop or restore.
+
+Use `appendComment(parent, value)` and `appendInstruction(parent, target, data)`
+to add markup. These normalize line endings. Instructions discard leading
+whitespace in data. XML forbids `--` or a final hyphen in a comment and
+`?>` in instruction data. For instructions like
+`<?theme href="icons.svg"?>`, pass the node's value to
+`PseudoAttributes.parse(a, data)`. Call `get("href")` on the result to
+read the decoded text. `parseWithLimits(a, data, limits)` enforces input
+size and attribute count limits, with a maximum of 128 pseudo-attributes.
+
+Take a reusable checkpoint with `saved := try doc.snapshot(a)` before
+a series of edits. Call `try doc.restore(&saved)` to undo changes. A snapshot
+owns an independent copy of the tree, byte pool, encoding and limits.
+Repeated restores after edits reuse the document's buffers. After a restore,
+discard all borrowed views and any IDs created after the checkpoint.
 
 `xml.stringify(&doc, &mut out)` appends compact UTF-8 and restores
 the original buffer length on error. It escapes text and attributes
