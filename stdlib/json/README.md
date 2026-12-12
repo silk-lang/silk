@@ -213,7 +213,9 @@ individual strings. Supported names include `date`, `time`, `date-time`,
 `duration`, `email`, `idn-email`, `hostname`, `idn-hostname`, `ipv4`, `ipv6`,
 `uri`, `uri-reference`, `iri`, `iri-reference`, `uri-template`, `uuid`,
 `json-pointer`, `relative-json-pointer` and `regex`. Regex checks use
-the syntax accepted by `std.text.regex`. Hostnames use [IDNA2008](../text/IDNA.md).
+`std.text.regex.validate`, which also recognizes lookaround, named groups
+and backreferences as syntax. Executable `pattern` and `patternProperties`
+rules use the smaller matching subset. Hostnames use [IDNA2008](../text/IDNA.md).
 No check looks up a host or fetches a resource.
 
 ### Limits and verification

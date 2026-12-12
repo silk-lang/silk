@@ -3,7 +3,7 @@
 The optional Vel runner reads files from the official
 [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite/tree/c03f61e290a7f2d36f31ec16d2570c391c594797/validation).
 It selects draft 2020-12 groups by their compatibility ranges, supplies
-`externalSchemas` offline, and enables format assertions only for groups
+`externalSchemas` offline, and enables format assertions for groups
 tagged `format-assertion`. When fixtures declare custom vocabularies,
 it also supplies the nine official 2020-12 meta-schemas. Each schema is compiled once. The runner counts
 failed assertions and counts every instance blocked by a rejected schema.
@@ -25,17 +25,24 @@ tests="$work/suite/validation/tests"
 For targeted checks, pass individual files or globs. These optional suites
 cover arbitrary-size numbers, legacy dependencies, dynamic references,
 Unicode patterns, format assertion vocabularies and leap seconds. They add
-177 instances in 47 groups
-and two external resources.
+189 instances in 53 groups and two external resources.
 
 ```sh
 "$work/schema" "$tests/optional/bignum.json" "$tests/optional/float-overflow.json" \
   "$tests/optional/dynamicRef.json" "$tests/optional/ecmascript-regex.json" \
   "$tests/optional/non-bmp-regex.json" "$tests/optional/format-time.json" \
-  "$tests/optional/format-assertion.json" "$tests/optional/dependencies-compatibility.json"
+  "$tests/optional/format-assertion.json" "$tests/optional/dependencies-compatibility.json" \
+  "$tests/optional/format-regex.json"
 ```
 
-The remaining optional suites include historical dialects, references into
-non-schema locations, and regular expression syntax beyond the subset in
-[std.text.regex](../../stdlib/text/README.md#comparing-and-matching-text).
+Passing both `"$tests"/*.json` and `"$tests/optional"/*.json` on the pinned
+revision exercises 2,364 applicable instances. Of these, 2,349 pass. Fifteen
+are blocked by rejected schemas, and this combined run exits nonzero.
+
+- `cross-draft.json` has two instances that require draft 7 or 2019-09.
+- `non-schemas.json` has thirteen instances using unknown keywords or
+  references into non-schema locations. The suite identifies such reference
+  targets as undefined under section 9.4.2. Vel resolves only recognized
+  schema positions.
+
 See [std.json.schema](../../stdlib/json/README.md) for supported keywords.
