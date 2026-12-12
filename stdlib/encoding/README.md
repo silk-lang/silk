@@ -9,6 +9,13 @@ Inputs are borrowed. Use a separate output buffer. The encoders and decoders wri
 | `std.encoding.base64` | `encode(input, out, encoding)` and `decode(input, out, encoding)`. Size with `encodedLength(n, encoding)` or `decodedLength(input, encoding)` |
 | `std.encoding.pem` | `encode(label, bytes, out)` wraps Base64 at 64 characters. `find(text, offset)` returns a borrowed section |
 | `std.encoding.uuid` | `Uuid.parse`, `parseUrn`, `formatInto`, `formatUrnInto` and constructors v1 through v8 in network byte order |
+| `std.encoding.protobuf` | Read and append individual protobuf wire fields, including opaque embedded messages |
+
+## Protocol buffers
+
+Call `protobuf.read(input, &mut offset)` while `offset < input.len`. Field data borrows the input and may contain arbitrary bytes. Varints and fixed-width values appear in `bits`. Interpret the field according to your schema, including signed values, ZigZag, packed repeated fields and UTF-8 validation. Deprecated groups are unsupported. Apply your own recursion limit to nested messages.
+
+Use `number`, `fixed64`, `bytes` or `append` to write a field. A failed append restores the length and a failed read leaves the offset unchanged. The [Perfetto exporter](../trace/perfetto.vel) uses this API for nested packets.
 
 ## Base64 and PEM
 

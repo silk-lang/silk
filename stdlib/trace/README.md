@@ -52,6 +52,14 @@ fn main() -> i32 {
 - `TraceLogger.new(&mut recorder, level)` implements `std.log.Logger` and maps severity to instant-event categories such as `log.warn`. Inspect the adapter's `failed()` count after logging. The adapter skips events below the threshold.
 - `appendJson(&mut buffer)` appends one complete snapshot. `writeJson(&mut writer)` exports directly to a writer, leaving flushing to the caller. Neither call consumes the recorded events. For OpenTelemetry traces, logs and metrics, use the [OTLP/HTTP exporter](OTLP.md).
 
+## Perfetto binary traces
+
+Use `std.trace.perfetto.Recorder.new(a, sequence, limit)` for native TrackEvent protobuf packets. The [runnable example](../../examples/trace/perfetto.vel) writes them to stdout. Redirect stdout to a file ending in `.pftrace` and open it with Perfetto.
+
+- Allocate a nonzero sequence ID for each writer. Call `track(uuid, name, kind)` once for each track, assigning nonzero UUIDs unique across the trace. Pass the returned track to `record`. Give each numeric counter its own `TrackKind.Counter` track and one numeric attribute per sample. The track name identifies the series. Unsigned values above signed 64-bit range use double precision.
+- Use `TrackKind.Events` for instants and complete intervals. Record intervals in timestamp order and use separate tracks for overlapping work. Keep all producers on the same monotonic clock. The output uses relative timing with no wall-clock synchronization.
+- `asBytes()` borrows the retained packets until the next mutation. Concatenate complete snapshots from independent writers to combine tracks. A failed write rolls back the descriptor or entire event, including both packets for an interval. The byte limit covers retained packets. Scratch buffers and capacity can exceed it.
+
 ## W3C propagation
 
 Give `parseTraceparent(value)` a single HTTP traceparent field after removing surrounding whitespace. It checks lowercase hex, separators, version and nonzero IDs. For future versions it reads the standard prefix and skips opaque extension fields. On invalid input start a fresh root. A remote context is untrusted and cannot establish authorization.

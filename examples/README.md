@@ -175,3 +175,18 @@ Pass `--dump=cache` to inspect per-module `ModuleInterface` cache hits on warm r
 ### 15. [`bench/main.vel`](bench/main.vel) (`std.bench`, `std.text.edit_distance`)
 
 Measure a batch of Levenshtein distances, validate the checksum and emit JSON Lines. See the [benchmark guide](../stdlib/bench/README.md) for running the example and comparing samples.
+
+Use [history.vel](bench/history.vel) to compare labelled runs.
+
+### 16. [WebAssembly bridge](wasm_bridge/README.md)
+
+Compile a Vel guest with LLVM, link its exports and drive it from Node.
+
+### 17. [Perfetto trace](trace/perfetto.vel)
+
+Write a native binary trace with two tracks, structured fields and a W3C trace context. See the [recording guide](../stdlib/trace/README.md).
+
+```sh
+vel --stdlib "$PWD/stdlib" -o /tmp/vel-trace examples/trace/perfetto.vel
+/tmp/vel-trace > /tmp/example.pftrace
+```
