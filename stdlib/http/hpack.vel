@@ -5,6 +5,7 @@ pub import std.http.hpack_tables { Field }
 import std.collections { ByteBuf, Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.num { clz32 }
 import std.text
 import std.testing { testAlloc, expectOk, expectErr, expectSome, expectEqual, expectStrEq, expectTrue }
 
@@ -245,7 +246,45 @@ fn putNumber(out: &mut ByteBuf, value: usize, mask: u8, tag: u8) -> Result<bool,
   return checked(out.push((u8)remaining));
 }
 
-fn putLiteral(out: &mut ByteBuf, data: str) -> Result<bool, HpackError> {
+// Never choose a Huffman literal unless it saves at least one byte.
+fn compressedLength(data: str) -> usize {
+  bits: u64 = 0;
+  for (i: usize = 0; i < data.len; i++) {
+    bits += (u64)(31U - clz32(tables.code(data[i])));
+    if ((bits >> 3) >= (u64)data.len) return data.len;
+  }
+  return (usize)((bits + 7) >> 3);
+}
+
+fn putHuffman(out: &mut ByteBuf, data: str, size: usize) -> Result<bool, HpackError> {
+  try putNumber(out, size, 127, 128);
+  try checked(out.reserve(size));
+  // At most seven pending bits plus one code of at most thirty bits.
+  bits: u64 = 0;
+  count: u32 = 0;
+  for (i: usize = 0; i < data.len; i++) {
+    packed := tables.code(data[i]);
+    width := 31U - clz32(packed);
+    bits = (bits << width) | (u64)(packed ^ (1U << width));
+    count += width;
+    while (count >= 8) {
+      count -= 8;
+      try checked(out.push((u8)(bits >> count)));
+    }
+  }
+  // RFC 7541 section 5.2 requires a high-bit prefix of EOS as padding.
+  if (count != 0) {
+    padding := 8U - count;
+    try checked(out.push((u8)((bits << padding) | ((1ULL << padding) - 1))));
+  }
+  return .Ok(true);
+}
+
+fn putLiteral(out: &mut ByteBuf, data: str, huffman: bool) -> Result<bool, HpackError> {
+  if (huffman) {
+    size := compressedLength(data);
+    if (size < data.len) return putHuffman(out, data, size);
+  }
   try putNumber(out, data.len, 127, 0);
   return checked(out.pushStr(data));
 }
@@ -253,12 +292,13 @@ fn putLiteral(out: &mut ByteBuf, data: str) -> Result<bool, HpackError> {
 pub owned struct Encoder {
   _table: Table,
   _pending: bool,
+  _huffman: bool,
   _minimum: usize,
 }
 
 impl Encoder {
   pub fn new(a: AllocRef, tableBytes: usize) -> Self {
-    e: Encoder = { Table.new(a, tableBytes), false, tableBytes };
+    e: Encoder = { Table.new(a, tableBytes), false, false, tableBytes };
     return e;
   }
 
@@ -269,7 +309,10 @@ impl Encoder {
     self._table.evict(0);
   }
 
-  /// Literal strings use raw bytes. Mark secrets sensitive to suppress indexing.
+  /// Try static Huffman coding for non-sensitive literals. Off by default.
+  pub fn setHuffman(self: &mut Self, enabled: bool) { self._huffman = enabled; }
+
+  /// Mark secrets sensitive to suppress both indexing and Huffman coding.
   pub fn encode(self: &mut Self, fields: &[Field]) -> Result<ByteBuf, HpackError> {
     out := ByteBuf.new(self._table.alloc);
     if (self._pending) {
@@ -293,8 +336,9 @@ impl Encoder {
       } else {
         if (f.sensitive) try putNumber(&mut out, name, 15, 16);
         else try putNumber(&mut out, name, 63, 64);
-        if (name == 0) try putLiteral(&mut out, f.name);
-        try putLiteral(&mut out, f.value);
+        compress := self._huffman && !f.sensitive;
+        if (name == 0) try putLiteral(&mut out, f.name, compress);
+        try putLiteral(&mut out, f.value, compress);
         if (!f.sensitive) try self._table.insert(f);
       }
     }
@@ -319,6 +363,15 @@ test "std.http.hpack RFC 7541 C.3 and C.4 consecutive request blocks" {
   block2 := expectOk(encoder.encode(fields[..]));
   expectStrEq(block1.asStr(), "\x82\x86\x84\x41\x0fwww.example.com");
   expectStrEq(block2.asStr(), "\x82\x86\x84\xbe\x58\x08no-cache");
+  compressed := Encoder.new(a, 4096);
+  compressed.setHuffman(true);
+  c1 := expectOk(compressed.encode(fields[..4]));
+  c2 := expectOk(compressed.encode(fields[..]));
+  expectStrEq(c1.asStr(), "\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff");
+  expectStrEq(c2.asStr(), "\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf");
+  for (i: usize = 0; i < 5; i++) fields[i] = expectSome(third.get(i));
+  c3 := expectOk(compressed.encode(fields[..]));
+  expectStrEq(c3.asStr(), "\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf");
 }
 
 test "std.http.hpack minimum size update, eviction and never-indexed literals" {
@@ -358,4 +411,19 @@ test "std.http.hpack rejects EOS, noncanonical padding, overflow and excessive e
   bad("\xbe", .InvalidIndex);
   bad("\x01\x04wow", .Truncated);
   bad("\x82\x82", .Limit);
+}
+
+test "HPACK Huffman table covers all bytes, skips secrets and raw strings that would expand" {
+  a := testAlloc();
+  encoder := Encoder.new(a, 4096);
+  encoder.setHuffman(true);
+  decoder := Decoder.new(a, 4096, 3, 5000);
+  bytes: [4096]u8 = {};
+  for (i: usize = 0; i < 4096; i++) bytes[i] = i < 256 ? (u8)i : '0';
+  fields: [3]Field = { { ":path", "www.example.com", true }, { ":path", "\xff", false }, { ":path", bytes[..], false } };
+  wire := expectOk(encoder.encode(fields[..]));
+  expectTrue(wire.asStr().len < 4096);
+  expectStrEq(wire.asStr()[..20], "\x14\x0fwww.example.com\x44\x01\xff");
+  block := expectOk(decoder.decode(wire.asStr()));
+  expectStrEq(expectSome(block.get(2)).value, bytes[..]);
 }
