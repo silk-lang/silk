@@ -19,9 +19,9 @@ Choose the smallest interface needed for a MessagePack payload.
 
 The reader handles all standard markers except reserved 0xc1. String payloads
 must be UTF-8. Binary data and extension payloads are opaque, including
-timestamps. Integers up to the signed 64-bit maximum use `Kind.Integer`.
+timestamps. Integers up to the signed 64-bit maximum use `Kind.Integer` and `intVal`.
 Larger values use `Kind.Unsigned` and `uintVal`. Both floating-point formats
-read into `number` as f64. Full-value operations cap nesting at 128 containers.
+read into `floatVal` as f64. Full-value operations cap nesting at 128 containers.
 The token scanner has no depth limit and does not check container counts.
 
 ## Typed records
