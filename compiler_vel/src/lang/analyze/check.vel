@@ -1,8 +1,8 @@
 //! Resolve editor snapshots through the compiler's normal frontend. No overlay is written to disk.
 import c.predefs { PpMode, generateStandardPredefs }
-import c.preprocessor { PpSession, PreprocessedUnit, SearchPaths, preprocessUnit }
+import c.preprocessor { PpSession, PreprocessedUnit, SearchPaths, preprocessUnitWithIncludes }
 import c.standard { LanguageMode }
-import lang.analyze.index { Document, word }
+import lang.analyze.index { Document, word, lookup, loadFile, ResolvedImport }
 import lang.analyze.wire { WireRequest, jsonStr, number }
 import lang.borrow_check { checkTypedBody }
 import lang.c_import { synthesizeCHeaderInterface }
@@ -18,9 +18,11 @@ import lang.persist_cache { PersistCache }
 import lang.scope { BodyScope }
 import lang.stmt { parseFunctionBody, TypedBody }
 import lang.token_stream { lexVelUnit }
-import lang.typed_tree { Span }
+import lang.typed_tree { Span, ExprKind, EffectThunkKind, NO_DECL }
+import c.ident { NONE }
 import semantic.content_hash { ContentHash }
-import semantic.ctarget { CTarget }
+import lang.analyze.project { Context, configureC, addProjectPaths }
+import lang.driver { mapDiagCode }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -28,14 +30,6 @@ import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 import std.path as path
 import std.text { eq }
-
-pub struct Context {
-  pub target: CTarget,
-  pub root: str,
-  pub stdlib: str,
-  pub exeDir: str,
-  pub cwd: str,
-};
 
 fn byteOffset(src: str, line: u32, col: u32) -> usize {
   i: usize = 0;
@@ -89,7 +83,7 @@ fn localHints(a: AllocRef, d: &Document, body: &TypedBody, session: &DeclSession
   toks := d.tokens.asSlice();
   for (i: usize = 0; i < locals.len; i++) {
     l := locals[i];
-    if (l.isParam || !l.ty.isValid()) { continue; }
+    if (l.isParam || l.name == NONE || !l.ty.isValid()) { continue; }
     for (j: usize = 0; j < defs.len; j++) {
       idx := defs[j].tok;
       t := toks[idx];
@@ -111,6 +105,66 @@ fn localHints(a: AllocRef, d: &Document, body: &TypedBody, session: &DeclSession
   return .Ok(true);
 }
 
+// Direct calls carry a declaration ID. Match it against the corresponding function body
+// and skip implicit parameters emitted before source-level arguments.
+fn argumentHints(a: AllocRef, d: &Document, body: &TypedBody, parsed: &ParseUnitResult,
+  pp: &PpSession, req: &WireRequest, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  exprs := body.typed.exprs.asSlice();
+  args := body.typed.callArgs.asSlice();
+  thunks := body.typed.effectThunks.asSlice();
+  bodies := parsed.typed.bodies.asSlice();
+  for (i: usize = 0; i < exprs.len; i++) {
+    e := exprs[i];
+    target := NO_DECL;
+    start: usize = 0;
+    count: usize = 0;
+    afterCallee: usize = 0;
+    if (e.kind == ExprKind.Call && (usize)e.lhs < exprs.len) {
+      callee := exprs[e.lhs];
+      if (callee.kind != ExprKind.DeclRef) { continue; }
+      target = callee.declId;
+      start = (usize)e.rhs;
+      count = (usize)e.extra;
+      afterCallee = byteOffset(d.source.asStr(), callee.span.endLine, callee.span.endCol);
+    } else if (e.kind == ExprKind.EffectThunk && (usize)e.lhs < thunks.len) {
+      thunk := &thunks[e.lhs];
+      if (thunk.kind != EffectThunkKind.FnCall) { continue; }
+      target = thunk.calleeDeclId;
+      start = (usize)thunk.argsStart;
+      count = (usize)thunk.argCount;
+      afterCallee = byteOffset(d.source.asStr(), e.span.line, e.span.col);
+    }
+    if (target == NO_DECL || count == 0 || start + count > args.len) { continue; }
+    for (j: usize = 0; j < bodies.len; j++) {
+      if (bodies[j].declId != target) { continue; }
+      names := bodies[j].paramNames.asSlice();
+      if (count < names.len) { break; }
+      for (k: usize = 0; k < names.len; k++) {
+        if (names[k] == NONE) { continue; }
+        name := pp.idents.spelling(names[k]);
+        if (name.len == 0 || name[0] == 95 || eq(name, "self")) { continue; }
+        argId := args[start + count - names.len + k];
+        if ((usize)argId >= exprs.len) { continue; }
+        arg := exprs[argId];
+        offset := byteOffset(d.source.asStr(), arg.span.line, arg.span.col);
+        if (offset <= afterCallee || offset < req.startOff || (req.endOff > 0 && offset > req.endOff)) { continue; }
+        if (arg.kind == ExprKind.UnaryOp && (usize)arg.lhs < exprs.len) { arg = exprs[arg.lhs]; }
+        if (arg.symIdent == names[k]) { continue; }
+        label := try ByteBuf.fromSlice(a, name);
+        try label.push(58);
+        if (out.len() > 1) { try out.push(44); }
+        try out.pushStr("{\"offset\":");
+        try number(out, (u64)offset);
+        try out.pushStr(",\"label\":");
+        try jsonStr(out, label.asStr());
+        try out.pushStr(",\"kind\":2,\"paddingLeft\":false,\"paddingRight\":true}");
+      }
+      break;
+    }
+  }
+  return .Ok(true);
+}
+
 fn inspectUnit(a: AllocRef, d: &Document, pp: &PpSession, unit: &PreprocessedUnit, parsed: &ParseUnitResult,
   session: &mut DeclSession, ctx: &Context, req: &WireRequest, out: &mut ByteBuf) -> Result<bool, AllocError> {
   hints := req.op.eqStr("inlayHints");
@@ -118,7 +172,8 @@ fn inspectUnit(a: AllocRef, d: &Document, pp: &PpSession, unit: &PreprocessedUni
     lex := unit.diagnostics.asSlice();
     for (i: usize = 0; i < lex.len; i++) {
       item := lex[i];
-      if let .Some(code) = DiagCode.fromOrdinal((u32)item.code) {
+      if (!item.inSystemHeader) {
+        code := mapDiagCode(item.code);
         start := (usize)item.messageStart;
         try diagnostic(out, d, code, point(item.line, item.col), unit.diagStrings.asStr()[start..start + (usize)item.messageLen]);
       }
@@ -132,13 +187,14 @@ fn inspectUnit(a: AllocRef, d: &Document, pp: &PpSession, unit: &PreprocessedUni
   scope := try BodyScope.make(a);
   bodies := parsed.typed.bodies.asSlice();
   decls := parsed.typed.decls.asSlice();
-  mode := LanguageMode.defaultMode();
+  mode := pp.ppMode.language;
   for (i: usize = 0; i < bodies.len; i++) {
     record := &bodies[i];
     body := try parseFunctionBody(a, unit.chunks.asSlice(), record, decls[record.declId], &parsed.scope,
       &mut scope, mode, &ctx.target, true, session, &pp.chunkPool, &pp.embedPool, &pp.idents);
     if (hints) {
       try localHints(a, d, &body, session, pp, req, out);
+      try argumentHints(a, d, &body, parsed, pp, req, out);
       continue;
     }
     diags := body.diags.asSlice();
@@ -160,7 +216,11 @@ fn modeKey(ctx: &Context) -> ContentHash {
 }
 
 fn inspectC(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req: &WireRequest, out: &mut ByteBuf) -> Result<bool, AllocError> {
-  mode := LanguageMode.defaultMode();
+  paths := SearchPaths.make(a);
+  macros := ByteBuf.new(a);
+  forced := Vec<ByteBuf>.new(a);
+  opts := try configureC(a, ctx, d.path.asStr(), &mut paths, &mut macros, &mut forced);
+  mode := opts.mode;
   ppm := PpMode.fromTarget(mode, &ctx.target, true);
   pp := try PpSession.makeWithMode(a, ppm, false);
   for (i: usize = 0; i < docs.len; i++) {
@@ -170,9 +230,8 @@ fn inspectC(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req: &W
     }
   }
   defs := try generateStandardPredefs(a, &ppm);
-  paths := SearchPaths.make(a);
-  try paths.addDir(ctx.root);
-  unit := try preprocessUnit(&mut pp, &paths, defs.asBytes(), d.path.asBytes());
+  try defs.pushBytes(macros.asBytes());
+  unit := try preprocessUnitWithIncludes(&mut pp, &paths, defs.asBytes(), forced.asSlice(), d.path.asBytes());
   session := try DeclSession.make(a, false);
   parsed := try parseTranslationUnit(a, unit.chunks.asSlice(), mode, &ctx.target, true, modeKey(ctx), &mut session, &pp.chunkPool, &pp.embedPool, &pp.idents);
   return inspectUnit(a, d, &pp, &unit, &parsed, &mut session, ctx, req, out);
@@ -203,7 +262,8 @@ fn inspectVel(a: AllocRef, node: &ModuleNode, d: &Document, ctx: &Context, req: 
     &session.types, &session.generics, &session.interfaces, &pp.idents, &ctx.target, specs.asSlice(), deps);
 }
 
-fn inspectGraph(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req: &WireRequest, out: &mut ByteBuf) -> Result<bool, AllocError> {
+fn inspectGraph(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req: &WireRequest, out: &mut ByteBuf,
+  imports: &mut Vec<ResolvedImport>) -> Result<bool, AllocError> {
   overlays := Vec<SourceOverlay>.new(a);
   for (i: usize = 0; i < docs.len; i++) {
     if (docs[i].overlay) {
@@ -223,7 +283,7 @@ fn inspectGraph(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req
   deps := Vec<ModuleInterface>.new(a);
   ids := Vec<u32>.new(a);
   paths := SearchPaths.make(a);
-  try paths.addDir(ctx.root);
+  try addProjectPaths(a, ctx, &mut paths);
   order := graph.graph.topoOrder.asSlice();
   nodes := graph.graph.modules.asSlice();
   for (i: usize = 0; i < order.len; i++) {
@@ -231,7 +291,16 @@ fn inspectGraph(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req
     edges := node.imports.asSlice();
     for (j: usize = 0; j < edges.len; j++) {
       edge := &edges[j];
-      if (!edge.isCImport) { continue; }
+      if (!edge.isCImport) {
+        if (node.isEntry && (usize)edge.targetModuleId < nodes.len) {
+          alias := ByteBuf.new(a);
+          if let .Some(name) = &edge.aliasName { alias = try ByteBuf.fromSlice(a, name.asBytes()); }
+          try imports.push((ResolvedImport){
+            .file = try ByteBuf.fromSlice(a, nodes[edge.targetModuleId].filePath.asBytes()), .alias = alias,
+          });
+        }
+        continue;
+      }
       res := try synthesizeCHeaderInterface(a, edge.cHeaderSpec.asBytes(), edge.cHeaderAngled, path.parent(node.filePath.asStr()),
         &paths, "", &ctx.target, modeKey(ctx), false, ctx.cwd, ctx.exeDir, &mut cache);
       match res {
@@ -254,11 +323,21 @@ fn inspectGraph(a: AllocRef, docs: &[Document], d: &Document, ctx: &Context, req
   return .Ok(true);
 }
 
-pub fn analyze(a: AllocRef, docs: &[Document], idx: usize, ctx: &Context, req: &WireRequest, out: &mut ByteBuf) -> Result<bool, AllocError> {
-  d := &docs[idx];
+pub fn analyze(a: AllocRef, files: &mut Vec<Document>, idx: usize, ctx: &Context, req: &WireRequest, out: &mut ByteBuf) -> Result<bool, AllocError> {
   buffer := try ByteBuf.fromStr(a, "[");
-  if (d.vel) { try inspectGraph(a, docs, d, ctx, req, &mut buffer); }
-  else { try inspectC(a, docs, d, ctx, req, &mut buffer); }
+  imports := Vec<ResolvedImport>.new(a);
+  {
+    docs := files.asSlice();
+    d := &docs[idx];
+    if (d.vel) { try inspectGraph(a, docs, d, ctx, req, &mut buffer, &mut imports); }
+    else { try inspectC(a, docs, d, ctx, req, &mut buffer); }
+  }
+  // Stdlib and other imports outside the workspace enter the index on first use.
+  for (i: usize = 0; i < imports.len(); i++) {
+    file := imports.asSlice()[i].file.asStr();
+    if let .None = lookup(files.asSlice(), file) { try loadFile(a, files, file, .None); }
+  }
+  _ := replace(&mut files.asMutSlice()[idx].imports, imports);
   try buffer.push(93);
   hints := req.op.eqStr("inlayHints");
   if (!hints) { try out.pushStr("{\"diagnostics\":"); }
