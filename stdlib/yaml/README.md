@@ -60,7 +60,38 @@ fn expand(a: AllocRef, out: &mut ByteBuf) -> Result<bool, yaml.YamlError> {
 `yaml.stringifyBlock(&doc, &mut out)` writes a two-space indented document
 with quoted keys and strings. Multiline text uses literal style where
 possible. Both restore the original buffer length on error. Comments,
-anchor names and original formatting are discarded.
+anchor names and original formatting are discarded. Pass the slice from
+`docs.asSlice()` to `stringifyAll` to write a stream of block documents.
+
+Use `Emitter.new(&mut out)` for incremental output without building a tree.
+
+```vel
+import std.yaml
+import std.collections.bytes { ByteBuf }
+
+fn config(out: &mut ByteBuf) -> Result<bool, yaml.YamlError> {
+  writer := yaml.Emitter.new(out);
+  try writer.beginMapping();
+  try writer.key("ports");
+  try writer.beginSequence();
+  try writer.u64Val(80);
+  try writer.u64Val(443);
+  try writer.endSequence();
+  try writer.endMapping();
+  return writer.finish();
+}
+```
+
+- Write scalars with `nullVal`, `boolVal`, `i64Val`, `u64Val`, `f64Val`
+  and `strVal`. Each value starts its own sequence item automatically.
+  Each mapping entry requires a key followed by a value. The caller is
+  responsible for unique keys. Use `value(&doc, id)` to include a subtree.
+- `f64Val` accepts finite floats and uses the JSON writer's 16-digit
+  formatting. Use `value` with a parsed decimal to preserve exact digits.
+- Close all collections, then call `nextDocument()` to add another document
+  or `finish()` to complete the stream. An empty document becomes `null`.
+  A failed operation restores its starting state and buffer length.
+  Earlier successful operations remain in the buffer.
 
 ## Limits
 
