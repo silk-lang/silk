@@ -60,16 +60,43 @@ In `tasks.vel` (`std.build`), mixed projects can pass `cSources` / `includeDirs`
 
 ### Project commands (`vel build`, `vel run`, `vel plan`, `vel task`)
 
-In a directory containing `tasks.vel` (see [examples/tasks_app/](examples/tasks_app/tasks.vel)) or a zero-config `src/main.vel`:
+Run project commands from the directory containing `vel.toml`, `tasks.vel` (see [examples/tasks_app/](examples/tasks_app/tasks.vel)), or a zero-config `src/main.vel`:
 
 ```sh
-vel plan          # Emit resolved BuildRequest plan
+vel plan          # Print a JSON build request without running build steps
 vel build         # Build the default target (pass --trace for cache details)
 vel run           # Build and run the default executable target
 vel test          # Build and run test targets (with surgical per-test caching)
 vel task --list   # List custom tasks defined in tasks.vel
 vel task <name>   # Run a named task (pass task args directly)
 ```
+
+### Local packages
+
+Declare local dependencies in `vel.toml`. Each path points to a directory with its own `vel.toml`, relative to the declaring manifest. Without `tasks.vel`, the default entry is `<source>/main.vel`; `source` defaults to `src`.
+
+```toml
+[package]
+name = "app"
+
+[dependencies]
+greeting = { path = "../salutations" }
+```
+
+In [the example app](examples/packages/app/src/main.vel), `import greeting { message }` gets `message` from [the dependency's `src/lib.vel`](examples/packages/salutations/src/lib.vel). That file re-exports `message` from `english.vel`. Consumers cannot import `greeting.english` directly.
+
+Try the two targets in [tasks.vel](examples/packages/app/tasks.vel) with `vel` on `PATH`:
+
+```sh
+cd examples/packages/app
+vel run                         # Hello from salutations!
+vel run --target plain          # Hello from the app!
+vel task release                # Submit an optimized build of app
+vel plan --target app > request.json
+vel compile request.json        # Rebuild from source without reading manifests or running tasks
+```
+
+By default, a target can import any declared dependency. `build.only(names)` narrows that list. The `plain` target allows none, so its plan needs only the app package. See [Packages and task-owned builds](docs/package-build-plan.md) for target selection, generated files, and when to regenerate a request.
 
 ### Testing (`vel test`)
 
@@ -128,6 +155,8 @@ vel fmt --stdin < input.vel
 
 ### Language Server (`vel lsp`)
 
+For a package project, open the directory containing `vel.toml` as the workspace and run `vel build --target <name>` there. The editor uses the last successful build's package map from `.vel-cache/requests/request.json` without running tasks. Rebuild with the default cache location to switch targets or refresh bindings.
+
 `vel-lsp` is a dual Vel (`.vel`) + C (`.c`/`.h`) LSP 3.17 server written in Vel (`lsp/`) and backed by the persistent `vel --analyze-server` engine with zero-disk-write overlays and automatic `compile_commands.json` discovery. It supports live diagnostics, hover, go-to-definition (across Vel modules, `std.*`, and `import c` into C headers), references, completions, document/workspace symbols, semantic tokens, formatting, rename, and `$/cancelRequest`.
 
 ```sh
@@ -154,7 +183,7 @@ cd compiler && silk task build-lsp --release
       vim.lsp.start({
         name = "vel-lsp",
         cmd = { "/path/to/build/<target>/release/vel", "lsp" },
-        root_dir = vim.fs.root(0, { "tasks.vel", "compile_commands.json", ".git" }),
+        root_dir = vim.fs.root(0, { "vel.toml", "tasks.vel", "compile_commands.json", ".git" }),
       })
     end,
   })
