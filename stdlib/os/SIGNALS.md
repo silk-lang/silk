@@ -13,21 +13,17 @@ descriptors and checks invalid or absent registrations.
 
 ```vel
 import std.os.signal_watch { SignalWatch, SignalError, SIGUSR1 }
-import std.os.env { getpid }
-import std.os.proc { kill }
-import std.os.thread { PollFd, poll, POLLIN }
+extern fn raise(number: i32) -> i32;
 
 fn check() -> Result<i32, SignalError> {
   w := try SignalWatch.open();
   _ := try w.add(SIGUSR1);
-  p: PollFd = { w.descriptor(), POLLIN, 0 };
-  if (unsafe { kill(getpid(), SIGUSR1) } != 0) return .Ok(1);
-  if (unsafe { poll(&mut p, 1, 1000) } != 1) return .Ok(2);
+  if (unsafe { raise(SIGUSR1) } != 0) return .Ok(1);
   events: [4]i32 = {};
   count := try w.read(events[..]);
-  if (count != 1 || events[0] != SIGUSR1) return .Ok(3);
+  if (count != 1 || events[0] != SIGUSR1) return .Ok(2);
   remaining := try w.read(events[..]);
-  if (remaining != 0) return .Ok(4);
+  if (remaining != 0) return .Ok(3);
   _ := try w.remove(SIGUSR1);
   _ := try w.close();
   return .Ok(0);
@@ -78,9 +74,10 @@ and 33 for libc. Use asynchronous process signals with these watches.
 
 Live delivery, prior-mask restoration, drop, competing registrations and
 queued real-time signals were exercised in isolated Linux x86-64 processes.
-The macOS arm64 implementation was cross-compiled to object files only.
-Direct cross-linking currently encounters the missing `_madvise` import
-from `std.os.mem`. Darwin runtime behavior still needs host verification.
+The isolated example cross-links as a macOS arm64 executable. Darwin
+runtime behavior still needs host verification. Programs that also import
+`std.os.thread` or `std.os.env` can still encounter missing system imports
+when cross-linking with the direct backend.
 
 Adapted from [Silk's signal watch](https://github.com/silk-lang/silk/blob/2a50c925b/stdlib/silk/system/signal_watch.silk)
 under the [Silk license](../LICENSE-silk).
