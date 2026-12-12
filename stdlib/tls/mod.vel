@@ -1,0 +1,233 @@
+// Optional OpenSSL 3 client transport. Link with -lssl -lcrypto.
+// A memory BIO pair keeps TCP timeouts and SIGPIPE handling in std.net.
+import std.net { TcpStream, NetError }
+import std.net.address { IpAddress, validDomain }
+import std.io { Reader, Writer, IoError }
+import std.testing { expectTrue, expectFalse }
+
+extern fn TLS_client_method() -> *void;
+extern fn SSL_CTX_new(method: *void) -> *void;
+extern fn SSL_CTX_free(ctx: *void);
+extern fn SSL_CTX_ctrl(ctx: *void, cmd: i32, arg: i64, data: *void) -> i64;
+extern fn SSL_CTX_set_verify(ctx: *void, mode: i32, callback: *void);
+extern fn SSL_CTX_set_default_verify_paths(ctx: *void) -> i32;
+extern fn SSL_new(ctx: *void) -> *void;
+extern fn SSL_free(ssl: *void);
+extern fn SSL_ctrl(ssl: *void, cmd: i32, arg: i64, data: *void) -> i64;
+extern fn SSL_set1_host(ssl: *void, host: *const u8) -> i32;
+extern fn SSL_set_hostflags(ssl: *void, flags: u32);
+extern fn SSL_get0_param(ssl: *void) -> *void;
+extern fn X509_VERIFY_PARAM_set1_ip_asc(param: *void, ip: *const u8) -> i32;
+extern fn SSL_set_bio(ssl: *void, input: *void, output: *void);
+extern fn SSL_connect(ssl: *void) -> i32;
+extern fn SSL_get_verify_result(ssl: *void) -> i64;
+extern fn SSL_get_error(ssl: *void, rc: i32) -> i32;
+extern fn SSL_write(ssl: *void, src: *const void, size: i32) -> i32;
+extern fn SSL_read(ssl: *void, dst: *void, size: i32) -> i32;
+extern fn SSL_shutdown(ssl: *void) -> i32;
+extern fn ERR_clear_error();
+extern fn BIO_s_mem() -> *void;
+extern fn BIO_new(method: *void) -> *void;
+extern fn BIO_free(bio: *void) -> i32;
+extern fn BIO_ctrl_pending(bio: *void) -> usize;
+extern fn BIO_read(bio: *void, dst: *void, size: i32) -> i32;
+extern fn BIO_write(bio: *void, src: *const void, size: i32) -> i32;
+
+pub enum TlsError {
+  InvalidHost, Configuration, UntrustedPeer, HandshakeFailed, Timeout, IoFailed, Truncated, Closed, Protocol,
+}
+
+const WANT_READ: i32 = 2;
+const ZERO_RETURN: i32 = 6;
+const SET_MIN_PROTO_VERSION: i32 = 123;
+const TLS12: i64 = 0x0303;
+const VERIFY_PEER: i32 = 1;
+const SET_SERVER_NAME: i32 = 55;
+const NO_PARTIAL_WILDCARDS: u32 = 4;
+const NEVER_CHECK_SUBJECT: u32 = 32;
+
+
+fn netError(e: NetError) -> TlsError {
+  return e == NetError.Timeout ? TlsError.Timeout : TlsError.IoFailed;
+}
+
+fn streamError(e: TlsError) -> IoError {
+  if (e == TlsError.Timeout) return .TimedOut;
+  if (e == TlsError.Closed) return .BrokenPipe;
+  return .SystemError;
+}
+
+pub owned struct Client {
+  _socket: TcpStream,
+  _ssl: *void,
+  _input: *void,
+  _output: *void,
+  _closed: bool,
+}
+
+impl Drop for Client {
+  fn drop(self: &mut Self) {
+    // SSL owns both BIOs after SSL_set_bio. Drop never performs blocking I/O.
+    if (self._ssl != nullptr) {
+      unsafe { SSL_free(self._ssl); }
+      self._ssl = nullptr;
+    }
+    self._socket.close();
+  }
+}
+
+impl Client {
+  fn drain(self: &mut Self) -> Result<bool, TlsError> {
+    buf: [4096]u8 = {};
+    while (unsafe { BIO_ctrl_pending(self._output) } > 0) {
+      n := unsafe { BIO_read(self._output, (*void)&mut buf[0], 4096) };
+      if (n <= 0) return .Err(.Protocol);
+      match self._socket.writeAll(buf[..(usize)n]) {
+        .Err(e) => { return .Err(netError(e)); }, .Ok(_) => {},
+      };
+    }
+    return .Ok(true);
+  }
+
+  fn receive(self: &mut Self) -> Result<bool, TlsError> {
+    buf: [8192]u8 = {};
+    n := match self._socket.read(buf[..]) {
+      .Err(e) => { return .Err(netError(e)); }, .Ok(size) => size,
+    };
+    if (n == 0) return .Err(.Truncated);
+    if (unsafe { BIO_write(self._input, (*const void)&buf[0], (i32)n) } != (i32)n) return .Err(.Protocol);
+    return .Ok(true);
+  }
+
+  fn handshake(self: &mut Self) -> Result<bool, TlsError> {
+    while (true) {
+      unsafe { ERR_clear_error(); }
+      rc := unsafe { SSL_connect(self._ssl) };
+      code := unsafe { SSL_get_error(self._ssl, rc) };
+      if (rc != 1 && code != WANT_READ) {
+        if (unsafe { SSL_get_verify_result(self._ssl) } != 0) return .Err(.UntrustedPeer);
+        return .Err(.HandshakeFailed);
+      }
+      try self.drain();
+      if (rc == 1) {
+        if (unsafe { SSL_get_verify_result(self._ssl) } != 0) return .Err(.UntrustedPeer);
+        return .Ok(true);
+      }
+      try self.receive();
+    }
+  }
+
+  /// Takes ownership of a connected TCP stream. Host must be an ASCII DNS
+  /// name or a bare IP address. Peer chain and subjectAltName are required.
+  pub fn connect(socket: TcpStream, host: str) -> Result<Self, TlsError> {
+    ip := match IpAddress.parse(host) { .Ok(_) => true, .Err(_) => false, };
+    if (!ip && !validDomain(host)) return .Err(.InvalidHost);
+    name: [254]u8 = {};
+    for (i: usize = 0; i < host.len; i++) name[i] = host[i];
+    ssl: *void = nullptr;
+    input: *void = nullptr;
+    output: *void = nullptr;
+    unsafe {
+      ERR_clear_error();
+      ctx := SSL_CTX_new(TLS_client_method());
+      if (ctx == nullptr) return .Err(.Configuration);
+      SSL_CTX_set_verify(ctx, VERIFY_PEER, nullptr);
+      if (SSL_CTX_ctrl(ctx, SET_MIN_PROTO_VERSION, TLS12, nullptr) != 1 ||
+          SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        return .Err(.Configuration);
+      }
+      ssl = SSL_new(ctx);
+      SSL_CTX_free(ctx);
+      if (ssl == nullptr) return .Err(.Configuration);
+      SSL_set_hostflags(ssl, NO_PARTIAL_WILDCARDS | NEVER_CHECK_SUBJECT);
+      if (ip) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), &name[0]) != 1) {
+          SSL_free(ssl);
+          return .Err(.InvalidHost);
+        }
+      } else if (SSL_set1_host(ssl, &name[0]) != 1 ||
+                 SSL_ctrl(ssl, SET_SERVER_NAME, 0, (*void)&mut name[0]) != 1) {
+        SSL_free(ssl);
+        return .Err(.Configuration);
+      }
+      input = BIO_new(BIO_s_mem());
+      output = BIO_new(BIO_s_mem());
+      if (input == nullptr || output == nullptr) {
+        if (input != nullptr) { _ := BIO_free(input); }
+        if (output != nullptr) { _ := BIO_free(output); }
+        SSL_free(ssl);
+        return .Err(.Configuration);
+      }
+      SSL_set_bio(ssl, input, output);
+    }
+    client: Client = { socket, ssl, input, output, false };
+    try client.handshake();
+    return .Ok(client);
+  }
+
+  fn transfer(self: &mut Self, reading: bool, dst: *void, src: *const void, n: usize) -> Result<usize, TlsError> {
+    if (self._closed) return .Err(.Closed);
+    if (n == 0) return .Ok(0);
+    size := n > 16384 ? 16384 : (i32)n;
+    while (true) {
+      unsafe { ERR_clear_error(); }
+      rc := unsafe { reading ? SSL_read(self._ssl, dst, size) : SSL_write(self._ssl, src, size) };
+      code := unsafe { SSL_get_error(self._ssl, rc) };
+      try self.drain();
+      if (rc > 0) return .Ok((usize)rc);
+      if (code == ZERO_RETURN && reading) return .Ok(0);
+      if (code != WANT_READ) return .Err(.Protocol);
+      try self.receive();
+    }
+  }
+
+  /// A raw TCP EOF without TLS close_notify is an error. On any failure
+  /// the connection must be discarded, including after a timeout.
+  pub fn read(self: &mut Self, buf: []u8) -> Result<usize, TlsError> {
+    result := self.transfer(true, unsafe { (*void)buf.ptr }, nullptr, buf.len);
+    match result { .Err(_) => { self._closed = true; }, .Ok(_) => {}, };
+    return result;
+  }
+
+  pub fn write(self: &mut Self, data: &[u8]) -> Result<usize, TlsError> {
+    result := self.transfer(false, nullptr, unsafe { (*const void)data.ptr }, data.len);
+    match result { .Err(_) => { self._closed = true; }, .Ok(_) => {}, };
+    return result;
+  }
+
+  /// Send close_notify. Drop releases the connection without waiting for a peer reply.
+  pub fn shutdown(self: &mut Self) -> Result<bool, TlsError> {
+    if (self._closed) return .Err(.Closed);
+    self._closed = true;
+    unsafe { ERR_clear_error(); }
+    rc := unsafe { SSL_shutdown(self._ssl) };
+    if (rc < 0) return .Err(.Protocol);
+    return self.drain();
+  }
+}
+
+impl Reader for Client {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    return match self.read(buf) { .Ok(n) => .Ok(n), .Err(e) => .Err(streamError(e)), };
+  }
+}
+
+impl Writer for Client {
+  fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    return match self.write(data) { .Ok(n) => .Ok(n), .Err(e) => .Err(streamError(e)), };
+  }
+
+  fn flush(self: &mut Self) -> Result<bool, IoError> {
+    if (self._closed) return .Err(.BrokenPipe);
+    return .Ok(true);
+  }
+}
+
+test "std.tls rejects ambiguous certificate names" {
+  expectTrue(validDomain("a-b.example"));
+  expectFalse(validDomain("bad\0.example"));
+  expectFalse(validDomain("127.1"));
+  expectFalse(validDomain("a..b"));
+  expectFalse(validDomain("*.example"));
+}
