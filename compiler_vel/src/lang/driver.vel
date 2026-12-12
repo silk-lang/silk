@@ -43,7 +43,7 @@ import lang.generics { TemplateEnvKind }
 import lang.llvm_codegen as LLVM
 import lang.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
 import lang.module_graph as MG { ImportItem, ModuleGraph, ModuleImportEdge, ModuleNode, TestGraphResult }
-import lang.module_interface as MI { ModuleInterface }
+import lang.module_interface as MI { DependencyView, ModuleInterface }
 import lang.options {
   CcAction,
   CcBackend,
@@ -82,6 +82,7 @@ import std.mem.system { SystemAllocator }
 import std.os.fs { FsError }
 import std.path as path_mod
 import std.sync { SyncAllocator }
+import std.sync.arc { Arc }
 import std.thread as thread
 import std.thread { JoinHandle }
 import std.time { Instant }
@@ -2237,42 +2238,6 @@ fn ensureInterfaceLoaded(
   return .Ok(false);
 }
 
-fn ensureInterfaceRawBytes(
-  a: AllocRef,
-  mods: &mut Modules,
-  persist: &PersistCache,
-  modId: usize,
-) -> Result<bool, AllocError> {
-  if (mods.hasIfaceRaw.asSlice()[modId]) {
-    return .Ok(true);
-  }
-  if (modId < mods.velModCount && !mods.dirty.asSlice()[modId]) {
-    key := mods.ifaceKeys.asSlice()[modId];
-    copied := ByteBuf.new(a);
-    found := false;
-    {
-      if let .Some(raw) = persist.tryGetVelInterfaceRaw(key) {
-        copied = try ByteBuf.fromSlice(a, raw);
-        found = true;
-      }
-    }
-    if (found) {
-      _ := replace(&mut mods.ifaceRaw.asMutSlice()[modId], copied);
-      mods.hasIfaceRaw.asMutSlice()[modId] = true;
-      return .Ok(true);
-    }
-  }
-  if (!mods.ifaceLoaded.asSlice()[modId]) {
-    if (!(try ensureInterfaceLoaded(a, mods, persist, modId))) {
-      return .Ok(false);
-    }
-  }
-  raw := try MI.serializeInterface(a, &mods.ifaces.asSlice()[modId]);
-  _ := replace(&mut mods.ifaceRaw.asMutSlice()[modId], raw);
-  mods.hasIfaceRaw.asMutSlice()[modId] = true;
-  return .Ok(true);
-}
-
 owned struct HeaderImport {
   spec: ByteBuf,
   angled: bool,
@@ -2804,24 +2769,6 @@ fn collectNeededDepIds(
   return .Ok(deps);
 }
 
-// Move only the needed interfaces into a contiguous slice for the parser.
-// A second call restores ownership without serializing and cloning every item.
-fn swapDependencies(depIds: &[u32], all: &mut [ModuleInterface], selected: &mut [ModuleInterface]) {
-  i: usize = 0;
-  while (i < depIds.len) {
-    swap(&mut all[(usize)depIds[i]], &mut selected[i]);
-    i = i + 1;
-  }
-}
-
-fn swapDependenciesBySlot(slots: &[usize], all: &mut [ModuleInterface], selected: &mut [ModuleInterface]) {
-  i: usize = 0;
-  while (i < slots.len) {
-    swap(&mut all[slots[i]], &mut selected[i]);
-    i = i + 1;
-  }
-}
-
 // ---- Transferable level-parallel worker structures ----
 owned struct VelWorkerModuleTask {
   missIdx: usize,
@@ -2831,7 +2778,7 @@ owned struct VelWorkerModuleTask {
   filePath: ByteBuf,
   blankedSource: ByteBuf,
   imports: Vec<ModuleImportEdge>,
-  depSlots: Vec<usize>,
+  depModuleIds: Vec<u32>,
 };
 
 unsafe impl Send for VelWorkerModuleTask {}
@@ -2839,8 +2786,7 @@ unsafe impl Send for VelWorkerModuleTask {}
 owned struct VelWorkerBatchSpec {
   alloc: AllocRef,
   tasks: Vec<VelWorkerModuleTask>,
-  depIfacePayloads: Vec<ByteBuf>,
-  depModuleIds: Vec<u32>,
+  interfaces: Arc<Vec<ModuleInterface>>,
   cSymbols: Vec<ByteBuf>,
   target: CTarget,
   mode: LanguageMode,
@@ -2867,6 +2813,8 @@ owned struct VelWorkerBatchSpec {
   exePath: ByteBuf,
 };
 
+// The parent retains its Arc until all handles join. Workers only read
+// interface data, including buffers allocated by the parent allocator.
 unsafe impl Send for VelWorkerBatchSpec {}
 
 owned struct VelWorkerUnitResult {
@@ -3005,7 +2953,6 @@ fn runVelWorkerBatchWithLocalAlloc(
   wa: AllocRef,
   la: AllocRef,
   spec: &VelWorkerBatchSpec,
-  parentIfaces: &mut [ModuleInterface],
   results: &mut Vec<VelWorkerUnitResult>,
   stagedOut: &mut StagedDiskRecords,
 ) -> Result<bool, AllocError> {
@@ -3034,21 +2981,6 @@ fn runVelWorkerBatchWithLocalAlloc(
 
   cSymsLocal := try cloneFlags(la, spec.cSymbols.asSlice());
   cfgFlagsLocal := try cloneFlags(la, spec.cfgFlags.asSlice());
-
-  depPayloads := spec.depIfacePayloads.asSlice();
-  allDeps := try Vec<ModuleInterface>.withCapacity(la, depPayloads.len);
-  di: usize = 0;
-  while (di < depPayloads.len) {
-    parsedOpt := try MI.deserializeInterface(la, depPayloads[di].asBytes());
-    depIface := match parsedOpt {
-      .Some(v) => v,
-      .None => try ModuleInterface.empty(la, ""),
-    };
-    try allDeps.push(depIface);
-    di = di + 1;
-  }
-  depModIdSlice := spec.depModuleIds.asSlice();
-  allDepsMut := allDeps.asMutSlice();
 
   tasks := spec.tasks.asSlice();
   ti: usize = 0;
@@ -3096,33 +3028,14 @@ fn runVelWorkerBatchWithLocalAlloc(
     decl := try DeclSession.make(la, false);
     decl.features = spec.features;
 
-    taskSlots := t.depSlots.asSlice();
-    taskDeps := try Vec<ModuleInterface>.withCapacity(la, taskSlots.len);
-    taskDepIds := try Vec<u32>.withCapacity(la, taskSlots.len);
-    si: usize = 0;
-    while (si < taskSlots.len) {
-      try taskDeps.push(try ModuleInterface.empty(la, ""));
-      try taskDepIds.push(depModIdSlice[taskSlots[si]]);
-      si = si + 1;
-    }
-    // The parent already decoded these interfaces while collecting import
-    // owners. Only spawned workers need private copies.
-    if (parentIfaces.len != 0) {
-      swapDependencies(taskDepIds.asSlice(), parentIfaces, taskDeps.asMutSlice());
-    } else {
-      swapDependenciesBySlot(taskSlots, allDepsMut, taskDeps.asMutSlice());
-    }
-    attempt := CU.compileVelUnitWithSyms(la, &unit, &velCfg, t.imports.asSlice(), taskDeps.asSlice(), taskDepIds.asSlice(),
+    deps: DependencyView = {
+      .items = spec.interfaces.get().asSlice(),
+      .ids = t.depModuleIds.asSlice(),
+      .indexed = true,
+    };
+    compiled := try CU.compileVelUnitWithView(la, &unit, &velCfg, t.imports.asSlice(), &deps,
       spec.mode, &targetRef, spec.hosted, &cfg, spec.modeHash, &mut decl, &mut body, &mut workerPersist,
       &pp.chunkPool, &pp.embedPool, &mut pp.idents, &policy, false, spec.traceBorrow, cSymsLocal.asSlice());
-    // Restore parent ownership before propagating allocation errors.
-    if (parentIfaces.len != 0) {
-      swapDependencies(taskDepIds.asSlice(), parentIfaces, taskDeps.asMutSlice());
-    } else {
-      swapDependenciesBySlot(taskSlots, allDepsMut, taskDeps.asMutSlice());
-    }
-    compiled := try attempt;
-
     if (try formatResolvedDiagnostics(la, &mut taskErrs, compiled.unit.diagnostics.asSlice()) || compiled.unit.hasErrors) {
       try taskErrs.pushBytes(compiled.unit.errorDetail.asBytes());
       try results.push((VelWorkerUnitResult){
@@ -3243,7 +3156,6 @@ fn runVelWorkerBatchWithLocalAlloc(
 fn runVelWorkerBatchCore(
   wa: AllocRef,
   spec: &VelWorkerBatchSpec,
-  parentIfaces: &mut [ModuleInterface],
 ) -> Result<VelWorkerResultBatch, AllocError> {
   results := try Vec<VelWorkerUnitResult>.withCapacity(wa, spec.tasks.len());
   stagedOut: StagedDiskRecords = {
@@ -3256,10 +3168,10 @@ fn runVelWorkerBatchCore(
     localGpa := makeGeneralAllocator();
     {
       la := AllocRef.from(&mut localGpa);
-      _ := try runVelWorkerBatchWithLocalAlloc(wa, la, spec, parentIfaces, &mut results, &mut stagedOut);
+      _ := try runVelWorkerBatchWithLocalAlloc(wa, la, spec, &mut results, &mut stagedOut);
     }
   } else {
-    _ := try runVelWorkerBatchWithLocalAlloc(wa, wa, spec, parentIfaces, &mut results, &mut stagedOut);
+    _ := try runVelWorkerBatchWithLocalAlloc(wa, wa, spec, &mut results, &mut stagedOut);
   }
   return .Ok((VelWorkerResultBatch){
     .results = results,
@@ -3269,8 +3181,7 @@ fn runVelWorkerBatchCore(
 }
 
 fn runVelWorkerBatch(spec: VelWorkerBatchSpec) -> VelWorkerResultBatch {
-  empty := Vec<ModuleInterface>.new(spec.alloc);
-  return match runVelWorkerBatchCore(spec.alloc, &spec, empty.asMutSlice()) {
+  return match runVelWorkerBatchCore(spec.alloc, &spec) {
     .Ok(b) => b,
     .Err(_) => emptyWorkerResultBatch(spec.alloc, true),
   };
@@ -3337,17 +3248,10 @@ fn compileModuleSerial(
   decl := try DeclSession.make(a, b.fresh);
   decl.features = featuresFromOptions(opts);
   depIds := try collectNeededDepIds(a, node.imports.asSlice(), mods, persist);
-  deps := try Vec<ModuleInterface>.withCapacity(a, depIds.len());
-  i: usize = 0;
-  while (i < depIds.len()) {
-    try deps.push(try ModuleInterface.empty(a, ""));
-    i = i + 1;
-  }
-  swapDependencies(depIds.asSlice(), mods.ifaces.asMutSlice(), deps.asMutSlice());
-  compiled := try CU.compileVelUnitWithSyms(a, &unit, &velCfg, node.imports.asSlice(), deps.asSlice(), depIds.asSlice(),
+  deps: DependencyView = { .items = mods.ifaces.asSlice(), .ids = depIds.asSlice(), .indexed = true };
+  compiled := try CU.compileVelUnitWithView(a, &unit, &velCfg, node.imports.asSlice(), &deps,
     b.mode, b.target, b.hosted, b.cfg, b.modeHash, &mut decl, body, persist, &pp.chunkPool, &pp.embedPool,
     &mut pp.idents, b.policy, opts.dumpSsa, opts.trace, cSymbols);
-  swapDependencies(depIds.asSlice(), mods.ifaces.asMutSlice(), deps.asMutSlice());
   if (try formatResolvedDiagnostics(a, errors, compiled.unit.diagnostics.asSlice()) || compiled.unit.hasErrors) {
     try errors.pushBytes(compiled.unit.errorDetail.asBytes());
     return .Ok(false);
@@ -3424,26 +3328,31 @@ fn compileLevelParallelWithAlloc(
   const opts := b.opts;
   const nodes := graph.modules.asSlice();
   const missCount := misses.len;
-  const totalMods := mods.ifaces.len();
   cacheable := persist.isEnabled() && !opts.dumpSsa && !opts.dumpLlvm && cSymbols.len == 0
     && (!b.llvm || encodeLlvmPerMod);
 
   wa := syncRef.asAllocRef();
 
   {
+    // Resolve every transitive owner before freezing the table. The order of
+    // each projection is the same as for a serial compile. An Arc keeps the
+    // backing storage live across all spawn and join paths.
+    projections := try Vec<Vec<u32>>.withCapacity(a, missCount);
+    idx: usize = 0;
+    while (idx < missCount) {
+      node := &nodes[(usize)misses[idx]];
+      try projections.push(try collectNeededDepIds(wa, node.imports.asSlice(), mods, persist));
+      idx += 1;
+    }
+    frozen := try Arc<Vec<ModuleInterface>>.new(syncRef, replace(&mut mods.ifaces, Vec<ModuleInterface>.new(a)));
     specs := try Vec<VelWorkerBatchSpec>.withCapacity(a, actualWorkers);
     features := featuresFromOptions(opts);
     wi: usize = 0;
     while (wi < actualWorkers) {
-      depSlotMap := try Vec<usize>.withCapacity(a, totalMods);
-      try depSlotMap.pushRepeated(USIZE_MAX, totalMods);
-      depSlotMut := depSlotMap.asMutSlice();
-
       spec: VelWorkerBatchSpec = {
         .alloc = wa,
         .tasks = try Vec<VelWorkerModuleTask>.withCapacity(wa, bucketMiss[wi].len()),
-        .depIfacePayloads = Vec<ByteBuf>.new(wa),
-        .depModuleIds = Vec<u32>.new(wa),
+        .interfaces = frozen.clone(),
         .cSymbols = try cloneFlags(wa, cSymbols),
         .target = *b.target,
         .mode = b.mode,
@@ -3475,25 +3384,6 @@ fn compileLevelParallelWithAlloc(
       while (bi < bMisses.len) {
         mIdx := bMisses[bi];
         node := &nodes[(usize)misses[mIdx]];
-        neededDeps := try collectNeededDepIds(a, node.imports.asSlice(), mods, persist);
-        neededSlice := neededDeps.asSlice();
-        depSlots := try Vec<usize>.withCapacity(wa, neededSlice.len);
-        di: usize = 0;
-        while (di < neededSlice.len) {
-          depId := (usize)neededSlice[di];
-          slot := depSlotMut[depId];
-          if (slot == USIZE_MAX) {
-            slot = spec.depModuleIds.len();
-            depSlotMut[depId] = slot;
-            try spec.depModuleIds.push(neededSlice[di]);
-            if (wi != 0) {
-              _ := try ensureInterfaceRawBytes(a, mods, persist, depId);
-              try spec.depIfacePayloads.push(try ByteBuf.fromSlice(wa, mods.ifaceRaw.asSlice()[depId].asBytes()));
-            }
-          }
-          try depSlots.push(slot);
-          di = di + 1;
-        }
         try spec.tasks.push((VelWorkerModuleTask){
           .missIdx = mIdx,
           .modId = node.id,
@@ -3502,7 +3392,7 @@ fn compileLevelParallelWithAlloc(
           .filePath = try ByteBuf.fromSlice(wa, node.filePath.asBytes()),
           .blankedSource = try ByteBuf.fromSlice(wa, blankedList[mIdx].asBytes()),
           .imports = try cloneImportEdges(wa, node.imports.asSlice()),
-          .depSlots = depSlots,
+          .depModuleIds = replace(&mut projections.asMutSlice()[mIdx], Vec<u32>.new(wa)),
         });
         bi = bi + 1;
       }
@@ -3541,7 +3431,7 @@ fn compileLevelParallelWithAlloc(
     spawnAllOk := handles.len() == actualWorkers - 1;
     if (specs.len() == 1) {
       if let .Some(spec0) = specs.pop() {
-        inlineBatch := match runVelWorkerBatchCore(wa, &spec0, mods.ifaces.asMutSlice()) {
+        inlineBatch := match runVelWorkerBatchCore(wa, &spec0) {
           .Ok(batch) => batch,
           .Err(_) => emptyWorkerResultBatch(wa, true),
         };
@@ -3589,6 +3479,15 @@ fn compileLevelParallelWithAlloc(
     }
     if (anyOom) {
       return .Err(AllocError.OutOfMemory);
+    }
+
+    // After the final worker releases its reference the table is exclusively
+    // owned again. Restore it before publishing this level's results.
+    if let .Some(table) = frozen.getMut() {
+      swap(&mut mods.ifaces, table);
+    } else {
+      try errors.pushStr("vel: worker still holds module interfaces after join\n");
+      return .Ok(false);
     }
 
     // Merge staged DiskCache records in deterministic worker order.
