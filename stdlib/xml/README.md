@@ -41,8 +41,18 @@ fn hasLink(a: AllocRef, source: str) -> bool {
 The parser accepts XML 1.0 with UTF-8 (optional BOM) or UTF-16 (required
 little-endian or big-endian BOM). The declaration must agree with the bytes.
 `encoding()` reports the original input encoding. Views are always UTF-8.
-DTDs and user-defined entities are rejected. The parser never resolves
-files or network resources.
+The default parser rejects every DOCTYPE. The parser never resolves files
+or network resources.
+
+Some SVG tools emit a DOCTYPE even when the document is self-contained.
+To accept a bare root name or an external identifier, use
+`XmlDoc.parseWithOptions(a, bytes, limits, xml.DoctypePolicy.SkipExternal)`.
+One declaration is allowed before the root and its qualified name must
+match the root element. A `SYSTEM` or `PUBLIC` identifier is checked and
+discarded. `doc.skippedExternalContent()` reports whether an external
+identifier was skipped. The tree and serialized output omit the DOCTYPE.
+Internal subsets and user-defined entity references remain errors.
+No external defaults or validation rules apply.
 
 `XmlDoc.parseWithLimits(a, bytes, limits)` checks `maxInputBytes`,
 `maxNodes`, `maxAttributes` and `maxDepth`. The defaults from
