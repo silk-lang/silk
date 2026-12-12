@@ -39,8 +39,12 @@ fn hasLink(a: AllocRef, source: str) -> bool {
 ## Encoding and limits
 
 The parser accepts XML 1.0 with UTF-8 (optional BOM) or UTF-16 (required
-little-endian or big-endian BOM). The declaration must agree with the bytes.
-`encoding()` reports the original input encoding. Views are always UTF-8.
+little-endian or big-endian BOM). For input without a BOM, the leading
+XML declaration can also specify `ASCII`, `US-ASCII` or `ISO-8859-1`.
+Encoding labels ignore ASCII case. A conflicting BOM or high byte in an
+ASCII source is an error. An ASCII source can still use numeric character
+references for Unicode text. `encoding()` reports `Utf8`, `Utf16Le`,
+`Utf16Be`, `Ascii` or `Latin1`. Views and output are always UTF-8.
 The default parser rejects every DOCTYPE. The parser never resolves files
 or network resources.
 
