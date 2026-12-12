@@ -83,6 +83,7 @@ import std.os.fs { FsError }
 import std.path as path_mod
 import std.sync { SyncAllocator }
 import std.sync.arc { Arc }
+import std.sync.atomic { AtomicUsize, Ordering }
 import std.thread as thread
 import std.thread { JoinHandle }
 import std.time { Instant }
@@ -2762,9 +2763,18 @@ owned struct VelWorkerModuleTask {
 
 unsafe impl Send for VelWorkerModuleTask {}
 
+// Tasks are immutable after publication. Each worker starts with one of
+// the largest modules, then claims more work as it finishes.
+owned struct VelWorkerQueue {
+  tasks: Vec<VelWorkerModuleTask>,
+  next: AtomicUsize,
+};
+
 owned struct VelWorkerBatchSpec {
   alloc: AllocRef,
-  tasks: Vec<VelWorkerModuleTask>,
+  queue: Arc<VelWorkerQueue>,
+  first: usize,
+  expected: usize,
   interfaces: Arc<Vec<ModuleInterface>>,
   cSymbols: Vec<ByteBuf>,
   target: CTarget,
@@ -2793,11 +2803,12 @@ owned struct VelWorkerBatchSpec {
   exePath: ByteBuf,
 };
 
-// The parent retains its Arc until all handles join. Workers only read
-// interface data, including buffers allocated by the parent allocator.
+// The parent retains both Arcs until all handles join. Workers only read
+// the immutable tasks and interfaces. Only the atomic cursor is shared for writes.
 unsafe impl Send for VelWorkerBatchSpec {}
 
 owned struct VelWorkerUnitResult {
+  staged: Option<StagedDiskRecords>,
   missIdx: usize,
   modId: u32,
   ok: bool,
@@ -2821,7 +2832,6 @@ unsafe impl Send for VelWorkerUnitResult {}
 
 owned struct VelWorkerResultBatch {
   results: Vec<VelWorkerUnitResult>,
-  staged: StagedDiskRecords,
   oom: bool,
 };
 
@@ -2830,12 +2840,6 @@ unsafe impl Send for VelWorkerResultBatch {}
 fn emptyWorkerResultBatch(a: AllocRef, oom: bool) -> VelWorkerResultBatch {
   return (VelWorkerResultBatch){
     .results = Vec<VelWorkerUnitResult>.new(a),
-    .staged = (StagedDiskRecords){
-      .keys = Vec<Key128>.new(a),
-      .offsets = Vec<u32>.new(a),
-      .lengths = Vec<u32>.new(a),
-      .payload = ByteBuf.new(a),
-    },
     .oom = oom,
   };
 }
@@ -2930,12 +2934,23 @@ fn publishWorkerBytes(wa: AllocRef, bytes: ByteBuf) -> Result<ByteBuf, AllocErro
   }
 }
 
+// Return records with their module, so the parent publishes in graph order
+// independent of which worker claimed a task.
+fn takeWorkerRecords(wa: AllocRef, persist: &mut PersistCache) -> Result<Option<StagedDiskRecords>, AllocError> {
+  taken := persist.takeStaged();
+  if (taken.keys.len() == 0) { return .Ok(.None); }
+  static if (Build.cfg("allocChecks")) {
+    return .Ok(.Some(try cloneStagedRecords(wa, &taken)));
+  } else {
+    return .Ok(.Some(taken));
+  }
+}
+
 fn runVelWorkerBatchWithLocalAlloc(
   wa: AllocRef,
   la: AllocRef,
   spec: &VelWorkerBatchSpec,
   results: &mut Vec<VelWorkerUnitResult>,
-  stagedOut: &mut StagedDiskRecords,
 ) -> Result<bool, AllocError> {
   targetRef := spec.target;
   ppMode := PpMode.fromTargetWithFeatures(spec.mode, &targetRef, spec.hosted, spec.features);
@@ -2960,9 +2975,13 @@ fn runVelWorkerBatchWithLocalAlloc(
   cfg.emitSeenTable = spec.emitSeenTable;
   cfg.x86Features = spec.x86Features;
 
-  tasks := spec.tasks.asSlice();
-  ti: usize = 0;
-  while (ti < tasks.len) {
+  queue := spec.queue.get();
+  tasks := queue.tasks.asSlice();
+  while (true) {
+    // Spawn publishes the entire queue. Relaxed ordering suffices to
+    // assign a unique index and join synchronizes the result handoff.
+    ti := results.len() == 0 ? spec.first : queue.next.fetchAdd(1, Ordering.Relaxed);
+    if (ti >= tasks.len) { break; }
     t := &tasks[ti];
     const start := Instant.now();
     body.resetStepCounters();
@@ -2971,6 +2990,7 @@ fn runVelWorkerBatchWithLocalAlloc(
     lexDiags := try replayUnitDiagnostics(la, &unit, &policy);
     if (try formatResolvedDiagnostics(la, &mut taskErrs, lexDiags.asSlice())) {
       try results.push((VelWorkerUnitResult){
+        .staged = try takeWorkerRecords(wa, &mut workerPersist),
         .missIdx = t.missIdx,
         .modId = t.modId,
         .ok = false,
@@ -2989,7 +3009,6 @@ fn runVelWorkerBatchWithLocalAlloc(
         .bodiesHit = 0,
         .bodiesBuilt = 0,
       });
-      ti = ti + 1;
       continue;
     }
 
@@ -3018,6 +3037,7 @@ fn runVelWorkerBatchWithLocalAlloc(
     if (try formatResolvedDiagnostics(la, &mut taskErrs, compiled.unit.diagnostics.asSlice()) || compiled.unit.hasErrors) {
       try taskErrs.pushBytes(compiled.unit.errorDetail.asBytes());
       try results.push((VelWorkerUnitResult){
+        .staged = try takeWorkerRecords(wa, &mut workerPersist),
         .missIdx = t.missIdx,
         .modId = t.modId,
         .ok = false,
@@ -3036,7 +3056,6 @@ fn runVelWorkerBatchWithLocalAlloc(
         .bodiesHit = body.bodiesReplayed,
         .bodiesBuilt = body.bodiesRun,
       });
-      ti = ti + 1;
       continue;
     }
 
@@ -3050,6 +3069,7 @@ fn runVelWorkerBatchWithLocalAlloc(
       if (spec.encodeLlvmPerMod) {
         if (!(try encodeLlvmUnitCore(la, &mut compiled.unit, t.filePath.asBytes(), &targetRef, cfg.emitDebug, spec.llvmPrefixed, &mut taskErrs))) {
           try results.push((VelWorkerUnitResult){
+            .staged = try takeWorkerRecords(wa, &mut workerPersist),
             .missIdx = t.missIdx,
             .modId = t.modId,
             .ok = false,
@@ -3068,7 +3088,6 @@ fn runVelWorkerBatchWithLocalAlloc(
             .bodiesHit = body.bodiesReplayed,
             .bodiesBuilt = body.bodiesRun,
           });
-          ti = ti + 1;
           continue;
         }
         llvmBytes = replace(&mut compiled.unit.opt.cachedBitcode, ByteBuf.new(la));
@@ -3110,6 +3129,7 @@ fn runVelWorkerBatchWithLocalAlloc(
     }
 
     try results.push((VelWorkerUnitResult){
+      .staged = try takeWorkerRecords(wa, &mut workerPersist),
       .missIdx = t.missIdx,
       .modId = t.modId,
       .ok = true,
@@ -3128,17 +3148,8 @@ fn runVelWorkerBatchWithLocalAlloc(
       .bodiesHit = body.bodiesReplayed,
       .bodiesBuilt = body.bodiesRun,
     });
-    ti = ti + 1;
   }
 
-  taken := workerPersist.takeStaged();
-  if (taken.keys.len() > 0) {
-    static if (Build.cfg("allocChecks")) {
-      _ := replace(stagedOut, try cloneStagedRecords(wa, &taken));
-    } else {
-      _ := replace(stagedOut, taken);
-    }
-  }
   return .Ok(true);
 }
 
@@ -3146,25 +3157,18 @@ fn runVelWorkerBatchCore(
   wa: AllocRef,
   spec: &VelWorkerBatchSpec,
 ) -> Result<VelWorkerResultBatch, AllocError> {
-  results := try Vec<VelWorkerUnitResult>.withCapacity(wa, spec.tasks.len());
-  stagedOut: StagedDiskRecords = {
-    .keys = Vec<Key128>.new(wa),
-    .offsets = Vec<u32>.new(wa),
-    .lengths = Vec<u32>.new(wa),
-    .payload = ByteBuf.new(wa),
-  };
+  results := try Vec<VelWorkerUnitResult>.withCapacity(wa, spec.expected);
   static if (Build.cfg("allocChecks")) {
     localGpa := makeGeneralAllocator();
     {
       la := AllocRef.from(&mut localGpa);
-      _ := try runVelWorkerBatchWithLocalAlloc(wa, la, spec, &mut results, &mut stagedOut);
+      _ := try runVelWorkerBatchWithLocalAlloc(wa, la, spec, &mut results);
     }
   } else {
-    _ := try runVelWorkerBatchWithLocalAlloc(wa, wa, spec, &mut results, &mut stagedOut);
+    _ := try runVelWorkerBatchWithLocalAlloc(wa, wa, spec, &mut results);
   }
   return .Ok((VelWorkerResultBatch){
     .results = results,
-    .staged = stagedOut,
     .oom = false,
   });
 }
@@ -3309,7 +3313,7 @@ fn compileLevelParallelWithAlloc(
   mods: &mut Modules,
   persist: &mut PersistCache,
   blankedList: &mut [ByteBuf],
-  bucketMiss: &[Vec<usize>],
+  sortedMiss: &[usize],
   syncRef: SyncAllocRef,
   errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
@@ -3326,13 +3330,28 @@ fn compileLevelParallelWithAlloc(
     // Resolve every transitive owner before freezing the table. The order of
     // each projection is the same as for a serial compile. An Arc keeps the
     // backing storage live across all spawn and join paths.
-    projections := try Vec<Vec<u32>>.withCapacity(a, missCount);
+    tasks := try Vec<VelWorkerModuleTask>.withCapacity(wa, missCount);
     idx: usize = 0;
     while (idx < missCount) {
-      node := &nodes[(usize)misses[idx]];
-      try projections.push(try collectNeededDepIds(wa, node.imports.asSlice(), mods, persist));
+      mIdx := sortedMiss[idx];
+      node := &nodes[(usize)misses[mIdx]];
+      ids := try collectNeededDepIds(wa, node.imports.asSlice(), mods, persist);
+      try tasks.push((VelWorkerModuleTask){
+        .missIdx = mIdx,
+        .modId = node.id,
+        .isEntry = node.isEntry,
+        .canonicalPath = try ByteBuf.fromSlice(wa, node.canonicalPath.asBytes()),
+        .filePath = try ByteBuf.fromSlice(wa, node.filePath.asBytes()),
+        .blankedSource = replace(&mut blankedList[mIdx], ByteBuf.new(wa)),
+        .imports = try cloneImportEdges(wa, node.imports.asSlice()),
+        .depModuleIds = ids,
+      });
       idx += 1;
     }
+    queue := try Arc<VelWorkerQueue>.new(syncRef, (VelWorkerQueue){
+      .tasks = tasks,
+      .next = AtomicUsize.new(actualWorkers),
+    });
     frozen := try Arc<Vec<ModuleInterface>>.new(syncRef, replace(&mut mods.ifaces, Vec<ModuleInterface>.new(a)));
     specs := try Vec<VelWorkerBatchSpec>.withCapacity(a, actualWorkers);
     features := featuresFromOptions(opts);
@@ -3340,7 +3359,9 @@ fn compileLevelParallelWithAlloc(
     while (wi < actualWorkers) {
       spec: VelWorkerBatchSpec = {
         .alloc = wa,
-        .tasks = try Vec<VelWorkerModuleTask>.withCapacity(wa, bucketMiss[wi].len()),
+        .queue = queue.clone(),
+        .first = wi,
+        .expected = 1 + (missCount - 1) / actualWorkers,
         .interfaces = frozen.clone(),
         .cSymbols = try cloneFlags(wa, cSymbols),
         .target = *b.target,
@@ -3369,23 +3390,6 @@ fn compileLevelParallelWithAlloc(
         .exePath = try ByteBuf.fromSlice(wa, b.exePath),
       };
 
-      bMisses := bucketMiss[wi].asSlice();
-      bi: usize = 0;
-      while (bi < bMisses.len) {
-        mIdx := bMisses[bi];
-        node := &nodes[(usize)misses[mIdx]];
-        try spec.tasks.push((VelWorkerModuleTask){
-          .missIdx = mIdx,
-          .modId = node.id,
-          .isEntry = node.isEntry,
-          .canonicalPath = try ByteBuf.fromSlice(wa, node.canonicalPath.asBytes()),
-          .filePath = try ByteBuf.fromSlice(wa, node.filePath.asBytes()),
-          .blankedSource = replace(&mut blankedList[mIdx], ByteBuf.new(wa)),
-          .imports = try cloneImportEdges(wa, node.imports.asSlice()),
-          .depModuleIds = replace(&mut projections.asMutSlice()[mIdx], Vec<u32>.new(wa)),
-        });
-        bi = bi + 1;
-      }
       try specs.push(spec);
       wi = wi + 1;
     }
@@ -3480,17 +3484,6 @@ fn compileLevelParallelWithAlloc(
       return .Ok(false);
     }
 
-    // Merge staged DiskCache records in deterministic worker order.
-    wi = 0;
-    while (wi < actualWorkers) {
-      if let .Some(rb) = &resultsByBatch.asSlice()[wi] {
-        if (rb.staged.keys.len() > 0) {
-          _ := try persist.mergeStaged(&rb.staged);
-        }
-      }
-      wi = wi + 1;
-    }
-
     // Map missIdx -> (batchIdx, resultIdx) so diagnostics and module commits stay in deterministic order.
     resBatchIdx := try Vec<usize>.withCapacity(a, missCount);
     resItemIdx := try Vec<usize>.withCapacity(a, missCount);
@@ -3524,6 +3517,9 @@ fn compileLevelParallelWithAlloc(
       }
       if let .Some(rb) = &mut resultsByBatch.asMutSlice()[bIdx] {
         r := &mut rb.results.asMutSlice()[rIdx];
+        if let .Some(records) = &r.staged {
+          _ := try persist.mergeStaged(records);
+        }
         modId := (usize)r.modId;
         node := &nodes[modId];
         if (r.errors.len() > 0) {
@@ -3639,36 +3635,8 @@ fn compileLevelParallel(
     mi = mi + 1;
   }
 
-  // Greedy LPT assignment of misses to worker buckets.
-  bucketLoads := try Vec<u64>.withCapacity(a, actualWorkers);
-  bucketMiss := try Vec<Vec<usize>>.withCapacity(a, actualWorkers);
-  wi: usize = 0;
-  while (wi < actualWorkers) {
-    try bucketLoads.push(0);
-    try bucketMiss.push(Vec<usize>.new(a));
-    wi = wi + 1;
-  }
-  si: usize = 0;
-  while (si < missCount) {
-    mIdx := sortedMiss.asSlice()[si];
-    bestW: usize = 0;
-    bestLoad := bucketLoads.asSlice()[0];
-    w: usize = 1;
-    while (w < actualWorkers) {
-      l := bucketLoads.asSlice()[w];
-      if (l < bestLoad) {
-        bestLoad = l;
-        bestW = w;
-      }
-      w = w + 1;
-    }
-    try bucketMiss.asMutSlice()[bestW].push(mIdx);
-    bucketLoads.asMutSlice()[bestW] = bestLoad + (u64)blankedList.asSlice()[mIdx].len() + 1;
-    si = si + 1;
-  }
-
   return compileLevelParallelWithAlloc(b, graph, misses, actualWorkers, encodeLlvmPerMod,
-    cSymbols, mods, persist, blankedList.asMutSlice(), bucketMiss.asSlice(), b.workerAlloc, errors);
+    cSymbols, mods, persist, blankedList.asMutSlice(), sortedMiss.asSlice(), b.workerAlloc, errors);
 }
 
 fn collectTests(a: AllocRef, graph: &ModuleGraph, count: usize, entryStd: bool, all: bool, mods: &mut Modules) -> Result<bool, AllocError> {
